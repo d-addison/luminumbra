@@ -4,11 +4,14 @@ import json
 import math
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from validate_foliage_evidence import Refusal, fnv, local, validate
@@ -34,10 +37,10 @@ def fixture(root):
     wind = []
     for i in range(64):
         sways = i != 63
-        records.append(struct.pack('<5f4B2f2e',20,10,0,.035,.2,20,40,10,255 if sways else 0,0,0,0,0))
-        wind.append(struct.pack('<5f4B2f2e',20,10,0,.035,.2,20,40,10,255 if sways else 0,6 if sways else 0,0,0,0))
-    data = (b''.join(records)*(count//64+1))[:count*36]
-    windy_data = (b''.join(wind)*(count//64+1))[:count*36]
+        records.append(struct.pack('<5f4B2f2ef',20,10,0,.035,.2,20,40,10,255 if sways else 0,0,0,0,0,1))
+        wind.append(struct.pack('<5f4B2f2ef',20,10,0,.035,.2,20,40,10,255 if sways else 0,6 if sways else 0,0,0,0,1))
+    data = (b''.join(records)*(count//64+1))[:count*40]
+    windy_data = (b''.join(wind)*(count//64+1))[:count*40]
     first_hash, windy_hash = fnv(data), fnv(windy_data)
     for name, payload in [('foliage-rebuild-first.bin',data),('foliage-rebuild-second.bin',data),('foliage-windy.bin',windy_data)]:
         (root/name).write_bytes(payload)
@@ -65,7 +68,7 @@ def fixture(root):
                 tip=j%6 in (2,4,5); side=-1 if j%6 in (0,2,5) else 1
                 angle=1.5707963 if j>=6 else 0
                 world=[20+math.cos(angle)*side*.035 + (.05 if i and tip and blade!=63 else 0),
-                       10+(height if tip else -.06),math.sin(angle)*side*.035]
+                       10+(height if tip else 0),math.sin(angle)*side*.035]
                 clip=[sum(vp[col*4+row]*(*world,1)[col] for col in range(4)) for row in range(4)]
                 outputs.append(world+[int(tip)]+clip)
         vertices.append({'phase':i+1,'source_frame':capture,'available_frame':capture+1,'generation':gen,
@@ -75,6 +78,8 @@ def fixture(root):
             gpu.append({'query_id':i*32+j+1,'source_frame':available+j,'phase':i+1,'generation':gen,
                         'instance_generation':gen,'instance_count':count,'shader_time_seconds':1,'milliseconds':.2})
     return {'schema':'luminumbra.foliage_instancing.v3','profile':'luminumbra.foliage_control.v2',
+        'gl_renderer':dict(vendor='synthetic fixture',renderer='synthetic fixture',
+                           version='synthetic fixture',software=False),
         'passed':True,'functional_control':{'passed':True},'gl_debug':{'errors':0},
         'qualification':{'visual_approved':False,'status':'complete','missing':[]},'phases':phases,
         'profile_settings':{'requested_density_multiplier':1},
@@ -83,7 +88,7 @@ def fixture(root):
         'distance_fade':{'fade_start_m':48,'fade_end_m':92,'instances_beyond_fade':0},
         'render_pass':{'foliage_instances_drawn':count,'foliage_draws':1},
         'determinism':{'completed':True,'output_cleared':True,'byte_equal':True,'first_generation':6,
-            'second_generation':7,'first_frame':70,'second_frame':80,'input_hash':99,'stride_bytes':36,
+            'second_generation':7,'first_frame':70,'second_frame':80,'input_hash':99,'stride_bytes':40,
             'first_count':count,'second_count':count,'first_artifact':'foliage-rebuild-first.bin',
             'second_artifact':'foliage-rebuild-second.bin','first_hash':first_hash,'second_hash':first_hash},
         'rendered_motion':{'format':'world_xyz,height_t,clip_xyzw.float32','rasterizer_discard':False,
@@ -127,12 +132,18 @@ class EvidenceTests(unittest.TestCase):
         root = self.root.resolve()
         candidate = root / 'screenshots/calm.ppm'
         def resolve(path, *args, **kwargs):
-            return root.parent / 'outside.ppm' if path == candidate else path
+            return root.parent / 'outside.ppm' if same_path(path, candidate) else path
         with mock.patch.object(Path, 'resolve', new=resolve), \
                 mock.patch.object(Path, 'lstat') as lstat:
             with self.assertRaisesRegex(Refusal, 'escaped artifact'):
                 local(root, 'screenshots/calm.ppm', 1024)
             lstat.assert_not_called()
+
+    def test_gl_renderer_is_required_for_qualification(self):
+        with self.assertRaisesRegex(Refusal, 'software'):
+            self.check(lambda r: r['gl_renderer'].update(software=True))
+        with self.assertRaisesRegex(Refusal, 'missing gl_renderer'):
+            self.check(lambda r: r.pop('gl_renderer'))
 
     def test_old_schema_refuses(self):
         with self.assertRaises(Refusal): self.check(lambda r:r.update(schema='luminumbra.foliage_instancing.v2'))
@@ -147,6 +158,13 @@ class EvidenceTests(unittest.TestCase):
     def test_raw_geometry_vertex_join(self):
         def mutate(r): r['rendered_motion']['phases'][0]['vertices'][0][0]+=1
         with self.assertRaisesRegex(Refusal,'actual instances'):self.check(mutate)
+
+    def test_buried_root_refused(self):
+        def sink(report):
+            for phase in report['rendered_motion']['phases']:
+                phase['vertices'][0][1] -= .06
+        with self.assertRaisesRegex(Refusal, 'actual instances'):
+            self.check(sink)
 
     def test_actual_image_frame_join(self):
         def mutate(r):r['rendered_motion']['phases'][1]['source_frame']+=1

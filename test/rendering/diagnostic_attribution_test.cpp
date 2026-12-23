@@ -10,13 +10,18 @@
 #include "rendering/RenderPipeline.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
+#include "rendering/SurfaceWeatherFrame.h"
 #include "rendering/passes/GBufferPass.h"
+#include "rendering/passes/GlassOitPass.h"
+#include "rendering/passes/WaterPass.h"
 #include "rendering/passes/WaterfallPass.h"
+#include "rendering/rhi/gl/Resources.h"
 #include "world/TerrainPresetLoader.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <glad/glad.h>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <gtest/gtest.h>
@@ -29,10 +34,13 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -141,46 +149,6 @@ std::uint64_t SourceHash(const std::string& source) {
     return value;
 }
 
-// Remove only the two capture branches; pin every original uniform, attachment
-// operation and draw argument in the remaining execute body byte for byte.
-std::string WithoutLaterSubmissionDiagnostics(std::string source) {
-    constexpr std::string_view branch = "if (auto* capture = GBufferDiagnosticCapture::Current())";
-    const auto setup = source.find("    Shader* draw_shader = m_shader.get();\n");
-    const auto attachment = Body(source, branch);
-    EXPECT_NE(setup, std::string::npos);
-    EXPECT_FALSE(attachment.empty());
-    if (setup == std::string::npos || attachment.empty()) {
-        return {};
-    }
-    const auto attachment_end = source.find(attachment) + attachment.size();
-    source.erase(setup, attachment_end + 2 - setup);
-    const auto submission = Body(source, branch);
-    EXPECT_FALSE(submission.empty());
-    if (submission.empty()) {
-        return {};
-    }
-    const auto submission_start = source.find("    " + std::string(branch));
-    const auto submission_end = source.find(submission) + submission.size();
-    source.erase(submission_start, submission_end + 1 - submission_start);
-    // Keep the shared projection source contract on the default-program branch.
-    constexpr std::string_view projection =
-        "    if (draw_shader != m_shader.get()) {\n"
-        "        draw_shader->setMat4(\"projection\", projection);\n"
-        "    } else {\n"
-        "        m_shader->setMat4(\"projection\", projection);\n"
-        "    }\n";
-    if (const auto position = source.find(projection); position != std::string::npos) {
-        source.replace(
-            position, projection.size(), "    m_shader->setMat4(\"projection\", projection);\n");
-    }
-    constexpr std::string_view draw = "draw_shader->";
-    for (auto position = source.find(draw); position != std::string::npos;
-         position = source.find(draw, position + 10)) {
-        source.replace(position, draw.size(), "m_shader->");
-    }
-    return source;
-}
-
 // Capture-off execution keeps the complete original call sequence and arguments.
 // Ignore formatting only, so running the formatter cannot change the baseline.
 std::string WithoutWhitespace(std::string source) {
@@ -221,18 +189,36 @@ std::string WithoutForwardSubmissionDiagnostics(std::string source, std::string_
     return WithoutWhitespace(source);
 }
 
-void ForwardSubmissionContract(const std::string& draw, const std::string& fragment) {
+void ForwardSubmissionContract(const std::string& draw,
+                               const std::string& fragment,
+                               bool encoded = false,
+                               std::string_view command = "graphics().draw_fullscreen(") {
     Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())");
-    Contains(draw, "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
-    Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
+    const bool adapter = draw.find("bind_program(program)") != std::string::npos;
+    if (adapter) {
+        Contains(draw, "DiagnosticExtent{extent.width, extent.height}");
+        Contains(draw, "program = capture->variant(draw.diagnostic_source, false)->handle()");
+        Before(draw, "diagnostic_attachment.emplace(", "bind_program(program)");
+    } else {
+        Contains(draw,
+                 encoded ? "scene.target, {ctx.internal_w(), ctx.internal_h()}"
+                         : "DiagnosticExtent{ctx.internal_w(), ctx.internal_h()}");
+        Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
+    }
     Contains(draw, "capture->write_current({.mesh_path = {},");
     Contains(draw, ".lod = 0");
     Contains(draw, ".ownership = DiagnosticOwnership::Live");
     Contains(draw, ".pass = DiagnosticPass::Forward");
     Contains(draw, ".provenance = DiagnosticProvenance::Mesh");
-    EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
-    EXPECT_LT(draw.find("capture->write_current("), draw.find("AttributedGl::Submit"));
+    if (encoded) {
+        EXPECT_LT(draw.find("Rhi::attach_forward("), draw.find("capture->variant("));
+        Contains(draw, ".write = Rhi::ParameterWriter(write)");
+    } else if (!adapter) {
+        EXPECT_LT(draw.find("diagnostic_attachment.emplace("), draw.find("draw_shader->use()"));
+    }
+    EXPECT_LT(draw.find("capture->write_current("),
+              draw.find(encoded ? command : "AttributedGl::Submit"));
     EXPECT_EQ(Count(draw, "capture->write_current("), 1u);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
@@ -241,7 +227,13 @@ void ForwardSubmissionContract(const std::string& draw, const std::string& fragm
     EXPECT_EQ(Count(fragment, "gDiagnosticIds ="), 1u);
 }
 
+const std::string kGBufferAdapter = "src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp";
+const std::string kDiagnosticAdapter =
+    "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp";
 const std::string kTargets = "src/luminumbra_client/rendering/GBufferTargets.cpp";
+std::string TargetSources() {
+    return Read(kTargets) + Read(kDiagnosticAdapter);
+}
 const std::string kPass = "src/luminumbra_client/rendering/passes/GBufferPass.cpp";
 template<typename Submission>
 bool SubmitGenerated(Luminumbra::Rendering::DiagnosticDrawTable& table,
@@ -269,17 +261,78 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     }
     const auto draw = Read("src/luminumbra_client/rendering/passes/GBufferPass.cpp");
     Contains(draw, "const bool leafCards = isLeaf || (isBush && !isFarLod);");
-    Contains(draw, "glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);");
-    Contains(draw, "two_sided = leafCards;");
-    // Near bush cards are leaves, so they keep the leaf wind strength.
-    Contains(draw, "glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);");
-    Contains(draw,
-             "glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);");
+    const auto batch = Body(draw, "void GBufferPass::geometry_pass_static_meshes(");
+    Contains(batch, "const bool cards = leaf || (bush && !distant);");
+    Contains(batch, "const bool two_sided = texture ? texture->doubleSided : cards;");
+    Contains(
+        batch,
+        "const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);");
+    Contains(batch, "const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);");
+    Contains(batch, ".wind = wind,");
+    Contains(batch, ".alpha_test = alpha,");
+    Contains(batch, ".cull = cull_was_enabled && !two_sided,");
     // Far closed hulls use leaf reflectance instead of the grass material albedo.
-    Contains(draw, "glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);");
+    Contains(batch, ".flat = !texture && (bush || (leaf && distant)),");
+    Contains(batch, ".leaf_surface = !texture && bush,");
+    const auto adapter = Body(Read("src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp"),
+                              "bool Gl::draw_instances(");
+    Contains(adapter, "glUniform1i(loc.alpha, draw.alpha_test);");
+    Contains(adapter, "glUniform1f(loc.wind, draw.wind);");
+    Contains(adapter, "glUniform1i(loc.has_wind, mesh.wind != 0);");
+    Contains(adapter, "glUniform1i(loc.flat, draw.flat);");
+    Contains(adapter, "glUniform1i(loc.leaf, draw.leaf_surface);");
+    Contains(adapter, "set_cull(draw.cull);");
     const auto frag = Read("res/shaders/g_buffer.frag");
     Contains(frag, "uniform int u_leafSurface = 0;");
     Contains(frag, "if (proceduralLeaf || u_leafSurface == 1) {");
+}
+
+// A three-quarter view foreshortens the palette's 0.48 m width to its
+// 0.36 m height. Rasterize the real triangles with the analytical leaf
+// cutout used by both g_buffer and shadow_map, then compare to an equal-area disc.
+TEST(GroundCoverContract, ObliqueBushLeafDoesNotProjectToADisc) {
+    const auto normal = glm::normalize(glm::vec3(0, 1, 1.6180339887f));
+    const auto quad = Luminumbra::Client::App::BuildBushLeafCard(glm::vec3(0), normal, .24f, .18f);
+    constexpr int extent = 120;
+    constexpr float scale = 200;
+    const auto project = [normal](glm::vec3 p) {
+        return glm::vec2(.75f * p.x, p.y * normal.z - p.z * normal.y);
+    };
+    const glm::vec2 origin = project(quad[0]);
+    const glm::vec2 diagonal = project(quad[2]) - origin;
+    const auto lower = glm::inverse(glm::mat2(project(quad[1]) - origin, diagonal));
+    const auto upper = glm::inverse(glm::mat2(diagonal, project(quad[3]) - origin));
+    std::vector<glm::vec2> samples;
+    glm::vec2 center(0);
+    for (int y = 0; y < extent; ++y) {
+        for (int x = 0; x < extent; ++x) {
+            const auto p = (glm::vec2(x, y) + .5f - .5f * extent) / scale;
+            const auto a = lower * (p - origin);
+            const auto b = upper * (p - origin);
+            const auto uv = a.x >= 0 ? glm::vec2(a.x + a.y, a.y) : glm::vec2(b.x, b.x + b.y);
+            if (glm::any(glm::lessThan(uv, glm::vec2(0))) ||
+                glm::any(glm::greaterThan(uv, glm::vec2(1))))
+                continue;
+            auto leaf = 2.f * uv - 1.f;
+            leaf.x *= 1 + .1f * std::sin(uv.y * 22);
+            if (glm::dot(leaf, leaf) <= 1) {
+                samples.push_back(p);
+                center += p;
+            }
+        }
+    }
+    const int area = static_cast<int>(samples.size());
+    ASSERT_GT(area, 1500);
+    center /= static_cast<float>(area);
+    const float radius2 = static_cast<float>(area) / (glm::pi<float>() * scale * scale);
+    int overlap = 0;
+    for (const auto& p : samples) {
+        if (glm::dot(p - center, p - center) <= radius2)
+            ++overlap;
+    }
+    const double iou = static_cast<double>(overlap) / (2 * area - overlap);
+    RecordProperty("disc_iou", std::to_string(iou));
+    EXPECT_LT(iou, .90);
 }
 
 TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) {
@@ -289,10 +342,14 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
                                    glm::vec3(0, -1, 0),
                                    glm::normalize(glm::vec3(1, 2, 3))}) {
         const auto card = Luminumbra::Client::App::BuildBushLeafCard(center, normal, 0.24f, 0.18f);
-        EXPECT_NEAR(glm::length(card[1] - card[0]), 0.48f, 1e-5f);
+        const auto base = (card[0] + card[3]) * .5f;
+        const auto tip = (card[1] + card[2]) * .5f;
+        EXPECT_NEAR(glm::length(tip - base), 0.48f, 1e-5f);
         EXPECT_NEAR(glm::length(card[3] - card[0]), 0.36f, 1e-5f);
-        EXPECT_LT(glm::length((card[0] + card[2]) * 0.5f - center), 1e-5f);
+        EXPECT_NEAR(glm::length(card[2] - card[1]), 0.126f, 1e-5f);
+        EXPECT_LT(glm::length((base + tip) * 0.5f - center), 1e-5f);
         EXPECT_GT(glm::dot(glm::cross(card[1] - card[0], card[2] - card[0]), normal), 0.0f);
+        EXPECT_GT(glm::dot(glm::cross(card[2] - card[0], card[3] - card[0]), normal), 0.0f);
         for (const auto& position : card) {
             EXPECT_TRUE(std::isfinite(position.x));
             EXPECT_TRUE(std::isfinite(position.y));
@@ -304,20 +361,29 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
+    // Includes the per-instance variation and story inputs, their G-buffer application, and the
+    // distant cutout leaf roughening.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x8dc39446fe39bbdcull);
+              0xca1ca54e89da1edaull);
+    // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway motion
+    // vectors.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x3f0fb8ee4100bc30ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
-    const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
-    Contains(create, "GL_COLOR_ATTACHMENT4");
-    Contains(create, "if (authored)");
-    EXPECT_EQ(create.find("GL_COLOR_ATTACHMENT6"), std::string::npos);
+              0x0dddd272c1e09019ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x10eb1292a31dbee1ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
+    // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xad2adafabdb7e93eull);
+    Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
+    const auto adapter = Read(kGBufferAdapter);
+    const auto create = Body(adapter, "void create_gbuffer(");
+    Contains(adapter, "GL_COLOR_ATTACHMENT4");
+    Contains(create, "authored ? 6 : 5");
+    EXPECT_EQ(adapter.find("GL_COLOR_ATTACHMENT6"), std::string::npos);
     EXPECT_EQ(create.find("Diagnostic"), std::string::npos);
 }
 
 TEST(DiagnosticAttribution, DisabledScopeDoesNotAllocateTargetsOrCompileVariants) {
-    const auto producers = Read(kTargets) + Read(kPass);
+    const auto producers = TargetSources() + Read(kPass);
     Contains(producers, "static thread_local GBufferDiagnosticCapture* capture = nullptr;");
     const auto constructor = Body(producers, "GBufferDiagnosticCapture::GBufferDiagnosticCapture(");
     Contains(constructor, "SetCurrent(this);");
@@ -361,13 +427,17 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
     EXPECT_EQ(Count(pass, "diagnostic_uniforms.Cache(*shader)"), 3u);
     Contains(pass, "? \"instanced_static_mesh_ladder\"");
     Contains(pass, "? \"skinned_mesh_ladder\"");
-    Contains(pass, "std::numeric_limits<GLsizei>::max()");
-    Contains(pass, "diagnostic_static_mesh_index_count");
-    ASSERT_NE(pass.find("glDrawElementsInstancedBaseInstance"), std::string::npos);
-    EXPECT_LT(pass.find("diagnostic_static_mesh_index_count"),
-              pass.find("glDrawElementsInstancedBaseInstance"));
+    const auto instances = Body(pass, "void GBufferPass::geometry_pass_static_meshes(");
+    Contains(instances, "std::numeric_limits<std::int32_t>::max()");
+    Before(instances, "diagnostic_static_mesh_index_count", "encoder.draw_instances(");
+    const auto adapter = Read(kGBufferAdapter);
+    Contains(Body(adapter, "bool valid_instances("), "Gl::valid_static_mesh(mesh, batch.indices)");
+    Contains(Body(adapter, "bool Gl::valid_static_mesh("), "std::numeric_limits<GLsizei>::max()");
+    Before(Body(adapter, "bool Gl::draw_instances("),
+           "valid_instances(",
+           "glDrawElementsInstancedBaseInstance");
     const auto write =
-        Body((Read(kTargets) + Read(kPass)), "void GBufferDiagnosticCapture::write(");
+        Body((TargetSources() + Read(kPass)), "void GBufferDiagnosticCapture::write(");
     Contains(write, "state_->table.submit(submission, id)");
     Contains(write, "glProgramUniform4uiv(shader.Id(), entry.identity, 1, id.data())");
     EXPECT_LT(write.find("state_->table.submit"), write.find("glProgramUniform4uiv"));
@@ -380,25 +450,27 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
 }
 
 TEST(DiagnosticAttribution, RefusalNeverThrowsAndEveryPassExitRestoresCallerBindings) {
-    const auto source = Read(kTargets) + Read(kPass);
+    const auto source = TargetSources() + Read(kPass);
     const auto unsupported = Body(source, "void GBufferDiagnosticCapture::unsupported(");
     Contains(unsupported, "state_->refused = true;");
     Contains(unsupported, "if (state_->refused)");
     EXPECT_EQ(unsupported.find("throw"), std::string::npos);
     const auto pass = Body(source, "GBufferDrawStats GBufferPass::execute(");
-    Contains(pass, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previous_vao)");
-    Contains(pass, "glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo)");
-    Contains(pass, "glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo)");
+    const auto adapter = Read(kGBufferAdapter);
+    const auto save = Body(adapter, "void GBufferCaller::save(");
+    Contains(save, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_)");
+    Contains(save, "glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_)");
+    Contains(save, "glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_)");
     Contains(pass, "ReplayRollback restore_gl([=, this]() noexcept");
-    const auto restore = Body(pass, "ReplayRollback restore_gl(");
-    Contains(restore, "glBindVertexArray(static_cast<GLuint>(previous_vao))");
-    Contains(restore, "static_cast<GLuint>(previous_draw_fbo) == previous_gbuffer_fbo");
-    Contains(restore, "static_cast<GLuint>(previous_read_fbo) == previous_gbuffer_fbo");
-    EXPECT_EQ(Count(restore, "? m_gbuffer.fbo_id"), 2u);
+    Contains(Body(pass, "ReplayRollback restore_gl("), "previous.restore(m_gbuffer)");
+    const auto restore = Body(adapter, "void GBufferCaller::restore(");
+    Contains(restore, "glBindVertexArray(static_cast<GLuint>(vao_))");
+    Contains(restore, "original_ && name == original_ ? target.fbo_id : name");
+    Contains(restore, "glBindFramebuffer(GL_DRAW_FRAMEBUFFER, current(draw_))");
+    Contains(restore, "glBindFramebuffer(GL_READ_FRAMEBUFFER, current(read_))");
     Contains(restore, "glEnable(GL_CULL_FACE)");
     Contains(restore, "glDisable(GL_CULL_FACE)");
-    EXPECT_LT(pass.find("ReplayRollback restore_gl("),
-              pass.find("glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer.fbo_id)"));
+    Before(pass, "ReplayRollback restore_gl(", ".begin_gbuffer(");
 }
 
 TEST(DiagnosticAttribution, InactivePassGuardsAllSnapshotAndRestoreWork) {
@@ -406,42 +478,58 @@ TEST(DiagnosticAttribution, InactivePassGuardsAllSnapshotAndRestoreWork) {
     Contains(pass,
              "const bool diagnostic_capture = GBufferDiagnosticCapture::Current() != nullptr;");
     const auto snapshot = Body(pass, "if (diagnostic_capture)");
-    EXPECT_EQ(Count(snapshot, "glGetIntegerv("), 3u);
-    EXPECT_EQ(Count(snapshot, "glIsEnabled("), 0u);
-    EXPECT_EQ(Count(pass, "glGetIntegerv("), 3u);
+    Contains(snapshot, "previous.save(m_gbuffer, caller.cull_enabled)");
+    EXPECT_EQ(Count(pass, "previous.save("), 1u);
+    const auto adapter = Read(kGBufferAdapter);
+    const auto save = Body(adapter, "void GBufferCaller::save(");
+    EXPECT_EQ(Count(save, "glGetIntegerv("), 3u);
+    EXPECT_EQ(Count(save, "glIsEnabled("), 0u);
+    EXPECT_EQ(Count(pass, "glGetIntegerv("), 0u);
     EXPECT_EQ(Count(pass, "glIsEnabled("), 0u);
-    Contains(pass, "const GLboolean previous_cull = caller.cull_enabled;");
     const auto query = Body(Read(kPass), "GBufferPass::CallerState::QueryExternal()");
-    EXPECT_EQ(Count(query, "glIsEnabled("), 1u);
-    Contains(query, "glIsEnabled(GL_CULL_FACE)");
+    Contains(query, "Rhi::culling_enabled()");
+    const auto culling = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                              "bool culling_enabled()");
+    EXPECT_EQ(Count(culling, "glIsEnabled("), 1u);
+    Contains(culling, "glIsEnabled(GL_CULL_FACE)");
     const auto restore = Body(pass, "ReplayRollback restore_gl(");
-    Contains(restore, "if (!diagnostic_capture) {\n            return;\n        }");
-    EXPECT_LT(restore.find("return;"), restore.find("glBindVertexArray("));
-    EXPECT_LT(restore.find("return;"), restore.find("glBindFramebuffer("));
-    Contains(pass,
-             "if (!diagnostic_capture) {\n        glBindFramebuffer(GL_FRAMEBUFFER, 0);\n    }");
+    Before(restore, "if (diagnostic_capture)", "previous.restore(m_gbuffer)");
+    EXPECT_EQ(Count(pass, "previous.restore("), 1u);
+    Contains(pass, "if (!diagnostic_capture) {\n        Rhi::finish_gbuffer();\n    }");
+    Contains(Body(adapter, "void finish_gbuffer("), "glBindFramebuffer(GL_FRAMEBUFFER, 0)");
 }
 
 TEST(DiagnosticAttribution, StaticInstancesSubmitOnceEachWithTheResolvedLod) {
     const auto pass = Body(Read(kPass), "void GBufferPass::geometry_pass_static_meshes(");
     Contains(pass, "batch.drawPath == LodMeshPath(batch.basePath, level)");
-    Contains(pass, "for (GLsizei instance = 0; instance < instance_count; ++instance)");
     Contains(pass, ".lod = resolved_lod");
-    Contains(pass, "glDrawElementsInstancedBaseInstance");
-    Contains(pass, "static_cast<GLuint>(instance)");
+    Contains(pass, ".split_ids = capture != nullptr");
+    Contains(pass, "Rhi::ParameterWriter(join)");
+    Before(pass, "capture->write(", "encoder.draw_instances(");
     Contains(pass, "batch.basePath.size() > 1024 || batch.drawPath.size() > 1024");
     Contains(pass, "static_mesh_identity_path_limit");
     // An unrecordable identity path still draws; only the index-count refusal skips.
-    Contains(pass, "!identity_path_unrecordable && level < kTreeLodCount");
+    Contains(pass, "!identity_path_unrecordable && level < kStaticPropLodCount");
     EXPECT_EQ(pass.find("capture->unsupported(\"static_mesh_identity_path_limit\")"),
               std::string::npos);
-    Contains(pass,
-             "} else {\n                "
-             "Luminumbra::Rendering::AttributedGl::Submit(glDrawElementsInstanced,");
-    EXPECT_LT(pass.find("capture->write("), pass.find("glDrawElementsInstancedBaseInstance"));
+    const auto adapter = Read(kGBufferAdapter);
+    const auto instances = WithoutWhitespace(Body(adapter, "bool Gl::draw_instances("));
+    Contains(instances, "for(GLuintinstance=0;instance<count;++instance)");
+    Before(instances,
+           "draw.identity(pipeline.program)",
+           "AttributedGl::Submit(glDrawElementsInstancedBaseInstance,");
+    Contains(instances, "nullptr,1,instance);");
+    Contains(instances, "}else{draw_indexed(batch.indices,count);");
+    Contains(Body(adapter, "void draw_indexed("), "AttributedGl::Submit(glDrawElementsInstanced,");
     const auto skinned = Body(Read(kPass), "void GBufferPass::geometry_pass_skinned_meshes(");
     Contains(skinned, ".mesh_path = mesh_info.meshPath");
-    EXPECT_LT(skinned.find("capture->write("), skinned.find("glDrawElements,"));
+    Before(skinned, "capture->write(", "encoder.draw_skinned(");
+    Contains(skinned, "Rhi::ParameterWriter(identity)");
+    const auto draw = Body(Read(kGBufferAdapter), "bool Gl::draw_skinned(");
+    Before(draw, "glBindVertexArray(", "draw.identity(");
+    Before(draw, "draw.identity(", "submit_ranges(draw.ranges, draw.indices);");
+    Contains(Body(Read(kGBufferAdapter), "void submit_ranges("),
+             "AttributedGl::Submit(glDrawElements,");
 }
 
 TEST(DiagnosticAttribution, BothLegacyFarWritersCarryTheActualTierAndOwner) {
@@ -470,7 +558,7 @@ TEST(DiagnosticAttribution, BothLegacyFarWritersCarryTheActualTierAndOwner) {
 }
 
 TEST(DiagnosticAttribution, CapabilityRefusalIsAnExplicitUnsupportedRecord) {
-    const auto targets = (Read(kTargets) + Read(kPass));
+    const auto targets = (TargetSources() + Read(kPass));
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach, "state_->framebuffer != 0 ||");
     Contains(attach, "forward ? !state_->captured : state_->forward_captured");
@@ -501,7 +589,7 @@ TEST(DiagnosticAttribution, CapabilityRefusalIsAnExplicitUnsupportedRecord) {
 }
 
 TEST(DiagnosticAttribution, ResizeAndIncompleteAttachmentRestoreTheEntireDrawBufferState) {
-    const auto targets = (Read(kTargets) + Read(kPass));
+    const auto targets = (TargetSources() + Read(kPass));
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach, "width <= 0 || height <= 0");
     Contains(attach, "static_cast<std::uint32_t>(width) != extent.width");
@@ -522,8 +610,10 @@ TEST(DiagnosticAttribution, ResizeAndIncompleteAttachmentRestoreTheEntireDrawBuf
     Contains(retire, "state_->framebuffer == gbuffer.fbo_id");
     EXPECT_LT(retire.find("detach_target();"), retire.find("gbuffer_recreated_during_capture"));
     const auto destroy = Body(targets, "void DestroyGBufferTargets(");
-    EXPECT_LT(destroy.find("capture->before_destroy(gbuffer)"),
-              destroy.find("registry.destroy_owned"));
+    Before(destroy, "capture->before_destroy(gbuffer)", "Rhi::destroy_gbuffer(");
+    Before(Body(Read(kGBufferAdapter), "void destroy_gbuffer("),
+           "registry.release(gbuffer.target)",
+           "registry.release(image)");
 }
 
 TEST(DiagnosticAttribution, MissingProducerMetadataCannotClaimCompleteCoverage) {
@@ -531,13 +621,13 @@ TEST(DiagnosticAttribution, MissingProducerMetadataCannotClaimCompleteCoverage) 
     const auto pipeline = Read("src/luminumbra_client/rendering/RenderPipeline.cpp");
     Contains(pipeline, "terrain_resident_lod_unavailable");
     Contains(pipeline, "terrain_identity_draw_limit");
-    Contains(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    Contains(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
              "ladder_backend_identity_unavailable");
     Contains(Read("src/luminumbra_client/rendering/passes/StaticDrawPass.cpp"),
              "authored_static_surface");
     Contains(pass, "tree_impostor_fragment_output_unavailable\", 3");
     Contains(pass, "DiagnosticProvenance::Unsupported");
-    const auto targets = (Read(kTargets) + Read(kPass));
+    const auto targets = (TargetSources() + Read(kPass));
     Contains(targets, "Diagnostic capture scopes cannot nest");
     Contains(targets, "Diagnostic capture requires a fresh draw table");
     Contains(targets, "diagnostic_shader_variant_limit");
@@ -554,9 +644,9 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
     Before(execute,
            "ReplayRollback restore_gl(",
            "GBufferDiagnosticAttachment diagnostic_attachment(");
-    Before(execute,
-           "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)",
-           "GBufferDiagnosticAttachment diagnostic_attachment(");
+    Before(execute, ".begin_gbuffer(", "GBufferDiagnosticAttachment diagnostic_attachment(");
+    Contains(Body(Read(kGBufferAdapter), "bool Gl::begin_gbuffer("),
+             "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)");
     Before(execute, "GBufferDiagnosticAttachment diagnostic_attachment(", "geometry_pass_chunks(");
     Before(execute,
            "GBufferDiagnosticAttachment diagnostic_attachment(",
@@ -565,9 +655,12 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
     EXPECT_EQ(Read("src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp")
                   .find("GBufferDiagnosticAttachment"),
               std::string::npos);
-    EXPECT_EQ(SourceHash(Body(Read(kTargets), "void CreateGBufferTargets(")),
-              0x87b070d8d24c6b19ull);
+    // Pin the allocation sequence in the adapter, ignoring formatting.
+    EXPECT_EQ(SourceHash(WithoutWhitespace(Body(Read(kGBufferAdapter), "void create_gbuffer("))),
+              0x93885b5c202106d2ull);
 }
+
+constexpr auto kTerrainAdapter = "src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp";
 
 TEST(DiagnosticAttribution, TerrainSubmitsOriginalCommandsInBucketOrderWithResidentMetadata) {
     const auto draw = Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
@@ -580,40 +673,44 @@ TEST(DiagnosticAttribution, TerrainSubmitsOriginalCommandsInBucketOrderWithResid
     Contains(draw, "cmd.instanceCount = 1u");
     Contains(draw, "cmd.firstIndex = a.index_offset");
     Contains(draw, "cmd.baseVertex = a.vertex_offset");
-    Contains(draw, "cmd.baseInstance = static_cast<GLuint>(dst)");
-    const auto attributed = Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
-                                 "void SubmitDiagnosticTerrainBucket(");
+    Contains(draw, "cmd.baseInstance = static_cast<u32>(dst)");
+    const auto attributed = Body(Read(kTerrainAdapter), "void SubmitDiagnosticTerrainBucket(");
+    const auto identity = Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
+                               "void WriteTerrainIdentity(");
     Contains(attributed, "const auto& resident = draws[draw - first]");
-    Contains(attributed, "std::to_string(resident.chunk[0])");
-    Contains(attributed, "std::to_string(resident.chunk[1])");
-    Contains(attributed, "std::to_string(resident.chunk[2])");
-    Contains(attributed, "std::to_string(resident.mesh_version)");
-    Contains(attributed, "resident.geometry_generation)");
-    Contains(attributed, ".mesh_path = {}");
-    Contains(attributed, "ladder ? \"terrain_mdi_ladder\" : \"terrain_mdi\"");
-    Contains(attributed, ".chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]}");
-    Contains(attributed, ".lod = static_cast<std::uint32_t>(resident.lod)");
-    Contains(attributed, ".ownership = DiagnosticOwnership::Live");
-    Contains(attributed, ".pass = DiagnosticPass::GBuffer");
-    Contains(attributed, ".provenance = DiagnosticProvenance::Unknown");
-    Contains(attributed, ".generated_mesh = mesh_key");
-    Before(attributed, "capture->write_current(", "glDrawElementsIndirect,");
-    Before(attributed, "capture->clear_current_identity();", "capture = nullptr;");
+    Contains(identity, "number(resident.chunk[0])");
+    Contains(identity, "number(resident.chunk[1])");
+    Contains(identity, "number(resident.chunk[2])");
+    Contains(identity, "number(resident.mesh_version)");
+    Contains(identity, "resident.geometry_generation)");
+    Contains(identity, ".mesh_path = {}");
+    Contains(identity, "ladder ? \"terrain_mdi_ladder\" : \"terrain_mdi\"");
+    Contains(identity, ".chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]}");
+    Contains(identity, ".lod = static_cast<std::uint32_t>(resident.lod)");
+    Contains(identity, ".ownership = DiagnosticOwnership::Live");
+    Contains(identity, ".pass = DiagnosticPass::GBuffer");
+    Contains(identity, ".provenance = DiagnosticProvenance::Unknown");
+    Contains(identity, ".generated_mesh = mesh_key");
+    Before(identity, "capture->write_current(", "capture->refused()");
+    Before(attributed, "write_identity(capture, resident, ladder)", "glDrawElementsIndirect,");
+    Before(identity, "capture->clear_current_identity();", "capture = nullptr;");
     Contains(attributed, "draw * command_stride");
     EXPECT_EQ(Count(attributed, "glDrawElementsIndirect,"), 1u);
     EXPECT_EQ(Count(attributed, "AttributedGl::Submit("), 2u);
     // A full identity table stops per-command draws before the refused command.
-    Before(attributed, "capture->refused()", "glDrawElementsIndirect,");
-    ASSERT_NE(attributed.find("capture->refused()"), std::string::npos);
-    const auto refusal = attributed.substr(attributed.find("capture->refused()"));
-    Before(refusal, "capture->clear_current_identity();", "break;");
-    Before(refusal, "break;", "glDrawElementsIndirect,");
+    const auto refusal = Body(identity, "if (capture->refused())");
+    Before(refusal, "capture->clear_current_identity();", "capture = nullptr;");
+    Before(attributed, "write_identity(capture, resident, ladder)", "if (!capture)");
+    Before(attributed, "if (!capture)", "break;");
+    Before(attributed, "break;", "glDrawElementsIndirect,");
     // One guarded retirement per bucket covers both the per-command and batched draws.
     Before(attributed, "pool.mark_submitted(bucket)", "glDrawElementsIndirect,");
     EXPECT_EQ(Count(attributed, "mark_submitted("), 1u);
     EXPECT_EQ(Count(attributed, "retirement.submitted = true;"), 2u);
     Before(attributed, "glDrawElementsIndirect,", "retirement.submitted = true;");
-    Contains(draw, "SubmitDiagnosticTerrainBucket(");
+    Contains(draw, ".write_identity = WriteTerrainIdentity");
+    Contains(Body(Read(kTerrainAdapter), "void TerrainStream::submit("),
+             "SubmitDiagnosticTerrainBucket(");
     const auto chunks = Body(Read(kPass), "void GBufferPass::geometry_pass_chunks(");
     Contains(chunks, "input.submit_terrain_chunks(frustum_planes)");
     EXPECT_EQ(chunks.find("live_terrain_mdi_unsupported"), std::string::npos);
@@ -645,22 +742,25 @@ TEST(DiagnosticAttribution, TerrainCaptureStagesOnlyAttachedDeferredDrawsAndBoun
     EXPECT_EQ(Count(draw, "std::make_unique<DiagnosticTerrainDraw[]>(running)"), 1u);
     Contains(draw, "if (diagnostic_capture) {\n            diagnostic_chunks[dst] =");
     // Only the diagnostic branch expands a bucket into individual commands.
-    Contains(draw, "if (diagnostic_chunks) {\n            SubmitDiagnosticTerrainBucket(");
-    // Undiagnosed draws, including the rest of a bucket after a refusal, share one multi-draw.
-    Contains(draw,
-             "if (mdi_first < first + count) {\n            "
-             "Luminumbra::Rendering::AttributedGl::Submit(\n"
+    const auto submit = Body(Read(kTerrainAdapter), "void TerrainStream::submit(");
+    const auto staged = Body(submit, "if (!diagnostic_chunks.empty())");
+    Contains(staged, "SubmitDiagnosticTerrainBucket(");
+    Contains(staged, "diagnostic_chunks.subspan(first, count)");
+    Contains(draw, ".diagnostics = {diagnostic_chunks.get(), diagnostic_chunks ? running : 0}");
+    Contains(submit,
+             "} else {\n            Luminumbra::Rendering::AttributedGl::Submit(\n"
              "                glMultiDrawElementsIndirect,");
-    Contains(draw, "mdi_first * sizeof(DrawElementsIndirectCommand)");
-    Contains(draw, "static_cast<GLsizei>(first + count - mdi_first)");
-    Contains(Body(Read("src/luminumbra_client/rendering/RenderPipeline.cpp"),
-                  "void SubmitDiagnosticTerrainBucket("),
-             "++draw, mdi_first = draw)");
-    Contains(draw, "static_cast<GLsizei>(sizeof(DrawElementsIndirectCommand))");
-    EXPECT_EQ(Count(draw, "glMultiDrawElementsIndirect,"), 1u);
-    EXPECT_EQ(Count(draw, "write_current("), 0u);
-    EXPECT_EQ(draw.find("glGet"), std::string::npos);
-    EXPECT_EQ(draw.find("glProgramUniform"), std::string::npos);
+    Contains(submit, "first * sizeof(Command)");
+    Contains(submit, "static_cast<GLsizei>(count)");
+    const auto attributed = Body(Read(kTerrainAdapter), "void SubmitDiagnosticTerrainBucket(");
+    Contains(attributed, "++draw, mdi_first = draw)");
+    Contains(attributed, "mdi_first * command_stride");
+    Contains(attributed, "static_cast<GLsizei>(first + count - mdi_first)");
+    Contains(submit, "static_cast<GLsizei>(sizeof(Command))");
+    EXPECT_EQ(Count(submit, "glMultiDrawElementsIndirect,"), 1u);
+    EXPECT_EQ(Count(draw + submit, "write_current("), 0u);
+    EXPECT_EQ((draw + submit).find("glGet"), std::string::npos);
+    EXPECT_EQ((draw + submit).find("glProgramUniform"), std::string::npos);
 }
 
 TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommitsAfterUpload) {
@@ -684,16 +784,19 @@ TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommits
     Before(upload,
            "if (new_handle == ChunkRenderData::kInvalidPoolHandle)",
            "render_data.diagnostic_lod = payload.diagnostic_lod");
-    Contains(upload,
-             "render_data.mesh_version = payload.mesh_version;\n"
-             "    render_data.refinement = payload.refinement;\n"
-             "    render_data.diagnostic_lod = payload.diagnostic_lod;");
+    // The shadow terrain revision bump may sit between these commits; only their order matters.
+    Before(upload,
+           "render_data.mesh_version = payload.mesh_version;",
+           "render_data.refinement = payload.refinement;");
+    Before(upload,
+           "render_data.refinement = payload.refinement;",
+           "render_data.diagnostic_lod = payload.diagnostic_lod;");
 }
 
 TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/RenderPipeline.cpp");
     const auto draw = Body(source, "void RenderPipeline::draw_chunks_mdi(");
-    const auto submit = Body(source, "void SubmitDiagnosticTerrainBucket(");
+    const auto submit = Body(source, "void WriteTerrainIdentity(");
     // The resident LOD is staged with each command; the bucket submitter checks it.
     Contains(draw, ".lod = rd.diagnostic_lod");
     const auto invalid = Body(submit, "if (resident.lod < 0 || resident.lod > 255)");
@@ -703,21 +806,21 @@ TEST(DiagnosticAttribution, TerrainRefusesUnknownAndOutOfRangeResidentLodBeforeS
            "unsupported(\"terrain_resident_lod_unavailable\")",
            "capture->clear_current_identity();");
     Before(invalid, "capture->clear_current_identity();", "capture = nullptr;");
-    Before(invalid, "capture = nullptr;", "break;");
+    Before(invalid, "capture = nullptr;", "return;");
     EXPECT_EQ(invalid.find("throw"), std::string::npos);
     Before(submit,
            "if (resident.lod < 0 || resident.lod > 255)",
            "static_cast<std::uint32_t>(resident.lod)");
-    Before(submit, "if (resident.lod < 0 || resident.lod > 255)", "glDrawElementsIndirect,");
+    Before(submit, "if (resident.lod < 0 || resident.lod > 255)", "capture->write_current(");
     // An unavailable resident LOD must never be replaced with the live chunk's newer LOD.
     EXPECT_EQ(draw.find("current_lod"), std::string::npos);
     EXPECT_EQ(submit.find("current_lod"), std::string::npos);
 }
 
 TEST(DiagnosticAttribution, AttachmentStorageIsEnsuredBeforeLeaseAndLeaseBeforeAttachment) {
-    const auto header = Read("src/luminumbra_client/rendering/GBufferTargets.h");
-    Contains(header, "DiagnosticTargets::AttachmentLease attachment_lease;");
-    const auto attach = Body(Read(kTargets), "bool GBufferDiagnosticCapture::attach_target(");
+    const auto state = Body(Read(kDiagnosticAdapter), "struct GBufferDiagnosticCapture::State");
+    Contains(state, "DiagnosticTargets::AttachmentLease attachment_lease;");
+    const auto attach = Body(TargetSources(), "bool GBufferDiagnosticCapture::attach_target(");
     Before(attach,
            "targets.ensure(true, extent, 7)",
            "state_->attachment_lease = targets.acquire_attachment_lease()");
@@ -731,7 +834,7 @@ TEST(DiagnosticAttribution, AttachmentStorageIsEnsuredBeforeLeaseAndLeaseBeforeA
 }
 
 TEST(DiagnosticAttribution, LeaseProtectsAttachmentThroughRollbackAndCallerRestoration) {
-    const auto targets = Read(kTargets);
+    const auto targets = TargetSources();
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_target(");
     Before(attach, "targets.ensure(true, extent, 7)", "targets.acquire_attachment_lease()");
     Before(attach, "if (!state_->attachment_lease)", "glFramebufferTexture2D(");
@@ -746,7 +849,7 @@ TEST(DiagnosticAttribution, LeaseProtectsAttachmentThroughRollbackAndCallerResto
 }
 
 TEST(DiagnosticAttribution, RetirementChecksLiveObjectAndAttachmentBeforeRestoringDrawBuffers) {
-    const auto detach = Body(Read(kTargets), "void GBufferDiagnosticCapture::detach_target()");
+    const auto detach = Body(TargetSources(), "void GBufferDiagnosticCapture::detach_target()");
     Before(detach,
            "glIsFramebuffer(state_->framebuffer)",
            "glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state_->framebuffer)");
@@ -765,10 +868,10 @@ TEST(DiagnosticAttribution, RetirementChecksLiveObjectAndAttachmentBeforeRestori
 }
 
 TEST(DiagnosticAttribution, RecreationAndBothDestructorsDetachBeforeRetiringStorage) {
-    const auto source = Read(kTargets);
+    const auto source = TargetSources();
     Before(Body(source, "void DestroyGBufferTargets("),
            "capture->before_destroy(gbuffer)",
-           "registry.destroy_owned(");
+           "Rhi::destroy_gbuffer(");
     Before(Body(source, "void GBufferDiagnosticCapture::before_destroy("),
            "detach_target();",
            "gbuffer_recreated_during_capture");
@@ -901,6 +1004,133 @@ private:
     bool initialized_ = false;
     bool ready_ = false;
 };
+
+TEST(SkinnedMorphGl, BindSpaceDeltasPrecedeJointRotationAndZeroIsBitExact) {
+    AttributionContext context;
+    ASSERT_TRUE(context.ready());
+    MeshPayload payload;
+    payload.jointCount = 1;
+    payload.indices = {0, 1, 2};
+    payload.skinnedVertices.resize(3);
+    for (auto& vertex : payload.skinnedVertices) {
+        vertex.pos = {1, 0, 0};
+        vertex.norm = {0, 0, 1};
+        vertex.uv = {0, 0};
+        vertex.weights[0] = 255;
+    }
+    const auto plain = MeshLoader::Adopt(payload);
+    ASSERT_TRUE(plain);
+    payload.morph.count = 2;
+    payload.morphDeltas.resize(6);
+    payload.morphDeltas[0].position = {0.25f, 0, 0};
+    payload.morphDeltas[0].normal = {1, 0, 0};
+    payload.morphDeltas[3].position = {0, 0, -0.5f};
+    EXPECT_EQ(payload.upload_bytes(), 3 * sizeof(SkinnedVertex) + 12 + 6 * 24);
+    auto coarse = payload;
+    coarse.jointSlots = {0};
+    coarse.morphDeltas[0].position = {0.75f, 0, 0};
+    payload.skinLods.push_back(coarse);
+    const auto shaped = MeshLoader::Adopt(payload);
+    ASSERT_TRUE(shaped);
+    ASSERT_EQ(shaped->skinLods.size(), 1u);
+    EXPECT_EQ(payload.upload_bytes(), 2 * coarse.upload_bytes());
+
+    for (const bool shadow : {false, true}) {
+        SCOPED_TRACE(shadow);
+        auto source =
+            Read(shadow ? "res/shaders/shadow_map.vert" : "res/shaders/skinned_mesh.vert");
+        if (shadow) {
+            const auto firstLine = source.find('\n');
+            ASSERT_NE(firstLine, std::string::npos);
+            source.insert(firstLine + 1,
+                          "#define LUMIN_SHADOW_CASTER\n#define LUMIN_BODY_CASTER\n");
+        }
+        const auto* text = source.c_str();
+        const GLuint program = glCreateProgram();
+        const GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vertexShader, 1, &text, nullptr);
+        glCompileShader(vertexShader);
+        glAttachShader(program, vertexShader);
+        glDeleteShader(vertexShader);
+        const auto outputs = std::to_array<const char*>(
+            {"gl_Position", "VS_OUT.WorldPos", "VS_OUT.WorldNormal", "VS_OUT.Normal"});
+        glTransformFeedbackVaryings(program,
+                                    shadow ? 1 : static_cast<GLsizei>(outputs.size()),
+                                    outputs.data(),
+                                    GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(program);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        std::array<char, 1024> log{};
+        glGetProgramInfoLog(program, static_cast<GLsizei>(log.size()), nullptr, log.data());
+        ASSERT_EQ(linked, GL_TRUE) << log.data();
+        glUseProgram(program);
+        const glm::mat4 identity(1.0f);
+        const auto setIdentity = [&](const char* name) {
+            const auto location = glGetUniformLocation(program, name);
+            EXPECT_GE(location, 0) << name;
+            glUniformMatrix4fv(location, 1, GL_FALSE, glm::value_ptr(identity));
+        };
+        if (shadow) {
+            setIdentity("u_model");
+            setIdentity("u_lightSpaceMatrix");
+        } else {
+            setIdentity("model");
+            setIdentity("view");
+            setIdentity("projection");
+        }
+        auto joint = identity;
+        joint[0] = {0, 1, 0, 0};
+        joint[1] = {-1, 0, 0, 0};
+        GLuint palette = 0;
+        glCreateBuffers(1, &palette);
+        glNamedBufferData(palette, sizeof(joint), glm::value_ptr(joint), GL_STATIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, palette);
+        using Feedback = std::array<float, 13>;
+        GLuint feedback = 0;
+        glCreateBuffers(1, &feedback);
+        const auto feedbackBytes =
+            static_cast<GLsizeiptr>(shadow ? 4 * sizeof(float) : sizeof(Feedback));
+        glNamedBufferData(feedback, feedbackBytes, nullptr, GL_STREAM_READ);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, feedback);
+        glEnable(GL_RASTERIZER_DISCARD);
+        const auto sample = [&](const Mesh& mesh, float jaw, float fold) {
+            glBindVertexArray(Rhi::Gl::Resources::mesh_names(mesh.geometry()).vao);
+            glUniform4f(glGetUniformLocation(program, "u_morphWeights"), jaw, fold, 0, 0);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 0, 1);
+            glEndTransformFeedback();
+            Feedback data{};
+            glGetNamedBufferSubData(feedback, 0, feedbackBytes, data.data());
+            return data;
+        };
+        const auto base = sample(*plain, 0, 0);
+        const auto full = sample(*shaped, 1, 0);
+        const auto zero = sample(*shaped, 0, 0);
+        EXPECT_EQ(std::memcmp(base.data(), zero.data(), sizeof(base)), 0);
+        EXPECT_FLOAT_EQ(base[1], 1.0f);
+        EXPECT_FLOAT_EQ(sample(*shaped, 0, 1)[2], -0.5f);
+        EXPECT_FLOAT_EQ(full[0], 0.0f);
+        EXPECT_FLOAT_EQ(full[1], 1.25f);
+        EXPECT_FLOAT_EQ(sample(*shaped->skinLods.front(), 1, 0)[1], 1.75f);
+        if (!shadow) {
+            EXPECT_FLOAT_EQ(base[5], 1.0f);
+            EXPECT_FLOAT_EQ(base[9], 1.0f);
+            EXPECT_FLOAT_EQ(full[5] - base[5], 0.25f);
+            EXPECT_NEAR(full[8], std::sqrt(0.5f), 1e-6f);
+            EXPECT_NEAR(full[9], std::sqrt(0.5f), 1e-6f);
+            EXPECT_NEAR(full[11], std::sqrt(0.5f), 1e-6f);
+            EXPECT_FLOAT_EQ(sample(*shaped, 0, 1)[6], -0.5f);
+        }
+        glDisable(GL_RASTERIZER_DISCARD);
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glDeleteBuffers(1, &feedback);
+        glDeleteBuffers(1, &palette);
+        glDeleteProgram(program);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 class DiagnosticAttributionGl : public testing::Test {
 protected:
@@ -1071,7 +1301,9 @@ public:
         return true;
     }
     void bind(std::size_t bucket) const {
-        glBindVertexArray(pools[bucket].blocks()[0].vao);
+        glBindVertexArray(
+            Rhi::Gl::Resources::terrain_names(pools[bucket], pools[bucket].blocks()[0].geometry)
+                .vao);
         glBindVertexBuffer(1, buffers_[1], 0, sizeof(glm::vec4));
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buffers_[0]);
     }
@@ -1145,19 +1377,21 @@ void DiagnosticAttributionGl::ExpectTerrainBuckets(int refused_lod, bool table_f
         // An empty bucket consumes no commands, records or retirement state.
         geometry.bind(0);
         const bool was_submitted = geometry.pools[0].blocks()[0].submitted;
-        SubmitDiagnosticTerrainBucket(active, {}, 1, geometry.stride, ladder, geometry.pools[0], 0);
+        Rhi::SubmitDiagnosticTerrainBucket(
+            active, {}, 1, geometry.stride, ladder, geometry.pools[0], 0, WriteTerrainIdentity);
         EXPECT_EQ(geometry.pools[0].blocks()[0].submitted, was_submitted);
         EXPECT_EQ(table_.json(), initial);
         for (std::size_t bucket = 0; bucket < 2; ++bucket) {
             geometry.bind(bucket);
-            SubmitDiagnosticTerrainBucket(
+            Rhi::SubmitDiagnosticTerrainBucket(
                 active,
                 std::span<const DiagnosticTerrainDraw>(draws).subspan(bucket * 2, 2),
                 bucket * 2 + 1,
                 geometry.stride,
                 ladder,
                 geometry.pools[bucket],
-                0);
+                0,
+                WriteTerrainIdentity);
             EXPECT_TRUE(geometry.pools[bucket].blocks()[0].submitted);
         }
         EXPECT_EQ(active == nullptr, refusal);
@@ -1282,7 +1516,8 @@ TEST_F(DiagnosticAttributionGl, TerrainGeometryIdentityTracksUploadsAcrossEvicti
                                                           .geometry_generation = generation}}};
         for (unsigned repeat = 0; repeat < 2; ++repeat) {
             geometry.bind(0);
-            SubmitDiagnosticTerrainBucket(active, draw, 1, geometry.stride, false, pool, 0);
+            Rhi::SubmitDiagnosticTerrainBucket(
+                active, draw, 1, geometry.stride, false, pool, 0, WriteTerrainIdentity);
             ASSERT_NE(active, nullptr);
         }
         const auto document = nlohmann::json::parse(table_.json());
@@ -1347,7 +1582,11 @@ TEST_F(DiagnosticAttributionGl, LadderFarDrawsDoNotInheritTheLastLiveTerrainIden
             command.diagnostic_identity.key = {.tier = 1, .tx = tile, .tz = 0};
             command.diagnostic_span = {-32, 64};
             if (prepare(command)) {
-                EXPECT_TRUE(FarWorldDiagnosticDraw::Write(command.index_count));
+                {
+                    PassStateProbe probe;
+                    EXPECT_TRUE(FarWorldDiagnosticDraw::Write(command.index_count));
+                    EXPECT_EQ(probe.integer_queries, 0u);
+                }
                 ladder_ids.push_back(current_identity());
                 ++stats.draws;
             }
@@ -1465,15 +1704,15 @@ private:
     static void APIENTRY GetProgram(GLuint program, GLenum name, GLint* value) {
         auto& probe = *Active();
         probe.previous_(program, name, value);
-        // Initialization links two geometry and two static programs before the
-        // impostor. The fixture asserts that all other required programs link.
-        if (name == GL_LINK_STATUS && ++probe.link_checks_ == 5) {
+        // Only the impostor declares this active uniform. Refuse both the
+        // cached program and any source-link retry, regardless of load order.
+        if (name == GL_LINK_STATUS && *value == GL_TRUE &&
+            glGetUniformLocation(program, "u_quadExtent") >= 0) {
             *value = GL_FALSE;
             probe.refused_ = true;
         }
     }
     decltype(glGetProgramiv) previous_ = glGetProgramiv;
-    unsigned link_checks_ = 0;
     bool refused_ = false;
 };
 
@@ -1953,6 +2192,7 @@ TEST_F(DiagnosticAttributionGl, AuthoredUpgradeRestoresLiveCallerFramebuffers) {
                     EXPECT_EQ(pass_.execute(ctx_, entities_, input).authored_draws, 1u);
                 }
                 ASSERT_NE(pass_.gbuffer().fbo_id, old_fbo);
+                EXPECT_TRUE(resources_.valid(pass_.gbuffer().target));
                 ASSERT_NE(pass_.gbuffer().authored_texture, 0u);
             }
             const auto expected = [&](GLuint binding) {
@@ -1971,6 +2211,260 @@ TEST_F(DiagnosticAttributionGl, AuthoredUpgradeRestoresLiveCallerFramebuffers) {
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
         }
     }
+}
+
+TEST_F(DiagnosticAttributionGl, PropVariationReachesBakedAndInstancedSurfaces) {
+    using namespace Luminumbra::Components;
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 32, 32);
+    glDisable(GL_DITHER);
+    glDisable(GL_BLEND);
+    GLuint lut = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &lut);
+    glTextureStorage2D(lut, 1, GL_RGBA8, 1, 4);
+    constexpr std::array<unsigned char, 4> flat{0, 128, 192, 0};
+    glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glClearTexImage(lut, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat.data());
+    ctx_.material_lut = {lut};
+
+    RenderViewDescription description;
+    description.width = description.height = 32;
+    description.revision = 1;
+    const auto projection = glm::perspectiveRH_ZO(
+        glm::radians(45.0), 1.0, description.far_plane, description.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "variation-triangle";
+    mesh->vertices = {{{-1, -1, -5}, {0, 0, 1}, {0, 0}},
+                      {{1, -1, -5}, {0, 0, 1}, {1, 0}},
+                      {{0, 1, -5}, {0, 0, 1}, {.5f, 1}}};
+    mesh->indices = {0, 1, 2};
+    mesh->wear.assign(3, {255, 255, 128, 128});
+    auto material = std::make_shared<StaticMaterial>();
+    material->identity = "variation-paint";
+    material->base_color = {.5, .5, .5, 1};
+    material->roughness = .5;
+    material->metallic = 0;
+    material->wear.enabled = true;
+    material->wear.layer_roughness = .2;
+    material->wear.grime_color = {.4, .4, .4};
+    material->wear.grime_roughness = .3;
+
+    constexpr std::array seeds{3u, 14u};
+    constexpr std::array offsets{-1.f, 1.f};
+    const std::array entities{entities_.create(), entities_.create()};
+    using Pixel = std::array<unsigned char, 4>;
+    for (const bool baked : {true, false}) {
+        SCOPED_TRACE(baked);
+        auto input = input_;
+        if (baked) {
+            input.authored_view = &view;
+        } else {
+            // A bevel with smooth normals deviating from the geometric face normal.
+            constexpr auto path = "test/variation";
+            pass_.register_cached_mesh(
+                path,
+                MeshLoader::CreateFromArrays({{{-1, -1, -5}, {.8f, 0, .6f}, {0, 0}},
+                                              {{1, -1, -5}, {.8f, 0, .6f}, {1, 0}},
+                                              {{0, 1, -5}, {.8f, 0, .6f}, {.5f, 1}}},
+                                             {0, 1, 2}));
+            for (std::size_t i = 0; i < entities.size(); ++i) {
+                entities_.emplace<TransformComponent>(entities[i]).position = {offsets[i], 0, 0};
+                auto& part = entities_.emplace<StaticMeshComponent>(entities[i]);
+                part.meshPath = path;
+                part.materialId = 23; // Untextured, outside the terrain macro tint band.
+            }
+        }
+        using Luminumbra::Props::StoryPlacement;
+        using Luminumbra::Props::StoryState;
+        const auto place = [&](PropVariationRanges ranges, StoryState left) {
+            auto snapshot = std::make_shared<StaticDrawSnapshot>();
+            for (std::size_t i = 0; i < seeds.size(); ++i) {
+                const StoryPlacement story{i == 0 ? left : StoryState{}, 75};
+                if (baked) {
+                    StaticDraw draw;
+                    draw.story = story;
+                    draw.key = {std::to_string(i), "face", 0};
+                    draw.mesh = mesh;
+                    draw.material = material;
+                    draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                    draw.model[12] = offsets[i];
+                    draw.variation = ranges.Sample(seeds[i]);
+                    snapshot->draws.push_back(draw);
+                } else {
+                    entities_.emplace_or_replace<PropAppearance>(
+                        entities[i], PropAppearance{ranges, seeds[i], story});
+                }
+            }
+            if (baked) {
+                input.authored_draws = snapshot;
+            }
+        };
+        const auto readback = [&](bool diagnostic = false) {
+            table_.clear();
+            std::optional<GBufferDiagnosticCapture> capture;
+            if (diagnostic) {
+                capture.emplace(targets_, table_);
+            }
+            const auto stats = pass_.execute(ctx_, entities_, input);
+            EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+            EXPECT_EQ(stats.authored_draws, baked ? 2u : 0u);
+            if (capture.has_value()) {
+                EXPECT_TRUE(capture->complete());
+                EXPECT_NE(table_.resolve(2), nullptr);
+            }
+            std::array<Pixel, 2> pair{};
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, pass_.gbuffer().fbo_id);
+            glReadBuffer(GL_COLOR_ATTACHMENT2);
+            glReadPixels(8, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pair[0].data());
+            glReadPixels(23, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pair[1].data());
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            EXPECT_EQ(glGetError(), GL_NO_ERROR);
+            return pair;
+        };
+        const auto render = [&](PropVariationRanges ranges, bool diagnostic = false) {
+            place(ranges, {});
+            return readback(diagnostic);
+        };
+        const auto plain = render({});
+        EXPECT_EQ(plain[0], plain[1]);
+        EXPECT_GT(plain[0][0], 100);
+        const auto tint = render({.tint = .25f});
+        EXPECT_GT(tint[1][0] - tint[0][0], 10);
+        EXPECT_GT(tint[0][2] - tint[1][2], 10);
+        EXPECT_EQ(tint[0][3], tint[1][3]);
+        const auto dirt = render({.dirt = 1});
+        EXPECT_GT(dirt[1][1] - dirt[0][1], 10);
+        EXPECT_GT(dirt[0][3] - dirt[1][3], 10);
+        const auto edges = render({.edgeWear = 1});
+        EXPECT_GT(edges[0][1] - edges[1][1], 10);
+        EXPECT_GT(edges[1][3] - edges[0][3], 10);
+        EXPECT_EQ(render({.edgeWear = 1}, true), edges);
+        EXPECT_EQ(render({}), plain);
+
+        place({}, {.age = 255});
+        const auto worn = readback();
+        EXPECT_LT(worn[0][3] + 25, plain[0][3]);
+        EXPECT_EQ(worn[1], plain[1]);
+        EXPECT_EQ(readback(true), worn);
+        place({}, {.neglect = 255});
+        const auto dirty = readback();
+        EXPECT_LT(dirty[0][2] + 10, plain[0][2]);
+        place({}, {.burn = 255});
+        const auto burnt = readback();
+        EXPECT_LT(burnt[0][0] + 40, plain[0][0]);
+        EXPECT_GT(burnt[0][3], plain[0][3]);
+        EXPECT_EQ(burnt[1], plain[1]);
+
+        // Leave both the ECS and the immutable draw snapshot untouched.
+        place({}, {.flags = StoryState::decay});
+        ctx_.world_tick = 75;
+        EXPECT_EQ(readback(), plain);
+        ctx_.world_tick += 255 * 5400;
+        const auto elapsed = readback();
+        EXPECT_NE(elapsed[0], plain[0]);
+        EXPECT_EQ(elapsed[1], plain[1]);
+        EXPECT_EQ(readback(), elapsed);
+        ctx_.world_tick = 75;
+        EXPECT_EQ(readback(), plain);
+    }
+    glDeleteTextures(1, &lut);
+}
+
+TEST_F(DiagnosticAttributionGl, StoryCoverageFollowsExposureAndWorldHeight) {
+    using Luminumbra::Props::StoryState;
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 32, 32);
+    glDisable(GL_DITHER);
+    glDisable(GL_BLEND);
+    RenderViewDescription description;
+    description.width = description.height = 32;
+    description.revision = 1;
+    const auto projection = glm::perspectiveRH_ZO(
+        glm::radians(45.0), 1.0, description.far_plane, description.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    input_.authored_view = &view;
+
+    // Isolate exposure from bevels and crevices with a flat, open wear bake.
+    auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "story-panel";
+    mesh->vertices = {{{-1, -1, -5}, {0, 1, 0}, {0, 0}},
+                      {{1, -1, -5}, {0, 1, 0}, {1, 0}},
+                      {{1, 1, -5}, {0, 1, 0}, {1, 1}},
+                      {{-1, 1, -5}, {0, 1, 0}, {0, 1}}};
+    mesh->indices = {0, 1, 2, 0, 2, 3};
+    mesh->wear.assign(4, {0, 0, 255, 128});
+    mesh->bounds = {{-1, -1, -5}, {1, 1, -5}};
+    auto material = std::make_shared<StaticMaterial>();
+    material->identity = "story-paint";
+    material->base_color = {.5, .5, .5, 1};
+    material->roughness = .5;
+    material->metallic = 0;
+    StaticDrawSnapshot source;
+    auto& draw = source.draws.emplace_back();
+    draw.key = {"panel", "face", 0};
+    draw.mesh = mesh;
+    draw.material = material;
+    using Pixel = std::array<unsigned char, 4>;
+    const auto render = [&](StoryState story) {
+        input_.authored_draws = PlaceStaticDraws(
+            source, "panel", kStaticIdentity, 1, PropAppearance{.story = {story, 0}});
+        const auto stats = pass_.execute(ctx_, entities_, input_);
+        EXPECT_EQ(stats.authored_draws, 1u);
+        std::array<std::array<Pixel, 12>, 12> pixels{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass_.gbuffer().fbo_id);
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        glReadPixels(10, 10, 12, 12, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixels;
+    };
+    ctx_.world_tick = 2000000;
+    const auto plain = render({});
+    const auto aged = render({.age = 255});
+    EXPECT_EQ(render({.age = 255}), aged);
+    for (std::size_t y = 0; y < plain.size(); ++y) {
+        for (std::size_t x = 0; x < plain[y].size(); ++x) {
+            EXPECT_EQ(plain[y][x], (Pixel{128, 128, 128, 128}));
+            EXPECT_GT(aged[y][x][1], aged[y][x][2] + 10);
+            EXPECT_GT(aged[y][x][3], plain[y][x][3] + 20);
+        }
+    }
+    SurfaceWeatherFrame shelter;
+    shelter.profiles["matte_dielectric"] = glm::vec4(0);
+    shelter.local.roof = {-1, -6, 1, 1};
+    for (int i = 0; i < 4; ++i) {
+        shelter.local.heights[i] = glm::vec4(4);
+    }
+    ctx_.surface_weather = &shelter;
+    EXPECT_EQ(render({.age = 255}), plain);
+    auto metal = std::make_shared<StaticMaterial>(*material);
+    metal->identity = "story-iron";
+    metal->metallic = 1;
+    shelter.profiles["painted_worn_metal"] = glm::vec4(0);
+    draw.material = metal;
+    const auto rusty = render({.age = 255});
+    EXPECT_GT(rusty[6][6][0], rusty[6][6][1] + 25);
+    EXPECT_GT(rusty[6][6][3], plain[6][6][3]);
+    draw.material = material;
+    ctx_.surface_weather = nullptr;
+    EXPECT_EQ(render({.age = 255}), aged);
+
+    // Row six is 6.47 cm above the placement. Row four is below the waterline.
+    const auto flood = render({.flood_line = 8});
+    EXPECT_EQ(flood[10], plain[10]);
+    EXPECT_LT(flood[6][6][0], flood[4][6][0]);
+    EXPECT_LT(flood[4][6][0], plain[4][6][0]);
+    EXPECT_GT(flood[4][6][3], plain[4][6][3]);
+    const auto cracked = render({.damage = 255});
+    const auto patched = render({.damage = 255, .flags = StoryState::repaired});
+    EXPECT_LT(cracked[6][5][0], plain[6][5][0]);
+    EXPECT_GT(patched[6][5][0], plain[6][5][0]);
+    EXPECT_EQ(cracked[0][0], plain[0][0]);
+    EXPECT_EQ(render({}), plain);
 }
 
 TEST_F(DiagnosticAttributionGl, SuccessfulInstancesRecordDistinctIdentitiesAndResolvedLods) {
@@ -2640,7 +3134,7 @@ TEST(DiagnosticAttribution, GeneratedMeshKeysAreExactBoundedAndSeparateFromAsset
 }
 
 TEST(DiagnosticAttribution, ForwardAttachmentUsesTheSelectedLeaseAndPreservesDeferredStorage) {
-    const auto source = Read(kTargets) + Read(kPass);
+    const auto source = TargetSources() + Read(kPass);
     Contains(source, "forward_targets == &targets");
     const auto attach = Body(source, "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach, "forward ? !state_->captured : state_->forward_captured");
@@ -2670,7 +3164,7 @@ TEST(DiagnosticAttribution, ForwardAttachmentUsesTheSelectedLeaseAndPreservesDef
 }
 
 TEST(DiagnosticAttribution, CurrentWriterAndFeedbackVariantsAreGuardedAndBounded) {
-    const auto source = Read(kTargets);
+    const auto source = TargetSources();
     const auto current = Body(source, "void GBufferDiagnosticCapture::write_current(");
     Before(current, "if (!state_->framebuffer)", "glGetIntegerv(");
     Contains(current, "entry.shader->Id() == static_cast<GLuint>(program)");
@@ -2683,7 +3177,7 @@ TEST(DiagnosticAttribution, CurrentWriterAndFeedbackVariantsAreGuardedAndBounded
     Before(write, "DiagnosticId id{}", "glProgramUniform4uiv(");
     EXPECT_EQ(write.find("throw"), std::string::npos);
     const auto variant = Body(source, "Shader* GBufferDiagnosticCapture::variant(");
-    Contains(variant, "state_->variants.size() == 6");
+    Contains(variant, "state_->variants.size() >= kMaxVariants");
     Contains(variant, "feedback_varyings.size() > 3");
     Contains(variant, "name.size() > 64");
     Contains(variant, "entry.feedback_varyings == feedback_varyings");
@@ -2954,8 +3448,8 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(unsupported, "capture->unsupported(\"authored_static_surface\")");
     Contains(unsupported, "capture->clear_current_identity()");
     EXPECT_EQ(unsupported.find("throw"), std::string::npos);
-    Contains(render, "std::string mesh_key(mesh_prefix)");
-    Contains(render, "mesh_key.reserve(mesh_prefix.size() + 2 * identity.size())");
+    Contains(render, "mesh_key.assign(mesh_prefix)");
+    Contains(render, "mesh_key.reserve(1024)");
     Contains(render, "mesh_key += digits[byte >> 4]");
     Contains(render, "mesh_key += digits[byte & 15]");
     Contains(render, ".generated_mesh = mesh_key");
@@ -2964,10 +3458,19 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     Contains(render, ".lod = 0");
     Contains(render, ".ownership = DiagnosticOwnership::Live");
     EXPECT_LT(render.find("identity.empty()"), render.find("mesh_key.reserve("));
-    EXPECT_LT(render.find("capture->write("), render.find("glDrawElements,"));
-    EXPECT_EQ(Count(render, "glDrawElements,"), 1u);
+    Contains(render, "Rhi::StaticIdentity(write_deferred)");
+    Contains(render, "stats.glass.write_identity");
+    Contains(render, ".shader_variant = \"glass_oit\"");
+    EXPECT_LT(render.find("capture->write("), render.find("Rhi::StaticIdentity(write_deferred)"));
+    Contains(render, "current_device().graphics().draw_static(batch)");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp");
+    const auto submit = Body(adapter, "void submit(");
+    Before(submit, "batch.write_identity(draw)", "glDrawElements,");
+    EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x976bbadca29ae05bull);
+    // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
+    // uniform, story state, baked wear path, and the brushed finish isotropic fallback at UV poles.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x4a22985ed1fadfaaull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
@@ -2994,11 +3497,12 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
     Contains(handoff, "record, c.camera, allocation->index_count(), command)");
     const auto pass = Read(kPass);
     const auto chunks = Body(pass, "void GBufferPass::geometry_pass_chunks(");
-    Contains(chunks, "FarWorldDiagnosticDraw diagnostic_draw(capture)");
+    Contains(chunks, "FarWorldDiagnosticDraw diagnostic_draw(capture, shader)");
+    Before(chunks, "shader->use();", "FarWorldDiagnosticDraw diagnostic_draw(");
     Contains(chunks, "diagnostic_draw.prepare(command)");
     EXPECT_LT(chunks.find("if (!uniforms.Prepare(command))"),
               chunks.find("diagnostic_draw.prepare(command)"));
-    const auto targets = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto targets = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto prepare = Body(targets, "void FarWorldDiagnosticDraw::prepare(");
     Contains(prepare, "prepared_ = capture_ && capture_->deferred_attached()");
     Contains(prepare, "command_ = command");
@@ -3030,18 +3534,18 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
     Contains(write, "command.diagnostic_water_indices == 0");
     Contains(write, "? DiagnosticProvenance::Sdf");
     Contains(write, ": DiagnosticProvenance::Unknown");
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawIndexed(");
     Contains(draw, "success = FarWorldDiagnosticDraw::Write(index_count)");
     EXPECT_LT(draw.find("GBufferDiagnosticCapture::Current()"),
               draw.find("FarWorldDiagnosticDraw::Write("));
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write("), draw.find("glDrawElements,"));
-    EXPECT_LT(draw.find("glDrawElements,"), draw.find("if (saved[i].buffer"));
+    EXPECT_LT(draw.find("glDrawElements,"), draw.find("bindings.Restore();"));
     EXPECT_EQ(Count(draw, "glDrawElements,"), 1u);
 }
 
 TEST(DiagnosticAttribution, LadderBackendFailuresInvalidateCaptureOnEveryReturn) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawIndexed(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -3051,12 +3555,11 @@ TEST(DiagnosticAttribution, LadderBackendFailuresInvalidateCaptureOnEveryReturn)
     Contains(draw, "return diagnostic.submitted");
     EXPECT_LT(draw.find("diagnostic{GBufferDiagnosticCapture::Current()}"),
               draw.find("if (index_count <= 0"));
-    EXPECT_LT(draw.find("glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic))"),
-              draw.find("diagnostic.submitted ="));
+    EXPECT_LT(draw.find("bindings.Restore();"), draw.find("diagnostic.submitted ="));
 }
 
 TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawOwnedTile(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -3086,20 +3589,7 @@ TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
     Contains(draw, "nullptr);");
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
-    // The only error read refuses a tile whose prepare or bindings failed. It counts toward
-    // pass invalidation only after a draw; other draw-time errors belong to the drain.
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
-    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
-    Contains(draw,
-             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
-             "        }\n        return false;\n    }");
-    EXPECT_LT(draw.find("glDrawElements,"), draw.find("draw_since_error_read_ = true;"));
-    EXPECT_LT(draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo)"),
-              draw.find("if (HasError())"));
-    EXPECT_LT(draw.find("if (HasError())"),
-              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
-    EXPECT_LT(draw.find("if (HasError())"), draw.find("glDrawElements,"));
-    EXPECT_EQ(draw.find("success = !HasError();"), std::string::npos);
+    EXPECT_EQ(Count(draw, "HasError()"), 0u);
     EXPECT_LT(draw.find("glDrawElements,"), draw.find("diagnostic.submitted = success"));
 }
 
@@ -3114,7 +3604,7 @@ TEST(DiagnosticAttribution, OwnedLadderAdapterValidatesBeforeBypassingLegacyDraw
 }
 
 TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce) {
-    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto source = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto bind = Body(source, "bool FarVolumeGlDriver::BindLiveOwnership(");
     Contains(bind, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao_)");
     Contains(bind, "glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &binding.buffer)");
@@ -3139,7 +3629,8 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
     EXPECT_LT(unbind.find("glBindVertexArray("), unbind.find("HasError()"));
     Contains(unbind, "drained < kMaxDrainedGlErrors && HasError(); ++drained");
     Contains(unbind, "++drained_errors_");
-    const auto header = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.h");
+    Before(unbind, "++drained_errors_", "capture->abort()");
+    const auto header = Read("src/luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h");
     Contains(header, "std::uint32_t drained_errors_ = 0;");
     Contains(header, "std::uint32_t TakeDrainedErrorCount() noexcept override;");
     const auto take = Body(source, "std::uint32_t FarVolumeGlDriver::TakeDrainedErrorCount(");
@@ -3160,8 +3651,9 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
         Contains(finish, "stats.water_indices = 0");
         Contains(finish, "terrain_coverage_.Clear()");
         Contains(finish, "LUMINUMBRA_CORE_WARN(");
-        EXPECT_LT(submit.find("Visit"), submit.rfind("finish_submission(false)"));
-        EXPECT_LT(submit.rfind("finish_submission(false)"), submit.rfind("return stats"));
+        Before(submit, "Visit", "finish_submission(!context.batch.Finish())");
+        EXPECT_LT(submit.find("finish_submission(!context.batch.Finish())"),
+                  submit.rfind("return stats"));
         Contains(submit, "finish_submission(true)");
     }
 }
@@ -3170,8 +3662,8 @@ TEST(DiagnosticAttribution, ProceduralStaticsRetainResolvedKeysAndFallbackLods) 
     const auto draw = Body(Read(kPass), "void GBufferPass::geometry_pass_static_meshes(");
     Contains(draw, "generated && !identity_path_unrecordable");
     Contains(draw, "? \"procedural/\" + batch.drawPath.substr(10)");
-    Contains(draw, ".mesh_path = unattributed || generated ? std::string_view{}");
-    Contains(draw, ": batch.drawPath,");
+    Contains(WithoutWhitespace(draw),
+             ".mesh_path=unattributed||generated?std::string_view{}:batch.drawPath,");
     Contains(draw, ": DiagnosticProvenance::Mesh");
     Contains(draw, ".generated_mesh = generated_key");
     Contains(draw, "batch.drawPath == LodMeshPath(batch.basePath, level)");
@@ -3229,7 +3721,11 @@ TEST(DiagnosticAttribution, LegacyTerrainAndWaterResolveResidentGenerationsSepar
         EXPECT_EQ(Count(draw, std::string("std::to_string(") + field + ")"), 2u);
     }
     EXPECT_EQ(draw.find("DiagnosticProvenance::Unsupported"), std::string::npos);
-    EXPECT_EQ(Count(draw, "glDrawElements,"), 2u);
+    EXPECT_EQ(Count(draw, "pass.draw("), 2u);
+    const auto adapter = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
+                              "void FarRegionPass::draw(");
+    Before(adapter, "bind_far_region(", "identity(");
+    Before(adapter, "identity(", "AttributedGl::Submit(glDrawElements,");
 }
 
 TEST(DiagnosticAttribution, LadderMetadataWithoutAttachmentDoesNotSubmitOrConsumeIdentities) {
@@ -3469,47 +3965,55 @@ TEST_F(DiagnosticAttributionGl, NestedLadderSubmissionRestoresTheOuterPreparedCo
 TEST(DiagnosticAttribution, PlantBatchWritesItsUploadedIdentityAtTheOriginalSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/passes/PlantProcgenPass.cpp");
     const auto draw = Body(source, "void PlantProcgenPass::execute(");
-    Contains(draw, "if (!m_enabled || !m_has_geometry || m_index_count == 0)");
-    Contains(draw, "if (!m_shader || !m_shader->IsValid() || m_vao == 0)");
-    Contains(draw, "glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(draw, "target.position_texture = static_cast<GLuint>(position_texture)");
-    Contains(draw, "diagnostic_attachment.emplace(target,");
+    Contains(draw, "if (!m_enabled || index_count() == 0)");
+    Contains(draw, "if (!m_shader || !m_shader->IsValid())");
+    const auto setup =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/PlantDraw.cpp"), "PlantDraw::prepare(");
+    Contains(setup, "Gl::Resources::inherited_target(registry, ctx.registry)");
+    Contains(setup, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(setup, "buffer.position_texture = static_cast<GLuint>(position)");
+    Contains(setup, "diagnostic_attachment.emplace(buffer,");
+    Contains(setup, "IndexedRange{count_}");
     Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
     Contains(draw, "if (draw_shader != m_shader.get())");
     Contains(draw, "draw_shader->setMat4(\"projection\", projection)");
     Contains(draw, "m_shader->setMat4(\"projection\", projection)");
-    Contains(draw, "std::to_string(m_signature)");
-    Contains(draw, "std::to_string(m_index_count)");
+    Contains(draw, "std::to_string(signature())");
+    Contains(draw, "std::to_string(index_count())");
     Contains(draw, ".shader_variant = \"plant_procgen\"");
     Contains(draw, ".pass = DiagnosticPass::GBuffer");
     Contains(draw, ".provenance = DiagnosticProvenance::Mesh");
     Contains(draw, ".generated_mesh = mesh_key");
-    EXPECT_LT(draw.find("capture->write("), draw.find("Submit(glDrawElements,"));
-    EXPECT_EQ(Count(draw, "Submit(glDrawElements,"), 1u);
-    EXPECT_EQ(SourceHash(WithoutLaterSubmissionDiagnostics(draw)), 0x17bde0693dc08760ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/plant_procgen.frag"))),
-              0x4a332ea36f4fc1f5ull);
-    Contains(Read("res/shaders/plant_procgen.frag"),
-             "layout (location = 6) out uvec4 gDiagnosticIds;");
+    EXPECT_LT(draw.find("capture->write("), draw.find("draw_scene(*draw)"));
+    EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x64a031196ac79a17ull);
+    const auto fragment = Read("res/shaders/plant_procgen.frag");
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x359792e6b6b2b51bull);
+    Contains(fragment, "layout (location = 6) out uvec4 gDiagnosticIds;");
+    Contains(Body(fragment, "float leafSurface("), "discard;");
+    Before(Body(fragment, "void main()"), "leafSurface(uv)", "gDiagnosticIds = u_diagnosticIds;");
+    Contains(fragment, "const int kLeafMaterial = 201;");
+    Contains(fragment, "const int kBarkMaterial = 202;");
 }
 
 TEST(DiagnosticAttribution, ScentDecalAttributesOnlyContributingFragmentsSeparately) {
     const auto draw = Body(Read("src/luminumbra_client/rendering/passes/GroundDecalPass.cpp"),
                            "void GroundDecalPass::execute(");
-    Contains(draw,
-             "!m_active || !m_shader || !m_shader->IsValid() || m_vao == 0 || m_scent_tex == 0");
-    Contains(draw, "diagnostic_attachment.emplace(static_cast<GLuint>(framebuffer),");
-    Contains(draw, "ctx.gbuffer_position.id");
+    Contains(draw, "!active() || !m_shader || !m_shader->IsValid()");
+    const auto setup =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/DecalDraw.cpp"), "DecalDraw::prepare(");
+    Contains(setup, "diagnostic_attachment.emplace(Gl::Resources::name(registry, target),");
+    Contains(setup, "Gl::Resources::name(registry, inputs.position)");
+    Contains(setup, "ArrayRange{3}");
     Contains(draw, "draw_shader = capture->variant(draw_shader, false)");
     Contains(draw, ".shader_variant = \"scent_decal\"");
     Contains(draw, ".pass = DiagnosticPass::Forward");
     Contains(draw, ".generated_mesh = \"scent-decal/fullscreen-triangle\"");
-    EXPECT_LT(draw.find("capture->write_current("), draw.find("Submit(glDrawArrays,"));
-    EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
-    EXPECT_EQ(SourceHash(WithoutLaterSubmissionDiagnostics(draw)), 0x46646c0093fc3f8aull);
+    EXPECT_LT(draw.find("capture->write_current("), draw.find("draw_scene(*draw)"));
+    EXPECT_EQ(Count(draw, "draw_scene(*draw)"), 1u);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x60310e8c103e3c5cull);
     const auto shader = Read("res/shaders/scent_decal.frag");
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 6)), 0xa4287f15e67f0f16ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 6)), 0xf20076eac3d6845eull);
     EXPECT_EQ(Count(shader, "discard;"), 4u);
     Contains(shader, "layout (location = 6) out uvec4 gDiagnosticIds;");
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds = u_diagnosticIds;"));
@@ -3523,7 +4027,7 @@ TEST(DiagnosticAttribution, ScentDecalAttributesOnlyContributingFragmentsSeparat
 }
 
 TEST(DiagnosticAttribution, ForwardWithoutStorageRetainsEachExactContributorAndRefusesCompletion) {
-    const auto targets = Read(kTargets) + Read(kPass);
+    const auto targets = TargetSources() + Read(kPass);
     const auto attach = Body(targets, "bool GBufferDiagnosticCapture::attach_forward(");
     const auto missing = Body(attach, "if (!state_->forward_targets)");
     Contains(missing, "abort();");
@@ -3572,7 +4076,7 @@ TEST(DiagnosticAttribution, ForwardWithoutStorageRetainsEachExactContributorAndR
 }
 
 TEST(DiagnosticAttribution, LaterAttachmentsPreserveIdsBuffersAndExtentAcrossStages) {
-    const auto attach = Body(Read(kTargets), "bool GBufferDiagnosticCapture::attach_target(");
+    const auto attach = Body(TargetSources(), "bool GBufferDiagnosticCapture::attach_target(");
     Contains(attach,
              "const bool already_captured = forward ? state_->forward_captured : state_->captured");
     Contains(attach, "targets.extent().width != extent.width");
@@ -3593,22 +4097,38 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     const auto source = Read("src/luminumbra_client/rendering/passes/WaterPass.cpp");
     const auto draw = Body(source, "WaterPass::execute(");
     const auto shader = Read("res/shaders/water.frag");
-    ForwardSubmissionContract(draw, shader);
+    ForwardSubmissionContract(draw, shader, true, "graphics().draw_water(");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/WaterDraw.cpp");
+    const auto execute = Body(adapter, "WaterResult Gl::draw_water(");
+    const auto submit = Body(adapter, "WaterDrawStats submit(");
+    const auto attach = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                             "void attach_forward(");
     Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(draw, "for (const auto& item : input.draw_items)");
-    Contains(draw, "glUniformMatrix4fv(model_loc[0], 1, GL_FALSE, &item.model[0][0]);");
+             "Rhi::attach_forward(diagnostic_attachment,*registry,scene.target,");
+    Contains(attach, "glGetNamedFramebufferAttachmentParameteriv(");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attach, "if (attachment_type == GL_TEXTURE)");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(draw, ".attribute = GBufferDiagnosticCapture::Current() ? +attribute : nullptr");
+    Contains(execute, "result.stats = submit(draw.items, model_location, draw.attribute);");
+    Contains(Body(adapter, "WaterVisibilityMask capture_visibility("),
+             "submit(draw.items, model_location, nullptr);");
+    Contains(submit, "for (const auto& item : items)");
+    Before(submit, "glUniformMatrix4fv(model_location", "attribute(item);");
+    Before(submit, "attribute(item);", "AttributedGl::Submit(");
     Contains(draw, "item.model != translated || item.model[3].w != 1.0f");
     Contains(draw, "water_shader_unavailable");
     Contains(draw, "if (!draw_shader || !draw_shader->IsValid())");
-    Contains(Body(draw, "if (!draw_shader || !draw_shader->IsValid())"),
-             "throw std::runtime_error(\"Water diagnostic shader is unavailable\")");
+    const auto unavailable = Body(draw, "if (!draw_shader || !draw_shader->IsValid())");
+    Contains(unavailable, "capture->unsupported(");
+    Before(unavailable, "Rhi::water_shader_unavailable();", "return {};");
+    Before(Body(adapter, "void water_shader_unavailable("), "begin_water();", "end_water();");
+    const auto restore = Body(adapter, "void end_water(");
+    Contains(restore, "glDepthMask(GL_TRUE);");
+    Contains(restore, "glDisable(GL_BLEND);");
+    Contains(restore, "glEnable(GL_CULL_FACE);");
     Contains(draw, "water_submission_transform_unavailable");
-    Contains(draw, "for (int axis = 0; axis < 3; ++axis)");
+    Contains(draw, "for (int axis = 0; axis < 3 && refusal.empty(); ++axis)");
     Contains(draw, "!std::isfinite(coordinate) || std::trunc(coordinate) != coordinate");
     Contains(draw, "coordinate <= -16777216.0 || coordinate >= 16777216.0");
     Contains(draw, "coordinate < std::numeric_limits<std::int32_t>::min()");
@@ -3616,7 +4136,9 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, "water_submission_chunk_unavailable");
     EXPECT_LT(draw.find("water_submission_chunk_unavailable"),
               draw.find("static_cast<std::int32_t>(coordinate)"));
-    EXPECT_EQ(Count(draw, "throw std::runtime_error("), 3u);
+    // Refusals are recorded and the original draw continues; nothing throws past the restore.
+    EXPECT_EQ(Count(draw, "throw "), 0u);
+    Contains(draw, "capture->clear_current_identity();");
     Contains(draw, "\"water/chunk/\" + std::to_string(chunk[0])");
     Contains(draw, "std::to_string(chunk[1])");
     Contains(draw, "std::to_string(chunk[2])");
@@ -3624,56 +4146,80 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".chunk = chunk");
     Contains(draw, ".shader_variant = \"water\"");
     Contains(draw, ".generated_mesh = mesh_key");
-    EXPECT_EQ(Count(draw, "glDrawElements,"), 1u);
+    EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_water_shader")),
-              0xd67c8f18b2ac2e97ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xb05d6487dadc9f3eull);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(Body(source, "void WaterPass::generate_caustics("))),
-              0x8c4337d5736a5069ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x5f062759ca8e0303ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0xc8af396b298fc9acull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x9687a8e5734fd353ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
+              0xca6881c3f24240baull);
 }
 
 TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplacingItsIds) {
     const auto source = Read("src/luminumbra_client/rendering/passes/GlassOitPass.cpp");
-    const auto draw = Body(source, "void GlassOitPass::execute_accum(");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
+    const auto entry = Body(source, "void GlassOitPass::execute_accum(");
+    const auto draw = Body(adapter, "bool Gl::draw_glass(");
     const auto shader = Read("res/shaders/glass_oit.frag");
-    ForwardSubmissionContract(draw, shader);
-    Contains(draw, "m_fbo, m_accum_tex, DiagnosticExtent");
-    Contains(
-        WithoutWhitespace(Body(
-            draw,
-            "if (!m_resolve_shader || !m_resolve_shader->IsValid() || ctx.screen_quad_vao == 0)")),
-        "capture->unsupported(\"glass_resolve_unavailable\",0,DiagnosticOwnership::Live,"
-        "DiagnosticPass::Forward);");
-    EXPECT_LT(draw.find("glClearBufferfv(GL_COLOR, 1"),
-              draw.find("diagnostic_attachment.emplace("));
-    Contains(draw, "for (const GlassPaneItem& pane : *input.glass_items)");
-    Contains(draw, "PassUniformLocations<3> diagnostic_pane_locations;");
-    Before(
-        draw, "PassUniformLocations<3> diagnostic_pane_locations;", "ResolvePassUniformLocations(");
+    Contains(entry, ".diagnostic_source = capture ? m_accum_shader.get() : nullptr");
+    Contains(WithoutWhitespace(Body(entry, "if (capture && !inputs.shared.quad)")),
+             "capture->unsupported(\"glass_resolve_unavailable\",0,DiagnosticOwnership::Live,"
+             "DiagnosticPass::Forward);");
+    Contains(draw, "std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;");
     Contains(WithoutWhitespace(draw),
-             "ResolvePassUniformLocations(draw_shader==m_accum_shader.get()?m_pane_locations:"
-             "diagnostic_pane_locations,*draw_shader,kPaneUniformNames,"
-             "QueryUniformLocation)");
-    Before(draw,
-           "ResolvePassUniformLocations(",
-           "for (const GlassPaneItem& pane : *input.glass_items)");
-    const auto panes = Body(draw, "for (const GlassPaneItem& pane : *input.glass_items)");
+             "diagnostic_attachment.emplace(storage->m_fbo,storage->m_accum_tex,"
+             "DiagnosticExtent{draw.extent.width,draw.extent.height});");
+    Before(draw, "glClearBufferfv(GL_COLOR, 1", "diagnostic_attachment.emplace(");
+    Before(
+        draw, "diagnostic_attachment.emplace(", "capture->variant(draw.diagnostic_source, false)");
+    Before(draw, "capture->variant(", "bind_program(program);");
+    Before(draw, "GlassPaneBindings diagnostic_pane_locations;", "pane_locations(");
+    Contains(
+        WithoutWhitespace(draw),
+        "pane_locations(program==draw.program?draw.bindings:diagnostic_pane_locations,program)");
+    Before(draw, "pane_locations(", "for (const GlassPaneItem& pane : draw.panes)");
+    const auto panes = Body(draw, "for (const GlassPaneItem& pane : draw.panes)");
     EXPECT_EQ(panes.find("setMat4(\"u_model\""), std::string::npos);
     Contains(panes, "glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);");
     Contains(panes, "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);");
     Contains(panes, "glUniform1f(pane_loc[kPaneThickness], pane.thickness);");
+    Before(panes, "capture->write_current({.mesh_path = {},", "AttributedGl::Submit");
+    EXPECT_EQ(Count(draw, "capture->write_current("), 1u);
+    Contains(panes, ".lod = 0");
+    Contains(panes, ".ownership = DiagnosticOwnership::Live");
+    Contains(panes, ".pass = DiagnosticPass::Forward");
+    Contains(panes, ".provenance = DiagnosticProvenance::Mesh");
     Contains(draw, ".shader_variant = \"glass_oit\"");
     Contains(draw, ".generated_mesh = \"glass/unit-pane\"");
     EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
-    Contains(shader, "float alpha = 0.85;"); // Every depth-passing pane contributes.
+    Contains(shader, "uniform float u_opacity = 0.85;");
+    Contains(panes, "glUniform1f(pane_loc[kPaneOpacity], pane.opacity);");
+    Before(shader, "if (alpha <= 0.0) discard;", "outDivergence = glassDivergence(uv);");
+    Before(shader, "outDivergence = glassDivergence(uv);", "gDiagnosticIds =");
     EXPECT_LT(shader.find("outReveal ="), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_accum_shader")),
-              0xb5e17fc4f5186149ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
-    const auto resolve = Body(source, "void GlassOitPass::execute_resolve(");
+    Contains(shader,
+             "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
+             "uniform uvec4 u_diagnosticIds;\n#endif");
+    Contains(shader, "    gDiagnosticIds = u_diagnosticIds;\n#endif");
+    EXPECT_EQ(Count(shader, "gDiagnosticIds ="), 1u);
+    Contains(entry, "PaneCoverageRefusal pane_coverage;");
+    Before(entry, "graphics().draw_glass(", "pane_coverage.disarm();");
+    Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
+    Before(draw, "valid_runtime_glass", "glClearBufferfv(GL_COLOR, 0");
+    Before(draw, "diagnostic_attachment.emplace(", "draw_runtime_glass(");
+    const auto runtime = Body(adapter, "void draw_runtime_glass(");
+    const auto instances = Body(runtime, "for (const auto& model : batch.models)");
+    Before(instances, "capture->write_current(", "AttributedGl::Submit(glDrawElements,");
+    Contains(instances, ".mesh_path = batch.mesh_path");
+    Contains(instances, ".generated_mesh = batch.generated_mesh");
+    Contains(instances, ".lod = batch.lod");
+    Contains(instances, ".pass = DiagnosticPass::Forward");
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x148ae08d7efe0601ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x1c3a913ac348334full);
+    const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
+                         Body(adapter, "bool Gl::resolve_glass(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xb4c44ec97da4bb25ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0x0c5c7f7758de38edull);
 }
 
 namespace {
@@ -3865,12 +4411,11 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         EXPECT_NEAR(top.x, site.crest.x, 0.001f);
         EXPECT_NEAR(top.z, site.crest.z, 0.001f);
         EXPECT_FLOAT_EQ(top.y, world.GetTerrainHeightAt(site.crest.x, site.crest.z));
-        EXPECT_NEAR(glm::length(bottom - site.foot), 0.0f, 0.001f);
-        // A fall landing in a lake or the sea ends at that water surface.
-        EXPECT_NEAR(bottom.y,
-                    std::max(world.GetTerrainHeightAt(site.foot.x, site.foot.z),
-                             world.WaterLevelAt(site.foot.x, site.foot.z)),
-                    0.001f);
+        EXPECT_NEAR(bottom.x, site.foot.x, 0.001f);
+        EXPECT_NEAR(bottom.z, site.foot.z, 0.001f);
+        // Neither end can float at the generated level before a live grid arrives.
+        EXPECT_NEAR(bottom.y, world.GetTerrainHeightAt(site.foot.x, site.foot.z), 0.001f);
+        EXPECT_NEAR(vertex(6).y, bottom.y + 0.10f, 0.001f);
         const auto triangle_normal = glm::cross(vertex(1) - vertex(0), vertex(2) - vertex(0));
         EXPECT_GT(glm::length(triangle_normal), 0.0f);
         EXPECT_GT(glm::dot(triangle_normal, glm::vec3(site.flow_dir.x, 0, site.flow_dir.y)), 0.0f);
@@ -3909,18 +4454,27 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
 
 TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
     const auto source = Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
-    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_tops(world);");
-    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_tops.clear();");
-    const auto update = Body(source, "void WaterfallPass::update_sheet_tops(");
+    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_heights(world);");
+    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_grids.clear();");
+    const auto update = Body(source, "void WaterfallPass::update_sheet_heights(");
     Contains(update, "std::min(std::size_t{16}, m_sheet_sites.size())");
-    Contains(update, "std::abs(top_y - state.y) > 0.05f");
-    Contains(update, "state.grid_present != grid_present");
+    Contains(update, "std::abs(height - previous) > 0.05f");
+    Contains(update, "*grid != cell.has_value()");
     Contains(update, "std::array<std::size_t, 3>{0, 3, 5}");
-    Contains(update, "glBufferSubData(");
-    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_tops"),
+    Contains(update, "std::array<std::size_t, 3>{1, 2, 4}");
+    Contains(update, "foot_y + kPoolLift");
+    Contains(update, "m_geometry.update(index,");
+    const auto adapter = Read("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp");
+    const auto upload = Body(adapter, "void WaterfallGeometry::update(");
+    Contains(upload, "glBufferSubData(");
+    Contains(upload, "(site % kSitesPerPage) * vertices.size_bytes()");
+    Contains(upload, "storage->pages[site / kSitesPerPage]->vbo");
+    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_heights"),
               std::string::npos);
-    const auto draw = Body(source, "void WaterfallPass::execute(");
-    Contains(draw, "const auto uniforms = sheet_uniforms(i);");
+    const auto host = Body(source, "void WaterfallPass::execute(");
+    Contains(host, "const auto uniforms = sheet_uniforms(i);");
+    Contains(host, "m_visible.push_back({i, uniforms});");
+    const auto draw = Body(adapter, "bool Gl::draw_waterfalls(");
     Contains(draw, "glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);");
     EXPECT_EQ(draw.find("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);"), std::string::npos);
     const auto survey = Read("src/luminumbra_client/rendering/SceneSurvey.cpp");
@@ -3931,79 +4485,93 @@ TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
 }
 
 TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNonzeroAlpha) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp"),
+    const auto host = Body(Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp"),
                            "void WaterfallPass::execute(");
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp"),
+                           "bool Gl::draw_waterfalls(");
     const auto shader = Read("res/shaders/waterfall.frag");
     ForwardSubmissionContract(draw, shader);
-    Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(draw, "m_geometry_built && !m_pages.empty() && !m_sheet_sites.empty()");
-    Contains(draw, "m_pages[i / kSitesPerPage].vao");
-    Contains(draw, "\"waterfall/sheet-pool/\" + std::to_string(i)");
+    Before(draw, "color_attachment(target, 0, extent, color)", "diagnostic_attachment.emplace(");
+    Contains(WithoutWhitespace(draw), "diagnostic_attachment.emplace(target,color,");
+    Contains(host, "m_geometry_built && m_geometry.handle() && !m_sheet_sites.empty()");
+    Before(host, "if (live < 0.02f)", "m_visible.push_back({i, uniforms});");
+    Contains(Body(host, "if (live < 0.02f)"), "continue;");
+    Contains(host, ".sheets = m_visible");
+    Before(draw, "if (!draw.sheets.empty())", "diagnostic_attachment.emplace(");
+    Contains(draw, "glBindVertexArray(page->vao)");
+    Contains(draw, "prefix = \"waterfall/sheet-pool/\"");
+    Contains(draw, "std::to_chars(digits, key.data() + key.size() - suffix.size(), i)");
     Contains(draw, ".shader_variant = \"waterfall\"");
     Contains(draw, ".generated_mesh = mesh_key");
     Contains(WithoutWhitespace(draw), "static_cast<GLint>((i%kSitesPerPage)*12),12");
-    EXPECT_LT(draw.find("if (live < 0.02f)"), draw.find("capture->write_current("));
-    Contains(Body(draw, "if (live < 0.02f)"), "continue;");
+    Contains(WithoutWhitespace(draw), "static_cast<GLint>((i%kSitesPerPage)*12)+part*6,6");
     EXPECT_EQ(Count(draw, "glDrawArrays,"), 1u);
+    EXPECT_EQ(Count(draw, "submit_arrays,"), 1u);
     Contains(shader, "#ifdef LUMIN_DIAG_IDS\n    if (alpha <= 0.0) { discard; }");
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_shader")),
-              0x86bf0adb30875df8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x147d36562739dde9ull);
+    Contains(host, "waterfall_shader_unavailable");
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x866041079c84c59eull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x29c4d82af4cc8b4dull);
 }
 
 TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalDraw) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/passes/ParticlePass.cpp"),
+    const auto host = Body(Read("src/luminumbra_client/rendering/passes/ParticlePass.cpp"),
                            "ParticlePass::execute(");
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/ParticleDraw.cpp"),
+                           "bool Gl::draw_particles(");
     const auto shader = Read("res/shaders/magical_particles.frag");
     ForwardSubmissionContract(draw, shader);
-    Contains(draw, "m_frame_instance_count == 0 || m_vao == 0");
-    Contains(draw, "if (!ctx.lit_scene.id)");
-    EXPECT_LT(draw.find("if (!ctx.lit_scene.id)"), draw.find("diagnostic_attachment.emplace("));
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(WithoutWhitespace(host), "m_frame_instance_count==0||!m_buffers.handle()");
+    Before(host, "if (!ctx.lit_scene.id)", "graphics().draw_particles(draw)");
+    Before(draw, "color_attachment(target, 0, extent, color)", "diagnostic_attachment.emplace(");
+    Contains(draw, "diagnostic_attachment.emplace(target, color,");
+    const auto attachment = Body(Read("src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp"),
+                                 "bool Gl::color_attachment(");
+    Contains(attachment, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attachment, "kind == GL_TEXTURE ? name : 0");
+    Contains(attachment, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
     Contains(draw, ".shader_variant = \"magical_particles\"");
     Contains(draw, ".generated_mesh = \"particles/instanced-billboards\"");
-    Contains(draw,
-             "glBindVertexBuffer(0, m_instance_vbo[m_ring_cursor], 0, sizeof(InstanceRecord))");
+    Contains(draw, "glBindVertexBuffer(0, storage->buffers[draw.ring], 0, sizeof(InstanceRecord))");
     Contains(WithoutWhitespace(draw),
-             "AttributedGl::Submit(glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,"
-             "static_cast<GLsizei>(m_frame_instance_count))");
+             "AttributedGl::Submit(glDrawArraysInstanced,"
+             "geometry_points?GLenum{GL_POINTS}:GLenum{GL_TRIANGLE_STRIP},0,"
+             "geometry_points?1:4,static_cast<GLsizei>(draw.count))");
     EXPECT_EQ(Count(draw, "glDrawArraysInstanced,"), 1u);
     Contains(shader, "if (shape <= 0.0)");
     Contains(shader, "if (finalColor.a < 0.01)");
     EXPECT_EQ(Count(shader, "discard;"), 2u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_LT(shader.find("FragColor = finalColor;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_shader")),
-              0x6c6757860b0ac3e6ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xa054f82b3bb88a66ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x797a6e3660f30f08ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 2)), 0x9106d730f3662efaull);
 }
 
 TEST(DiagnosticAttribution, WeatherOverlayAttributesItsOriginalOpaqueCompositeDraw) {
     const auto draw = Body(Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp"),
                            "const glm::mat4& projection)");
     const auto shader = Read("res/shaders/weather_system.frag");
-    ForwardSubmissionContract(draw, shader);
-    Contains(draw, "glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
-    Contains(draw, "if (attachment_type == GL_TEXTURE)");
-    Contains(draw, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
-    Contains(WithoutWhitespace(draw),
-             "diagnostic_attachment.emplace(ctx.lit_scene.id,static_cast<GLuint>(color_texture),");
+    ForwardSubmissionContract(draw, shader, true);
+    const auto attach = Body(Read("src/luminumbra_client/rendering/rhi/gl/DrawResources.cpp"),
+                             "void attach_forward(");
+    Contains(attach, "glGetNamedFramebufferAttachmentParameteriv(framebuffer,");
+    Contains(Body(attach, "if (!framebuffer || !glIsFramebuffer(framebuffer))"),
+             "diagnostic_attachment.emplace(0u, 0u,");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+    Contains(attach, "if (attachment_type == GL_TEXTURE)");
+    Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+    Contains(WithoutWhitespace(attach),
+             "diagnostic_attachment.emplace(framebuffer,static_cast<GLuint>(color_texture),");
     Contains(draw, ".shader_variant = \"weather_overlay\"");
     Contains(draw, ".generated_mesh = \"weather-overlay/fullscreen-quad\"");
-    EXPECT_LT(draw.find("if (!m_weather_shader"), draw.find("diagnostic_attachment.emplace("));
-    EXPECT_LT(draw.find("if (!ctx.lit_scene.id"), draw.find("diagnostic_attachment.emplace("));
-    EXPECT_EQ(Count(draw, "glDrawArrays,"), 1u);
+    EXPECT_LT(draw.find("if (!m_weather_shader"), draw.find("Rhi::attach_forward("));
+    EXPECT_LT(draw.find("if (!registry.valid(scene.target)"), draw.find("Rhi::attach_forward("));
+    EXPECT_EQ(Count(draw, "graphics().draw_fullscreen("), 1u);
+    const auto submit =
+        Body(Read("src/luminumbra_client/rendering/rhi/gl/GraphicsDevice.cpp"), "void submit(");
+    EXPECT_EQ(Count(submit, "glDrawArrays,"), 1u);
+    EXPECT_LT(submit.find("draw.write(program)"), submit.find("glDrawArrays,"));
     EXPECT_EQ(draw.find("weather_overlay_contributor_uninstrumented"), std::string::npos);
     using namespace Luminumbra::Rendering;
     DiagnosticDrawTable table;
@@ -4040,14 +4608,13 @@ TEST(DiagnosticAttribution, WeatherOverlayCaptureOffBytesAndCaptureProgramRestor
     const auto source = Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
     const auto draw = Body(source, "const glm::mat4& projection)");
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_weather_shader")),
-              0x522af1534eb516d0ull);
+              0xc06804815adcd561ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/weather_system.frag"), 3)),
-              0xf5c096c426706274ull);
+              0x387d1011e7d575c7ull);
     Contains(draw, "WeatherProgramRestore diagnostic_program;");
     Contains(draw, "diagnostic_program.shader = m_weather_shader.get();");
     const auto restore = Body(source, "~WeatherProgramRestore()");
-    Contains(restore,
-             "if (shader) {\n            AttributedGl::UseProgram(glUseProgram, shader->Id());");
+    Contains(restore, "if (shader) {\n            shader->use();");
     // Attachment destruction precedes restoring the production program, also on unwind.
     EXPECT_LT(draw.find("WeatherProgramRestore diagnostic_program;"),
               draw.find("std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;"));
@@ -4163,8 +4730,8 @@ TEST(DiagnosticAttribution, DetachedForwardFallbackChecksLabelAndIdentityBoundsW
     }
 }
 
-TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithOneErrorReadAndNoQueries) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithoutQueries) {
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawOwnedPooledTile(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -4180,22 +4747,19 @@ TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithOneErrorReadAndNo
     Before(packed,
            "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,5,",
            "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,");
-    Before(packed, "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,", "if(HasError())");
-    EXPECT_LT(draw.find("if (HasError())"),
-              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
+    Before(
+        packed, "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,", "FarWorldDiagnosticDraw::Write(");
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
               draw.find("glDrawElementsBaseVertex,"));
-    EXPECT_LT(draw.find("if (HasError())"), draw.find("glDrawElementsBaseVertex,"));
-    EXPECT_EQ(draw.find("success = !HasError();"), std::string::npos);
     EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("diagnostic.submitted = success"));
     EXPECT_EQ(Count(draw, "glDrawElementsBaseVertex,"), 1u);
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    EXPECT_EQ(Count(draw, "HasError()"), 0u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
 }
 
 TEST(DiagnosticAttribution, LegacyPooledDrawRestoresStateBeforeCompletingCapture) {
-    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+    const auto draw = Body(Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"),
                            "bool FarVolumeGlDriver::DrawPooledTile(");
     Contains(draw, "~DiagnosticDrawResult()");
     Contains(draw, "!submitted && capture && capture->deferred_attached()");
@@ -4207,9 +4771,8 @@ TEST(DiagnosticAttribution, LegacyPooledDrawRestoresStateBeforeCompletingCapture
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
               draw.find("glDrawElementsBaseVertex,"));
     EXPECT_EQ(Count(draw, "glDrawElementsBaseVertex,"), 1u);
-    EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("if (saved[i].buffer"));
-    EXPECT_LT(draw.find("glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic))"),
-              draw.find("diagnostic.submitted ="));
+    EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("bindings.Restore();"));
+    EXPECT_LT(draw.find("bindings.Restore();"), draw.find("diagnostic.submitted ="));
     EXPECT_LT(draw.find("glBindVertexArray(static_cast<GLuint>(saved_vao))"),
               draw.find("diagnostic.submitted ="));
 }
@@ -4227,8 +4790,8 @@ TEST(DiagnosticAttribution, PooledAdapterRoutesBeforeLegacyErrorReads) {
     EXPECT_LT(draw.find("driver.DrawPooledTile("), draw.find("if (driver.HasError())"));
 }
 
-TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueries) {
-    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+TEST(DiagnosticAttribution, RecordDrawUsesAttributionWithoutQueries) {
+    const auto source = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(");
     Contains(draw, "GBufferDiagnosticCapture::Current()");
     Contains(draw, "!ownership_bound_ || !record_pass_bound_");
@@ -4237,21 +4800,16 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
     Contains(draw, "GLsizei{1}");
     Contains(draw, "static_cast<GLuint>(record_index)");
     Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
-    Before(draw, "if (HasError())", "AttributedGl::Submit(");
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
-    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
-    Contains(draw,
-             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
-             "        }\n        return false;\n    }");
-    Before(draw, "static_cast<GLuint>(record_index));", "draw_since_error_read_ = true;");
-    Before(draw, "draw_since_error_read_ = true;", "return true;");
+    EXPECT_EQ(Count(draw, "HasError()"), 0u);
     EXPECT_EQ(Count(draw, "glDrawElementsInstancedBaseVertexBaseInstance,"), 1u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glBind"), std::string::npos);
     const auto create = Body(source, "void FarVolumeGlDriver::CreateFarDrawRecords(");
     for (const auto* entry : {"!glDrawElementsInstancedBaseVertexBaseInstance",
-                              "!glVertexAttribIPointer",
-                              "!glVertexAttribDivisor",
+                              "!glVertexArrayBindingDivisor",
+                              "!glMultiDrawElementsIndirect",
+                              "GLAD_GL_VERSION_4_3",
+                              "GL_ARB_multi_draw_indirect",
                               "!glBindBufferBase"}) {
         Contains(create, entry);
     }
@@ -4264,7 +4822,7 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
 }
 
 TEST(DiagnosticAttribution, FarMultiDrawUsesOneAttributedSubmissionAndOneErrorRead) {
-    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto source = Read("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp");
     const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedFarDrawRecords(");
     Contains(draw, "!ownership_bound_ || !record_pass_bound_");
     Contains(draw, "draw_since_error_read_");
@@ -4282,4 +4840,325 @@ TEST(DiagnosticAttribution, FarMultiDrawUsesOneAttributedSubmissionAndOneErrorRe
     Contains(begin, "GBufferDiagnosticCapture::Current()");
     const auto bind = Body(source, "bool FarVolumeGlDriver::BindFarDrawRecordPass(");
     Contains(bind, "GL_DRAW_INDIRECT_BUFFER_BINDING");
+}
+
+namespace {
+// Forward producers draw into the deferred attachment's framebuffer in these tests: the
+// capture needs a prior deferred plane, then leases the same color texture for contributors.
+class ForwardRefusalGl : public DiagnosticAttributionGl {
+protected:
+    void SetUp() override {
+        DiagnosticAttributionGl::SetUp();
+        glGenRenderbuffers(1, &depth_);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 32, 32);
+        glCreateVertexArrays(1, &pane_vao_);
+        glGenVertexArrays(1, &quad_vao_);
+        ctx_.lit_scene = FboHandle{pass_.gbuffer().fbo_id, true};
+        ctx_.lit_scene_depth = RenderbufferHandle{depth_};
+        ctx_.screen_quad_vao = quad_vao_;
+        ctx_.sun.direction = glm::normalize(glm::vec3(0, -1, -1));
+        ctx_.sun.color = glm::vec3(1);
+        ctx_.sun.intensity = 1;
+    }
+    void TearDown() override {
+        glDeleteVertexArrays(1, &pane_vao_);
+        glDeleteVertexArrays(1, &quad_vao_);
+        glDeleteRenderbuffers(1, &depth_);
+        DiagnosticAttributionGl::TearDown();
+    }
+    std::unique_ptr<GBufferDiagnosticCapture> BeginCapture() {
+        table_.clear();
+        auto capture = std::make_unique<GBufferDiagnosticCapture>(targets_, table_, &forward_);
+        EXPECT_TRUE(capture->attach(pass_.gbuffer(), {32, 32}));
+        capture->detach();
+        return capture;
+    }
+    // A unit-area water quad: positions at attribute 0, constant up normal.
+    GLuint MakeWaterVao() {
+        constexpr std::array<float, 12> vertices{-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1};
+        constexpr std::array<unsigned int, 6> indices{0, 1, 2, 0, 2, 3};
+        GLuint vao = 0;
+        glGenVertexArrays(1, &vao);
+        glGenBuffers(2, buffers_.data());
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, buffers_[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glVertexAttrib3f(1, 0, 1, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers_[1]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STATIC_DRAW);
+        glBindVertexArray(0);
+        return vao;
+    }
+    void ReleaseWaterVao(GLuint vao) {
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(2, buffers_.data());
+    }
+    void BindTarget() const {
+        glBindFramebuffer(GL_FRAMEBUFFER, pass_.gbuffer().fbo_id);
+        glViewport(0, 0, 32, 32);
+    }
+    DiagnosticTargets forward_;
+    GLuint depth_ = 0;
+    GLuint pane_vao_ = 0;
+    GLuint quad_vao_ = 0;
+    std::array<GLuint, 2> buffers_{};
+};
+
+// The diagnostic program the water draw left bound; its identity uniform is the last write.
+DiagnosticId BoundIdentity() {
+    GLint program = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    DiagnosticId identity{9, 9, 9, 9};
+    const auto location = glGetUniformLocation(static_cast<GLuint>(program), "u_diagnosticIds");
+    EXPECT_GE(location, 0);
+    if (location >= 0) {
+        glGetUniformuiv(static_cast<GLuint>(program), location, identity.data());
+    }
+    return identity;
+}
+} // namespace
+
+TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOriginalDraw) {
+    WaterPass water;
+    water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
+    ASSERT_TRUE(water.shader()->IsValid());
+    const GLuint vao = MakeWaterVao();
+    const glm::mat4 exact(1.0f);
+    struct Refusal {
+        const char* reason;
+        glm::mat4 model;
+    };
+    glm::mat4 scaled = exact;
+    scaled[0][0] = 2.0f;
+    glm::mat4 fractional = exact;
+    fractional[3][0] = 1.5f;
+    glm::mat4 distant = exact;
+    distant[3][1] = 3.0e9f;
+    const std::array<Refusal, 3> refusals{{{"water_submission_transform_unavailable", scaled},
+                                           {"water_submission_chunk_unavailable", fractional},
+                                           {"water_submission_chunk_unavailable", distant}}};
+    for (const auto& refusal : refusals) {
+        SCOPED_TRACE(refusal.reason);
+        auto capture = BeginCapture();
+        WaterPassInput input;
+        // The accepted item leaves a nonzero identity behind for the refused one to inherit.
+        input.draw_items.push_back({exact, vao, 6});
+        input.draw_items.push_back({refusal.model, vao, 6});
+        SetEntryState(true);
+        BindTarget();
+        WaterDrawStats stats;
+        EXPECT_NO_THROW(stats = water.execute(ctx_, input, camera_));
+        // The refusal never skips the original draw nor the restore at the end of the pass.
+        EXPECT_EQ(stats.water_draws, 2u);
+        EXPECT_EQ(stats.water_indices, 12u);
+        EXPECT_EQ(BoundIdentity(), DiagnosticId{});
+        EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
+        EXPECT_EQ(glIsEnabled(GL_BLEND), GL_FALSE);
+        GLboolean depth_mask = GL_FALSE;
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+        EXPECT_EQ(depth_mask, GL_TRUE);
+        EXPECT_FALSE(capture->complete());
+        EXPECT_FALSE(table_.complete_coverage());
+        Contains(table_.json(), refusal.reason);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        capture.reset();
+        EXPECT_TRUE(targets_.reset());
+    }
+    // An exact chunk translation is not refused and leaves a real identity for its draw.
+    auto capture = BeginCapture();
+    WaterPassInput input;
+    input.draw_items.push_back({exact, vao, 6});
+    BindTarget();
+    EXPECT_EQ(water.execute(ctx_, input, camera_).water_draws, 1u);
+    EXPECT_NE(BoundIdentity(), DiagnosticId{});
+    EXPECT_TRUE(capture->complete());
+    EXPECT_TRUE(table_.complete_coverage());
+    capture.reset();
+    ReleaseWaterVao(vao);
+}
+
+TEST_F(ForwardRefusalGl, WaterMissingProgramRefusesWithoutThrowingOrLeavingBlendState) {
+    WaterPass water;
+    water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
+    water.reset_shader();
+    ASSERT_FALSE(water.shader());
+    const GLuint vao = MakeWaterVao();
+    WaterPassInput input;
+    input.draw_items.push_back({glm::mat4(1.0f), vao, 6});
+    auto capture = BeginCapture();
+    SetEntryState(true);
+    BindTarget();
+    WaterDrawStats stats;
+    EXPECT_NO_THROW(stats = water.execute(ctx_, input, camera_));
+    EXPECT_EQ(stats.water_draws, 0u);
+    EXPECT_FALSE(capture->complete());
+    Contains(table_.json(), "water_shader_unavailable");
+    // The pass restores the state it changed before refusing, as every other exit does.
+    EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
+    EXPECT_EQ(glIsEnabled(GL_BLEND), GL_FALSE);
+    GLboolean depth_mask = GL_FALSE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+    EXPECT_EQ(depth_mask, GL_TRUE);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    capture.reset();
+    ReleaseWaterVao(vao);
+}
+
+TEST_F(ForwardRefusalGl, GlassUnavailableAccumulationRefusesSubmittedPanes) {
+    ctx_.opaque_scene = TextureHandle{pass_.gbuffer().position_texture};
+    const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
+    const std::vector<GlassPaneItem> panes(1);
+    const std::vector<GlassPaneItem> none;
+    GLuint depth_reveal = 0;
+    glGenTextures(1, &depth_reveal);
+    glBindTexture(GL_TEXTURE_2D, depth_reveal);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 32, 32);
+    // A renderbuffer with no storage has zero size, so attaching it as the shared depth leaves the
+    // OIT framebuffer incomplete on every driver.
+    GLuint empty_depth = 0;
+    glGenRenderbuffers(1, &empty_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, empty_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    const RenderbufferHandle shared_depth = ctx_.lit_scene_depth;
+    enum class Case {
+        MissingProgram,
+        IncompleteTarget,
+        MismatchedBorrow,
+        Control,
+        NoPanes
+    };
+    for (const auto which : {Case::MissingProgram,
+                             Case::IncompleteTarget,
+                             Case::MismatchedBorrow,
+                             Case::Control,
+                             Case::NoPanes}) {
+        SCOPED_TRACE(static_cast<int>(which));
+        GlassOitPass glass;
+        GlassOitPassInput input{
+            .glass_items = which == Case::NoPanes ? &none : &panes,
+            .glass_vao = pane_vao_,
+            .root_path = which == Case::MissingProgram ? root / "missing-glass-root" : root};
+        if (which == Case::IncompleteTarget) {
+            ctx_.lit_scene_depth = RenderbufferHandle{empty_depth};
+        }
+        if (which == Case::MismatchedBorrow) {
+            // A borrowed reveal texture of the wrong format and size is refused, and the pass falls
+            // back to its own target instead of attaching it.
+            glass.set_borrowed_reveal_target(depth_reveal);
+        }
+        auto capture = BeginCapture();
+        SetEntryState(true);
+        EXPECT_NO_THROW(glass.execute_accum(ctx_, input));
+        ctx_.lit_scene_depth = shared_depth;
+        const bool refused = which == Case::MissingProgram || which == Case::IncompleteTarget;
+        EXPECT_EQ(glass.has_targets(), which == Case::Control || which == Case::MismatchedBorrow);
+        EXPECT_EQ(capture->complete(), !refused);
+        EXPECT_EQ(table_.complete_coverage(), !refused);
+        EXPECT_EQ(table_.json().find("glass_accumulation_unavailable") != std::string::npos,
+                  refused);
+        if (which == Case::Control) {
+            EXPECT_EQ(table_.json().find("glass_resolve_unavailable"), std::string::npos);
+            const auto document = nlohmann::json::parse(table_.json());
+            EXPECT_EQ(document.at("draws").size(), 1u);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        capture.reset();
+        EXPECT_TRUE(targets_.reset());
+        glass.destroy();
+    }
+    // Without a capture the same refusal paths stay silent.
+    GlassOitPass glass;
+    const GlassOitPassInput input{
+        .glass_items = &panes, .glass_vao = pane_vao_, .root_path = root / "missing-glass-root"};
+    EXPECT_NO_THROW(glass.execute_accum(ctx_, input));
+    EXPECT_EQ(table_.json().find("glass_accumulation_unavailable"), std::string::npos);
+    glDeleteTextures(1, &depth_reveal);
+    glDeleteRenderbuffers(1, &empty_depth);
+}
+
+TEST_F(DiagnosticAttributionGl, CombinedProducerSetFitsTheVariantBudgetWithoutFallback) {
+    const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
+    struct Producer {
+        const char* vertex;
+        const char* fragment;
+        bool geometry; // the deferred programs that also split on the distance ladder
+        bool zero_ids;
+    };
+    // One entry per capture->variant call site, with the arguments that site passes.
+    const std::array<Producer, 12> producers{{
+        {"g_buffer.vert", "g_buffer.frag", true, false},
+        {"instanced_mesh.vert", "g_buffer.frag", true, false},
+        {"skinned_mesh.vert", "g_buffer.frag", true, false},
+        {"tree_impostor.vert", "tree_impostor.frag", false, true},
+        {"static_asset.vert", "static_asset.frag", false, false},
+        {"plant_procgen.vert", "plant_procgen.frag", false, false},
+        {"fullscreen_tri.vert", "scent_decal.frag", false, false},
+        {"ssao.vert", "weather_system.frag", false, false},
+        {"magical_particles.vert", "magical_particles.frag", false, false},
+        {"glass_oit.vert", "glass_oit.frag", false, false},
+        {"basic.vert", "waterfall.frag", false, false},
+        {"water.vert", "water.frag", false, false},
+    }};
+    // A thirteenth producer must grow this table and, if needed, the bounded budget.
+    std::size_t call_sites = 0;
+    for (const auto* file : {"GBufferPass",
+                             "StaticDrawPass",
+                             "PlantProcgenPass",
+                             "GroundDecalPass",
+                             "SkyboxPass",
+                             "ParticlePass",
+                             "GlassOitPass",
+                             "WaterfallPass",
+                             "WaterPass"}) {
+        call_sites +=
+            Count(Read("src/luminumbra_client/rendering/passes/" + std::string(file) + ".cpp"),
+                  "capture->variant(");
+    }
+    for (const auto* file : {"GlassDraw", "ParticleDraw", "WaterfallDraw"}) {
+        call_sites +=
+            Count(Read("src/luminumbra_client/rendering/rhi/gl/" + std::string(file) + ".cpp"),
+                  "capture->variant(");
+    }
+    EXPECT_EQ(call_sites, producers.size());
+    EXPECT_LE(producers.size(), GBufferDiagnosticCapture::kMaxVariants);
+    for (const bool ladder : {false, true}) {
+        SCOPED_TRACE(ladder);
+        table_.clear();
+        DiagnosticTargets forward;
+        GBufferDiagnosticCapture capture(targets_, table_, &forward);
+        ASSERT_TRUE(capture.attach(pass_.gbuffer(), {32, 32}));
+        std::vector<std::unique_ptr<Shader>> bases;
+        std::vector<Shader*> programs;
+        for (const auto& producer : producers) {
+            bases.push_back(std::make_unique<Shader>(
+                (root / "res/shaders" / producer.vertex).string().c_str(),
+                (root / "res/shaders" / producer.fragment).string().c_str()));
+            ASSERT_TRUE(bases.back()->IsValid()) << producer.vertex;
+            auto* program = capture.variant(
+                bases.back().get(), ladder && producer.geometry, {}, producer.zero_ids);
+            ASSERT_NE(program, bases.back().get()) << producer.vertex;
+            ASSERT_TRUE(program->IsValid()) << producer.vertex;
+            programs.push_back(program);
+        }
+        EXPECT_FALSE(capture.refused());
+        std::sort(programs.begin(), programs.end());
+        EXPECT_EQ(std::unique(programs.begin(), programs.end()), programs.end());
+        // Repeated requests are cache hits, and the program count stays within the bound.
+        for (std::size_t index = 0; index < producers.size(); ++index) {
+            const auto& producer = producers[index];
+            auto* again = capture.variant(
+                bases[index].get(), ladder && producer.geometry, {}, producer.zero_ids);
+            EXPECT_NE(again, bases[index].get()) << producer.vertex;
+            EXPECT_TRUE(std::binary_search(programs.begin(), programs.end(), again));
+        }
+        EXPECT_FALSE(capture.refused());
+        capture.detach();
+        EXPECT_TRUE(capture.complete());
+        EXPECT_TRUE(table_.complete_coverage());
+        EXPECT_EQ(table_.json().find("diagnostic_shader_variant_limit"), std::string::npos);
+        EXPECT_TRUE(targets_.reset());
+    }
 }

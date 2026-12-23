@@ -1,7 +1,6 @@
 #include "ServerWorldRunner.h"
 
-#include <array>
-
+#include "RegionalHashes.h"
 #include "ServerStreamingBudget.h"
 
 #include <algorithm>
@@ -12,12 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/ai/EcologyHash.h"
+#include "luminumbra_common/body/BipedMotion.h"
 #include "luminumbra_common/components/AlarmComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
@@ -34,6 +36,8 @@
 #include "luminumbra_common/core/SystemConfig.h" // sim.water_high_res (host==peer)
 #include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
+#include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/ReplicationAdmission.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/replay/ReplayStream.h"
@@ -46,8 +50,21 @@
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 
 namespace Luminumbra::Server {
+namespace body = ::luminumbra::body;
 
 namespace {
+
+// The ecology bridge consumes BodyWishSource components automatically.
+// GOAP-only actors seal their own wishes before the session step.
+struct InstinctBodyInput {
+    luminumbra::ai::BodyWishSource source;
+};
+
+// The interest table reserves zero for no parent. Network ids name only
+// projections and never route a command.
+constexpr std::uint64_t InterestKey(std::uint32_t id) {
+    return std::uint64_t{id} + 1;
+}
 
 // water-smoke: deterministic wet anchor — the nearest point to spawn where the PURE
 // worldgen samplers say standing water exists (WaterLevelAt > terrain): sea or a lake
@@ -77,8 +94,8 @@ Vec3 FindWetAnchor(const Systems::SHIELD_WorldSystem& world, const Vec3& spawn) 
     return Vec3(spawn.x, world.GetTerrainHeightAt(spawn.x, spawn.z) + 2.0f, spawn.z);
 }
 
-// gate-populated-world-replay: spawn the deterministic KINEMATIC creature
-// roster into `registry`. This mirrors the gtest ecology_pipeline_test Populate
+// Spawn the deterministic kinematic creature roster in the session registry.
+// This mirrors the gtest ecology_pipeline_test Populate
 // fixture (2 predators + 6 prey, with genomes/alarm/mortal/decay/migratory/
 // territory) component-for-component and value-for-value, with the ONLY
 // difference being positions offset from the spawn anchor's XZ (so they sit in
@@ -86,8 +103,9 @@ Vec3 FindWetAnchor(const Systems::SHIELD_WorldSystem& world, const Vec3& spawn) 
 // -- so the brain integrates X/Z directly (terrain-independent) and the roster is
 // a pure function of (seed, preset) via the anchor. Y is set to the anchor's Y but
 // is sim-irrelevant on the kinematic lane.
-void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
+bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool persistent) {
     namespace Comp = ::Luminumbra::Components;
+    auto& r = session.GetRegistry();
     const float ox = anchor.x;
     const float oz = anchor.z;
     const float oy = anchor.y;
@@ -103,6 +121,7 @@ void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
         cr.species_id = Comp::CreatureSpeciesId16("ridgeback_stalker");
         r.emplace<Comp::PackHunterComponent>(e);
         r.emplace<Comp::MortalComponent>(e).lifespan_ticks = 5000u;
+        return !persistent || session.AdmitCreature(e);
     };
     int idx = 0;
     auto prey = [&](float x, float z) {
@@ -132,11 +151,15 @@ void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
         auto& sn = r.emplace<Comp::SensableComponent>(e);
         sn.scent_channel = 0;
         sn.scent_deposit = 0.5f;
+        return !persistent || session.AdmitCreature(e);
     };
-    pred(-6.0f, 9.0f);
-    pred(6.0f, 9.0f);
-    for (int i = 0; i < 6; ++i)
-        prey(-7.0f + static_cast<float>(i) * 2.4f, -2.0f);
+    if (!pred(-6.0f, 9.0f) || !pred(6.0f, 9.0f))
+        return false;
+    for (int i = 0; i < 6; ++i) {
+        if (!prey(-7.0f + static_cast<float>(i) * 2.4f, -2.0f))
+            return false;
+    }
+    return true;
 }
 
 //  spawn a deterministic PLANT roster so the headless smoke exercises the plant
@@ -175,6 +198,9 @@ bool HorizontalChunkHorizonCovers(const Vec3& center, const Vec3& candidate, int
 }
 
 world::AuthorityBootDescriptor DescribeWorkload(const ServerWorldRunnerConfig& config) {
+    if (config.body_plan) {
+        throw std::invalid_argument("Transient body hosts cannot record legacy replay");
+    }
     if (config.regional_cadence_workload) {
         throw std::invalid_argument("Regional smoke workload cannot be recorded in replay");
     }
@@ -190,6 +216,24 @@ world::AuthorityBootDescriptor DescribeWorkload(const ServerWorldRunnerConfig& c
     boot.moving_anchor = config.moving_anchor;
     boot.water_smoke = config.water_smoke;
     return boot;
+}
+
+// A body-step participant owns its avatar's motion: read the settled position and
+// velocity from the body, never from the frozen character. Empty roster: no-op.
+void SyncBodyParticipants(const world::GameSession& session,
+                          std::vector<World::PlayerAvatar>& avatars) {
+    if (!session.BodyParticipationActive()) {
+        return;
+    }
+    for (const auto& participant : session.BodyParticipants()) {
+        if (participant.slot >= avatars.size()) {
+            continue;
+        }
+        if (const auto motion = session.BodyParticipantMotion(participant.key)) {
+            avatars[participant.slot].position = motion->position;
+            avatars[participant.slot].velocity = motion->velocity;
+        }
+    }
 }
 
 } // namespace
@@ -259,13 +303,20 @@ bool ServerWorldRunner::Boot() {
     if (m_booted) {
         return true;
     }
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+    const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
+    if (save_root.empty()) {
+        m_bootError = "No absolute user data directory for server worlds.";
+        LUMINUMBRA_CORE_ERROR("{}", m_bootError);
+        return false;
+    }
+#endif
 
     // optional worker-count override (LUMINUMBRA_JOB_WORKERS). The
     // streamed-chunk world_hash is INVARIANT to worker count (hashes are computed
     // after a full streaming quiesce), so this is a pure scheduling knob: the
-    // replay gates set it to 1 to minimize the headless server's known
-    // intermittent shutdown/streaming race (documented in ) without
-    // touching the hash. Unset => one worker per hardware thread (production).
+    // replay gates set it to 1 to keep their runs serial without touching the
+    // hash. Unset => one worker per hardware thread (production).
     if (const auto workers = Core::ReadEnvironment("LUMINUMBRA_JOB_WORKERS")) {
         m_jobSystem.startup(static_cast<std::size_t>(std::strtoul(workers->c_str(), nullptr, 10)));
     } else {
@@ -279,6 +330,23 @@ bool ServerWorldRunner::Boot() {
         m_jobSystem.shutdown();
         return false;
     }
+    // Every refusal from here on releases the partially built session before the
+    // worker pool, so a refused runner never exposes a half-built session or keeps
+    // workers alive; only a completed boot disarms it.
+    struct BootRollback {
+        ServerWorldRunner& runner;
+        bool armed = true;
+        ~BootRollback() {
+            if (armed) {
+                if (runner.m_config.body_plan) {
+                    runner.m_avatars.clear();
+                    runner.m_spawnedAvatarCount = 0;
+                }
+                runner.m_session.reset();
+                runner.m_jobSystem.shutdown();
+            }
+        }
+    } boot_rollback{*this};
     m_session = std::make_unique<world::GameSession>(m_continuationOptions);
     if (m_continuationOptions.owner_continuation) {
         m_session->ConfigureOwnerContinuation(m_avatars,
@@ -289,6 +357,9 @@ bool ServerWorldRunner::Boot() {
     m_session->SetSimBudgetTelemetryEnabled(m_config.sim_budget);
     m_session->SetJobSystem(&m_jobSystem);
     m_session->SetRootPath(m_config.root_path);
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+    m_session->SetSaveRootPath(save_root);
+#endif
     if (m_config.region_scheduler)
         m_session->SetRegionSchedulerConfig(*m_config.region_scheduler);
     // host==peer: the headless host must run the SAME water-sim resolution the
@@ -325,7 +396,15 @@ bool ServerWorldRunner::Boot() {
     // validated and every voxel field uses the authoritative CPU generator.
 
     bool world_ready = false;
-    if (!m_config.world_id.empty()) {
+    if (m_config.body_plan) {
+        if (!PrepareBodyPlan()) {
+            m_bootError = "Invalid transient body plan or roster";
+            return false;
+        }
+        m_config.autosave_interval_ticks = 0;
+        world_ready =
+            m_session->CreateTransientWorld(m_config.world_name, m_config.seed, m_config.preset);
+    } else if (!m_config.world_id.empty()) {
         world_ready = m_session->LoadWorld(m_config.world_id);
     } else {
         world_ready = m_session->CreateWorld(
@@ -350,7 +429,7 @@ bool ServerWorldRunner::Boot() {
     // into the streaming map first, so the spawn-anchor generation below only
     // fills gaps and can never clobber authoritative saved voxel data. A
     // fresh world is a clean miss here.
-    if (m_config.world_id.empty() && !m_session->LoadWorldState()) {
+    if (!m_config.body_plan && m_config.world_id.empty() && !m_session->LoadWorldState()) {
         m_bootError = m_session->GetWorldOpenError();
         LUMINUMBRA_CORE_ERROR("ServerWorldRunner: world open refused: {}", m_bootError);
         m_session.reset();
@@ -448,20 +527,25 @@ bool ServerWorldRunner::Boot() {
             // Deterministic initial facing fanned around the circle (pure id fn).
             avatar.facing = static_cast<float>(i) * 2.39996323f;
             // Publish the roster only after its corresponding controller exists.
-            const auto character = physics_system->create_avatar_character(avatar.position);
-            if (character == Systems::PhysicsSystem::kInvalidAvatar) {
-                m_bootError = "Avatar collider preparation budget exceeded";
-                m_avatars.clear();
-                m_session.reset();
-                m_jobSystem.shutdown();
-                return false;
+            if (m_config.body_plan) {
+                if (!SpawnBody(avatar))
+                    return false;
+            } else {
+                const auto character = physics_system->create_avatar_character(avatar.position);
+                if (character == Systems::PhysicsSystem::kInvalidAvatar) {
+                    m_bootError = "Avatar collider preparation budget exceeded";
+                    m_avatars.clear();
+                    m_session.reset();
+                    m_jobSystem.shutdown();
+                    return false;
+                }
             }
             m_avatars.push_back(avatar);
             ++m_spawnedAvatarCount;
         }
-        LUMINUMBRA_CORE_INFO(
-            "ServerWorldRunner: spawned {} deterministic player avatar(s) (+physics characters).",
-            m_avatars.size());
+        LUMINUMBRA_CORE_INFO("ServerWorldRunner: spawned {} deterministic player avatar(s) ({}).",
+                             m_avatars.size(),
+                             m_config.body_plan ? "body owners" : "+physics characters");
 
         // The spawn horizon is already fully ready. For avatars outside that
         // collision neighbourhood, synchronously warm only a compact local
@@ -518,8 +602,15 @@ bool ServerWorldRunner::Boot() {
     // only by the appended `|ecology:` suffix (additivity guard). The roster is
     // spawned AFTER the surface horizon is ready (anchor Y resolved), though the
     // kinematic lane never queries terrain.
-    if (m_config.ecology_roster) {
-        SpawnEcologyRoster(m_session->GetRegistry(), spawn_anchor);
+    // Only region-owned creatures enter the snapshot. Admit them in spawn order before
+    // the first tick and leave the restored roster (including any deaths) authoritative.
+    const bool regional_snapshot = m_config.heavy_snapshot && m_session->ActiveRegionsEnabled();
+    if (m_config.ecology_roster && (!regional_snapshot || m_config.world_id.empty())) {
+        if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_snapshot)) {
+            m_bootError = "Regional creature roster admission refused";
+            LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+            return false;
+        }
         LUMINUMBRA_CORE_INFO(
             "ServerWorldRunner: spawned deterministic ecology roster ({} creatures, kinematic).",
             CreatureCount());
@@ -527,7 +618,8 @@ bool ServerWorldRunner::Boot() {
 
     //  opt-in plant roster so the smoke exercises the plant sub-hash + growth +
     // persistence end-to-end (empty otherwise -> plant_hash neutral). Pure fn of (seed, preset).
-    if (m_config.planted_roster) {
+    // LoadWorld already restored the plants and their shared identity allocator.
+    if (m_config.planted_roster && (!m_config.heavy_snapshot || m_config.world_id.empty())) {
         SpawnPlantRoster(*m_session, spawn_anchor);
         LUMINUMBRA_CORE_INFO("ServerWorldRunner: spawned deterministic plant roster (6 plants).");
     }
@@ -556,7 +648,7 @@ bool ServerWorldRunner::Boot() {
     }
 
     // One shared bounded residency/water boot for runner and ordinary clients.
-    // Bounded by the already admitted avatar roster, reused across all boot passes.
+    // Use the admitted avatar roster or the workload's explicit simulation anchors.
     std::vector<Vec3> boot_anchors;
     boot_anchors.reserve(m_avatars.size());
     for (const World::PlayerAvatar& avatar : m_avatars) {
@@ -566,6 +658,11 @@ bool ServerWorldRunner::Boot() {
     if (m_regionalWorkload) {
         const auto anchors = m_regionalWorkload->Anchors();
         boot_anchors.assign(anchors.begin(), anchors.end());
+    }
+    // Heavy needs the same nonempty water footprint on both sides of the snapshot.
+    // An explicitly empty live list would suppress the loaded spawn projection.
+    if (regional_snapshot && boot_anchors.empty()) {
+        boot_anchors.push_back(spawn_anchor);
     }
     bool smoke_anchor_resolved = false;
     if (boot_anchors.empty() && m_session->ActiveRegionsEnabled()) {
@@ -607,7 +704,7 @@ bool ServerWorldRunner::Boot() {
     // checkpoint or save; hash reads themselves only observe this completed boundary.
     world_system->sync_water_authority();
     if (m_continuationOptions.owner_continuation) {
-        m_ownerStreamingAnchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
+        m_streamingAnchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
         std::vector<Vec3> simulation_anchors;
         simulation_anchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
         m_session->SetReplicatedSimulationAnchors(std::move(simulation_anchors));
@@ -623,8 +720,9 @@ bool ServerWorldRunner::Boot() {
         }
         m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
     }
-    if (m_session->SimulationHostIntegrationEnabled() && m_regionalWorkload) {
-        if (!m_session->SetHostSimulationAnchors(m_regionalWorkload->Anchors())) {
+    if (m_session->SimulationHostIntegrationEnabled() &&
+        (m_regionalWorkload || regional_snapshot)) {
+        if (!m_session->SetHostSimulationAnchors(boot_anchors)) {
             m_bootError = "Regional simulation anchors refused";
             return false;
         }
@@ -649,12 +747,426 @@ bool ServerWorldRunner::Boot() {
             return false;
         }
     }
+    boot_rollback.armed = false;
     m_booted = true;
     return true;
 }
 
+bool ServerWorldRunner::PrepareBodyPlan() {
+    if (!m_config.body_plan)
+        return false;
+    auto& plan = *m_config.body_plan;
+    const auto& spawn = plan.spawn;
+    if (m_config.avatar_count <= 0 ||
+        plan.owners.size() != static_cast<std::size_t>(m_config.avatar_count) ||
+        plan.owners.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
+        !m_config.world_id.empty() || m_config.preset_json_override ||
+        m_continuationOptions.owner_continuation || m_continuationOptions.body_plan ||
+        !spawn.profile || !spawn.join_epoch.value_or(0) || !spawn.policy_epoch) {
+        return false;
+    }
+    std::ranges::sort(plan.owners, {}, &ServerAvatarOwner::player_id);
+    std::set<std::uint32_t> clients;
+    std::set<std::uint64_t> avatars;
+    for (std::size_t i = 0; i < plan.owners.size(); ++i) {
+        const auto& owner = plan.owners[i];
+        if (owner.player_id != i || owner.key.kind != body::BodyKind::Avatar ||
+            !clients.insert(owner.client_id).second || !avatars.insert(owner.key.id).second)
+            return false;
+    }
+
+    const auto& profile = *spawn.profile;
+    auto& wire = m_bodyIdentity;
+    wire.rules_revision = m_session->EffectiveIdentityValues().EffectiveAuthorityRulesRevision();
+    wire.body_digest = profile.authority_sha256;
+    wire.rig_digest = profile.rig_authority;
+    wire.item_digest = spawn.item_digest;
+    wire.module_digest = body::ContinuationModuleDigest(spawn);
+    wire.plugin_features = profile.caps.plugin_features;
+    wire.state_bytes = profile.caps.state_bytes;
+    wire.id_length = profile.caps.id_length;
+    wire.events = profile.caps.events;
+    wire.core_handling_mask = profile.verbs.core_handling_mask;
+    wire.modules = profile.verbs.modules;
+    wire.policy_epoch = spawn.policy_epoch;
+    wire.max_command_lead_ticks = Net::kMaxBodyCommandLeadTicks;
+    return !Net::EncodeBodyHello(wire).empty();
+}
+
+bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
+    if (!m_config.body_plan)
+        return false;
+    const auto& plan = *m_config.body_plan;
+    auto spawn = plan.spawn;
+    spawn.player = plan.owners[avatar.player_id].key;
+    // AdmitSpawn takes the saved standing eye. The server starts with feet.
+    Vec3 eye = avatar.position;
+    eye.y += 1.8f * 0.95f;
+    body::RestoredBodies initial;
+    std::string error;
+    if (!body::AdmitSpawn(spawn, eye, m_session->GetSimulationTickCount(), initial, error)) {
+        m_bootError = "Body spawn refused: " + error;
+        return false;
+    }
+    if (!m_session->AddBodyParticipant(std::move(initial.roster.entries().front()))) {
+        m_bootError = "Duplicate body owner";
+        return false;
+    }
+    return true;
+}
+
+const ServerAvatarOwner* ServerWorldRunner::ClientOwner(std::uint32_t client_id) const {
+    if (!m_config.body_plan)
+        return nullptr;
+    const auto& owners = m_config.body_plan->owners;
+    const auto it = std::ranges::find(owners, client_id, &ServerAvatarOwner::client_id);
+    return it == owners.end() ? nullptr : &*it;
+}
+
+bool ServerWorldRunner::AttachClient(std::uint32_t client_id, Net::ILockstepTransport* transport) {
+    if (!m_booted || !transport)
+        return false;
+    if (!m_config.body_plan) {
+        m_replication.AddClient(client_id, transport);
+        return true;
+    }
+    const auto* gate = dynamic_cast<Net::AdmittedReplicationTransport*>(transport);
+    const auto* owner = ClientOwner(client_id);
+    if (!gate || !gate->admission().body_ready() ||
+        gate->admission().body_identity() != m_bodyIdentity || !owner ||
+        m_replication.BodyInbox(client_id))
+        return false;
+    const auto* entry = m_session->BodyRoster().Find(owner->key);
+    if (!entry)
+        return false;
+    const auto& state = entry->ledger.state();
+    // Setup uses the existing intent codec for the first legal tick and address.
+    body::BodyIntentV1 first;
+    first.key = state.key;
+    first.session_epoch = state.session_epoch;
+    first.control_epoch = state.control_epoch;
+    first.tick = entry->ledger.next_tick();
+    first.command_sequence = state.ledger.last_command_sequence + 1;
+    std::vector<std::uint8_t> address;
+    if (!body::EncodeIntent(first, address).ok())
+        return false;
+    m_replication.AddClient(client_id, transport);
+    if (!m_replication.AddBodyClient(
+            client_id,
+            {state, entry->ledger.verb_support(), gate->admission().body_command_lead()}) ||
+        m_replication.SendBodyControl(
+            client_id, Net::BodyControlKind::Setup, InterestKey(owner->player_id), address) !=
+            Net::ReplicationServer::BodySend::Sent) {
+        m_replication.RemoveClient(client_id);
+        return false;
+    }
+    return true;
+}
+
+bool ServerMovementSender::Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move) {
+    if (!client.body_enabled()) {
+        client.SendUsercmd(move);
+        return true;
+    }
+    for (const auto& control : client.TakeBodyControls()) {
+        if (control.kind != Net::BodyControlKind::Setup)
+            continue;
+        body::BodyIntentV1 first;
+        if (!body::DecodeIntent(control.payload, first).ok() ||
+            first.control_epoch != control.control_epoch ||
+            first.key.kind != body::BodyKind::Avatar)
+            return false;
+        m_first = std::move(first);
+        m_control = {control.net_id, control.generation};
+        m_start = move.tick;
+        m_sent = 0;
+    }
+    if (!m_first)
+        return true; // Wait for reliable setup without sending legacy input.
+    if (!move.tick || move.tick < m_start)
+        return false;
+    if (move.tick <= m_sent)
+        return true; // A refused host preparation retries the same sealed tick.
+    auto command = *m_first;
+    const auto offset = move.tick - m_start;
+    if (offset >= UINT32_MAX - command.command_sequence || offset > UINT64_MAX - command.tick)
+        return false;
+    command.tick += offset;
+    command.command_sequence += static_cast<std::uint32_t>(offset);
+    command.axes[static_cast<std::size_t>(body::BodyAxis::Strafe)] = move.move_x;
+    command.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] = move.move_z;
+    command.pace = UINT16_MAX;
+    if (!client.SendBodyCommand(command, client.body_replication().state_seq()))
+        return false;
+    m_sent = move.tick;
+    return true;
+}
+
+std::optional<float> ServerMovementSender::ControlledX(const Net::ReplicationClient& client) const {
+    if (client.body_enabled()) {
+        for (const auto& record : client.body_replication().records()) {
+            if (record.net_id == m_control.net_id && record.generation == m_control.generation)
+                return Net::ReplDequantPos(record.px_mm);
+        }
+    } else if (client.has_snapshot()) {
+        for (const auto& entity : client.snapshot().entities) {
+            if (entity.entity_id == client.player_id())
+                return Net::ReplDequantPos(entity.px_mm);
+        }
+    }
+    return std::nullopt;
+}
+
+bool ServerWorldRunner::SetAvatarMove(std::uint32_t client_id) {
+    if (!m_booted)
+        return false;
+    if (!m_config.body_plan) {
+        if (const auto* got = m_replication.LatestUsercmd(client_id)) {
+            SetAvatarMove(got->player_id,
+                          static_cast<float>(got->move_x) / 32767.0f,
+                          static_cast<float>(got->move_z) / 32767.0f);
+        }
+        return true;
+    }
+    const auto* owner = ClientOwner(client_id);
+    const auto* inbox = m_replication.BodyInbox(client_id);
+    auto* entry = owner ? m_session->BodyRoster().Find(owner->key) : nullptr;
+    if (!entry || !inbox)
+        return false;
+    const auto& incoming = inbox->ledger();
+    const auto& current = entry->ledger.state();
+    const auto& address = incoming.state();
+    if (current.key != address.key || current.tick != address.tick ||
+        current.session_epoch != address.session_epoch ||
+        current.control_epoch != address.control_epoch)
+        return false;
+    // Copy the bounded cursor (including late edges) and every due or future
+    // command. The inbox retains its diagnostic history. Only StepBodies resolves.
+    auto input = current;
+    input.ledger = address.ledger;
+    body::IntentLedger staged(std::move(input), incoming.verb_support());
+    for (const auto& [tick, command] : incoming.pending_commands()) {
+        if (staged.Admit(command).status != body::AdmitStatus::Accepted)
+            return false;
+    }
+    entry->ledger = std::move(staged);
+    return true;
+}
+
+void ServerWorldRunner::StopAvatarMove(std::uint32_t client_id) {
+    if (!m_config.body_plan) {
+        SetAvatarMove(client_id, 0.0f, 0.0f);
+        return;
+    }
+    const auto* owner = ClientOwner(client_id);
+    if (!m_booted || !owner || !m_replication.BodyInbox(client_id))
+        return;
+    m_replication.RemoveClient(client_id);
+    if (auto* entry = m_session->BodyRoster().Find(owner->key)) {
+        auto state = entry->ledger.state();
+        ++state.control_epoch;
+        state.ledger = {};
+        entry->ledger = body::IntentLedger(std::move(state), entry->ledger.verb_support());
+    }
+}
+
+bool ServerWorldRunner::AttachNpc(entt::entity entity, body::BodyKey key) {
+    if (!m_booted || !m_config.body_plan || key.kind != body::BodyKind::Creature ||
+        m_session->BodyRoster().size() >= Systems::PhysicsSystem::kSimulationOwnerBudget)
+        return false;
+    auto& registry = m_session->GetRegistry();
+    if (!registry.valid(entity) ||
+        !registry.all_of<Components::TransformComponent, Components::ReplicatedComponent>(entity) ||
+        registry.any_of<Components::CreatureComponent,
+                        luminumbra::ai::BodyWishSource,
+                        InstinctBodyInput>(entity))
+        return false;
+    const auto& spawn = m_config.body_plan->spawn;
+    body::BodyState state;
+    state.key = key;
+    state.tick = m_session->GetSimulationTickCount();
+    state.control_epoch = 1;
+    state.session_epoch = spawn.join_epoch.value_or(0);
+    state.stamina = 10000;
+    const auto feet = registry.get<Components::TransformComponent>(entity).position;
+    for (int i = 0; i < 3; ++i) {
+        if (!body::MetresToMm(feet[i], INT32_MAX, state.position_mm[static_cast<std::size_t>(i)]))
+            return false;
+    }
+    if (!body::WriteBiped(*spawn.profile, {}, state))
+        return false;
+    body::BodyEntry entry(state, spawn.standing);
+    entry.ledger = body::IntentLedger(state, spawn.profile->verbs);
+    entry.profile = spawn.motion;
+    if (!m_session->AddBodyParticipant(std::move(entry), entity))
+        return false;
+    // Replicate's GOAP actor has no CreatureComponent. Its wish comes from
+    // the previous action plan, outside the ecology producer in GameSession.
+    auto& source =
+        registry.emplace<InstinctBodyInput>(entity, luminumbra::ai::BodyWishSource(key)).source;
+    source.profile = spawn.profile;
+    source.base = luminumbra::ai::WishBase::Instinct;
+    return true;
+}
+
+bool ServerWorldRunner::SetNpcMove(entt::entity entity, std::size_t legacy_slot, glm::vec2 wish) {
+    if (!m_booted)
+        return false;
+    if (!m_config.body_plan) {
+        m_session->GetPhysicsSystem()->set_avatar_wish_velocity(legacy_slot, wish);
+        return true;
+    }
+    auto& registry = m_session->GetRegistry();
+    auto* input = registry.try_get<InstinctBodyInput>(entity);
+    auto* source = input ? &input->source : nullptr;
+    auto* entry = source ? m_session->BodyRoster().Find(source->key) : nullptr;
+    return entry && luminumbra::ai::SubmitBodyWish(*source, wish.x, wish.y, false, nullptr, *entry);
+}
+
+namespace {
+double ElapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+}
+} // namespace
+
+bool ServerWorldRunner::CommitBodies(std::uint64_t tick, ServerTickTiming& timing) {
+    if (!m_config.body_plan)
+        return false;
+    const auto& step = m_session->LastBodyStep();
+    if (step.tick != tick || step.status != body::StepStatus::Published ||
+        step.published.size() != m_session->BodyRoster().size())
+        return false;
+    m_ownerAnchorVisits = 0;
+    for (const auto& owner : m_config.body_plan->owners) {
+        const auto motion = m_session->BodyParticipantMotion(owner.key);
+        const auto avatar =
+            std::ranges::find(m_avatars, owner.player_id, &World::PlayerAvatar::player_id);
+        if (!motion || avatar == m_avatars.end())
+            return false;
+        avatar->position = motion->position;
+        avatar->velocity = motion->velocity;
+        ++m_ownerAnchorVisits;
+        if (!m_replication.BodyInbox(owner.client_id))
+            continue;
+        const auto replication_start = std::chrono::steady_clock::now();
+        const auto* entry = m_session->BodyRoster().Find(owner.key);
+        if (!entry)
+            return false;
+        const auto& ledger = entry->ledger;
+        body::ResolvedTick committed;
+        committed.tick = tick;
+        committed.next = ledger.state();
+        committed.resync_requested = ledger.resync_requested();
+        for (const auto& receipt : ledger.history()) {
+            if (receipt.tick == tick)
+                committed.receipts.push_back(receipt);
+        }
+        if (!m_replication.CommitBodyTick(owner.client_id, std::move(committed)))
+            return false;
+        timing.replication_ms += ElapsedMs(replication_start);
+    }
+    return true;
+}
+
+bool ServerWorldRunner::BroadcastBodies() {
+    if (!m_booted || !m_config.body_plan)
+        return false;
+    const auto& step = m_session->LastBodyStep();
+    if (step.status != body::StepStatus::Published || step.tick <= m_snapshotTick ||
+        step.tick != m_session->GetSimulationTickCount())
+        return false;
+    const auto& registry = m_session->GetRegistry();
+    std::vector<Net::BodyInterestCandidate> candidates;
+    std::set<std::uint32_t> owned_entities;
+    for (const auto& publication : step.published) {
+        const auto& state = publication.state;
+        std::uint32_t id = 0;
+        if (state.key.kind == body::BodyKind::Avatar) {
+            const auto& owners = m_config.body_plan->owners;
+            const auto owner = std::ranges::find(owners, state.key, &ServerAvatarOwner::key);
+            if (owner == owners.end())
+                return false;
+            id = owner->player_id;
+        } else {
+            const auto participants = m_session->BodyParticipants();
+            const auto participant = std::ranges::find(
+                participants, state.key, &world::GameSession::BodyParticipant::key);
+            if (participant == participants.end())
+                return false;
+            const auto* rep =
+                registry.try_get<Components::ReplicatedComponent>(participant->entity);
+            if (!rep || !owned_entities.insert(rep->network_id).second)
+                return false;
+            id = rep->network_id;
+        }
+        const auto& mm = publication.anchor_mm;
+        if (!std::ranges::all_of(mm, [](auto value) { return std::in_range<std::int32_t>(value); }))
+            return false;
+        Net::BodyRemotePose pose;
+        pose.session_epoch = state.session_epoch;
+        pose.control_epoch = state.control_epoch;
+        pose.profile_epoch = m_bodyIdentity.policy_epoch;
+        pose.velocity_mm_s = state.velocity_mm_s;
+        pose.yaw = state.yaw;
+        pose.pitch = state.pitch;
+        pose.posture = state.posture;
+        pose.medium = state.medium;
+        pose.gait = state.gait;
+        pose.gait_phase = state.gait_phase;
+        pose.action_id = state.action_id;
+        pose.action_start_tick = state.action_start_tick;
+        candidates.push_back({InterestKey(id),
+                              0,
+                              static_cast<std::int32_t>(mm[0]),
+                              static_cast<std::int32_t>(mm[1]),
+                              static_cast<std::int32_t>(mm[2]),
+                              Net::EncodeBodyPose(pose)});
+    }
+    // Registry-only objects still enter and leave interest with their owner.
+    for (const auto& entity : World::BuildEntityReplStates(registry)) {
+        if (owned_entities.contains(entity.entity_id))
+            continue;
+        Net::BodyRemotePose pose;
+        pose.item = entity.type_id;
+        candidates.push_back({InterestKey(entity.entity_id),
+                              0,
+                              entity.px_mm,
+                              entity.py_mm,
+                              entity.pz_mm,
+                              Net::EncodeBodyPose(pose)});
+    }
+    std::ranges::sort(candidates, {}, &Net::BodyInterestCandidate::key);
+    std::uint64_t previous = 0;
+    for (const auto& candidate : candidates) {
+        if (candidate.key == previous || candidate.payload.empty())
+            return false;
+        previous = candidate.key;
+    }
+    // Each independently controlled root has a singleton correction group.
+    // Terrain, supports and fields are all frozen at the same fixed tick.
+    std::uint32_t clients = 0;
+    for (const auto& owner : m_config.body_plan->owners) {
+        if (!m_replication.BodyInbox(owner.client_id))
+            continue;
+        const auto* entry = m_session->BodyRoster().Find(owner.key);
+        body::BodyRegistry group;
+        if (!entry || !group.Add(*entry))
+            return false;
+        const auto bytes = Net::EncodeBodyCorrection(
+            group, m_bodyIdentity.policy_epoch, {step.tick, step.tick, step.tick});
+        if (bytes.empty() || m_replication.SendBodyState(owner.client_id, bytes, step.tick) !=
+                                 Net::ReplicationServer::BodySend::Sent)
+            return false;
+        ++clients;
+    }
+    m_snapshotTick = step.tick;
+    const auto stats = m_replication.BroadcastBodySnapshots(step.tick, candidates, 48000);
+    return !stats.refused && stats.sent == clients;
+}
+
 void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, float move_z) {
-    if (!m_session)
+    if (!m_session || m_config.body_plan)
         return;
     auto* physics = m_session->GetPhysicsSystem();
     if (!physics)
@@ -665,7 +1177,8 @@ void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, flo
                                       glm::vec2(move_x, move_z) * kWalkSpeedMs);
 }
 
-ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
+ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
+                                                  std::optional<Vec3> station) {
     ServerTickReport report;
     if (!m_booted || !m_session) {
         report.region_fault = true;
@@ -715,6 +1228,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                 m_session->GetSimulationTickCount(),
                 m_session->GetWaterSystem());
     }
+    // Retain the vector across updates, including the single-anchor smoke path.
+    m_streamingAnchors.reserve(std::max<std::size_t>(1, m_avatars.size()));
+    auto& timing = report.timing;
     const auto wall_start = std::chrono::steady_clock::now();
     // Keep batch tick indices and telemetry in this invocation. Retries cannot
     // exceed the requested tick budget, even if preparation refuses permanently.
@@ -762,8 +1278,8 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         // A refused preparation consumes no tick, so it records no ServerPhysics
         // sample: completed-tick work traces stay identical across retries.
         const auto physics_start = std::chrono::steady_clock::now();
-        // Every host gathers the same registered controllers and projectiles.
-        // No host-specific spawn/camera anchor can change the horizon or its budget.
+        // Publish the same simulation inputs for collision preparation and the counted tick.
+        const bool use_spawn_anchor = m_config.heavy_snapshot && m_avatars.empty();
         if (m_session->SimulationHostIntegrationEnabled()) {
             // At most the R2 owner budget; fixed storage, retained session capacity.
             std::array<Vec3, Systems::PhysicsSystem::kSimulationOwnerBudget> anchors{};
@@ -773,6 +1289,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
             std::size_t count = 0;
             for (const auto& avatar : m_avatars) {
                 anchors[count++] = avatar.position;
+            }
+            if (use_spawn_anchor) {
+                anchors[count++] = spawn_anchor;
             }
             if (count == 0 && smoke_anchor) {
                 anchors[count++] = *smoke_anchor;
@@ -807,24 +1326,23 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         // world collision; deterministic creation order) and read their settled
         // transforms back into m_avatars, so the streaming anchors + the
         // `entities` sub-hash reflect the physics-authoritative positions.
-        if (!m_avatars.empty() && !m_session->SimulationHostIntegrationEnabled()) {
+        if (!m_config.body_plan && !m_avatars.empty() &&
+            !m_session->SimulationHostIntegrationEnabled()) {
             physics_system->update_avatars(static_cast<float>(fixed_dt));
             for (std::size_t i = 0; i < m_avatars.size(); ++i) {
                 m_avatars[i].position = physics_system->get_avatar_position(i);
                 m_avatars[i].velocity = physics_system->get_avatar_velocity(i);
             }
+            SyncBodyParticipants(*m_session, m_avatars);
         }
-        budget.Record(BudgetStage::ServerPhysics,
-                      budget_tick,
-                      1u,
-                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                                physics_start)
-                          .count());
+        const double physics_ms = ElapsedMs(physics_start);
+        timing.physics_ms += physics_ms;
+        budget.Record(BudgetStage::ServerPhysics, budget_tick, 1u, physics_ms);
         if (m_continuationOptions.owner_continuation) {
             m_ownerAnchorVisits = 0;
-            m_ownerStreamingAnchors.clear();
+            m_streamingAnchors.clear();
             for (const auto& avatar : m_avatars) {
-                m_ownerStreamingAnchors.push_back(avatar.position);
+                m_streamingAnchors.push_back(avatar.position);
                 ++m_ownerAnchorVisits;
             }
         }
@@ -836,7 +1354,12 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                 simulation_anchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
                 m_session->SetReplicatedSimulationAnchors(std::move(simulation_anchors));
             }
-            m_session->SetOwnerContinuationSimulationAnchors(m_ownerStreamingAnchors);
+            // Preserve the host's spawn input when there are no avatar owners.
+            if (use_spawn_anchor) {
+                m_session->SetOwnerContinuationSimulationAnchors({&spawn_anchor, 1});
+            } else {
+                m_session->SetOwnerContinuationSimulationAnchors(m_streamingAnchors);
+            }
         } else if (m_session->ActiveRegionsEnabled() &&
                    !m_session->SimulationHostIntegrationEnabled()) {
             std::vector<Vec3> anchors;
@@ -844,14 +1367,28 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                 anchors.push_back(avatar.position);
             m_session->SetReplicatedSimulationAnchors(std::move(anchors));
         }
-        report.ticks_executed +=
-            m_session->TickSimulation(fixed_dt, /*defer_water_authority=*/true);
-        if (m_session->SimulationHostIntegrationEnabled()) {
+        world::SimulationTickTiming nested;
+        const auto simulation_start = std::chrono::steady_clock::now();
+        const auto advanced =
+            m_session->TickSimulation(fixed_dt, /*defer_water_authority=*/true, &nested);
+        report.ticks_executed += advanced;
+        timing.AddSimulation(ElapsedMs(simulation_start), nested);
+        if (m_config.body_plan) {
+            if (!CommitBodies(budget_tick, timing)) {
+                report.region_fault = true;
+                report.region_fault_message = "Incomplete body publication";
+                break;
+            }
+        } else if (m_session->SimulationHostIntegrationEnabled()) {
             for (std::size_t i = 0; i < m_avatars.size(); ++i) {
                 m_avatars[i].position = physics_system->get_avatar_position(i);
                 m_avatars[i].velocity = physics_system->get_avatar_velocity(i);
             }
         }
+        // The dispatch settled inside the tick, so the anchors and the entity hash
+        // see the published positions in both host modes.
+        if (!m_config.body_plan)
+            SyncBodyParticipants(*m_session, m_avatars);
         report.frames_executed += 1;
         if (m_continuationOptions.owner_continuation) {
             ++m_ownerStreamTick;
@@ -861,6 +1398,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
             report.region_fault_message = fault->message;
             break;
         }
+        m_replication.BroadcastDestruction(m_session->GetRegistry());
         const std::uint64_t simulation_tick =
             m_continuationOptions.owner_continuation ? m_ownerStreamTick
             : m_session->ActiveRegionsEnabled()      ? m_session->GetSimulationTickCount()
@@ -881,11 +1419,11 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         // so every scheduler decision next frame observes the identical
         // settled state in both determinism runs. With avatars, stream
         // around the UNION of avatar positions (multi-anchor); with none, the
-        // single spawn anchor via the Vec3 overload (byte-identical to zero-avatar).
-        ServerStreamingBudget streaming_budget(budget);
+        // single spawn anchor uses the same retained vector.
+        ServerStreamingBudget streaming_budget(budget, /*measure_tick=*/true);
         streaming_budget.MeasureUpdate([&] {
             if (m_avatars.empty()) {
-                Vec3 anchor = spawn_anchor;
+                Vec3 anchor = station.value_or(spawn_anchor);
                 if (m_config.water_smoke) {
                     // water-smoke walk: +X 2 m/tick from the wet anchor, so the run keeps
                     // streaming fresh columns THROUGH/along the wet body — first-time grid
@@ -915,19 +1453,16 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                 if (m_continuationOptions.owner_continuation) {
                     m_ownerAnchor = anchor;
                 }
-                world_system->update(m_session->GetRegistry(), anchor, physics_system);
+                m_streamingAnchors.assign(1, anchor);
             } else if (m_continuationOptions.owner_continuation) {
                 m_ownerAnchor = m_avatars.front().position;
-                world_system->update(
-                    m_session->GetRegistry(), m_ownerStreamingAnchors, physics_system);
             } else {
-                std::vector<Vec3> anchors;
-                anchors.reserve(m_avatars.size());
+                m_streamingAnchors.clear();
                 for (const World::PlayerAvatar& a : m_avatars) {
-                    anchors.push_back(a.position);
+                    m_streamingAnchors.push_back(a.position);
                 }
-                world_system->update(m_session->GetRegistry(), anchors, physics_system);
             }
+            world_system->update(m_session->GetRegistry(), m_streamingAnchors, physics_system);
         });
         if (m_continuationOptions.owner_continuation) {
             m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
@@ -976,7 +1511,12 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         // Water runs in update(), after TickSimulation. Promote once, after activation has
         // settled its writers and before autosave or any checkpoint can observe this tick.
         // sync_water_authority visits only queued changes, never the resident chunk set.
+        const auto sync_start = std::chrono::steady_clock::now();
         world_system->sync_water_authority();
+        timing.AddStreaming(streaming_budget.UpdateMs(),
+                            world_system->dbg_stream_timings().water,
+                            _wait_ms,
+                            ElapsedMs(sync_start));
         // Sample the completed tick only after update, activation and water authority
         // promotion. The final counted tick uses the same boundary as earlier ticks.
         if (report.regional_cadence && m_regionalWorkload) {
@@ -990,7 +1530,6 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         if (budget.Enabled()) {
             // Include the complete update, including its final resident-chunk scan and
             // queue bookkeeping. Water has its own disjoint bracket; activation is separate.
-            const auto& timing = world_system->dbg_stream_timings();
             const auto scheduled =
                 world_system->get_last_streaming_budget_stats().scheduled_generation;
             const auto* water = m_session->GetWaterSystem();
@@ -999,8 +1538,19 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                                              physics_system->work_items(),
                                              water ? water->cells_stepped_last_update() : 0u,
                                              world_system->snapshot_copies() - snapshots_before);
+            if (m_config.sim_residency) {
+                using luminumbra::simulation::SimResidency;
+                const auto stats = world_system->get_runtime_chunk_stats();
+                budget.RecordResidency(
+                    SimResidency::StreamedSdf, stats.sdf_payload_bytes, stats.total_chunks);
+                budget.RecordResidency(SimResidency::StreamedHeightmap,
+                                       stats.heightmap_payload_bytes,
+                                       stats.total_chunks);
+                budget.RecordResidency(
+                    SimResidency::StreamedMesh, stats.terrain_payload_bytes, stats.total_chunks);
+            }
             streaming_budget.Record(budget_tick,
-                                    timing,
+                                    world_system->dbg_stream_timings(),
                                     scheduled,
                                     water ? water->cells_stepped_last_update() : 0u,
                                     _wait_ms);
@@ -1022,43 +1572,11 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
                                             world_system->debug_water_state_hash().hash);
         }
 
-        std::uint64_t autosave_interval = m_config.autosave_interval_ticks;
-        if (autosave_interval == 0 && m_config.autosave_default_when_unset &&
-            m_session->ActiveRegionsEnabled()) {
-            autosave_interval = kDefaultActiveRegionsAutosaveTicks;
-        }
-        bool autosave_due = autosave_interval > 0 && simulation_tick > 0 &&
-                            (simulation_tick % autosave_interval) == 0;
-        if (m_autosave_retry_countdown > 0) {
-            m_autosave_retry_countdown -= 1;
-            if (m_autosave_retry_countdown == 0)
-                autosave_due = autosave_interval > 0;
-        }
-        if (autosave_due) {
-            // Synchronous host-thread save. Snapshot/shutdown run between RunFixedTicks calls.
-            world::WorldStateSaveReport save_report;
-            if (m_session->SaveWorldState(&save_report)) {
-                m_autosave_retry_countdown = 0;
-                report.autosave_passes += 1;
-                if (save_report.saved && save_report.chunks_dirty > 0) {
-                    report.autosave_writes += 1;
-                }
-            } else {
-                m_autosave_retry_countdown = kAutosaveRetryTicks;
-            }
-        }
-
-        // Byte-limit pressure: a dirty authoritative chunk could not be parked, so persist now.
-        if (m_session->PersistenceSaveRequested()) {
-            world::WorldStateSaveReport pressure_report;
-            if (m_session->SaveWorldState(&pressure_report)) {
-                m_autosave_retry_countdown = 0;
-                report.autosave_passes += 1;
-                if (pressure_report.saved && pressure_report.chunks_dirty > 0) {
-                    report.autosave_writes += 1;
-                }
-            }
-        }
+        const auto save_start = std::chrono::steady_clock::now();
+        // The streaming tick can restart with each batch when regions are disabled.
+        ServiceAutosave(report, m_session->GetSimulationTickCount());
+        timing.autosave_ms += ElapsedMs(save_start);
+        timing.ticks += advanced;
 
         // One server tick == one frame: delimit it for the profiler timeline.
         LUMIN_PROFILE_FRAME(); // no-op unless LUMINUMBRA_ENABLE_TRACY
@@ -1230,7 +1748,10 @@ Persistence::WorldStreamingStateSubHashes ServerWorldRunner::ComputeWorldSubHash
             Persistence::AuthorityCaptureStatus::MissingCursor);
     }
     const std::string entities_snapshot =
-        Ecs::SerializeEntityRegistrySnapshotJson(World::BuildAvatarEntitySnapshot(m_avatars));
+        World::BuildSessionEntityProjection(m_avatars,
+                                            m_session->BodyRoster(),
+                                            m_session->LastBodyStep(),
+                                            Replay::BodyBootOf(*m_session));
     const auto result = m_session->CaptureAuthorityHashes(
         entities_snapshot, Persistence::AuthorityCaptureParts::SubHashes);
     if (!result.capture) {
@@ -1240,23 +1761,78 @@ Persistence::WorldStreamingStateSubHashes ServerWorldRunner::ComputeWorldSubHash
 }
 
 void ServerWorldRunner::ComputeWorldHashAndSubHashes(
-    std::string& out_world_hash, Persistence::WorldStreamingStateSubHashes& out_sub) {
+    std::string& out_world_hash,
+    Persistence::WorldStreamingStateSubHashes& out_sub,
+    ServerTickTiming* timing) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = timing ? Clock::now() : Clock::time_point{};
     if (!m_booted || !m_session) {
         throw Persistence::AuthorityCaptureRefused(
             Persistence::AuthorityCaptureStatus::MissingCursor);
     }
     const std::string entities_snapshot =
-        Ecs::SerializeEntityRegistrySnapshotJson(World::BuildAvatarEntitySnapshot(m_avatars));
+        World::BuildSessionEntityProjection(m_avatars,
+                                            m_session->BodyRoster(),
+                                            m_session->LastBodyStep(),
+                                            Replay::BodyBootOf(*m_session));
     const auto result = m_session->CaptureAuthorityHashes(entities_snapshot);
     if (!result.capture) {
         throw Persistence::AuthorityCaptureRefused(result.status);
     }
     out_world_hash = result.capture->composite;
     out_sub = result.capture->sub;
+    if (timing)
+        timing->replay_checkpoint_ms += ElapsedMs(start);
+}
+
+void ServerWorldRunner::CollectAutosave(ServerTickReport& report, bool wait) {
+    if (!m_session)
+        return;
+    world::WorldStateSaveReport saved;
+    const auto outcome = m_session->CollectAutosave(saved, wait);
+    if (!outcome)
+        return;
+    m_autosave_retry = m_autosave_scheduled && !*outcome;
+    if (*outcome) {
+        ++report.autosave_passes;
+        if (saved.saved && saved.chunks_dirty > 0)
+            ++report.autosave_writes;
+    }
+}
+
+void ServerWorldRunner::DrainAutosave(ServerTickReport& report) {
+    CollectAutosave(report, true);
+}
+
+void ServerWorldRunner::ServiceAutosave(ServerTickReport& report, std::uint64_t tick) {
+    auto interval = m_config.autosave_interval_ticks;
+    if (interval == 0 && m_config.autosave_default_when_unset && m_session->ActiveRegionsEnabled())
+        interval = kDefaultActiveRegionsAutosaveTicks;
+    const bool scheduled = interval > 0 && tick > 0 && tick % interval == 0;
+    if (m_config.sim_budget) {
+        // Keep periodic autosaves asynchronous off the tick thread while collecting completions
+        // at deterministic scheduled boundaries so replay SimBudget work traces match identically.
+        if (m_session->AutosavePending() && (scheduled || m_session->PersistenceSaveRequested()))
+            CollectAutosave(report, true);
+    } else {
+        CollectAutosave(report, false);
+    }
+    if (m_session->AutosavePending())
+        return;
+
+    if (m_autosave_retry) {
+        if (tick < m_autosave_tick || tick - m_autosave_tick < kAutosaveRetryTicks)
+            return;
+    } else if (!scheduled && !m_session->PersistenceSaveRequested()) {
+        return;
+    }
+    // Pressure alone retains the session's own retry policy.
+    m_autosave_scheduled = scheduled || m_autosave_retry;
+    m_autosave_tick = tick;
+    m_autosave_retry = !m_session->StartAutosave() && m_autosave_scheduled;
 }
 
 std::size_t ServerWorldRunner::SaveFullSnapshot() {
-    // Host-thread-only, after RunFixedTicks returns; never dispatch a save to workers.
     // write the FULL in-memory streamed-chunk set (not dirty-gated) so
     // a loaded session can adopt exactly this set. Reuses WorldSaveService.
     if (!m_booted || !m_session || !m_session->GetWorldSystem() ||
@@ -1267,6 +1843,8 @@ std::size_t ServerWorldRunner::SaveFullSnapshot() {
     if (save_dir.empty()) {
         return 0;
     }
+    ServerTickReport completed;
+    DrainAutosave(completed);
     if (!m_session->SavedPresetCompatible(save_dir)) {
         LUMINUMBRA_CORE_ERROR(
             "SaveFullSnapshot failed: destination preset or identity is incompatible");
@@ -1313,18 +1891,24 @@ std::size_t ServerWorldRunner::CreatureCount() const {
         .size();
 }
 
-void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
+ServerShutdownResult
+ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     if (m_shutdown) {
-        return;
+        return m_shutdownResult;
     }
     m_shutdown = true;
 
     if (m_booted && m_session) {
-        // The host tick loop has returned, so this cannot overlap autosave/snapshot.
+        ServerTickReport completed;
+        DrainAutosave(completed);
         // Save on shutdown via WorldSaveService (incremental contract: a
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;
-        m_session->SaveWorldState(&save_report);
+        const bool owes_save = !m_session->GetWorldSaveDir().empty();
+        m_shutdownResult.save_failed = !m_session->SaveWorldState(&save_report) && owes_save;
+        if (const auto& fault = m_session->GetRegionSchedulerFault()) {
+            m_shutdownResult.fault_message = fault->message;
+        }
         if (shutdown_save_report) {
             *shutdown_save_report = save_report;
         }
@@ -1335,11 +1919,28 @@ void ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_repo
             save_report.saved);
     }
 
+    m_replication = {};
+    m_snapshotTick = 0;
     m_session.reset();
     if (m_booted) {
         m_jobSystem.shutdown();
     }
     m_booted = false;
+    return m_shutdownResult;
 }
 
+} // namespace Luminumbra::Server
+
+namespace Luminumbra::Server {
+RegionalHashes RegionalHashes::Capture(const world::GameSession& session,
+                                       const std::string& ledger_bytes,
+                                       const std::string& page_bytes) {
+    const auto digest = [](const std::string& bytes) {
+        return bytes.empty() ? std::string{} : Persistence::StableChecksum(bytes);
+    };
+    return {digest(ledger_bytes),
+            luminumbra::ai::ComputeEcologySubHash(session.GetRegistry()),
+            digest(session.GetGroundObjects().canonical_bytes()),
+            digest(page_bytes)};
+}
 } // namespace Luminumbra::Server

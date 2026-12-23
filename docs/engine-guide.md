@@ -16,15 +16,61 @@ fallback, including when obsolete artifacts coexist with current region files.
 |---|---|
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
+| Terrain generation | `terrainGenerationRevision` must be the integer `1` in each world metadata file and region manifest |
+| Simulation authority | `authorityRulesRevision` must be the integer `25` in each world metadata file and region manifest |
+| Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
 | Far-LOD record payload | `FSD2` magic, payload version `3` inside the LMR1 container |
-| Terrain preset | New presets use integer `schema_rev: 8` with sampling revision `2`; revision `6` and omitted revisions retain historical missing-field semantics |
+| Terrain preset | New presets use integer `schema_rev: 9` with sampling revision `3` or `4`. Revision `6` and omitted revisions retain historical missing-field semantics |
 
 Manifest schemas v1 and v2 are distinct from LMR1 container v2, FSD2 payload
 v3, and project version 0.3.0. Lod-0 records retain the canonical
 `world_state_snapshot.v1` in-memory serialization. This does not restore support
 for obsolete on-disk snapshots, their backups, LMR1 v1, or older far-LOD payloads.
+
+### Terrain generation compatibility {#terrain-generation-compatibility}
+
+Revision 1 records the corrected simplex noise arithmetic. Mixing previously
+generated chunks with new ones could create seams. Every platform, including
+GCC and Clang builds, refuses revision 0 and saves that omit the marker before
+reading any chunk. There is no migration. The diagnostic reads
+
+> This world predates the current terrain generation and cannot be opened. Create a new world; migration is not supported.
+
+`WorldSaveService::kTerrainGenerationRevision` applies to both indexed and
+unindexed saves. A new world can have only `world_info.json`. Standalone
+snapshots can begin with chunks, a plant roster or a region ledger and use
+`chunks/region/world-manifest.json` without world metadata. Each control
+file that exists must carry the current revision. Removing both controls
+from a populated snapshot also causes refusal. An unsupported higher integer
+signals a future format. A negative or non-integer value is corrupt.
+The LMR1 payload, simulation authority rules and world hash encoding are
+unchanged. Revision 1 also excludes worlds saved before the chunk-boundary
+meshing fix. Within admitted worlds, `terrainMesherRevision` independently
+controls whether saved meshes can be reused.
+
+### Simulation authority compatibility {#simulation-authority-compatibility}
+
+In v0.3.3, idle scheduling history depends on simulation ownership independently
+of which chunks the renderer has streamed. Fixed-tick regional water and this
+eviction policy follow `sim.active_regions` in production. Saves in both region modes use
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 25 with
+active regions and `kNonRegionalAuthorityRulesRevision` 20 otherwise.
+
+Every present metadata file and region manifest must carry
+`authorityRulesRevision` 25. Missing and older markers require a new world.
+Malformed and future values also fail admission before chunk decoding or
+replacement. No migration is available. The snapshot index, LMR1 payloads,
+water debt and scheduler cursor encodings stay unchanged.
+
+The `luminumbra.plants.v2` member in `chunks/region/plant-entities.json` has its
+own revision. Its `authority_revision` field must equal `kPlantEnvelopeRevision`
+(24) in both region modes. This revision changes only when the plant snapshot
+layout or semantics change. The loader still checks world metadata and the
+manifest before loading plants.
+
+### Terrain presets and metadata
 
 `generation_params.terrain.shaping.enabled` and
 `generation_params.features.cave_style` are retired selectors. Their **presence
@@ -48,8 +94,9 @@ of the canonical preset JSON (`nlohmann::json::parse(...).dump()`), independent 
 whitespace and distinct from the runtime identity that includes dependencies.
 A marked save refuses a missing embedded preset, a missing or mismatched identity,
 or an unsupported preset format; it never substitutes packaged content. Refusal
-does not modify files. Only legacy saves without the marker and embedded preset
-may fall back: the eight packaged names resolve to frozen revision-6 copies in
+does not modify files. A save with the current terrain generation revision may
+still lack both `presetFormat` and the embedded preset. In that case the eight
+packaged names resolve to frozen revision-6 copies in
 `worlds/atlas/presets-rev6/`, and other names retain their original atlas path.
 Any recorded legacy identity is still verified. Resaving an opened legacy world
 embeds its exact preset and records the marker and identity. This is preset
@@ -78,6 +125,19 @@ conversion for nonnumeric text on the toolchain that created the world; reopenin
 and resaving retain that absence. This additive conversion version is independent
 of the metadata envelope and leaves world-hash encoding unchanged.
 
+New worlds also record uint32 `terrainMesherRevision` in `world_info.json`: the
+revision of the terrain mesher whose output the world's chunk records may hold
+(`kTerrainMesherRevision` in `MarchingCubes.h`; bump it whenever mesher output
+changes for the same input). Saved terrain meshes are reused on load only when the
+stored value equals the current constant. An absent, older or newer value drops the
+persisted terrain mesh of every adopted chunk that has terrain authority and queues
+it for the normal remesh; water meshes come from a separate generator and are kept.
+A save made by this build stamps the lower of the revision the world was opened with
+and the current constant, because partial saves leave older chunk records in place:
+an upgraded old world keeps its stale (absent) stamp rather than vouching for records
+it did not rewrite. Readers and writers refuse a value that is not an integer in
+the uint32 range. The field is additive and does not change `kAuthorityRulesRevision`.
+
 LREC1 server recordings store `(uint64(1) << 32) | resolvedSeed` in the existing
 `seed` slot and retain the original `seed_string`, including empty input. Playback
 uses the low uint32 word when the upper word is 1; otherwise it resolves the
@@ -97,13 +157,14 @@ invalid JSON or invalid version types are corruption failures.
 ### Active-region ledger
 
 The enabled host persists `chunks/region/active-regions.arl` through the same
-atomic replacement primitive as region containers. Its complete ARL1 version-1
+atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-No measured caps or distant system consumers are activated by this foundation.
-The regional plants/water continuation stack (issue #242) is planned for v0.3.1;
-performance/default enablement remains v0.4.0 (issue #320).
+Under [authority rules revision 25](@ref simulation-authority-compatibility),
+the default scheduler retains edited regions through streaming eviction and
+runs regional water once per simulation tick. Profiling is deferred to
+v0.8.0 (issue #610).
 
 ### Simulation clock metadata {#simulation-clock-metadata}
 
@@ -152,6 +213,7 @@ indices, entities, ledger timestamps or weather history.
 | Field / condition | Validation |
 |---|---|
 | `simulationTick` | JSON unsigned integer in `[0, 2^62)`; absent means zero |
+| `legacyAmbientTick` | Regions-off worlds only: JSON unsigned integer, written once the world has ticked; absent means tick zero, and any other JSON type or a negative value refuses the open |
 | Version 2 calendar | Exactly `version`, `dayLengthTicks`, `daysPerYear`, `daylightNumerator`, `daylightDenominator`, `lunarCycleDays`; version is integer 2 |
 | `dayLengthTicks` | JSON integer in `[1, 2^31)` |
 | `daysPerYear` | JSON integer in `[1, 366]` |
@@ -234,8 +296,8 @@ append three LE `u32` fields: `daylightNumerator`, `daylightDenominator`,
 `lunarCycleDays` (28 payload bytes). They encode resolved values independently
 of source JSON. Representable legacy calendars preserve their enabled-clock
 hash bytes. The calendar change leaves container v2, LMR1, ARL1 and entity/chunk
-formats unchanged. Lockstep and LREC1 use version 3 for configuration and preset
-identity binding; see the [identity contract](development/system-config-identity.md).
+formats unchanged. Lockstep Hello v4 and all supported LREC1 versions bind
+configuration and preset identity. See the [identity contract](development/system-config-identity.md).
 Save calls inside a simulation catch-up batch remain refused; successful
 snapshots observe completed tick boundaries.
 
@@ -399,9 +461,9 @@ resolved preset-content identities before admitting state or stepping ticks. The
 content identity binds canonical preset JSON and a sorted manifest of exact biome
 and structure dependency bytes; generation uses that immutable snapshot. Runtime
 and soak TCP slots release peers that fail to complete a matching Hello within
-10 seconds (issue #315). The shared networking Hello is version 4; LREC1 replay
-uses version 3 for complete streams and version 4 for diagnostic suffixes with
-an elided prefix. Readers accept both; older Hello layouts are refused. See the
+10 seconds (issue #315). The shared networking Hello is version 4. Replay readers
+distinguish complete recordings from diagnostic suffixes with an elided prefix.
+Older Hello layouts are refused. See the
 [identity contract](development/system-config-identity.md) for the effective
 SystemConfig/presentation split, refusal rules and dependency encoding.
 
@@ -526,13 +588,16 @@ simulation or hash results; a failed artifact is never reported as successful.
 On desync, the recorder finalizes LREC1 at the configured dump destination and
 populates the existing `LockstepStatus::dump_path` (the server's peer destination
 still appends `.peer`). It keeps every retained input and the local checkpoints
-through the divergence. When the prefix has rotated away, the header is version 4 and an `ElidedPrefix`
+through the divergence. When the prefix has rotated away, an `ElidedPrefix`
 record contains its last tick and a rolling FNV-1a digest of its exact encoded
 record bytes. `ReadReplay` exposes `elided_through_tick` and
 `elided_prefix_digest`; these artifacts support diagnostics, and `--replay`
-explicitly refuses to replay them from the seed. Recordings with no elided
-prefix keep the byte-identical version-3 LREC1 contents. The optional
-`LockstepHooks::record_replay_tick` remains available for additional bounded,
+explicitly refuses to replay them from the seed. LREC1 uses 3/4 for legacy complete/suffix
+recordings, 5/6 for the original authority boot and 7/8 for scheduled weather.
+The [body controller fixture](@ref body-network) uses 9/10 with a version 2
+boot descriptor. It retains only consumed ticks through the divergence and
+checks the final tick even when it falls between scheduled checkpoints.
+The optional `LockstepHooks::record_replay_tick` remains available for additional bounded,
 caller-owned recording; the buffering `ReplayWriter` must not be used as an
 unbounded full-session sink.
 
@@ -541,6 +606,96 @@ both GNS and Steam sockets. Loopback and TCP always deliver reliably and ignore
 `FrameDelivery`. CI builds the GNS implementation against upstream headers and
 libraries; that compile coverage does not test a live GNS/Steam multi-client
 connection. The owner-provided Steam SDK needs separate build validation.
+
+#### Layered terrain collision {#terrain-layer-contacts}
+
+The controller and Jolt use the same terrain samples. In each 16 m column,
+`SHIELD_WorldSystem` resolves edited, parked and committed terrain and
+generates missing pristine slabs with the mesher's full-resolution SDF.
+Render LOD and worker completion do not select collision. The vertical band
+includes the highest surface slab, four slabs below it and up to three more
+for relief. This gives at least 64 m below the high point within world bounds.
+Deeper cavities lie outside that band.
+
+A lattice site with air below the upper surface marks the adjacent cells.
+Each marked cell uses the marching-cubes crossings, including the floor,
+walls, underside and exposed surface. Edge positions round to millimetres.
+Marked cells with no crossings stay open throughout the band. The remaining
+cells retain the heightfield diagonal. An unmarked column keeps its
+original Jolt heightfield. A layered column uses one static mesh in the
+same body slot. Jolt mesh quantization can slightly
+change even exposed surface contacts there. Water remains a separate
+medium. A flooded floor still supports contact, and the water surface
+does not act as a solid.
+
+Each SDF face has a stable identity from its column, cell, voxel height
+and table triangle. The frozen view sorts candidates by identity. Standing
+controllers can step 0.7 m on layered terrain and walk slopes through
+50 degrees. The capsule must clear the roof throughout
+the step. Jolt avatars and creatures now use the player's stair sweep,
+including on the surface. The standard integer biped keeps its original
+step and slope limits on ordinary heightfields and explicit solids.
+
+Each simulation horizon admits up to 128 columns and replaces at most 128
+shapes per preparation. Each column takes up to eight 17³ lattices and
+16,384 layer triangles (at most 458,752 bytes of facet storage) plus at
+most 512 ordinary triangles. Excess geometry refuses publication. The
+128-entry cache shares immutable geometry with the view. A steady tick
+reuses published shapes. Digging and filling
+invalidate affected columns even when the roof height stays unchanged.
+Restoration derives the same triangles from saved authority and the preset.
+The authority revision changes because these contacts affect motion.
+The terrain generator and save payload formats stay unchanged.
+
+Run the `CaveCollision.*` tests in `surface_query_test` for the roofed
+floor probe, underground walks, edit and restore, and lockstep replay.
+At seed 8675309 the probe finds 102 dry samples in Caverns and 23 in
+Cave Dense. The Caverns walk starts at `(-269, -20.5, -672)` and checks
+ground contact, roof cover and water on each frame in both directions.
+`BodySweepCourse.LayeredStepSlopeAndHeadroom` in `common_tests` checks
+the step, slope and clearance limits.
+
+#### Player and avatar saves {#player-controller-save}
+
+An ordinary walking save records the feet plus `1.8 × 0.95` metres on Y.
+The inverse always uses this same standing height, including after a change
+of rig or stance. Detached Noclip saves the camera anchor. The isolated
+biped host admits an anchor-only world as an idle player after checking the
+world identity, profile, bounds and standing clearance. It refuses a spawn
+save that would orphan another owner, a shared action or a held object.
+
+The [body migration](@ref body-migration) introduces **controller scalar
+version 3** for explicitly selected bipeds. Legacy Jolt controllers still
+use scalar 1. Both tag double precision at bit 16 and refuse a different
+precision. The rigid scalar remains 2. The world container stays at 2,
+indexed metadata at 3 and terrain generation at 1. The outer
+`Persistence::OwnerContinuation` stays at 2 with the same 40-byte avatar
+wrapper. Avatar ID, feet, facing and velocity must match the body projection
+bit for bit.
+
+The little-endian biped scalar starts with a 32-bit version and 32-bit
+payload length. The payload contains the controller kind, wrapper ID, typed
+body key with generation, 16 hex digits of body identity, length-prefixed
+canonical body state, committed collision shapes, pending impulses, buffered
+offline commands, equipment masses, injury flags and optional custody
+record. Counts and lengths use 32 bits. Each committed shape retains its
+role, index and two segment ends. A positive radius describes a capsule.
+A zero radius marks a box with coincident ends at the centre, followed by
+three signed 64-bit half extents in millimetres and the four signed 32-bit
+components of its local rig quaternion. The loader refuses scalar 2 biped
+saves because their enclosing capsules cannot recover the authored boxes.
+A 64-bit FNV-1a checksum covers the header and payload. The limits are 4096
+bytes per canonical state, 64 KiB per scalar, 1 MiB of combined owner data
+including wrappers and terrain samples, and 1536 KiB for the encoded record.
+
+A session declares its save policy at creation. Exact saves require a
+complete tick boundary and use the existing full snapshot and undo journal.
+An exact record takes precedence over the spawn anchor. The reader restores
+terrain and rigid owners in scratch, then validates the ordered body group,
+action slices, retained items, support and clearance before adoption.
+An incompatible or incomplete exact record refuses the load. Offline
+reopen keeps the input queue and future commands. A fresh network join
+uses a new session epoch and drops the old transport buffer.
 
 #### Field-page save format (FPG1)
 
@@ -693,7 +848,31 @@ lane with software GL and Vulkan device bring-up and calibration-cube parity;
 they do not provide a shipping second renderer. The G-buffer already supplies
 camera reprojection and instanced foliage wind-sway motion to TAAU. Previous
 rigid-object transforms and previous skinned bone poses remain missing.
-Far-tree impostors are enabled at startup by default when atlas baking succeeds.
+
+Far-tree impostors are enabled by default. At load, the renderer selects an
+atlas tier from detected VRAM capacity. Changing the texture pool adjusts
+resident mips within that tier. A species can set a shorter
+[draw distance](@ref parts-canopy).
+
+| Hardware tier | Views | Image side | Bytes per BC7 image with mips | Maximum range | Atlas share of texture pool |
+| --- | --- | --- | --- | --- | --- |
+| GTX 1060 (up to 6 GiB) | 8 × 8 at 128 px | 1024 px | 1,398,128 | 1500 m | 1/8 |
+| RTX 4070 (above 6 GiB) | 12 × 12 at 170 px | 2048 px | 5,592,432 | 3000 m | 1/4 |
+
+If the driver omits capacity, a recognized Low GPU model selects the smaller
+tier. Other models use the larger tier subject to the pool cap.
+
+Each mesh variant gets its own albedo and surface image pair. Enable **Share
+tree impostors per species** (`shared_tree_impostors`) in graphics settings
+to keep only the first variant's pair per species. Nearby trees retain their
+mesh variants. Temporal antialiasing dithers the handover in both directions.
+
+The pool meter counts both images and every resident mip. The renderer also
+limits atlas memory to the space below 90% of the pool after material arrays
+and the lookup table. Under pressure it drops the largest mip across the
+species until the set fits. If even 256 px images exceed the cap, it releases
+the set and uses the mesh fallback. Mesh LOD policy stays independent.
+Packed chains in CPU memory allow detail to return when the pool grows.
 
 Scene depth uses `GL_DEPTH_COMPONENT32F` with reversed-Z and
 `glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE)`: the 0.1 m near plane maps to 1,
@@ -721,6 +900,19 @@ The weather fog layer activates for fog weather; clear-air haze belongs to the
 aerial pass. Both layers account for how much of an elevated sightline passes
 through air near the ground.
 
+Live thunder and lightning consume the same visible weather events, including
+the strike tick, storm salt, position and magnitude. The terrain height sampled
+at impact fixes both the listener distance and the base of the bolt. Thunder
+travels at 343 m/s. The renderer keeps the eight strongest flashes, resolving
+ties in schedule order. Each flash reserves one of the 32 point-light slots
+for its lower channel, leaving the remaining slots for the nearest scene lights.
+Clipping the bolt out of view still lets it light nearby ground.
+
+The moving cloud field can screen up to 35% of the flash even at night.
+The point light uses the same rain-darkened albedo and film-dependent roughness
+as other lights. The weather capture checks the light count, cloud shadows and
+wetness alongside the measured pulse, bolt shape and contrast.
+
 Underwater effects require the camera to be between a water bed and its surface.
 Dry underground space below sea level remains air. Underground streaming retains
 a bounded full-SDF neighbourhood around the player below the surface band,
@@ -746,6 +938,17 @@ Audio coverage includes synthetic silent-WAV bank fixtures for manifest paths,
 event references and species calls, mixer/environment math, volume readback math,
 and physics-backed occlusion tests. These tests do not establish the fidelity of
 external recordings, device playback or a complete reverb implementation.
+Environmental audio authoring packs use the `client_cosmetic` JSON schemas and
+validator documented in [audio-authoring-schemas.md](audio-authoring-schemas.md).
+
+`Luminumbra::Client::Audio::AcousticEnvironmentEstimator` estimates surrounding
+enclosure openness, characteristic room size, and three-band surface absorption
+(from `data/common/physical_materials.json`) using a bounded spherical probe
+ring amortised under a fixed per-frame ray budget. It maps those metrics to
+reverb parameters with spatial and output hysteresis so small listener motion
+does not oscillate the reverb stage. Authored overrides per zone or per biome
+(`reverb.override: true` in `biomes.json`) replace the estimate so stylised
+spaces keep explicit tuning.
 
 ## Headless server
 
@@ -765,6 +968,51 @@ new common feature remains genuinely headless.
 Avatar state contributes to the `entities` sub-hash. Opt-in creature and plant
 rosters exercise simulation and persistence through separate ecology and plant
 sub-hashes in the composite world hash.
+
+### Edited terrain {#edited-terrain}
+
+Use `--edited-terrain` to run the heavy save and reload comparison with
+a fixed voxel roster. From the repository root, capture the short fixture with
+
+```sh
+build/debug/bin/luminumbra_server_app --root . --edited-terrain \
+  --preset default --seed 424242 --radius 1 --collision-radius 1 \
+  --test-streaming-radius-cap 2 --ticks 2 --heavy-resim 1 \
+  --artifact build/edited-terrain.json
+```
+
+At tick zero the runner digs a 3 m sphere across the west face of the spawn
+chunk, fills the inner 1.5 m and paints the solid core stone. Each stage
+records six lattice samples in increasing X order. The middle two are the
+shared node read from each chunk. The outer samples stay air after the fill.
+After `--ticks` steps the server saves a full snapshot, reopens it in another
+runner and advances both worlds by `--heavy-resim` steps. Each count must
+be an integer from 1 through 54,000.
+
+The `luminumbra.server_tick_heavy.v1` artifact adds `edited_terrain.center`
+and four stages under `edited_terrain` named `initial`, `dig`, `fill` and
+`material`. Pin `world_hash` and `sub_hashes.terrain` at each stage and at
+the top-level checkpoints `original_at_save`, `loaded_at_load`,
+`original_final` and `loaded_final`. Ignore the throwaway `world_id`.
+Each checkpoint also reports the observed `sdf` and `materials` arrays.
+Exit 0 requires matching saved and continued state. A failed edit, capture,
+comparison or artifact write returns 1. Missing output paths, invalid tick
+counts, conflicting modes and existing world IDs return 2.
+
+### Smoke budget profiles {#smoke-budget-profiles}
+
+`--sim-budget-profile <path>` enables paired smoke and telemetry. Supply a
+`luminumbra.sim_budget_profile.v1` JSON object of at most 64 KiB. The optional
+`stages` and `residency` maps take unsigned integer caps, including zero.
+The former accepts timed stage names and work counter names such as
+`active_region_due`, `streaming_generation` and `streaming_meshing`. The latter
+can measure `streamed_sdf`, `streamed_heightmap` and `streamed_mesh`. Omit
+`region_scheduler` to retain the configured scheduling defaults.
+
+The CLI refuses malformed or unreadable profiles before boot with exit 2.
+An exceeded cap, missing observation or replay mismatch fails smoke with
+exit 1. Inspect `sim_budget.enforcement.violations` and `unevaluated` separately.
+An unknown counter name remains unevaluated even if no observed limit failed.
 
 ## Data and configuration
 
@@ -796,6 +1044,25 @@ the debug HUD and diagnostics. See [Far world horizon v2](far-world-horizon-v2.m
 for the config example and qualification gates. Saved-world far production
 authority remains fixture-only until FW S8 (v0.3.1); the renderer reports an
 explicit unavailable/refusal diagnostic.
+
+### Gamepad input {#gamepad-input}
+
+The client picks one gamepad backend at startup. GLFW is the default on all
+platforms. On Windows, `LUMINUMBRA_ENABLE_GAMEINPUT=ON` first tries GameInput
+v4. If creation or device callback registration fails, one warning gives the
+reason and the client uses GLFW for the session. An empty device list keeps
+GameInput active for hot-plug. The public header and loader are MIT licensed.
+The separately licensed runtime must be installed for GameInput and is not
+bundled. See [GameInput setup and redistribution](@ref gameinput-dependency).
+
+GLFW recognizes pads in its SDL mapping database. GameInput accepts devices
+exposing `GameInputKindGamepad`, with Guide available through system-button
+readings. A generic joystick may lack either mapping. Each backend keeps one
+primary pad until disconnect. A reconnect, even between polls, starts a new
+connection. `GamepadInput` applies dead zones, rebinding and the keyboard
+gameplay gate. Held controls on a new pad or across UI capture stay suppressed
+until released or centred. Only the resulting `GamepadFrame` enters the
+existing `PlayerController` command path.
 
 ### Developer console
 
@@ -854,6 +1121,7 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_MOON_WRAP_FLOOR` | Float, default `0.25`; parse failure retains the default. The C++ environment parser does not clamp it. | Once per process on first lighting use |
 | `LUMIN_CAVE_AO` | `enabled,maxDist,floor,steps,thickness`; defaults `1,24,0.06,8,1.5` (on). Parses a float prefix with an integer fourth field; unparsed fields retain defaults. This is screen-space cave/sky-visibility AO, independent of terrain cave generation. | Once per process on first lighting use |
 | `LUMIN_SCENT_DECAL` | On when absent. Exactly `0` disables the scent ground decal; other values enable it. Requires scent data to display. | Cached on first scent-decal initialization |
+| `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
 | `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
 | `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty or unknown values select GL. Exposed by the RHI selector helper; the shipping client does not call it and it does not switch its renderer. | Each `SelectedBackendFromEnv()` call; no static cache |
@@ -869,10 +1137,181 @@ flag, default on: explicit false selects Medium, with 8×8 cells per 16 m chunk 
 `GameSession` applies the chosen resolution at world creation/load; the underlying
 solver also supports amortized grid resizing. See the [water limits](known-limitations.md).
 
+### Ground traces
+
+The client samples grounded walking, combustion transitions and predator catches
+after simulation ticks. Each entry into a one-metre cell increases soil tint and
+reduces grass density and height. Four crossings leave about a quarter of the
+blades at a quarter of their height. Fire suppresses grass and darkens the soil
+until 900 simulation ticks (30 seconds) after burnout. Regrowth restores any
+underlying path or blood stain.
+
+World authors can supply `worlds/atlas/ecotopes/<worldType>.json` with an
+`old_roads` array of world-space ground positions in metres. For example,
+`{"old_roads":[[12,8,-5],[13,8,-5]]}` seeds two fully worn cells. Missing
+inputs leave the ground untouched.
+
+The renderer publishes up to 256 changed cells per frame, including seeds and
+expirations. Bursts drain over subsequent frames. A 512 by 512 cache checks
+world tile and ground height before applying each stamp. Distant cells sharing
+a slot evict one another. Traces reset on world entry and never enter simulation
+authority, saves or replication.
+
+## Install and embed the runtime {#installed-runtime-sdk}
+
+Build the standalone C++20 SDK with a compatible host toolchain. No game
+checkout, dependency downloads or asset installation are required.
+
+```sh
+cmake -S tools/sdk -B build/sdk -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sdk --config Release --parallel 1
+cmake --install build/sdk --config Release --prefix "$PWD/build/prefix" --component SDK
+```
+
+Point the consuming project's `CMAKE_PREFIX_PATH` at the installed prefix.
+Select individual services in the host's CMake project.
+
+```cmake
+find_package(Luminumbra CONFIG REQUIRED COMPONENTS Runtime SimulationClock)
+target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClock)
+```
+
+| Imported target | Interface |
+| --- | --- |
+| `Luminumbra::ABI` | C plugin procedure tables and the inline C++ body feature helper |
+| `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
+| `Luminumbra::Runtime` | `ModuleRegistry`, `LifecycleGraph`, `PhaseScheduler` and execution traces |
+| `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
+| `Luminumbra::Commands` | Local command dispatch via `luminumbra/core/CommandRegistry.h` |
+| `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
+
+For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF` at
+standalone configure time. Use the C ABI for native plugins across toolchains.
+
+The independent project in `test/sdk/runtime_hosts/` builds a headless command
+host and an X11 window host. Configure with `-DBUILD_GRAPHICAL_HOST=OFF` to
+omit X11. On Linux, `python3 -I -B test/sdk/test_installed_sdk.py --hosts`
+builds a minimal producer, relocates its installation, deletes the producer
+and builds both consumers. It runs each executable twice from an empty directory
+after removing the installation. The graphical check uses `xvfb-run` for
+window creation and pixel readback.
+
+### Host a headless game session {#sdk-session-host}
+
+The full engine build adds `Luminumbra::SessionHost` to the SDK. From a configured
+Release engine build, install the shared library, public header and default
+simulation content together.
+
+```sh
+cmake --build build --config Release --target luminumbra_session_host --parallel 1
+cmake --install build --config Release --prefix "$PWD/build/prefix" --component SDK
+```
+
+Set `CMAKE_PREFIX_PATH` to that prefix in the game project. Use a matching C++20
+toolchain and runtime. On Windows, deploy the installed DLL beside the executable.
+
+```cmake
+find_package(Luminumbra CONFIG REQUIRED COMPONENTS SessionHost)
+target_link_libraries(game PRIVATE Luminumbra::SessionHost)
+enable_testing()
+add_test(NAME GameSessionSmoke COMMAND game "${Luminumbra_SESSION_ROOT}")
+```
+
+Pass the content directory from `Luminumbra_SESSION_ROOT` and a writable save root
+to the host. The latter contains `worlds/saves/<id>/`. Use a nonempty seed for
+repeatable creation. The engine assigns a separate ID to each new world.
+
+```cpp
+#include <luminumbra/session/SessionHost.h>
+
+bool RoundTrip(const std::filesystem::path& content_root, const std::filesystem::path& save_root) {
+    using namespace luminumbra::session;
+    const SessionPaths paths{content_root, save_root};
+    WorldId id;
+    std::string hash;
+    {
+        SessionHost game(paths, NewWorld{"Example", "1337"});
+        id = game.world_id();
+        game.tick();
+        hash = game.world_hash();
+        game.save();
+    }
+    SessionHost resumed(paths, id);
+    return resumed.tick_count() == 1 && resumed.world_hash() == hash;
+}
+```
+
+Each call to `tick()` runs one fixed simulation step. The host owns the ECS,
+world and persistence services. It leaves rendering, player input and networking
+to the game. Use it on one thread and save explicitly. Failed operations throw.
+The independent project in `test/sdk/session_consumer/` exercises reload,
+continuation and corrupt save refusal against a relocated installation.
+
+### Register simulation services {#sdk-simulation-services}
+
+The headless example in `test/sdk/runtime_hosts/headless.cpp` binds a machine
+battery and service interval to fields of its own record. Include
+`luminumbra/core/Behavior.h` for these header-only operations. A `Resource`
+clamps each adjustment. A `Lifetime` advances to the first terminal tick and
+leaves the transition to the host. Register scored actions with a fresh
+`UtilityChoice` each evaluation. The highest finite score wins, with the
+lowest nonnegative ID breaking ties. The default budget is 256 actions.
+These bindings allocate no storage for instances. The host owns the records,
+their serialization and the policies for scoring and transitions.
+
+Use `OrderedEventBus::schedule_at` with an absolute tick or `schedule_after`
+with a clock and a delay. During catch-up pass the executing tick instead
+of the clock, which already points to the end of the frame. Drain once per
+executed tick. Events run by tick, signed lane and then sequence. The returned
+sequence can be cancelled until the due batch starts. A handler's publications
+enter the next batch. A `subscribe_when` predicate runs at delivery and can
+skip that handler. The default queue admits 16,384 records and 8 MiB of text.
+
+At a completed tick boundary, save the clock alongside the queued records
+and next sequence returned by `snapshot()`. Restore the queue with `restore()`
+and bind the same handlers in the same order. Cancellation leaves a gap
+in the sequence. The game's
+regional session already stores the queue and cursor in `SPN1`. Hosts without
+that persistence adapter must store the snapshot themselves.
+
+Link `Luminumbra::Fields` only for hosts using grids. Register up to 16 numeric
+channel IDs. An empty service allocates no cell buffers and steps zero cells.
+Each grid holds up to 1,048,576 row-major 16-bit cells. Signed adjustments
+saturate. Each step processes IDs in ascending order, applies integer decay
+and performs up to 16 four-neighbour diffusion sweeps with sealed edges.
+Diffusion uses one 32-bit scratch value per cell. Save the cells and host
+configuration, excluding scratch. The game's sparse field projects each
+active window into the same `FieldChannel` kernel.
+
+### Check extraction compatibility {#sdk-extraction-fixtures}
+
+Run `ExtractionCompatibility.*` in `world_open_refusal_test`. The fixtures
+in `test/fixtures/extraction/` were captured with the game implementations
+from `9cf3675ca7` before moving the queue, behavior and grid operations.
+Both populated hosts run the same seed, one avatar, eight creatures and
+six plants. Each tick must run the physics solver exactly once. The fixtures
+pin stage order, boot bytes, authority and subsystem hashes. Each host
+also replays the recording and reopens a save. The loaded and continued
+checkpoints are independent baselines. For instance, the outer host does
+not restore the fresh ecology roster. Authority revisions 18 and 21 cover
+the outer and regional paths respectively. Both paths reject revision 14.
+
+The preset test resolves each shipped and archived preset in both historical
+and new-world modes. It includes omitted settings and canonical bytes for
+the unversioned case and revisions 6 through 9. On a mismatch, inspect the
+reported JSON changes against the intended compatibility decision. Refresh
+only the affected fixture and rerun both hosts. The field fixture also pins
+the canonical projection and `EFS1` record across a page seam.
+
+For [edited terrain](#edited-terrain), `EditedTerrainContract` compares two
+independent server processes. The `ExtractionCompatibility` material test
+changes stone to soil while retaining the same geometry and requires distinct
+terrain hashes after painting, saving, loading and continuing.
+
 ## Embed the common engine
 
-The project does not yet install a stable SDK, but its in-tree hosts share this
-ownership pattern:
+The composed in-tree hosts also manage jobs and a game session. These interfaces
+remain private to the source tree. Their ownership pattern is shown below.
 
 ```cpp
 Luminumbra::JobSystem jobs;
@@ -935,11 +1374,22 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 
 ## Where to read next
 
+- [v1-compatibility-charter.md](v1-compatibility-charter.md) for the 1.0
+  compatibility charter covering saves, modding surfaces, native ABI, network
+  protocol, release platforms, stability tiers, deprecations, and CLI/config
+  contracts.
+- [Public API compatibility checks](public-api-compatibility.md) for the SDK
+  snapshot, native ABI layouts, mod manifests and Lua deprecation workflow.
 - [Architecture](architecture.md) for dependency boundaries.
 - [Development and testing](development.md) for builds and CI tiers.
 - [Performance measurement](performance.md) for relative regression gates.
+- [1.0 soak bar](v1-soak-bar.md) for multi-hour populated stability thresholds and owner playtest sign-off.
 - [Visual regression](visual-regression.md) for capture evidence.
 - [SHIELD SDF contract](shield/sdf-contract.md) for terrain invariants.
+- [Support and crash reporting](support-and-crash-reporting.md) for the crash report flow, local diagnostic log bundle layout, privacy guarantees, and `1.x` support/EOL policy.
+- [Security threat model](security-threat-model.md) for trust boundaries,
+  untrusted input mitigations, fuzzing coverage, third-party SBOM policy, and
+  crash-capture rules.
 
 ## Shipping defaults
 
@@ -995,8 +1445,8 @@ cache retries I/O failures at five-second intervals using the existing frame
 clock, logs only changed failure diagnostics and recovery, and caches successful
 loads (including empty directories and valid neighbours of malformed JSON).
 
-Hello v4 carries negotiated lockstep admission limits; complete LREC1 streams use
-version 3 and elided diagnostic suffixes use version 4. Binding species does not
+Hello v4 carries negotiated lockstep admission limits. Legacy LREC1 streams use
+version 3 and their elided diagnostic suffixes use version 4. Binding species does not
 change those layouts. A species mismatch refuses TCP admission, lockstep handshake
 and replay verification before simulation advances. Existing content-mismatch
 diagnostics apply; lockstep and replay name
@@ -1012,8 +1462,14 @@ container versions are unchanged. See the full
 Playback, vsync, TAAU, tier-1 froxel volumetrics, cave AO, scent decals and aether
 material gain 1 are on. `--no-audio`, `--volumetric-quality 0`, `LUMIN_CAVE_AO=0`,
 `LUMIN_SCENT_DECAL=0`, explicit config values and renderer setters remain available.
-User overlays contain only `user.*` plus `settings_schema_version` (currently 1,
-independent of world, save and protocol formats). Saved false vsync and saved
+User overlays contain only `user.*` plus `settings_schema_version` (currently 2,
+independent of world, save and protocol formats). Schema 1 keeps its graphics,
+controls, audio and developer settings. Older profiles start with hybrid theme C
+and reduced motion off. The next save records `user.video.theme_id` and
+`user.video.reduced_motion`. Accessibility policies, UI scaling bounds,
+colour-blind-safe palettes, subtitles/captions, localization catalogs, and
+pseudo-locale verification are documented in
+[accessibility-and-localization.md](accessibility-and-localization.md). Saved false vsync and saved
 volumes win over defaults. `user.graphics` owns presentation settings: a
 `base_preset`, its `preset_revision`, explicit `overrides` and optional detection
 metadata. A file without a schema version migrates to Ultra plus its explicit
@@ -1075,39 +1531,331 @@ five minutes at the canonical 30 Hz clock, to avoid saving every second during
 normal play. Smoke fixtures explicitly use 30 ticks to exercise saves at ticks
 30/60/90; explicit zero suppresses autosaves, including recorder fixtures.
 
-Preset revisions 7 and 8 resolve omitted island masks, surface breaks, biomes,
-biome relief, cliffs, rivers, lakes, structures and hydraulic/thermal erosion on.
-The biome table is `common/biomes.json`; structures resolve under the data root.
-Revision 6 and unversioned presets retain their historical omitted-field choices.
-Explicit false and an empty biome table remain off. New saves embed resolved
-choices; neutral knobs and UI controls use the same versioned resolver. Existing
-saved presets are read without rewriting their choices.
+## Terrain presets and headless qualification
 
-Schema 8 gates `generation_params.terrain.surface_sampling_revision: 2`
-(issue #453). New worlds and the shipping catalog select revision 2, so activation
-height samples and vertex materials use the complete heightmap shaping sequence.
-Older readers reject schema 8. Explicit sampling revision 1 is preserved;
-historical presets without the selector keep revision 1 and their original
-identity bytes. Its canonical identity remains at schema 7. Erosion continues to
-bake its historical substrate, preserving generated terrain in existing worlds.
+Revisions 7 through 9 turn on omitted island masks, surface breaks, biomes,
+biome relief, cliffs, rivers, lakes, structures and hydraulic/thermal erosion.
+A missing table field resolves to the historical `common/biomes.json`. Shipping
+presets explicitly use `common/atlas_biomes.json`. Empty string disables biomes.
+An absent table file warns and selects legacy classification. A malformed file
+fails admission. Revision 6 and unversioned presets retain their historical
+defaults. Explicit switches take precedence.
 
-The ordinary hills world is `worlds/atlas/presets/default.json`: its island mask
-is now on, alongside its already-enabled terrain features. Amplified, archipelago,
-caverns, cave-dense, mountains and temperate forest also enable their shipping
-features.
-`flat_lands` keeps its minimal identity with explicit opt-outs and structures on.
-Vulkan RHI, Steam and GNS defaults remain unchanged, as do developer diagnostics.
+### Biome borders
 
-`cave_dense.json` follows the Caverns revision-7 migration: island mask, biome
-relief and cliffs are on, and hydraulic/thermal erosion uses four iterations
-instead of eight, matching the retuned Caverns terrain. Its denser cave tuning
-is preserved: cave threshold `0.54`, surface-break density `0.55`, maximum feature
-radius `52` m. Its canonical preset identity changes from `e70158a4777ee36b`
-(frozen revision 6) to `a9296ce03a5d9f33` (shipping revision 8). The frozen copy
-has SHA-256 `5eff891c8d9f654ada480abf27b9cf9781cc86798fec60844bf28b1a7a4ae5e0`;
-the shipping copy has SHA-256
-`416c5a8d847c31e240fe3d103ed73e769131e3488a9ef1096076f01235d67a18`.
-Existing saves without an embedded preset use the frozen copy. The game
-repository's cave-dense qualification fixture and identity sidecar must select
-the intended revision: retaining the old fixture matches the frozen bytes;
-using shipping revision 8 requires updating both the fixture and its pins.
+Set `"blend_width_m": 16` alongside `biomes` in a biome table for an eight-metre
+transition on each side of a border. The value must be finite and nonnegative.
+Omitting it or setting it to zero preserves the original table hash, surface
+classification and scatter placement. The shipped tables retain this default.
+A positive width changes the terrain cache key.
+
+The first matching row still determines the biome ID, wildlife and reverb.
+For blended surfaces and vegetation, the sampler estimates distance in metres
+by dividing the climate margin by the local rate of change, measured with
+one-metre X and Z probes. It considers entry into higher-priority rows and
+exit from the winning row. The nearest different match gains weight linearly
+from zero at the edge of the band to half at the border. Unmatched columns
+keep their legacy material. A seeded draw per signed metre column selects
+one palette for all depths and mesh resolutions.
+
+Ground cover interpolates the climate and its rates from shared four-metre
+samples at each candidate position. The same weights interpolate vegetation
+density and determine which row supplies the ordered scatter keys. Each key
+maps through `data/common/atlas_content.json` to a scatter part, which selects
+the cover profile by part ID. Keep the ordered part lists in the scatter set
+consistent with these bindings. Both rows share one candidate budget and
+the same ground, spawn clearance and landmark checks.
+
+### Local climate and sound
+
+Each row in the biome table (`docs/schemas/biome-table.v1.schema.json`) can include
+an optional `environment` object alongside `climate` and `surface`. The climate
+ranges select the row. The environment changes how the camera and listener
+experience the current weather. This example gives a sheltered basin a cooler
+daylight colour and a stronger rain response.
+
+```json
+{
+  "wetness_bias": 0.15,
+  "wind_strength": 0.65,
+  "gust_scale": 0.8,
+  "weather_weights": {"rain": 1.2, "fog": 1.5},
+  "day_tint": [0.88, 0.96, 1.0],
+  "night_tint": [0.9, 1.0, 1.1],
+  "ambient_sounds": ["basin_frogs", "reed_rustle"]
+}
+```
+
+All multipliers accept 0 to 2 and default to 1.
+
+- `wetness_bias` accepts −1 to 1 and defaults to 0. It adds to surface film,
+  pore moisture and cloud coverage. Results stay in [0, 1].
+- `wind_strength` scales wind for foliage, particles, cloud drift and audio.
+  A second multiplier varies from 1 in calm air to `gust_scale` at full storm strength.
+- `weather_weights` scales precipitation, storm intensity, fog and cloud coverage
+  for the current category. Keys are `clear`, `overcast`, `rain`, `snow` and `fog`.
+  The simulation schedule stays unchanged.
+- `day_tint` and `night_tint` are RGB multipliers. The sky daylight factor
+  interpolates between the colours for the dome, sunlight and ambient light.
+- `ambient_sounds` adds up to eight unique sound bank event IDs as looping layers
+  over the global soundscape. It defaults to an empty list. Supply the example
+  IDs in your bank or substitute existing events. Missing events stay silent.
+
+Numeric values and loop gains follow the same `blend_width_m` as vegetation.
+A sound present on both sides keeps one voice at full gain. Leaving the band
+stops sounds exclusive to the other side. Unmatched columns use global settings.
+The table hash includes effective environment values and sorted sound IDs.
+Omitted and explicitly neutral environments preserve the original table hash.
+The preset dependency manifest still tracks the exact file bytes.
+
+### Compatibility
+
+Schema 9 gates sampling revisions 3 and 4. Creation selects 3 for an omitted selector.
+Atlas default explicitly selects 4 to preserve two metres of rock between the
+carved opening and cave noise. Saved revision 3 retains its original cave field.
+Saved historical omission still means 1 with canonical schema 7. Explicit 2 keeps
+schema 8, complete activation and material sampling, and the historical erosion
+substrate. Both earlier algorithms keep their old noise, material thresholds,
+dependency paths and cache keys. Never repoint the old biome file. Embedded saves
+retain their resolved choices. The revision-6 fallback and refusal rules above
+still apply. For example, the frozen cave-dense checksum is `e70158a4777ee36b`
+and the shipping checksum is `dd8b34e77fc8ee3d`. The new file has SHA-256
+`23b28d23e30b9aa20d9dca488ec08a1b2f628c0a8b7d592c802cb234e11cf798`.
+External qualification fixtures must select the intended revision explicitly.
+
+Revision 3 softens island shores, attenuates high amplitude at high frequency,
+and bakes erosion against the complete analytic surface. Climate changes
+landforms continuously. Cold uplands accentuate ridges, dry ground suppresses
+small detail and wet eroded lowlands settle into basins. Humidity breaks river
+courses at dry divides. Lakes stop lowering their water plane at sea level.
+The river band starts with a single bed at the valley fold. Moving its lower
+edge inward grows a second bank. Funnels are wide at the surface and even zero
+rounding can open a shaft. Sea level is 0 m. Dry lowlands use their own palettes.
+
+The atlas uses first matching row in file order. Climate intervals are increasing
+pairs in −1…1. Omitted dimensions cover the entire input. Alpine, desert,
+wetland and tundra come first, followed by badlands, highlands, woodland,
+strand and the plains fallback. Continentalness, erosion, peaks/valleys,
+temperature and humidity select the palette, vegetation and reverb. Continuous
+weights control height across row boundaries. Flat Lands keeps gentle relief,
+a dry surface and structures, with climate palettes enabled and relief shaping
+by biome disabled. Cave Dense retains its 0.54 threshold, 0.55 break density
+and 52 m maximum radius.
+
+### Settings contract
+
+`src/luminumbra_common/world/TerrainSettings.h` supplies inclusive loader bounds
+and response expectations. The advanced UI may expose narrower ranges.
+Names below are relative to `generation_params`. The first six rows belong to
+`knob_layer.knobs`. Move a knob through `ApplyKnobLayer` or `WriteKnobLayer`.
+A value of 0.5 preserves the authored control, including omitted fields.
+Advanced overrides win. The form sends only raw edits since seeding. A saved
+preset reuses its original baseline, so reopening cannot compound a response.
+Malformed UI knobs warn and finite outliers clamp with a warning. The engine
+rejects invalid direct vectors. A saved vector, baseline and override list describe
+the resolved raw controls for editing. Loading generation parameters never
+applies that vector a second time. Name, description and realism exemption
+are metadata. Schema selects compatibility and defaults.
+
+Switches gate their respective numeric fields. Erosion needs passes and a
+nonzero offset budget. Relief needs a biome table. Entrances require caves
+and surface breaks. A disabled cave field may use frequency zero. Each spline
+has 2–128 finite pairs, strictly increasing inputs in −1…1 after conversion to
+float, and outputs in the listed range. The river minimum must be strictly
+below its maximum. The feature radius must be smaller than the cell pitch.
+Other out-of-range inputs fail before a content identity is issued.
+
+The sweep varies one control over low, middle and high values, or both choices
+for a switch. It pools the three fixed seeds. Feature-specific fixtures keep
+dependent gates open and avoid saturation. Up and Down require ordered means
+within 0.00001 and a net change greater than 0.00001. Distribution requires
+a change in the sampled field at every step, with absolute differences summing
+to at least 0.00001. A field can move geographically with unchanged total area.
+Non-finite samples fail.
+
+| Metric | Measurement |
+| --- | --- |
+| Height | Surface elevation in metres |
+| Spread | Mean square height with zero offset and isolated relief |
+| Detail | Absolute one-metre second difference |
+| Mask | Island weight |
+| Erosion | Absolute displacement from the analytic surface |
+| Climate | Biome ID field |
+| Water | Water depth above the bed, zero on dry land |
+| River | Share of points with river influence |
+| Air, Cave | Air fraction and positive density 40 m below the surface |
+| Opening | Signed density at three depths below accepted mouths |
+| Radius, Sites | Mean break radius and accepted break count in a fixed area |
+| Structures | Number of scheduled structure sites |
+| Revision | Classified vertex material field |
+
+| Control | Kind | Range | Metric | Response |
+| --- | --- | --- | --- | --- |
+| `mountainousness` | Real | 0…1 | Height | Up |
+| `ruggedness` | Real | 0…1 | Detail | Up |
+| `wetness` | Real | 0…1 | Water | Up |
+| `erosion` | Real | 0…1 | Erosion | Up |
+| `climate` | Real | 0…1 | Climate | Distribution |
+| `feature_density` | Real | 0…1 | Sites | Up |
+| `terrain.surface_sampling_revision` | Integer | 1…4 | Revision | Distribution |
+| `terrain.base_frequency` | Real | 0.0001…0.05 | Height | Distribution |
+| `terrain.base_amplitude` | Real | 0…200 | Spread | Up |
+| `terrain.octaves` | Integer | 1…8 | Detail | Up |
+| `terrain.persistence` | Real | 0…1 | Detail | Up |
+| `terrain.lacunarity` | Real | 1…3 | Detail | Up |
+| `terrain.height_offset` | Real | -128…256 | Height | Up |
+| `terrain.island_mask_enabled` | Flag | false / true | Mask | Distribution |
+| `terrain.island_mask_frequency` | Real | 0.0001…0.02 | Mask | Distribution |
+| `terrain.shaping.continentalness_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.erosion_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.peaks_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.peaks_amplitude` | Real | 0…150 | Height | Up |
+| `terrain.shaping.domain_warp_amplitude` | Real | 0…60 | Height | Distribution |
+| `terrain.shaping.domain_warp_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.continental_spline` | Spline | -200…200 | Height | Up |
+| `terrain.shaping.erosion_spline` | Spline | 0…2 | Spread | Up |
+| `terrain.shaping.peaks_spline` | Spline | 0…1 | Height | Up |
+| `terrain.hydro.enabled` | Flag | false / true | Erosion | Up |
+| `terrain.hydro.iterations` | Integer | 0…32 | Erosion | Up |
+| `terrain.hydro.cell_size_m` | Real | 2…32 | Height | Distribution |
+| `terrain.hydro.talus_height` | Real | 0…16 | Erosion | Down |
+| `terrain.hydro.thermal_rate` | Real | 0…1 | Erosion | Up |
+| `terrain.hydro.rain_per_sweep` | Real | 0…0.1 | Height | Distribution |
+| `terrain.hydro.solubility` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.deposition` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.evaporation` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.sediment_capacity` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.max_offset` | Real | 0…32 | Erosion | Up |
+| `biomes.table` | Table | empty / data path | Climate | Distribution |
+| `biomes.culture_table` | Table | empty / data path | Culture | Up |
+| `biomes.temperature_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
+| `biomes.humidity_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
+| `biomes.relief_enabled` | Flag | false / true | Height | Distribution |
+| `biomes.relief_strength` | Real | 0…1 | Height | Distribution |
+| `features.caves_enabled` | Flag | false / true | Air | Up |
+| `features.cave_frequency` | Real | 0.001…0.1 | Cave | Distribution |
+| `features.cave_threshold` | Real | 0…1 | Air | Down |
+| `features.cave_carve_value` | Real | 0.01…16 | Cave | Up |
+| `features.spaghetti_frequency` | Real | 0.001…0.1 | Cave | Distribution |
+| `features.spaghetti_thickness` | Real | 0.0001…0.5 | Air | Up |
+| `features.worley_frequency` | Real | 0.001…0.1 | Cave | Distribution |
+| `features.worley_threshold` | Real | 0…1 | Air | Up |
+| `features.rivers_enabled` | Flag | false / true | River | Up |
+| `features.river_frequency` | Real | 0.0001…0.01 | River | Distribution |
+| `features.river_depth` | Real | 0…20 | Water | Up |
+| `features.river_pv_min` | Real | -1…1 | River | Down |
+| `features.river_pv_max` | Real | -1…1 | River | Up |
+| `features.river_max_carve` | Real | 0…60 | Height | Down |
+| `features.lakes_enabled` | Flag | false / true | Water | Up |
+| `features.lake_frequency` | Real | 0.0001…0.01 | Water | Distribution |
+| `features.lake_threshold` | Real | -1…1 | Water | Down |
+| `features.lake_depth` | Real | 0…20 | Height | Down |
+| `features.lake_max_carve` | Real | 0…60 | Height | Down |
+| `features.lake_bank_offset` | Real | 0…32 | Water | Down |
+| `features.cliffs_enabled` | Flag | false / true | Height | Distribution |
+| `features.cliff_frequency` | Real | 0.0001…0.01 | Height | Distribution |
+| `features.cliff_threshold` | Real | -1…1 | Height | Distribution |
+| `features.cliff_step` | Real | 1…32 | Height | Distribution |
+| `features.structures_enabled` | Flag | false / true | Structures | Up |
+| `features.surface_breaks_enabled` | Flag | false / true | Sites | Up |
+| `features.surface_break_density` | Real | 0…1 | Sites | Up |
+| `features.feature_cell_size` | Real | 16…512 | Sites | Down |
+| `features.max_feature_radius` | Real | 3…60 | Radius | Up |
+| `features.carve_smoothness` | Real | 0…8 | Opening | Up |
+| `features.entrance_min_cap` | Real | 0…18 | Opening | Down |
+
+### Probe, goldens and limits
+
+From a configured test build, substitute its directory for `build/wg`.
+
+```sh
+cmake --build build/wg -j4 --target terrain_report terrain_contract_test
+build/wg/bin/terrain_report build/wg/report.json worlds/atlas/presets build/wg/maps
+ctest --test-dir build/wg -R '^Terrain(Settings|SettingsCompleteness|Playability|Determinism)$' --output-on-failure
+```
+
+Only the output filename is required. Supplying a preset directory and map
+directory writes one PNG per preset and seed. Left to right, the panels show
+height with blue water, slope from green to red, and biome colours. The JSON
+includes the resolved dependency hash, native terrain identity, digest,
+spawn coordinates, regional statistics and statistics by biome.
+
+The seeds are 424242, 8675309 and 1337. The 97×97 grid spans −384…384 m
+on each horizontal axis at 8 m spacing. Slope uses the larger absolute drop
+on each axis across the two neighbouring 1 m faces. The arctangent of the
+gradient magnitude gives degrees. Reported p50, p90 and p99 use sorted samples
+at floor((n−1) × percentile). Steep means above Jolt's 50° player limit shared
+through `TerrainCollision.h`. Jaggedness is p95 of the greater absolute
+residual from the mean of opposite neighbours on each axis, in metres.
+Boundary sharpness is p95 absolute rise/run across adjacent differing IDs.
+These are sampled surface guards. Small openings and individual collision
+triangles can fall between grid points.
+
+Land is strictly above generated water. Connectivity is the largest four-way
+connected component of dry walkable samples divided by all land. Spawn uses
+a separate 5×5 metre-spaced footprint with walkable gradients, more than 0.25 m
+water clearance and solid density half a metre below the surface. Creation
+searches square rings at 16 m intervals around (8, 8) through 1024 m per axis
+and refuses creation if none works. Historical selectors keep their anchors.
+
+Every preset and seed requires viable spawn, at least eight biome IDs and
+at most 30% of total samples in any one biome. Every declared row must be
+reached across the atlas. On Default, averaging the three seeds, highlands
+must be over 2 m higher than wetlands and wetlands must have over five
+percentage points more water than deserts. Woodland and desert cover densities
+must differ by over 0.5, with distinct top materials. These checks catch
+climate labels that have lost their physical or visual differences.
+
+Limits below apply to each run. Mainland floors
+leave at least nine tenths of land in one travel network. Archipelago keeps
+open sea and separate islands. Higher allowances for mountainous and cave
+terrain preserve steep local features while limiting metre-scale noise.
+
+| Preset | Max steep | Max jaggedness (m) | Min connected | Land | Max boundary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 2% | 0.23 | 90% | 80–98% | 0.50 |
+| Temperate Forest | 2% | 0.20 | 90% | 80–98% | 0.50 |
+| Flat Lands | 0.1% | 0.05 | 99% | 100% | 0.20 |
+| Archipelago | 2% | 0.18 | 30% | 10–30% | 0.50 |
+| Caverns and Cave Dense | 4% | 0.23 | 90% | 80–98% | 0.65 |
+| Mountains and Amplified | 6% | 0.32 | 90% | 80–98% | 0.65 |
+| Mountains Band Limited | 5% | 0.27 | 90% | 80–98% | 0.65 |
+
+The biome connectivity denominator is that biome's dry area. Mainland
+numerators count its members in the region's largest component. On islands,
+at least 10% of each biome's dry area must belong to one walkable component
+containing that biome. An entirely submerged biome has no dry connectivity
+requirement. Steepness and roughness cover all samples, including the bed.
+
+| Biome | Max steep | Max jaggedness (m) | Min mainland connected |
+| --- | ---: | ---: | ---: |
+| Alpine | 16% | 0.45 | 80% |
+| Highlands | 22% | 0.55 | 75% |
+| Badlands | 10% | 0.50 | 85% |
+| Woodland | 8% | 0.45 | 85% |
+| Desert, plains, strand, tundra and wetland | 6% | 0.33 | 85% |
+
+The 64-bit FNV-1a digest mixes exact float bits and integer IDs in fixed
+little-endian slots. Eight chunks include a contiguous square straddling the
+origin, underground and distant samples. The digest covers heightmaps, SDF,
+material bytes, point heights, biomes, water levels, surface materials,
+structure site seeds and assembled voxel hashes. Tests repeat fresh generators
+in forward and reverse order, then reverse with four workers. Slots always
+fold in coordinate order.
+
+After an intentional algorithm change, review the report, revision choice,
+historical digest, bounds and images first. Regenerate **only** the shipping
+digest file with this explicit command, inspect the diff and rerun the tests.
+CI never updates these pins.
+
+```sh
+python3 -B tools/worldgen_goldens.py build/wg/report.json
+```
+
+## Release-candidate and 1.0 milestone gate
+
+The 1.0 milestone gate, owner-exception waiver schema, release-candidate cadence
+and blocker rules, deterministic release-notes generator, and patch-release
+dry-run procedure are documented in
+[1.0 release-candidate process and milestone gate](v1-release-candidate-process.md)
+and enforced by `tools/release/v1_milestone_gate.py`.

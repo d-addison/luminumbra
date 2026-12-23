@@ -1,11 +1,15 @@
 #include "WorldPersistenceRoundtrip.h"
+#include "../body/BodyContinuation.h"
 #include "../systems/PhysicsSystem.h"
 #include "../world/WorldClock.h"
 #include "AuthorityContributor.h"
+#include "DestructionPersistence.h"
 #include "PublicationFilesystem.h"
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
 #include "WorldSaveEncoding.h"
+#include <entt/entity/registry.hpp>
+#include <set>
 
 #include "../HashCheckpoint.h"
 #include "../core/Log.h"
@@ -33,6 +37,109 @@
 #include <utility>
 
 namespace Luminumbra::Persistence {
+
+std::vector<const Components::DestructibleComponent*>
+sorted_destructibles(const entt::registry& registry) {
+    using Component = Components::DestructibleComponent;
+    const auto view = registry.view<const Component>();
+    std::vector<const Component*> objects;
+    objects.reserve(view.size());
+    for (const auto entity : view)
+        objects.push_back(&view.get<const Component>(entity));
+    std::ranges::sort(objects, {}, &Component::stable_id);
+    return objects;
+}
+
+bool write_destructibles(nlohmann::json& metadata,
+                         const entt::registry& registry,
+                         const Destruction::FractureLibrary& library) {
+    const auto objects = sorted_destructibles(registry);
+    metadata.erase("destructibles");
+    if (objects.empty())
+        return true;
+    auto records = nlohmann::json::array();
+    std::size_t remaining = SavedInputLimits::kMetadataBytes;
+    std::optional<std::uint64_t> previous;
+    for (const auto* object : objects) {
+        const auto set = library.find(object->fracture_digest);
+        if (previous == object->stable_id || set == library.end() || !set->second)
+            return false;
+        auto record = encode_destructible(*object);
+        Components::DestructibleComponent checked;
+        if (!decode_destructible(record, *set->second, checked, nullptr))
+            return false;
+        const auto size = record.dump().size();
+        if (size > remaining)
+            return false;
+        remaining -= size;
+        records.push_back(std::move(record));
+        previous = object->stable_id;
+    }
+    metadata["destructibles"] = std::move(records);
+    return true;
+}
+
+bool read_destructibles(const nlohmann::json& metadata,
+                        const Destruction::FractureLibrary& library,
+                        DestructionRoster& out,
+                        std::string& error) {
+    const auto records = metadata.find("destructibles");
+    DestructionRoster staged;
+    if (records != metadata.end()) {
+        if (!records->is_array()) {
+            error = "destruction.roster";
+            return false;
+        }
+        for (const auto& record : *records) {
+            const auto digest = record.find("digest");
+            if (digest == record.end() || !digest->is_number_unsigned()) {
+                error = "destruction.digest";
+                return false;
+            }
+            const auto set = library.find(digest->get<std::uint64_t>());
+            if (set == library.end() || !set->second) {
+                error = "destruction.unregistered";
+                return false;
+            }
+            Components::DestructibleComponent object;
+            if (!decode_destructible(record, *set->second, object, &error))
+                return false;
+            if (!staged.emplace(object.stable_id, object).second) {
+                error = "destruction.duplicate";
+                return false;
+            }
+        }
+    }
+    out.swap(staged);
+    error.clear();
+    return true;
+}
+
+void replace_destructibles(entt::registry& registry, DestructionRoster& saved) {
+    using Component = Components::DestructibleComponent;
+    if (saved.empty() && std::as_const(registry).view<const Component>().empty())
+        return;
+    auto view = registry.view<Component>();
+    for (const auto entity : view) {
+        auto& live = view.get<Component>(entity);
+        const auto found = saved.find(live.stable_id);
+        if (found != saved.end()) {
+            live = found->second;
+            saved.erase(found);
+        } else {
+            registry.remove<Component>(entity);
+            // A prop may also carry placement or other independently owned state.
+            const auto pools = registry.storage();
+            if (std::none_of(pools.begin(), pools.end(), [entity](const auto& pool) {
+                    return pool.second.contains(entity);
+                }))
+                registry.destroy(entity);
+        }
+    }
+    for (const auto& entry : saved)
+        registry.emplace<Component>(registry.create(), entry.second);
+}
+
 namespace {
 using Bits3 = std::array<std::uint32_t, 3>;
 std::string Base64Encode(std::string_view bytes);
@@ -83,8 +190,8 @@ std::string OwnerPayload(std::span<const std::uint8_t> bytes) {
     return Base64Encode(
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
-bool ReadOwnerPayload(const nlohmann::json& value,
-                      std::span<std::uint8_t> output,
+bool OwnerPayloadSize(const nlohmann::json& value,
+                      std::size_t capacity,
                       std::size_t& size,
                       std::size_t& aggregate) {
     if (!value.is_string()) {
@@ -93,20 +200,32 @@ bool ReadOwnerPayload(const nlohmann::json& value,
     const auto& text = value.get_ref<const std::string&>();
     // Every payload is at most 64 KiB plus the 40-byte avatar header. Admit
     // encoded and decoded lengths before the base64 decoder allocates storage.
-    if (text.empty() || text.size() % 4 != 0 || text.size() > (output.size() + 2) / 3 * 4) {
+    if (text.empty() || text.size() % 4 != 0 || text.size() > (capacity + 2) / 3 * 4) {
         return false;
     }
     const std::size_t padding =
         (text.back() == '=' ? 1u : 0u) + (text[text.size() - 2] == '=' ? 1u : 0u);
     size = text.size() / 4 * 3 - padding;
-    if (size > output.size() || size > kOwnerContinuationPayloadBytes - aggregate) {
+    if (size > capacity || aggregate > kOwnerContinuationPayloadBytes ||
+        size > kOwnerContinuationPayloadBytes - aggregate)
         return false;
-    }
-    const auto decoded = Base64Decode(text, size);
+    aggregate += size;
+    return true;
+}
+
+constexpr auto kColumnBytes =
+    Systems::PhysicsSystem::SimulationTerrainState::Column{}.heights.size() * sizeof(float);
+
+bool ReadOwnerPayload(const nlohmann::json& value,
+                      std::span<std::uint8_t> output,
+                      std::size_t& size,
+                      std::size_t& aggregate) {
+    if (!OwnerPayloadSize(value, output.size(), size, aggregate))
+        return false;
+    const auto decoded = Base64Decode(value.get_ref<const std::string&>(), size);
     for (std::size_t i = 0; i < size; ++i) {
         output[i] = static_cast<std::uint8_t>(static_cast<unsigned char>(decoded[i]));
     }
-    aggregate += size;
     return true;
 }
 template<class State>
@@ -298,12 +417,19 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
             return false;
         }
     }
+    if (!record.FitsPayloadBudget())
+        return false;
+    World::ControllerDescriptor player;
+    luminumbra::body::BodyContinuation local;
     if (record.player &&
         (record.player->owner_id != 0 || !ValidOwnerAnchor(record.player->anchor) ||
-         !World::ValidatePhysicsOwner(record.player->state) ||
-         OwnerWord(record.player->state, 4) != 2)) {
+         !World::DescribeController(record.player->state, player, &local) || player.kind != 2 ||
+         (player.biped &&
+          (record.version != 2 || record.avatars.size() >= luminumbra::body::kViewOwnerBudget ||
+           local.state.tick != record.simulation_tick ||
+           AnchorBits(record.player->anchor) !=
+               AnchorBits(World::ProjectBodyAvatar(0, local.state).position)))))
         return false;
-    }
     // Jolt's 10240-slot pool includes terrain, dynamic owners and frozen capsules.
     std::array<bool, 10240> occupied{};
     const auto claim = [&occupied](std::uint32_t id) {
@@ -333,13 +459,24 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
         }
     }
     std::array<bool, 10240> frozen_claimed{};
+    std::set<std::uint64_t> body_ids;
+    if (player.biped)
+        body_ids.insert(local.state.key.id);
     for (std::size_t i = 0; i < record.avatars.size(); ++i) {
         const auto& avatar = record.avatars[i];
         if (avatar.avatar.player_id != i || !ValidOwnerAnchor(avatar.avatar.position) ||
             !World::ValidateAvatarOwner(avatar)) {
             return false;
         }
-        const auto id = OwnerWord(avatar.physics, 20);
+        World::ControllerDescriptor descriptor;
+        luminumbra::body::BodyContinuation boundary;
+        if (!World::DescribeController(avatar.physics, descriptor, &boundary) ||
+            descriptor.biped != player.biped ||
+            (descriptor.biped && (boundary.state.tick != record.simulation_tick ||
+                                  boundary.identity != local.identity ||
+                                  !body_ids.insert(boundary.state.key.id).second)))
+            return false;
+        const auto id = descriptor.frozen_body;
         if (id != JPH::BodyID::cInvalidBodyID) {
             const auto body =
                 std::find_if(record.bodies.begin(), record.bodies.end(), [id](const auto& value) {
@@ -372,6 +509,33 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
     return true;
 }
 } // namespace
+
+bool OwnerContinuation::FitsPayloadBudget() const {
+    const auto& record = *this;
+    if (avatars.size() > Systems::PhysicsSystem::kMaxRestoredAvatars ||
+        bodies.size() > Systems::PhysicsSystem::kMaxRestoredBodies ||
+        simulation_terrain.columns.size() > Systems::PhysicsSystem::kSimulationColliderBudget)
+        return false;
+    // Charge the entire transaction, including every avatar wrapper, before
+    // constructing any encoded payload. A late player must fit as well.
+    std::size_t aggregate = record.simulation_terrain.columns.size() * kColumnBytes;
+    for (const auto& avatar : record.avatars) {
+        if (avatar.physics.size > World::PhysicsOwnerState::kMaxBytes)
+            return false;
+        aggregate += 40u + avatar.physics.size;
+    }
+    for (const auto& owner : record.bodies) {
+        if (owner.state.size > owner.state.bytes.size())
+            return false;
+        aggregate += owner.state.size;
+    }
+    if (record.player) {
+        if (record.player->state.size > World::PhysicsOwnerState::kMaxBytes)
+            return false;
+        aggregate += record.player->state.size;
+    }
+    return aggregate <= kOwnerContinuationPayloadBytes;
+}
 
 bool EncodeOwnerContinuation(const OwnerContinuation& record, std::string& bytes) {
     if (!ValidOwnerContinuation(record)) {
@@ -542,6 +706,22 @@ bool DecodeOwnerContinuation(const std::string& bytes, OwnerContinuation& record
             !columns.is_array() || columns.size() > simulation_bodies.size()) {
             return false;
         }
+        // Preflight all lengths before decoding even the first 64 KiB owner.
+        std::size_t total = columns.size() * kColumnBytes;
+        std::size_t length = 0;
+        for (const auto& item : avatars)
+            if (!OwnerPayloadSize(item.at("state"), World::kMaxAvatarOwnerBytes, length, total))
+                return false;
+        for (const auto& item : bodies)
+            if (!OwnerPayloadSize(item.at("state"),
+                                  Systems::PhysicsSystem::BodyOwnerState::kMaxBytes,
+                                  length,
+                                  total))
+                return false;
+        if (!json.at("player").is_null() &&
+            !OwnerPayloadSize(
+                json.at("player").at("state"), World::PhysicsOwnerState::kMaxBytes, length, total))
+            return false;
         candidate.slot_count = static_cast<std::uint32_t>(slot_count);
         const auto read_ids = [](const auto& values, auto& output) {
             for (const auto& value : values) {
@@ -3259,12 +3439,16 @@ void WriteAuthorityField(CanonicalAuthorityWriter<Sink>& writer,
             break;
         case ChunkHashField::heightmap_data:
             writer.value(chunk.heightmap_data, depth);
+            if (work)
+                work->serialized_terrain_elements += chunk.heightmap_data.size();
             break;
         case ChunkHashField::is_water_sleeping:
             writer.value(chunk.is_water_sleeping.load(std::memory_order_acquire));
             break;
         case ChunkHashField::material_data:
             writer.value(chunk.material_data, depth);
+            if (work)
+                work->serialized_terrain_elements += chunk.material_data.size();
             break;
         case ChunkHashField::max_water_delta_last_tick:
             writer.value(chunk.max_water_delta_last_tick);
@@ -3319,6 +3503,8 @@ void WriteAuthorityField(CanonicalAuthorityWriter<Sink>& writer,
             break;
         case ChunkHashField::sdf_data:
             writer.value(chunk.sdf_data, depth);
+            if (work)
+                work->serialized_terrain_elements += chunk.sdf_data.size();
             break;
         case ChunkHashField::state:
             writer.value(ChunkStateName(lifecycle));
@@ -3424,12 +3610,10 @@ std::vector<std::shared_ptr<Chunk>> SortedAuthorityChunks(const WorldStreamingSt
     return chunks;
 }
 
-template<class Sink>
-void WriteAuthorityDocument(Sink& sink,
-                            const std::vector<std::shared_ptr<Chunk>>& chunks,
-                            AuthorityProjection projection,
-                            AuthorityHashWork* work) {
-    CanonicalAuthorityWriter<Sink> writer(sink);
+template<class Sink, class EmitChunk>
+void WriteAuthorityChunks(CanonicalAuthorityWriter<Sink>& writer,
+                          const std::vector<std::shared_ptr<Chunk>>& chunks,
+                          const EmitChunk& emit) {
     writer.bytes("{");
     bool started = false;
     writer.member("chunk_count", 0, started);
@@ -3441,9 +3625,14 @@ void WriteAuthorityDocument(Sink& sink,
         writer.bytes(has_chunks ? ",\n" : "\n");
         has_chunks = true;
         writer.indent(8);
-        WriteAuthorityChunk(writer, *chunk, projection, 8, work);
+        emit(*chunk);
     }
     writer.close(']', 4, has_chunks);
+}
+
+template<class Sink>
+void WriteAuthorityFooter(CanonicalAuthorityWriter<Sink>& writer, AuthorityProjection projection) {
+    bool started = true;
     if (projection == AuthorityProjection::World) {
         writer.member("hash_scope", 0, started);
         writer.literal("sim_truth_no_render_mesh_v1");
@@ -3463,6 +3652,64 @@ void WriteAuthorityDocument(Sink& sink,
     }
     writer.close('}', 0, started);
     writer.bytes("\n");
+}
+
+template<class Sink>
+void WriteAuthorityDocument(Sink& sink,
+                            const std::vector<std::shared_ptr<Chunk>>& chunks,
+                            AuthorityProjection projection,
+                            AuthorityHashWork* work) {
+    CanonicalAuthorityWriter<Sink> writer(sink);
+    WriteAuthorityChunks(writer, chunks, [&](const Chunk& chunk) {
+        WriteAuthorityChunk(writer, chunk, projection, 8, work);
+    });
+    WriteAuthorityFooter(writer, projection);
+}
+
+// Checkpoints share the large SDF, material and height arrays. Format common values
+// once and feed both independent FNV streams, without buffering a chunk's JSON.
+struct CheckpointSinks {
+    Fnv1aOutputAdapter world;
+    Fnv1aOutputAdapter terrain;
+
+    void mix(std::string_view bytes) {
+        for (const char byte : bytes) {
+            world.write_character(byte);
+            terrain.write_character(byte);
+        }
+    }
+};
+
+void WriteCheckpointDocuments(CheckpointSinks& sinks,
+                              const std::vector<std::shared_ptr<Chunk>>& chunks,
+                              AuthorityHashWork* work) {
+    VerifyChunkFieldResidencyCoverage();
+    CanonicalAuthorityWriter both(sinks);
+    CanonicalAuthorityWriter world(sinks.world);
+    CanonicalAuthorityWriter terrain(sinks.terrain);
+    WriteAuthorityChunks(both, chunks, [&](const Chunk& chunk) {
+        const auto lifecycle = chunk.get_state();
+        both.bytes("{");
+        bool world_started = false;
+        bool terrain_started = false;
+        for (std::size_t index = 0; index < kChunkSerializedFields.size(); ++index) {
+            const auto field = static_cast<ChunkHashField>(index);
+            const bool in_world = IncludesAuthorityField(AuthorityProjection::World, field);
+            const bool in_terrain = IncludesAuthorityField(AuthorityProjection::Terrain, field);
+            if (in_world)
+                world.member(ChunkFieldName(field), 8, world_started);
+            if (in_terrain)
+                terrain.member(ChunkFieldName(field), 8, terrain_started);
+            if (in_world && in_terrain)
+                WriteAuthorityField(both, chunk, field, 12, work, lifecycle);
+            else if (in_world || in_terrain)
+                WriteAuthorityField(in_world ? world : terrain, chunk, field, 12, work, lifecycle);
+        }
+        world.close('}', 8, world_started);
+        terrain.close('}', 8, terrain_started);
+    });
+    WriteAuthorityFooter(world, AuthorityProjection::World);
+    WriteAuthorityFooter(terrain, AuthorityProjection::Terrain);
 }
 
 struct AuthorityByteCapture {
@@ -3485,13 +3732,14 @@ std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
 WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
                                                                  std::uint64_t water_sim_cursor,
                                                                  AuthoritySubHashMask requested,
-                                                                 AuthorityHashWork* work) {
+                                                                 AuthorityHashWork* work,
+                                                                 std::string* streamed) {
     if (!IsValidSubHashMask(requested)) {
         throw std::invalid_argument("Unknown authority sub-hash mask");
     }
     const auto chunk_slots =
         AuthoritySubHashMask::Terrain | AuthoritySubHashMask::Mesh | AuthoritySubHashMask::Water;
-    const auto chunks = RequestsSubHash(requested, chunk_slots)
+    const auto chunks = streamed || RequestsSubHash(requested, chunk_slots)
                             ? SortedAuthorityChunks(state)
                             : std::vector<std::shared_ptr<Chunk>>{};
     WorldStreamingStateSubHashes sub;
@@ -3503,7 +3751,20 @@ WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStre
                 output = sink.hex();
             }
         };
-    group(AuthoritySubHashMask::Terrain, AuthorityProjection::Terrain, sub.terrain);
+    if (streamed && RequestsSubHash(requested, AuthoritySubHashMask::Terrain)) {
+        CheckpointSinks sinks;
+        WriteCheckpointDocuments(sinks, chunks, work);
+        sinks.world.mix(WaterCursorHashInput(water_sim_cursor));
+        *streamed = sinks.world.hex();
+        sub.terrain = sinks.terrain.hex();
+    } else if (streamed) {
+        Fnv1aOutputAdapter sink;
+        WriteAuthorityDocument(sink, chunks, AuthorityProjection::World, work);
+        sink.mix(WaterCursorHashInput(water_sim_cursor));
+        *streamed = sink.hex();
+    } else {
+        group(AuthoritySubHashMask::Terrain, AuthorityProjection::Terrain, sub.terrain);
+    }
     group(AuthoritySubHashMask::Mesh, AuthorityProjection::Mesh, sub.mesh);
     group(AuthoritySubHashMask::Water, AuthorityProjection::Water, sub.water);
     if (RequestsSubHash(requested, AuthoritySubHashMask::Water) && water_sim_cursor != 0) {

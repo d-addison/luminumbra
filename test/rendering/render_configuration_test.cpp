@@ -20,6 +20,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <source_location>
 #include <sstream>
 #include <stdexcept>
@@ -111,11 +112,16 @@ void graphics_capture_configuration() {
     for (const auto preset : {luminumbra::core::GraphicsPreset::Low,
                               luminumbra::core::GraphicsPreset::Medium,
                               luminumbra::core::GraphicsPreset::High}) {
-        settings.base_preset = preset;
+        // Selecting a preset (as the settings UI does) moves the settings to the current revision;
+        // default-constructed settings keep the legacy revision 2 until then.
+        require(luminumbra::core::SelectGraphicsPreset(settings, preset));
         require(luminumbra::core::ResolveGraphics(settings, {}, resolved, error));
         const auto captured = graphics_configuration(settings, resolved);
         require(captured.at("base_preset").get<std::string>() ==
                 luminumbra::core::GraphicsPresetName(preset));
+        require(captured.at("preset_revision") == luminumbra::core::kGraphicsPresetRevision);
+        require(captured.at("saved_overrides").empty());
+        require(captured.at("session_overrides").empty());
         require(render_identity(captured) != original);
     }
     settings.overrides = {
@@ -950,6 +956,33 @@ void snapshot_authority() {
 #endif
 }
 
+void far_render_observations() {
+    SampleRing ring(2);
+    ring.append(8).far_render = {5, 3, 1, 2, 3, 12};
+    ring.at(8).instances = {8192, 2, 0, true, 6, {100, 5, 120, 20}};
+    ring.append(9);
+    json report;
+    add_far_world_reporting(report, ring);
+    add_distributions(report, ring);
+    const auto& rows = report.at("frame_samples");
+    require(rows.at(0).at("instance_indirect_calls") == 2);
+    require(rows.at(0).at("instance_direct_calls") == 0);
+    const auto& completed = rows.at(0).at("instance_culling");
+    require(completed.at("source_frame") == 6 && completed.at("visible") == 100);
+    require(completed.at("hiz_tested") == 120 && completed.at("hiz_rejected") == 20);
+    require(rows.at(1).at("instance_culling").is_null());
+    for (const auto& [key, value] : std::map<std::string, double>{{"cpu_far_session_ms", 5},
+                                                                  {"cpu_far_wait_ms", 3},
+                                                                  {"cpu_far_pump_ms", 1},
+                                                                  {"cpu_far_submit_ms", 2},
+                                                                  {"far_mdi_commands", 3},
+                                                                  {"far_mdi_indices", 12}}) {
+        require(rows.at(0).at(key) == value);
+        require(rows.at(1).at(key) == 0);
+        require(report.at("avg").at(key) == value / 2);
+    }
+}
+
 void observation_records() {
     ObservationRecords<WorkloadObservation, kMaxFrames> frames(2);
     require(frames.size() == 0 && frames.remaining() == 2);
@@ -1185,9 +1218,9 @@ void observation_record_boundaries() {
     // This template limit fits size_t, but this allocation cannot fit the
     // allocator's difference/byte bound. Refuse before attempting allocation.
     using LargeRecords = ObservationRecords<unsigned char, std::numeric_limits<std::size_t>::max()>;
-    LargeRecords small(1);
-    small.append(7);
-    require(small.at(0) == 7 && small.remaining() == 0);
+    LargeRecords small_records(1);
+    small_records.append(7);
+    require(small_records.at(0) == 7 && small_records.remaining() == 0);
     require_exception<std::invalid_argument>(
         [] { (void)LargeRecords(std::numeric_limits<std::size_t>::max()); });
     ObservationRecords<FailingObservation, 2> failing(2);
@@ -1724,6 +1757,7 @@ void content_references() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "observation-records") {
+            far_render_observations();
             observation_records();
             observation_record_boundaries();
             return 0;

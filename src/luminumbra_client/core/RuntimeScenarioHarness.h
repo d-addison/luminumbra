@@ -3,6 +3,7 @@
 #include "core/FoliageVisualReport.h"
 
 #include "core/RuntimeScenarioConfig.h"
+#include "core/scenarios/FarHorizonStations.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "nlohmann/json.hpp"
@@ -10,6 +11,7 @@
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/passes/FoliagePass.h"
+#include "rendering/rhi/ReadPixels.h"
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -182,17 +184,19 @@ WaterCausticsSample AnalyzeWaterLuminance(const std::vector<unsigned char>& pixe
                                           int width,
                                           int height,
                                           double elapsed_seconds);
-WaterCausticsSample SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
-                                                   int width,
-                                                   int height,
-                                                   double elapsed_seconds);
+// A failed read cannot be counted as a frame with zero water pixels.
+std::optional<WaterCausticsSample> SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
+                                                                  int width,
+                                                                  int height,
+                                                                  double elapsed_seconds);
 
 // Reads back the generated caustics texture (RGBA8) and computes the mean
 // absolute per-channel delta against `previous_texels` (when non-empty),
 // then replaces `previous_texels` with the fresh readback. Returns -1.0 when
 // the texture is unavailable or there is no previous readback to compare.
-double SampleCausticsTextureDelta(unsigned int texture_id,
-                                  std::vector<unsigned char>& previous_texels);
+// A failed transfer returns no value and preserves the previous sample.
+std::optional<double> SampleCausticsTextureDelta(Rendering::Rhi::TextureSlice source,
+                                                 std::vector<unsigned char>& previous_texels);
 
 // SSR sky-correlation probe. Measures the mean color of the
 // water-like pixels in the upper third of the screenshot ROI (where the view
@@ -396,6 +400,8 @@ void WriteStrikeVisualAnalysis(
     const StrikePixelStats& strike_stats,
     int sim_strikes_scheduled,
     double lightning_pulse_gpu_ms,
+    const Rendering::WeatherRenderState& weather,
+    const Rendering::CloudRenderState& clouds,
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& render_pass);
 
 // --- Cloud-shadow smoke (, ) ---
@@ -959,16 +965,6 @@ void WritePlayerViewAnalysis(
 // boundary (~192 m at the smoke radii) is analyzed with the below-horizon
 // sky-leak predicate and the strict void-cluster machinery - any sky/void
 // band at the live/far boundary fails the station.
-struct FarLodHorizonStation {
-    std::string name;
-    float yaw_degrees = 0.0f;
-    float pitch_degrees = 0.0f;
-    // Camera height above the spawn-column terrain (eye level or elevated).
-    float eye_height_meters = 1.8f;
-};
-
-std::vector<FarLodHorizonStation> BuildFarLodHorizonStations();
-
 void ApplyFarLodHorizonCamera(Luminumbra::world::GameSession* game_session,
                               Luminumbra::Rendering::Camera* camera,
                               const FarLodHorizonStation& station);
@@ -1123,7 +1119,8 @@ void WriteFarLodHorizonAnalysis(const std::filesystem::path& artifact_dir,
                                 double baseline_gbuffer_gpu_ms,
                                 double far_gbuffer_gpu_ms,
                                 bool gpu_timers_supported,
-                                bool enforce_sky_ratio);
+                                bool enforce_sky_ratio,
+                                std::uint32_t world_seed = 0);
 
 // --- skinned_mesh_visual_smoke: skinned G-Buffer stage gate ---
 // Spawns a procedurally generated rigged test mesh (LMS2 +.lanim written
@@ -1216,7 +1213,7 @@ struct SkinnedMeshDiffStats {
     int roi_y1 = 0;
     std::uint64_t roi_pixels = 0;
     // Pixels whose max channel delta >= threshold AND that are not
-    // sky-colored in both captures.
+    // clear-depth, uncovered sky in both captures.
     std::uint64_t changed_pixels = 0;
     double changed_ratio = 0.0;
     // Warm-toned opaque-geometry pixels (rig + terrain band) inside the ROI;
@@ -1233,6 +1230,8 @@ struct SkinnedMeshDiffStats {
 
 SkinnedMeshDiffStats AnalyzeSkinnedMeshCaptures(const std::vector<unsigned char>& pixels_a,
                                                 const std::vector<unsigned char>& pixels_b,
+                                                const SkyPixelMask& mask_a,
+                                                const SkyPixelMask& mask_b,
                                                 int width,
                                                 int height);
 
@@ -1443,7 +1442,6 @@ public:
         std::uint64_t budget_ticks = 90;
         std::uint64_t hash_cadence_ticks = 30;
         std::string root_path;
-        std::optional<luminumbra::core::SystemConfig> systems_config_override;
         std::optional<std::string> preset_json_override;
         int surface_radius = 12;
         int collision_radius = 4;

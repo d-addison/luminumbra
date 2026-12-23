@@ -188,9 +188,9 @@ def append_summary(path, text):
         os.close(descriptor)
 
 
-def coverage(evidence, summary):
+def coverage(evidence, summary, required=gates.GATE_IDS):
     lines = ["| Gate | Evidence |", "| --- | --- |"]
-    for gate in gates.GATE_IDS:
+    for gate in required:
         detail = evidence.get(gate) or (SMOKE_MISSING.split(": ", 1)[1]
                                        if gate == gates.GATE_IDS[-1] else "missing or pending")
         lines.append(f"| {gate} | {detail} |")
@@ -214,8 +214,10 @@ def evidence_map(values, commit):
 def assemble(args):
     evidence = {}
     reported = False
+    required = gates.GATE_IDS
     try:
         paths(args.version)
+        required = gates.required_gate_ids(args.version)
         require(gates.SHA.fullmatch(args.qualified_commit) is not None,
                 "qualified commit must be a full 40-hex SHA")
         evidence = evidence_map(args.evidence, args.qualified_commit)
@@ -230,20 +232,30 @@ def assemble(args):
                   "gates": [{"id": gate, "status": "passed",
                              "evidence": f"{args.qualified_commit} {evidence[gate]}"}
                             for gate in gates.GATE_IDS]}
+        if gates.DETERMINISM_GATE in required:
+            require(args.determinism, "missing cross-platform determinism receipt")
+            receipt = gates.parse_json(read_regular(args.determinism, gates.RECORD_LIMIT),
+                                       gates.RECORD_LIMIT)
+            record["gates"].append(receipt)
+        else:
+            require(not args.determinism, "unexpected determinism receipt for this version")
         gates.validate_record(record, args.version)
+        if gates.DETERMINISM_GATE in required:
+            evidence[gates.DETERMINISM_GATE] = "four matching server captures"
         record_path, prefix = paths(args.version)
         payload = {prefix + name: data for name, data in files.items()}
         payload[record_path] = (json.dumps(record, indent=2) + "\n").encode()
+        require(len(payload[record_path]) <= gates.RECORD_LIMIT, "gate record exceeds size limit")
         # Summary I/O must also succeed before the completed tree is published.
         reported = True
-        coverage(evidence, args.summary)
+        coverage(evidence, args.summary, required)
         publish_tree(args.out, payload)
     except (OSError, ValueError) as error:
         append_summary(args.summary, f"release records: FAIL: {error}\n\n")
         raise
     finally:
         if not reported:
-            coverage(evidence, args.summary)
+            coverage(evidence, args.summary, required)
 
 
 def write_payload(root, payload):
@@ -425,12 +437,17 @@ def capture(args):
         for name in ("LUMIN_CAPTURE_DIAGNOSTICS", "LUMINUMBRA_VISUAL_SWEEP"):
             env.pop(name, None)
         env.update(recipe["env"])
-        try:
-            result = subprocess.run(command, env=env, timeout=recipe["timeout"], check=False)
-            if result.returncode:
-                failures.append(f"{recipe['name']}: client exit {result.returncode}")
-        except subprocess.TimeoutExpired:
-            failures.append(f"{recipe['name']}: capture deadline expired")
+        # Saved player settings (field of view, graphics) change the judged frames.
+        # An empty settings folder gives every account and rerun the defaults.
+        with tempfile.TemporaryDirectory(prefix="settings-", dir=work.absolute(),
+                                         ignore_cleanup_errors=True) as settings:
+            env.update(APPDATA=settings, XDG_CONFIG_HOME=settings)
+            try:
+                result = subprocess.run(command, env=env, timeout=recipe["timeout"], check=False)
+                if result.returncode:
+                    failures.append(f"{recipe['name']}: client exit {result.returncode}")
+            except subprocess.TimeoutExpired:
+                failures.append(f"{recipe['name']}: capture deadline expired")
         try:
             data = read_regular(verdict, gates.VERDICT_LIMIT)
             report = gates.parse_json(data, gates.VERDICT_LIMIT)
@@ -457,6 +474,7 @@ def main(argv=None):
     command.add_argument("--qualified-commit", required=True)
     command.add_argument("--verdicts-in", required=True, type=Path)
     command.add_argument("--evidence", action="append", default=[])
+    command.add_argument("--determinism", help="verified cross-platform comparison receipt")
     command.add_argument("--out", required=True, type=Path)
     command.add_argument("--summary", type=Path)
     command = commands.add_parser("guard")

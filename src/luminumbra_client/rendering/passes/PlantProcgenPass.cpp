@@ -1,17 +1,20 @@
 #include "PlantProcgenPass.h"
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
+#include "../SurfaceWeatherFrame.h"
+#include "core/Log.h"
 #include "core/Profiler.h"
-#include "rendering/AttributedGl.h"
+#include "luminumbra_common/core/CaptureContentPaths.h"
 
-#include "PassGlHelpers.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
+#include "rendering/rhi/Compute.h"
 
-#include <GLFW/glfw3.h> // glfwGetTime for render-only leaf wind animation
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <optional>
+#include <sstream>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -22,112 +25,57 @@ void PlantProcgenPass::init_shader(const std::filesystem::path& root_path) {
     const std::string vert = (root_path / "res/shaders/plant_procgen.vert").string();
     const std::string frag = (root_path / "res/shaders/plant_procgen.frag").string();
     m_shader = std::make_unique<Shader>(vert.c_str(), frag.c_str());
+
+    m_scale_program.reset();
+    Filesystem::ContentInput input(root_path / "res/shaders/plant_scale.comp");
+    if (!input) {
+        LUMINUMBRA_CORE_WARN("Missing plant scale kernel, using CPU composition");
+        return;
+    }
+    std::ostringstream source;
+    source << input.rdbuf();
+    auto result = CreateCachedComputeProgram(source.str());
+    if (!result.program ||
+        !Rhi::prepare_compute(result.program.handle(),
+                              {.name = "plant_scale",
+                               .buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
+                                           {1, Rhi::Access::Read, sizeof(Rhi::PlantScale)},
+                                           {2, Rhi::Access::Write, sizeof(Vertex)}},
+                               .constants = {{"u_liveBase", Rhi::ValueType::Uint}}})) {
+        LUMINUMBRA_CORE_WARN("Plant scale kernel unavailable, using CPU composition: {}",
+                             result.log);
+        return;
+    }
+    result.program.label("shader.plant_scale");
+    m_scale_program = std::move(result.program);
 }
 
 void PlantProcgenPass::init_buffers() {
-    glGenVertexArrays(1, &m_vao);
-    glGenBuffers(1, &m_vbo);
-    glGenBuffers(1, &m_ebo);
-
-    glBindVertexArray(m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "plant_procgen.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-    PassGl::label_gl_object(GL_BUFFER, m_vbo, "plant_procgen.vbo");
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ebo);
-    PassGl::label_gl_object(GL_BUFFER, m_ebo, "plant_procgen.ebo");
-    // Attribute layout mirrors plant_procgen.vert (pos / normal / uv).
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(
-        0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, pos)));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1,
-                          3,
-                          GL_FLOAT,
-                          GL_FALSE,
-                          sizeof(Vertex),
-                          reinterpret_cast<void*>(offsetof(Vertex, normal)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(
-        2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, uv)));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(
-        3, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, color)));
-    glBindVertexArray(0);
-    // The element-array binding is VAO state; unbinding it with VAO 0 is invalid in core GL.
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    m_draw.init_buffers();
 }
 
 void PlantProcgenPass::destroy_buffers() {
-    if (m_ebo) {
-        glDeleteBuffers(1, &m_ebo);
-        m_ebo = 0;
-    }
-    if (m_vbo) {
-        glDeleteBuffers(1, &m_vbo);
-        m_vbo = 0;
-    }
-    if (m_vao) {
-        glDeleteVertexArrays(1, &m_vao);
-        m_vao = 0;
-    }
-    m_vbo_capacity_bytes = 0;
-    m_ebo_capacity_bytes = 0;
-    m_index_count = 0;
-    m_has_geometry = false;
-    m_signature = 0;
+    m_draw.destroy_buffers();
 }
 
 void PlantProcgenPass::reset_shader() {
     m_shader.reset();
+    m_scale_program.reset();
 }
 
 void PlantProcgenPass::set_plants(const std::vector<Vertex>& vertices,
                                   const std::vector<std::uint32_t>& indices,
-                                  std::uint64_t signature) {
-    // Rebuild only when the signature changes (flag toggle / positions change),
-    // so the steady-state frame does no upload work.
-    if (m_has_geometry && signature == m_signature) {
-        return;
-    }
-    m_signature = signature;
-    if (vertices.empty() || indices.empty() || m_vbo == 0 || m_ebo == 0) {
-        m_index_count = 0;
-        m_has_geometry = false;
-        return;
-    }
-
-    const GLsizei vbytes = static_cast<GLsizei>(vertices.size() * sizeof(Vertex));
-    const GLsizei ibytes = static_cast<GLsizei>(indices.size() * sizeof(std::uint32_t));
-
-    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-    if (vbytes > m_vbo_capacity_bytes) {
-        glBufferData(GL_ARRAY_BUFFER, vbytes, vertices.data(), GL_STATIC_DRAW);
-        m_vbo_capacity_bytes = vbytes;
-    } else {
-        glBufferSubData(GL_ARRAY_BUFFER, 0, vbytes, vertices.data());
-    }
-
-    // Upload indices through a VAO-independent target. Keep the caller's VAO
-    // binding and every VAO's EBO attachment unchanged, including m_vao's.
-    glBindBuffer(GL_ARRAY_BUFFER, m_ebo);
-    if (ibytes > m_ebo_capacity_bytes) {
-        glBufferData(GL_ARRAY_BUFFER, ibytes, indices.data(), GL_STATIC_DRAW);
-        m_ebo_capacity_bytes = ibytes;
-    } else {
-        glBufferSubData(GL_ARRAY_BUFFER, 0, ibytes, indices.data());
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-    m_index_count = indices.size();
-    m_has_geometry = true;
+                                  std::uint64_t signature,
+                                  std::span<const Vec3> live_offsets) {
+    m_draw.set_plants(vertices, indices, signature, live_offsets);
 }
 
 void PlantProcgenPass::execute(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL PlantProcgenPass.execute");
-    if (!m_enabled || !m_has_geometry || m_index_count == 0) {
+    if (!m_enabled || index_count() == 0) {
         return;
     }
-    if (!m_shader || !m_shader->IsValid() || m_vao == 0) {
+    if (!m_shader || !m_shader->IsValid()) {
         return;
     }
 
@@ -139,59 +87,52 @@ void PlantProcgenPass::execute(const RenderContext& ctx, const Camera& camera) {
 
     Shader* draw_shader = m_shader.get();
     std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
+    auto draw = m_draw.prepare(ctx, draw_shader->handle(), diagnostic_attachment);
+    if (!draw.has_value())
+        return;
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
-        GLint framebuffer = 0;
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-        GBuffer target{};
-        target.fbo_id = static_cast<GLuint>(framebuffer);
-        GLint position_texture = 0;
-        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
-                                              GL_COLOR_ATTACHMENT0,
-                                              GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
-                                              &position_texture);
-        target.position_texture = static_cast<GLuint>(position_texture);
-        diagnostic_attachment.emplace(target, DiagnosticExtent{ctx.internal_w(), ctx.internal_h()});
         draw_shader = capture->variant(draw_shader, false);
+        draw->program = draw_shader->handle();
     }
+    if (!draw_shader->DeclaredLayout() &&
+        !draw_shader->ValidateLayout({"plant_procgen", {}, {}, {}}))
+        return;
 
-    draw_shader->use();
-    if (draw_shader != m_shader.get()) {
-        draw_shader->setMat4("projection", projection);
-    } else {
-        m_shader->setMat4("projection", projection);
-    }
-    draw_shader->setMat4("view", view);
-    draw_shader->setMat3("u_normalViewMatrix", glm::mat3(view));
-    draw_shader->setFloat("u_time", ctx.time_seconds); // render-only leaf sway
-    draw_shader->setFloat("u_windStrength", 1.0f);
-    // This pass now draws ONLY the gameplay marker octahedra (creatures / foragers /
-    // crystals). Make them self-luminous beacons so they read as glowing motes in dark
-    // caves where there is no sky light. Packed into gNormalMaterial.b; the lighting
-    // pass adds an albedo-tinted glow faded by daylight. (Default uniform is 0.0, so
-    // the G-buffer is pixel-identical whenever this is not set.)
-    draw_shader->setFloat("u_markerEmissive", 0.55f);
+    const auto write = [&](Rhi::ProgramHandle) {
+        if (draw_shader != m_shader.get()) {
+            draw_shader->setMat4("projection", projection);
+        } else {
+            m_shader->setMat4("projection", projection);
+        }
+        draw_shader->setMat4("view", view);
+        draw_shader->setMat4("u_view", view);
+        UploadSurfaceWeather(*draw_shader, ctx.surface_weather, "wood_dry");
+        draw_shader->setMat3("u_normalViewMatrix", glm::mat3(view));
+        draw_shader->setFloat("u_time", ctx.time_seconds); // render-only leaf sway
+        draw_shader->setFloat("u_windStrength", 1.0f);
+        // Only marker vertices receive the emissive glow in the fragment shader.
+        draw_shader->setFloat("u_markerEmissive", 0.55f);
 
-    glBindVertexArray(m_vao);
-    if (auto* capture = GBufferDiagnosticCapture::Current()) {
-        // Fixed numeric inputs keep this actual uploaded-batch key below 96 bytes.
-        const std::string mesh_key = "plants/batch/" + std::to_string(m_signature) + "/indices/" +
-                                     std::to_string(m_index_count);
-        capture->write(*draw_shader,
-                       {.mesh_path = {},
-                        .shader_variant = "plant_procgen",
-                        .chunk = {},
-                        .lod = 0,
-                        .ownership = DiagnosticOwnership::Live,
-                        .pass = DiagnosticPass::GBuffer,
-                        .provenance = DiagnosticProvenance::Mesh,
-                        .generated_mesh = mesh_key});
+        if (auto* capture = GBufferDiagnosticCapture::Current()) {
+            // Fixed numeric inputs keep this actual uploaded-batch key below 96 bytes.
+            const std::string mesh_key = "plants/batch/" + std::to_string(signature()) +
+                                         "/indices/" + std::to_string(index_count());
+            capture->write(*draw_shader,
+                           {.mesh_path = {},
+                            .shader_variant = "plant_procgen",
+                            .chunk = {},
+                            .lod = 0,
+                            .ownership = DiagnosticOwnership::Live,
+                            .pass = DiagnosticPass::GBuffer,
+                            .provenance = DiagnosticProvenance::Mesh,
+                            .generated_mesh = mesh_key});
+        }
+    };
+    draw->write = Rhi::ParameterWriter(write);
+    if (!Rhi::current_device().graphics().draw_scene(*draw)) {
+        if (auto* capture = GBufferDiagnosticCapture::Current())
+            capture->abort();
     }
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                GL_TRIANGLES,
-                                                static_cast<GLsizei>(m_index_count),
-                                                GL_UNSIGNED_INT,
-                                                nullptr);
-    glBindVertexArray(0);
 }
 
 } // namespace Luminumbra::Rendering

@@ -38,6 +38,60 @@
 
 namespace FoliageTest {
 
+TEST_F(FoliageRebuildTest, AdjacentColumnsShareDensityInTheBorderStrips) {
+    // Sample the same biome transition on flat, wet ground, without fade or
+    // pool saturation. Compare the nearest metre with the remote sparse edge.
+    std::size_t cpu_count = 0;
+    for (bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scoped;
+        auto& pass = scoped.pass();
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass, gpu));
+        pass.set_density_scale(1);
+        auto chunks = SupportedChunks(2);
+        const auto place = [&](float low) {
+            for (auto& chunk : chunks) {
+                chunk.sample_density(
+                    [low](float x, float) { return x < kColumnExtent ? low : .6f; });
+            }
+            pass.rebuild_instances(
+                chunks,
+                +[](void*, float, float) { return FoliagePass::SurfaceSample{10, 0, 1, true}; },
+                nullptr,
+                kCamera,
+                FoliagePass::Preparation::Complete);
+            return Records(pass, gpu);
+        };
+        const auto blades = place(.05f);
+        ASSERT_EQ(pass.gpu_scatter_active(), gpu);
+        if (gpu) {
+            EXPECT_EQ(blades.size(), cpu_count);
+        } else {
+            cpu_count = blades.size();
+        }
+        int sparse = 0, left = 0, right = 0;
+        for (const auto& blade : blades) {
+            const float x = blade.pos[0];
+            sparse += x < 1;
+            left += x >= kColumnExtent - 1 && x < kColumnExtent;
+            right += x >= kColumnExtent && x < kColumnExtent + 1;
+        }
+        ASSERT_GT(right, 200);
+        EXPECT_NEAR(left, right, .25 * right);
+        EXPECT_LT(sparse, .1 * right);
+        RecordProperty(gpu ? "gpu_left" : "cpu_left", left);
+        RecordProperty(gpu ? "gpu_right" : "cpu_right", right);
+        // Only the low corners change. The maximum is unchanged, but neither
+        // the record cache nor the surface slots can reuse the old field.
+        const auto denser = place(.45f);
+        EXPECT_GT(denser.size(), blades.size());
+        EXPECT_GT(std::count_if(denser.begin(),
+                                denser.end(),
+                                [](const auto& blade) { return blade.pos[0] < 1; }),
+                  150);
+    }
+}
+
 TEST_F(FoliageRebuildTest, CpuCountersDescribeInitialReusedAndCameraRebuilds) {
     using namespace Luminumbra::TestSupport;
     ScopedPass scoped;
@@ -646,8 +700,8 @@ TEST_F(FoliageRebuildTest, ComputeRecreationRefreshesUniformsAndScratchStorage) 
         RebuildGlCalls calls;
         pass.init_compute(LUMINUMBRA_SOURCE_ROOT);
         ASSERT_TRUE(pass.gpu_scatter_active());
-        // Includes the parallel prefix scan's u_pass lookup.
-        EXPECT_EQ(calls.uniform_queries(), 13u);
+        // Eleven scatter constants, the trace sampler and three prefix constants.
+        EXPECT_EQ(calls.uniform_queries(), 15u);
         calls.reset_scratch_allocations();
         calls.uploaded_bytes = 0;
         Attribution::FoliageFrameScope frame(true);
@@ -658,7 +712,7 @@ TEST_F(FoliageRebuildTest, ComputeRecreationRefreshesUniformsAndScratchStorage) 
             nullptr,
             kCamera); // Cached exact surface inputs must be reused.
         EXPECT_EQ(calls.scratch_allocations(), 3u);
-        EXPECT_EQ(calls.uniform_queries(), 13u);
+        EXPECT_EQ(calls.uniform_queries(), 15u);
         EXPECT_EQ(calls.surface_uploads, 2u);
         EXPECT_EQ(frame.snapshot().rebuild.surface_misses, 0u);
         EXPECT_EQ(frame.snapshot().rebuild.dirty_columns, 2u);
@@ -2023,6 +2077,7 @@ protected:
                 glm::radians(camera.Zoom), 1.0f, camera.GetNearPlane(), camera.GetFarPlane()));
         reference.setVec3("u_cameraPos", camera.Position);
         reference.setFloat("u_time", context.time_seconds);
+        reference.setFloat("u_seasonPhase", context.season_phase);
         reference.setFloat("u_swayAmplitude", 0.25f);
         reference.setFloat("u_swaySpeed", 1.6f);
         reference.setFloat("u_fadeStart", pass.fade_start_m());
@@ -2034,8 +2089,8 @@ protected:
         reference.setVec3("u_moonDir", context.moon_light_dir);
         reference.setVec3("u_moonRadiance", context.moon_radiance);
         reference.setFloat("u_moonIllum", context.moon_illumination);
-        reference.setFloat("u_exposure", context.exposure);
-        for (const char* name : {"u_moonRadiance", "u_moonIllum", "u_exposure"}) {
+        EXPECT_EQ(glGetUniformLocation(pass.shader()->Id(), "u_exposure"), -1);
+        for (const char* name : {"u_moonRadiance", "u_moonIllum"}) {
             ASSERT_GE(glGetUniformLocation(pass.shader()->Id(), name), 0) << name;
         }
         const auto& cloud = context.cloud_state;
@@ -2046,12 +2101,13 @@ protected:
         reference.setFloat("u_cloudPlaneHeight", cloud.plane_height);
         reference.setFloat("u_cloudShadowStrength", cloud.shadow_strength);
         reference.setVec3("u_cloudSunDir", cloud.sun_travel_dir);
-        // Twenty-three uniforms, at most sixteen float components each. Unused
+        // At most sixteen float components per uniform. Unused
         // uniforms (including a stripped sun intensity) must agree as absent.
         for (const char* name : {"u_view",
                                  "u_projection",
                                  "u_cameraPos",
                                  "u_time",
+                                 "u_seasonPhase",
                                  "u_swayAmplitude",
                                  "u_swaySpeed",
                                  "u_fadeStart",
@@ -2213,11 +2269,14 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
             const RebuildGlCalls calls;
             pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
             ASSERT_TRUE(pass.shader()->IsValid());
-            EXPECT_EQ(calls.uniform_queries(), 23u);
+            // Includes the season clock, card palette, local precipitation field and motion-vector
+            // uniforms.
+            EXPECT_EQ(calls.uniform_queries(), 40u);
         }
         for (int draw = 0; draw < 4; ++draw) {
             SCOPED_TRACE(draw);
             context.time_seconds = static_cast<float>(draw) + 2.5f;
+            context.season_phase = static_cast<float>(draw) * .25f;
             context.cloud_state.shadow_enabled = draw % 2 == 0;
             if (draw == 1) {
                 ASSERT_TRUE(pass.shader()->Reload());
@@ -2237,9 +2296,19 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 const RebuildGlCalls calls;
                 pass.execute(context, camera);
                 EXPECT_EQ(pass.last_draw_calls(), 1u);
-                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 23u : 0u);
+                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 40u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
+            const auto program = pass.shader()->Id();
+            const auto location = glGetUniformLocation(program, "u_seasonRamps[0]");
+            ASSERT_GE(location, 0);
+            std::array<GLuint, 3> uploaded{};
+            glGetUniformuiv(program, location, uploaded.data());
+            const auto& fern = pass.archetype(2);
+            ASSERT_TRUE(fern.seasonRamp);
+            if (!fern.seasonRamp)
+                return;
+            EXPECT_EQ(uploaded, fern.seasonRamp->Pack());
         }
     }
 }

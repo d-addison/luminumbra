@@ -6,8 +6,8 @@
 #include "core/Log.h"
 #include "luminumbra/core/Types.h"
 #include "passes/FoliagePass.h"
+#include "rhi/ReadPixels.h"
 
-#include <glad/glad.h>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 
@@ -81,41 +81,27 @@ FrameScanReport ScanFrame(const RenderPipeline& pipeline,
     // The caller renders the frame and reads BEFORE any UI overlay, mirroring the
     // --scene-config / --timelapse capture sites.
     std::vector<unsigned char> color(pixel_count * 3u);
-    glReadBuffer(GL_BACK);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(
-        0, 0, framebuffer_width, framebuffer_height, GL_RGB, GL_UNSIGNED_BYTE, color.data());
+    const Rhi::Extent output{static_cast<u32>(framebuffer_width),
+                             static_cast<u32>(framebuffer_height)};
+    if (!Rhi::read_pixels(
+            Rhi::WindowBackBuffer{output}, {0, 0, output}, Rhi::PixelFormat::RGB8, color))
+        return report;
 
-    // --- 2. Read the G-buffer normal/material attachment (RGBA8) --------------
-    // Alpha byte == MaterialID (g_buffer.frag writes alpha = MaterialID/255, so
-    // the 8-bit byte recovers the id exactly). The texture is the full internal
-    // render resolution; if that differs from the back-buffer framebuffer size
-    // (e.g. an offscreen preview), we fall back to id-less reporting rather than
-    // index past the smaller buffer.  readback (glGetTexImage).
+    // Alpha byte == MaterialID. Preserve the id-less fallback at reduced
+    // internal scale. A full-size read of the smaller image would be invalid.
     const GBuffer& gb = pipeline.gbuffer();
+    const auto normal = gb.images[1];
     std::vector<unsigned char> id_rgba;
-    bool have_ids = false;
-    if (gb.normal_texture != 0 &&
-        pipeline.internal_width() == static_cast<u32>(framebuffer_width) &&
-        pipeline.internal_height() == static_cast<u32>(framebuffer_height)) {
-        id_rgba.resize(pixel_count * 4u);
-        glBindTexture(GL_TEXTURE_2D, gb.normal_texture);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glGetTextureSubImage(gb.normal_texture,
-                             0,
-                             0,
-                             0,
-                             0,
-                             framebuffer_width,
-                             framebuffer_height,
-                             1,
-                             GL_RGBA,
-                             GL_UNSIGNED_BYTE,
-                             static_cast<GLsizei>(rgba_bytes),
-                             id_rgba.data());
-        glBindTexture(GL_TEXTURE_2D, 0);
-        have_ids = true;
-    } else if (gb.normal_texture != 0) {
+    const bool have_ids = normal && pipeline.internal_width() == output.width &&
+                          pipeline.internal_height() == output.height;
+    if (have_ids) {
+        id_rgba.resize(rgba_bytes);
+        if (!gb.owner || !Rhi::read_pixels(Rhi::TextureSlice{*gb.owner, normal},
+                                           {0, 0, output},
+                                           Rhi::PixelFormat::RGBA8,
+                                           id_rgba))
+            return report;
+    } else if (normal) {
         LUMINUMBRA_CORE_WARN(
             "FrameScan: G-buffer ({}x{}) != back buffer ({}x{}); reporting back-buffer luma only",
             pipeline.internal_width(),
@@ -123,9 +109,6 @@ FrameScanReport ScanFrame(const RenderPipeline& pipeline,
             framebuffer_width,
             framebuffer_height);
     }
-
-    if (glGetError() != GL_NO_ERROR)
-        return report;
 
     // --- 3. Accumulate per-material pixel count + summed luminance ------------
     // 256 possible 8-bit ids. Material 0 (Air) means "no opaque geometry wrote

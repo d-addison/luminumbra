@@ -1,10 +1,12 @@
 #pragma once
+#include "MeshLod.h"
 #include "RenderingDefaults.h"
 
-#include "../../include/luminumbra/core/Types.h"
 #include "RenderFrameTypes.h" // DirectionalLight/PointLight/WeatherType/Weather/Cloud/Lightning (by value/ptr)
 #include "RenderResourceHandles.h"
 #include "RenderResourceRegistry.h"
+#include "luminumbra/core/Types.h"
+#include "rhi/gl/LegacyResources.h"
 
 #include <cstddef>
 #include <glm/glm.hpp>
@@ -25,29 +27,38 @@ class SHIELD_WorldSystem;
 // the engine-owned seam: passes read what they declare from the context and write
 // to handles, with no access to RenderPipeline privates and no `friend`.
 //
-// It is also the seam 's RHI backend implements BEHIND: the handles here
-// are backend-agnostic; today they wrap GL names, later a Diligent backend.
-//
 // Minimal during the FinalBlit pilot and grown additively as each
 // pass converts; fields are added, never removed, so a converting pass only ever
 // gains context it can read.
 
 namespace Luminumbra::Rendering {
 
+namespace Rhi {
+struct GBufferSamples;
+}
 class Camera;
 class RenderView;
 
+struct SurfaceWeatherFrame;
 struct RenderContext {
+    const SurfaceWeatherFrame* surface_weather = nullptr;
     // Frame / camera / time.
     u64 frame_index = 0;
+    u64 world_tick = 0;         // Absolute world clock for client-side prop finishes.
     bool frozen_replay = false; // No queries, readbacks or evidence publication.
     const Camera* camera = nullptr;
+    LodView lod_view{};
+    bool temporal_resolve = false;
+    Rhi::TransparencyMasks transparency{};
+    bool lod_crossfade_all = false;
     // Validated neutral view used verbatim by the static geometry/lighting path.
     const RenderView* render_view = nullptr;
     bool static_studio = false;
+    bool studio_reflections = false;
     glm::vec3 studio_background{0.02f, 0.025f, 0.03f};
     TextureHandle authored_surface{}; // RGB emission, A authored-material selector
 
+    float season_phase = 0.0f;
     float delta_time = 0.0f;
     glm::mat4 view = glm::mat4(1.0f);
     glm::mat4 projection = glm::mat4(1.0f);
@@ -95,21 +106,28 @@ struct RenderContext {
     // Typed resource access.
     RenderResourceRegistry* registry = nullptr;
 
-    // The lit-scene color source produced upstream (adopted into the registry as
-    // "lit_scene"). The FinalBlit pass reads this and resolves it to the target.
+    // Migrated passes use registry storage directly. External inputs are
+    // borrowed by the context builder for the same device.
+    Rhi::FullscreenInputs fullscreen{};
+    Rhi::FullscreenInputs fullscreen_inputs() const;
+    Rhi::TextureHandle sky_view{};
+    Rhi::TextureHandle transmittance{};
+
+    // Direct GL bindings for the remaining passes. FinalBlit resolves the
+    // registry's lighting target to the presentation target.
     FboHandle lit_scene{};
 
     // ---  field-union (grown additively per converted pass) ---
     // Group A: shared fullscreen-quad VAO (plain GL name, reused by every
     // fullscreen pass: Ssao, Aerial, GodRays, Taau, Skybox-overlay, Lighting, Water).
     u32 screen_quad_vao = 0;
-    // Group B: G-buffer attachment handles (adopted by name from the live G-buffer).
+    // Group B: G-buffer attachment bindings.
     TextureHandle gbuffer_position{};
     TextureHandle gbuffer_normal{};
     // SSAO quality selector (0 legacy, 1/2 GTAO, 3 half-res GTAO) <- m_ssao_quality.
     int ssao_quality = 0;
 
-    // Group B (remaining) — G-buffer attachment handles (adopt_texture/adopt_fbo by name).
+    // Group B (remaining) — G-buffer attachment bindings.
     TextureHandle gbuffer_albedo{};   // <- gbuffer().albedo_texture
     TextureHandle gbuffer_material{}; // <- gbuffer().material_texture
     TextureHandle gbuffer_depth{};    // D32F reversed-Z: near 1, cleared sky 0
@@ -132,6 +150,7 @@ struct RenderContext {
     TextureHandle shadow_tint_array{}; // <- m_shadow_pass->tint_texture_array()
     TextureHandle ssao_blur{};         // <- m_ssao_pass->ssao().ssaoColorBufferBlur
 
+    Rhi::GBufferSamples gbuffer_samples(RenderResourceRegistry& resources) const;
     // Group F — terrain/material arrays (GBuffer + Lighting).
     TextureHandle material_lut{};      // <- m_materialLUT
     TextureHandle terrain_textures{};  // <- m_terrainTextureArray
@@ -174,14 +193,16 @@ struct RenderContext {
         glm::vec3(0.40f, 0.52f, 0.92f); // <- m_moonRadiance (rendering : the moon's
                                         // dedicated cool key colour; default == prior shader const)
     float sky_day_factor = 0.0f;        // <- m_skyDayFactor
-    float underwater_factor = 0.0f;     // <- m_underwater_factor
-    float emissive_lut_scale = 0.0f;    // <- kEmissiveLutScale
+    glm::vec3 biome_tint{1.f};
+    float underwater_factor = 0.0f;  // <- m_underwater_factor
+    float emissive_lut_scale = 0.0f; // <- kEmissiveLutScale
     glm::vec4 cascade_splits =
         glm::vec4(0.0f); // <- shadow_map.cascade_splits[1..4] (resolved at call site)
     const std::vector<glm::mat4>* light_space_matrices =
         nullptr;                                           // <- &shadow_map.light_space_matrices
     const std::vector<PointLight>* point_lights = nullptr; // <- &m_point_lights_this_frame
-    CloudRenderState cloud_state{};                        // <- m_cloud_state (by value)
+    std::size_t strike_light_count = 0; // Prefix of point_lights from active strikes.
+    CloudRenderState cloud_state{};     // <- m_cloud_state (by value)
     const WeatherRenderState* weather_state = nullptr;     // <- &m_weather_state
     WeatherType weather_type = WeatherType::None;          // <- m_weather_type
     float weather_intensity = 0.0f;                        // <- m_weather_intensity
@@ -205,7 +226,9 @@ struct RenderContext {
     const glm::vec4* frustum_planes = nullptr;   // <- frustum_planes[6] built in render_frame
     glm::vec2 taau_jitter_ndc = glm::vec2(0.0f); // <- taau_jitter_ndc()
     glm::mat4 prev_view_proj = glm::mat4(1.0f);  // <- prev_view_proj()
+    bool prev_view_proj_valid = false;           // true after first frame and outside resets
     float prev_time = 0.0f;                      // <- prev_time()
+    bool motion_history_valid = false;           // previous frame view/time valid for motion
     const Client::ScenarioHarness::IsolationConfig* isolation = nullptr; // <- &m_isolation_config
 
     // Group M — stat out-pointers (passes that mutate stats in-place).
@@ -214,7 +237,7 @@ struct RenderContext {
         nullptr; // <- &m_last_render_pass_stats.skybox_draws (size_t)
 
     // Group N —  rendering: exposure seam slot. Sentinel 0 = "unset" → the
-    // lighting pass falls back to its static LUMIN_GRADE exposure (byte-identical today).
+    // post pass falls back to its static LUMIN_GRADE exposure.
     //  populates this with the deterministic time-of-day exposure curve;  with the
     //  metered value; photo-mode manual EV overrides. Render-only — it feeds
     // only u_exposure, never world_hash.

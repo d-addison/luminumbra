@@ -1,7 +1,12 @@
 #include "EnvironmentalAudioSystem.h"
 #include "EnvironmentalAudioModel.h"
 #include "core/Log.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/Ecotope.h"
+#include "luminumbra_common/world/WorldgenFileReader.h"
 #include <algorithm>
+#include <stdexcept>
 
 namespace Luminumbra::Client {
 
@@ -36,6 +41,10 @@ EnvironmentalAudioSystem::~EnvironmentalAudioSystem() {
 }
 
 void EnvironmentalAudioSystem::Update(const glm::vec3& listenerPosition, float deltaTime) {
+    if (m_physicsSystem != nullptr) {
+        UpdateAcousticEnvironment(listenerPosition, deltaTime);
+    }
+
     m_updateTimer += deltaTime;
 
     if (m_updateTimer >= UPDATE_INTERVAL) {
@@ -312,6 +321,162 @@ void EnvironmentalAudioSystem::ConfigureDayNightBeds(const AudioEventID& dayBed,
     m_nightBedEvent = nightBed;
     m_dayNight.configured = true;
     LUMINUMBRA_CORE_INFO("Day/night soundscape configured: day='{}' night='{}'", dayBed, nightBed);
+}
+
+void EnvironmentalAudioSystem::LoadSoundscape(const std::filesystem::path& path) {
+    std::string bytes;
+    if (!m_audioManager || !World::ReadWorldgenFile(path, bytes))
+        return;
+    try {
+        m_soundscape = AudioModel::Soundscape::Load(bytes, "sfx_main", [this](const auto& key) {
+            return m_audioManager->HasSpatialOneShot(key) ? key : std::string{};
+        });
+    } catch (const std::invalid_argument& error) {
+        LUMINUMBRA_CORE_WARN("Ignoring invalid soundscape: {}", error.what());
+    }
+}
+
+void EnvironmentalAudioSystem::LoadPhysicalMaterials(const std::filesystem::path& path) {
+    std::string bytes;
+    if (!World::ReadWorldgenFile(path, bytes)) {
+        return;
+    }
+    try {
+        m_loadedMaterialRegistry = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        m_acousticEstimator.SetMaterialRegistry(ActiveMaterialRegistry());
+    } catch (const std::invalid_argument& error) {
+        LUMINUMBRA_CORE_WARN("Ignoring invalid physical materials table: {}", error.what());
+        m_loadedMaterialRegistry.reset();
+        m_acousticEstimator.SetMaterialRegistry(ActiveMaterialRegistry());
+    }
+}
+
+void EnvironmentalAudioSystem::SetPhysicsSystem(const Systems::PhysicsSystem* physicsSystem) {
+    if (m_physicsSystem == physicsSystem) {
+        return;
+    }
+    m_physicsSystem = physicsSystem;
+    m_acousticEstimator.Reset();
+}
+
+void EnvironmentalAudioSystem::SetMaterialRegistry(
+    const Materials::PhysicalMaterialRegistry* registry) {
+    m_externalMaterialRegistry = registry;
+    m_acousticEstimator.SetMaterialRegistry(ActiveMaterialRegistry());
+}
+
+void EnvironmentalAudioSystem::SetBiomeReverbOverride(
+    const std::optional<Audio::AcousticReverbOverride>& biomeOverride) {
+    m_acousticEstimator.SetBiomeOverride(biomeOverride);
+}
+
+void EnvironmentalAudioSystem::RegisterReverbOverrideZone(const Audio::AcousticOverrideZone& zone) {
+    m_acousticEstimator.RegisterOverrideZone(zone);
+}
+
+void EnvironmentalAudioSystem::UnregisterReverbOverrideZone(const std::string& zoneId) {
+    m_acousticEstimator.UnregisterOverrideZone(zoneId);
+}
+
+void EnvironmentalAudioSystem::ResetAcousticEstimate() {
+    m_acousticEstimator.Reset();
+}
+
+const Materials::PhysicalMaterialRegistry*
+EnvironmentalAudioSystem::ActiveMaterialRegistry() const {
+    if (m_externalMaterialRegistry != nullptr) {
+        return m_externalMaterialRegistry;
+    }
+    if (m_loadedMaterialRegistry.has_value()) {
+        return &(*m_loadedMaterialRegistry);
+    }
+    return nullptr;
+}
+
+void EnvironmentalAudioSystem::ApplyReverbParameters(
+    const Audio::AcousticReverbParameters& params) {
+    const std::string preset = (params.from_override && !params.override_label.empty())
+                                   ? params.override_label
+                                   : std::string("estimated_acoustics");
+    const bool unchanged = m_biomeReverb.applied && m_biomeReverb.preset == preset &&
+                           m_biomeReverb.wet == params.wet && m_biomeReverb.dry == params.dry &&
+                           m_biomeReverb.decay == params.decay &&
+                           m_acousticReverb.rt60_bands == params.rt60_bands &&
+                           m_acousticReverb.pre_delay_ms == params.pre_delay_ms &&
+                           m_acousticReverb.hf_damping == params.hf_damping &&
+                           m_acousticReverb.diffusion == params.diffusion &&
+                           m_acousticReverb.from_override == params.from_override;
+    if (unchanged) {
+        return;
+    }
+
+    m_acousticReverb = params;
+    m_biomeReverb.applied = true;
+    m_biomeReverb.preset = preset;
+    m_biomeReverb.wet = params.wet;
+    m_biomeReverb.dry = params.dry;
+    m_biomeReverb.decay = params.decay;
+    ++m_biomeReverb.apply_count;
+
+    if (m_audioManager) {
+        Audio::AcousticReverbParameters effective = params;
+        if (m_atmosphere.applied) {
+            const float shift = m_atmosphere.reverb_weather_shift;
+            effective.wet = std::clamp(params.wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
+            effective.dry = std::clamp(params.dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
+            effective.decay = std::max(0.0f, params.decay + shift * kAtmosphereReverbDecayBoost);
+        }
+        m_audioManager->SetGlobalReverb(effective);
+    }
+}
+
+Audio::AcousticReverbParameters
+EnvironmentalAudioSystem::UpdateAcousticEnvironment(const glm::vec3& listenerPosition,
+                                                    float deltaTime) {
+    if (m_physicsSystem != nullptr) {
+        const Audio::AcousticProbeFn probe =
+            Audio::MakePhysicsProbe(*m_physicsSystem, ActiveMaterialRegistry());
+        const Audio::AcousticReverbParameters params =
+            m_acousticEstimator.Update(listenerPosition, deltaTime, probe);
+        ApplyReverbParameters(params);
+        return params;
+    }
+    const Audio::AcousticReverbParameters params =
+        m_acousticEstimator.EffectiveReverbParameters(listenerPosition);
+    if (params.from_override) {
+        ApplyReverbParameters(params);
+    }
+    return params;
+}
+
+void EnvironmentalAudioSystem::UpdateSoundscape(AudioModel::SoundscapeState& state,
+                                                const Systems::SHIELD_WorldSystem& world,
+                                                const glm::vec3& listener,
+                                                float dt) {
+    if (!m_audioManager || !world.biomes_enabled())
+        return;
+
+    const auto& table = world.biome_table();
+    // The host supplies the ecotope channels at the candidate, even across biome edges.
+    const World::EcotopeSampler sample = [&](int x, int z) {
+        const float wx = static_cast<float>(x);
+        const float wz = static_cast<float>(z);
+        const auto biome = world.BiomeIdAt(wx, wz);
+        return AudioModel::Soundscape::Habitat(
+            biome, table.vegetation_for(biome).density, world.RiverInfluenceAt(wx, wz));
+    };
+    const auto shots = m_soundscape.Advance(state,
+                                            static_cast<std::uint64_t>(world.get_seed()),
+                                            dt,
+                                            {listener.x, listener.z, m_dayNight.night_factor},
+                                            table.biomes(),
+                                            sample);
+    for (const auto& shot : shots) {
+        const auto x = static_cast<float>(shot.x);
+        const auto z = static_cast<float>(shot.z);
+        const float y = std::max(world.GetTerrainHeightAt(x, z), world.WaterLevelAt(x, z));
+        m_audioManager->PlayOneShot(shot.event, glm::vec3(x, y + 2.f, z), BusId::Ambient);
+    }
 }
 
 void EnvironmentalAudioSystem::SetSunElevation(float sinSunElevation) {

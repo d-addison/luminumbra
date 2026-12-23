@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DrawHistory.h"
 #include "luminumbra_common/world/FarHorizon.h"
 #include "luminumbra_common/world/FarWantedSet.h"
 
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -96,8 +98,17 @@ void AdvanceSelectedFarWorld(const FarWorldSelection& selection,
 
 // Values only. The backend consumes the allocation synchronously; a pass never
 // receives or retains a borrowed resource pointer. Origin subtraction happens
-// in double before narrowing. No CPU frustum or estimated-height culling.
+// in double before narrowing.
 struct FarWorldDrawCommand {
+    // The combined tile keeps water at the tail of its index buffer. Classify
+    // each surface even when one indirect command submits both ranges.
+    HistoryClass history_class(std::uint32_t index_offset) const {
+        const auto count = static_cast<std::uint64_t>(index_count);
+        return index_offset < count && count - index_offset <= diagnostic_water_indices
+                   ? HistoryClass::Water
+                   : HistoryClass::Rigid;
+    }
+
     World::FarBuildIdentity diagnostic_identity{};
     std::array<std::int64_t, 2> diagnostic_span{};
     std::uint64_t diagnostic_water_indices = 0;
@@ -128,9 +139,13 @@ inline float FarWorldFinerOuterRadius(float tile_edge_meters) noexcept {
 // backend consumes each prepared command once; scope exit removes stale metadata.
 // The capture, when present, outlives this scope.
 class GBufferDiagnosticCapture;
+class Shader;
 class FarWorldDiagnosticDraw {
 public:
-    explicit FarWorldDiagnosticDraw(GBufferDiagnosticCapture* capture) noexcept;
+    // An owned pass supplies its bound variant. Standalone draws still validate
+    // the caller's current program before assigning an identity.
+    explicit FarWorldDiagnosticDraw(GBufferDiagnosticCapture* capture,
+                                    const Shader* variant = nullptr) noexcept;
     ~FarWorldDiagnosticDraw();
     FarWorldDiagnosticDraw(const FarWorldDiagnosticDraw&) = delete;
     FarWorldDiagnosticDraw& operator=(const FarWorldDiagnosticDraw&) = delete;
@@ -139,15 +154,36 @@ public:
 
 private:
     GBufferDiagnosticCapture* capture_;
+    const Shader* variant_;
     FarWorldDiagnosticDraw* previous_;
     FarWorldDrawCommand command_{};
     bool prepared_ = false;
 };
 
-using FarWorldPrepareDraw = std::function<bool(const FarWorldDrawCommand&)>;
+// Arbitrary callbacks can change GL state per tile. Only a pass that explicitly
+// supports draw records may defer those draws and submit them together.
+class FarWorldPrepareDraw {
+public:
+    FarWorldPrepareDraw() = default;
+    template<class Callback>
+    FarWorldPrepareDraw(Callback callback)
+        : prepare_(std::move(callback)) {}
+    explicit operator bool() const noexcept {
+        return static_cast<bool>(prepare_);
+    }
+    bool operator()(const FarWorldDrawCommand& command) const {
+        return prepare_(command);
+    }
+    bool allow_records = false;
+    const struct FarTileVisibility* visibility = nullptr;
+
+private:
+    std::function<bool(const FarWorldDrawCommand&)> prepare_;
+};
 struct FarWorldSubmitStats {
     std::size_t draws = 0, indices = 0, refused = 0;
     std::uint64_t water_indices = 0;
+    std::size_t mdi_commands = 0, mdi_indices = 0;
 };
 using FarWorldSubmitFn = std::function<FarWorldSubmitStats(const FarWorldPrepareDraw&)>;
 using FarWorldLegacySubmitFn = std::function<FarWorldSubmitStats()>;

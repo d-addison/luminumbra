@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "57ad85da3cd3918330a58f48b513fd08c166bda7891221cb382e3cbe6583a018",
+  "reason": "The stable ordering batch registers new tests in CMake and changes shared creature headers, which selects the full tree. CI passed the first 26 pairs in path order; the remaining 844 pairs were not analyzed under the strict flags. clang-tidy is clean on every unit the batch changes."
+}

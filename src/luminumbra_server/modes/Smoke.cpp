@@ -2,6 +2,7 @@
 #include "Modes.h"
 #include "SmokeArtifact.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 
 namespace fs = std::filesystem;
 
@@ -40,6 +41,7 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     result.effective_simulation["weather_rain"] = session->WeatherRainEnabled();
 
     result.ticks = runner.RunFixedTicks(options.ticks);
+    runner.DrainAutosave(result.ticks);
     if (session->SimulationHostIntegrationEnabled() && runner.Avatars().empty() &&
         !options.regional_cadence_workload) {
         const auto& anchor = runner.SimulationSmokeAnchor();
@@ -77,9 +79,22 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
                              grounded,
                              a0.position.y);
     }
-    runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes);
+    runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes, &result.ticks.timing);
     result.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
-    result.ecology_hash = runner.ComputeEcologySubHash();
+    if (session->ActiveRegionsEnabled()) {
+        if (options.sim_budget)
+            result.region_ledger =
+                Luminumbra::simulation::ObserveRegions(session->GetActiveRegionLedger(),
+                                                       session->GetRegionSchedule(),
+                                                       session->GetFieldPages());
+        const auto& hashes = result.regional.emplace(Luminumbra::Server::RegionalHashes::Capture(
+            *session,
+            session->GetActiveRegionLedger().canonical_bytes(),
+            session->GetFieldPages().canonical_bytes()));
+        result.ecology_hash = session->FoldClockIntoEcologyHash(hashes.creatures);
+    } else {
+        result.ecology_hash = runner.ComputeEcologySubHash();
+    }
     result.plant_hash = runner.Session() ? runner.Session()->ComputePlantSubHash() : std::string();
     result.creature_count_end = runner.CreatureCount();
     result.avail_trace = runner.AvailabilityTrace();   // empty unless --avail-trace
@@ -116,6 +131,16 @@ int RunSmoke(const ServerCliOptions& options) try {
         options.ticks,
         options.surface_radius,
         options.collision_radius);
+
+    if (options.regional_cadence_pass != 0) {
+        // One unchanged fresh pass. The paired verdict is not synthesized from it.
+        const SmokeRunResult pass =
+            RunSmokeOnce(options, options.regional_cadence_pass == 1 ? "pass-1" : "pass-2");
+        if (!pass.ok) {
+            return 1;
+        }
+        return Luminumbra::Server::WriteRegionalCadencePassArtifact(options, pass);
+    }
 
     const SmokeRunResult first = RunSmokeOnce(options, "run-1");
     if (!first.ok) {

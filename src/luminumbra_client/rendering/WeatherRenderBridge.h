@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 
 #include <glm/glm.hpp>
 
 #include "RenderFrameTypes.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
+#include "luminumbra_common/world/BiomeAtmosphere.h"
 
 // Live weather bridge: the pure mapping from a
 // replicated WeatherSystem sample to the render-side weather + cloud state PODs.
@@ -24,7 +26,30 @@ namespace Luminumbra::Rendering::WeatherBridge {
 // verbatim scaling constant.
 inline constexpr float kWindFullStrength = 13.0f;
 
-inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& s) {
+inline float CategoryWeight(const World::BiomeAtmosphere& biome,
+                            Systems::WeatherCategory category) {
+    static_assert(std::tuple_size_v<decltype(biome.weather_weights)> ==
+                  Systems::kWeatherCategoryCount);
+    const auto index = static_cast<std::size_t>(category);
+    return index < biome.weather_weights.size() ? biome.weather_weights[index] : 1.f;
+}
+
+// The camera and listener hear and see the same storm. Keep the category,
+// replicated sample, surface history and strike schedule untouched.
+inline Systems::WeatherSample LocalSample(Systems::WeatherSample sample,
+                                          const World::BiomeAtmosphere& biome) {
+    const float weight = CategoryWeight(biome, sample.category);
+    sample.wind = biome.wind(sample.wind, sample.storm_intensity);
+    if (weight != 1) {
+        sample.precip_intensity = std::clamp(sample.precip_intensity * weight, 0.f, 1.f);
+        sample.storm_intensity = std::clamp(sample.storm_intensity * weight, 0.f, 1.f);
+    }
+    return sample;
+}
+
+inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& s,
+                                                  const Systems::SurfaceWeather* surface = nullptr,
+                                                  const World::BiomeAtmosphere& biome = {}) {
     using Systems::WeatherCategory;
     WeatherRenderState w;
     w.driven = true;
@@ -35,9 +60,27 @@ inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& 
     w.snow_intensity = (s.category == WeatherCategory::Snow) ? precip : 0.0f;
     // The aerial pass already supplies clear-air haze. Add the lowland weather
     // layer only for actual fog; an unconditional veil whitened dry terrain.
-    w.fog_density = (s.category == WeatherCategory::Fog) ? 0.4f : 0.0f;
+    if (s.category == WeatherCategory::Fog)
+        w.fog_density = 0.4f * CategoryWeight(biome, s.category);
     w.storm_intensity = std::clamp(s.storm_intensity, 0.0f, 1.0f);
     w.wetness = precip;
+    if (surface) {
+        w.surface = *surface;
+        w.wetness = std::max(surface->global.film, surface->global.pores);
+    }
+    if (biome.wetness_bias != 0) {
+        const auto biased = [&](float amount) {
+            return std::clamp(amount + biome.wetness_bias, 0.f, 1.f);
+        };
+        const auto adjust = [&](Systems::SurfaceHistory& history) {
+            history.film = biased(history.film);
+            history.pores = biased(history.pores);
+        };
+        w.wetness = biased(w.wetness);
+        adjust(w.surface.global);
+        for (auto& region : w.surface.regions)
+            adjust(region);
+    }
     const float wlen = std::sqrt(s.wind.x * s.wind.x + s.wind.y * s.wind.y);
     if (wlen > 1e-4f) {
         w.wind_direction = glm::vec3(s.wind.x / wlen, 0.0f, s.wind.y / wlen);
@@ -81,11 +124,14 @@ inline constexpr float kCloudScrollMetresPerTick = 0.35f;
 inline CloudRenderState
 BuildCloudRenderState(const Systems::WeatherSample& s,
                       std::uint64_t simTick,
-                      const glm::vec3& sun_travel_dir = glm::vec3(0.0f, -1.0f, 0.0f)) {
+                      const glm::vec3& sun_travel_dir = glm::vec3(0.0f, -1.0f, 0.0f),
+                      const World::BiomeAtmosphere& biome = {}) {
     CloudRenderState c;
     c.enabled = true;
     c.shadow_enabled = true;
     c.coverage_amount = CloudCoverageFor(s.category, s.storm_intensity);
+    const float delta = c.coverage_amount * (CategoryWeight(biome, s.category) - 1);
+    c.biome_variation = std::clamp(biome.wetness_bias + delta, -1.f, 1.f);
     const float wlen = std::sqrt(s.wind.x * s.wind.x + s.wind.y * s.wind.y);
     const glm::vec2 wind_dir =
         (wlen > 1e-4f) ? glm::vec2(s.wind.x / wlen, s.wind.y / wlen) : glm::vec2(1.0f, 0.0f);
@@ -93,7 +139,8 @@ BuildCloudRenderState(const Systems::WeatherSample& s,
     const float phase = static_cast<float>(simTick % 4320000ull); // wraps ~40 h; float-safe
     c.scroll_offset = -wind_dir * (phase * kCloudScrollMetresPerTick * (0.35f + 0.65f * wind01));
     // Denser cover casts stronger crawling shadows; clear skies barely any.
-    c.shadow_strength = std::clamp((c.coverage_amount - 0.30f) * 0.9f, 0.0f, 0.6f);
+    const float coverage = c.coverage_amount + c.biome_variation;
+    c.shadow_strength = std::clamp((coverage - 0.30f) * 0.9f, 0.0f, 0.6f);
     c.sun_travel_dir = sun_travel_dir;
     return c;
 }

@@ -1,18 +1,17 @@
 #pragma once
 
 #include "../../luminumbra_common/core/Log.h"
+#include "../rendering/rhi/AssetTexture.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
-#include <glad/glad.h>
 #include <limits>
+#include <memory>
 #include <stb_image.h>
 #include <string>
 
 class AssetManager {
 public:
-    static GLuint LoadTexture(const char* path) {
-        GLuint textureID = 0;
-        glGenTextures(1, &textureID);
-
+    [[nodiscard]] static std::unique_ptr<Luminumbra::Rendering::Rhi::AssetTexture>
+    LoadTexture(const char* path) {
         int width = 0, height = 0, nrComponents = 0;
         unsigned char* data = nullptr;
         if (Luminumbra::Filesystem::capture_content_paths().active()) {
@@ -33,37 +32,13 @@ public:
         }
         if (!data) {
             LUMINUMBRA_CORE_ERROR("Texture failed to load at path: {}", path);
-            if (textureID)
-                glDeleteTextures(1, &textureID);
-            return 0;
+            return {};
         }
 
-        GLenum srcFormat = GL_RGB;
-        GLint internalFormat = GL_RGB8;
-        if (nrComponents == 1) {
-            srcFormat = GL_RED;
-            internalFormat = GL_R8;
-        }
-        if (nrComponents == 3) {
-            srcFormat = GL_RGB;
-            internalFormat = GL_RGB8;
-        }
-        if (nrComponents == 4) {
-            srcFormat = GL_RGBA;
-            internalFormat = GL_RGBA8;
-        }
-
-        glBindTexture(GL_TEXTURE_2D, textureID);
-        glTexImage2D(
-            GL_TEXTURE_2D, 0, internalFormat, width, height, 0, srcFormat, GL_UNSIGNED_BYTE, data);
-        glGenerateMipmap(GL_TEXTURE_2D);
-
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-        stbi_image_free(data);
-        return textureID;
+        const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(data, stbi_image_free);
+        const auto size = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) *
+                          static_cast<std::size_t>(nrComponents);
+        return Luminumbra::Rendering::Rhi::AssetTexture::upload(
+            width, height, nrComponents, {pixels.get(), size});
     }
 };

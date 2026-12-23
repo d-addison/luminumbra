@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../DiagnosticCapture.h"
+#include "../DrawHistory.h"
+#include "../rhi/DebugView.h"
 
 #include <cmath>
 #include <filesystem>
@@ -59,6 +61,8 @@ struct GBuffer;
 // so the normal render stays byte-identical).
 class DebugViewPass {
 public:
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
     // Keep these in lockstep with debug_view.frag's u_mode switch.
     enum Mode {
         None = 0,     // pass is a no-op; caller skips it
@@ -172,14 +176,7 @@ public:
         output = static_cast<std::uint32_t>(value);
         return true;
     }
-    struct InspectorPixel {
-        DiagnosticId id{};
-        std::array<float, 4> albedo{};
-        std::array<float, 4> normal_depth{};
-    };
-    static_assert(sizeof(InspectorPixel) == 48);
-    // One fixed 48-byte record gathered from exactly one attachment coordinate.
-    static void read_inspector_pixel(unsigned int buffer, InspectorPixel& pixel);
+    using InspectorPixel = Rhi::DebugView::InspectorPixel;
 
     static constexpr bool contribution_mode(int mode) {
         return (mode >= DirectSun && mode <= ShadowPlane) || mode == ShadowCascade ||
@@ -209,13 +206,13 @@ public:
         int y = -1;
         DiagnosticExtent extent{};
         DiagnosticExtent output{};
-        unsigned int zoom_texture = 0; // Borrowed until refresh, resize or disable.
-        unsigned int image_texture = 0;
+        Rhi::InspectorImageView zoom_texture; // Borrowed until refresh, resize or disable.
+        Rhi::InspectorImageView image_texture;
         std::string probe_json;
         unsigned int contribution_texture = 0; // borrowed, owned by LightingPass
         DiagnosticExtent contribution_size{};
         int contribution_view = None;
-        DebugViewPass* surface_owner = nullptr; // borrowed for this render frame only
+        Rhi::DebugView* surface_owner = nullptr; // borrowed for this render frame only
         std::string result;
         std::string status;
     };
@@ -240,10 +237,25 @@ public:
         control.inspect_requested = true;
         control.probe_json.clear();
         control.result.clear();
-        control.zoom_texture = 0;
+        control.zoom_texture = {};
         if (!control.frozen) {
             control.refresh = true;
         }
+    }
+    // UI half of the single inspector close path: drops the frozen preview, the borrowed image
+    // and zoom handles and any pending request at once. begin_frame completes it on the GL
+    // side by releasing the retained AOV storage, so a closed inspector retains nothing.
+    static void close_inspector(Controls& control) {
+        if (control.frozen) {
+            control.probe_json.clear();
+            control.result.clear();
+        }
+        control.inspector_open = false;
+        control.armed = false;
+        control.frozen = false;
+        control.inspect_requested = false;
+        control.zoom_texture = {};
+        control.image_texture = {};
     }
     // Resize callers invalidate immediately, before deferred target recreation.
     static void invalidate_selection(Controls& control);
@@ -259,8 +271,14 @@ public:
     static constexpr bool replay_mode(int view) {
         return view == Wireframe || view == Overdraw;
     }
+    // An explicitly selected Overdraw view outranks the renderer's wireframe toggle: the toggle
+    // would otherwise replace the count replay with a wireframe mask and leave the overlay
+    // without its count source. Every other view keeps the toggle's wireframe replay.
+    static bool overdraw_selected() {
+        return controls().enabled && controls().view == Overdraw;
+    }
     static int geometry_view() {
-        return controls().wireframe ? Wireframe : controls().view;
+        return overdraw_selected() ? Overdraw : controls().wireframe ? Wireframe : controls().view;
     }
     static bool geometry_requested() {
         return controls().wireframe ||
@@ -284,42 +302,28 @@ public:
     // Stack scope attaches for an explicitly selected surface or deferred replay view.
     // Replay routes colour only to location six and never writes opaque depth.
     // Construction with diagnostics off performs no GL calls or allocations.
-    class SurfaceFrame {
-    public:
-        SurfaceFrame(const RenderContext& ctx, const GBuffer& gbuffer, bool replay = false);
-        bool ready() const;
-        ~SurfaceFrame();
-        SurfaceFrame(const SurfaceFrame&) = delete;
-        SurfaceFrame& operator=(const SurfaceFrame&) = delete;
-
-    private:
-        DebugViewPass* owner_ = nullptr;
-        int exceptions_ = 0;
-    };
+    using SurfaceFrame = Rhi::DebugView::SurfaceFrame;
     // All six deferred vertex/backend siblings select their opt-in program here.
     static Shader* surface_variant(Shader* base, bool ladder);
     static void unsupported_surface();
     static bool replaying();
     // Reassert after a backend installs its own depth convention, before its draw.
     static void replay_depth_policy();
-    class Frame;
+    using Frame = Rhi::DebugView::Frame;
     // Null when disabled, replaying, idle, or another capture owns the producer scope.
     std::shared_ptr<Frame> begin_frame(const RenderContext& ctx);
     // Finalize with current attachments after plants/decals and before lighting/post.
     static void end_frame(std::shared_ptr<Frame>& frame, const RenderContext& ctx);
 
-    DebugViewPass();
-    ~DebugViewPass();
-
     void init_shader(const std::filesystem::path& root_path);
-    void init_buffers(); // empty VAO (verts from gl_VertexID)
+    void init_buffers();
     void destroy_buffers();
     void reset_shader();
 
     void set_mode(int mode);
     int mode() const {
         const auto& control = controls();
-        if (control.wireframe) {
+        if (control.wireframe && !overdraw_selected()) {
             return Wireframe;
         }
         if (m_mode >= DrawId && (!control.enabled || m_mode > Overdraw)) {
@@ -337,19 +341,8 @@ public:
     void execute(const RenderContext& ctx);
 
 private:
-    struct SurfaceState;
-    std::unique_ptr<SurfaceState> m_surface;
-    struct Snapshot;
-    std::unique_ptr<Snapshot> m_snapshot;
-    bool prepare_inspector_storage();
-    void finish_frame(const RenderContext& ctx);
-    bool retain_images(const RenderContext& ctx);
-    void inspect_snapshot(const RenderContext& ctx);
-    void bind_sources(const RenderContext& ctx, Shader& shader);
-    std::unique_ptr<Shader> m_shader;
-    std::unique_ptr<Shader> m_contribution_shader;
-    unsigned int m_vao = 0;  // empty VAO; the VS builds a fullscreen triangle
-    int m_mode = Mode::None; // default-OFF (pass config, not frame state; set via set_mode)
+    Rhi::DebugView m_view;
+    int m_mode = Mode::None;
 };
 
 } // namespace Luminumbra::Rendering

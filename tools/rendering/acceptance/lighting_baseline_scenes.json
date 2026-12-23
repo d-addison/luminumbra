@@ -1,0 +1,512 @@
+{
+  "schema": "luminumbra.lighting_visual_baseline.v1",
+  "milestone": "v0.9.0",
+  "issue_refs": [2459, 2252],
+  "title": "Lighting visual baseline suite and night-readability metrics",
+  "world": {
+    "default_preset": "default",
+    "world_seed_implied": 424242
+  },
+  "capture_profiles": {
+    "software_gl": {
+      "resolution": [1280, 720],
+      "arguments": [
+        "--auto-create-world",
+        "--auto-enter-world",
+        "--world-preset",
+        "{preset}",
+        "--window-mode",
+        "windowed",
+        "--resolution",
+        "1280x720",
+        "--hidden-window",
+        "--no-audio",
+        "--no-ui",
+        "--no-menu-backdrop",
+        "--scene-config",
+        "{scene}"
+      ],
+      "environment": {
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "GALLIUM_DRIVER": "llvmpipe",
+        "MESA_LOADER_DRIVER_OVERRIDE": "swrast",
+        "__GLX_VENDOR_LIBRARY_NAME": "mesa",
+        "LP_NUM_THREADS": "2",
+        "MESA_GLTHREAD": "false",
+        "LUMINUMBRA_SHADER_CACHE": "0"
+      },
+      "requires_xvfb": true
+    },
+    "native": {
+      "resolution": [1920, 1080],
+      "arguments": [
+        "--auto-create-world",
+        "--auto-enter-world",
+        "--world-preset",
+        "{preset}",
+        "--window-mode",
+        "windowed",
+        "--resolution",
+        "1920x1080",
+        "--hidden-window",
+        "--no-audio",
+        "--no-ui",
+        "--no-menu-backdrop",
+        "--scene-config",
+        "{scene}"
+      ],
+      "environment": {},
+      "requires_xvfb": false
+    }
+  },
+  "baseline_update_workflow": {
+    "tool": "tools/rendering/acceptance/lighting_baseline.py",
+    "golden_helper": "tools/golden_update.py",
+    "requires_explicit_approval": true,
+    "requires_diff_review": true,
+    "forbids_auto_rebless_on_fail": true,
+    "approval_states": ["pending_capture", "candidate", "approved"],
+    "per_backend_thresholds_required": true
+  },
+  "detectors": {
+    "tint_regression": {
+      "flag": "TINT_REGRESSION",
+      "min_sample_luma": 16.0,
+      "default_max_global_tint_delta": 4.0,
+      "default_max_mean_chroma_delta": 5.0,
+      "default_max_p95_chroma_delta": 12.0
+    },
+    "night_readability": {
+      "flag": "NIGHT_READABILITY_FLOOR",
+      "moonless_max_moon_illumination": 0.05,
+      "crushed_black_luma": 6.0,
+      "default_min_mean_luma": 12.0,
+      "default_min_p90_luma": 24.0,
+      "default_min_emissive_peak_luma": 60.0,
+      "default_min_emissive_pixel_fraction": 0.002,
+      "default_max_crushed_black_fraction": 0.65
+    }
+  },
+  "scenes": [
+    {
+      "id": "dawn",
+      "description": "Low raking morning sun across surface terrain and atmospheric scattering.",
+      "world_preset": "default",
+      "lighting_regime": "twilight",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 19.1, 8.0], "yaw": 35.0, "pitch": -4.0, "fov": 75.0},
+        "time_of_day": 0.17,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.35,
+          "biome_variation": 0.2,
+          "plane_height": 900.0,
+          "shadow": true,
+          "shadow_strength": 0.45
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.045, "ssim": 0.04, "luma": 0.045, "stdlib": 0.035},
+        "software_gl": {"flip": 0.055, "ssim": 0.05, "luma": 0.055, "stdlib": 0.045}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 4.0,
+        "max_mean_chroma_delta": 5.0,
+        "max_p95_chroma_delta": 12.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "dawn.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "noon",
+      "description": "Neutral high-sun daylight reference for albedo, shadow balance, and exposure.",
+      "world_preset": "default",
+      "lighting_regime": "daylight",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 19.1, 8.0], "yaw": 35.0, "pitch": -6.0, "fov": 75.0},
+        "time_of_day": 0.04,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.25,
+          "biome_variation": 0.15,
+          "plane_height": 900.0,
+          "shadow": true,
+          "shadow_strength": 0.5
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.04, "ssim": 0.035, "luma": 0.04, "stdlib": 0.03},
+        "software_gl": {"flip": 0.05, "ssim": 0.045, "luma": 0.05, "stdlib": 0.04}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 3.5,
+        "max_mean_chroma_delta": 4.5,
+        "max_p95_chroma_delta": 10.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "noon.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "dusk",
+      "description": "Horizon sunset lighting testing warm-to-cool twilight gradient without color banding.",
+      "world_preset": "default",
+      "lighting_regime": "twilight",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 19.1, 8.0], "yaw": 35.0, "pitch": -4.0, "fov": 75.0},
+        "time_of_day": 0.25,
+        "moon": 0.2,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.4,
+          "biome_variation": 0.2,
+          "plane_height": 900.0,
+          "shadow": true,
+          "shadow_strength": 0.4
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.045, "ssim": 0.04, "luma": 0.045, "stdlib": 0.035},
+        "software_gl": {"flip": 0.055, "ssim": 0.05, "luma": 0.055, "stdlib": 0.045}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 4.0,
+        "max_mean_chroma_delta": 5.0,
+        "max_p95_chroma_delta": 12.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "dusk.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "night",
+      "description": "Moonless midnight surface scene with authored emission verifying night-readability luminance floors.",
+      "world_preset": "default",
+      "lighting_regime": "moonless_night",
+      "authored_emission": true,
+      "scene": {
+        "camera": {"pos": [8.0, 19.1, 8.0], "yaw": 35.0, "pitch": -6.0, "fov": 75.0},
+        "time_of_day": 0.5,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.15,
+          "biome_variation": 0.1,
+          "plane_height": 900.0,
+          "shadow": false,
+          "shadow_strength": 0.0
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.05, "ssim": 0.045, "luma": 0.05, "stdlib": 0.04},
+        "software_gl": {"flip": 0.06, "ssim": 0.055, "luma": 0.06, "stdlib": 0.05}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 4.0,
+        "max_mean_chroma_delta": 5.0,
+        "max_p95_chroma_delta": 12.0
+      },
+      "night_readability": {
+        "enabled": true,
+        "min_mean_luma": 12.0,
+        "min_p90_luma": 24.0,
+        "min_emissive_peak_luma": 60.0,
+        "min_emissive_pixel_fraction": 0.002,
+        "max_crushed_black_fraction": 0.65
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "night.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "overcast_storm",
+      "description": "Heavy storm cloud cover testing diffuse sky ambient, fog neutrality, and wet surface darkening.",
+      "world_preset": "default",
+      "lighting_regime": "storm_overcast",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 56.0, 8.0], "yaw": 35.0, "pitch": -6.0, "fov": 75.0},
+        "time_of_day": 0.08,
+        "moon": 0.0,
+        "weather": {"type": "storm", "intensity": 1.0},
+        "clouds": {
+          "coverage": 0.92,
+          "biome_variation": 0.15,
+          "plane_height": 800.0,
+          "shadow": true,
+          "shadow_strength": 0.75
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.05, "ssim": 0.045, "luma": 0.05, "stdlib": 0.04},
+        "software_gl": {"flip": 0.06, "ssim": 0.055, "luma": 0.06, "stdlib": 0.05}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 3.5,
+        "max_mean_chroma_delta": 4.5,
+        "max_p95_chroma_delta": 10.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "overcast_storm.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "cave_mouth",
+      "description": "Subterranean cave opening testing sky-occlusion falloff, cave ambient, and emissive crystals.",
+      "world_preset": "default",
+      "lighting_regime": "cave_transition",
+      "authored_emission": true,
+      "scene": {
+        "camera": {"pos": [8.469266, -46.070644, 11.695518], "yaw": 0.0, "pitch": 0.0, "fov": 75.0},
+        "time_of_day": 0.04,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.25,
+          "biome_variation": 0.1,
+          "plane_height": 900.0,
+          "shadow": true,
+          "shadow_strength": 0.5
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.05, "ssim": 0.045, "luma": 0.05, "stdlib": 0.04},
+        "software_gl": {"flip": 0.06, "ssim": 0.055, "luma": 0.06, "stdlib": 0.05}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 4.0,
+        "max_mean_chroma_delta": 5.0,
+        "max_p95_chroma_delta": 12.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "cave_mouth.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "forest_canopy",
+      "description": "Temperate forest understory testing canopy ambient occlusion, foliage translucency, and shadow neutrality.",
+      "world_preset": "temperate_forest",
+      "lighting_regime": "canopy_shade",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 19.1, 8.0], "yaw": 35.0, "pitch": -6.0, "fov": 75.0},
+        "time_of_day": 0.06,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.3,
+          "biome_variation": 0.2,
+          "plane_height": 900.0,
+          "shadow": true,
+          "shadow_strength": 0.5
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.045, "ssim": 0.04, "luma": 0.045, "stdlib": 0.035},
+        "software_gl": {"flip": 0.055, "ssim": 0.05, "luma": 0.055, "stdlib": 0.045}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 3.5,
+        "max_mean_chroma_delta": 4.5,
+        "max_p95_chroma_delta": 11.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "forest_canopy.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "water_edge",
+      "description": "Coastal water shoreline testing Fresnel reflection, underwater absorption, and horizon blending.",
+      "world_preset": "archipelago",
+      "lighting_regime": "water_reflection",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 56.0, 8.0], "yaw": 35.0, "pitch": -10.0, "fov": 75.0},
+        "time_of_day": 0.1,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.3,
+          "biome_variation": 0.15,
+          "plane_height": 900.0,
+          "shadow": true,
+          "shadow_strength": 0.45
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.045, "ssim": 0.04, "luma": 0.045, "stdlib": 0.035},
+        "software_gl": {"flip": 0.055, "ssim": 0.05, "luma": 0.055, "stdlib": 0.045}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 3.5,
+        "max_mean_chroma_delta": 4.5,
+        "max_p95_chroma_delta": 11.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "water_edge.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "snow",
+      "description": "High-albedo snow slopes testing highlight rolloff, white balance neutrality, and snow lighting.",
+      "world_preset": "mountains",
+      "lighting_regime": "snow_albedo",
+      "authored_emission": false,
+      "scene": {
+        "camera": {"pos": [8.0, 56.0, 8.0], "yaw": 35.0, "pitch": -8.0, "fov": 75.0},
+        "time_of_day": 0.04,
+        "moon": 0.0,
+        "weather": {"type": "snow", "intensity": 0.85},
+        "clouds": {
+          "coverage": 0.7,
+          "biome_variation": 0.15,
+          "plane_height": 850.0,
+          "shadow": true,
+          "shadow_strength": 0.55
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.04, "ssim": 0.035, "luma": 0.04, "stdlib": 0.03},
+        "software_gl": {"flip": 0.05, "ssim": 0.045, "luma": 0.05, "stdlib": 0.04}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 3.0,
+        "max_mean_chroma_delta": 4.0,
+        "max_p95_chroma_delta": 9.0
+      },
+      "night_readability": {
+        "enabled": false
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "snow.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    },
+    {
+      "id": "interior_lamp",
+      "description": "Enclosed subterranean interior lit by authored lamp emission under moonless night exposure.",
+      "world_preset": "default",
+      "lighting_regime": "interior_emissive",
+      "authored_emission": true,
+      "scene": {
+        "camera": {"pos": [8.469266, -46.070644, 11.695518], "yaw": 180.0, "pitch": -8.0, "fov": 75.0},
+        "time_of_day": 0.5,
+        "moon": 0.0,
+        "weather": {"type": "none", "intensity": 0.0},
+        "clouds": {
+          "coverage": 0.0,
+          "biome_variation": 0.0,
+          "plane_height": 900.0,
+          "shadow": false,
+          "shadow_strength": 0.0
+        }
+      },
+      "perceptual_diff": {
+        "preferred_backend": "auto",
+        "native": {"flip": 0.05, "ssim": 0.045, "luma": 0.05, "stdlib": 0.04},
+        "software_gl": {"flip": 0.06, "ssim": 0.055, "luma": 0.06, "stdlib": 0.05}
+      },
+      "tint_guard": {
+        "enabled": true,
+        "max_global_tint_delta": 4.0,
+        "max_mean_chroma_delta": 5.0,
+        "max_p95_chroma_delta": 12.0
+      },
+      "night_readability": {
+        "enabled": true,
+        "min_mean_luma": 14.0,
+        "min_p90_luma": 28.0,
+        "min_emissive_peak_luma": 70.0,
+        "min_emissive_pixel_fraction": 0.003,
+        "max_crushed_black_fraction": 0.6
+      },
+      "baseline": {
+        "approval_status": "pending_capture",
+        "reference_file": "interior_lamp.ppm",
+        "reference_sha256": null,
+        "approved_by": null,
+        "approved_profile": null
+      }
+    }
+  ]
+}

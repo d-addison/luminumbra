@@ -12,7 +12,7 @@
 namespace luminumbra::core {
 
 // Revisions are immutable: retain old tables when introducing a new revision.
-inline constexpr std::uint32_t kGraphicsPresetRevision = 4;
+inline constexpr std::uint32_t kGraphicsPresetRevision = 5;
 enum class GraphicsPreset : std::uint8_t {
     Low,
     Medium,
@@ -48,6 +48,11 @@ struct GraphicsValues {
     std::array<double, 5> shadow_splits_m = {0.1, 15.0, 40.0, 100.0, 250.0};
     int shadow_resolution = 2048;
     int volumetric_quality = 1;
+    int bloom_quality = 0; // Off, three levels, five levels.
+    // Specular antialiasing: screen-space normal variance and the cap on added
+    // variance, which also bounds glossy widening. Filament's defaults, every tier.
+    double specular_aa_variance = 0.15;
+    double specular_aa_threshold = 0.2;
     int grass_candidates_per_column = 8192;
     int grass_instance_cap = 262144;
     int shadow_cascades = 4;
@@ -79,6 +84,10 @@ struct GraphicsValues {
     // Saved preference for the main-menu preview; no render path consumes it yet.
     // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
+    int texture_pool_mib = 0; // Zero follows the startup driver budget.
+    bool texture_overlay = false;
+    bool mip_debug = false;
+    bool shared_tree_impostors = false;
     bool terrain_near_refinement = false;
 };
 

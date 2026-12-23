@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -25,10 +26,13 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <process.h>
 #include <windows.h>
 #include <winioctl.h>
 #else
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -324,6 +328,48 @@ TEST(FilesystemPath, InputFileRefusesDirectoriesDevicesAndSpecialFiles) {
     EXPECT_FALSE(input.is_open());
 }
 
+#if !defined(_WIN32) || defined(__CYGWIN__)
+TEST(FilesystemPath, VerifiedLeafIsReadFromTheRetainedDirectoryAfterReplacement) {
+    const InputFileRoot root;
+    const auto directory = root.path / "directory";
+    const auto moved = root.path / "moved";
+    ASSERT_TRUE(fs::create_directory(directory));
+    std::ofstream(directory / "payload", std::ios::binary) << "old";
+    const paths::VerifiedFileInput retained(directory, paths::VerifiedFileInput::Kind::Directory);
+    fs::rename(directory, moved);
+    ASSERT_TRUE(fs::create_directory(directory));
+    std::ofstream(directory / "payload", std::ios::binary) << "foreign";
+    // The pathname now names a different directory object; the handle still names the original.
+    EXPECT_NE(
+        paths::VerifiedFileInput(directory, paths::VerifiedFileInput::Kind::Directory).identity(),
+        retained.identity());
+    EXPECT_EQ(paths::VerifiedFileInput(moved, paths::VerifiedFileInput::Kind::Directory).identity(),
+              retained.identity());
+    paths::VerifiedFileInput leaf(retained, "payload");
+    EXPECT_EQ(leaf.size(), 3u);
+    EXPECT_EQ(leaf.resolved_path().filename(), fs::path("payload"));
+    std::array<char, 65536> buffer{};
+    ASSERT_EQ(leaf.read(buffer), 3u);
+    EXPECT_EQ(std::string(buffer.data(), 3), "old");
+}
+
+TEST(FilesystemPath, VerifiedLeafRefusesLinksSpecialNamesAndNonDirectoryParents) {
+    const InputFileRoot root;
+    ASSERT_TRUE(fs::create_directory(root.path / "nested"));
+    std::ofstream(root.path / "regular", std::ios::binary) << "bytes";
+    fs::create_symlink(root.path / "regular", root.path / "link");
+    const paths::VerifiedFileInput directory(root.path, paths::VerifiedFileInput::Kind::Directory);
+    EXPECT_NO_THROW(paths::VerifiedFileInput(directory, "regular"));
+    for (const char* name : {"link", "nested", "missing", "", ".", "..", "nested/regular"}) {
+        SCOPED_TRACE(name);
+        EXPECT_ANY_THROW(paths::VerifiedFileInput(directory, name));
+    }
+    EXPECT_ANY_THROW(paths::VerifiedFileInput(directory, root.path / "regular"));
+    const paths::VerifiedFileInput file(root.path / "regular");
+    EXPECT_ANY_THROW(paths::VerifiedFileInput(file, "regular"));
+}
+#endif
+
 TEST(FilesystemPath, OrdinaryLongNamesDoNotProbeForExpansion) {
 #if defined(_WIN32) && !defined(__CYGWIN__)
     const fs::path root(LR"(C:\content with long names)");
@@ -443,6 +489,69 @@ TEST(FilesystemPath, RuntimeRootStringKeepsOrdinaryPlatformSpelling) {
     EXPECT_EQ(Luminumbra::Client::App::RuntimeRootString(root), expected);
 }
 
+#if defined(__linux__) || (defined(_WIN32) && !defined(__CYGWIN__))
+TEST(FilesystemPath, BareExecutableNameFindsRuntimeAssetsOutsideWorkingDirectory) {
+    const auto executable = paths::ExecutablePath(nullptr);
+    ASSERT_TRUE(paths::IsAbsolutePath(executable));
+    const fs::path child_name = "runtime-root-child.exe";
+    if (executable.filename() == child_name) {
+        EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot("luminumbra_client_app"),
+                  paths::CanonicalPath(executable.parent_path().parent_path()));
+        return;
+    }
+    const InputFileRoot fixture;
+    const auto package = fixture.path / "package";
+    for (const char* sentinel : {"res/shaders/g_buffer.vert",
+                                 "data/common/albedo_calibration_reference.json",
+                                 "worlds/atlas/presets/default.json"}) {
+        const auto path = package / sentinel;
+        fs::create_directories(path.parent_path());
+        std::ofstream output(path);
+        output << "fixture\n";
+        output.close();
+        ASSERT_TRUE(output);
+    }
+    fs::create_directories(package / "bin");
+    const auto child = package / "bin" / child_name;
+    ASSERT_TRUE(fs::copy_file(executable, child));
+    const auto unrelated = fixture.path / "working";
+    fs::create_directories(unrelated);
+    const auto original = fs::current_path();
+    struct RestoreWorkingDirectory {
+        fs::path path;
+        ~RestoreWorkingDirectory() {
+            std::error_code error;
+            fs::current_path(path, error);
+        }
+    } restore{original};
+    fs::current_path(unrelated);
+    // A separate process makes the OS executable location point into bin/.
+    // argv[0] deliberately has no directory; no symbolic-link privilege is needed.
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    const wchar_t* arguments[] = {L"luminumbra_client_app",
+                                  L"--gtest_filter=FilesystemPath."
+                                  L"BareExecutableNameFindsRuntimeAssetsOutsideWorkingDirectory",
+                                  nullptr};
+    EXPECT_EQ(_wspawnv(_P_WAIT, child.c_str(), arguments), 0);
+#else
+    const auto process = fork();
+    ASSERT_NE(process, -1);
+    if (process == 0) {
+        execl(child.c_str(),
+              "luminumbra_client_app",
+              "--gtest_filter=FilesystemPath."
+              "BareExecutableNameFindsRuntimeAssetsOutsideWorkingDirectory",
+              static_cast<char*>(nullptr));
+        std::_Exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(process, &status, 0), process);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+#endif
+}
+#endif
+
 TEST(FilesystemPath, ExplicitRuntimeRootBypassesDiscoveryAndRefusesIncompleteLayouts) {
     const Luminumbra::TestSupport::ScopedTempFile temp("runtime-root-", ".tmp");
     const fs::path directory = temp.Path().parent_path();
@@ -453,7 +562,7 @@ TEST(FilesystemPath, ExplicitRuntimeRootBypassesDiscoveryAndRefusesIncompleteLay
     EXPECT_THROW(resolve(directory / "missing"), std::invalid_argument);
     EXPECT_THROW(resolve(directory), std::invalid_argument);
     for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                 "data/audio/music.bank.json",
+                                 "data/common/albedo_calibration_reference.json",
                                  "worlds/atlas/presets/default.json"}) {
         const auto path = directory / sentinel;
         fs::create_directories(path.parent_path());
@@ -461,7 +570,7 @@ TEST(FilesystemPath, ExplicitRuntimeRootBypassesDiscoveryAndRefusesIncompleteLay
     }
     EXPECT_EQ(resolve(directory), directory);
     for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                 "data/audio/music.bank.json",
+                                 "data/common/albedo_calibration_reference.json",
                                  "worlds/atlas/presets/default.json"}) {
         const auto path = directory / sentinel;
         fs::remove(path);

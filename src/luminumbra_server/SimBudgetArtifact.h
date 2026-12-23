@@ -56,29 +56,39 @@ inline nlohmann::json RegionalCadenceJson(const RegionalCadenceDiagnostics& diag
             {"water_participant_visits", diagnostic.water_participant_visits}};
 }
 
+// Header shared by the paired artifact and the single-pass diagnostic.
+inline nlohmann::json RegionalCadenceHeaderJson(const RegionalCadenceDiagnostics& first) {
+    const auto anchors = first.owners.size() - 1;
+    return {{"schema",
+             anchors == 8 ? "luminumbra.regional_cadence.v1" : "luminumbra.regional_cadence.v2"},
+            {"workload", anchors == 8 ? "eight_distant_regions_v1" : "distant_regions_v2"},
+            {"anchors", anchors},
+            {"participants", first.owners.size()}};
+}
+
 inline void AppendRegionalCadenceArtifact(nlohmann::json& artifact,
                                           const std::optional<RegionalCadenceDiagnostics>& first,
                                           const std::optional<RegionalCadenceDiagnostics>& replay) {
     if (!first)
         return;
-    const auto anchors = first->owners.size() - 1;
-    artifact["regional_cadence"] = {
-        {"schema",
-         anchors == 8 ? "luminumbra.regional_cadence.v1" : "luminumbra.regional_cadence.v2"},
-        {"workload", anchors == 8 ? "eight_distant_regions_v1" : "distant_regions_v2"},
-        {"anchors", anchors},
-        {"participants", first->owners.size()},
-        {"observations_replay_match", replay && *first == *replay},
-        {"run", RegionalCadenceJson(*first)},
-        {"replay", replay ? RegionalCadenceJson(*replay) : nlohmann::json(nullptr)}};
+    auto block = RegionalCadenceHeaderJson(*first);
+    block["observations_replay_match"] = replay && *first == *replay;
+    block["run"] = RegionalCadenceJson(*first);
+    block["replay"] = replay ? RegionalCadenceJson(*replay) : nlohmann::json(nullptr);
+    artifact["regional_cadence"] = std::move(block);
 }
 
-// Additive artifact extension. Calling this with a disabled collector is byte-neutral.
-inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
-                                    const luminumbra::simulation::SimBudgetTelemetry& first,
-                                    const luminumbra::simulation::SimBudgetTelemetry& replay) {
-    if (!first.Enabled())
-        return;
+// One pass only: no replay block and no match flag, so nothing here can claim determinism.
+inline void AppendRegionalCadencePassArtifact(nlohmann::json& artifact,
+                                              const RegionalCadenceDiagnostics& run) {
+    auto block = RegionalCadenceHeaderJson(run);
+    block["run"] = RegionalCadenceJson(run);
+    artifact["regional_cadence"] = std::move(block);
+}
+
+// Stage and work-item traces of one collector. The replay verdict is added only by the caller
+// that actually holds a replay.
+inline nlohmann::json SimBudgetBlockJson(const luminumbra::simulation::SimBudgetTelemetry& first) {
     using namespace luminumbra::simulation;
     nlohmann::json stages = nlohmann::json::array();
     for (std::size_t i = 0; i < kSimBudgetStageNames.size(); ++i) {
@@ -97,9 +107,8 @@ inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
                                                                  {"p99", summary.p99_ms},
                                                                  {"maximum", summary.max_ms}}}});
     }
-    artifact["sim_budget"] = {
+    nlohmann::json block = {
         {"schema", "luminumbra.sim_budget.v2"},
-        {"work_replay_match", replay.Enabled() && first.WorkMatches(replay)},
         {"stages", std::move(stages)},
     };
     nlohmann::json counters = nlohmann::json::array();
@@ -109,32 +118,51 @@ inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
             trace.push_back({{"tick", sample.tick}, {"work", sample.work}});
         counters.push_back({{"name", kSimWorkNames[i]}, {"work_trace", std::move(trace)}});
     }
-    artifact["sim_budget"]["work_items"] = {{"schema", "luminumbra.sim_work.v1"},
-                                            {"counters", std::move(counters)}};
+    block["work_items"] = {{"schema", "luminumbra.sim_work.v1"}, {"counters", std::move(counters)}};
+    return block;
 }
 
-// Evaluates a budget profile against the collector's stage ticks. The engine emits no residency
-// samples yet, so every profile residency class is reported as unevaluated. Disabled collectors
-// yield a passing verdict without evaluation.
+// Additive artifact extension. Calling this with a disabled collector is byte-neutral.
+inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
+                                    const luminumbra::simulation::SimBudgetTelemetry& first,
+                                    const luminumbra::simulation::SimBudgetTelemetry& replay) {
+    if (!first.Enabled())
+        return;
+    artifact["sim_budget"] = SimBudgetBlockJson(first);
+    artifact["sim_budget"]["work_replay_match"] = replay.Enabled() && first.WorkMatches(replay);
+}
+
+// Single-pass diagnostic block: the same traces, but never a replay verdict.
+inline void AppendSimBudgetPassArtifact(nlohmann::json& artifact,
+                                        const luminumbra::simulation::SimBudgetTelemetry& run) {
+    if (!run.Enabled())
+        return;
+    artifact["sim_budget"] = SimBudgetBlockJson(run);
+}
+
+// Both timed stages and deterministic work counters use inclusive per-tick limits.
 inline luminumbra::simulation::BudgetVerdict
 EvaluateSimBudgetProfile(const luminumbra::simulation::SimBudgetProfile& profile,
                          const luminumbra::simulation::SimBudgetTelemetry& telemetry) {
     using namespace luminumbra::simulation;
-    if (!telemetry.Enabled())
-        return BudgetVerdict{};
     std::vector<StageTick> ticks;
-    const auto& by_stage = telemetry.SamplesByStage();
-    for (std::size_t i = 0; i < kSimBudgetStageNames.size(); ++i) {
-        for (const auto& sample : by_stage[i]) {
-            StageTick tick;
-            tick.stage = std::string(kSimBudgetStageNames[i]);
-            tick.tick = sample.tick;
-            tick.work = sample.work;
-            ticks.push_back(std::move(tick));
+    const auto append = [&](const auto& names, const auto& traces) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const std::string name(names[i]);
+            if (profile.stage_max_work.contains(name))
+                for (const auto& sample : traces[i])
+                    ticks.push_back({name, sample.tick, sample.work});
         }
+    };
+    append(kSimBudgetStageNames, telemetry.SamplesByStage());
+    append(kSimWorkNames, telemetry.WorkItems());
+    std::vector<ResidencySample> residency;
+    for (std::size_t i = 0; i < kSimResidencyNames.size(); ++i) {
+        const auto& stats = telemetry.Residency()[i];
+        if (stats.observed)
+            residency.push_back({std::string(kSimResidencyNames[i]), stats.peak_bytes});
     }
-    const std::vector<ResidencySample> no_residency;
-    return EvaluateSimBudget(profile, ticks, no_residency);
+    return EvaluateSimBudget(profile, ticks, residency);
 }
 
 // Additive enforcement block under artifact["sim_budget"]["enforcement"]. Does nothing (and
@@ -149,6 +177,20 @@ AppendSimBudgetEnforcement(nlohmann::json& artifact,
     if (!first.Enabled() || !artifact.contains("sim_budget"))
         return luminumbra::simulation::BudgetVerdict{};
     const luminumbra::simulation::BudgetVerdict verdict = EvaluateSimBudgetProfile(profile, first);
+    if (!profile.residency_max_bytes.empty()) {
+        auto& rows = artifact["residency"] = nlohmann::json::array();
+        for (const auto& [name, limit] : profile.residency_max_bytes) {
+            for (std::size_t i = 0; i < luminumbra::simulation::kSimResidencyNames.size(); ++i) {
+                const auto& stats = first.Residency()[i];
+                if (stats.observed && name == luminumbra::simulation::kSimResidencyNames[i])
+                    rows.push_back({{"class", name},
+                                    {"resident_bytes", stats.resident_bytes},
+                                    {"peak_bytes", stats.peak_bytes},
+                                    {"count", stats.count},
+                                    {"budget_bytes", limit}});
+            }
+        }
+    }
     nlohmann::json violations = nlohmann::json::array();
     for (const auto& violation : verdict.violations) {
         const bool is_stage = violation.kind == BudgetViolation::Kind::Stage;

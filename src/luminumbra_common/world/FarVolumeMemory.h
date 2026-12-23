@@ -167,13 +167,40 @@ public:
         return true;
     }
 
+    // Record the first failed reservation on this thread before scratch unwinds.
+    // A concurrent worker sharing the pool must never inherit another job's refusal.
+    struct Refusal {
+        std::uint64_t requested_bytes = 0, used_bytes = 0;
+    };
+    class RefusalScope {
+    public:
+        RefusalScope(const FarVolumeMemoryPool& pool, Refusal& result) noexcept
+            : pool_(pool)
+            , result_(result)
+            , previous_(active_) {
+            active_ = this;
+        }
+        ~RefusalScope() {
+            active_ = previous_;
+        }
+        RefusalScope(const RefusalScope&) = delete;
+        RefusalScope& operator=(const RefusalScope&) = delete;
+
+    private:
+        friend class FarVolumeMemoryPool;
+        const FarVolumeMemoryPool& pool_;
+        Refusal& result_;
+        RefusalScope* previous_;
+        inline static thread_local RefusalScope* active_ = nullptr;
+    };
+
     // Atomically admits `bytes`. Never throws, never overflows. A zero request
     // always succeeds and is not counted as an attempt.
     bool TryReserve(std::uint64_t bytes) noexcept {
         if (bytes == 0)
             return true;
         if (!Attempt())
-            return false;
+            return Refused(bytes, used());
         auto* prepaid = ActivePrepayment();
         const auto covered =
             prepaid && prepaid->pool() == this ? std::min(bytes, prepaid->available()) : 0;
@@ -186,7 +213,7 @@ public:
             }
             if (additional > limit_ || used > limit_ - additional) {
                 refusals_.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return Refused(additional, used);
             }
             if (used_.compare_exchange_weak(
                     used, used + additional, std::memory_order_acq_rel, std::memory_order_relaxed))
@@ -246,6 +273,12 @@ private:
     static Prepayment*& ActivePrepayment() noexcept {
         static thread_local Prepayment* active = nullptr;
         return active;
+    }
+    bool Refused(std::uint64_t bytes, std::uint64_t observed) const noexcept {
+        auto* scope = RefusalScope::active_;
+        if (scope && &scope->pool_ == this && !scope->result_.requested_bytes)
+            scope->result_ = {bytes, observed};
+        return false;
     }
     bool Attempt() noexcept {
         const auto attempt = attempts_.fetch_add(1, std::memory_order_relaxed);

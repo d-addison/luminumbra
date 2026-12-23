@@ -27,6 +27,9 @@ out VS_OUT {
     flat uint MaterialID;
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
+    flat vec3 PropVariation;
+    flat vec3 PropStory;
+    flat vec4 PropMarks;
     vec3 Tint;         // per-instance tint (terrain: white = no-op, matches g_buffer.frag VS_OUT)
     vec3 PrevWorldPos; //  TAAU: terrain is static -> == WorldPos (camera-only reprojection)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -63,6 +66,9 @@ struct FarDrawRecord {
 layout(std430, binding = 4) readonly buffer FarWorldDrawRecords {
     FarDrawRecord u_farRecords[];
 };
+#ifdef LUMIN_FAR_FLAT_RECORDS
+flat out FarDrawRecord farRecord;
+#endif
 uniform int u_farUseRecords;
 
 uniform int u_farWorldLadder;
@@ -105,6 +111,9 @@ void main()
     vec3 worldOrigin = u_farWorldOrigin;
     if (u_farWorldLadder == 1 && u_farUseRecords == 1) {
         vs_out.FarRecord = aFarRecord;
+#ifdef LUMIN_FAR_FLAT_RECORDS
+        farRecord = u_farRecords[aFarRecord];
+#endif
         relativeOrigin = u_farRecords[aFarRecord].relative_origin;
         worldOrigin = u_farRecords[aFarRecord].world_origin;
     }
@@ -158,6 +167,9 @@ void main()
         vs_out.GroundWeights = vec4(equal(uvec4(aMaterialID), uvec4(1u, 2u, 3u, 4u)));
         vs_out.DeepslateWeight = aMaterialID == 5u ? 1.0 : 0.0;
     }
+    vs_out.PropVariation = vec3(0.0);
+    vs_out.PropStory = vec3(0.0);
+    vs_out.PropMarks = vec4(0.0);
     vs_out.Tint = vec3(1.0);  // terrain is never per-instance tinted
 
     // Far-region radial clip band: positive only between the near and far radii.

@@ -5,9 +5,9 @@ tick_rate 30
 speed_mps 8
 seed 424242
 preset cave_dense
-preset_revision 8
-preset_identity a9296ce03a5d9f33
-content_identity 1
+preset_revision 9
+preset_identity dd8b34e77fc8ee3d
+content_identity 14769766832214642539
 expected_ticks 1800
 cold_cache true
 points 4
@@ -30,4 +30,5 @@ action 0 dig 8 0 8 16
 action 0 dig 8 -24 8 16
 action 0 dig 24 -24 8 16
 action 0 dig 40 -24 8 16
-action 0 dig 56 -24 8 16
+action 120 dig 56 -24 8 16
+commit_and_bake 180

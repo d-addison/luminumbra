@@ -15,6 +15,9 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 SPEC = importlib.util.spec_from_file_location("asan_shards", Path(__file__).with_name("asan_shards.py"))
 shards = importlib.util.module_from_spec(SPEC)
@@ -37,8 +40,17 @@ def aggregate_inventory_arguments():
     return arguments
 
 
+# The six-test fixture has three colocated groups, so planner mechanics run at
+# the historical three-shard width; the live width is covered separately.
+LIVE_ASAN_SHARDS = shards._shared.SHARD_COUNTS["asan"]
+SYNTHETIC_ASAN_SHARDS = 3
+
+
 class AsanShardTests(unittest.TestCase):
     def setUp(self):
+        width = patch.dict(shards._shared.SHARD_COUNTS, asan=SYNTHETIC_ASAN_SHARDS)
+        width.start()
+        self.addCleanup(width.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -69,6 +81,30 @@ class AsanShardTests(unittest.TestCase):
         for suite in ("SimBudgetWorldParity.", "AmbientDeterminismReceipt."):
             self.assertEqual(sum(any(suite in name for name in part) for part in result), 1)
         self.assertEqual(shards.partition(self.tests, names), result)
+
+    def test_live_width_covers_exactly_once_colocates_suites_and_merges_every_shard(self):
+        shards._shared.SHARD_COUNTS["asan"] = LIVE_ASAN_SHARDS
+        self.assertEqual(LIVE_ASAN_SHARDS, 8)
+        self.names += ["AmbientDeterminismReceipt.First", "AmbientDeterminismReceipt.Second",
+                       *(f"ordinary-{index}" for index in range(12))]
+        self.tests = [test(name) for name in self.names]
+        result = shards.partition(self.tests, self.names)
+        self.assertEqual(len(result), LIVE_ASAN_SHARDS)
+        self.assertTrue(all(result))
+        self.assertEqual(sorted(sum(result, [])), sorted(self.names))
+        for suite in ("SimBudgetWorldParity.", "AmbientDeterminismReceipt."):
+            self.assertEqual(sum(any(suite in name for name in part) for part in result), 1)
+        self.reports(result)
+        output = self.root / "merged.xml"
+        shards.merge(self.root, output)
+        self.assertEqual(sorted(case.get("name") for case in ET.parse(output).getroot().iter("testcase")),
+                         sorted(self.names))
+        # The aggregate refuses when any one of the five shard reports is missing.
+        shutil.rmtree(self.root / f"shard-{LIVE_ASAN_SHARDS}")
+        output.write_bytes(b"previous report")
+        with self.assertRaises((ValueError, OSError)):
+            shards.merge(self.root, output)
+        self.assertEqual(output.read_bytes(), b"previous report")
 
     def test_current_two_parameters_share_one_shard(self):
         tests = [self.tests[0], *self.tests[1:3], self.tests[-1]]
@@ -257,7 +293,7 @@ class AsanShardTests(unittest.TestCase):
                 for filename, arguments in (("ctest.all.json", []),
                                             ("ctest.inventory.json", ["-LE", "manual"])):
                     discovery = subprocess.run([*command, *arguments, "--show-only=json-v1"],
-                                               capture_output=True, text=True, timeout=10)
+                                               capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(discovery.returncode, 0, discovery.stdout + discovery.stderr)
                     (project / filename).write_text(discovery.stdout, encoding="utf-8")
                 expected = shards.partition([test(name) for name in names if not name.startswith("manual-")],
@@ -269,7 +305,7 @@ class AsanShardTests(unittest.TestCase):
                         [*command, "-LE", "manual", "--no-tests=error", "-I",
                          str(project / "ctest.shard-index.txt"), "--parallel", "2",
                          "--output-junit", str(report)],
-                        capture_output=True, text=True, timeout=10)
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     cases = list(ET.parse(report).getroot().iter("testcase"))
                     self.assertEqual(sorted(case.get("name") for case in cases), sorted(planned))
@@ -512,7 +548,7 @@ class AsanShardTests(unittest.TestCase):
             ("compare_ambient_receipts.py", [f"asan={output}", "--expect-labels", "asan", "--require-probe", "asan"]),
         ):
             result = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name(script)), *arguments],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_complete_shard_union_cannot_replace_a_required_test_with_extra_coverage(self):
@@ -532,7 +568,7 @@ class AsanShardTests(unittest.TestCase):
                 shards.merge(self.root, output)
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", str(Path(__file__).with_name("check_ctest_junit.py")),
-                     str(output), *arguments], capture_output=True, text=True, timeout=10)
+                     str(output), *arguments], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(f"Required CTest cases are missing:\n  - {name}\n", result.stderr)
 
@@ -545,7 +581,7 @@ class AsanShardTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(Path(__file__).with_name("check_ctest_junit.py")),
              str(output), "--minimum-tests", "2320"],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("evaluated 2319 tests, requires at least 2320", result.stderr)
 

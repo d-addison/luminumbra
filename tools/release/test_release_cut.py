@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,13 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().with_name("release_cut.py")
+sys.path.insert(0, str(ROOT / "tools" / "release"))
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
 import ci_shell  # noqa: E402
 
@@ -30,9 +35,10 @@ def stub_path_header(directory):
     Git for Windows' launcher prepends its own /mingw64/bin and /usr/bin to PATH, so the real git
     would win over a stub placed on PATH from Python; prepending inside the script keeps it first.
     """
+    quoted = shlex.quote(directory.as_posix())
     if sys.platform == "win32":
-        return f'export PATH="$(cygpath -u \'{directory.as_posix()}\'):$PATH"\n'
-    return f'export PATH=\'{directory.as_posix()}\':"$PATH"\n'
+        return f'export PATH="$(cygpath -u {quoted}):$PATH"\n'
+    return f'export PATH={quoted}:"$PATH"\n'
 
 
 SPEC = importlib.util.spec_from_file_location("release_cut", SCRIPT)
@@ -51,7 +57,8 @@ def inputs(**changes):
     result = dict(version_text="0.3.2-dev", branch="devel", head_sha=HEAD,
                   milestones=[dict(title="v0.3.2 — Engine/SDK foundations and separation",
                                    state="open", open_issues=0, closed_issues=4)],
-                  gates=dict(commit=HEAD, results={name: "pass" for name in cut.REQUIRED_GATES}),
+                  gates=dict(commit=HEAD, results={name: "pass" for name in
+                             ("release-gates", "native-evidence", "windows-self-hosted", "windows-hosted")}),
                   tags={})
     result.update(changes)
     return result
@@ -85,12 +92,36 @@ def release_script(block):
     return block.split("        run: |\n", 1)[1]
 
 
+class PromotionRatchetPreflightTests(unittest.TestCase):
+    def test_promote_refuses_unproven_selection_before_publishing(self):
+        # Missing devel proof must never admit a potentially whole-release selection.
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-B", str(SCRIPT), "promotion-preflight",
+                                     "--repo-root", directory, "--branch", "release/v1.2.3-rc.1",
+                                     "--base", "main", "--candidate", "HEAD"],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("selection may defer", result.stderr)
+        self.assertIn("devel", result.stderr)
+
+
 class DecisionTests(unittest.TestCase):
     def noop(self, values, reason):
         decision = cut.decide(**values)
         self.assertEqual((decision.action, decision.tag, decision.sha), ("NOOP", "", ""))
         self.assertTrue(decision.reason)
         self.assertIn(reason.lower(), decision.reason.lower())
+
+    def test_in_progress_required_check_decides_waiting(self):
+        checks = [{"total_count": 1, "check_runs": [{
+            "id": 1, "name": "Linux", "head_sha": HEAD,
+            "status": "in_progress", "conclusion": None}]}]
+        with self.assertRaises(gate.GateError) as failure:
+            gate.validate_check_runs(checks, (("Linux", None),), HEAD, [])
+        self.assertIn(f"waiting for CI on {HEAD}", str(failure.exception))
+        values = main_inputs()
+        values["gates"]["results"] = {"release-gates": "waiting", "native-evidence": "fail"}
+        self.noop(values, f"waiting for CI on {HEAD}")
 
     def test_rc_and_final_are_cut_on_main(self):
         for version, action, tag in (("0.3.2-rc.1\r\n", "CUT-RC", "v0.3.2-rc.1"),
@@ -289,12 +320,27 @@ class DecisionTests(unittest.TestCase):
         values = self.promotion()
         values["gates"]["results"]["release-gates"] = "fail"
         self.noop(values, "release-gates")
-        # Only CI readiness gates devel: native evidence cannot exist before main carries the RC.
+        # Native evidence cannot exist before main carries the RC; Windows proof is still required.
         values = self.promotion()
-        values["gates"]["results"] = {"release-gates": "pass"}
+        values["gates"]["results"] = {name: "pass" for name in cut.PROMOTE_GATES}
         self.assertEqual(cut.decide(**values).action, "PROMOTE")
         self.noop(self.promotion(gates={"commit": OTHER, "results": {n: "pass" for n in cut.REQUIRED_GATES}}), "stale")
         self.noop(self.promotion(milestones=[]), "no milestone")
+
+    def test_windows_evidence_is_required_for_promotion_and_hosted_for_cuts(self):
+        for name in ("windows-self-hosted", "windows-hosted"):
+            for value in (None, "fail", "skipped", "neutral", "success", True):
+                with self.subTest(gate=name, value=value):
+                    values = self.promotion()
+                    if value is None:
+                        del values["gates"]["results"][name]
+                    else:
+                        values["gates"]["results"][name] = value
+                    self.noop(values, name)
+                    if name == "windows-hosted":
+                        values = main_inputs()
+                        values["gates"]["results"][name] = value
+                        self.noop(values, name)
 
     def test_promotion_fails_closed_on_missing_or_bad_inputs(self):
         self.noop(self.promotion(main_version_text=None), "main version input is missing")
@@ -569,6 +615,315 @@ class DecisionTests(unittest.TestCase):
         self.assertIsNone(cut.candidate_version("0.3.2", "main", HEAD[:-1]))
 
 
+class WindowsEvidenceTests(unittest.TestCase):
+    NOW = "2026-12-08T04:00:00Z"
+    # Recorded schedule API snapshot from issue #2073 (before the first run):
+    GAP_RUNS = json.loads('{"total_count":0,"workflow_runs":[]}')
+    # Recorded API fields from the first scheduled run, December 7. Tests below
+    # replay its shape with explicit green/red jobs and commit-bound artifacts.
+    RUN = json.loads('''{"id":47947880951,"workflow_id":398983695,
+      "path":".github/workflows/windows-daily.yml","event":"schedule",
+      "head_branch":"main","head_sha":"5d2bdba72ad2f2f1ccf0a9279e4a187a445a8b57",
+      "status":"completed","conclusion":"cancelled","run_attempt":1,
+      "created_at":"2026-12-07T23:48:24Z"}''')
+
+    def setUp(self):
+        self.run = copy.deepcopy(self.RUN)
+        self.jobs = [dict(id=index, name=name, status="completed", conclusion="success",
+                          completed_at=self.NOW, labels=labels)
+                     for index, (name, labels) in enumerate((
+                         ("build / Windows / MSVC", ["self-hosted", "windows", "x64", "lum-windows"]),
+                         ("build / Windows / MSYS2 UCRT64", ["self-hosted", "windows", "x64", "lum-windows"]),
+                         ("Windows / Hosted MSVC compile", ["windows-2025"])), 1)]
+        self.artifacts = [dict(id=index, name=name, expired=False) for index, name in enumerate([
+            *(f"{lane}-junit-{HEAD}-{self.run['id']}-shard-{shard}-attempt-1"
+              for lane in ("msvc", "ucrt64") for shard in (1, 2)),
+            f"hosted-msvc-compile-{HEAD}-{self.run['id']}-1"], 1)]
+        self.runs = [self.run]
+        self.ancestors = {HEAD}
+        self.trusted_workflows = {self.RUN["head_sha"]}
+        self.trusted_refs = {"refs/remotes/origin/main"}
+        self.calls = []
+
+    @staticmethod
+    def pages(field, rows):
+        return [dict(total_count=len(rows), **{field: rows})]
+
+    def api(self, endpoint):
+        self.calls.append(endpoint)
+        if "/workflows/" in endpoint:
+            return self.pages("workflow_runs", self.runs)
+        if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+            return self.pages("jobs", self.jobs)
+        if endpoint.endswith("/artifacts?per_page=100"):
+            return self.pages("artifacts", self.artifacts)
+        self.fail(endpoint)
+
+    def evaluate(self, api=None):
+        def ancestor(sha, candidate):
+            if candidate in ("refs/remotes/origin/main", "refs/remotes/origin/devel"):
+                return sha in self.trusted_workflows and candidate in self.trusted_refs
+            return sha in self.ancestors and candidate == HEAD
+        return cut.windows_gates("d-addison/luminumbra", HEAD, self.NOW, api or self.api,
+                                 ancestor)
+
+    def test_gap_snapshot_refuses_promotion_and_old_dispatch_is_outside_window(self):
+        self.runs = []
+        results = self.evaluate(lambda endpoint: [self.GAP_RUNS])
+        self.assertEqual(results, {"windows-self-hosted": "fail", "windows-hosted": "fail"})
+        values = DecisionTests().promotion()
+        values["gates"]["results"].update(results)
+        self.assertEqual(cut.decide(**values).action, "NOOP")
+        # A successful November 17 dispatch cannot bridge the subsequent gap.
+        self.run.update(event="workflow_dispatch", created_at="2026-11-17T10:17:00Z")
+        self.runs = [self.run]
+        for job in self.jobs:
+            job["completed_at"] = "2026-11-17T20:00:00Z"
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+        values["gates"]["results"].update(self.evaluate())
+        self.assertEqual(cut.decide(**values).action, "NOOP")
+
+    def test_green_exact_commit_promotes_and_qualifies_main(self):
+        results = self.evaluate()
+        self.assertEqual(set(results.values()), {"pass"})
+        values = DecisionTests().promotion()
+        values["gates"]["results"].update(results)
+        self.assertEqual(cut.decide(**values).action, "PROMOTE")
+        values = main_inputs()
+        values["gates"]["results"].update(results)
+        self.assertEqual(cut.decide(**values).action, "CUT-RC")
+        # A schedule's main head SHA differs from its devel checkout. Run SHA
+        # alone is never evidence of the compiled commit.
+        self.assertNotEqual(self.run["head_sha"], HEAD)
+
+    def test_hosted_missing_red_skipped_running_and_wrong_runner_are_refused(self):
+        for mode in ("missing", "failure", "cancelled", "skipped", "neutral", "running", "runner", "self-hosted"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                if mode == "missing":
+                    self.jobs.pop()
+                elif mode == "running":
+                    self.jobs[-1]["status"] = "in_progress"
+                elif mode == "runner":
+                    self.jobs[-1]["labels"] = ["self-hosted", "windows"]
+                elif mode == "self-hosted":
+                    self.jobs[-1]["labels"] = ["self-hosted", "windows-2025"]
+                else:
+                    self.jobs[-1]["conclusion"] = mode
+                results = self.evaluate()
+                self.assertEqual(results["windows-hosted"], "fail")
+                for values in (DecisionTests().promotion(), main_inputs()):
+                    values["gates"]["results"].update(results)
+                    self.assertEqual(cut.decide(**values).action, "NOOP")
+
+    def test_hosted_marker_missing_expired_wrong_commit_run_or_attempt(self):
+        for mode in ("missing", "expired", "commit", "run", "attempt"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                marker = self.artifacts[-1]
+                if mode == "missing":
+                    self.artifacts.pop()
+                elif mode == "expired":
+                    marker["expired"] = True
+                else:
+                    marker["name"] = marker["name"].replace(
+                        {"commit": HEAD, "run": str(self.run["id"]), "attempt": "-1"}[mode],
+                        {"commit": OTHER, "run": "123", "attempt": "-2"}[mode])
+                self.assertEqual(self.evaluate()["windows-hosted"], "fail")
+
+    def test_self_hosted_ancestor_is_accepted_but_hosted_requires_exact_commit(self):
+        for artifact in self.artifacts:
+            artifact["name"] = artifact["name"].replace(HEAD, OTHER)
+        self.ancestors = {OTHER}
+        self.assertEqual(self.evaluate(), {"windows-self-hosted": "pass", "windows-hosted": "fail"})
+        self.ancestors = set()
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+
+    def test_self_hosted_requires_both_green_aggregates_and_complete_shards(self):
+        for lane in (0, 1):
+            for mode in ("missing", "failure", "skipped", "runner", "artifact", "expired", "mixed-sha", "attempt"):
+                with self.subTest(lane=lane, mode=mode):
+                    self.setUp()
+                    if mode == "missing":
+                        self.jobs.pop(lane)
+                    elif mode in ("failure", "skipped"):
+                        self.jobs[lane]["conclusion"] = mode
+                    elif mode == "runner":
+                        self.jobs[lane]["labels"].remove("self-hosted")
+                    elif mode == "artifact":
+                        self.artifacts.pop(lane * 2)
+                    elif mode == "expired":
+                        self.artifacts[lane * 2]["expired"] = True
+                    else:
+                        artifact = self.artifacts[lane * 2]
+                        artifact["name"] = artifact["name"].replace(HEAD, OTHER) if mode == "mixed-sha" else artifact["name"][:-1] + "2"
+                    self.assertEqual(self.evaluate()["windows-self-hosted"], "fail")
+
+    def test_full_qualification_and_dispatch_on_devel_are_accepted(self):
+        self.run.update(event="workflow_dispatch", head_branch="devel")
+        self.trusted_refs = {"refs/remotes/origin/devel"}
+        self.artifacts = [artifact for artifact in self.artifacts if "shard-2" not in artifact["name"]]
+        for artifact in self.artifacts:
+            artifact["name"] = artifact["name"].replace("shard-1", "shard-0")
+        self.assertEqual(set(self.evaluate().values()), {"pass"})
+
+    def test_three_day_boundary_future_and_invalid_time(self):
+        for stamp, accepted in (("2026-11-03T04:00:00Z", True), ("2026-11-03T03:59:59Z", False),
+                                 ("2026-12-08T04:00:01Z", False), ("bad", False), (None, False)):
+            with self.subTest(stamp=stamp):
+                self.run["created_at"] = stamp
+                if accepted:
+                    self.assertEqual(set(self.evaluate().values()), {"pass"})
+                else:
+                    with self.assertRaises(ValueError):
+                        self.evaluate()
+        self.run["created_at"] = "2026-11-17T10:17:00Z"
+        for stamp, expected in (("2026-12-05T04:00:00Z", "pass"), ("2026-12-05T03:59:59Z", "fail"),
+                                ("2026-12-08T04:00:01Z", "fail")):
+            for job in self.jobs:
+                job["completed_at"] = stamp
+            self.assertEqual(set(self.evaluate().values()), {expected})
+        self.run["created_at"] = self.NOW
+        for job in self.jobs:
+            job["completed_at"] = "2026-12-07T23:59:59Z"
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+
+    def test_untrusted_events_refs_and_workflows_never_qualify(self):
+        for key, value in (("event", "pull_request"), ("event", "push"), ("head_branch", "feature"),
+                           ("path", "other.yml"), ("workflow_id", 123)):
+            with self.subTest(key=key):
+                self.run = {**self.RUN, key: value}
+                self.runs = [self.run]
+                self.assertEqual(set(self.evaluate().values()), {"fail"})
+                self.assertNotIn("/jobs?", "".join(self.calls))
+        self.setUp()
+        self.run.update(event="workflow_dispatch", head_branch="devel")
+        self.trusted_workflows = set()
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_every_page_is_read_and_partial_changed_duplicate_or_oversized_pages_refuse(self):
+        original = self.api
+        def paginated(endpoint):
+            page, = original(endpoint)
+            field = next(key for key in page if key != "total_count")
+            rows = page[field]
+            return [dict(total_count=len(rows), **{field: rows[:1]}),
+                    dict(total_count=len(rows), **{field: rows[1:]})]
+        self.assertEqual(set(self.evaluate(paginated).values()), {"pass"})
+        for field, rows in (("workflow_runs", self.runs), ("jobs", self.jobs), ("artifacts", self.artifacts)):
+            good = self.pages(field, rows)
+            for pages in (None, [], [{}], [{"total_count": True, field: []}],
+                          [{"total_count": len(rows)+1, field: rows}],
+                          [{"total_count": 1001, field: rows}],
+                          [{"total_count": 101, field: rows * 101}],
+                          good * 11, good + [{"total_count": 0, field: []}],
+                          [{"total_count": 2, field: [rows[0], rows[0]]}],
+                          [{"total_count": 1, field: [None]}],
+                          [{"total_count": 1, field: [{"id": True}]}]):
+                with self.subTest(field=field, pages=pages):
+                    with self.assertRaises(ValueError):
+                        cut._windows_pages(lambda endpoint: pages, "endpoint", field)
+
+    def test_malformed_metadata_refuses(self):
+        for repository, head, now in ((None, HEAD, self.NOW), ("", HEAD, self.NOW),
+                                      ("owner/../repo", HEAD, self.NOW),
+                                      ("../repo", HEAD, self.NOW), ("owner/..", HEAD, self.NOW),
+                                      ("owner/.", HEAD, self.NOW),
+                                      ("owner/repo", None, self.NOW), ("owner/repo", "short", self.NOW),
+                                      ("owner/repo", HEAD, "bad"), ("owner/repo", HEAD, "2026-13-01T00:00:00Z")):
+            with self.subTest(repository=repository, head=head, now=now), self.assertRaises(ValueError):
+                cut.windows_gates(repository, head, now, self.api, lambda sha, candidate: True)
+        for target, key, value in (("run", "run_attempt", None), ("run", "run_attempt", True),
+                                   ("run", "head_sha", None), ("run", "head_sha", "short"),
+                                   ("job", "name", None), ("job", "labels", "windows"),
+                                   ("job", "labels", [None]), ("job", "completed_at", None),
+                                   ("artifact", "expired", None), ("artifact", "name", None)):
+            with self.subTest(target=target, key=key):
+                self.setUp()
+                {"run": self.run, "job": self.jobs[0], "artifact": self.artifacts[0]}[target][key] = value
+                with self.assertRaises(ValueError):
+                    self.evaluate()
+        self.setUp()
+        self.jobs.append({**self.jobs[0], "id": 99})
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.evaluate()
+
+    def test_capture_commands_pagination_crlf_deadline_and_failures(self):
+        def command(arguments, **kwargs):
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertLessEqual(kwargs["timeout"], 120)
+            if arguments[0] == "gh":
+                self.assertEqual(arguments[1:5], ["api", "--paginate", "--slurp", arguments[4]])
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(self.api(arguments[-1])) + "\r\n", "")
+            self.assertIn(arguments, (["git", "merge-base", "--is-ancestor", HEAD, HEAD],
+                                     ["git", "merge-base", "--is-ancestor", self.RUN["head_sha"], "refs/remotes/origin/main"]))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+        with patch.object(cut.subprocess, "run", side_effect=command):
+            self.assertEqual(set(cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW).values()), {"pass"})
+        for status in (1, 128):
+            def failed_ancestry(arguments, **kwargs):
+                if arguments[0] == "git" and arguments[-1] == HEAD:
+                    return subprocess.CompletedProcess(arguments, status, "", "")
+                return command(arguments, **kwargs)
+            with patch.object(cut.subprocess, "run", side_effect=failed_ancestry):
+                if status == 1:
+                    self.assertEqual(cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW),
+                                     {"windows-self-hosted": "fail", "windows-hosted": "pass"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "ancestry"):
+                        cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+        for response in (subprocess.CompletedProcess([], 1, "", ""),
+                         subprocess.CompletedProcess([], 0, "{partial", "")):
+            with patch.object(cut.subprocess, "run", return_value=response), self.assertRaises(ValueError):
+                cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+        for exception in (OSError("unreadable"), subprocess.TimeoutExpired("gh", 1)):
+            with patch.object(cut.subprocess, "run", side_effect=exception), self.assertRaises(type(exception)):
+                cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+        with patch.object(cut.time, "monotonic", side_effect=[0, 121]), self.assertRaisesRegex(ValueError, "deadline"):
+            cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+
+    def test_workflow_capture_preserves_red_on_failed_or_partial_capture(self):
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        shell = job_blocks(workflow)["decide"].split("        run: |\n", 1)[1]
+        capture = shell.split('            windows_gates=', 1)[1].split('            if [[ "$version"', 1)[0]
+        capture = textwrap.dedent('            windows_gates=' + capture)
+        self.assertIn('--head "$head" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"', capture)
+        self.assertIn('--argjson windows "$windows_gates"', shell)
+        self.assertIn('"native-evidence":$native} + $windows)', shell)
+        stub = '''set -euo pipefail
+python3() { printf '%s\\n' "$CAPTURE_JSON"; return "$CAPTURE_STATUS"; }
+date() { printf '%s\\n' '2026-12-08T04:00:00Z'; }
+'''
+        for status, data, expected in ((0, self.evaluate(), "PROMOTE"),
+                                       (0, {}, "NOOP"),
+                                       (0, {"windows-hosted": "fail", "windows-self-hosted": "pass"}, "NOOP"),
+                                       (1, self.evaluate(), "NOOP"), (1, "{partial", "NOOP")):
+            with self.subTest(status=status, data=data):
+                environment = dict(os.environ, CAPTURE_JSON=json.dumps(data), CAPTURE_STATUS=str(status),
+                                   head=HEAD, GITHUB_REPOSITORY="d-addison/luminumbra")
+                result = subprocess.run(
+                    [BASH, "-c", stub + capture + 'printf "%s\\n" "$windows_gates"'],
+                    capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS,
+                    env=environment)
+                self.assertTrue(Path(result.args[0]).is_absolute(), result.args[0])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = DecisionTests().promotion()
+                values["gates"]["results"] = {"release-gates": "pass", **json.loads(result.stdout)}
+                self.assertEqual(cut.decide(**values).action, expected)
+
+    def test_cli_fails_closed_without_partial_output(self):
+        args = ["windows-ready", "--repository", "d-addison/luminumbra", "--head", HEAD, "--now", self.NOW]
+        import io
+        for error in (OSError("unreadable"), ValueError("partial"), subprocess.TimeoutExpired("gh", 1)):
+            with patch.object(cut, "capture_windows_gates", side_effect=error), patch.object(sys, "stdout", new_callable=io.StringIO) as output, patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(cut.main(args), 1)
+                self.assertEqual(output.getvalue(), "")
+        with patch.object(cut, "capture_windows_gates", return_value=self.evaluate()), patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(cut.main(args), 0)
+            self.assertEqual(json.loads(output.getvalue()), self.evaluate())
+
+
 class DevelReadinessTests(unittest.TestCase):
     RULES = [dict(type="deletion"),
              dict(type="required_status_checks",
@@ -796,8 +1151,12 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
             self.write(root, "g.yml", "name: Nothing\njobs:\n  eight:\n    runs-on: x\n")
             self.write(root, "h.yml", "name: Scheduled\non:\n  pull_request:\n  schedule:\n    - cron: '1 1 * * *'\n"
                        "jobs:\n  nine:\n    runs-on: x\n")
+            self.write(root, "queue.yml", "name: Queue\non:\n  pull_request:\n  merge_group:\n"
+                       "    types: [checks_requested]\njobs:\n  queued:\n    runs-on: x\n")
+            self.write(root, "push.yml", "name: Push\non: [merge_group, push]\njobs:\n  pushed:\n    runs-on: x\n")
             found = cut.pull_request_only_contexts(root)
-            self.assertEqual(found, {"one", "Only / one", "Named two", "List / Named two", "six", "Dynamic / six"})
+            self.assertEqual(found, {"one", "Only / one", "Named two", "List / Named two", "six", "Dynamic / six",
+                                     "queued", "Queue / queued"})
             self.assertEqual(cut.pull_request_only_contexts(root / "missing"), frozenset())
 
     def test_every_exempted_context_maps_to_a_pull_request_only_workflow_in_the_repo(self):
@@ -812,7 +1171,7 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
             triggers = document.get(True, document.get("on"))
             events = {triggers} if isinstance(triggers, str) else set(triggers)
-            only = events <= {"pull_request", "pull_request_target"}
+            only = events <= {"pull_request", "pull_request_target", "merge_group"}
             for job_id, job in document["jobs"].items():
                 name = job.get("name", job_id)
                 if only:
@@ -824,7 +1183,7 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
             triggers = document.get(True, document.get("on"))
             events = {triggers} if isinstance(triggers, str) else set(triggers)
-            if not events <= {"pull_request", "pull_request_target"}:
+            if not events <= {"pull_request", "pull_request_target", "merge_group"}:
                 for job_id, job in document["jobs"].items():
                     name = job.get("name", job_id)
                     if "${{" not in name:
@@ -893,7 +1252,7 @@ class CliTests(unittest.TestCase):
 
     def run_cli(self, *arguments):
         return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *arguments],
-                              cwd=self.root, capture_output=True, text=True, check=False, timeout=15)
+                              cwd=self.root, capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
     def test_resume_build_cli_outputs_and_refusals(self):
         releases = self.root / "releases.json"
@@ -969,6 +1328,58 @@ class CliTests(unittest.TestCase):
         self.files["VERSION"].unlink()
         self.assertEqual(self.candidate_cli("main").returncode, 1)
         self.assertEqual(self.run_cli("candidate", "--branch", "main", "--head", HEAD).returncode, 2)
+
+    def test_promote_refuses_a_previous_main_selection_that_would_defer(self):
+        def git(*arguments):
+            return subprocess.run(["git", *arguments], cwd=self.root, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        git("init", "--quiet", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("add", "VERSION")
+        git("commit", "--quiet", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("checkout", "--quiet", "-b", "devel")
+        directory = self.root / "src/luminumbra_client/audio"
+        directory.mkdir(parents=True)
+        for index in range(41):
+            (directory / f"Unit{index}.cpp").write_text("// ratcheted\n", encoding="utf-8")
+        git("add", "src")
+        git("commit", "--quiet", "-m", "ratcheted release")
+        sha = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/devel", sha)
+        gates = inputs()["gates"]
+        gates["commit"] = sha
+        self.files["gates"].write_text(json.dumps(gates), encoding="utf-8")
+        main, branches, prs = (self.root / name for name in ("main-version", "branches", "prs"))
+        main.write_text("0.3.1\n", encoding="utf-8")
+        branches.write_text("", encoding="utf-8")
+        prs.write_text("[]", encoding="utf-8")
+        extra = ("--head", sha, "--main-version-file", str(main), "--branches", str(branches),
+                 "--open-prs", str(prs), "--devel-in-main", "false")
+        # Exercise the decision with the preflight wiring actually used by the
+        # workflow; the original workflow admits the oversized main-only merge.
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        if '--promotion-repo-root "$GITHUB_WORKSPACE"' in workflow:
+            extra += ("--promotion-repo-root", str(self.root))
+        result = self.decide_cli(*extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["action"], "PROMOTE")
+        # Previous main has acquired 41 unratcheted units (82 pairs). The release
+        # merge would introduce them into the candidate and lose the zero-pair proof.
+        git("checkout", "--quiet", "main")
+        directory.mkdir(parents=True, exist_ok=True)
+        for index in range(41):
+            (directory / f"MainOnly{index}.cpp").write_text("// not on devel\n", encoding="utf-8")
+        git("add", "src")
+        git("commit", "--quiet", "-m", "main-only code")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        result = self.decide_cli(*extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        decision = json.loads(result.stdout)
+        self.assertEqual(decision["action"], "NOOP")
+        self.assertIn("selection may defer above 40 pairs", decision["reason"])
+        self.assertIn("through devel first", decision["reason"])
 
     def test_promotion_inputs_through_the_cli(self):
         self.files["tags"].write_text(f"{OTHER}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
@@ -1136,7 +1547,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(self.decide_cli().stdout)["action"], "NOOP")
 
     def test_special_inputs_refuse_without_blocking(self):
-        if hasattr(os, "mkfifo"):
+        if os.name == "posix":  # os.mkfifo exists only on POSIX
             path = self.files["gates"]
             path.unlink()
             os.mkfifo(path)
@@ -1260,7 +1671,7 @@ class WorkflowDriftTests(unittest.TestCase):
             path.write_bytes(b"x" * (1024 * 1024 + 1))
             self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
             path.unlink()
-            if hasattr(os, "mkfifo"):
+            if os.name == "posix":  # os.mkfifo exists only on POSIX
                 os.mkfifo(path)
                 self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
                 path.unlink()
@@ -1355,7 +1766,7 @@ class HistoryRuleTests(unittest.TestCase):
             head = self.head(branch)
             version = self.git("show", f"{head}:VERSION")
             values = inputs(branch=branch, version_text=version, head_sha=head, tags=dict(self.tags),
-                            gates=dict(commit=head, results={name: "pass" for name in cut.REQUIRED_GATES}))
+                            gates=dict(commit=head, results={name: "pass" for name in (*cut.REQUIRED_GATES, *cut.PROMOTE_GATES)}))
             values.update(main_version_text=main_version, branches=[], open_prs=[],
                           devel_in_main=devel_in_main, devel_version_text=self.git("show", "devel:VERSION"), **extra)
             decision = cut.decide(**values)
@@ -1428,6 +1839,19 @@ class WorkflowTests(unittest.TestCase):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         cls.release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 
+    def test_stub_path_header_quotes_apostrophes_in_both_shells(self):
+        directory = Path("O'Brien profile") / "commands"
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform):
+                with patch.object(sys, "platform", platform):
+                    header = stub_path_header(directory)
+                script = ('cygpath() { [[ $# == 2 && $1 == -u ]] && printf "%s" "$2"; }\n'
+                          'PATH=original\n' + header + 'printf "%s" "$PATH"\n')
+                result = subprocess.run([BASH, "--noprofile", "--norc"], input=script, capture_output=True,
+                                        text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, directory.as_posix() + ":original")
+
     def test_cut_triggers_and_top_level_permissions(self):
         triggers = self.workflow.split("on:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", triggers), ["schedule", "workflow_dispatch"])
@@ -1436,6 +1860,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0], "  contents: read")
         self.assertIn("  group: release-cut\n  cancel-in-progress: false", self.workflow)
 
+    def test_final_decision_is_logged_and_annotated_after_resume_selection(self):
+        # Execute the real tail of the loop with offline decisions for each branch.
+        shell = release_script(job_blocks(self.workflow)["decide"])
+        tail = shell[shell.index('action=$(jq -r \'.action\' decision.json)'):]
+        script = '''set -euo pipefail
+resume_decision=
+for branch in main devel; do
+    cp "$branch.json" decision.json
+''' + tail
+        noop = dict(action="NOOP", reason="Milestone has 2 open issues.", branch="")
+        resume = dict(action="RESUME-CUT", reason="Build missing.", branch="")
+        for event, main, level, branch, decision in (
+                ("schedule", noop, "notice", "devel", noop),
+                ("workflow_dispatch", noop, "warning", "devel", noop),
+                ("workflow_dispatch", resume, "notice", "main", resume)):
+            with self.subTest(event=event, decision=decision), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, data in (("main", main), ("devel", noop)):
+                    (root / f"{name}.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", script], cwd=root,
+                    env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": "output",
+                         "GITHUB_STEP_SUMMARY": "summary"}, capture_output=True, text=True,
+                    encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                message = f"action={decision['action']} reason={decision['reason']} branch={branch}"
+                self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("::")],
+                                 [f"::{level}::{message}"])
+                self.assertIn(message, result.stdout.splitlines())
+                self.assertIn(decision["reason"], (root / "summary").read_text(encoding="utf-8"))
+
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)
         self.assertEqual(set(jobs), {"dry-run-credentials", "decide", "resume-state", "resume", "cut", "promote", "publish"})
@@ -1443,7 +1898,7 @@ class WorkflowTests(unittest.TestCase):
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
                          {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read",
-                          "attestations": "read"})  # the gate validator verifies native record attestations
+                          "attestations": "read", "actions": "read"})  # the gate validator verifies native record attestations
         self.assertNotIn("secrets.", decision)
         self.assertIn("          ref: devel", decision)
         self.assertIn("          fetch-depth: 0", decision)
@@ -1787,7 +2242,7 @@ esac
                 script = root / "step.sh"
                 script.write_bytes((stub_path_header(commands) + textwrap.dedent(shell)).encode("utf-8"))
                 result = subprocess.run([BASH, "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
-                                        capture_output=True, text=True, check=False, timeout=15)
+                                        capture_output=True, text=True, encoding="utf-8", check=False, timeout=HANG_GUARD_SECONDS)
             argv = [line.rstrip("\t").split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
             return result, argv, output.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
 
@@ -1826,7 +2281,7 @@ esac
             script.write_bytes((stub_path_header(root / "commands") + "PHASE=cut\n"
                                 + textwrap.dedent(part.split("        run: |\n", 1)[1])).encode("utf-8"))
             result = subprocess.run([BASH, "--noprofile", "--norc", script.as_posix()], cwd=root, env=step_env,
-                                    capture_output=True, text=True, check=False, timeout=15)
+                                    capture_output=True, text=True, encoding="utf-8", check=False, timeout=HANG_GUARD_SECONDS)
             stderr += result.stderr
             fields = dict(line.split("=", 1) for line in step_output.read_text(encoding="utf-8").splitlines() if "=" in line)
             if step_id == "state":
@@ -2029,7 +2484,7 @@ esac
             """) + textwrap.dedent(loop) + "echo ALLOWED\n"
         env = {"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": os.devnull}
         env.update({f"{key.upper()}_CONCLUSION": value for key, value in conclusions.items()})
-        return subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True)
+        return subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, encoding="utf-8")
 
     def test_publish_requires_source_both_binary_packages_and_upload_to_succeed(self):
         publish = job_blocks(self.workflow)["publish"]
@@ -2056,6 +2511,91 @@ esac
         self.assertIn('"tools/release/test_release_cut.py"', source.split("PYTHON_MODULES", 1)[0])
         self.assertIn('"tools/release/release_cut.py"', source.split("PYTHON_MODULES", 1)[1].split("AUTHORING_", 1)[0])
         self.assertIn('"tools/release/release_cut.py"', source.split("CI_ENTRYPOINTS =", 1)[1])
+
+
+
+class WeeklyAutomatedReleaseTests(unittest.TestCase):
+    def test_weekly_rc_promotes_devel_and_cuts_main_rc_with_open_issues(self):
+        open_milestone = [{
+            "title": "v0.3.4 — Distant-world verification and hardening",
+            "state": "open",
+            "open_issues": 14,
+            "closed_issues": 260,
+        }]
+        devel_gates = {
+            "commit": HEAD,
+            "results": {
+                "release-gates": "pass",
+                "windows-self-hosted": "pass",
+                "windows-hosted": "pass",
+            },
+        }
+        # Without weekly_rc, open issues refuse promotion (red-before control).
+        regular = cut.decide(
+            "0.3.4-dev", "devel", HEAD, open_milestone, devel_gates, {},
+            main_version_text="0.3.3", branches=[], open_prs=[], devel_in_main=False,
+        )
+        self.assertEqual(regular.action, "NOOP")
+        self.assertIn("14 open issues", regular.reason)
+
+        # With weekly_rc=True, devel promotes to main as 0.3.4-rc.1.
+        weekly_promote = cut.decide(
+            "0.3.4-dev", "devel", HEAD, open_milestone, devel_gates, {},
+            main_version_text="0.3.3", branches=[], open_prs=[], devel_in_main=False,
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_promote.action, "PROMOTE")
+        self.assertEqual(weekly_promote.version, "0.3.4-rc.1")
+        self.assertEqual(weekly_promote.branch, "release/v0.3.4-rc.1")
+
+        # Noop when devel has no new commits since last weekly promotion.
+        weekly_noop = cut.decide(
+            "0.3.4-dev", "devel", HEAD, open_milestone, devel_gates, {},
+            main_version_text="0.3.4-rc.1", branches=[], open_prs=[], devel_in_main=True,
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_noop.action, "NOOP")
+
+        # On main with 0.3.4-rc.1, weekly_rc=True cuts v0.3.4-rc.1 when required gates pass.
+        main_gates = {
+            "commit": HEAD,
+            "results": {
+                "release-gates": "pass",
+                "native-evidence": "pass",
+                "windows-hosted": "pass",
+            },
+        }
+        weekly_cut = cut.decide(
+            "0.3.4-rc.1", "main", HEAD, open_milestone, main_gates, {},
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_cut.action, "CUT-RC")
+        self.assertEqual(weekly_cut.tag, "v0.3.4-rc.1")
+
+        # Finalization STILL strictly requires open_issues == 0 even when weekly_rc=True.
+        weekly_finalize = cut.decide(
+            "0.3.4-rc.1", "main", HEAD, open_milestone, main_gates, {"v0.3.4-rc.1": HEAD},
+            branches=[], open_prs=[], devel_in_main=True,
+            releases=[{"tagName": "v0.3.4-rc.1", "isDraft": False}],
+            devel_version_text="0.3.4-dev",
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_finalize.action, "NOOP")
+        self.assertIn("14 open issues", weekly_finalize.reason)
+
+        weekly_final_cut = cut.decide(
+            "0.3.4", "main", HEAD, open_milestone, main_gates, {},
+            weekly_rc=True,
+        )
+        self.assertEqual(weekly_final_cut.action, "NOOP")
+        self.assertIn("14 open issues", weekly_final_cut.reason)
+
+    def test_release_cut_workflow_wires_weekly_tuesday_schedule(self):
+        wf = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        self.assertIn('cron: "0 17 * * 2"', wf)
+        self.assertIn('cron: "0 19 * * 2"', wf)
+        self.assertIn("weekly_rc:", wf)
+        self.assertIn("--weekly-rc", wf)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra mod manifest",
+  "description": "ModManifest also checks the 65536-byte document limit, nesting, duplicate keys, unique relation IDs, uint64 SemVer components and range syntax. Unknown fields are ignored.",
+  "type": "object",
+  "required": ["schema", "id", "version", "tier"],
+  "properties": {
+    "schema": {"const": "luminumbra.mod.manifest.v1"},
+    "id": {"$ref": "#/$defs/id"},
+    "version": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "tier": {
+      "enum": ["client_cosmetic", "sim_data", "sim_script", "sim_native", "client_native"]
+    },
+    "dependencies": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "$ref": "#/$defs/relation",
+        "properties": {"optional": {"type": "boolean", "default": false}}
+      }
+    },
+    "incompatible_with": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {"$ref": "#/$defs/relation"}
+    },
+    "load_order": {
+      "type": "object",
+      "properties": {
+        "after": {"$ref": "#/$defs/hints"},
+        "before": {"$ref": "#/$defs/hints"}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "maxLength": 128, "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)+$"},
+    "relation": {
+      "type": "object",
+      "required": ["id", "version"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "version": {"type": "string", "minLength": 1, "maxLength": 512}
+      }
+    },
+    "hints": {
+      "type": "array",
+      "maxItems": 128,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    }
+  }
+}

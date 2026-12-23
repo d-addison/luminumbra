@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic pixel/manifest gates for native time-lapses (numpy and Pillow).
 
-Usage: timelapse_critique.py analyze FRAMES_DIR [--strict] [--json OUT]
+Usage: timelapse_critique.py analyze FRAMES_DIR [--season] [--strict] [--json OUT]
 Light directions describe travel: true sun elevation is asin(-direction.y).
 """
 import argparse
@@ -13,13 +13,18 @@ from pathlib import Path
 import stat
 import sys
 
-import numpy as np
-from PIL import Image
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
 
 T = {
+    "leaf_rg_increase_min": 0.20,  # provisional display RGB margin for summer -> autumn
     # Issue #1517: native setting/rising passages give -5/+2 ratios 0.16--0.39.
     "twilight_ratio_min": 0.40,
     "twilight_weather_span_max": 0.20,
+    # At 1/96 day there are 7-8 steps across +6..-18. Allow curved fades
+    # but reject an isolated cliff, and keep at least 1/5 of the sky luma.
+    "twilight_step_multiple": 3.0,
+    "civil_ground_sky_min": .20,
     "night_luma_min": 35.0,  # clear full-moon target 35--60; exclude overcast/rain
     "night_sun_max": -18.0,
     "moon_min": 0.9,
@@ -38,8 +43,16 @@ T = {
 NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
                  "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band",
                  "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
-HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
+HARD_FLAGS = {"NO_AUTUMN_SHIFT", "NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
+# Offline pixel detectors (tools/frame_defects.py, issue #1873): the wedge and speck
+# detectors mirror the native checks so frames without a verdict.json are still judged;
+# the streak, fog-wedge and canopy-shadow detectors have no native twin.
+HARD_FLAGS.update(frame_defects.FLAGS)
+HARD_FLAGS.add("MOON_DISC_MISSING")
+HARD_FLAGS.update(("TWILIGHT_GROUND_STEP", "TWILIGHT_DARK_GROUND"))
+# render_settings.weather_type values (WeatherType in RenderFrameTypes.h)
+WEATHER_NAMES = {0: "none", 1: "rain", 2: "snow", 3: "fog", 4: "storm"}
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
 # or unknown status) and any top-level verdict other than "pass".
 HARD_FLAGS.update("NATIVE_UNMEASURED_" + identifier.upper() for identifier in NATIVE_CHECKS)
@@ -216,8 +229,10 @@ def number(mapping, key, low=None, high=None):
     return value
 
 
-def analyze_frame(a, manifest):
+def analyze_frame(a, manifest, plant_metrics=None):
     """Pure numpy core; reject incomplete/invalid metadata rather than pass it."""
+    import numpy as np
+
     a = np.asarray(a)
     if a.ndim != 3 or a.shape[2] != 3 or min(a.shape[:2]) < 1 or a.shape[0]*a.shape[1] > MAX_PIXELS:
         raise ValueError("expected nonempty HxWx3 RGB within the pixel bound")
@@ -236,6 +251,11 @@ def analyze_frame(a, manifest):
                 "storm_intensity", "rain_intensity"):
         out[key] = number(settings, key, 0, 1)
     out["weather_type"] = number(settings, "weather_type", 0)
+    # Older manifests only reported intensities. New ones can distinguish
+    # lingering rain/snow particles from floating dots after the weather clears.
+    particles = settings.get("precipitation_particles", 0)
+    if type(particles) is not int or particles < 0:
+        raise ValueError("precipitation_particles must be a nonnegative integer")
     wx = number(settings, "wind_direction_x", -1, 1)
     wz = number(settings, "wind_direction_z", -1, 1)
     if math.hypot(wx, wz) < 1e-6:
@@ -253,6 +273,40 @@ def analyze_frame(a, manifest):
                   and out["storm_intensity"] == 0 and out["rain_intensity"] == 0)
     out["flags"] = (["CLEAR_MOON_NIGHT_UNDEREXPOSED"]
                     if clear_moon and out["mean_luma"] < T["night_luma_min"] else [])
+    if settings.get("timelapse_camera") == "moon":
+        from visual_critique import moon_disc
+
+        # As in visual_critique, native sun travel points toward the opposite
+        # moon, including seasonal tilt. This view promises a visible disc, so
+        # a projection outside the image (None) must also fail.
+        camera = manifest.get("camera", {})
+        if camera and not 0 < number(camera, "vertical_fov_degrees") < 180:
+            raise ValueError("invalid moon camera field of view")
+        pixels = moon_disc(a, camera, np.asarray(direction) / np.linalg.norm(direction))
+        out["moon_disc_pixels"] = pixels
+        if not pixels:
+            out["flags"].append("MOON_DISC_MISSING")
+    # Offline twins of the native frame checks plus the streak/shadow detectors. Snow draws
+    # rain-style streaks only when rain_intensity is 0, so "snow" is passed only then.
+    precipitation = out["rain_intensity"] > 0 or out["storm_intensity"] > 0
+    weather = WEATHER_NAMES.get(int(out["weather_type"]), "none")
+    if weather == "snow" and precipitation:
+        weather = "storm" if out["storm_intensity"] > 0 else "rain"
+    found = frame_defects.analyze_frame_defects(
+        a, weather=weather,
+        dry=out["weather_intensity"] <= 0 and not precipitation and particles == 0,
+        sun_elevation=out["sun_elevation"])
+    out["flags"].extend(found["flags"])
+    wedge = found["metrics"]["edge_black_wedge"]
+    out["edge_black_bbox"] = wedge["bbox"]
+    specks = found["metrics"].get("bright_specks")
+    out["bright_speck_per_megapixel"] = specks["per_megapixel"] if specks else None
+    streaks = found["metrics"].get("snow_streaks")
+    out["snow_streaks_per_megapixel"] = streaks["per_megapixel"] if streaks else None
+    out["dusk_fog_wedge"] = found["metrics"].get("dusk_fog_wedge")
+    out["canopy_shadow"] = found["metrics"].get("canopy_shadow")
+    if plant_metrics is not None:
+        out.update(plant_metrics)
     return out
 
 
@@ -263,6 +317,8 @@ def twilight_crossings(frames):
     a day/night reversal. Equal-elevation adjacent frames add no slope. All
     interpolated series select the first containing segment in capture order.
     """
+    import numpy as np
+
     elevations = np.array([f["sun_elevation"] for f in frames])
     start, previous = 0, 0
     passages = []
@@ -324,8 +380,65 @@ def twilight_crossings(frames):
     return passages
 
 
+def twilight_continuity(frames):
+    """Judge clear fixed-daystep runs independently in each direction.
+
+    Captures do not record daystep. In the shallow arc around the horizon,
+    equal clock steps give nearly equal elevation steps even with seasonal
+    tilt. Reject missing frames, holds and irregular sweeps before comparing
+    absolute changes in the bottom 40% against their median.
+    """
+    from statistics import median
+
+    passages = []
+    first = None
+
+    def measure(start, end):
+        if start is None or end - start < 4:
+            return
+        run = frames[start:end+1]
+        cadence = [abs(a["sun_elevation"] - b["sun_elevation"]) for a, b in zip(run, run[1:])]
+        if max(cadence) > 1.10 * min(cadence):
+            return
+        if any(f["cloud_coverage"] >= T["clear_cloud_max"] or f["rain_intensity"]
+               or f["storm_intensity"] for f in run):
+            return
+        for key in ("cloud_coverage", "weather_intensity"):
+            if max(f[key] for f in run) - min(f[key] for f in run) > T["twilight_weather_span_max"]:
+                return
+        steps = [abs(a["ground_luma"] - b["ground_luma"]) for a, b in zip(run, run[1:])]
+        # Allow float32 direction roundoff at the two inclusive boundaries.
+        ratios = [f["ground_luma"]/f["sky_luma"] for f in run
+                  if -6.0001 <= f["sun_elevation"] <= .0001 and f["sky_luma"] > 0]
+        typical, worst = median(steps), max(steps)
+        flags = []
+        if worst > T["twilight_step_multiple"] * typical:
+            flags.append("TWILIGHT_GROUND_STEP")
+        if ratios and min(ratios) < T["civil_ground_sky_min"]:
+            flags.append("TWILIGHT_DARK_GROUND")
+        passages.append(dict(first_frame=start, last_frame=end, median_step=typical,
+                             max_step=worst, step_frame=start+1+steps.index(worst),
+                             min_ground_sky=min(ratios, default=None), flags=flags))
+
+    previous = 0
+    for index, (a, b) in enumerate(zip(frames, frames[1:])):
+        left, right = a["sun_elevation"], b["sun_elevation"]
+        delta = right - left
+        inside = delta != 0 and max(left, right) > -18 and min(left, right) < 6
+        if not inside or delta * previous < 0:
+            measure(first, index)
+            first = None
+        if inside and first is None:
+            first = index
+        previous = delta
+    measure(first, len(frames)-1)
+    return passages
+
+
 def summarize(frames):
     """Summarize validated frame metrics in capture order; O(frame count)."""
+    import numpy as np
+
     if not frames or len(frames) > MAX_FRAMES:
         raise ValueError("expected 1..10000 frames")
     crossings = twilight_crossings(frames)
@@ -357,6 +470,8 @@ def summarize(frames):
         weather[key] = {"p90_per_minute": p90, "bound": bound, "exceedances": count,
                         "churn": p90 > bound and count >= T["weather_min_exceedances"]}
     flags = sorted({flag for frame in frames for flag in frame["flags"]})
+    continuity = twilight_continuity(frames)
+    flags.extend(sorted({flag for run in continuity for flag in run["flags"]}))
     if any(c["weather_eligible"] and c["ratio"] < T["twilight_ratio_min"] for c in crossings):
         flags.append("TWILIGHT_CLIFF")
     if any(not c["weather_eligible"] and c["ratio"] < T["twilight_ratio_min"] for c in crossings):
@@ -370,6 +485,7 @@ def summarize(frames):
              f["moon_illumination"] >= T["moon_min"] and f["cloud_coverage"] < T["clear_cloud_max"]
              and f["storm_intensity"] == 0 and f["rain_intensity"] == 0]
     return {"twilight_failed_layers": failed_layers,
+            "twilight_continuity": continuity,
             "night_luma_min": {name: min((f[key] for f in night), default=None) for name, key in
                                (("whole_frame", "mean_luma"), ("ground_band", "ground_luma"), ("sky_band", "sky_luma"))},
             "n_frames": len(frames), "frames": frames, "twilight_crossings": crossings,
@@ -380,13 +496,21 @@ def summarize(frames):
 
 
 def analyze_frames(pairs):
-    """Array/manifest iterable; keep scalar metrics, release each image promptly."""
+    """Keep only the scalar metrics for each frame, including optional plant measurements."""
     frames = []
-    for a, manifest in pairs:
+    for pair in pairs:
         if len(frames) >= MAX_FRAMES:
             raise ValueError("too many frames")
-        frames.append(analyze_frame(a, manifest))
-    return summarize(frames)
+        frames.append(analyze_frame(*pair))
+    report = summarize(frames)
+    if "leaf_rg" in frames[0] or "leaf_rg" in frames[-1]:
+        if len(frames) < 2 or not all("leaf_rg" in f for f in (frames[0], frames[-1])):
+            raise ValueError("season requires two masked endpoints")
+        delta = frames[-1]["leaf_rg"] - frames[0]["leaf_rg"]
+        report["leaf_rg_increase"] = delta
+        if delta < T["leaf_rg_increase_min"]:
+            report["flags"].append("NO_AUTUMN_SHIFT")
+    return report
 
 
 @contextmanager
@@ -399,7 +523,10 @@ def regular_file(path):
         yield stream
 
 
-def load_pairs(directory):
+def load_pairs(directory, season=False):
+    import numpy as np
+    from PIL import Image
+
     # Bound ALL directory entries visited (including unrelated files). Pair
     # manifests and images before analysis so an orphan cannot silently pass.
     images, manifests = {}, set()
@@ -409,6 +536,9 @@ def load_pairs(directory):
                 raise ValueError("too many directory entries")
             name = entry.name
             if not name.startswith("frame_"):
+                continue
+            if name.endswith(".season.pgm"):
+                season = True
                 continue
             if name.endswith(".ppm"):
                 stem = name[:-4]
@@ -439,7 +569,14 @@ def load_pairs(directory):
             if im.width < 1 or im.height < 1 or im.width*im.height > MAX_PIXELS:
                 raise ValueError("capture exceeds pixel bound")
             a = np.asarray(im.convert("RGB"))
-        yield a, manifest
+        if season and stem in (ordered[0], ordered[-1]):
+            with regular_file(path.with_suffix(".season.pgm")) as stream:
+                metrics = frame_defects.measure_plants(stream, a)
+            if metrics["leaf_rg"] is None:
+                raise ValueError("season endpoint has no measurable procgen leaves")
+            yield a, manifest, metrics
+        else:
+            yield a, manifest
 
 
 def md(report):
@@ -451,6 +588,14 @@ def md(report):
         lines.append(f"| {crossing['direction']} | {crossing['luma_plus2']:.2f} | "
                      f"{crossing['luma_minus5']:.2f} | {crossing['ratio']:.3f} | "
                      f"{crossing['ground_ratio']:.3f} | {crossing['sky_ratio']:.3f} | {crossing['weather_eligible']} |")
+    if report["twilight_continuity"]:
+        lines += ["", "| Frames | Largest ground step | At frame | Median step | Min ground/sky (0 to −6°) |",
+                  "|---|---:|---:|---:|---:|"]
+        for run in report["twilight_continuity"]:
+            ratio = run["min_ground_sky"]
+            minimum = "unmeasured" if ratio is None else f"{ratio:.3f}"
+            lines.append(f"| {run['first_frame']}–{run['last_frame']} | {run['max_step']:.2f} | "
+                         f"{run['step_frame']} | {run['median_step']:.2f} | {minimum} |")
     lines += ["", f"Largest twilight drop/degree: {report['largest_twilight_drop_per_degree']:.3f}", "",
               "| Weather metric | p90/minute | Bound |", "|---|---:|---:|"]
     for key, value in report["weather_rates"].items():
@@ -459,6 +604,10 @@ def md(report):
               "", "| Night layer | Minimum luma |", "|---|---:|"]
     for layer, minimum in report["night_luma_min"].items():
         lines.append(f"| {layer} | {minimum if minimum is not None else 'unmeasured'} |")
+    if "leaf_rg_increase" in report:
+        lines.append("")
+        lines.append(f"Leaf R/G increase: {report['leaf_rg_increase']:.3f} "
+                     f"(minimum {T['leaf_rg_increase_min']:.2f})")
     return "\n".join(lines)
 
 
@@ -512,7 +661,38 @@ def validate_native_frame_records(frames, records):
             raise ValueError(f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
 
 
-def read_native_verdict(path, strict=False):
+def validate_capture_records(records, frames):
+    """Bind the existing native metrics to this capture, in capture order."""
+    if len(records) != len(frames):
+        raise ValueError("native verdict frame count differs from analyzed capture")
+    fields = (("sun_elevation_degrees", "sun_elevation"),
+              ("mean_display_luma", "mean_luma"),
+              ("moon_illumination", "moon_illumination"))
+    # At most MAX_FRAMES records and three scalar comparisons per record. Compare
+    # equivalent float/double calculations with absolute tolerances: sun direction
+    # is serialized as float, and asin loses precision near the zenith/nadir.
+    # Weather fields have different raw/overlay meanings in manifests and native
+    # records; use the agreed lighting and RGB8 image metrics for capture matching.
+    for index, (record, frame) in enumerate(zip(records, frames)):
+        context = f"native verdict frame_records[{index}] differs from analyzed capture"
+        tick = record.get("simulation_tick")
+        if type(tick) is not int or tick != frame["simulation_tick"]:
+            raise ValueError(f"{context}: simulation_tick")
+        for native_key, capture_key in fields:
+            value = record.get(native_key)
+            if type(value) not in (int, float):
+                raise ValueError(f"{context}: {native_key} must be a finite number")
+            try:
+                delta = value - frame[capture_key]
+                tolerance = 0.02 if native_key == "sun_elevation_degrees" else 0.0001
+                matches = math.isfinite(value) and abs(delta) <= tolerance
+            except OverflowError:
+                matches = False
+            if not matches:
+                raise ValueError(f"{context}: {native_key}")
+
+
+def read_native_verdict(path, strict=False, capture_frames=None):
     with regular_file(path) as stream:
         data = stream.read(MAX_VERDICT_BYTES + 1)
     if len(data) > MAX_VERDICT_BYTES:
@@ -534,6 +714,8 @@ def read_native_verdict(path, strict=False):
     if any(key in record and not isinstance(record[key], bool)
            for record in records or () for key in BAND_COVERAGE_FLAGS):
         raise ValueError("native verdict horizon band coverage flags must be booleans")
+    if strict and capture_frames is not None:
+        validate_capture_records(records, capture_frames)
     twilight = next((check for check in checks if check.get("id") == "twilight_cliff"), {})
     known = {}
     for check in checks:
@@ -573,14 +755,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["analyze"])
     parser.add_argument("frames_dir", type=Path)
+    parser.add_argument("--season", action="store_true",
+                        help="require first and last frame_*.season.pgm material masks")
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--json", type=Path)
     parser.add_argument("--verdict", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = analyze_frames(load_pairs(args.frames_dir))
+        report = analyze_frames(load_pairs(args.frames_dir, args.season))
         if args.verdict:
-            report["native_verdict"] = read_native_verdict(args.verdict, strict=args.strict)
+            report["native_verdict"] = read_native_verdict(args.verdict, strict=args.strict,
+                                                         capture_frames=report["frames"])
             report["flags"] = sorted(set(report["flags"]) | set(report["native_verdict"]["flags"] or []))
         payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.json:

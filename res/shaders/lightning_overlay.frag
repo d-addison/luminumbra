@@ -7,7 +7,7 @@ in vec2 TexCoords;
 uniform sampler2D u_sceneDepth; // D32F reversed-Z: near 1, sky 0
 uniform mat4 u_gbufferInverseProjection; // selected Legacy or Ladder projection
 uniform vec2 u_jitter_ndc; // current G-buffer projection jitter; zero when TAAU is off
-uniform sampler2D u_scene;   // the composited (lit + sky) tonemapped color
+uniform sampler2D u_scene;   // the composited (lit + sky) scene-linear color
 
 #define MAX_BOLT_POINTS 96
 #define MAX_STRIKE_FLASHES 8

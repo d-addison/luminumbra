@@ -27,6 +27,12 @@ import plan_qualification as planner
 import qualification_matrix as matrix_lib
 import run_qualification as rq
 import validate_render_capture as capture_checker
+from test_render_contract import checkpoint
+from test_plan_qualification import pending_matrix
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+from hang_guard import HANG_GUARD_SECONDS
 
 MATRIX_PATH = planner.DEFAULT_MATRIX
 FIXTURE_PATH = Path(__file__).resolve().parent / 'fixtures' / 'adapter-mismatch.v3.json'
@@ -36,7 +42,7 @@ VERDICT_SCHEMA = 'luminumbra.render_verdict.v1'
 POSE = {'x': 1.0, 'y': 2.0, 'z': 3.0, 'yaw': 4.0, 'pitch': 5.0}
 SURFACE_CELL = 'surface-flight.quality.3840x1600'
 FOREST_CELL = 'forest-settled.quality.3840x1600'
-CAVE_BLOCKED = 'blocked: traversal v2 events (fw #132); spec only'
+CAVE_BLOCKED = 'blocked: test producer unavailable'
 
 FAKE_CLIENT = '''#!/usr/bin/env python3
 """Fake render benchmark client; behaviour chosen by FAKE_CLIENT_MODE."""
@@ -69,18 +75,33 @@ if mode == 'copyfixture':
     artifact.write_bytes(Path(os.environ['FAKE_CLIENT_FIXTURE']).read_bytes())
     sys.exit(0)
 width, height = (int(part) for part in value('--capture-size').split('x'))
+overlay = (Path(os.environ['APPDATA']) / 'Luminumbra' if os.name == 'nt'
+           else Path(os.environ['XDG_CONFIG_HOME']) / 'luminumbra') / 'settings.json'
+settings = json.loads(overlay.read_text(encoding='utf-8'))
+assert settings['settings_schema_version'] == 2
+graphics = settings['user']['graphics']
+scale = 1.0 if value('--perf-profile') == 'quality' else 0.67
+resolved = dict(base_preset=graphics['base_preset'], preset_revision=graphics['preset_revision'],
+                saved_overrides=graphics['overrides'], session_overrides={'render_scale': scale})
 payload = {'schema': 'luminumbra.render_benchmark.v3',
+           'settings': dict(graphics_preset=graphics['base_preset'], graphics_preset_status='named',
+                            effective_render={'graphics': resolved}),
            'profile': {'name': value('--perf-profile')},
            'width': width, 'height': height,
            'warmup_frames': int(value('--render-benchmark-warmup')),
-           'adapter': {'vendor': 'NVIDIA Corporation',
-                       'renderer': ('Mesa llvmpipe' if mode == 'wrongadapter'
-                                    else 'NVIDIA GeForce RTX 5070 Ti'),
+           'adapter': {'vendor': 'NVIDIA Corporation', 'renderer': 'NVIDIA GeForce RTX 5070 Ti',
                        'version': '4.6'}}
+if mode == 'software':
+    payload['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+elif mode == 'wrongadapter':
+    payload['adapter'].update(vendor='Intel', renderer='Intel Xe')
+if mode != 'missingrenderer':
+    payload['gl_renderer'] = dict(payload['adapter'], software=mode == 'software')
 if value('--render-benchmark-frames') is not None:
     payload['frames'] = int(value('--render-benchmark-frames'))
 if mode != 'nop99':
-    payload['distribution'] = {'frame_wall_ms': {'p50': 8.0, 'p99': 12.0,
+    p99 = 17.0 if os.environ.get('FAKE_CHECKER_EXIT') == '4' else 12.0
+    payload['distribution'] = {'frame_wall_ms': {'p50': 8.0, 'p99': p99,
                                                  'sample_count': 240,
                                                  'unavailable_count': 0}}
 if mode == 'wrongprofile':
@@ -121,16 +142,22 @@ path = Path(argv[argv.index('--verdict-out') + 1])
 data = json.loads(Path(argv[0]).read_text(encoding='utf-8'))
 frames = data.get('frames')
 p99 = data.get('distribution', {}).get('frame_wall_ms', {}).get('p99', 0.0)
+preset = argv[argv.index('--graphics-preset') + 1]
+fps, limit = (60, 16.67) if preset == 'low' else (120, 8.33)
 document = {
     'schema': 'luminumbra.render_verdict.v1',
     'workload_kind': 'fixed_view' if frames is not None else 'traversal',
     'profile': data['profile']['name'],
     'adapter': dict(data['adapter']),
+    'gl_renderer': data.get('gl_renderer'),
     'frames': frames,
     'floor': {'limit_ms': 16.67, 'p99_ms': p99,
               'verdict': 'pass' if p99 <= 16.67 else 'fail'},
-    'target': {'target_ms': 8.33},
+    'target': dict(graphics_preset=preset, target_fps=fps, limit_ms=limit,
+                   p50_ms=8.0, p50_met=True, p99_ms=p99, p99_met=p99 <= limit),
 }
+if tamper == 'target':
+    document['target']['p99_met'] = not document['target']['p99_met']
 if code != 0 or mode == 'disagree':
     document['floor']['verdict'] = 'fail'
 if tamper == 'profile':
@@ -158,33 +185,21 @@ def adapter(renderer=RENDERER):
 
 
 def verdict(value='pass'):
-    return {'schema': VERDICT_SCHEMA, 'floor': {'verdict': value}}
+    return {'schema': VERDICT_SCHEMA, 'floor': {'verdict': value},
+            'gl_renderer': dict(adapter(), software=False)}
 
 
 def verdict_for(workload_kind, p99=12.0):
     """A complete checker verdict for a quality traversal capture with the given kind."""
     return {'schema': VERDICT_SCHEMA, 'workload_kind': workload_kind, 'profile': 'quality',
-                'adapter': adapter(), 'frames': None,
+                'adapter': adapter(), 'gl_renderer': dict(adapter(), software=False), 'frames': None,
                 'floor': {'limit_ms': rq.render_budget.FLOOR_MS, 'p99_ms': p99, 'verdict': 'pass'},
                 'target': {'limit_ms': 8.33}}
 
 
-def placeholder_script(workload):
-    return f'synthetic/{workload}.traversal'
-
-
-# Binding for the blocked traversals, used only by tests that need an all-pass path.
-PLACEHOLDER_BINDINGS = {workload: placeholder_script(workload)
-                        for workload in ('cave-walk', 'edited-world-tour')}
-
-
-@contextlib.contextmanager
 def placeholder_bindings():
-    """Bind the blocked traversals to placeholder scripts for the duration of the block."""
-    with mock.patch.dict(rq.BOUND_TRAVERSAL_SCRIPTS, PLACEHOLDER_BINDINGS), \
-            mock.patch.dict(rq.BOUND_TRAVERSAL_SHA256,
-                            {workload: 'b' * 64 for workload in PLACEHOLDER_BINDINGS}):
-        yield
+    """Keep receipt controls isolated while exercising the real script bindings."""
+    return mock.patch.dict(rq.BOUND_TRAVERSAL_SCRIPTS)
 
 
 def confirmed_matrix(matrix):
@@ -201,17 +216,20 @@ def confirmed_matrix(matrix):
 def passing_results(matrix, renderer=RENDERER):
     """Synthetic all-pass results with a complete adapter, artifact and verdict.
 
-    Traversal cells without a recorded script get a placeholder script, so the canonical
-    record check sees a script for every traversal workload. Every result came from the
-    canonical checker.
+    All traversal evidence uses the canonical scripts and checkpoint schedule.
     """
     results = []
     for cell in matrix_lib.cells(matrix):
-        script = None
-        if cell['kind'] == 'traversal':
-            script = cell['script'] or placeholder_script(cell['workload'])
+        script = cell['script']
+        evidence = None
+        if script:
+            evidence = dict(sha256=cell['script_sha256'], verified=True)
+            if matrix_lib.scripted_kind(cell):
+                manifest = rq.render_contract.traversal_manifest(
+                    (planner.ROOT / script).read_text(encoding='utf-8'))
+                evidence['checkpoint'] = checkpoint(manifest, cell['warmup_frames'])
         results.append({
-            'id': cell['id'], 'workload': cell['workload'], 'kind': cell['kind'],
+            **matrix_lib.cell_metadata(cell),
             'warmup_frames': cell['warmup_frames'], 'measured_frames': cell['measured_frames'],
             'script': script, 'state': 'pass', 'reason': None, 'adapter': adapter(renderer),
             'artifact': f"cells/{cell['id']}.json", 'verdict': verdict(), 'checker_canonical': True,
@@ -219,9 +237,7 @@ def passing_results(matrix, renderer=RENDERER):
             'gl_debug': {'verified': True, 'client_sha256': 'a' * 64,
                          'verdict': {'schema': rq.GL_DEBUG_SCHEMA, 'verdict': 'pass',
                                      'installed': True, 'error_count': 0, 'malformed_count': 0}},
-            'traversal': None if script is None else {
-                'sha256': rq.BOUND_TRAVERSAL_SHA256.get(cell['workload'], 'b' * 64),
-                'verified': True},
+            'traversal': evidence,
             'client': {'kind': 'native', 'native_build': True, 'sha256_verified': True,
                         'sha256': 'a' * 64, 'build_manifest_client_sha256': 'a' * 64,
                         'reason': None}})
@@ -276,7 +292,7 @@ class PythonFixtureTests(unittest.TestCase):
         self.output = io.BytesIO()
         self.kwargs = dict(scripts={self.script}, cwd=self.root,
                            env=dict(os.environ, FIXTURE_VALUE='child', FAKE_CLIENT_MODE='ok'),
-                           stdout=self.output, stderr=subprocess.STDOUT, timeout=10,
+                           stdout=self.output, stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS,
                            check=False, input=b'input\r\n\xff')
         self.state = (Path.cwd(), dict(os.environ), sys.argv, sys.stdin, sys.stdout, sys.stderr)
 
@@ -395,6 +411,10 @@ class RunnerTestBase(unittest.TestCase):
     @staticmethod
     def write_matrix(root, with_poses):
         matrix = json.loads(MATRIX_PATH.read_text(encoding='utf-8'))
+        # This fake client has no v4 producer. Exercise the partial-matrix path explicitly.
+        for entry in matrix['workloads']:
+            if entry['id'] in ('cave-walk', 'edited-world-tour'):
+                entry.update(script=None, script_sha256=None, blocked_by=CAVE_BLOCKED.removeprefix('blocked: '))
         if with_poses:
             for workload in matrix['workloads']:
                 if workload['kind'] == 'fixed_view':
@@ -467,7 +487,7 @@ class FixtureReuseTests(unittest.TestCase):
             result = rq.subprocess.run(
                 [sys.executable, str(second.fake_client)], cwd=second.tmp,
                 env={'FAKE_CLIENT_MODE': 'exit3'}, stdout=io.BytesIO(),
-                stderr=subprocess.STDOUT, timeout=10, check=False)
+                stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS, check=False)
         self.assertEqual(result.returncode, 3)
         spawn.assert_not_called()
         original = second.matrix_path.read_bytes()
@@ -476,6 +496,22 @@ class FixtureReuseTests(unittest.TestCase):
 
 
 class DryRunTests(RunnerTestBase):
+    def test_preset_dry_run_binds_refresh_and_leaves_settings_untouched(self):
+        with mock.patch.object(rq.runner, 'run_process') as launch:
+            code, _, err = self.run_main(self.argv(
+                '--dry-run', '--preset', 'low', '--declare-refresh', '3440x1440=144'))
+        self.assertEqual(code, 0, err)
+        launch.assert_not_called()
+        self.assertFalse((self.out / 'settings').exists())
+        plan = rq.read_json_object(self.out / planner.PLAN_NAME)
+        settings = self.out / 'settings'
+        self.assertEqual(plan['settings_environment'], rq.isolated_environment(self.out, {}))
+        folder = 'Luminumbra' if os.name == 'nt' else 'luminumbra'
+        self.assertEqual(Path(plan['settings_overlay_path']), settings / folder / 'settings.json')
+        for cell in plan['cells']:
+            self.assertEqual(cell['graphics_preset'], 'low')
+            self.assertEqual(cell['refresh_hz'], 144 if cell['display'] == '3440x1440' else 143)
+
     def test_dry_run_writes_plan_and_launches_nothing(self):
         code, out, _ = self.run_main(self.argv('--dry-run'))
         self.assertEqual(code, 0)
@@ -563,11 +599,13 @@ class FullMatrixTests(RunnerTestBase):
 
 class SelectionTests(RunnerTestBase):
     def test_unconfirmed_authored_poses_are_reported_without_launch(self):
+        pending = self.tmp / 'pending.json'
+        pending.write_text(json.dumps(pending_matrix()), encoding='utf-8')
         for workload in ('ground-settled', 'high-altitude-settled', 'cave-air-settled'):
             with self.subTest(workload=workload):
                 cell_id = f'{workload}.quality.3840x1600'
                 args = ['--client', str(self.fake_client), '--out-dir', str(self.out),
-                        '--checker', str(self.fake_checker), '--only', cell_id]
+                        '--matrix', str(pending), '--checker', str(self.fake_checker), '--only', cell_id]
                 with mock.patch.object(rq.runner, 'run_process') as launch:
                     code, _, err = self.run_main(args)
                 self.assertEqual(code, 3, err)
@@ -757,8 +795,10 @@ class SelectionTests(RunnerTestBase):
         receipt = rq.read_json_object(self.out / 'cells' / f'{SURFACE_CELL}.process.json')
         self.assertEqual(receipt['command'][1], str(self.fake_client.resolve()))
 
-    def test_default_matrix_leaves_fixed_views_unrecorded(self):
-        args = ['--client', str(self.fake_client), '--out-dir', str(self.out),
+    def test_missing_recording_leaves_fixed_views_unrecorded(self):
+        pending = self.tmp / 'pending.json'
+        pending.write_text(json.dumps(pending_matrix()), encoding='utf-8')
+        args = ['--client', str(self.fake_client), '--out-dir', str(self.out), '--matrix', str(pending),
                 '--checker', str(self.fake_checker), '--only', FOREST_CELL]
         code, _, _ = self.run_main(args)
         self.assertEqual(code, 3)
@@ -962,12 +1002,36 @@ class ProcessFailureTests(RunnerTestBase):
         document = self.load_qualification()
         cell = self.cell_of(document, SURFACE_CELL)
         self.assertEqual(cell['state'], 'pass')
-        self.assertEqual(cell['adapter']['renderer'], 'Mesa llvmpipe')
+        self.assertEqual(cell['adapter']['renderer'], 'Intel Xe')
         self.assertFalse(document['adapter_matches_qualified'])
         self.assertFalse(document['render_floor_qualified'])
 
 
 class CaptureBindingTests(RunnerTestBase):
+    def test_preset_capture_must_match_named_revision_and_only_profile_override(self):
+        cell = next(cell for cell in matrix_lib.cells(matrix_lib.load_matrix(MATRIX_PATH))
+                    if cell['id'] == SURFACE_CELL)
+        graphics = dict(base_preset='high', preset_revision=5, saved_overrides={},
+                        session_overrides={'render_scale': 1.0})
+        data = dict(width=3840, height=1600, warmup_frames=400, profile={'name': 'quality'},
+                    settings=dict(graphics_preset='high', graphics_preset_status='named',
+                                  effective_render={'graphics': graphics}))
+        self.assertIsNone(rq.binding_mismatch(cell, data))
+        for change in (lambda d: d.pop('settings'),
+                       lambda d: d['settings'].update(graphics_preset_status='detected'),
+                       lambda d: d['settings'].update(graphics_preset='ultra'),
+                       lambda d: d['settings']['effective_render']['graphics'].update(base_preset='low'),
+                       lambda d: d['settings']['effective_render']['graphics'].update(preset_revision=3),
+                       lambda d: d['settings']['effective_render']['graphics'].update(
+                           saved_overrides={'render_scale': 1.0}),
+                       lambda d: d['settings']['effective_render']['graphics'].update(
+                           session_overrides={'render_scale': 0.67}),
+                       lambda d: d['settings']['effective_render']['graphics'].update(
+                           session_overrides={'render_scale': True})):
+            changed = copy.deepcopy(data)
+            change(changed)
+            self.assertEqual(rq.binding_mismatch(cell, changed), 'graphics_preset')
+
     def test_wrong_profile_is_refused(self):
         self.run_main(self.argv('--only', SURFACE_CELL),
                       env={'FAKE_CLIENT_MODE': 'wrongprofile'})
@@ -1164,6 +1228,21 @@ class ArtifactHandlingTests(RunnerTestBase):
 
 
 class VerdictReconciliationTests(RunnerTestBase):
+    def test_target_must_match_selected_preset_and_measured_p99(self):
+        for code in ('0', '4'):
+            with self.subTest(code=code):
+                self.assert_invalid({'FAKE_CHECKER_TAMPER': 'target', 'FAKE_CHECKER_EXIT': code},
+                                    'verdict-does-not-match-capture: target')
+
+    def test_preset_targets_are_inclusive_for_both_profiles(self):
+        for profile in ('quality', 'performance'):
+            for preset, fps, limit in (('high', 120, 8.33), ('ultra', 120, 8.33), ('low', 60, 16.67)):
+                with self.subTest(profile=profile, preset=preset):
+                    for p99 in (limit, limit + 0.01):
+                        target = rq.render_budget.target_block(profile, 7.0, p99, preset)
+                        self.assertEqual((target['target_fps'], target['limit_ms']), (fps, limit))
+                        self.assertIs(target['p99_met'], p99 == limit)
+
     def assert_invalid(self, env, reason, cell_id=SURFACE_CELL):
         code, _, _ = self.run_main(self.argv('--only', cell_id), env=env)
         self.assertEqual(code, 1)
@@ -1207,6 +1286,15 @@ class VerdictReconciliationTests(RunnerTestBase):
                        'workload': {'kind': 'fixed_view'}}
         reason = rq.verdict_reason(verdict_document, capture, {'kind': 'traversal'})
         self.assertEqual(reason, 'verdict-does-not-match-capture: workload_kind')
+
+    def test_custom_checker_cannot_admit_invalid_renderer_evidence(self):
+        for mode, message in (('software', 'software'), ('missingrenderer', 'missing gl_renderer')):
+            with self.subTest(mode=mode):
+                code, _, _ = self.run_main(self.argv('--only', SURFACE_CELL), {'FAKE_CLIENT_MODE': mode})
+                self.assertEqual(code, 1)
+                cell = self.cell_of(self.load_qualification(), SURFACE_CELL)
+                self.assertEqual(cell['state'], 'invalid')
+                self.assertIn(message, cell['reason'])
 
     def test_reconciled_verdict_passes(self):
         code, _, _ = self.run_main(self.argv('--only', SURFACE_CELL))
@@ -1275,13 +1363,32 @@ class CheckCommandTests(unittest.TestCase):
 
 
 class SettingsResetTests(RunnerTestBase):
+    def test_runner_applies_each_preset_without_changing_profile_or_world(self):
+        for preset, fps in (('ultra', 120), ('low', 60), ('high', 120)):
+            with self.subTest(preset=preset):
+                cell_id = 'surface-flight.performance.3440x1440'
+                code, _, err = self.run_main(self.argv('--only', cell_id, '--preset', preset,
+                                                       '--declare-refresh', '3440x1440=144'))
+                self.assertEqual(code, 0, err)
+                result = self.cell_of(self.load_qualification(), cell_id)
+                self.assertEqual((result['graphics_preset'], result['profile'], result['display'],
+                                  result['refresh_hz'], result['target_fps']),
+                                 (preset, 'performance', '3440x1440', 144, fps))
+                self.assertEqual(result['verdict']['target']['p99_met'], preset == 'low')
+                data = rq.read_json_object(self.out / result['artifact'])
+                self.assertEqual(data['settings']['graphics_preset'], preset)
+                self.assertEqual(result['traversal']['sha256'],
+                                 rq.BOUND_TRAVERSAL_SHA256['surface-flight'])
+
     def test_overlay_from_earlier_run_is_removed(self):
         overlay = self.out / 'settings' / 'overlay.cfg'
         overlay.parent.mkdir(parents=True)
         overlay.write_text('stale', encoding='utf-8')
         self.assertEqual(self.run_main(self.argv('--only', SURFACE_CELL))[0], 0)
         self.assertFalse(overlay.exists())
-        self.assertEqual(list((self.out / 'settings').iterdir()), [])
+        overlays = list((self.out / 'settings').rglob('settings.json'))
+        self.assertEqual(len(overlays), 1)
+        self.assertEqual(rq.read_json_object(overlays[0]), matrix_lib.settings_overlay('high'))
 
 
 class DirectoryLockTests(RunnerTestBase):
@@ -1595,7 +1702,7 @@ class HostEvidenceTests(RunnerTestBase):
                 self.assertEqual(payload, self.previous_host)
                 observed.append('restore')
             result = original_write(path, payload)
-            if path == host_path:
+            if same_path(path, host_path):
                 self.assertTrue((self.out / rq.LOCK_NAME).is_file())
                 self.assertEqual(host_path.read_bytes(), self.previous_host)
                 with mock.patch.object(rq, 'run_cells') as launch:
@@ -2113,7 +2220,12 @@ class RealCheckerTests(RunnerTestBase):
         The fixture is synthetic and is never native performance evidence.
         """
         data = json.loads(FIXTURE_PATH.read_text(encoding='utf-8'))
+        data['settings'].update(graphics_preset='high', graphics_preset_status='named')
+        data['settings']['effective_render']['graphics'] = dict(
+            base_preset='high', preset_revision=5, saved_overrides={},
+            session_overrides={'render_scale': 1.0})
         data['adapter']['renderer'] = RENDERER
+        data['gl_renderer']['renderer'] = RENDERER
         display = next(item for item in matrix['displays'] if item['id'] == '3840x1600')
         data.update(width=display['width'], height=display['height'],
                     internal_width=display['width'], internal_height=display['height'])
@@ -2159,7 +2271,11 @@ class RealCheckerTests(RunnerTestBase):
         cell = self.cell_of(document, cell_id)
         self.assertEqual(cell['state'], 'pass')
         self.assertTrue(cell['checker_canonical'])
-        expected = rq.render_budget.evaluate(json.loads(fixture.read_text(encoding='utf-8')))
+        capture = json.loads(fixture.read_text(encoding='utf-8'))
+        self.assertEqual(cell['distribution'], capture['distribution'])
+        self.assertEqual(cell['verdict']['frames'], len(capture['frame_samples']))
+        expected = rq.render_budget.evaluate(capture, graphics_preset='high')
+        self.assertFalse(expected['target']['p99_met'])
         self.assertEqual(cell['verdict'], expected)
         self.assertEqual(rq.read_json_object(self.out / 'cells' / f'{cell_id}.verdict.json'),
                          expected)
@@ -2180,6 +2296,7 @@ class RealCheckerTests(RunnerTestBase):
 
     def test_real_checker_refuses_bound_adapter_mismatch_fixture(self):
         data = json.loads(FIXTURE_PATH.read_text(encoding='utf-8'))
+        data['settings'] = rq.read_json_object(self.positive_fixture)['settings']
         data.update(width=3840, height=1600, warmup_frames=400)
         bound = self.tmp / 'bound-fixture.json'
         bound.write_text(json.dumps(data), encoding='utf-8')
@@ -2226,6 +2343,7 @@ class BuildManifestTests(RealCheckerTests):
         valid = rq.read_json_object(path)
         defects = [dict(valid, schema='wrong'), dict(valid, client={'sha256': 'xyz'}),
                    dict(valid, compiler={}), dict(valid, configuration={}),
+                   dict(valid, revision='ab12'),
                    dict(valid, system={}), {key: value for key, value in valid.items()
                                            if key != 'client'}]
         for document in defects:
@@ -2276,7 +2394,7 @@ class BuildManifestTests(RealCheckerTests):
         def run(command, **kwargs):
             # Execute the suffixless fixture portably while identity checks and
             # receipt hashing still see the original client path.
-            if Path(command[0]) == client.resolve():
+            if same_path(Path(command[0]), client.resolve()):
                 command = [sys.executable] + command
             return original_run(command, **kwargs)
 
@@ -2310,7 +2428,8 @@ class BuildManifestTests(RealCheckerTests):
 
     def native_control(self, manifest_mode='match', mutate=False, capture_mode='private',
                        receipt_defect=None, mutate_checked_capture=False, debug_mode='pass',
-                       capture_bytes=None, debug_capture_bytes=None, real_checkers=False):
+                       capture_bytes=None, debug_capture_bytes=None, real_checkers=False,
+                       revision=None):
         client = self.native_image
         if mutate:
             client = self.tmp / self.native_image.name
@@ -2321,9 +2440,12 @@ class BuildManifestTests(RealCheckerTests):
             runtime_root = self.tmp / 'changed-runtime'
             self.make_runtime(runtime_root)
         path = self.write_build_manifest(client)
-        if manifest_mode == 'mismatch':
+        if manifest_mode == 'mismatch' or revision is not None:
             document = rq.read_json_object(path)
-            document['client']['sha256'] = '0' * 64
+            if manifest_mode == 'mismatch':
+                document['client']['sha256'] = '0' * 64
+            if revision is not None:
+                document['revision'] = revision
             path.write_text(json.dumps(document), encoding='utf-8')
         fixture, cell_id = self.positive_control()
         original = rq.runner.run_process
@@ -2454,6 +2576,14 @@ class BuildManifestTests(RealCheckerTests):
         document = self.load_qualification()
         receipt = rq.read_json_object(self.out / 'cells' / f'{cell_id}.process.json')
         return code, document['cells'][0], receipt
+
+    def test_render_cell_retains_candidate_build_and_config_identity(self):
+        revision = '1' * 40
+        code, cell, receipt = self.native_control(revision=revision)
+        self.assertEqual(code, 0)
+        self.assertEqual(cell['client']['build_revision'], revision)
+        self.assertEqual(cell['client']['systems_config_sha256'], receipt['systems_config']['sha256'])
+        self.assertTrue(receipt['systems_config']['sha256_verified'])
 
     @mock.patch.object(rq, 'MAX_FILE_BYTES', 16384)
     def test_measured_and_debug_captures_over_host_cap_are_accepted(self):
@@ -2618,6 +2748,18 @@ class BuildManifestTests(RealCheckerTests):
 
 
 class AggregateTests(unittest.TestCase):
+    def test_combining_preset_runs_never_qualifies(self):
+        with placeholder_bindings():
+            results = self.baseline()
+            results[0].update(graphics_preset='low', target_fps=60, target_ms=16.67)
+            self.assertFalse(self.aggregate(results)['render_floor_qualified'])
+
+    def test_inconsistent_preset_target_never_qualifies(self):
+        with placeholder_bindings():
+            results = self.baseline()
+            results[0]['target_ms'] = 16.67
+            self.assertFalse(self.aggregate(results)['render_floor_qualified'])
+
     def test_unconfirmed_pose_cannot_qualify_even_with_passing_results(self):
         with placeholder_bindings():
             baseline = self.baseline()
@@ -2681,10 +2823,7 @@ class AggregateTests(unittest.TestCase):
                             declared_refresh=self.declared if declared is None else declared)
 
     def baseline(self, matrix=None):
-        """Fresh unmodified all-pass results; asserts they qualify before a defect is added.
-
-        Call inside placeholder_bindings() so the traversal bindings under test are in force.
-        """
+        """Assert the positive control qualifies before introducing a defect."""
         results = passing_results(matrix or self.matrix)
         self.assertTrue(self.aggregate(results, matrix=matrix)['render_floor_qualified'])
         return results
@@ -2744,6 +2883,17 @@ class AggregateTests(unittest.TestCase):
             document = self.aggregate(results)
         self.assertFalse(document['adapter_identical'])
         self.assertFalse(document['render_floor_qualified'])
+
+    def test_timing_verdict_requires_hardware_evidence(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing), placeholder_bindings():
+                results = self.baseline()
+                evidence = results[4]['verdict']
+                if missing:
+                    del evidence['gl_renderer']
+                else:
+                    evidence['gl_renderer']['software'] = True
+                self.assertFalse(self.aggregate(results)['render_floor_qualified'])
 
     def test_one_cell_verdict_none_breaks_qualification(self):
         with placeholder_bindings():
@@ -2870,8 +3020,7 @@ class AggregateTests(unittest.TestCase):
             self.assertFalse(self.aggregate(results)['render_floor_qualified'])
 
     def test_traversals_carrying_surface_script_never_qualify(self):
-        # Baseline binds cave-walk and edited-world-tour to placeholders; the surface script
-        # then disagrees with those bindings, and that alone must block qualification.
+        # Real cave and edited digests cannot authorize a different script path.
         with placeholder_bindings():
             results = self.baseline()
             for result in results:
@@ -2881,9 +3030,14 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(document['summary']['pass'], 36)
         self.assertFalse(document['render_floor_qualified'])
 
+    def test_scripted_record_requires_checkpoint(self):
+        results = self.baseline()
+        results[index_of(results, 'cave-walk.quality.3840x1600')]['traversal'].pop('checkpoint')
+        self.assertFalse(self.aggregate(results)['render_floor_qualified'])
+
     def test_unbound_traversals_never_qualify(self):
-        # Without placeholder bindings cave-walk and edited-world-tour have no canonical script.
-        document = self.aggregate(passing_results(self.matrix))
+        with mock.patch.dict(rq.BOUND_TRAVERSAL_SCRIPTS, {'cave-walk': None}):
+            document = self.aggregate(passing_results(self.matrix))
         self.assertEqual(document['summary']['pass'], 36)
         self.assertFalse(document['render_floor_qualified'])
 

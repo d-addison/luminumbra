@@ -1,12 +1,14 @@
 #pragma once
 
+#include "../FallFrame.h"
 #include "../RenderContext.h"
 #include "../RenderFrameTypes.h"
+#include "../RenderResourceRegistry.h"
+#include "../rhi/ParticleDraw.h"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <memory>
 #include <span>
@@ -57,12 +59,13 @@ class Shader;
 class ParticlePass {
 public:
     struct CallerState {
-        GLboolean cull_enabled = GL_FALSE;
+        u8 cull_enabled = 0;
         static CallerState QueryExternal();
     };
     // --- Pinned capacities (documented design). ---
-    static constexpr std::size_t kMaxInstances = 65536; // global ring pool
-    static constexpr std::size_t kMaxEmitters = 256;    // concurrent emitters
+    static constexpr std::size_t kMaxInstances =
+        Rhi::ParticleBuffers::kMaxInstances;         // global ring pool
+    static constexpr std::size_t kMaxEmitters = 256; // concurrent emitters
     // Instance stride: pos(12) + size(4) + color(4) + atlasLayer(2) + rot(1) +
     // aspect(1). : the final 2-byte slot, formerly a
     // single f16 rotation, now packs an snorm8 rotation (angle/pi in [-1,1]) plus
@@ -74,22 +77,16 @@ public:
     static constexpr float kMaxStreakAspect = 16.0f;
     // Double-buffer the persistent mapping so the CPU writes frame N+1 while the
     // GPU may still be reading frame N (avoids a coherent-write hazard).
-    static constexpr std::size_t kRingFrames = 2;
+    static constexpr std::size_t kRingFrames = Rhi::ParticleBuffers::kRingFrames;
 
     // Packed 24-byte instance record (matches the GL vertex-attribute layout).
     // Trivially copyable; written straight into the persistent mapping.
-#pragma pack(push, 1)
-    struct InstanceRecord {
-        float pos[3];         // world position
-        float size;           // billboard half-extent (world units)
-        uint8_t color[4];     // rgba8 (a = emissive opacity scale)
-        uint16_t atlas_layer; // array-texture layer
-        int8_t rotation;      // snorm8 rotation (angle/pi in [-1,1])
-        uint8_t streak;       // unorm8 streak aspect (aspect/kMaxStreakAspect)
-    };
-#pragma pack(pop)
+    using InstanceRecord = Rhi::ParticleInstance;
     static_assert(sizeof(InstanceRecord) == kInstanceStride,
                   "particle instance must be 24 bytes (documented design)");
+    using HistoryRecord = Rhi::ParticleMotionHistory;
+    static_assert(sizeof(HistoryRecord) == 16,
+                  "particle history record must stay a fixed 16-byte POD");
 
     // Engine-generic curve over normalized life [0,1] sampled at N control
     // points (the emitter DATA owns the values; the engine only knows the
@@ -158,6 +155,7 @@ public:
     ~ParticlePass();
 
     void init_shader(const std::filesystem::path& root_path);
+    void init_geometry_shader(const std::filesystem::path& root_path);
     void init_buffers();
     void destroy_buffers();
     void reset_shader();
@@ -165,11 +163,29 @@ public:
     const std::unique_ptr<Shader>& shader() const {
         return m_shader;
     }
+    const std::unique_ptr<Shader>& geometry_shader() const {
+        return m_geometry_shader;
+    }
+    void set_geometry_expansion(bool enabled) {
+        m_geometry_expansion = enabled;
+    }
+    bool geometry_expansion() const {
+        return m_geometry_expansion;
+    }
     u32 vao() const {
-        return m_vao;
+        return m_buffers.vao();
     }
     u32 instance_buffer(std::size_t ring) const {
-        return m_instance_vbo[ring % kRingFrames];
+        return m_buffers.instance_buffer(ring % kRingFrames);
+    }
+    u32 history_buffer(std::size_t ring) const {
+        return m_buffers.history_buffer(ring % kRingFrames);
+    }
+    uint64_t history_allocations() const {
+        return m_buffers.history_allocations();
+    }
+    uint64_t history_storage_bytes() const {
+        return m_buffers.history_storage_bytes();
     }
     bool has_emitters() const {
         return !m_active_emitters.empty();
@@ -227,6 +243,9 @@ public:
     // straight past it, while in-flight drops keep their existing trajectories.
     // No-op for an unknown id. Touches only render state -- never world_hash.
     void set_emitter_origin(uint32_t emitter_id, const glm::vec3& base_origin);
+    // Render-only presentation intensity scale for an existing emitter (0 pauses new spawns
+    // while keeping live particles in flight). No-op for unknown ids; never touches world_hash.
+    void set_emitter_spawn_scale(uint32_t emitter_id, float scale);
 
     // Live weather owns at most one rain and one snow emitter. Changing intensity
     // stops/starts emission without clearing unrelated particles; in-flight drops
@@ -261,10 +280,16 @@ public:
                                  float channel_width,
                                  std::size_t sheet_site = kInvalidEmitter);
 
+    // The camera selection can change independently of the baked descriptors.
+    void bind_waterfall_frame(std::span<const Falls::Spray> selected);
+
     // Site identity travels with the emitter through spray compaction. Unbound
     // standalone emitters retain their authored intensity; missing bound sites
     // stop spawning. Existing particles retain their remaining lifetime.
-    void set_waterfall_live_factors(std::span<const float> live_factors);
+    // The landing displacement moves future spray only. Descriptors retain
+    // their deterministic generated origin.
+    void set_waterfall_live_factors(std::span<const float> live_factors,
+                                    std::span<const float> landing_offsets = {});
 
     // per-frame WIND velocity (world-space; horizontal XZ carried in
     // x/z, y usually 0) sampled by the client from the  wind field / replicated
@@ -292,6 +317,11 @@ public:
     // the determinism gate can assert the derivation independently.
     static uint64_t
     derive_emitter_seed(uint64_t world_seed, uint64_t world_tick, uint32_t emitter_id);
+
+    // The one blend state shared by every emitter in the instanced draw. The
+    // fragment stage writes premultiplied colour and selects coverage through
+    // u_alphaBlendBatch; ambient dust scales the float lit target behind it.
+    static void apply_blend_state();
 
     // Advances  particle motion by dt and refills the persistent
     // mapping for this frame. Spawn counts use the deterministic per-emitter
@@ -322,6 +352,10 @@ private:
         double spawn_accumulator = 0.0; // fractional particles carried frame to frame
         uint64_t rng_state = 0;         // xorshift state, render-only
         float spawn_scale = 1.0f;       // live presentation intensity, not authored data
+        float landing_offset_y = 0.0f;
+        glm::vec3 spray_displacement{};
+        float baked_intensity = 1.0f;
+        float authored_rise = 0.0f;
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
         std::size_t waterfall_site = kInvalidEmitter;
@@ -330,25 +364,27 @@ private:
     // Render-only particle (motion state lives here, NEVER snapshotted).
     struct Particle {
         glm::vec3 pos{0.0f};
+        glm::vec3 prev_pos{0.0f};
         glm::vec3 vel{0.0f};
         float age = 0.0f;
         float lifetime = 1.0f;
         uint32_t emitter_index = 0;
         bool alive = false;
+        bool has_prev_pos = false;
     };
 
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
     void retire_switched_precipitation();
-    void map_instances_for_frame();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.
     void spawn_splash_burst(const glm::vec3& world_pos, int count, ActiveEmitter& splash_template);
 
     std::unique_ptr<Shader> m_shader;
-    u32 m_vao = 0;
-    std::array<u32, kRingFrames> m_instance_vbo{};
-    std::array<InstanceRecord*, kRingFrames> m_instance_ptr{};
+    std::unique_ptr<Shader> m_geometry_shader;
+    bool m_geometry_expansion = false;
+    Rhi::ParticleBuffers m_buffers;
+    RenderResourceRegistry m_external;
     std::size_t m_ring_cursor = 0;
 
     std::vector<ActiveEmitter> m_active_emitters;

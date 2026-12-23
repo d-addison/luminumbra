@@ -13,6 +13,7 @@
 
 #include <luminumbra/core/Types.h>
 
+#include "../body/CollisionView.h"
 #include "../world/PlayerAvatar.h"
 #include "AmbientContinuation.h"
 
@@ -42,8 +43,21 @@ class GameSession;
 
 namespace Systems {
 
+namespace body = ::luminumbra::body;
+
 class SHIELD_WorldSystem;
 class JoltRuntimeLease;
+
+// Owning handle to the shared, reference-counted Jolt runtime (factory, type
+// registration, allocators). Holding one keeps the runtime alive for a private
+// JPH::PhysicsSystem owned by another module (for example the destruction debris
+// world) without going through PhysicsSystem. Destroy every Jolt object created
+// under the lease before releasing it.
+struct JoltRuntimeLeaseDeleter {
+    void operator()(JoltRuntimeLease* lease) const noexcept;
+};
+using JoltRuntimeLeaseHandle = std::unique_ptr<JoltRuntimeLease, JoltRuntimeLeaseDeleter>;
+JoltRuntimeLeaseHandle acquire_jolt_runtime_lease();
 
 struct ChunkCollisionData {
     JPH::BodyID body_id;
@@ -62,6 +76,10 @@ public:
     void startup();
     void shutdown();
     void update(float delta_time);
+    // Owner-thread diagnostic across all callers, including the outer host.
+    [[nodiscard]] std::uint64_t solver_steps() const noexcept {
+        return m_solver_steps;
+    }
     struct WorkItems {
         std::uint64_t bodies = 0;
         std::uint64_t characters = 0;
@@ -79,6 +97,7 @@ public:
     // --- World Geometry ---
     // Streaming admits up to 8192 chunks, with at most one terrain body each.
     // Frozen capsules must leave this many body slots free after allocation.
+    static constexpr std::uint32_t kPhysicsCapacity = 10240;
     static constexpr std::uint32_t kTerrainBodyHeadroom = 8192;
     // False on invalid authoritative samples or body-pool refusal; callers may retry.
     bool add_chunk_collision(Chunk& chunk);
@@ -88,6 +107,15 @@ public:
                              std::span<const float> restored_heights = {});
     // Prepare replacement geometry before removing an existing legacy collider.
     bool refresh_chunk_collision(Chunk& chunk);
+    // Pure thread-safe helper to build a terrain collider shape from a prepared column.
+    static JPH::ShapeSettings::ShapeResult build_terrain_shape(const body::ViewColumn& column);
+    // Main-thread publication of a prebuilt terrain shape for a legacy chunk collider.
+    bool publish_chunk_collision(Chunk& chunk,
+                                 const JPH::RefConst<JPH::Shape>& shape,
+                                 bool replace_existing);
+    bool has_body_interface() const {
+        return m_body_interface != nullptr;
+    }
     // Const continuation diagnostic. Missing means this chunk has no terrain body.
     std::optional<JPH::BodyID> chunk_collision_body(ChunkID chunk_id) const;
     // Explicit-save capture only; refuses above the 8192-terrain-owner bound
@@ -126,7 +154,8 @@ public:
     static constexpr std::size_t kSimulationColliderBudget = 128;
     bool
     prepare_simulation_collisions(std::span<const Vec3> anchors,
-                                  std::uint64_t tick = std::numeric_limits<std::uint64_t>::max());
+                                  std::uint64_t tick = std::numeric_limits<std::uint64_t>::max(),
+                                  std::span<const Vec3> creatures = {});
     // Refresh edited geometry without retiring any previously admitted columns.
     // Refuse if the edit's complete ring does not fit the retained horizon.
     bool refresh_simulation_collisions(const Vec3& edit_anchor);
@@ -142,6 +171,46 @@ public:
     // Positions visited by preparation; retired avatar slots must contribute no visits.
     std::size_t simulation_collision_owner_visit_count() const;
     std::uint64_t simulation_collision_hash() const;
+
+    // --- Body collision view ---
+    // A bounded, immutable view of terrain columns, owner coverage and explicit
+    // solids for one tick. Nothing here steps, moves or consumes anything.
+    //
+    // prepare_collision_view reserves whole owner groups (at most 64 owners and
+    // 128 columns, in request order), samples the canonical grid provider and
+    // names the result with a lease. Global refusal (invalid or duplicate owner,
+    // 65 owners, a failed sample or shape, an unreservable terrain slot, a
+    // changed owner set within a prepared tick) publishes nothing, invalidates
+    // the old lease and spends no tick. A distant or straddling owner instead
+    // waits with its blocked ring edges while covered neighbours advance.
+    // Regional hosts publish through the private terrain slots; nonregional hosts
+    // sample the same grid directly and create no Jolt body.
+    // The same tick, edit revision and owner set returns the same lease.
+    body::PrepareOutcome prepare_collision_view(std::span<const body::OwnerRequest> owners,
+                                                std::span<const body::OwnerGroupSpan> groups,
+                                                std::uint64_t tick);
+    // True while the lease names the live view: no edit, failed preparation,
+    // reset, restore or newer generation has intervened.
+    bool collision_lease_valid(const body::CollisionLease& lease) const;
+    // Null for a stale lease. The view stays valid until the next preparation.
+    const body::PreparedCollisionView* collision_view(const body::CollisionLease& lease) const;
+    // The read-point freeze, called after the rigid step: copies the explicit
+    // solids' current motion into the view. A second call for the same
+    // generation changes nothing.
+    body::Refusal freeze_collision_view(const body::CollisionLease& lease);
+    // Explicit solids supplied by the game, keyed by (provider, generation,
+    // subshape) in ascending key order, never by registration order. Registering
+    // a key again replaces it. These are engine values, not Jolt bodies, so they
+    // add no allocator history and no save content.
+    bool register_collision_solid(const body::SolidDescriptor& solid);
+    bool move_collision_solid(const body::SolidKey& key,
+                              const glm::vec3& center,
+                              float yaw,
+                              const glm::vec3& velocity,
+                              float yaw_rate);
+    void remove_collision_solid(const body::SolidKey& key);
+    std::size_t collision_solid_count() const;
+    const body::ViewTotals& collision_view_totals() const;
 
     // ---  : dynamic rigid bodies (projectiles e.g. an arrow) ---
     // Spawns a small dynamic sphere with an initial velocity: it falls under the
@@ -219,6 +288,15 @@ public:
     glm::vec3 get_avatar_velocity(std::size_t index) const;
     bool is_avatar_grounded(std::size_t index) const;
 
+    // Persistent creatures use separate runtime handles. They never consume a
+    // network player slot or take part in the all-player step / owner snapshot.
+    std::size_t create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded);
+    void reset_creature_avatar(std::size_t handle,
+                               const Vec3& position,
+                               const Vec3& velocity,
+                               bool grounded);
+    void step_creature_avatar(std::size_t handle, glm::vec2 wish, float dt);
+
     // Internal, owner-thread continuation between ticks. The optional saved
     // continuation envelope retains these values without changing hash inputs.
     // Terrain must already have identical BodyIDs, shapes and settings in the destination, which
@@ -262,6 +340,14 @@ public:
     // Only the session, which validates owners first, constructs it.
     class OwnerContinuation {
     public:
+        bool capture_player_owner(const luminumbra::body::BodyContinuation& body,
+                                  World::PhysicsOwnerState& output) const;
+        bool restore_player_owner(const World::PhysicsOwnerState& state,
+                                  luminumbra::body::BodyContinuation& body) const;
+        bool capture_avatar_owner(const luminumbra::body::BodyContinuation& body,
+                                  World::PhysicsOwnerState& output) const;
+        bool restore_avatar_owner(const World::PhysicsOwnerState& state,
+                                  luminumbra::body::BodyContinuation& body) const;
         bool capture_player_owner(World::PhysicsOwnerState& output) const;
         bool restore_player_owner(const World::PhysicsOwnerState& state);
         bool capture_avatar_owner(std::size_t index, World::PhysicsOwnerState& output) const;
@@ -370,9 +456,13 @@ public:
 
 private:
     bool capture_player_owner(World::PhysicsOwnerState& output) const;
+    friend class PropIsland;
+    void startup_with_workers(unsigned workers);
+    [[nodiscard]] bool step_solver(float delta_time);
     bool prepare_simulation_collisions_impl(std::span<const Vec3> anchors,
                                             std::uint64_t tick,
-                                            bool retain_horizon);
+                                            bool retain_horizon,
+                                            std::span<const Vec3> creatures = {});
     bool add_chunk_collision_impl(Chunk& chunk,
                                   JPH::BodyID restored_id,
                                   std::span<const float> restored_heights,
@@ -384,6 +474,10 @@ private:
                               std::span<const World::PhysicsOwnerState> remaining_frozen = {});
     struct SimulationCollisions;
     std::unique_ptr<SimulationCollisions> m_simulation_collisions;
+    // Body collision view state; engine values only, never Jolt bodies.
+    struct BodyViewState;
+    std::unique_ptr<BodyViewState> m_body_view;
+    void invalidate_collision_view();
     bool can_admit_simulation_owner(const glm::vec3& position, bool replacing_player) const;
     std::uint32_t non_simulation_body_count() const;
 
@@ -392,6 +486,7 @@ private:
     void record_body_allocation(JPH::BodyID id);
     void record_body_release(JPH::BodyID id);
     WorkItems m_work_items{};
+    std::uint64_t m_solver_steps = 0;
     // Independent ownership, released only after all Jolt resources.
     std::unique_ptr<JoltRuntimeLease> m_runtime_lease;
     // Jolt core components
@@ -421,6 +516,14 @@ private:
         std::size_t previous = kNoAvatar;
         std::size_t next = kNoAvatar;
     };
+    const JPH::CharacterVirtual* avatar_character(std::size_t index) const;
+    void step_character(JPH::CharacterVirtual& character, glm::vec2 wish, bool grounded, float dt);
+    struct CreatureAvatar {
+        std::unique_ptr<JPH::CharacterVirtual> character;
+        bool grounded;
+    };
+    std::unordered_map<std::size_t, CreatureAvatar> m_creatureAvatars;
+    std::size_t m_nextCreatureHandle = kInvalidAvatar / 2;
     std::vector<AvatarState> m_avatars;
     // Min-heap, at most one entry per retired slot. Capacity is reserved before
     // publishing avatars so removal (including registry destruction) cannot allocate.
@@ -470,6 +573,7 @@ struct ControllerOwnerContinuation {
 // Explicit saves retain at most 8192 resident IDs; check counts before allocation.
 inline constexpr std::size_t kOwnerContinuationResidentChunks = 8192;
 struct OwnerContinuation {
+    [[nodiscard]] bool FitsPayloadBudget() const;
     std::uint32_t version = 2;
     std::vector<ChunkID> resident_chunks;
     std::optional<Systems::AmbientContinuation> ambient;

@@ -1,4 +1,5 @@
 #pragma once
+#include "FarOverlaySave.h"
 #include "SaveWorkCounts.h"
 
 #include "SaveTransaction.h"
@@ -26,11 +27,34 @@
 #include <unordered_set>
 #include <vector>
 
+namespace luminumbra::ai {
+struct CreatureSnapshot;
+}
+
 namespace Luminumbra::Ecs {
 struct EntityRegistrySnapshot;
 }
 
+namespace Luminumbra::Containers {
+struct ContainerSnapshot;
+}
+
+namespace Luminumbra::World {
+struct FarOverlayTile;
+}
+
 namespace Luminumbra::Persistence {
+struct SimulationPendingState;
+
+// Container identities share the regional persistent id space with ground objects, persistent
+// plants and creatures, so a regional world admits them the way it admits plant and creature
+// identities: each id must be below the ledger's next_persistent_id and unused by every other
+// shared identity. Returns the "Corrupt container authority:" refusal, or empty when admitted.
+std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& containers,
+                                        const world::ActiveRegionLedger& ledger,
+                                        const world::GroundObjectStore& ground,
+                                        const Ecs::EntityRegistrySnapshot& plants,
+                                        const luminumbra::ai::CreatureSnapshot& creatures);
 
 // Admission shared by legacy migration, regional resolution and terrain-less reads.
 // Active grids must be complete; dormant grids may retain bounded integer truth.
@@ -84,6 +108,13 @@ struct AuthorityRuntimeHashes {
     std::string ecology;
     std::string plant;
     std::string aether_state;
+    // Canonical container state bytes; empty when the world holds no containers, in which
+    // case the composite hash keeps its legacy bytes.
+    std::string containers;
+    // Canonical simulated trace field bytes; empty when no traces are stamped, keeping
+    // legacy composite hashes byte-identical.
+    std::string trace_fields;
+    std::string destruction{};
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.
@@ -131,12 +162,20 @@ struct AuthorityCaptureResult {
     std::optional<AuthorityHashCapture> capture;
 };
 
+// Settled region digests contain no global scheduling state. Only capture encodes
+// the cursor, so reusing the same owners cannot reuse a previous window.
+struct AuthorityRegionDigest {
+    world::RegionKey key;
+    std::uint64_t digest;
+};
+using AuthorityRegionDigests = std::vector<AuthorityRegionDigest>;
+
 // Owner-thread, settled inputs only. Refusal never returns a partially filled capture.
-// An absent regional projection selects the legacy streamed chunk slot.
+// Absent digests select the legacy streamed slot. An empty list is a regional world.
 [[nodiscard]] AuthorityCaptureResult
 CaptureAuthorityHashes(const WorldStreamingState& state,
                        std::optional<std::uint64_t> water_sim_cursor,
-                       const std::optional<std::string>& regional_projection = std::nullopt,
+                       const std::optional<AuthorityRegionDigests>& regional_digests = std::nullopt,
                        const std::string& entity_snapshot_json = {},
                        const AuthorityRuntimeHashes& runtime = {},
                        AuthorityCaptureParts parts = AuthorityCaptureParts::All,
@@ -201,6 +240,24 @@ private:
 // Obsolete disk formats are refused; migration is not supported.
 class WorldSaveService {
 public:
+    // Simulation edits and synchronous writers share this fence. A detached writer
+    // has no live inputs and only needs the disk fence, including in nested writers.
+    class LiveSaveOwnership {
+    public:
+        LiveSaveOwnership();
+
+    private:
+        std::unique_lock<std::recursive_mutex> m_live;
+    };
+
+    class DetachedWriterScope {
+    public:
+        DetachedWriterScope();
+        ~DetachedWriterScope();
+        DetachedWriterScope(const DetachedWriterScope&) = delete;
+        DetachedWriterScope& operator=(const DetachedWriterScope&) = delete;
+    };
+
     // Compose multiple persistence operations under the same process ownership.
     // Acquire only after quiescing jobs: a job may itself need a persistence writer.
     // Recursive acquisition lets the ordinary writers retain their own guards.
@@ -211,11 +268,14 @@ public:
 
     private:
         std::unique_lock<std::recursive_mutex> m_lock;
+        std::optional<LiveSaveOwnership> m_live;
     };
 
     // LMR payload wire version; metadata envelopes have their own version boundary.
     static constexpr std::uint16_t kContainerVersion = 2;
     static constexpr std::uint16_t kIndexedMetadataVersion = 3;
+    // Revision 0 (absent) predates the portable simplex noise arithmetic.
+    static constexpr std::uint32_t kTerrainGenerationRevision = 1;
     struct SaveFormat {
         bool indexed = false;
         bool requires_index = false;
@@ -235,6 +295,11 @@ public:
         "This world predates the v0.3.0 format and cannot be opened. Create a new world; migration "
         "is not supported.";
 
+    static constexpr const char* kObsoleteTerrainMessage =
+        "This world predates the current terrain generation and cannot be opened. Create a new "
+        "world; "
+        "migration is not supported.";
+
     // Location used only to recognize and refuse obsolete snapshots.
     static std::filesystem::path world_state_path(const std::filesystem::path& save_dir);
 
@@ -244,19 +309,23 @@ public:
     region_file_path(const std::filesystem::path& save_dir, int rx, int rz);
     static std::filesystem::path world_manifest_path(const std::filesystem::path& save_dir);
 
-    //  plant entity snapshot persisted as a SIBLING to the chunk container
-    // (region/plant-entities.json). Generic over the engine's EntityRegistrySnapshot; the plant
-    // projection lives in foliage/PlantPersistence.h. An EMPTY snapshot writes NO file (and removes
-    // a stale one) so a no-plant save is byte-identical. The chunk LMR1 path is UNTOUCHED.
-    // Persistent identities use a versioned plant-identities.json bound to the legacy payload
-    // bytes.
+    // Mandatory indexed v2 member. The retired sidecar path is recognized only
+    // for refusal and interrupted-transaction recovery.
+    static constexpr const char* kPlantPath = "chunks/region/plant-entities.json";
+    static constexpr const char* kRetiredPlantPath = "chunks/region/plant-identities.json";
+    static bool validate_plant_commit(const std::filesystem::path& save_dir,
+                                      std::uint64_t minimum_id,
+                                      std::vector<std::string>* errors);
+    static bool read_plant_cursor(const std::filesystem::path& save_dir,
+                                  std::uint64_t& next_id,
+                                  std::vector<std::string>* errors);
     static std::filesystem::path plant_entities_path(const std::filesystem::path& save_dir);
     static std::filesystem::path plant_identities_path(const std::filesystem::path& save_dir);
     static bool save_plant_entities(const Luminumbra::Ecs::EntityRegistrySnapshot& snapshot,
                                     const std::filesystem::path& save_dir,
                                     std::vector<std::string>* errors = nullptr);
     // Own the admitted encoding so a compound save serializes plants once,
-    // before any payload writes. Empty snapshots retain stale-file retirement.
+    // before any payload writes. Empty rosters retain the allocator.
     class PreparedPlantWrite {
     public:
         PreparedPlantWrite() = default;
@@ -270,11 +339,9 @@ public:
     private:
         // Bounded by SavedInputLimits::kPlantFileBytes during preparation.
         std::string m_bytes;
-        std::string m_identity_bytes;
         bool m_prepared = false;
-        bool m_empty = true;
     };
-    // A missing file is a clean miss: out is emptied, returns true.
+    // Only a genuinely absent save is a clean miss.
     static bool load_plant_entities(Luminumbra::Ecs::EntityRegistrySnapshot& out,
                                     const std::filesystem::path& save_dir,
                                     std::vector<std::string>* errors = nullptr,
@@ -410,6 +477,7 @@ public:
     // Shared read-only clock validation for catalog, explicit snapshots and writers.
     // Missing metadata is a legacy snapshot with a pinned legacy clock and zero water cursor.
     // A present cursor must be an unsigned integer representable by size_t.
+    // legacy_ambient_tick receives the optional regions-off ambient tick (0 when absent).
     static bool read_clock_metadata(const std::filesystem::path& save_dir,
                                     world::WorldClock& clock,
                                     bool& requires_active_regions,
@@ -417,7 +485,8 @@ public:
                                     std::optional<Vec3>* ambient_anchor = nullptr,
                                     std::optional<world::WorldCalendar>* render_calendar = nullptr,
                                     std::size_t* water_sim_cursor = nullptr,
-                                    const std::stop_token& stop = {});
+                                    const std::stop_token& stop = {},
+                                    std::uint64_t* legacy_ambient_tick = nullptr);
 
     // --- Raw LMR1 record access (far-LOD tiles, ) ---
     // Non-chunk payloads (lod_level 1/2 far tier records) share the chunk
@@ -456,7 +525,9 @@ public:
                                                  std::vector<std::string>* errors = nullptr,
                                                  const SnapshotIndex* admitted_index = nullptr);
     // All limits are required and nonzero. Container bytes include controls and derived
-    // records; decoded bytes include validation outside the requested window.
+    // records. Decoded bytes and headers bound validation of every container
+    // record. The records allowance covers edited, water-owned and derived
+    // records. Regenerable LOD-0 records only spend parser and byte budgets.
     struct AuthorityReadLimits {
         std::uint64_t members = 0;
         std::uint64_t records = 0;
@@ -493,6 +564,7 @@ public:
         // Owns admitted parser/output storage through the last result alias.
         // Declared first so containers are destroyed before their charge.
         std::shared_ptr<const void> storage;
+        std::shared_ptr<const std::vector<World::FarOverlayTile>> overlays;
         AuthorityMembership membership = AuthorityMembership::Unavailable;
         std::uint64_t generation = 0;
         std::uint64_t source_identity = 0;
@@ -673,9 +745,14 @@ public:
     static bool remove_file_and_staging(const std::filesystem::path& destination,
                                         std::vector<std::string>* errors = nullptr);
 
-    // Const diagnostic: number of operations waiting for process save ownership
-    // or indexed snapshot publication. Includes all destinations; does not inspect or mutate the
-    // disk.
+    // Count explicit drains alongside waits for save ownership and indexed publication.
+    class WriterWait {
+    public:
+        WriterWait();
+        ~WriterWait();
+        WriterWait(const WriterWait&) = delete;
+        WriterWait& operator=(const WriterWait&) = delete;
+    };
     static std::size_t waiting_save_writers();
 
     // Called after ledger staging and ownership are flushed, before replacement. Returning
@@ -714,6 +791,14 @@ public:
                                       detail::NamespaceFlushObservation* observation = nullptr,
                                       std::array<std::uint64_t, 8>* version = nullptr,
                                       const std::string* expected_bytes = nullptr);
+    // Recovery discards a torn multi-record append by truncating the owned journal to its
+    // valid prefix. The bound object must still have expected_size bytes, keep must be a
+    // nonzero offset inside them, and the shortened file is flushed before success.
+    static bool truncate_journal_tail(const std::filesystem::path& path,
+                                      const ArtifactIdentity& expected,
+                                      std::uint64_t expected_size,
+                                      std::uint64_t keep,
+                                      std::vector<std::string>* errors);
     // Recovery operations require the recorded object, including at the destructive operation.
     // A file with more than max_links names is reported as neither identified nor missing.
     // Optional stable volume metadata comes from that same inspected handle; zero is unknown.
@@ -841,6 +926,7 @@ public:
     // Thread-local per-save facts. While live for a directory, validate_save / has_world_save /
     // has_chunk_snapshot reuse the first load_world result instead of decoding the world again, and
     // post-commit actions (dirty-flag clearing) are deferred until the owning transaction commits.
+    class PreparedWorldWrite;
     class SaveFactsScope {
     public:
         explicit SaveFactsScope(const std::filesystem::path& save_dir);
@@ -850,6 +936,9 @@ public:
         static SaveFactsScope* active_for(const std::filesystem::path& save_dir);
         // First call decodes the world once; later calls return the cached verdict.
         bool validate(std::vector<std::string>* errors);
+        const FarEditInventory& far_edits() const {
+            return m_far_edits;
+        }
         void defer_until_commit(std::function<void()> action);
         // Runs and clears the deferred actions (after a successful commit).
         void run_deferred();
@@ -869,6 +958,9 @@ public:
 
     private:
         std::filesystem::path m_save_dir;
+        friend class WorldSaveService;
+        friend class PreparedWorldWrite;
+        FarEditInventory m_far_edits;
         SaveFactsScope* m_previous = nullptr;
         bool m_validated = false;
         bool m_validated_ok = false;
@@ -903,8 +995,7 @@ public:
                                      std::vector<std::string>* errors = nullptr);
     static bool prepare_plant_entities(const Ecs::EntityRegistrySnapshot& snapshot,
                                        std::string& bytes,
-                                       std::vector<std::string>* errors = nullptr,
-                                       std::string* identity_bytes = nullptr);
+                                       std::vector<std::string>* errors = nullptr);
 
     // Serializes the full streaming state into the save directory, creating
     // intermediate directories as needed. Returns false (with diagnostics in
@@ -925,7 +1016,9 @@ public:
                     const std::unordered_set<ChunkID>* retain_chunks = nullptr,
                     std::vector<IVec3>* authoritative_inventory = nullptr,
                     std::size_t* decoded_chunk_count = nullptr,
-                    bool regional_water = false) const;
+                    bool regional_water = false,
+                    luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                    SimulationPendingState* pending = nullptr) const;
 
     // Deterministic hash of the streaming state, reusing the persistence hash
     // machinery (fnv1a_64 over the canonical snapshot bytes). Format
@@ -950,6 +1043,11 @@ public:
                                            bool acknowledge_dirty = true) const;
 
 private:
+    friend class SaveTransaction;
+    static bool initialize_plant_member(SaveTransaction& transaction,
+                                        const std::filesystem::path& save_dir,
+                                        std::vector<std::string>* errors,
+                                        CreatedWorldArtifacts* artifacts);
     bool load_world_impl(WorldStreamingState& state,
                          const std::filesystem::path& save_dir,
                          std::vector<std::string>& errors,
@@ -959,7 +1057,10 @@ private:
                          std::vector<IVec3>* authoritative_inventory,
                          std::size_t* decoded_chunk_count,
                          bool catalog_only,
-                         bool* payloads_verified = nullptr) const;
+                         bool* payloads_verified = nullptr,
+                         luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                         SimulationPendingState* pending = nullptr,
+                         FarEditInventory* far_edits = nullptr) const;
 };
 
 } // namespace Luminumbra::Persistence

@@ -11,12 +11,15 @@
 
 #include "WorldDressing.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "rendering/LandmarkVolumes.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
 
@@ -116,8 +119,8 @@ std::uint64_t HashTrees(const WorldDressingResult& r) {
     return f.h;
 }
 
-// Synthetic world: gently rolling terrain well above water, all-air SDF (no
-// roofed-cave rejects), lush vegetation, one biome. Pure functions of (x, z),
+// Synthetic world: gently rolling terrain well above water, open sky,
+// lush vegetation, one biome. Pure functions of (x, z),
 // so re-running the computation exercises only its own RNG/iteration order.
 WorldDressingCallbacks SyntheticCallbacks(float terrain_base = 10.0f) {
     WorldDressingCallbacks cbs;
@@ -127,9 +130,9 @@ WorldDressingCallbacks SyntheticCallbacks(float terrain_base = 10.0f) {
     cbs.water_level = [](float, float) {
         return 0.0f;
     };
-    cbs.density_at = [](float, float, float) {
-        return 1.0f;
-    }; // air everywhere
+    cbs.density_at = [height = cbs.terrain_height](float x, float y, float z) {
+        return y - height(x, z);
+    };
     cbs.vegetation_density = [](float, float) {
         return 0.6f;
     };
@@ -160,6 +163,109 @@ WorldDressingParams SyntheticParams() {
 TEST(WorldDressing, EmptyPlacementHashUsesStandardBasis) {
     const WorldDressingResult empty;
     EXPECT_EQ(HashPlacements(empty), Luminumbra::Core::kFnv1a64StandardBasis);
+}
+
+TEST(WorldDressing, VoxelSupportPreservesSettlingAndRejectsAnOpenShaft) {
+    auto callbacks = SyntheticCallbacks();
+    callbacks.terrain_height = [](float, float) {
+        return 10.0f;
+    };
+    // Only lattice nodes are authoritative. Off-grid density queries see air.
+    callbacks.density_at = [](float x, float y, float z) {
+        return x == std::floor(x) && z == std::floor(z) ? y - 9.25f : 1.0f;
+    };
+    const auto supported = ComputeWorldDressing(SyntheticParams(), callbacks);
+    ASSERT_FALSE(supported.trees.empty());
+    ASSERT_FALSE(supported.rocks.empty());
+    ASSERT_FALSE(supported.bushes.empty());
+    for (const auto& tree : supported.trees) {
+        ASSERT_FLOAT_EQ(tree.position.y, 9.25f);
+    }
+    for (const auto& rock : supported.rocks) {
+        ASSERT_FLOAT_EQ(rock.position.y + 0.35f * rock.scale.x, 9.25f);
+    }
+    for (const auto& bush : supported.bushes) {
+        ASSERT_FLOAT_EQ(bush.position.y + 0.12f * bush.scale.x, 9.25f);
+    }
+    callbacks.density_at = [](float, float, float) {
+        return 1.0f;
+    };
+    const auto open = ComputeWorldDressing(SyntheticParams(), callbacks);
+    EXPECT_TRUE(open.trees.empty());
+    EXPECT_TRUE(open.rocks.empty());
+    EXPECT_TRUE(open.bushes.empty());
+}
+
+TEST(WorldDressing, LocalSupportFilterPreservesTheHorizonScatterStream) {
+    auto callbacks = SyntheticCallbacks();
+    callbacks.terrain_height = [](float, float) {
+        return 10.0f;
+    };
+    callbacks.density_at = [](float x, float y, float z) {
+        return y - (9.5f + 0.0001f * x - 0.0002f * z);
+    };
+    auto params = SyntheticParams();
+    const auto all = ComputeWorldDressing(params, callbacks);
+    params.prop_radius_m = 48;
+    callbacks.structure_in_cell = [](int x, int) {
+        return x < 100;
+    };
+    const auto local = ComputeWorldDressing(params, callbacks);
+    const auto check = [&](const auto& full, const auto& filtered) {
+        std::size_t expected = 0;
+        for (const auto& p : full) {
+            const auto dx = p.position.x - params.anchor_x;
+            const auto dz = p.position.z - params.anchor_z;
+            if (p.position.x < 100 || dx * dx + dz * dz > 48 * 48)
+                continue;
+            ASSERT_LT(expected, filtered.size());
+            EXPECT_EQ(filtered[expected].position, p.position);
+            EXPECT_EQ(filtered[expected].rotation, p.rotation);
+            ++expected;
+        }
+        EXPECT_EQ(filtered.size(), expected);
+    };
+    check(all.trees, local.trees);
+    check(all.rocks, local.rocks);
+    check(all.bushes, local.bushes);
+    ASSERT_FALSE(local.trees.empty());
+    for (const auto& t : local.trees)
+        EXPECT_NEAR(callbacks.density_at(t.position.x, t.position.y, t.position.z), 0, 0.00001f);
+}
+
+// The spawn search does not know about trees. Without the clearing a crown can
+// fill the first view. Every other placement must stay where it was.
+TEST(WorldDressing, NoTreeStandsInTheSpawnClearing) {
+    const auto callbacks = SyntheticCallbacks();
+    std::size_t removed = 0;
+    for (int i = 0; i < 16; ++i) {
+        auto params = SyntheticParams();
+        params.anchor_x = 8.0f + 16.0f * static_cast<float>(i);
+        const auto cleared = ComputeWorldDressing(params, callbacks);
+        params.spawn_clear_radius_m = 0.0f;
+        const auto all = ComputeWorldDressing(params, callbacks);
+
+        std::size_t next = 0;
+        for (const auto& tree : all.trees) {
+            if (std::hypot(tree.position.x - params.anchor_x, tree.position.z - params.anchor_z) <
+                16.0f) {
+                ++removed;
+                continue;
+            }
+            ASSERT_LT(next, cleared.trees.size());
+            EXPECT_EQ(cleared.trees[next].position, tree.position);
+            EXPECT_EQ(cleared.trees[next].rotation, tree.rotation);
+            ++next;
+        }
+        EXPECT_EQ(cleared.trees.size(), next);
+
+        auto cleared_others = cleared;
+        auto all_others = all;
+        cleared_others.trees.clear();
+        all_others.trees.clear();
+        EXPECT_EQ(HashPlacements(cleared_others), HashPlacements(all_others));
+    }
+    EXPECT_GT(removed, 0u);
 }
 
 // Same params + same callbacks twice -> byte-identical placement stream (hash
@@ -274,4 +380,35 @@ TEST(WorldDressing, ScatterStreamSharedAcrossLayers) {
     ASSERT_GT(a.bushes.size(), 0u);
     ASSERT_GT(b.bushes.size(), 0u);
     EXPECT_NE(HashBushes(a), HashBushes(b)); // bushes continue the stream after rocks
+}
+
+TEST(WorldDressing, LandmarkProtectionFiltersFinalScaleWithoutMovingOtherLayers) {
+    auto params = SyntheticParams();
+    params.tree_height_m = 8;
+    params.rock_tops.assign(3, 1);
+    params.bush_tops.assign(5, 1);
+    const auto callbacks = SyntheticCallbacks();
+    const auto original = ComputeWorldDressing(params, callbacks);
+    auto expected = original;
+    const auto inside = [](glm::vec3 p) {
+        return std::hypot(p.x - 100, p.z + 40) <= 600;
+    };
+    std::erase_if(expected.trees,
+                  [&](const auto& t) { return inside(t.position) && 8 * t.eff_scale > 2; });
+    std::erase_if(expected.rocks, [&](const auto& r) {
+        return inside(r.position) && r.scale.y - 0.35f * r.scale.x > 2;
+    });
+    std::erase_if(expected.bushes, [&](const auto& b) {
+        return inside(b.position) && b.scale.y - 0.12f * b.scale.x > 2;
+    });
+    ASSERT_LT(expected.trees.size(), original.trees.size());
+    ASSERT_LT(expected.rocks.size(), original.rocks.size());
+    ASSERT_LT(expected.bushes.size(), original.bushes.size());
+    ASSERT_FALSE(expected.trees.empty());
+    auto rules = std::make_shared<Luminumbra::Rendering::LandmarkVolumes>();
+    rules->protect_radius({100, -40}, 600, 2);
+    params.landmarks = rules;
+    EXPECT_EQ(HashPlacements(ComputeWorldDressing(params, callbacks)), HashPlacements(expected));
+    params.landmarks.reset();
+    EXPECT_EQ(HashPlacements(ComputeWorldDressing(params, callbacks)), HashPlacements(original));
 }

@@ -105,7 +105,7 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertIn("uint packedXY = u_farVertexWords[word];", fragment)
         self.assertIn("uint packedZ = u_farVertexWords[word + 1u];", fragment)
         self.assertIn("vec3(packedXY & 65535u, packedXY >> 16u, packedZ & 65535u)", fragment)
-        backend = source("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp")
+        backend = source("src/luminumbra_client/rendering/rhi/gl/FarUpload.cpp")
         self.assertIn("0, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
         self.assertIn("1, 2, GL_BYTE, GL_TRUE", backend)
         self.assertIn("location, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
@@ -135,8 +135,10 @@ class TerrainShaderContract(unittest.TestCase):
         kernel = source("src/luminumbra_client/rendering/NearTerrainRefinement.cpp")
         self.assertIn("if (vertex.material_id > 255u) { return false; }", kernel)
         foliage = source("src/luminumbra_client/rendering/FoliageGroundMesh.h")
-        self.assertIn("const u32 material = (a.material_id & 0x80000000u) != 0u ? "
-                      "a.material_id & 255u : a.material_id;", foliage)
+        self.assertIn("return (v.material_id & 0x80000000u) != 0u ? "
+                      "v.material_id & 255u : v.material_id;", foliage)
+        self.assertIn("const u32 material = (c.material_id & 0x80000000u) != 0u ? "
+                      "flat_id(c) : flat_id(a);", foliage)
         self.assertIn("if (material < 1 || material > 5 ||", foliage)
         encoding = re.search(r"return material >= (\d+)u && material <= (\d+)u \? "
                              r"numerator << \((\d+)u \+ (\d+)u \* \(material - (\d+)u\)\) : 0u;",
@@ -267,12 +269,17 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertNotIn("gl_DrawID", terrain_vertex + self.shader)
         renderer = source("src/luminumbra_client/rendering/FarWorldRenderer.cpp")
         self.assertIn("const std::array<double, 3>& camera", renderer)
-        self.assertIn("candidate.relative_origin[i] = static_cast<float>(origin[i] - camera[i]);",
+        self.assertIn("const auto draw_camera = FarDrawCamera(camera);", renderer)
+        self.assertIn("camera_ = FarDrawCamera(camera);", renderer)
+        self.assertIn("candidate.relative_origin[i] = static_cast<float>(origin[i] - draw_camera[i]);",
                       renderer)
         uniforms = source("src/luminumbra_client/rendering/passes/FarWorldPassUniforms.cpp")
-        self.assertIn('relative_ = glGetUniformLocation(program_, "u_farRelativeOrigin");', uniforms)
-        self.assertIn("glProgramUniform3fv(program_, relative_, 1, command.relative_origin.data());",
-                      uniforms)
+        self.assertIn("parameters_.Prepare(command)", uniforms)
+        self.assertIn("generation_ != shader_->ProgramGeneration()", uniforms)
+        adapter = source("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp")
+        self.assertIn('relative_ = glGetUniformLocation(program, "u_farRelativeOrigin");', adapter)
+        self.assertIn("glProgramUniform3fv(program, relative_, 1, command.relative_origin.data());",
+                      adapter)
         self.assertIn("mat4 viewModel = view * model;", source("res/shaders/skinned_mesh.vert"))
         pass_source = source("src/luminumbra_client/rendering/passes/GBufferPass.cpp")
         for view in ("view", "static_view", "skinned_view"):

@@ -6,26 +6,30 @@ The host ledger implements the persistent-active scheduling foundation in
 v0.3.0. Explicitly disabling it retains the legacy simulation periods and hash
 behavior. Budgets remain unlimited in shipped configuration. Landed consumers
 include ground objects, regional fields/weather/scent/energy and regional
-foliage/water; consumer-specific activation and qualification remain separate
-from the ledger switch.
+foliage/water; the active-region gate selects fixed-tick water and scheduling based on
+simulation ownership.
 
 Indexed authority durability and rehydration are implemented, with native qualification pending.
 Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
 and regional foliage/water continuation (issue #242) are implemented for v0.3.2
-(in preparation), with native qualification pending. Regional continuation performance/default enablement is planned for v0.4.0
-as [issue #320](https://github.com/d-addison/luminumbra/issues/320). These consumers
-retain their individual activation gates. The dedicated server autosaves
+(in preparation), with native qualification pending.
+In v0.3.3, active regions select idle eviction independent of streamed
+chunks and fixed-tick regional water by default, with profiling deferred to
+v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).
+Disabling active regions also disables regional water. The dedicated server autosaves
 every five minutes; this does not qualify those continuation consumers.
 
-## Planned shared simulation identity
+## Shared simulation identity
 
-PLANNED for v0.3.3 (in preparation), issue #629: the ledger will own one shared allocator for plants, creatures, ground objects and other authoritative participants even when `sim.active_regions` is disabled; no shipping behavior changes in this contract-only preparation.
-PLANNED IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted; allocation/reservation stays O(1) and extinction never resets the cursor.
-PLANNED: a mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants, replaces the v1 payload and sidecar entirely, and refuses pre-v2 saves rather than converting them; a truly absent world bootstraps normally.
-PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
-PLANNED creature IDs remain stable only within the current session until issue #137 adds creature persistence; reopening creates new wildlife incarnations with new IDs from the restored cursor.
-The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness; the earlier region-gated identity/hash plan is superseded only at activation in both region modes.
-PLANNED activation changes seeds, ordering, hashes and session persistence together with a then-current authority revision increment; this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity.
+The ledger owns a shared allocator for plants, creatures and ground objects under issue #629. Plants use it even when `sim.active_regions` is disabled.
+IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted. Allocation and reservation take O(1) work and extinction never resets the cursor.
+A mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants and replaces the v1 payload and sidecar. Pre-v2 saves are refused while an absent world bootstraps normally.
+The envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
+For issue #137, authority revision 16 persists admitted kinematic creatures
+and their references across reloads. Runtime-only spawns still receive new
+incarnations. See [Creature entities](creature-entities.md) for the supported roster.
+The plant field inventory in [the distant-world guide](distant-world.md) defines the codec and hash inputs. The same inventory applies in both region modes.
+Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19. Replay admission checks the resulting configuration identity before advancement.
 
 ## Activation and ordering
 
@@ -77,10 +81,17 @@ due, frozen never is. All stamps use WorldClock, with no load-time restart.
 Repeated/backward scheduler ticks refuse. Frozen scheduling metadata can change;
 its simulation cursor, last-ticked stamp and frozen content digest do not advance.
 
-Idle retention probes ownership only for otherwise evictable records. On the first
-ownership probe of a tick, the host builds one set of pending work keys and all
-resident chunk region keys, including pristine and `Loading` chunks. These residents protect scheduling
-history even when they contribute no frozen content. Consumed work stops owning
+The session synchronizes the populated flag with admitted creature owners
+before scheduling, after movement and births, and at save/load boundaries.
+Creatures sharing a region hold it until the final departure. Releasing the
+flag leaves every other eviction condition in force, including ambient pages
+and completed work. Live runtime-only creatures also protect their current
+region through the ownership probe.
+
+Idle retention probes ownership only for otherwise evictable records. On the first ownership probe that needs it each tick,
+the host collects region keys for pending work, plants and live creatures.
+Edits protect scheduling history through the ledger even after a chunk is parked,
+while pristine or `Loading` chunks alone cannot retain it. Consumed work stops owning
 records on the next tick.
 
 Invalid host input never throws out of the session. Non-finite or out-of-range
@@ -94,8 +105,9 @@ it is non-zero, so valid input keeps its digest.
 A scheduler exception, or an edit/pin that cannot be recorded because the ledger is full, is a
 fail-stop fault: the failed schedule never mutates the ledger, the simulation clock is rewound to
 the faulting tick (whose systems ran), pending region work is dropped, the validation ceiling is raised
-to that tick, and every later tick returns zero. The server saves and exits with status 3, the
-client saves and quits, and replay recording aborts without a schedule trace. A faulted session can
+to that tick, and every later tick returns zero. The server saves and exits with status 3, even when
+the fault comes after its last tick, or with status 1 when only that save failed, the client saves
+and quits, and replay recording aborts without a schedule trace. A faulted session can
 be saved and the save loads cleanly. A failed `load_active_regions` clears the world and restores the
 previous ambient anchor.
 
@@ -120,11 +132,12 @@ snapshot: with active regions enabled, the first save with dirty chunks writes a
 resident chunks, including clean chunks in other regions. The disabled path keeps
 the legacy existing-save query: a plant-only save makes later saves incremental.
 Indexed saves use one compound transaction across chunk, plant, energy, ledger and metadata writers, including flag-off sessions writing an already indexed destination.
-Ordinary unindexed flag-off saves retain their existing bytes and partial-progress failure behavior.
+Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior.
 
 Indexed metadata uses `container_version: 3` and `snapshotFormat: 1`; every indexed save includes a `luminumbra.persistence.world_manifest.v2` manifest, even without chunks or metadata.
 Either envelope witness requires the snapshot index; malformed, unreadable, oversized or future control files refuse admission.
-Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
+Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 24](@ref simulation-authority-compatibility).
+With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
 
@@ -350,19 +363,20 @@ f2895388cd14fda8591ed571f87c0ffe026db15d. The fixture is a default-off seed-1337
 session after seven ticks, with one adopted idle chunk at (0,0,0), height samples
 8, 8.5 and 9, and a dirty voxel flag. The test compares its composed world hash
 against an independently assembled session in the same build, without the disabled
-region calls or the save operation under test. The metadata byte-layout oracle remains
-`DefaultOffKeepsLegacyMetadataBytesAndTickZeroLoad`; creation timestamps are
-observations rather than pinned fixture inputs. Missing or changed fixture bytes
+region calls or the save operation under test. The metadata byte-layout oracle is
+`ExplicitlyDisabledKeepsLegacyMetadataBytesAndTickZeroLoad`. Creation timestamps
+come from the session under test. Missing or changed fixture bytes
 fail the exact-byte test; these fixtures are never installed as runtime data.
-The unchanged LMR1/manifest validators supply their corruption and future-version
-refusals.
+Each indexed manifest includes the terrain generation revision and the authority rules revision, and uses the v2 manifest schema.
+The historical files remain unchanged and each fixture stores its new plant, manifest and index bytes in the `v2/` subdirectory.
+See [world format compatibility](engine-guide.md).
 
 `test/fixtures/active-regions/devel-off-plant-edit/` is a second exact-byte
 oracle captured from the same origin/devel commit in this worktree. A seed-1337
 session first saves only a plant roster, then retains idle chunks at (0,0,0)
 and (32,0,0), dirties only the former, and saves again without advancing a tick.
 `DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks
-every output file against the fixture: plant roster, `r.0.0.lmr`, and manifest,
+the plant roster, `r.0.0.lmr`, manifest and snapshot index against the fixture,
 with no `r.1.0.lmr`. Independent expected sessions contain the plant roster and
 respectively two live chunks or just the dirty saved chunk, without executing the
 save/load sequence under test. Their hashes are computed in the same build.
@@ -481,12 +495,12 @@ Snapshot publication follows complete record validation, preserves serialized in
 A terminal Hello refusal prevents later inputs, checkpoints, replay output and simulation ticks while draining received frames under the existing receive budgets.
 A connected peer with no Hello yet or a transient send refusal can retry, and a successfully sent Hello is not transmitted twice.
 
-The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope.
+Authority rules revision 24 (20 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.
 Both world load entries restore that cursor, including empty and below-budget worlds whose later continuation can depend on its unnormalized value.
 
 ## Regional continuation compatibility
 
 The [regional continuation implementation](regional-water-continuation.md) retains bounded foliage pages, persistent plant identities, due growth, capped resume acknowledgement and conserving irrigation seam transfers.
-Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select.
+Enabled active regions select fixed-tick regional water in clients, servers and replays.
 The current transaction planner validates immutable inputs, funds preparation and seam reservations, and publishes only completed work without elapsed-time catch-up on restore.
-This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts.
+Revision 24 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.

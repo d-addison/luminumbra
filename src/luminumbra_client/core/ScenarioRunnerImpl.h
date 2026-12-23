@@ -54,6 +54,7 @@ public:
 private:
     struct RuntimeWorldSweepBackend;
     bool driveTemporalAudit();
+    void runPerfLeverTiming();
     Rendering::CaptureManifestInput scenarioCaptureManifest() const;
     bool refuseScenarioCapture(std::string_view reason);
     bool scenarioCaptureReady(int width, int height);
@@ -72,6 +73,7 @@ private:
         }
         return written;
     }
+    bool readScenarioPixels(int width, int height, std::vector<unsigned char>& pixels);
     bool writeScenarioPixels(const std::filesystem::path& path,
                              int width,
                              int height,
@@ -86,6 +88,7 @@ private:
     // whether its scenario guard fired (the original else-if chain semantics:
     // the dispatcher stops at the first branch that fires).
     bool drivePersistenceRoundtrip();
+    bool driveStormReload();
     bool driveLodGround();
     bool driveWaterVisual();
     bool driveMaterialVisual();
@@ -258,6 +261,7 @@ private:
     std::array<bool, 4> lod_seam_screenshots_written{false, false, false, false};
     std::vector<LodGroundVisualCapture> lod_seam_visual_captures;
     bool persistence_phase_attempted = false;
+    bool storm_reload_phase_attempted = false;
     std::vector<PlayerViewStation> player_view_stations;
     std::vector<bool> player_view_captures_written;
     std::vector<PlayerViewStationCapture> player_view_station_captures;
@@ -319,6 +323,7 @@ private:
     Luminumbra::EntityID wildlife_arrow_entity{entt::null};
     SkinnedMeshVisualCapture skinned_mesh_capture_a;
     std::vector<unsigned char> skinned_mesh_pixels_a;
+    SkyPixelMask skinned_mesh_mask_a;
     // creature_slice_smoke: data-driven creature game slice. The
     // stimulus appears at 55% progress; captures at 45% and 85%.
     CreatureSliceScene creature_slice_scene;

@@ -1,4 +1,5 @@
 #include "ReplicationAdmission.h"
+#include "ai/DistantPolicy.h"
 
 #include <algorithm>
 #include <iterator>
@@ -43,6 +44,19 @@ ReplicationAdmissionAction ReplicationAdmissionState::Begin(std::uint64_t now) {
                                                     : ReplicationAdmissionAction::SendHello;
 }
 
+void ReplicationAdmissionState::EnableBody(const BodyWireIdentity& identity) {
+    if (m_phase != ReplicationAdmissionPhase::Idle)
+        return;
+    const auto problem = BodyIdentityProblem(identity);
+    if (!problem.empty()) {
+        // Never fall back to the legacy handshake once body negotiation was requested.
+        Fail("invalid local body identity: " + problem);
+        return;
+    }
+    m_body = true;
+    m_body_local = identity;
+}
+
 void ReplicationAdmissionState::Fail(const std::string& reason) {
     if (failed())
         return;
@@ -66,11 +80,36 @@ void ReplicationAdmissionState::OnAckSendResult(bool sent) {
         return;
     if (!sent)
         Fail("admission ack send failed");
+    else if (m_phase == ReplicationAdmissionPhase::SendingAck)
+        m_phase = m_body ? ReplicationAdmissionPhase::AwaitBodyHello
+                         : ReplicationAdmissionPhase::Admitted;
+}
+
+void ReplicationAdmissionState::OnBodyHelloSendResult(bool sent) {
+    if (m_phase != ReplicationAdmissionPhase::SendBodyHello)
+        return;
+    if (!sent)
+        Fail("body Hello send failed");
+    else
+        m_phase = ReplicationAdmissionPhase::AwaitBodyReply;
+}
+
+void ReplicationAdmissionState::OnBodyReplySendResult(bool sent) {
+    if (m_phase != ReplicationAdmissionPhase::SendingBodyReply)
+        return;
+    if (!sent)
+        Fail("body reply send failed");
     else
         m_phase = ReplicationAdmissionPhase::Admitted;
 }
 
 void ReplicationAdmissionState::CheckDeadline(std::uint64_t now) {
+    if ((m_phase == ReplicationAdmissionPhase::AwaitBodyHello ||
+         m_phase == ReplicationAdmissionPhase::AwaitBodyReply) &&
+        now >= m_started && now - m_started >= kAdmissionTimeoutTicks) {
+        Fail("body handshake timeout");
+        return;
+    }
     if ((m_phase == ReplicationAdmissionPhase::AwaitHello ||
          m_phase == ReplicationAdmissionPhase::AwaitAck ||
          m_phase == ReplicationAdmissionPhase::SendingAck) &&
@@ -83,12 +122,19 @@ void ReplicationAdmissionState::CheckDeadline(std::uint64_t now) {
 ReplicationAdmissionAction
 ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, FrameDelivery delivery) {
     if (failed() || m_phase == ReplicationAdmissionPhase::Idle ||
-        m_phase == ReplicationAdmissionPhase::SendHello)
+        m_phase == ReplicationAdmissionPhase::SendHello ||
+        m_phase == ReplicationAdmissionPhase::SendBodyHello ||
+        m_phase == ReplicationAdmissionPhase::SendingBodyReply)
         return ReplicationAdmissionAction::Discard;
     std::uint32_t length = 0;
     if (!PayloadLength(frame, length)) {
         Fail("malformed admission frame length");
         return ReplicationAdmissionAction::Discard;
+    }
+    // Body tags are fresh: they are routed by tag alone, never by the legacy length rule.
+    // A session that did not negotiate the body protocol never surfaces them.
+    if (frame[0] >= kFirstBodyTag && frame[0] <= kLastBodyTag) {
+        return m_body ? OnBodyFrame(frame, delivery) : ReplicationAdmissionAction::Discard;
     }
     if (frame[0] != static_cast<std::uint8_t>(MessageType::Hello))
         return admitted() ? ReplicationAdmissionAction::Forward
@@ -99,6 +145,10 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
         UsercmdMsg command;
         if (!DecodeUsercmd(frame, command)) {
             Fail("malformed user command");
+            return ReplicationAdmissionAction::Discard;
+        }
+        if (m_body && admitted()) {
+            Fail("legacy user command on a body session");
             return ReplicationAdmissionAction::Discard;
         }
         return admitted() ? ReplicationAdmissionAction::Forward
@@ -135,7 +185,8 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
         Fail("SystemConfig identity mismatch");
     } else if (m_local.preset_content_hash.empty() || peer.preset_content_hash.empty() ||
                peer.preset_content_hash != m_local.preset_content_hash) {
-        Fail("preset content hash mismatch");
+        Fail(
+            luminumbra::ai::ContentMismatch(m_local.preset_content_hash, peer.preset_content_hash));
     } else if (!HelloMatches(m_local, peer)) {
         Fail("admission seed, preset or tick rate mismatch");
     }
@@ -146,6 +197,108 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
             m_phase = ReplicationAdmissionPhase::SendingAck;
         return ReplicationAdmissionAction::SendAck;
     }
+    if (m_body) {
+        // The body reply, not the legacy acknowledgement, admits a body joiner.
+        if (m_phase != ReplicationAdmissionPhase::AwaitAck)
+            return ReplicationAdmissionAction::Discard;
+        m_phase = ReplicationAdmissionPhase::SendBodyHello;
+        return ReplicationAdmissionAction::SendBodyHello;
+    }
+    m_phase = ReplicationAdmissionPhase::Admitted;
+    return ReplicationAdmissionAction::Discard;
+}
+
+ReplicationAdmissionAction
+ReplicationAdmissionState::OnBodyFrame(const std::vector<std::uint8_t>& frame,
+                                       FrameDelivery delivery) {
+    const auto type = static_cast<ReplMessageType>(frame[0]);
+    if (!IsBodyHandshakeType(type)) {
+        // Command, state, control, result and snapshot traffic exists only after the
+        // positive reply; before it the peer broke the contract.
+        if (!admitted()) {
+            Fail("body traffic before the body handshake completed");
+            return ReplicationAdmissionAction::Discard;
+        }
+        return ReplicationAdmissionAction::Forward;
+    }
+    if (delivery != FrameDelivery::Reliable) {
+        Fail("unreliable body handshake");
+        return ReplicationAdmissionAction::Discard;
+    }
+    if (type == ReplMessageType::BodyHello &&
+        m_phase == ReplicationAdmissionPhase::AwaitBodyHello) {
+        return OnBodyHello(frame);
+    }
+    if (type == ReplMessageType::BodyHelloReply &&
+        m_phase == ReplicationAdmissionPhase::AwaitBodyReply) {
+        return OnBodyHelloReply(frame);
+    }
+    Fail("unexpected body handshake frame");
+    return ReplicationAdmissionAction::Discard;
+}
+
+ReplicationAdmissionAction
+ReplicationAdmissionState::OnBodyHello(const std::vector<std::uint8_t>& frame) {
+    std::uint16_t version = 0;
+    if (!PeekBodyWireVersion(frame, version)) {
+        Fail(BodyRejectText(BodyRejectReason::Malformed));
+        return ReplicationAdmissionAction::Discard;
+    }
+    BodyWireIdentity peer;
+    BodyRejectReason reason = BodyRejectReason::Version;
+    if (version == kBodyWireVersion) {
+        if (!DecodeBodyHello(frame, peer)) {
+            Fail(BodyRejectText(BodyRejectReason::Malformed));
+            return ReplicationAdmissionAction::Discard;
+        }
+        reason = BodyIdentityMismatch(m_body_local, peer);
+    }
+    BodyHelloReplyMsg reply;
+    reply.host = m_body_local;
+    reply.accepted = reason == BodyRejectReason::None;
+    reply.reason = reason;
+    reply.command_lead_ticks = reply.accepted ? NegotiatedBodyLead(m_body_local, peer) : 0;
+    m_body_reply = EncodeBodyHelloReply(reply);
+    if (!reply.accepted) {
+        // The reply is still sent so the joiner learns why; the connection then closes.
+        Fail(std::string("body handshake rejected: ") + BodyRejectText(reason));
+        return ReplicationAdmissionAction::SendBodyReply;
+    }
+    m_body_lead = reply.command_lead_ticks;
+    m_phase = ReplicationAdmissionPhase::SendingBodyReply;
+    return ReplicationAdmissionAction::SendBodyReply;
+}
+
+ReplicationAdmissionAction
+ReplicationAdmissionState::OnBodyHelloReply(const std::vector<std::uint8_t>& frame) {
+    BodyHelloReplyMsg reply;
+    if (!DecodeBodyHelloReply(frame, reply)) {
+        // A host on another body version cannot be decoded, but its refusal is readable.
+        std::uint16_t version = 0;
+        if (PeekBodyWireVersion(frame, version) && version != kBodyWireVersion) {
+            Fail(std::string("body handshake rejected: ") +
+                 BodyRejectText(BodyRejectReason::Version));
+        } else {
+            Fail(BodyRejectText(BodyRejectReason::Malformed));
+        }
+        return ReplicationAdmissionAction::Discard;
+    }
+    if (!reply.accepted) {
+        Fail(std::string("body handshake rejected: ") + BodyRejectText(reply.reason));
+        return ReplicationAdmissionAction::Discard;
+    }
+    // A positive reply must echo identical pins; a host that accepted a different set
+    // is refused here rather than trusted.
+    const auto mismatch = BodyIdentityMismatch(m_body_local, reply.host);
+    if (mismatch != BodyRejectReason::None) {
+        Fail(std::string("body handshake reply mismatch: ") + BodyRejectText(mismatch));
+        return ReplicationAdmissionAction::Discard;
+    }
+    if (reply.command_lead_ticks != NegotiatedBodyLead(m_body_local, reply.host)) {
+        Fail(BodyRejectText(BodyRejectReason::Lead));
+        return ReplicationAdmissionAction::Discard;
+    }
+    m_body_lead = reply.command_lead_ticks;
     m_phase = ReplicationAdmissionPhase::Admitted;
     return ReplicationAdmissionAction::Discard;
 }
@@ -171,6 +324,12 @@ void AdmittedReplicationTransport::Apply(ReplicationAdmissionAction action) {
     } else if (action == ReplicationAdmissionAction::SendAck) {
         m_state.OnAckSendResult(
             m_transport.SendFrame(m_state.hello_frame(), FrameDelivery::Reliable));
+    } else if (action == ReplicationAdmissionAction::SendBodyHello) {
+        m_state.OnBodyHelloSendResult(
+            m_transport.SendFrame(m_state.body_hello_frame(), FrameDelivery::Reliable));
+    } else if (action == ReplicationAdmissionAction::SendBodyReply) {
+        m_state.OnBodyReplySendResult(
+            m_transport.SendFrame(m_state.body_reply_frame(), FrameDelivery::Reliable));
     }
     CloseIfFailed();
 }
@@ -216,6 +375,20 @@ bool AdmittedReplicationTransport::SendFrame(const std::vector<std::uint8_t>& fr
     if (!frame.empty() && frame[0] == static_cast<std::uint8_t>(MessageType::Hello) &&
         frame.size() != 5 + kUsercmdPayloadBytes)
         return false;
+    if (!frame.empty()) {
+        const auto type = static_cast<ReplMessageType>(frame[0]);
+        if (IsBodyReplMessageType(type)) {
+            // Body traffic needs the negotiated body protocol and its one delivery class;
+            // admission owns the handshake tags.
+            if (!m_state.body_ready() || IsBodyHandshakeType(type) ||
+                (delivery == FrameDelivery::Reliable) != BodyTagIsReliable(type))
+                return false;
+        } else if (m_state.body_enabled() &&
+                   frame[0] == static_cast<std::uint8_t>(MessageType::Hello) &&
+                   frame.size() == 5 + kUsercmdPayloadBytes) {
+            return false; // no legacy command on a body session
+        }
+    }
     return m_transport.SendFrame(frame, delivery);
 }
 

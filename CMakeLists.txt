@@ -6,9 +6,6 @@ project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES C CXX)
 
 include(CTest)
 
-# Header contracts have no game, content or third-party dependencies.
-add_subdirectory(tools/sdk)
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -28,6 +25,13 @@ option(LUMINUMBRA_WARNINGS_AS_ERRORS "Treat first-party compiler warnings as err
 option(LUMINUMBRA_ENABLE_ASAN "Enable AddressSanitizer for first-party targets in Debug builds" OFF)
 option(LUMINUMBRA_ENABLE_COVERAGE "Instrument first-party targets with gcov coverage counters (--coverage)" OFF)
 option(LUMINUMBRA_ENABLE_FRAME_POINTERS "Preserve frame pointers in first-party targets" OFF)
+option(LUMINUMBRA_ENABLE_GAMEINPUT "Prefer GameInput for gamepads on Windows" OFF)
+if(LUMINUMBRA_ENABLE_GAMEINPUT)
+  if(NOT WIN32 OR NOT CMAKE_HOST_WIN32)
+    message(FATAL_ERROR "LUMINUMBRA_ENABLE_GAMEINPUT requires a Windows host and target")
+  endif()
+  include(cmake/gameinput.cmake)
+endif()
 option(ENABLE_BINARY_RELEASES "Enable Windows/Linux runtime package generation" OFF)
 
 if(ENABLE_BINARY_RELEASES)
@@ -242,6 +246,13 @@ function(luminumbra_pin_fp_determinism TARGET_NAME)
   endif()
 endfunction()
 
+# SDK targets are independent of the composed hosts and their dependencies.
+add_subdirectory(tools/sdk)
+foreach(_service IN ITEMS luminumbra_runtime luminumbra_simulation_clock luminumbra_commands)
+  luminumbra_configure_first_party_target(${_service})
+  luminumbra_pin_fp_determinism(${_service})
+endforeach()
+
 luminumbra_configure_engine_version()
 
 # Fetch all third-party dependencies from a central file
@@ -284,9 +295,12 @@ set(COPY_DATA_STAMP "${CMAKE_BINARY_DIR}/copy_data.stamp")
 add_custom_command(
     OUTPUT "${COPY_DATA_STAMP}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${DATA_OUTPUT_DIR}"
+    COMMAND ${CMAKE_COMMAND} "-DBUILD_ROOT=${CMAKE_BINARY_DIR}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/retire_foliage.cmake"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${DATA_SOURCE_DIR}" "${DATA_OUTPUT_DIR}"
     COMMAND ${CMAKE_COMMAND} -E touch "${COPY_DATA_STAMP}"
-    DEPENDS ${DATA_SOURCE_FILES}
+    DEPENDS ${DATA_SOURCE_FILES} "${CMAKE_SOURCE_DIR}/cmake/retire_foliage.cmake"
+            "${CMAKE_SOURCE_DIR}/config/game-asset-packs.json"
     COMMENT "Copying runtime data assets"
     VERBATIM
 )
@@ -386,17 +400,20 @@ expected = {"version": constants["VersionString"], "numeric": constants["Version
             "prerelease": constants["VersionPrerelease"], "git_sha": constants["GitSha"],
             "authority_rules_revision": revision}
 case = unittest.TestCase()
-for flags in (("--version-json",), ("--root", "--version-json"), ("--version-json", "--version")):
-    result = subprocess.run([executable, *flags], capture_output=True, text=True, timeout=5)
+for flags in (("--version-json",), ("--smoke", "--version-json"), ("--root", "data", "--version-json"),
+              ("--version-json", "--version"), ("--no-audio", "--version-json"),
+              ("--seed", "--version", "--version-json")):
+    result = subprocess.run([executable, *flags], capture_output=True, text=True, encoding="utf-8", timeout=5)
     case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     case.assertEqual(len(result.stdout.splitlines()), 1)
     case.assertEqual(result.stderr, "")
     case.assertEqual(json.loads(result.stdout), expected)
     case.assertIs(type(json.loads(result.stdout)["authority_rules_revision"]), int)
-result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
-case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-case.assertEqual(result.stdout, f'{expected["version"]} git_sha={expected["git_sha"]} authority_rules_revision={revision}\n')
-case.assertEqual(result.stderr, "")
+for flags in (("--version",), ("--headless", "--version")):
+    result = subprocess.run([executable, *flags], capture_output=True, text=True, encoding="utf-8", timeout=5)
+    case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    case.assertEqual(result.stdout, f'{expected["version"]} git_sha={expected["git_sha"]} authority_rules_revision={revision}\n')
+    case.assertEqual(result.stderr, "")
 ]=] "$<TARGET_FILE:luminumbra_server_app>" "${LUMINUMBRA_ENGINE_VERSION_HEADER}"
       "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/SystemConfig.h")
   set_tests_properties(ServerVersionJson PROPERTIES TIMEOUT 30)
@@ -456,6 +473,8 @@ include(cmake/first_party_exceptions.cmake)
 # default. Source releases are produced directly from Git and never traverse
 # this install graph.
 if(ENABLE_BINARY_RELEASES)
+  target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
+  target_compile_definitions(luminumbra_server_app PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   install(TARGETS luminumbra_client_app luminumbra_server_app
           RUNTIME DESTINATION bin)
   install(FILES config/game-asset-packs.json DESTINATION config)
@@ -467,6 +486,7 @@ if(ENABLE_BINARY_RELEASES)
   endforeach()
   install(DIRECTORY data res worlds
           DESTINATION .
+          REGEX "/worlds/saves(/|$)" EXCLUDE
           REGEX "/res/audio(/|$)" EXCLUDE
           REGEX "/captures(/|$)" EXCLUDE)
   install(FILES README.md LICENSE THIRD_PARTY_LICENSES.md SECURITY.md

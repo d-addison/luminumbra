@@ -1,8 +1,11 @@
 #pragma once
 
+#include "../rendering/InstanceSubmissionStats.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -104,6 +108,16 @@ struct FarFrameSample {
     std::uint64_t world_epoch = 0, committed_generation = 0, serving_committed_generation = 0;
     std::uint64_t serving_serial = 0, target_serial = 0, manifest_fingerprint = 0;
     bool latest_target_ready = false;
+    bool captured = false, complete = false, advancement_occurred = false;
+    bool ladder_water_available = false, horizon_refused = false;
+    struct Tier {
+        std::size_t wanted = 0, settled = 0, covering = 0, building = 0, stuck_building = 0;
+        std::uint64_t oldest_building_age_frames = 0;
+        std::size_t water_known_dry_tiles = 0, water_wet_tiles = 0;
+        std::size_t request_rejected = 0, budget_evicted = 0;
+        std::size_t dispatched = 0, completed = 0, uploaded = 0, rejected = 0;
+    };
+    std::array<Tier, 5> tiers{};
     int source_error = 0, capture_error = 0;
     // Keep measurement storage independent of renderer headers and resources.
     struct RefreshWork {
@@ -122,6 +136,13 @@ inline bool far_frame_settled(const FarFrameSample& sample) noexcept {
            !sample.generation_outstanding && !sample.meshing_outstanding;
 }
 
+// Multiple render calls can contribute to one measured tick (reload).
+// Session includes wait and pump. Submission is part of the G-buffer.
+struct FarRenderSample {
+    double session_ms = 0, wait_ms = 0, pump_ms = 0, submit_ms = 0;
+    std::uint64_t mdi_commands = 0, mdi_indices = 0;
+};
+
 struct FrameSample {
     std::uint64_t frame = 0;
     std::optional<double> wall;
@@ -135,6 +156,9 @@ struct FrameSample {
     const char* gpu_unavailable = "unsupported_or_unresolved";
     std::array<const char*, kPassCount> pass_unavailable{};
     FarFrameSample far_world;
+    FarRenderSample far_render;
+    Rendering::InstanceSubmissionStats instances{};
+    double prop_submit_ms = 0;
 };
 
 // One bounded measured window. Refuse overflow instead of dropping a measured frame.
@@ -273,17 +297,32 @@ inline std::optional<double> gpu_timestamp_backend_pass_ms(std::uint64_t begin,
     return std::nullopt;
 }
 
+// Backends that can flush queued work before polling in-flight timestamps.
+template<class Backend>
+inline constexpr bool kGpuBackendSupportsFlush = requires(Backend& backend) { backend.flush(); };
+
 // Separate opt-in queries leave the legacy timer ring and v2 reporting untouched.
-// A full ring drains its oldest frame before reuse; it never replaces a pending id.
+// Poll before reuse. A late slot keeps its frame and issued flags but has no
+// duration. Reload checkpoints defer in-flight segments in a bounded query pool
+// and flush/wait within a bounded budget before retiring slots at reuse or drain.
 template<class Backend>
 class GpuQueryRing {
 public:
-    explicit GpuQueryRing(SampleRing& samples, Backend backend = {})
+    explicit GpuQueryRing(
+        SampleRing& samples,
+        Backend backend = {},
+        std::chrono::milliseconds drain_wait_budget = std::chrono::milliseconds(2000))
         : samples_(samples)
-        , backend_(std::move(backend)) {}
+        , backend_(std::move(backend))
+        , drain_wait_budget_(drain_wait_budget) {}
     void initialize() {
         supported_ = backend_.supported();
         counter_bits_ = 0;
+        checkpoint_banks_created_ = false;
+        checkpoint_sequence_ = 0;
+        for (auto& bank : checkpoint_banks_) {
+            bank = {};
+        }
         if (supported_) {
             counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);
             for (auto& slot : slots_)
@@ -291,12 +330,12 @@ public:
         }
     }
     void begin_frame(std::uint64_t frame) {
-        for (auto& slot : slots_)
-            resolve(slot, false);
         auto& slot = slots_[frame % slots_.size()];
-        resolve(slot, true);
+        for (auto& pending : slots_)
+            resolve(pending, &pending == &slot);
+        discard_checkpoints(&slot);
         slot.frame = frame;
-        slot.pending = supported_;
+        slot.pending = false;
         slot.begun = {};
         slot.ended = {};
         slot.repeated = {};
@@ -309,31 +348,78 @@ public:
             backend_.stamp(slot.queries[0]);
     }
     void begin_pass(std::size_t pass) {
-        if (supported_ && active_) {
+        if (active_) {
             active_->repeated.at(pass) =
                 active_->repeated.at(pass) || active_->begun.at(pass) || active_->ended.at(pass);
             active_->begun.at(pass) = true;
-            backend_.stamp(active_->queries.at(2 + pass * 2));
+            if (supported_)
+                backend_.stamp(active_->queries.at(2 + pass * 2));
         }
     }
     void end_pass(std::size_t pass) {
-        if (supported_ && active_) {
+        if (active_) {
             active_->repeated.at(pass) =
                 active_->repeated.at(pass) || active_->ended.at(pass) || !active_->begun.at(pass);
             active_->ended.at(pass) = true;
-            backend_.stamp(active_->queries.at(3 + pass * 2));
+            if (supported_)
+                backend_.stamp(active_->queries.at(3 + pass * 2));
         }
     }
     // A reload action can render multiple complete passes inside one measured
-    // frame. Resolve each segment before reusing its fixed query ids; retain
-    // every segment's duration and any failure in O(kPassCount) storage.
+    // frame. Resolve completed segments immediately, or defer still-in-flight
+    // segments in a bounded checkpoint bank so subsequent renders use fresh
+    // query handles rather than poisoning late passes as unresolved.
     void checkpoint_passes() {
-        if (supported_ && active_)
+        if (!active_)
+            return;
+        poll_checkpoints(active_, false);
+        if (!has_segment_activity(*active_))
+            return;
+        if (!supported_ ||
+            segment_ready(
+                active_->queries.data() + 2, active_->begun, active_->ended, active_->repeated)) {
             accumulate_passes(*active_);
+            return;
+        }
+        if constexpr (kGpuBackendSupportsFlush<Backend>) {
+            backend_.flush();
+            if (segment_ready(active_->queries.data() + 2,
+                              active_->begun,
+                              active_->ended,
+                              active_->repeated)) {
+                accumulate_passes(*active_);
+                return;
+            }
+        }
+        ensure_checkpoint_banks();
+        CheckpointSegment* bank = acquire_checkpoint_bank();
+        if (!bank) {
+            bank = oldest_pending_checkpoint();
+            if (bank) {
+                wait_until_ready([&] {
+                    return segment_ready(
+                        bank->queries.data(), bank->begun, bank->ended, bank->repeated);
+                });
+                retire_checkpoint(*bank);
+            }
+        }
+        if (!bank) {
+            accumulate_passes(*active_);
+            return;
+        }
+        swap_segment_storage(*active_, *bank);
+        bank->owner = active_;
+        bank->pending = true;
+        bank->sequence = ++checkpoint_sequence_;
     }
     void end_frame() {
-        if (supported_ && active_)
+        if (!active_)
+            return;
+        if (supported_)
             backend_.stamp(active_->queries[1]);
+        active_->pending = true;
+        if (!supported_)
+            resolve(*active_, true);
         active_ = nullptr;
     }
     void drain() {
@@ -342,16 +428,27 @@ public:
     }
     void shutdown() {
         drain();
-        if (supported_)
+        if (supported_) {
             for (auto& slot : slots_)
                 backend_.destroy(slot.queries.data(), slot.queries.size());
+            if (checkpoint_banks_created_) {
+                for (auto& bank : checkpoint_banks_)
+                    backend_.destroy(bank.queries.data(), bank.queries.size());
+            }
+        }
         supported_ = false;
         counter_bits_ = 0;
+        checkpoint_banks_created_ = false;
+        checkpoint_sequence_ = 0;
+        for (auto& bank : checkpoint_banks_) {
+            bank = {};
+        }
     }
 
 private:
+    static constexpr std::size_t kCheckpointBankCount = 4;
     struct Slot {
-        std::array<std::uint32_t, 2 + 2 * kPassCount> queries{};
+        std::array<typename Backend::Query, 2 + 2 * kPassCount> queries{};
         std::array<bool, kPassCount> begun{};
         std::array<bool, kPassCount> ended{};
         std::array<bool, kPassCount> repeated{};
@@ -362,19 +459,170 @@ private:
         std::uint64_t frame = 0;
         bool pending = false;
     };
-    void resolve(Slot& slot, bool wait) {
+    struct CheckpointSegment {
+        std::array<typename Backend::Query, 2 * kPassCount> queries{};
+        std::array<bool, kPassCount> begun{};
+        std::array<bool, kPassCount> ended{};
+        std::array<bool, kPassCount> repeated{};
+        Slot* owner = nullptr;
+        std::uint64_t sequence = 0;
+        bool pending = false;
+    };
+    static bool has_segment_activity(const Slot& slot) {
+        for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+            if (slot.begun[pass] || slot.ended[pass])
+                return true;
+        }
+        return false;
+    }
+    static void swap_segment_storage(Slot& slot, CheckpointSegment& bank) {
+        for (std::size_t i = 0; i < bank.queries.size(); ++i)
+            std::swap(slot.queries[2 + i], bank.queries[i]);
+        std::swap(slot.begun, bank.begun);
+        std::swap(slot.ended, bank.ended);
+        std::swap(slot.repeated, bank.repeated);
+    }
+    void ensure_checkpoint_banks() {
+        if (checkpoint_banks_created_ || !supported_)
+            return;
+        for (auto& bank : checkpoint_banks_)
+            backend_.create(bank.queries.data(), bank.queries.size());
+        checkpoint_banks_created_ = true;
+    }
+    CheckpointSegment* acquire_checkpoint_bank() {
+        for (auto& bank : checkpoint_banks_) {
+            if (!bank.pending)
+                return &bank;
+        }
+        return nullptr;
+    }
+    CheckpointSegment* oldest_pending_checkpoint() {
+        CheckpointSegment* oldest = nullptr;
+        for (auto& bank : checkpoint_banks_) {
+            if (bank.pending && (!oldest || bank.sequence < oldest->sequence))
+                oldest = &bank;
+        }
+        return oldest;
+    }
+    bool segment_ready(const typename Backend::Query* pass_queries,
+                       const std::array<bool, kPassCount>& begun,
+                       const std::array<bool, kPassCount>& ended,
+                       const std::array<bool, kPassCount>& repeated) {
+        if (!supported_)
+            return true;
+        bool all_ready = true;
+        for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+            if (begun[pass] && ended[pass] && !repeated[pass]) {
+                const bool start_ready = backend_.available(pass_queries[pass * 2]);
+                const bool end_ready = backend_.available(pass_queries[pass * 2 + 1]);
+                if (!start_ready || !end_ready)
+                    all_ready = false;
+            }
+        }
+        return all_ready;
+    }
+    bool slot_passes_ready(const Slot& slot) {
+        bool all_ready = true;
+        for (const auto& bank : checkpoint_banks_) {
+            if (bank.pending && bank.owner == &slot &&
+                !segment_ready(bank.queries.data(), bank.begun, bank.ended, bank.repeated))
+                all_ready = false;
+        }
+        if (!segment_ready(slot.queries.data() + 2, slot.begun, slot.ended, slot.repeated))
+            all_ready = false;
+        return all_ready;
+    }
+    bool slot_all_ready(const Slot& slot) {
+        if (!supported_)
+            return true;
+        const bool end_ready = backend_.available(slot.queries[1]);
+        const bool start_ready = backend_.available(slot.queries[0]);
+        const bool passes_ready = slot_passes_ready(slot);
+        return end_ready && start_ready && passes_ready;
+    }
+    template<class ReadyFn>
+    bool wait_until_ready(ReadyFn&& ready) {
+        if (ready())
+            return true;
+        if constexpr (!kGpuBackendSupportsFlush<Backend>) {
+            return false;
+        } else {
+            backend_.flush();
+            if (ready())
+                return true;
+            if (drain_wait_budget_.count() <= 0)
+                return false;
+            const auto deadline = std::chrono::steady_clock::now() + drain_wait_budget_;
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                if (ready())
+                    return true;
+            }
+            return ready();
+        }
+    }
+    void retire_checkpoint(CheckpointSegment& bank) {
+        if (!bank.pending || !bank.owner)
+            return;
+        Slot& owner = *bank.owner;
+        swap_segment_storage(owner, bank);
+        accumulate_passes(owner);
+        swap_segment_storage(owner, bank);
+        bank.owner = nullptr;
+        bank.sequence = 0;
+        bank.pending = false;
+    }
+    void poll_checkpoints(Slot* owner, bool force) {
+        for (;;) {
+            CheckpointSegment* next = nullptr;
+            for (auto& bank : checkpoint_banks_) {
+                if (!bank.pending || bank.owner != owner)
+                    continue;
+                if (!force &&
+                    !segment_ready(bank.queries.data(), bank.begun, bank.ended, bank.repeated))
+                    continue;
+                if (!next || bank.sequence < next->sequence)
+                    next = &bank;
+            }
+            if (!next)
+                break;
+            retire_checkpoint(*next);
+        }
+    }
+    void discard_checkpoints(Slot* owner) {
+        for (auto& bank : checkpoint_banks_) {
+            if (bank.owner == owner) {
+                bank.begun = {};
+                bank.ended = {};
+                bank.repeated = {};
+                bank.owner = nullptr;
+                bank.sequence = 0;
+                bank.pending = false;
+            }
+        }
+    }
+    void resolve(Slot& slot, bool final_poll) {
         if (!slot.pending)
             return;
-        if (!wait && !backend_.available(slot.queries[1]))
+        if (final_poll && supported_)
+            wait_until_ready([&] { return slot_all_ready(slot); });
+        const bool ready = supported_ && backend_.available(slot.queries[1]) &&
+                           backend_.available(slot.queries[0]);
+        if (!final_poll && (!ready || !slot_passes_ready(slot))) {
+            poll_checkpoints(&slot, false);
             return;
+        }
         auto& sample = samples_.at(slot.frame);
-        const auto frame_begin = backend_.result(slot.queries[0]);
-        const auto frame_end = backend_.result(slot.queries[1]);
-        sample.gpu = gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_);
-        sample.gpu_unavailable =
-            sample.gpu
-                ? nullptr
-                : gpu_timestamp_unavailable_reason<Backend>(frame_begin, frame_end, counter_bits_);
+        if (ready) {
+            const auto frame_begin = backend_.result(slot.queries[0]);
+            const auto frame_end = backend_.result(slot.queries[1]);
+            sample.gpu =
+                gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_);
+            sample.gpu_unavailable = sample.gpu ? nullptr
+                                                : gpu_timestamp_unavailable_reason<Backend>(
+                                                      frame_begin, frame_end, counter_bits_);
+        }
+        poll_checkpoints(&slot, true);
         accumulate_passes(slot);
         double sum = 0.0;
         bool complete = sample.gpu.has_value();
@@ -402,6 +650,12 @@ private:
                 continue;
             slot.accumulated_issued[pass] = true;
             if (slot.begun[pass] && slot.ended[pass] && !slot.repeated[pass]) {
+                if (!supported_ || !backend_.available(slot.queries[2 + pass * 2]) ||
+                    !backend_.available(slot.queries[3 + pass * 2])) {
+                    if (!slot.invalid[pass])
+                        slot.invalid[pass] = "unsupported_or_unresolved";
+                    continue;
+                }
                 const auto begin = backend_.result(slot.queries[2 + pass * 2]);
                 const auto end = backend_.result(slot.queries[3 + pass * 2]);
                 // Checkpoints precede frame completion. Defer equal-pair approval until resolve.
@@ -425,10 +679,14 @@ private:
     }
     SampleRing& samples_;
     Backend backend_;
+    std::chrono::milliseconds drain_wait_budget_{2000};
     unsigned counter_bits_ = 0;
     std::array<Slot, 8> slots_{};
+    std::array<CheckpointSegment, kCheckpointBankCount> checkpoint_banks_{};
+    std::uint64_t checkpoint_sequence_ = 0;
     Slot* active_ = nullptr;
     bool supported_ = false;
+    bool checkpoint_banks_created_ = false;
 };
 
 struct CameraSample {
@@ -461,6 +719,8 @@ struct Traversal {
     std::vector<CameraSample> path;
     std::vector<int> pointTicks;
     std::vector<Action> actions;
+    // Optional synchronous save and derived bake after the last measured edit.
+    std::optional<int> commit_and_bake;
     // At most 18001 poses, allocated only after the tick bound is checked.
     std::vector<CameraSample> steps;
 
@@ -511,7 +771,7 @@ struct Traversal {
         int count = 0;
         in >> count;
         if (!in || count < 2 || count > 1024 ||
-            (result.presetRevision < 6 || result.presetRevision > 8) ||
+            (result.presetRevision < 6 || result.presetRevision > 9) ||
             result.presetIdentity.size() != 16 ||
             result.presetIdentity.find_first_not_of("0123456789abcdef") != std::string::npos ||
             result.contentIdentity.empty() || result.contentIdentity.size() > 20 ||
@@ -581,10 +841,10 @@ struct Traversal {
             for (const auto& action : result.actions)
                 names.push_back(action.name);
             const bool valid =
-                (result.kind == "cave" && !names.empty() &&
+                (result.kind == "cave" && !names.empty() && result.actions.front().tick == 0 &&
                  std::all_of(result.actions.begin(),
                              result.actions.end(),
-                             [](const Action& a) { return a.tick == 0 && a.name == "dig"; })) ||
+                             [](const Action& a) { return a.name == "dig"; })) ||
                 (result.kind == "edit" && !names.empty() &&
                  std::all_of(
                      names.begin(),
@@ -602,12 +862,21 @@ struct Traversal {
             if (!valid)
                 throw std::invalid_argument("actions do not match workload");
             for (std::size_t i = 1; i < result.actions.size(); ++i)
-                if (result.kind != "cave" && result.actions[i].tick <= result.actions[i - 1].tick)
+                if (result.actions[i].tick != 0 &&
+                    result.actions[i].tick <= result.actions[i - 1].tick)
                     throw std::invalid_argument("actions require distinct ticks");
         }
         std::string trailing;
-        if (in >> trailing)
-            throw std::invalid_argument("unknown traversal field");
+        if (in >> trailing) {
+            int tick = 0;
+            if (trailing != "commit_and_bake" || (result.kind != "cave" && result.kind != "edit") ||
+                !(in >> tick) || result.actions.back().tick <= 0 ||
+                tick <= result.actions.back().tick || tick > result.expectedTicks || in >> trailing)
+                throw std::invalid_argument("invalid traversal checkpoint");
+            result.commit_and_bake = tick;
+        }
+        if (result.kind == "cave" && result.actions.back().tick && !result.commit_and_bake)
+            throw std::invalid_argument("measured cave edit requires checkpoint");
         double length = 0.0;
         for (std::size_t i = 1; i < result.path.size(); ++i)
             length += distance(result.path[i - 1], result.path[i]);

@@ -1,5 +1,8 @@
 # tools/CMakeLists.txt
 
+# Only the composed build has the private simulation implementation.
+add_subdirectory(sdk/session)
+
 # Read-only persisted-ledger evidence; no host or save lifecycle is started.
 add_executable(luminumbra_active_regions_dump active_regions_dump.cpp)
 target_include_directories(luminumbra_active_regions_dump PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -22,6 +25,13 @@ if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     if(MINGW)
         target_link_options(luminumbra_active_regions_bench PRIVATE -municode)
     endif()
+
+    add_executable(luminumbra_far_cave_measurement far_cave_measurement.cpp)
+    target_link_libraries(luminumbra_far_cave_measurement PRIVATE luminumbra_common)
+    target_compile_definitions(luminumbra_far_cave_measurement PRIVATE
+        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    luminumbra_configure_first_party_target(luminumbra_far_cave_measurement)
+    luminumbra_pin_fp_determinism(luminumbra_far_cave_measurement)
 endif()
 
 if(LUMINUMBRA_BUILD_TOOLS)
@@ -35,10 +45,80 @@ if(LUMINUMBRA_BUILD_TOOLS)
     endif()
 endif()
 
+# Embed the producer validator's table so a relocated processor needs no source checkout.
+set(kit_finish_table "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_finish.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${kit_finish_table}")
+file(READ "${kit_finish_table}" KIT_FINISH_JSON)
+# The strict ratchet expects templates below tools/ in generated/ with an input and output stamp.
+set(kit_finish_template "${CMAKE_CURRENT_SOURCE_DIR}/kit/KitFinishTable.h.in")
+set(kit_finish_header "${CMAKE_BINARY_DIR}/generated/kit/KitFinishTable.h")
+file(SHA256 "${kit_finish_template}" kit_finish_template_digest)
+configure_file("${kit_finish_template}" "${kit_finish_header}" @ONLY)
+file(SHA256 "${kit_finish_header}" kit_finish_header_digest)
+file(WRITE "${kit_finish_header}.sha256" "${kit_finish_template_digest}\n${kit_finish_header_digest}\n")
+add_library(kit_mesh_codec STATIC kit/KitMeshCodec.cpp)
+target_include_directories(kit_mesh_codec SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
+target_link_libraries(kit_mesh_codec PRIVATE meshoptimizer nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_mesh_codec)
+luminumbra_pin_fp_determinism(kit_mesh_codec)
+
+add_library(luminumbra_matlib STATIC
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_client/rendering/static_scene/MaterialLibrary.cpp")
+target_include_directories(luminumbra_matlib PRIVATE
+    "${CMAKE_BINARY_DIR}/generated/kit" "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(luminumbra_matlib PRIVATE nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(luminumbra_matlib)
+luminumbra_pin_fp_determinism(luminumbra_matlib)
+
+add_library(kit_texture STATIC
+    ../src/luminumbra_client/rendering/kit/AtlasTexture.cpp
+    ../src/luminumbra_client/rendering/kit/KitTexture.cpp
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp)
+target_include_directories(kit_texture PUBLIC ../include ../src/luminumbra_client PRIVATE ../src)
+target_link_libraries(kit_texture PRIVATE basisu_encoder nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_texture)
+luminumbra_pin_fp_determinism(kit_texture)
+
+add_library(kit_finish STATIC kit/KitFinish.cpp kit/KitLibrary.cpp kit/KitTextures.cpp)
+target_include_directories(kit_finish PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+# KitLibrary resolves kit materials against the shared material library.
+target_link_libraries(kit_finish PUBLIC kit_texture PRIVATE kit_mesh_codec basisu_encoder luminumbra_matlib)
+target_include_directories(kit_finish PRIVATE "${CMAKE_BINARY_DIR}/generated/kit")
+target_include_directories(kit_finish SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
+target_link_libraries(kit_finish PRIVATE stb_headers nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_finish)
+luminumbra_pin_fp_determinism(kit_finish)
+
+# The simplifier itself computes collapse costs, including tie breaks.
+if(MSVC)
+    target_compile_options(meshoptimizer PRIVATE /fp:precise)
+else()
+    target_compile_options(meshoptimizer PRIVATE -ffp-contract=off)
+endif()
+add_library(lod_deviation STATIC kit/KitLodDeviation.cpp)
+target_include_directories(lod_deviation PUBLIC kit PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(lod_deviation PRIVATE glm)
+luminumbra_configure_first_party_target(lod_deviation)
+luminumbra_pin_fp_determinism(lod_deviation)
+
+add_library(kit_lod STATIC kit/KitLod.cpp kit/KitLodManifest.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_client/app/WorldContentKit.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/destruction/FractureSet.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/authoring/VariationSet.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp")
+target_include_directories(kit_lod PRIVATE "${CMAKE_SOURCE_DIR}/src/luminumbra_common" "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries(kit_lod PRIVATE lod_deviation glm meshoptimizer nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(kit_lod)
+luminumbra_pin_fp_determinism(kit_lod)
+
 add_executable(asset_processor
     asset_processor.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp"
     morph_asset_processor.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/MorphMesh.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyPalette.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/RigCompanion.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/FilesystemPath.cpp"
 )
 
@@ -52,10 +132,10 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE meshoptimizer stb_headers)
+target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
-add_executable(luminumbra_station_discovery station_discovery.cpp)
+add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
 target_link_libraries(luminumbra_station_discovery PRIVATE luminumbra_common)
 luminumbra_configure_first_party_target(luminumbra_station_discovery)
 luminumbra_pin_fp_determinism(luminumbra_station_discovery)
@@ -64,6 +144,28 @@ if(MINGW)
     target_link_options(luminumbra_station_discovery PRIVATE -municode)
 endif()
 luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/station_discovery.cpp")
+
+# CPU-only geometric diagnostics; placement computation has no graphics dependencies.
+add_library(world_anomaly_checks STATIC WorldAnomalyChecks.cpp)
+target_link_libraries(world_anomaly_checks PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(world_anomaly_checks)
+luminumbra_pin_fp_determinism(world_anomaly_checks)
+
+add_executable(luminumbra_world_anomaly_sweep
+    world_anomaly_sweep.cpp
+    HydroDomain.cpp
+    ../src/luminumbra_client/WorldDressing.cpp
+)
+target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
+    ../src ../src/luminumbra_client)
+target_link_libraries(luminumbra_world_anomaly_sweep PRIVATE world_anomaly_checks)
+luminumbra_configure_first_party_target(luminumbra_world_anomaly_sweep)
+luminumbra_pin_fp_determinism(luminumbra_world_anomaly_sweep)
+if(MINGW)
+    target_link_options(luminumbra_world_anomaly_sweep PRIVATE -municode)
+endif()
+luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/world_anomaly_sweep.cpp")
+
 set(LUMINUMBRA_STATION_ENGINE_REVISION "" CACHE STRING "Pinned discovery source revision")
 if(NOT LUMINUMBRA_STATION_ENGINE_REVISION)
     find_package(Git QUIET)
@@ -86,7 +188,44 @@ if(LUMINUMBRA_ENABLE_STATIC_PREVIEW)
     add_subdirectory(static_preview)
 endif()
 
+# The Linux admission shard already runs under software GL. Share the client
+# library there. Standalone inspection builds can avoid building the game.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING))
+    add_executable(kit_turntable kit/Turntable.cpp kit/LodVisual.cpp)
+    add_dependencies(kit_turntable asset_processor)
+    target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
+    if(TARGET luminumbra_render_static)
+        target_sources(kit_turntable PRIVATE
+            ../src/luminumbra_common/animation/MorphMesh.cpp
+            ../src/luminumbra_common/core/FilesystemPath.cpp)
+        target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_render_static glad glm spdlog entt nlohmann_json)
+    else()
+        target_sources(kit_turntable PRIVATE
+            ../src/luminumbra_common/authoring/PrefabScene.cpp
+            ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+            ../src/luminumbra_client/rendering/rhi/gl/StaticPreview.cpp
+            ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_client kit_texture ${CMAKE_DL_LIBS})
+    endif()
+    luminumbra_configure_first_party_target(kit_turntable)
+    luminumbra_pin_fp_determinism(kit_turntable)
+endif()
+
 if(BUILD_TESTING)
+    # Selecting the regression alone also runs the producer. A full CTest run
+    # pays for the six tile builds only once. All fixture counts are exact.
+    set(_cave_report "far-caves-$<CONFIG>.json")
+    add_test(NAME FarCaveMeasurement.CaveDense
+        COMMAND luminumbra_far_cave_measurement "${_cave_report}")
+    set_tests_properties(FarCaveMeasurement.CaveDense PROPERTIES
+        FIXTURES_SETUP far_caves LABELS "world;tools")
+    add_test(NAME FarCaveRegression.ReviewedCounts
+        COMMAND "${CMAKE_COMMAND}" -E compare_files --ignore-eol
+            "${CMAKE_SOURCE_DIR}/test/fixtures/far_volume/cave-dense.json" "${_cave_report}")
+    set_tests_properties(FarCaveRegression.ReviewedCounts PROPERTIES
+        FIXTURES_REQUIRED far_caves LABELS "world;tools")
+
     # Compile the shipping entry separately so the harness changes the FP state
     # before calling it, without a production injection switch or header seam.
     add_library(station_discovery_numeric_entry OBJECT station_discovery.cpp)
@@ -97,6 +236,7 @@ if(BUILD_TESTING)
     luminumbra_configure_first_party_target(station_discovery_numeric_entry)
     luminumbra_pin_fp_determinism(station_discovery_numeric_entry)
     add_executable(station_discovery_numeric_environment
+        HydroDomain.cpp
         "${CMAKE_SOURCE_DIR}/test/common/StationDiscoveryNumericEnvironment.cpp"
         $<TARGET_OBJECTS:station_discovery_numeric_entry>)
     target_link_libraries(station_discovery_numeric_environment PRIVATE luminumbra_common)
@@ -156,6 +296,12 @@ if(BUILD_TESTING)
     get_property(_tools_existing_tests DIRECTORY PROPERTY TESTS)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(
+        NAME PublicApiCompatibility
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_public_api.py")
+    set_tests_properties(PublicApiCompatibility
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
         NAME TerrainShaderContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_terrain_shader_contract.py")
@@ -173,6 +319,12 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_water_mesh_contract.py")
     set_tests_properties(WaterMeshContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME StormLightingContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_storm_lighting.py")
+    set_tests_properties(StormLightingContract
+        PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
     add_test(
         NAME ShaderHashContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -224,8 +376,18 @@ if(BUILD_TESTING)
     set_tests_properties(ResidencyCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
         NAME SoakDriftCheckerPython
-        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py"
+                SoakDriftTest)
     set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
+        NAME SoakDriftFullPolicyPython
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py"
+                FullSoakDriftTest)
+    set_tests_properties(SoakDriftFullPolicyPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
+        NAME V1SoakBarContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_v1_soak_bar.py")
+    set_tests_properties(V1SoakBarContract PROPERTIES LABELS "perf;tools" TIMEOUT 30)
     add_test(
         NAME QualificationPlanPython
         COMMAND "${Python3_EXECUTABLE}"
@@ -244,6 +406,11 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_gl_debug_log.py")
     set_tests_properties(GlDebugLogCheckerPython
         PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
+        NAME PerfLeverTimingPython
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_report_perf_levers.py")
+    set_tests_properties(PerfLeverTimingPython PROPERTIES LABELS "perf;tools" TIMEOUT 30)
     add_test(
         NAME GpuPassTimingCheckerPython
         COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -294,6 +461,24 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_validate_public_tree.py")
     set_tests_properties(PublicTreeValidatorContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME SecuritySbomAuditContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/security/test_audit_sbom.py")
+    set_tests_properties(SecuritySbomAuditContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME AudioHygieneContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_check_audio_hygiene.py")
+    set_tests_properties(AudioHygieneContract
+        PROPERTIES LABELS "audio;hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME AudioPackValidatorContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_audio_pack.py")
+    set_tests_properties(AudioPackValidatorContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
     add_test(
         NAME RepeatQualificationContract
         COMMAND "${Python3_EXECUTABLE}"
@@ -1896,9 +2081,75 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
                 -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
                 AcceptanceMatrixPublicTreeTests.test_partition_3)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract5
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_4)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract6
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_5)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract7
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_6)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract8
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_7)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract9
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_8)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract10
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_9)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract11
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_10)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract12
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_11)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract13
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_12)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract14
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_13)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract15
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_14)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract16
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_15)
     set_tests_properties(
         AcceptanceMatrixPublicTreeContract1 AcceptanceMatrixPublicTreeContract2
         AcceptanceMatrixPublicTreeContract3 AcceptanceMatrixPublicTreeContract4
+        AcceptanceMatrixPublicTreeContract5 AcceptanceMatrixPublicTreeContract6
+        AcceptanceMatrixPublicTreeContract7 AcceptanceMatrixPublicTreeContract8
+        AcceptanceMatrixPublicTreeContract9 AcceptanceMatrixPublicTreeContract10
+        AcceptanceMatrixPublicTreeContract11 AcceptanceMatrixPublicTreeContract12
+        AcceptanceMatrixPublicTreeContract13 AcceptanceMatrixPublicTreeContract14
+        AcceptanceMatrixPublicTreeContract15 AcceptanceMatrixPublicTreeContract16
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME AcceptanceMatrixTree
@@ -1907,6 +2158,8 @@ if(BUILD_TESTING)
                 --root "${CMAKE_SOURCE_DIR}")
     set_tests_properties(AcceptanceMatrixTree
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(NAME FoliagePackContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/assets/test_foliage_pack.py")
     add_test(
         NAME PublicAssetInventory
         COMMAND "${Python3_EXECUTABLE}"
@@ -1936,14 +2189,49 @@ if(BUILD_TESTING)
     add_test(
         NAME V03AcceptanceReceiptContract
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py")
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                V03AcceptanceReceiptContract FarBudgetReceiptContract)
     set_tests_properties(V03AcceptanceReceiptContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptContract)
+    set_tests_properties(V03ExpandedReceiptContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptLegacyContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptLegacyContract)
+    set_tests_properties(V03ExpandedReceiptLegacyContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptRefusalContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptRefusalContract)
+    set_tests_properties(V03ExpandedReceiptRefusalContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptHistoricalContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptHistoricalContract)
+    set_tests_properties(V03ExpandedReceiptHistoricalContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME DocumentationLinkValidatorContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_docs.py")
     set_tests_properties(DocumentationLinkValidatorContract
+        PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME SupportFlowContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_support_flow_contract.py")
+    set_tests_properties(SupportFlowContract
         PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
     add_test(
         NAME ClientHiddenWindowLintContract
@@ -2004,9 +2292,24 @@ if(BUILD_TESTING)
     set_tests_properties(CTestShardContractPart8
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
+        NAME CTestShardContractPart9
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 9)
+    set_tests_properties(CTestShardContractPart9
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME CTestShardContractPart10
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 10)
+    set_tests_properties(CTestShardContractPart10
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
         NAME SelfHostedAdmissionContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_admission.py")
     set_tests_properties(SelfHostedAdmissionContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME SelfHostedListenerContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_listener.py")
+    set_tests_properties(SelfHostedListenerContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Disjoint policy partitions preserve every unittest case and the 30s deadline.
     # Direct Python invocation and unittest discovery still execute the full suite.
@@ -2252,8 +2555,17 @@ if(BUILD_TESTING)
     add_test(
         NAME ReleaseVerifyScriptContract
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py")
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py"
+                VerifyReleaseTests)
     set_tests_properties(ReleaseVerifyScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseVerifyHelpersContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py"
+                BinarySbomValidatorTests ResolveReleaseTargetTests
+                WindowsPortabilityTests RunnerDecodingTests)
+    set_tests_properties(ReleaseVerifyHelpersContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME BinaryIdentityScriptContract
@@ -2281,10 +2593,28 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesGitContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME ReleaseGatesGitHistoryContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" GitHistoryTests)
+    set_tests_properties(ReleaseGatesGitHistoryContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME ReleaseGatesCliContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests ProvenanceTests)
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests)
     set_tests_properties(ReleaseGatesCliContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseGatesCliRepositoryContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliRepositoryTests)
+    set_tests_properties(ReleaseGatesCliRepositoryContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseGatesProvenanceContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProvenanceTests)
+    set_tests_properties(ReleaseGatesProvenanceContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME ReleaseGatesProtectionContract
@@ -2293,10 +2623,34 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesProtectionContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME CrossPlatformDeterminismContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_cross_platform_determinism.py")
+    set_tests_properties(CrossPlatformDeterminismContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 30)
+    add_test(
+        NAME V1MilestoneGateContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_v1_milestone_gate.py")
+    set_tests_properties(V1MilestoneGateContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 30)
+    add_test(
+        NAME PackagingPolicyContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_packaging_policy.py")
+    set_tests_properties(PackagingPolicyContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 30)
+    add_test(
         NAME CTestHeadroomContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")
     set_tests_properties(CTestHeadroomContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME DependencySourceContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_dependency_source.py" --configured)
+    set_tests_properties(DependencySourceContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
     # Every borrowed-input consumer shares custody; recovery cases have separate
     # entries so real Git publication stays inside the existing deadlines.
     add_test(
@@ -2443,15 +2797,32 @@ if(BUILD_TESTING)
                 LocalRecipeRecovery.test_failed_restoration_preserves_recoverable_input_and_both_errors)
     set_tests_properties(LocalRmlUiRecoveryFailureContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
+    # Each fixture gets a private copy of the verified configure-time pin.
+    # The command-only partitions deliberately exercise acquisition in isolation.
+    get_property(_rmlui_fixtures DIRECTORY PROPERTY TESTS)
+    list(FILTER _rmlui_fixtures INCLUDE REGEX "^(RmlUiSource(Script|Fixture|Interruption|Recovery)|LocalRmlUi)")
+    set_tests_properties(${_rmlui_fixtures} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" ENVIRONMENT "LUMINUMBRA_RMLUI_TEST_BUILD_ROOT=.")
     add_test(
         NAME SlowestTestsScriptContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_slowest_tests.py")
     set_tests_properties(SlowestTestsScriptContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
+        NAME AcousticMaterialsContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/audio/test_validate_acoustic_materials.py")
+    set_tests_properties(AcousticMaterialsContract
+        PROPERTIES LABELS "audio;tools" TIMEOUT 30)
+    add_test(
         NAME UiLayoutSourceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ui_layout_contract.py")
     set_tests_properties(UiLayoutSourceContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME L10nA11yContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ui/test_l10n_a11y.py")
+    set_tests_properties(L10nA11yContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     include("${CMAKE_CURRENT_SOURCE_DIR}/ci/local_check_contracts.cmake")
     add_test(
@@ -2489,3 +2860,37 @@ if(BUILD_TESTING)
         set_property(TEST WorkflowPolicyContractPart12 PROPERTY COST 15)
     endif()
 endif()
+
+# Headless kit compiler. Keep the producer SDK usable without the native target.
+if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
+    add_executable(kit_loader kit/main.cpp kit/KitLoader.cpp kit/Piece.cpp
+        ../src/luminumbra_client/app/WorldContentKit.cpp
+        ../src/luminumbra_common/destruction/FractureSet.cpp
+        ../src/luminumbra_common/authoring/VariationSet.cpp
+        morph_asset_processor.cpp
+        ../src/luminumbra_common/animation/MorphMesh.cpp
+        ../src/luminumbra_common/core/FilesystemPath.cpp
+        ../src/luminumbra_common/authoring/PrefabDigest.cpp)
+    target_include_directories(kit_loader PRIVATE ../src ../src/luminumbra_common ../include)
+    target_include_directories(kit_loader SYSTEM PRIVATE ../vendor/cgltf)
+    target_link_libraries(kit_loader PRIVATE nlohmann_json kit_mesh_codec)
+    luminumbra_configure_first_party_target(kit_loader)
+    luminumbra_pin_fp_determinism(kit_loader)
+endif()
+
+set(kit_checker "${CMAKE_CURRENT_BINARY_DIR}/lum-kit-check.pyz")
+add_custom_command(OUTPUT "${kit_checker}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
+            --bundle "${kit_checker}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_check.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/asset_kit.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/physical_materials.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/matlib.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_finish.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_finish.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_geometry.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/prop_rig.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_contract.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/blender/validate_glb.py" VERBATIM)
+add_custom_target(kit_sdk DEPENDS "${kit_checker}")
+install(FILES "${kit_checker}" DESTINATION bin COMPONENT KitSDK EXCLUDE_FROM_ALL)

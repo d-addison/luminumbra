@@ -3,10 +3,16 @@
 #include "ModeIncludes.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <ratio>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "luminumbra_common/net/ReplicationAdmission.h"
 
@@ -35,37 +41,67 @@ inline bool AwaitReplicationAdmission(Luminumbra::Net::AdmittedReplicationTransp
 }
 
 struct RuntimeTcpClientSlot {
-    static constexpr std::chrono::seconds kHelloTimeout{10};
-
     std::uint32_t client_id = 0;
-    std::uint16_t port = 0;
     std::unique_ptr<Luminumbra::Net::TcpTransport> transport;
-    bool accepted = false;
-    bool connected = false;
+    bool accepted = false; // Retain admission history after departure.
     std::uint64_t joined_tick = 0;
     std::uint64_t left_tick = 0;
+    std::uint32_t last_ack = 0;
     float initial_x = 0.0f;
-    bool accepting = false;
-    bool awaiting_hello = false;
-    // Transport-only deadline, valid while awaiting_hello; never uses simulation ticks.
-    std::chrono::steady_clock::time_point hello_deadline{};
-    std::future<bool> accept_result;
+};
+
+class RuntimeTcpHost {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds kHelloTimeout{10};
+    // Preserve the previous maximum slot count independently of the selected port.
+    static constexpr std::uint32_t kMaxClients = 65535;
+
+    bool Listen(const ServerCliOptions& options, std::uint32_t clients);
+    [[nodiscard]] std::uint16_t port() const {
+        return m_listener.port();
+    }
+    [[nodiscard]] nlohmann::json Endpoint() const;
+    [[nodiscard]] std::size_t pending_count() const {
+        return m_pending.size();
+    }
+    std::vector<RuntimeTcpClientSlot>& slots() {
+        return m_slots;
+    }
+
+    // Pump replication first so a FIN and a reconnect in one tick release the old id first.
+    std::uint32_t Prune(Luminumbra::Net::ReplicationServer& server,
+                        std::uint64_t tick,
+                        const std::function<void(std::uint32_t)>& stop);
+    [[nodiscard]] std::vector<RuntimeTcpClientSlot*> Poll(const Luminumbra::Net::HelloMsg& expected,
+                                                          std::uint64_t tick,
+                                                          Clock::time_point now = Clock::now());
+
+private:
+    struct Pending {
+        std::unique_ptr<Luminumbra::Net::TcpTransport> transport;
+        Clock::time_point deadline{};
+    };
+
+    Luminumbra::Net::TcpListener m_listener;
+    std::string m_host;
+    std::vector<RuntimeTcpClientSlot> m_slots;
+    std::deque<Pending> m_pending;
 };
 
 Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOptions& options);
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options);
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
+                                     const Luminumbra::Replay::ReplayHeader& header);
 // Refuses invalid or unmatched identities before playback can create a world.
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
-                       const Luminumbra::Replay::ReplayHeader& header);
+                       const Luminumbra::Replay::ReplayHeader& header,
+                       Luminumbra::Replay::ConfigurationRefusal* refusal = nullptr);
 std::uint32_t ExpectedNetworkClients(const ServerCliOptions& options);
 std::uint32_t LocalNetworkPlayerId(const ServerCliOptions& options);
 bool ResolveNetworkClientPort(std::uint16_t base_port,
                               std::uint32_t client_id,
                               std::uint16_t& out_port);
-void StartRuntimeTcpAccept(RuntimeTcpClientSlot& slot);
-bool PollRuntimeTcpAccept(RuntimeTcpClientSlot& slot, const Luminumbra::Net::HelloMsg& expected);
-bool PollRuntimeTcpAccept(RuntimeTcpClientSlot& slot,
-                          const Luminumbra::Net::HelloMsg& expected,
-                          std::chrono::steady_clock::time_point now);
 Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options);
 void CloseRuntimeTcpSlot(RuntimeTcpClientSlot& slot);

@@ -4,6 +4,7 @@
 #include "FarLodStore.h"
 #include "core/Crc32.h"
 #include "systems/SHIELD_WorldSystem.h"
+#include "systems/WaterCascade.h"
 #include "systems/WaterSystem.h"
 #include "world/Chunk.h"
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <new>
 #include <set>
+#include <span>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -295,7 +297,7 @@ MaterialType GetTerrainMaterialAt(const Systems::SHIELD_WorldSystem& world_syste
     // disabled this reproduces the legacy Sand/Grass/Soil/Stone bands
     // bit-for-bit.
     const float terrain_height = world_system.GetTerrainHeightAt(world_pos.x, world_pos.z);
-    const u8 biome_id = world_system.BiomeIdAt(world_pos.x, world_pos.z);
+    const u8 biome_id = world_system.SurfaceBiomeIdAt(world_pos.x, world_pos.z);
     const bool river_bank = world_system.RiverInfluenceAt(world_pos.x, world_pos.z) > 0.25f;
     return world_system.SurfaceMaterialForColumn(world_pos.y, terrain_height, biome_id, river_bank);
 }
@@ -521,6 +523,14 @@ bool HasCompleteWaterGrid(const Chunk& chunk, int resolution) {
 constexpr std::int32_t kMinRenderableWaterDepthMm = 50; // 5 cm, shared by sampling and culling
 // Every blended corner stays within this band of each contributing surface.
 constexpr float kMaxWaterCornerBandM = 0.5f;
+// Wet cells up to this far apart still share one corner height, so a river
+// stepping down a slope stays one watertight sheet. Unshared steps leave open
+// risers between flat treads, and the bed shows through them as a sawtooth.
+// A corner then sits at most half this step from its own cell's surface, so
+// on the finest grid (1 m cells) every triangle keeps a normal Y of at least
+// 1/sqrt(1 + 2 * 3^2), above the 0.2 near-vertical water audit bound. Taller
+// steps (real falls) stay hard steps and are drawn by the waterfall pass.
+constexpr float kMaxWaterWeldStepM = 3.0f;
 
 // The captured ring of cells around a chunk's water grid (see WaterRingIndex).
 // A ring of the wrong size is ignored.
@@ -529,13 +539,62 @@ struct WaterCellRing {
     const std::vector<std::int32_t>* depth_mm = nullptr;
 };
 
+struct WaterGridView {
+    std::span<const float> water_level_data;
+    std::span<const std::int32_t> water_depth_mm;
+};
+
+struct CascadeGrid {
+    std::vector<float> levels;
+    std::vector<std::int32_t> depths;
+    std::vector<float> ring_levels;
+    std::vector<std::int32_t> ring_depths;
+
+    // Project each sample once, before interpolation. The same cell centre
+    // and edit-aware bed are available on either side of a column seam.
+    void project(const Systems::WaterCascade& cascade,
+                 glm::vec2 origin,
+                 glm::vec2 pitch,
+                 int resolution,
+                 WaterGridView& grid,
+                 WaterCellRing& ring) {
+        const auto cells = static_cast<std::size_t>(resolution * resolution);
+        if (grid.water_depth_mm.size() == cells) {
+            const auto local = grid.water_level_data.first(cells);
+            levels.assign(local.begin(), local.end());
+            depths.assign(grid.water_depth_mm.begin(), grid.water_depth_mm.end());
+            grid = {levels, depths};
+        }
+        if (ring.level->size() == WaterRingCellCount(resolution) &&
+            ring.depth_mm->size() == WaterRingCellCount(resolution)) {
+            ring_levels = *ring.level;
+            ring_depths = *ring.depth_mm;
+            ring = {&ring_levels, &ring_depths};
+        }
+        for (int z = -1; z <= resolution; ++z) {
+            for (int x = -1; x <= resolution; ++x) {
+                const auto slot = WaterRingIndex(resolution, x, z);
+                const auto centre = origin + (glm::vec2(x, z) + 0.5f) * pitch;
+                if (slot == kNoWaterRingCell) {
+                    if (!levels.empty()) {
+                        const auto i = static_cast<std::size_t>(z * resolution + x);
+                        cascade.project(centre, levels[i], depths[i], pitch.x);
+                    }
+                } else if (!ring_levels.empty()) {
+                    cascade.project(centre, ring_levels[slot], ring_depths[slot], pitch.x);
+                }
+            }
+        }
+    }
+};
+
 // Surface height at grid corner (corner_x, corner_z), 0..resolution on each
 // axis. The corner is shared by the four cells around it, in this fixed
 // footprint order: (-1,-1), (0,-1), (-1,0), (0,0). Cells beyond this chunk's
 // grid come from the ring. Footprint, weights and ordering depend only on
 // the cells' world positions, so the chunk across a shared edge computes the
 // identical value from the same cells.
-float SampleChunkWaterLevel(const Chunk& chunk,
+float SampleChunkWaterLevel(const WaterGridView& chunk,
                             int corner_x,
                             int corner_z,
                             int resolution,
@@ -607,13 +666,13 @@ float SampleChunkWaterLevel(const Chunk& chunk,
     }
 
     // Cluster by footprint alone so all quads touching a corner within a
-    // cluster share its height. Cells farther apart than two bands stay hard
-    // steps; comparing to the lowest member prevents transitive blending.
+    // cluster share its height. Cells farther apart than the weld step stay
+    // hard steps; comparing to the lowest member prevents transitive blending.
     for (std::size_t begin = 0; begin < contributor_count;) {
         std::size_t end = begin + 1;
         const float cluster_min = contributors[begin].level;
         while (end < contributor_count &&
-               contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM) {
+               contributors[end].level - cluster_min <= kMaxWaterWeldStepM) {
             ++end;
         }
         if (reference_index >= begin && reference_index < end) {
@@ -629,13 +688,46 @@ float SampleChunkWaterLevel(const Chunk& chunk,
             const float height = surface_sum / weight_sum;
             const float lower = contributors[end - 1].level - kMaxWaterCornerBandM;
             const float upper = cluster_min + kMaxWaterCornerBandM;
-            // Rounding can invert the interval; its midpoint keeps the shared
-            // boundary within rounding tolerance of every contributor's band.
+            // Within two bands the clamp keeps every contributor's band. A
+            // wider (welded) cluster, or rounding, inverts the interval; its
+            // midpoint is the one height every member's quad can share.
             return lower <= upper ? std::clamp(height, lower, upper) : 0.5f * (lower + upper);
         }
         begin = end;
     }
     return reference_surface;
+}
+
+// Round a right-angle turn toward the midpoints of its two exposed edges.
+// Stay below a quarter cell so the tip of a one-cell-wide spit keeps
+// positive triangle area. The four cells around the corner determine
+// the same offset for every incident quad, independent of traversal order.
+// Leave chunk boundaries fixed so missing neighbours cannot open a seam.
+Vec3 ShorelineOffset(const WaterGridView& grid, int x, int z, int resolution, Vec3 pitch) {
+    if (x == 0 || z == 0 || x == resolution || z == resolution)
+        return Vec3(0);
+
+    int wet = 0;
+    Vec3 toward_wet(0);
+    float low = std::numeric_limits<float>::max();
+    float high = std::numeric_limits<float>::lowest();
+    for (int dz = -1; dz <= 0; ++dz) {
+        for (int dx = -1; dx <= 0; ++dx) {
+            const auto i = static_cast<std::size_t>((z + dz) * resolution + x + dx);
+            const float level = grid.water_level_data[i];
+            if (grid.water_depth_mm[i] <= kMinRenderableWaterDepthMm || !std::isfinite(level))
+                continue;
+            low = std::min(low, level);
+            high = std::max(high, level);
+            ++wet;
+            toward_wet += Vec3(2 * dx + 1, 0, 2 * dz + 1);
+        }
+    }
+    // Keep straight edges, diagonal contacts and river steps on the grid.
+    // A convex tip moves toward the wet cell, a notch toward the dry cell.
+    if ((wet != 1 && wet != 3) || high - low > kMaxWaterCornerBandM)
+        return Vec3(0);
+    return pitch * toward_wet * (wet == 1 ? 0.20f : -0.20f);
 }
 
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
@@ -1312,7 +1404,7 @@ FarLodRegionMeshStats GenerateFarLodRegionMesh(const World::FarLodTile& tile,
     // sample positions with the neighboring region (no crack on same-tier
     // boundaries), and the skirt masks the residual mismatch on tier
     // boundaries (F1 vs F2 sample density, live ring vs F1).
-    const float drop = step;
+    const float drop = World::FarLodSkirtDepthMeters(tile.tier);
     const auto add_skirt_edge = [&](u32 top_a, u32 top_b, const Vec3& outward) {
         // copy the two source vertices BY VALUE.
         // The four push_back calls below can reallocate `vertices`, and the
@@ -1674,7 +1766,7 @@ FarLodRegionMeshStats GenerateFarLodRegionMesh(const World::FarLodTile& tile,
                 }
     }
 
-    const float drop = static_cast<float>(step_i);
+    const float drop = World::FarLodSkirtDepthMeters(tile.tier);
     const auto skirt = [&](u32 a_index, u32 b_index, const Vec3& out) {
         const VoxelVertex a = vertices[a_index], b = vertices[b_index];
         const u32 base = static_cast<u32>(vertices.size());
@@ -1801,20 +1893,24 @@ void PolygoniseTerrain(const Systems::SHIELD_WorldSystem& world_system,
     // that only this chunk can emit.
     bool has_solid = false;
     bool has_air = false;
+    bool has_non_finite = !std::isfinite(isolevel);
 
+    // Validate the entire fixed-size lattice (at most kFullLatticeCount samples),
+    // including samples after the first crossing and those skipped at coarse LODs.
     for (float val : chunk.sdf_data) {
+        if (!std::isfinite(val)) {
+            has_non_finite = true;
+            break;
+        }
         if (val < isolevel) {
             has_solid = true;
         } else {
             has_air = true;
         }
-        if (has_solid && has_air) {
-            break;
-        }
     }
 
-    if (!has_solid || !has_air) {
-        // Chunk is entirely above or below the surface
+    if (has_non_finite || !has_solid || !has_air) {
+        // Invalid input or a chunk entirely above or below the surface.
         chunk.mesh_vertices.clear();
         chunk.mesh_indices.clear();
         const auto elapsed_us =
@@ -2228,11 +2324,11 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     };
     // Scratch inputs were captured on the owner thread; workers never consult
     // the mutable residency index. Direct meshing uses the same column source.
-    const auto& water_source =
+    const auto& source =
         chunk.water_mesh_inputs_captured ? chunk : world_system.column_water_mesh_source(chunk);
-    const int resolution = water_source.current_water_resolution.load(std::memory_order_acquire);
+    const int resolution = source.current_water_resolution.load(std::memory_order_acquire);
     // Supported water detail levels bound each mesh to 32*32 quads.
-    if (resolution <= 1 || resolution > 32 || !HasCompleteWaterGrid(water_source, resolution)) {
+    if (resolution <= 1 || resolution > 32 || !HasCompleteWaterGrid(source, resolution)) {
         chunk.water_mesh_vertices.clear();
         chunk.water_mesh_indices.clear();
         chunk.water_mesh_generated.store(false, std::memory_order_release);
@@ -2259,7 +2355,7 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     // height) was wrongly judged "underground" and never rendered. The per-cell depth is
     // edit-aware, so dug/rain ponds show.
     const bool have_depth =
-        (water_source.water_depth_mm.size() ==
+        (source.water_depth_mm.size() ==
          static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution));
 
     // Direct meshing reads the adjacent columns now; scratch meshing was handed the
@@ -2270,7 +2366,7 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
         world_system.capture_water_mesh_ring(
             chunk, resolution, direct_ring_level, direct_ring_depth_mm);
     }
-    const WaterCellRing ring =
+    WaterCellRing ring =
         chunk.water_mesh_inputs_captured
             ? WaterCellRing{&chunk.water_mesh_ring_level, &chunk.water_mesh_ring_depth_mm}
             : WaterCellRing{&direct_ring_level, &direct_ring_depth_mm};
@@ -2278,14 +2374,29 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     const float cell_width_x = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(resolution);
     const float cell_width_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(resolution);
 
+    WaterGridView water_source{source.water_level_data, source.water_depth_mm};
+    CascadeGrid projected;
+    if (world_system.get_params().rivers_enabled) {
+        const glm::vec2 origin(chunk_base_pos.x, chunk_base_pos.z);
+        const glm::vec2 pitch(cell_width_x, cell_width_z);
+        const Systems::WaterCascade cascade(world_system.waterfall_sites_for_meshing(),
+                                            origin - pitch,
+                                            origin + glm::vec2(CHUNK_SIZE_X, CHUNK_SIZE_Z) + pitch);
+        if (!cascade.empty()) {
+            projected.project(cascade, origin, pitch, resolution, water_source, ring);
+        }
+    }
+
     for (int z = 0; z < resolution; ++z) {
         for (int x = 0; x < resolution; ++x) {
             const auto cell_index =
                 static_cast<std::size_t>(z) * static_cast<std::size_t>(resolution) +
                 static_cast<std::size_t>(x);
+            // Retain the original column owner even where a cascade crosses a Y seam.
             const float surface = water_source.water_level_data[cell_index];
-            if (!std::isfinite(surface) || surface < chunk.water_mesh_min_y ||
-                surface >= chunk.water_mesh_max_y) {
+            if (!std::isfinite(surface) ||
+                source.water_level_data[cell_index] < chunk.water_mesh_min_y ||
+                source.water_level_data[cell_index] >= chunk.water_mesh_max_y) {
                 continue;
             }
             // Get the water surface heights at the four corners of this water grid cell
@@ -2332,6 +2443,14 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                 Vec3 p11 = {static_cast<float>(x + 1) * cell_width_x,
                             water_h11 - static_cast<float>(chunk_base_pos.y),
                             static_cast<float>(z + 1) * cell_width_z};
+
+                if (have_depth) {
+                    const Vec3 pitch(cell_width_x, 0, cell_width_z);
+                    p00 += ShorelineOffset(water_source, x, z, resolution, pitch);
+                    p10 += ShorelineOffset(water_source, x + 1, z, resolution, pitch);
+                    p01 += ShorelineOffset(water_source, x, z + 1, resolution, pitch);
+                    p11 += ShorelineOffset(water_source, x + 1, z + 1, resolution, pitch);
+                }
 
                 water_vertices.push_back({p00, normal, water_mat_id});
                 water_vertices.push_back({p01, normal, water_mat_id});

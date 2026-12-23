@@ -27,6 +27,7 @@
 #include "luminumbra_common/net/NetworkSim.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/replay/ReplayStream.h"
+#include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 
 namespace net = Luminumbra::Net;
@@ -106,7 +107,7 @@ bool SendPeerHello(net::ILockstepTransport& peer, const net::LockstepConfig& con
     return peer.SendFrame(net::EncodeHello(net::MakeLockstepHello(remote)));
 }
 
-TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
+void ExpectCursorDesync(bool reuse_world_hash) {
     namespace P = Luminumbra::Persistence;
     Luminumbra::WorldStreamingState state;
     for (const std::uint64_t peer_cursor : {std::uint64_t{0}, std::uint64_t{66}}) {
@@ -135,8 +136,8 @@ TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
         ASSERT_EQ(session.PumpTick(2).outcome, net::TickOutcome::Advanced);
         const auto sub = P::ComputeWorldStreamingStateSubHashes(state, peer_cursor);
         const net::HashMsg mismatch{.tick = 1,
-                                    .world_hash =
-                                        P::ComputeWorldStreamingStateHash(state, peer_cursor),
+                                    .world_hash = P::ComputeWorldStreamingStateHash(
+                                        state, reuse_world_hash ? 65 : peer_cursor),
                                     .terrain = sub.terrain,
                                     .water = sub.water,
                                     .entities = sub.entities};
@@ -145,6 +146,15 @@ TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
         EXPECT_EQ(session.Status().desync_section, "water/cursor");
         EXPECT_EQ(session.Status().desync_tick, 1u);
     }
+}
+
+TEST(LockstepSessionTest, CursorOnlyDifferenceReportsWaterCursor) {
+    ExpectCursorDesync(false);
+}
+
+TEST(LockstepSessionTest, MatchingWorldHashCannotHideChangedWaterCursor) {
+    // A stale composite must not mask a discrepant water checkpoint on the wire.
+    ExpectCursorDesync(true);
 }
 
 // Reject a selected message and report a disconnected peer. Buffered receive frames
@@ -3673,4 +3683,161 @@ TEST(LockstepSessionTest, RecorderSetupRefusalNamesTheFailingStepInReplayError) 
     EXPECT_EQ(session.Status().replay_error, error);
     EXPECT_FALSE(fs::exists(dump));
     ASSERT_TRUE(fs::remove(blocker));
+}
+
+namespace {
+constexpr luminumbra::body::BodyKey kFirstControlled{luminumbra::body::BodyKind::Avatar, 1, 1};
+constexpr luminumbra::body::BodyKey kSecondControlled{luminumbra::body::BodyKind::Avatar, 2, 1};
+
+std::vector<std::uint8_t> PeerContribution(std::uint64_t tick, bool first) {
+    // The lower client ID owns the higher source ID.
+    return replay::EncodeBodyTick(
+        {tick,
+         1,
+         {{first ? 80u : 10u, first ? kFirstControlled : kSecondControlled, 1, 1, {}, {}, 0}}});
+}
+
+void CheckScheduledBodyRefusal(const net::LockstepConfig& config) {
+    // A scheduled identity still owns admission, including a mismatched
+    // version that now also identifies the body codec.
+    for (const auto version : {replay::kLrec1BodyVersion, replay::kLrec1BodyElidedVersion}) {
+        auto scheduled = config;
+        scheduled.system_config_identity =
+            std::string(Luminumbra::Systems::WeatherSchedule::kIdentityPrefix) +
+            config.system_config_identity;
+        auto wrong = std::make_shared<replay::ReplayHeader>(*config.replay_header);
+        wrong->version = version;
+        scheduled.replay_header = wrong;
+        auto [local, peer] = net::MakeLoopbackPair();
+        net::LockstepSession session(scheduled, local.get(), {});
+        ASSERT_TRUE(SendPeerHello(*peer, scheduled));
+        EXPECT_FALSE(session.Handshake());
+        EXPECT_EQ(session.Status().handshake_error, "scheduled weather is unsupported by lockstep");
+    }
+}
+
+void CheckConfirmedBodyDump(const std::string& path,
+                            const net::TickResult& last,
+                            const net::LockstepStatus& status) {
+    const auto dump = replay::ReadReplay(path);
+    if (!dump.has_value())
+        FAIL() << "confirmed dump " << status.replay_error;
+    ASSERT_EQ(dump->inputs.size(), 2u);
+    EXPECT_EQ(dump->inputs.back().inputs, last.local_inputs);
+    EXPECT_EQ(dump->header.version, replay::kLrec1BodyVersion);
+    ASSERT_EQ(dump->checkpoints.size(), 1u);
+    EXPECT_EQ(dump->checkpoints.front().tick, 2u);
+}
+
+} // namespace
+
+TEST(BodyReplayCheckpoints, Confirmed) {
+    struct Observation {
+        bool refuse = false;
+        std::vector<std::uint32_t> applied;
+        std::vector<replay::InputRecord> recorded;
+    };
+    auto config = MakeConfig(0, 1);
+    auto header = std::make_shared<replay::ReplayHeader>();
+    header->version = replay::kLrec1BodyVersion;
+    header->seed = replay::kResolvedSeedTag | config.seed;
+    header->tick_rate_hz = 30;
+    header->preset = config.preset;
+    header->preset_content_hash = config.preset_content_hash;
+    header->system_config_identity = config.system_config_identity;
+    auto& boot = header->authority_boot.emplace();
+    boot.resolved_world_seed = static_cast<std::uint32_t>(config.seed);
+    boot.system_config_identity = config.system_config_identity;
+    boot.authority_rules_revision =
+        luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision;
+    boot.bodies = replay::MakeBodyReplayBoot(
+        boot.authority_rules_revision,
+        {{80, kFirstControlled, false, {}, {}}, {10, kSecondControlled, false, {}, {}}});
+    config.replay_header = header;
+    CheckScheduledBodyRefusal(config);
+    net::LockstepHooks hooks;
+    hooks.collect_local_input = [](std::uint64_t tick, void*) {
+        return PeerContribution(tick, true);
+    };
+    hooks.apply_body_step = [](replay::BodyTickRecord& record, void* user) {
+        auto& observation = *static_cast<Observation*>(user);
+        for (auto& source : record.sources) {
+            observation.applied.push_back(source.source);
+            source.gap_run = static_cast<std::uint8_t>(record.tick);
+        }
+        return !observation.refuse;
+    };
+    hooks.capture_hashes = [](std::uint64_t tick, net::HashMsg& out, void*) {
+        out = {tick, "world", "terrain", "water", "entities"};
+    };
+    hooks.record_replay_tick =
+        [](std::uint64_t tick, const auto& bytes, const net::HashMsg*, void* user) {
+            static_cast<Observation*>(user)->recorded.push_back({tick, bytes});
+        };
+    {
+        auto mismatched = std::make_shared<replay::ReplayHeader>(*header);
+        mismatched->authority_boot.emplace(boot).bodies = replay::MakeBodyReplayBoot(
+            boot.authority_rules_revision,
+            {{80, kFirstControlled, false, {1, 0, 0}, {}}, {10, kSecondControlled, false, {}, {}}});
+        auto remote = config;
+        remote.replay_header = mismatched;
+        auto [local, peer] = net::MakeLoopbackPair();
+        net::LockstepSession session(config, local.get(), hooks);
+        ASSERT_TRUE(SendPeerHello(*peer, remote));
+        EXPECT_FALSE(session.Handshake()) << "different initial body roster";
+    }
+    for (const auto mode : {"refused", "wrong owner", "unknown target", "confirmed"}) {
+        SCOPED_TRACE(mode);
+        const bool wrong_owner = std::string_view(mode) == "wrong owner";
+        const bool unknown_target = std::string_view(mode) == "unknown target";
+        Observation seen;
+        seen.refuse = std::string_view(mode) == "refused";
+        hooks.user = &seen;
+        auto [local, peer] = net::MakeLoopbackPair();
+        net::LockstepSession session(config, local.get(), hooks);
+        const auto path = (LockstepTempDir() / "confirmed.lrec1").string();
+        session.SetDumpPath(path);
+        ASSERT_TRUE(SendPeerHello(*peer, config));
+        ASSERT_TRUE(session.Handshake()) << session.Status().handshake_error;
+        ASSERT_TRUE(peer->SendFrame(net::EncodeInput({2, 1, PeerContribution(2, false)})));
+        EXPECT_EQ(session.PumpTick(2).outcome, net::TickOutcome::WaitingForPeer);
+        EXPECT_TRUE(seen.recorded.empty()) << "speculative tick recorded";
+        EXPECT_TRUE(seen.applied.empty());
+        EXPECT_EQ(session.Status().agreed_tick, 0u);
+        auto contribution = PeerContribution(1, wrong_owner);
+        if (unknown_target) {
+            replay::BodyTickRecord changed;
+            ASSERT_TRUE(replay::DecodeBodyTick(contribution, changed));
+            ++changed.sources.front().key.generation;
+            contribution = replay::EncodeBodyTick(changed);
+        }
+        ASSERT_TRUE(peer->SendFrame(net::EncodeInput({1, 1, contribution})));
+        const auto first = session.PumpTick(2);
+        if (wrong_owner || unknown_target || seen.refuse) {
+            EXPECT_EQ(first.outcome, net::TickOutcome::Desync);
+            EXPECT_EQ(session.Status().desync_section, "body_input");
+            EXPECT_EQ(session.Status().agreed_tick, 0u);
+            EXPECT_TRUE(seen.recorded.empty()) << "refused tick recorded";
+            EXPECT_EQ(seen.applied.empty(), wrong_owner || unknown_target) << "target generation";
+            continue;
+        }
+        EXPECT_EQ(seen.applied, (std::vector<std::uint32_t>{10, 80})) << "source order";
+        ASSERT_EQ(first.outcome, net::TickOutcome::Advanced);
+        ASSERT_EQ(seen.recorded.size(), 1u);
+        EXPECT_EQ(first.local_inputs, seen.recorded.front().inputs);
+        const auto last = session.PumpTick(2);
+        ASSERT_EQ(last.outcome, net::TickOutcome::Advanced);
+        EXPECT_TRUE(last.ran_hash_exchange);
+        ASSERT_EQ(seen.recorded.size(), 2u);
+        replay::BodyTickRecord consumed;
+        ASSERT_TRUE(replay::DecodeBodyTick(seen.recorded.back().inputs, consumed));
+        ASSERT_EQ(consumed.sources.size(), 2u);
+        EXPECT_EQ(consumed.sources.front().key, kSecondControlled);
+        EXPECT_EQ(consumed.sources.back().key, kFirstControlled);
+        EXPECT_EQ(consumed.sources.front().gap_run, 2u);
+        ASSERT_TRUE(peer->SendFrame(net::EncodeHash({2, "world", "terrain", "water", "wrong"})));
+        EXPECT_EQ(session.PumpTick(2).outcome, net::TickOutcome::Desync);
+        EXPECT_EQ(session.Status().desync_section, "entities");
+        CheckConfirmedBodyDump(path, last, session.Status());
+    }
 }

@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
 
 import validate_visual_catalog as check
 import render_visual_catalog as render
@@ -163,8 +164,18 @@ class CatalogTests(unittest.TestCase):
         path = self.root / "src/luminumbra_client/core/RuntimeScenarioConfig.h"
         previous = path.read_bytes()
         try:
-            path.write_bytes(previous + b'\nbool new_capture() { return scenario == "new_capture"; }\n')
+            path.write_bytes(previous + b'\nbool new_capture() { return scenario == ScenarioName::new_capture; }\n')
             self.rejected("selector discovery")
+        finally:
+            path.write_bytes(previous)
+
+    def test_non_visual_selector_exemption_cannot_go_stale(self):
+        path = self.root / "src/luminumbra_client/core/RuntimeScenarioConfig.h"
+        previous = path.read_bytes()
+        try:
+            path.write_bytes(previous.replace(b'return scenario == ScenarioName::perf_lever_timing;',
+                                              b'return scenario == ScenarioName::retired_timing;'))
+            self.rejected("non-visual selector exemption")
         finally:
             path.write_bytes(previous)
 
@@ -211,8 +222,8 @@ class CatalogTests(unittest.TestCase):
             for redirected in (candidate.parent, candidate):
                 with self.subTest(path=redirected):
                     def lstat(path, *args, **kwargs):
-                        if path == redirected:
-                            mode = stat.S_IFDIR if path == candidate.parent else stat.S_IFREG
+                        if same_path(path, redirected):
+                            mode = stat.S_IFDIR if same_path(path, candidate.parent) else stat.S_IFREG
                             return mock.Mock(st_mode=mode, st_file_attributes=0x400)
                         return original_lstat(path, *args, **kwargs)
                     with mock.patch.object(Path, "lstat", new=lstat):
@@ -224,7 +235,7 @@ class CatalogTests(unittest.TestCase):
         candidate = root / check.CATALOG
         original_resolve = Path.resolve
         def resolve(path, *args, **kwargs):
-            if path == candidate:
+            if same_path(path, candidate):
                 return root.parent / "outside.json"
             return original_resolve(path, *args, **kwargs)
         with mock.patch.object(Path, "resolve", new=resolve):
@@ -245,7 +256,7 @@ class CatalogTests(unittest.TestCase):
                 # Exercise the same refusal without requiring link privileges.
                 original_lstat = Path.lstat
                 def lstat(path, *args, **kwargs):
-                    if path == link:
+                    if same_path(path, link):
                         return mock.Mock(st_mode=stat.S_IFLNK, st_file_attributes=0)
                     return original_lstat(path, *args, **kwargs)
                 stack.enter_context(mock.patch.object(Path, "lstat", new=lstat))

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -74,13 +75,18 @@ using Luminumbra::world::GameSession;
 // within-run path stability still holds. The destructor removes the tree.
 class HeadlessRoot {
 public:
-    explicit HeadlessRoot(bool historical_physics_scenario = false) {
+    explicit HeadlessRoot(bool historical_physics_scenario = false,
+                          bool pre_revision_3_default = false) {
         root_ = Luminumbra::TestSupport::CreateUniqueTempDirectory(
             "luminumbra_water_determinism_test_");
         const fs::path src(LUMINUMBRA_SOURCE_ROOT);
         fs::create_directories(root_ / "worlds" / "atlas" / "presets");
-        fs::copy_file(src / "worlds" / "atlas" / "presets" / "default.json",
-                      root_ / "worlds" / "atlas" / "presets" / "default.json");
+        // The flow-scaling scenario also depends on the original river and climate inputs.
+        // Boot-settle goldens and budgets were measured on the pre-revision-3 default terrain.
+        const auto preset_path = historical_physics_scenario || pre_revision_3_default
+                                     ? src / "test/fixtures/worldgen/default-rev8.json"
+                                     : src / "worlds/atlas/presets/default.json";
+        fs::copy_file(preset_path, root_ / "worlds/atlas/presets/default.json");
         if (historical_physics_scenario) {
             const auto path = root_ / "worlds" / "atlas" / "presets" / "default.json";
             std::ifstream input(path);
@@ -897,19 +903,26 @@ TEST(WaterDeterminism, WaterResolutionMigrationConvergesAtLoadBothWays) {
 // Medium's physics: a pit dug beside a settled water body fills with the same physical volume,
 // and a dam raised under it displaces the same physical volume out of the edit disc.
 //
-// The activity-priority budget keeps the edited flow front in High's smaller window, so compare at
-// the same wall-clock horizon. Cadence remains the scheduler's domain (not folded into the physics
-// constants), and the half-fill bound carries 2x safety for grid-discretization differences.
+// Two resolution-parity probes share one harness. The only difference is who decides how often a
+// chunk is simulated:
+//   * HighResWaterMatchesMediumPhysicsPerSimPass compares the solver itself. Both resolutions step
+//     every awake chunk every tick (the boot-settle mode, which lifts the cell-budget window), so
+//     High/Medium differ only by the resolution-scaled constants. Bands [0.85, 1.30] (pit fill) and
+//     [0.15, 1.50] (dam displacement).
+//   * HighResWaterFrontKeepsPriorityCadenceOverMediumFlatWindow keeps the shipped cell-budget
+//     windows. Medium's flat rotating window steps each of the ~375 awake chunks in the capped
+//     disc about 15% of ticks, while High's activity-priority window steps the edited front chunks
+//     up to every tick (a dam: 192 of 192 ticks) and starves quiet chunks. That deliberate
+//     difference, not the physics, produced the settled-probe excess of issue #1583: with the
+//     window removed the same probe measures pit 0.95-1.05x and dam 0.72-0.82x at 4..192 ticks,
+//     while with the windows in place the pit reads 2.0-2.8x early and 1.44x at 128 ticks, and
+//     the dam 0.05x. Cadence remains the scheduler's domain (not folded into the physics
+//     constants), so this probe keeps wide bounds around the measured wall-clock behaviour.
+// The half-fill bound carries 2x safety for grid-discretization differences.
 //
-// Bands compare High(T)/Medium(T) area-normalized volumes:
-//   pit fill  [0.85, 1.60] — the old fixed 80-tick baseline concealed an excess. From a settled
-//     baseline, squared gain everywhere measures 1.76x; linear gain on free-fall edges (a finite
-//     rim drop) measures 1.45x. The upper bound is that measurement plus headroom, so a further
-//     speed-up still fails; issue #1583 restores the original 1.30 bound.
-//   dam displacement [0.025, 1.50] — settled, High keeps the response direction but displaces
-//     0.05x of Medium (0.18x before the free-fall gain). Unscaled constants measured a positive
-//     fill (the response was slower than river inflow), so the sign still separates sharply;
-//     #1583 restores the original 0.15 floor.
+// Bands compare High(T)/Medium(T) area-normalized volumes. Before the settled baseline, the old
+// fixed 80-tick bed edit concealed the cadence effect. Unscaled constants measured a positive dam
+// fill (the response was slower than river inflow), so the sign still separates sharply.
 // All-integer sim, one seed, capped streaming disc -> deterministic and bounded.
 // Both discs must stay within these physical-volume spans for 64 consecutive ticks.
 // 128 mm*m^2 over the 14 m disc is about 0.21 mm mean depth. A river crosses the 48 m disc and
@@ -1016,7 +1029,8 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
                                           std::int32_t delta_mm,
                                           int probe_ticks,
                                           int max_ticks,
-                                          std::int64_t target_fill) {
+                                          std::int64_t target_fill,
+                                          bool step_every_awake_chunk) {
     JobSystem jobs;
     jobs.startup();
     PhysicsCompareResult r;
@@ -1032,6 +1046,11 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
         session.SetRootPath(root);
         session.SetWaterHighResEnabled(high_res);
         EXPECT_TRUE(session.CreateWorld("PhysCompare", "777", "default"));
+        if (step_every_awake_chunk) {
+            // The boot-settle mode steps every awake chunk each tick instead of the resolution's
+            // cell-budget window, so the comparison no longer depends on scheduler cadence.
+            session.GetWaterSystem()->SetBootSettleMode(true);
+        }
         SHIELD_WorldSystem* world = session.GetWorldSystem();
         EXPECT_EQ(world->get_params().surface_sampling_revision, 1);
         EXPECT_FALSE(world->get_params().island_mask_enabled);
@@ -1101,57 +1120,324 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
     return r;
 }
 
-TEST(WaterDeterminism, HighResWaterMatchesMediumPhysicsPerSimPass) {
+struct ParityBands {
+    int pit_min_permille; // High pit fill / Medium pit fill, lower bound
+    int pit_max_permille; // upper bound
+    int dam_min_permille; // High dam displacement / Medium dam displacement, lower bound
+    int dam_max_permille; // upper bound
+};
+
+void expect_high_matches_medium(bool step_every_awake_chunk, const ParityBands& bands) {
     // Keep the bed, shoreline and activation used to calibrate both resolution bands.
     // The island mask moves find_wet_anchor; sampling revision 2 changes the resident
     // chunks feeding the capped water scheduler. Neither belongs in a flow-scaling probe.
     const HeadlessRoot root(/*historical_physics_scenario=*/true);
     const int probe_high = kCompareCadence * kCompareMedTicks; // equal wall-clock horizon
     const int max_high = 2 * probe_high;                       // 2x cadence safety
+    const std::string mode =
+        step_every_awake_chunk ? "every awake chunk stepped" : "cell-budget windows";
 
     // PIT: dig the bed 4 m down beside the settled body; water must flow in.
-    const PhysicsCompareResult pit_med = run_bed_edit_compare(
-        root.root_string(), false, -4000, kCompareMedTicks, kCompareMedTicks, 0);
+    const PhysicsCompareResult pit_med = run_bed_edit_compare(root.root_string(),
+                                                              false,
+                                                              -4000,
+                                                              kCompareMedTicks,
+                                                              kCompareMedTicks,
+                                                              0,
+                                                              step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_GT(pit_med.fill_at_probe, 0)
         << "the Medium pit never gained water — the comparability probe is vacuous";
-    const PhysicsCompareResult pit_high = run_bed_edit_compare(
-        root.root_string(), true, -4000, probe_high, max_high, pit_med.fill_at_probe / 2);
+    const PhysicsCompareResult pit_high = run_bed_edit_compare(root.root_string(),
+                                                               true,
+                                                               -4000,
+                                                               probe_high,
+                                                               max_high,
+                                                               pit_med.fill_at_probe / 2,
+                                                               step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_TRUE(pit_med.mass_ok && pit_high.mass_ok) << "mass invariant violated while probing";
-    EXPECT_GE(pit_high.fill_at_probe * 100, pit_med.fill_at_probe * 85)
-        << "High pit fill at the same wall-clock horizon is under 0.85x Medium's ("
-        << pit_high.fill_at_probe << " vs " << pit_med.fill_at_probe
+    EXPECT_GE(pit_high.fill_at_probe * 1000, pit_med.fill_at_probe * bands.pit_min_permille)
+        << mode << ": High pit fill at the same wall-clock horizon is under "
+        << bands.pit_min_permille / 1000.0 << "x Medium's (" << pit_high.fill_at_probe << " vs "
+        << pit_med.fill_at_probe
         << " mm*m^2) — the resolution-scaled constants regressed (unscaled measures ~0.7x)";
-    EXPECT_LE(pit_high.fill_at_probe * 100, pit_med.fill_at_probe * 160)
-        << "High pit fill at the same wall-clock horizon exceeds 1.60x Medium's ("
-        << pit_high.fill_at_probe << " vs " << pit_med.fill_at_probe
-        << " mm*m^2) — High moves water too fast";
+    EXPECT_LE(pit_high.fill_at_probe * 1000, pit_med.fill_at_probe * bands.pit_max_permille)
+        << mode << ": High pit fill at the same wall-clock horizon exceeds "
+        << bands.pit_max_permille / 1000.0 << "x Medium's (" << pit_high.fill_at_probe << " vs "
+        << pit_med.fill_at_probe << " mm*m^2) — High moves water too fast";
     EXPECT_GT(pit_high.half_reach_tick, 0)
-        << "High never reached half of Medium's pit fill within 2x Medium's tick count "
+        << mode
+        << ": High never reached half of Medium's pit fill within 2x Medium's tick count "
            "— settle/fill is stalled, "
            "not merely cadence-lagged";
 
     // DAM: raise the bed 4 m under the settled body; water must be displaced OUT of the disc.
-    const PhysicsCompareResult dam_med = run_bed_edit_compare(
-        root.root_string(), false, +4000, kCompareMedTicks, kCompareMedTicks, 0);
+    const PhysicsCompareResult dam_med = run_bed_edit_compare(root.root_string(),
+                                                              false,
+                                                              +4000,
+                                                              kCompareMedTicks,
+                                                              kCompareMedTicks,
+                                                              0,
+                                                              step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_LT(dam_med.fill_at_probe, 0)
         << "the Medium dam displaced no water — the comparability probe is vacuous";
-    const PhysicsCompareResult dam_high =
-        run_bed_edit_compare(root.root_string(), true, +4000, probe_high, probe_high, 0);
+    const PhysicsCompareResult dam_high = run_bed_edit_compare(
+        root.root_string(), true, +4000, probe_high, probe_high, 0, step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_TRUE(dam_med.mass_ok && dam_high.mass_ok) << "mass invariant violated while probing";
     EXPECT_LT(dam_high.fill_at_probe, 0)
-        << "the High dam did not displace water out of the edit disc at the equal-sim-work "
+        << mode
+        << ": the High dam did not displace water out of the edit disc at the equal-sim-work "
            "horizon — with unscaled constants the response is slower than the river inflow "
            "and the volume RISES; the scaling is not being applied";
-    EXPECT_LE(dam_high.fill_at_probe * 1000, dam_med.fill_at_probe * 25)
-        << "High displaced under 0.025x Medium's volume (" << dam_high.fill_at_probe << " vs "
-        << dam_med.fill_at_probe << " mm*m^2)";
-    EXPECT_GE(dam_high.fill_at_probe * 100, dam_med.fill_at_probe * 150)
-        << "High displaced over 1.50x Medium's volume (" << dam_high.fill_at_probe << " vs "
-        << dam_med.fill_at_probe << " mm*m^2)";
+    EXPECT_LE(dam_high.fill_at_probe * 1000, dam_med.fill_at_probe * bands.dam_min_permille)
+        << mode << ": High displaced under " << bands.dam_min_permille / 1000.0
+        << "x Medium's volume (" << dam_high.fill_at_probe << " vs " << dam_med.fill_at_probe
+        << " mm*m^2)";
+    EXPECT_GE(dam_high.fill_at_probe * 1000, dam_med.fill_at_probe * bands.dam_max_permille)
+        << mode << ": High displaced over " << bands.dam_max_permille / 1000.0
+        << "x Medium's volume (" << dam_high.fill_at_probe << " vs " << dam_med.fill_at_probe
+        << " mm*m^2)";
+}
+
+// Solver parity: both resolutions step every awake chunk each tick. Measured (issue #1583) pit
+// 0.95-1.05x and dam 0.72-0.82x of Medium at 4..192 ticks, inside the original bands.
+TEST(WaterDeterminism, HighResWaterMatchesMediumPhysicsPerSimPass) {
+    expect_high_matches_medium(true,
+                               {.pit_min_permille = 850,
+                                .pit_max_permille = 1300,
+                                .dam_min_permille = 150,
+                                .dam_max_permille = 1500});
+}
+
+// Wall-clock behaviour with the shipped cell-budget windows. High's priority window keeps the
+// edited front on near-every-tick cadence while Medium's flat window steps a chunk about 15% of
+// ticks, so High fills the pit 1.45x and displaces the dam 0.05x at 128 ticks. The bounds are the
+// measurement plus headroom: a further speed-up or a lost response still fails.
+TEST(WaterDeterminism, HighResWaterFrontKeepsPriorityCadenceOverMediumFlatWindow) {
+    expect_high_matches_medium(false,
+                               {.pit_min_permille = 850,
+                                .pit_max_permille = 1600,
+                                .dam_min_permille = 25,
+                                .dam_max_permille = 1500});
+}
+
+void FillActivityWater(Luminumbra::Chunk& chunk, int resolution, std::int32_t depth = 1000) {
+    const auto cells = static_cast<std::size_t>(resolution * resolution);
+    chunk.has_water_sim.store(true);
+    chunk.current_water_resolution.store(resolution);
+    chunk.water_depth_mm.assign(cells, depth);
+    chunk.water_bed_mm.assign(cells, 100000);
+    chunk.water_edge_flux.assign(2 * cells, 0);
+    chunk.water_level_data.assign(cells, 101.0f);
+    chunk.ticks_below_threshold = 119;
+    chunk.is_water_sleeping.store(true);
+    chunk.water_mesh_generated.store(true);
+    chunk.water_mesh_dirty_ticks = 14;
+}
+
+TEST(WaterDeterminism, SourceActivityIncludesRepeatedInjectionAndFinalizesCadenceOnce) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    SHIELD_WorldSystem shield(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    for (const int resolution : {2, 4, 8, 16, 32}) {
+        Luminumbra::Chunk chunk(Luminumbra::IVec3(0));
+        FillActivityWater(chunk, resolution);
+        Kernels::ActivityBaseline activity;
+        std::int64_t injected = 0;
+        for (std::size_t cell = 0; cell < chunk.water_depth_mm.size(); ++cell) {
+            for (const int amount : {3, 5}) {
+                const auto source = activity.Inject(chunk, cell, amount);
+                ASSERT_TRUE(source.applied);
+                injected += source.source_mm;
+            }
+        }
+        const auto cells = chunk.water_depth_mm.size();
+        EXPECT_EQ(activity.cells_captured(), cells);
+        const auto kernel = activity.StepInterior(chunk, shield, {});
+        ASSERT_TRUE(kernel.applied);
+        EXPECT_EQ(kernel.depth_before, static_cast<std::int64_t>(cells) * 1008);
+        EXPECT_EQ(kernel.source_mm, 0);
+        EXPECT_EQ(kernel.depth_after - static_cast<std::int64_t>(cells) * 1000, injected);
+        EXPECT_EQ(chunk.water_mesh_dirty_ticks, 14);
+        EXPECT_TRUE(chunk.water_mesh_generated.load());
+        const auto final = activity.Finalize(chunk, true);
+        ASSERT_TRUE(final.applied);
+        EXPECT_EQ(final.cells_visited, cells);
+        EXPECT_FLOAT_EQ(chunk.max_water_delta_last_tick, 0.008f);
+        EXPECT_EQ(chunk.ticks_below_threshold, 0);
+        EXPECT_FALSE(chunk.is_water_sleeping.load());
+        EXPECT_TRUE(final.water_mesh_invalidated);
+        EXPECT_EQ(chunk.water_mesh_dirty_ticks, 0);
+        EXPECT_FALSE(activity.Finalize(chunk, true).applied);
+        EXPECT_FALSE(activity.Inject(chunk, 0, 8).applied);
+        EXPECT_EQ(chunk.water_mesh_dirty_ticks, 0);
+        activity.Reset();
+        ASSERT_TRUE(activity.Capture(chunk));
+        ASSERT_TRUE(activity.Finalize(chunk, true).applied);
+        EXPECT_EQ(chunk.ticks_below_threshold, 1);
+    }
+}
+
+TEST(WaterDeterminism, InjectionOnlyActivityAndSourceSinkCancellationUseFinalDepth) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    SHIELD_WorldSystem shield(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    for (const bool run_interior : {false, true}) {
+        Luminumbra::Chunk chunk(Luminumbra::IVec3(0));
+        FillActivityWater(chunk, 8);
+        Kernels::ActivityBaseline activity;
+        for (std::size_t cell = 0; cell < 64; ++cell) {
+            ASSERT_TRUE(activity.Inject(chunk, cell, 8).applied);
+        }
+        if (run_interior) {
+            const auto kernel = activity.StepInterior(chunk, shield, {.evap_mm = 8});
+            ASSERT_TRUE(kernel.applied);
+            EXPECT_EQ(kernel.sink_mm, 512);
+            EXPECT_EQ(kernel.source_mm, 0);
+        }
+        const auto final = activity.Finalize(chunk, true);
+        ASSERT_TRUE(final.applied);
+        EXPECT_FLOAT_EQ(chunk.max_water_delta_last_tick, run_interior ? 0.0f : 0.008f);
+        EXPECT_EQ(chunk.ticks_below_threshold, run_interior ? 120 : 0);
+        EXPECT_EQ(chunk.is_water_sleeping.load(), run_interior);
+        EXPECT_EQ(final.water_mesh_invalidated, !run_interior);
+        EXPECT_EQ(chunk.water_mesh_dirty_ticks, run_interior ? 14 : 0);
+    }
+}
+
+TEST(WaterDeterminism, SourceActivityRefusalsAndSaturationPreserveTheFirstAcceptedOrigin) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    Luminumbra::Chunk chunk(Luminumbra::IVec3(0));
+    FillActivityWater(chunk, 32, std::numeric_limits<std::int32_t>::max() - 2);
+    Kernels::ActivityBaseline activity;
+    const auto before = chunk.water_depth_mm;
+    EXPECT_FALSE(activity.Inject(chunk, 1024, 1).applied);
+    EXPECT_FALSE(activity.Inject(chunk, 0, -1).applied);
+    EXPECT_FALSE(activity.Inject(chunk, 0, 8).applied);
+    EXPECT_EQ(activity.cells_captured(), 0u);
+    EXPECT_EQ(chunk.water_depth_mm, before);
+    const auto accepted = activity.Inject(chunk, 0, 8, Kernels::OverflowPolicy::Saturate);
+    ASSERT_TRUE(accepted.applied);
+    EXPECT_TRUE(accepted.saturated);
+    EXPECT_EQ(accepted.source_mm, 2);
+    const auto full = activity.Inject(chunk, 0, 8, Kernels::OverflowPolicy::Saturate);
+    ASSERT_TRUE(full.applied);
+    EXPECT_EQ(full.source_mm, 0);
+    EXPECT_EQ(activity.cells_captured(), 1024u);
+    ASSERT_TRUE(activity.Capture(chunk));
+    Luminumbra::Chunk other(Luminumbra::IVec3(1, 0, 0));
+    FillActivityWater(other, 32);
+    EXPECT_FALSE(activity.Capture(other));
+    EXPECT_FALSE(activity.Inject(other, 0, 1).applied);
+    EXPECT_FALSE(activity.Finalize(other, true).applied);
+    chunk.current_water_resolution.store(16);
+    EXPECT_FALSE(activity.Finalize(chunk, true).applied);
+    chunk.current_water_resolution.store(32);
+    ASSERT_TRUE(activity.Finalize(chunk, true).applied);
+    EXPECT_FLOAT_EQ(chunk.max_water_delta_last_tick, 0.002f);
+    EXPECT_EQ(chunk.water_mesh_dirty_ticks, 0);
+}
+
+TEST(WaterDeterminism, SourceActivityZeroAndNormalizedInputsAccountOnlyAcceptedDepth) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    Luminumbra::Chunk chunk(Luminumbra::IVec3(0));
+    FillActivityWater(chunk, 8);
+    Kernels::ActivityBaseline activity;
+    ASSERT_TRUE(activity.Inject(chunk, 0, 0).applied);
+    EXPECT_EQ(activity.cells_captured(), 0u);
+    EXPECT_FALSE(activity.Finalize(chunk, true).applied);
+    chunk.water_depth_mm.front() = -9;
+    EXPECT_FALSE(activity.Inject(chunk, 0, 8).applied);
+    EXPECT_EQ(chunk.water_depth_mm.front(), -9);
+    const auto normalized = activity.Inject(chunk, 0, 8, Kernels::OverflowPolicy::Saturate);
+    ASSERT_TRUE(normalized.applied);
+    EXPECT_TRUE(normalized.saturated);
+    EXPECT_EQ(normalized.source_mm, 17);
+    EXPECT_EQ(normalized.depth_after - normalized.depth_before, normalized.source_mm);
+    ASSERT_TRUE(activity.Finalize(chunk, true).applied);
+    EXPECT_FLOAT_EQ(chunk.max_water_delta_last_tick, 0.017f);
+}
+
+TEST(WaterDeterminism, SourceActivityRejectsMalformedShapesAndNegativeInputsBeforeCapture) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    SHIELD_WorldSystem shield(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    for (const int malformed : {0, 1, 2, 3, 4, 5, 6}) {
+        Luminumbra::Chunk chunk(Luminumbra::IVec3(0));
+        FillActivityWater(chunk, 8);
+        Kernels::InteriorInputs inputs;
+        if (malformed == 0) {
+            chunk.water_depth_mm.pop_back();
+        } else if (malformed == 1) {
+            chunk.water_bed_mm.clear();
+        } else if (malformed == 2) {
+            chunk.current_water_resolution.store(std::numeric_limits<int>::max());
+        } else if (malformed == 3) {
+            chunk.has_water_sim.store(false);
+        } else if (malformed == 4) {
+            inputs.rain_mm = -1;
+        } else if (malformed == 5) {
+            inputs.evap_mm = -1;
+        } else {
+            inputs.weather_scale_mm = -1;
+        }
+        const auto before = chunk.water_depth_mm;
+        Kernels::ActivityBaseline activity;
+        EXPECT_FALSE(activity.StepInterior(chunk, shield, inputs).applied);
+        EXPECT_FALSE(activity.Finalize(chunk, true).applied);
+        EXPECT_EQ(activity.cells_captured(), 0u);
+        EXPECT_EQ(chunk.water_depth_mm, before);
+        EXPECT_EQ(chunk.water_mesh_dirty_ticks, 14);
+    }
+}
+
+TEST(WaterDeterminism, IsolatedSourceActivitySeesEightMillimetresWithoutSolverTransport) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    SHIELD_WorldSystem shield(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    Luminumbra::Chunk chunk(Luminumbra::IVec3(0));
+    FillActivityWater(chunk, 8);
+    Kernels::ActivityBaseline activity;
+    ASSERT_TRUE(activity.Inject(chunk, 0, 8).applied);
+    const auto result = activity.StepInterior(chunk, shield, {});
+    ASSERT_TRUE(result.applied);
+    EXPECT_EQ(result.depth_before, 64008);
+    EXPECT_EQ(result.depth_after, 64008);
+    EXPECT_TRUE(std::all_of(chunk.water_edge_flux.begin(),
+                            chunk.water_edge_flux.end(),
+                            [](auto flux) { return flux == 0; }));
+    ASSERT_TRUE(activity.Finalize(chunk, true).applied);
+    EXPECT_FLOAT_EQ(chunk.max_water_delta_last_tick, 0.008f);
+    EXPECT_EQ(chunk.ticks_below_threshold, 0);
+    EXPECT_EQ(chunk.water_mesh_dirty_ticks, 0);
+}
+
+TEST(WaterDeterminism, SourceActivityRetainsSourceFreeIntegerTrajectory) {
+    namespace Kernels = Luminumbra::Systems::WaterKernels;
+    SHIELD_WorldSystem shield(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    for (const int resolution : {8, 16}) {
+        Luminumbra::Chunk legacy(Luminumbra::IVec3(0)), prepared(Luminumbra::IVec3(0));
+        FillActivityWater(legacy, resolution);
+        FillActivityWater(prepared, resolution);
+        const auto peak = static_cast<std::size_t>((resolution / 2) * resolution + resolution / 2);
+        legacy.water_depth_mm[peak] = 3000;
+        prepared.water_depth_mm[peak] = 3000;
+        Kernels::ActivityBaseline activity;
+        const auto expected = Kernels::StepInterior(legacy, shield, {});
+        const auto actual = activity.StepInterior(prepared, shield, {});
+        ASSERT_TRUE(expected.applied);
+        ASSERT_TRUE(actual.applied);
+        ASSERT_TRUE(activity.Finalize(prepared, true).applied);
+        EXPECT_EQ(prepared.water_depth_mm, legacy.water_depth_mm);
+        EXPECT_EQ(prepared.water_edge_flux, legacy.water_edge_flux);
+        EXPECT_EQ(prepared.water_level_data, legacy.water_level_data);
+        EXPECT_EQ(actual.depth_before, expected.depth_before);
+        EXPECT_EQ(actual.depth_after, expected.depth_after);
+        EXPECT_EQ(actual.source_mm, expected.source_mm);
+        EXPECT_EQ(actual.sink_mm, expected.sink_mm);
+        EXPECT_EQ(prepared.water_mesh_dirty_ticks, legacy.water_mesh_dirty_ticks);
+        EXPECT_FLOAT_EQ(prepared.max_water_delta_last_tick, legacy.max_water_delta_last_tick);
+        EXPECT_EQ(prepared.water_depth_mm[peak], resolution == 8 ? 2610 : 1438);
+    }
 }
 
 } // namespace
@@ -1449,6 +1735,8 @@ TEST(WaterDeterminism, BootSessionSmallRadiusMatchesForcedFullPreparation) {
         EXPECT_EQ(early_stats.awake, 0u);
         EXPECT_EQ(full_stats.iterations, 241); // One backlog-init pass plus the full suffix.
         EXPECT_LT(early_stats.iterations, full_stats.iterations);
+        EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
+        EXPECT_LE(early_stats.legacy_water_cells_stepped, full_stats.legacy_water_cells_stepped);
         RecordProperty("seed_" + std::to_string(seed) + "_first_post_init_pass",
                        early_stats.iterations - 1);
         WorldStreamingState early_state, full_state;
@@ -1472,6 +1760,324 @@ TEST(WaterDeterminism, BootSessionSmallRadiusMatchesForcedFullPreparation) {
                   BootSettleDiagnostics(*full.GetWorldSystem(), *full.GetWaterSystem()));
     }
     jobs.shutdown();
+}
+
+// Boot settle budgets and goldens for issue #1592. The controlled-legacy fixture is the CI
+// server-smoke configuration: every optional system off, perpetual river sources, so the settle
+// never goes quiet and runs to its pass cap. With the streaming cap of six the original
+// 241 passes stepped 4,476,224 cells. The 107-awake ceiling is first met at pass 215.
+constexpr int kLegacyStreamingRadiusCap = 6;
+constexpr int kLegacyBootSettlePassBudget = 217;
+constexpr std::size_t kLegacyBootAwakeChunkBudget = 107;
+constexpr std::uint64_t kLegacyBootCellsSteppedBudget = 4135232;
+constexpr std::size_t kLegacyBootWaterChunks = 354;
+// The snapshot bytes include the derived water render mesh. Re-pinned when river steps up to
+// 3 m were welded into one sheet, and again when surveyed waterfalls graded their river
+// cascades, and again when the render-only shoreline rounding moved wet-edge corner
+// vertices: each time the mesh moved, while the water and chunk authority hashes below (the
+// simulated state) are unchanged.
+constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 3563512627280331572ULL;
+constexpr const char* kLegacyBootWaterHash = "dd29a803c5bb7e55|waterSimCursor:v1:aef6cab640fe21d6";
+constexpr const char* kLegacyBootChunkHash = "9a79a5f4741baa35";
+constexpr const char* kLegacyBootDiagnosticsJson =
+    R"({"bookkeeping":[0,42,16,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,0,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,false,false],"index":[8862,466,13882,467,334,738,709],"telemetry":[342,335,3647,445,1,0,0,0,0,false,0,233],"water":[0,0,221,14144,14144,354,55608,48448,true,416,54,0,0,0,0],"work":[5479,8331,0,0,0,6071,0,0,0,0,0,1]})";
+
+TEST(WaterDeterminism, BootDrySlopeRefreshesSurfaceAndRespondsToNewWater) {
+    BootSettleWorld fixture(1337);
+    fixture.water.SetHydrology(false, 0, 0);
+    auto& chunk = *fixture.chunk;
+    chunk.water_src_mm.assign(64, 0);
+    chunk.water_depth_mm.assign(64, 0);
+    chunk.water_bed_mm.front() = 99000;
+    chunk.max_water_delta_last_tick = 1.0f;
+    fixture.Step();
+    EXPECT_EQ(chunk.water_depth_mm, std::vector<std::int32_t>(64, 0));
+    EXPECT_EQ(chunk.water_edge_flux, std::vector<std::int32_t>(128, 0));
+    EXPECT_EQ(chunk.max_water_delta_last_tick, 0.0f);
+    EXPECT_EQ(chunk.ticks_below_threshold, 1);
+    ASSERT_EQ(chunk.water_level_data.size(), 64u);
+    EXPECT_EQ(chunk.water_level_data.front(), 99.0f);
+    EXPECT_EQ(chunk.water_level_data.back(), 100.0f);
+
+    chunk.water_src_mm.front() = 24;
+    fixture.Step();
+    EXPECT_EQ(chunk.water_depth_mm.front(), 24);
+    EXPECT_EQ(chunk.ticks_below_threshold, 0);
+    EXPECT_TRUE(fixture.water.dbg_mass_ok());
+}
+
+// An isolated lake has to finish redistributing its initial volume even while
+// a separate channel receives water every pass. A dry footprint, finite water,
+// rain or an explicit source must keep the original budget.
+TEST(WaterDeterminism, BootRiverBudgetRequiresSpringsAndLeavesClosedLakeSettled) {
+    using namespace Luminumbra;
+    BootSettleWorld fixture(1337);
+    const auto lake = TestSupport::SchedulerChunk(1, 8);
+    ASSERT_TRUE(fixture.world.adopt_streamed_chunk(lake));
+    fixture.water.SetHydrology(false, 0, 0);
+    fixture.Step();
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    ASSERT_EQ(fixture.chunk->water_src_mm.size(), 64u);
+    fixture.chunk->water_src_mm.front() = 24;
+    for (int pass = 1; pass < kLegacyBootSettlePassBudget; ++pass) {
+        fixture.Step();
+        ASSERT_TRUE(fixture.water.dbg_mass_ok());
+    }
+    EXPECT_TRUE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    const auto settled = lake->water_depth_mm;
+    std::int64_t total = 0;
+    for (const auto depth : settled)
+        total += depth;
+    EXPECT_EQ(total, 66000); // 64 x 1000 mm plus the fixture's 2000 mm pulse.
+    EXPECT_TRUE(lake->is_water_sleeping.load());
+    for (int pass = kLegacyBootSettlePassBudget; pass < 241; ++pass)
+        fixture.Step();
+    EXPECT_EQ(lake->water_depth_mm, settled);
+    fixture.water.SetHydrology(true, 0, 0);
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    fixture.water.SetHydrology(false, 1, 0);
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    fixture.water.SetHydrology(false, 0, 0);
+    fixture.Source(40.0f);
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+}
+
+namespace {
+
+// Configures one boot-river preset session. Callers wrap it in ASSERT_NO_FATAL_FAILURE.
+void PrepareBootRiverSession(GameSession& session,
+                             const nlohmann::json& systems,
+                             bool regional,
+                             JobSystem& jobs,
+                             const HeadlessRoot& root) {
+    session.ApplySystemConfig(luminumbra::core::SystemConfig::FromJsonString(systems.dump()));
+    if (!regional) {
+        session.SetFiniteHydrologyEnabled(false);
+        session.SetEcologyTuning({});
+        session.SetWildlifeFoliageTuning({});
+        session.SetThirstTuning({});
+        session.SetScavengingTuning({});
+        session.SetForagingTuning({});
+        session.SetReproductionTuning({});
+        session.SetCircadianAmplitude(1.0f);
+        session.SetPlantMutationRate(0.05f);
+    }
+    session.SetJobSystem(&jobs);
+    session.SetRootPath(root.root_string());
+    if (!session.CreateWorld("BootRiverPreset", "1337", "default")) {
+        FAIL() << "Cannot create river preset world";
+    }
+    auto* world = session.GetWorldSystem();
+    world->debug_set_streaming_radius_cap(regional ? 1 : kLegacyStreamingRadiusCap);
+    if (!regional) {
+        world->SetWaterHydrology(false, 0, 0);
+    }
+    if (!world->EnsureSurfaceReadyNear(
+            session.GetMetadata().spawnPoint, session.GetPhysicsSystem(), 1, 1)) {
+        FAIL() << "Cannot prepare river preset surface";
+    }
+}
+
+void CaptureBootRiverState(GameSession& session,
+                           Luminumbra::WorldStreamingState& state,
+                           const char* label) {
+    for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks()) {
+        if (!state.insert_chunk(chunk)) {
+            FAIL() << "Cannot capture " << label << " chunk";
+        }
+    }
+}
+
+// Pins the legacy revision goldens, then continues the early copy to the former 241-pass
+// cutoff. All previously wet spring cells must already carry water at boot, and each omitted
+// step must account for its exact integer discharge and sinks across chunk boundaries.
+void ExpectLegacyBootGoldensAndContinuation(
+    GameSession& early,
+    const GameSession::BootSettleStats& early_stats,
+    const GameSession::BootSettleStats& full_stats,
+    const Luminumbra::WorldStreamingState& early_state,
+    const Luminumbra::WorldStreamingState& full_state,
+    const std::string& snapshot,
+    const Luminumbra::Persistence::AuthorityCaptureResult& early_hash,
+    const Luminumbra::Persistence::AuthorityCaptureResult& full_hash,
+    const nlohmann::json& diagnostics) {
+    using namespace Luminumbra;
+    // Floors: the fixture must keep seeded rivers awake, or the budgets below prove nothing.
+    EXPECT_GT(early_stats.awake, 0u);
+    EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
+    EXPECT_TRUE(early.GetWaterSystem()->dbg_mass_ok());
+    EXPECT_GT(early.GetWaterSystem()->dbg_seam_wet_pairs(), 0);
+    EXPECT_EQ(early_stats.iterations, kLegacyBootSettlePassBudget);
+    EXPECT_EQ(full_stats.iterations, kLegacyBootSettlePassBudget);
+    EXPECT_LE(early_stats.awake, kLegacyBootAwakeChunkBudget);
+    EXPECT_LE(early_stats.legacy_water_cells_stepped, kLegacyBootCellsSteppedBudget);
+    // Revision 16 goldens must hold across worker counts.
+    const auto full_snapshot =
+        Persistence::SerializeWorldStreamingStateSnapshotJson(full_state, true);
+    EXPECT_EQ(Core::Fnv1a64(snapshot.data(), snapshot.size(), Core::kFnv1a64StandardBasis),
+              kLegacyBootSnapshotFnv1a64);
+    EXPECT_EQ(
+        Core::Fnv1a64(full_snapshot.data(), full_snapshot.size(), Core::kFnv1a64StandardBasis),
+        kLegacyBootSnapshotFnv1a64);
+    if (!early_hash.capture.has_value() || !full_hash.capture.has_value()) {
+        ADD_FAILURE() << "both boot copies must produce an authority hash capture";
+        return;
+    }
+    EXPECT_EQ(early_hash.capture->sub.water, kLegacyBootWaterHash);
+    EXPECT_EQ(full_hash.capture->sub.water, kLegacyBootWaterHash);
+    EXPECT_EQ(early_hash.capture->chunk, kLegacyBootChunkHash);
+    EXPECT_EQ(full_hash.capture->chunk, kLegacyBootChunkHash);
+    EXPECT_EQ(diagnostics.dump(), kLegacyBootDiagnosticsJson);
+    EXPECT_EQ(early_stats.water_chunks, kLegacyBootWaterChunks);
+
+    auto* world = early.GetWorldSystem();
+    auto* water = early.GetWaterSystem();
+    world->SetWaterBootSettleMode(true);
+    std::int64_t net_input = 0;
+    for (int pass = kLegacyBootSettlePassBudget; pass < 241; ++pass) {
+        world->update(
+            early.GetRegistry(), early.GetMetadata().spawnPoint, early.GetPhysicsSystem());
+        world->wait_for_streaming_jobs();
+        EXPECT_TRUE(water->dbg_mass_ok());
+        net_input += water->dbg_last_source_mm() - water->dbg_last_sink_mm();
+    }
+    world->SetWaterBootSettleMode(false);
+    std::int64_t volume_change = 0;
+    std::size_t wet_sources = 0;
+    for (const auto& chunk : early_state.snapshot_chunks()) {
+        const auto boot = full_state.find_chunk(chunk->get_id());
+        ASSERT_NE(boot, nullptr);
+        ASSERT_EQ(chunk->water_depth_mm.size(), boot->water_depth_mm.size());
+        ASSERT_EQ(chunk->water_src_mm.size(), chunk->water_depth_mm.size());
+        for (std::size_t i = 0; i < chunk->water_depth_mm.size(); ++i) {
+            volume_change +=
+                static_cast<std::int64_t>(chunk->water_depth_mm[i]) - boot->water_depth_mm[i];
+            if (chunk->water_src_mm[i] > 0 && chunk->water_depth_mm[i] > 0) {
+                ++wet_sources;
+                EXPECT_GT(boot->water_depth_mm[i], 0);
+            }
+        }
+    }
+    EXPECT_EQ(wet_sources, 2182u);
+    EXPECT_EQ(volume_change, net_input);
+    // Includes the derived water mesh too; re-pinned with kLegacyBootSnapshotFnv1a64.
+    const auto previous = Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
+    EXPECT_EQ(Core::Fnv1a64(previous.data(), previous.size(), Core::kFnv1a64StandardBasis),
+              12463581517375609172ULL);
+}
+
+} // namespace
+
+// Independent full preparation must produce the same water bytes and authority hashes.
+TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
+    using namespace Luminumbra;
+    const HeadlessRoot root(/*historical_physics_scenario=*/false,
+                            /*pre_revision_3_default=*/true);
+    std::ifstream systems_input(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/systems.json");
+    if (!systems_input) {
+        FAIL() << "Cannot read shipping system configuration";
+    }
+    const auto shipping_systems = nlohmann::json::parse(systems_input);
+    std::ifstream schema_input(fs::path(LUMINUMBRA_SOURCE_ROOT) /
+                               "src/luminumbra_common/core/ConfigSchema.json");
+    if (!schema_input) {
+        FAIL() << "Cannot read system configuration schema";
+    }
+    const auto schema = nlohmann::json::parse(schema_input);
+    // The controlled-legacy settle steps its interior chunks on the job system. Settling with
+    // one worker and with several must produce the same bytes, so the two sessions differ here.
+    JobSystem jobs_one;
+    jobs_one.startup(1);
+    JobSystem jobs_many;
+    jobs_many.startup(6);
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional ? "regional" : "controlled_legacy");
+        auto systems = shipping_systems;
+        if (!regional) {
+            for (const auto& key : schema.at("keys")) {
+                systems[key.at("section").get<std::string>()]
+                       [key.at("json_name").get<std::string>()]["enabled"] = false;
+            }
+        }
+        GameSession early, full;
+        ASSERT_NO_FATAL_FAILURE(PrepareBootRiverSession(early, systems, regional, jobs_one, root));
+        ASSERT_NO_FATAL_FAILURE(PrepareBootRiverSession(full, systems, regional, jobs_many, root));
+        GameSession::BootSettleStats early_stats, full_stats;
+        double early_settle_ms = 0.0;
+        {
+            const BootSettleReferenceControl control("0");
+            const auto started = std::chrono::steady_clock::now();
+            if (!early.SettleInitialSimulation({}, early_stats)) {
+                FAIL() << "River preset settle refused";
+            }
+            early_settle_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+        }
+        {
+            const BootSettleReferenceControl control("1");
+            if (!full.SettleInitialSimulation({}, full_stats)) {
+                FAIL() << "River preset reference settle refused";
+            }
+        }
+        EXPECT_TRUE(early_stats.contract_ok());
+        EXPECT_FALSE(early_stats.water_settle_skipped);
+        EXPECT_GT(early_stats.water_chunks, 0u);
+        EXPECT_LE(early_stats.iterations, full_stats.iterations);
+        EXPECT_LE(early_stats.legacy_water_cells_stepped, full_stats.legacy_water_cells_stepped);
+        WorldStreamingState early_state, full_state;
+        ASSERT_NO_FATAL_FAILURE(CaptureBootRiverState(early, early_state, "river preset"));
+        ASSERT_NO_FATAL_FAILURE(CaptureBootRiverState(full, full_state, "river preset reference"));
+        const auto snapshot =
+            Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
+        EXPECT_EQ(snapshot,
+                  Persistence::SerializeWorldStreamingStateSnapshotJson(full_state, true));
+        const auto early_hash = early.CaptureAuthorityHashes();
+        const auto full_hash = full.CaptureAuthorityHashes();
+        if (!early_hash.capture) {
+            FAIL() << "River preset authority hash capture refused";
+        }
+        if (!full_hash.capture) {
+            FAIL() << "River preset authority hash capture refused";
+        }
+        EXPECT_EQ(early_hash.capture->sub.water, full_hash.capture->sub.water);
+        EXPECT_EQ(early_hash.capture->chunk, full_hash.capture->chunk);
+        const auto diagnostics =
+            BootSettleDiagnostics(*early.GetWorldSystem(), *early.GetWaterSystem());
+        EXPECT_EQ(diagnostics,
+                  BootSettleDiagnostics(*full.GetWorldSystem(), *full.GetWaterSystem()));
+        if (!regional) {
+            ASSERT_NO_FATAL_FAILURE(ExpectLegacyBootGoldensAndContinuation(early,
+                                                                           early_stats,
+                                                                           full_stats,
+                                                                           early_state,
+                                                                           full_state,
+                                                                           snapshot,
+                                                                           early_hash,
+                                                                           full_hash,
+                                                                           diagnostics));
+        } else {
+            EXPECT_EQ(early_stats.legacy_water_cells_stepped, 0u);
+        }
+        const nlohmann::json observation{
+            {"iterations", early_stats.iterations},
+            {"water_chunks", early_stats.water_chunks},
+            {"awake", early_stats.awake},
+            {"uninited", early_stats.uninited},
+            {"water_settle_skipped", early_stats.water_settle_skipped},
+            {"legacy_water_cells_stepped", early_stats.legacy_water_cells_stepped},
+            {"snapshot_fnv1a64",
+             Core::Fnv1a64(snapshot.data(), snapshot.size(), Core::kFnv1a64StandardBasis)},
+            {"water", early_hash.capture->sub.water},
+            {"chunk", early_hash.capture->chunk},
+            {"diagnostics", diagnostics}};
+        RecordProperty(regional ? "regional_boot_observation" : "legacy_boot_observation",
+                       observation.dump());
+        RecordProperty(regional ? "regional_boot_settle_ms" : "legacy_boot_settle_ms",
+                       std::to_string(early_settle_ms));
+    }
+    jobs_many.shutdown();
+    jobs_one.shutdown();
 }
 
 TEST(WaterDeterminism, BootPositiveResidentSourceFallsBackEvenWhenSaturated) {
@@ -1934,12 +2540,13 @@ TEST(WaterDeterminism, LegacyUpdateAndCheckedInteriorHaveIdenticalDepthFluxAndHa
 
 namespace {
 
-TEST(WaterDeterminism, DisabledRegionsKeepHistoricalInitAndResizeOrder) {
+TEST(WaterDeterminism, DisabledRegionsUseCanonicalInitOrderAndHistoricalResizeCursor) {
     SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
     Luminumbra::Systems::WaterSystem water_system(nullptr, &world);
     auto* water = &water_system;
     entt::registry registry;
     std::unordered_map<Luminumbra::ChunkID, std::shared_ptr<Luminumbra::Chunk>> chunks;
+    chunks.reserve(128);
     std::vector<Luminumbra::ChunkID> resize_ids;
     water->SetSimResolution(8);
     for (int index = 0; index < 4; ++index) {
@@ -1949,22 +2556,21 @@ TEST(WaterDeterminism, DisabledRegionsKeepHistoricalInitAndResizeOrder) {
         chunks.emplace(chunk->get_id(), std::move(chunk));
     }
     water->SetSimResolution(16);
-    for (int index = 4; index < 18; ++index) {
+    std::vector<Luminumbra::ChunkID> canonical_init_order;
+    for (int index = 17; index >= 4; --index) {
         auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(index, 0, 0));
+        canonical_init_order.push_back(chunk->get_id());
         chunks.emplace(chunk->get_id(), std::move(chunk));
     }
     std::sort(resize_ids.begin(), resize_ids.end());
-    std::vector<Luminumbra::ChunkID> historical_init_order;
-    for (const auto& [id, chunk] : chunks) {
-        if (!chunk->has_water_sim.load())
-            historical_init_order.push_back(id);
-    }
-    // Historical selection: first six pending entries in map order; one resize
-    // from the id-sorted pending list, with a rotating cursor over that list.
+    std::sort(canonical_init_order.begin(), canonical_init_order.end());
+    // Canonical cross-STL selection: six lowest pending ChunkIDs regardless of map
+    // insertion or bucket order; one resize from the id-sorted pending list via the
+    // rotating cursor.
     for (std::size_t tick = 0; tick < 3; ++tick) {
         water->update(registry, chunks);
-        for (std::size_t index = 0; index < historical_init_order.size(); ++index) {
-            EXPECT_EQ(chunks.at(historical_init_order[index])->has_water_sim.load(),
+        for (std::size_t index = 0; index < canonical_init_order.size(); ++index) {
+            EXPECT_EQ(chunks.at(canonical_init_order[index])->has_water_sim.load(),
                       index < (tick + 1) * 6);
         }
         if (tick == 0) {
@@ -2218,6 +2824,51 @@ TEST(WaterDeterminism, RawSchedulerCursorDistinguishesEqualPresentAndDifferentFu
             EXPECT_EQ(second.Capture().sub.terrain, other.sub.terrain);
         }
     }
+}
+
+// The legacy interior pass steps large windows on the job system and replays each chunk's dirty
+// marks in chunk-id order afterwards. A serial world and a worker-stepped world must agree on
+// every byte, on every chunk's mark counters and on the order of the water-change promotions.
+TEST(WaterDeterminism, ParallelInteriorWindowMatchesSerialBytesMarksAndOrder) {
+    using Luminumbra::TestSupport::SchedulerWorld;
+    JobSystem jobs;
+    jobs.startup(4);
+    for (const std::size_t count : {std::size_t{20}, std::size_t{40}, std::size_t{65}}) {
+        SCOPED_TRACE(count);
+        SchedulerWorld serial(false, 8, count, nullptr);
+        SchedulerWorld parallel(false, 8, count, &jobs);
+        std::vector<Luminumbra::IVec3> serial_order, parallel_order;
+        serial.world.SetWaterAuthorityObserver(
+            [&](const Luminumbra::IVec3& coords) { serial_order.push_back(coords); });
+        parallel.world.SetWaterAuthorityObserver(
+            [&](const Luminumbra::IVec3& coords) { parallel_order.push_back(coords); });
+        for (int step = 0; step < 6; ++step) {
+            SCOPED_TRACE(step);
+            serial.Step();
+            parallel.Step();
+            EXPECT_EQ(serial.water.cells_stepped_last_update(),
+                      parallel.water.cells_stepped_last_update());
+            EXPECT_EQ(serial.water.mesh_invalidations(), parallel.water.mesh_invalidations());
+            std::size_t marked = 0;
+            for (const auto& [id, chunk] : serial.chunks) {
+                const auto& other = parallel.chunks.at(id);
+                EXPECT_EQ(chunk->water_depth_mm, other->water_depth_mm);
+                EXPECT_EQ(chunk->water_edge_flux, other->water_edge_flux);
+                EXPECT_EQ(chunk->water_revision(), other->water_revision());
+                EXPECT_EQ(chunk->authority_hash_revision(), other->authority_hash_revision());
+                EXPECT_EQ(chunk->is_water_state_dirty(), other->is_water_state_dirty());
+                EXPECT_EQ(chunk->is_water_sleeping.load(), other->is_water_sleeping.load());
+                marked += chunk->water_revision() > 0 ? std::size_t{1} : std::size_t{0};
+            }
+            EXPECT_GT(marked, 0u);
+            EXPECT_EQ(serial.Capture().sub.water, parallel.Capture().sub.water);
+            serial.world.sync_water_authority();
+            parallel.world.sync_water_authority();
+            EXPECT_EQ(serial_order, parallel_order);
+        }
+        EXPECT_FALSE(serial_order.empty());
+    }
+    jobs.shutdown();
 }
 
 TEST(WaterDeterminism, BelowBudgetAndEmptyWorldRetainRawCursorUntilLaterActivation) {

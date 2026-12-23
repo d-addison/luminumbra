@@ -21,11 +21,9 @@ separately retuned `temperate_forest` or `caverns` presets. The frozen revision-
 save fixture retains its original identity. No runtime simulation hash was
 inferred from these calculations.
 
-Issue #453 advances the shipping preset to schema 8 with explicit
-`surface_sampling_revision: 2`. The schema gate makes older readers refuse the
-new activation/material sampling contract. The traversal now records preset
-revision 8 and preset identity `56ffbe1771cddfa6`, regenerated with the canonical
-checksum oracle in `tools/test_frozen_terrain_presets.py`. The oracle first
-reproduced the revision-7 identity above. The content identity remains
-`7583622726659997707`: terrain generation and the historical erosion substrate
-are unchanged; the preset identity binds the new activation/material selector.
+Schema 8 added complete activation and material sampling. Schema 9 introduced
+climate terrain in sampling revision 3. Atlas default selects sampling revision
+4 for roof clearance at carved openings. The traversal uses preset checksum
+`f204372e7e97450d` from the frozen-preset test oracle and content identity
+`6842380690415991833` from `ComputeTerrainParamsHash` at seed 424242.
+Earlier measurements describe earlier terrain.

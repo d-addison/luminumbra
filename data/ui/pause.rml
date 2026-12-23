@@ -6,17 +6,17 @@
         <link type="text/css" href="pages.rcss" />
     </head>
     <body id="pause">
-        <!-- Dim overlay drops the world back so the menu reads calmly on top. -->
+        <img class="grain" src="film-grain"/>
+        <img class="motes" src="film-motes"/>
         <div class="pause-overlay">
             <div class="pause-panel">
-                <h1 class="pause-heading">paused</h1>
-                <div class="pause-ornament">◆</div>
-
+                <img class="seal" src="glyph-aperture"/>
+                <h1>Paused</h1>
                 <div id="nav">
-                    <button id="resume_btn" class="btn btn-selected">resume</button>
-                    <button id="settings_btn" class="btn">settings</button>
-                    <button id="gallery_btn" class="btn">gallery</button>
-                    <button id="quit_menu_btn" class="btn">quit to menu</button>
+                    <button id="resume_btn" class="btn primary"><img class="icon" src="glyph-continue"/>Resume<img class="advance" src="glyph-arrow"/></button>
+                    <button id="settings_btn" data-screen="settings.rml" class="btn"><img class="icon" src="glyph-settings"/>Settings<img class="advance" src="glyph-arrow"/></button>
+                    <button id="gallery_btn" data-screen="gallery.rml" class="btn"><img class="icon" src="glyph-gallery"/>Gallery<img class="advance" src="glyph-arrow"/></button>
+                    <button id="quit_menu_btn" class="btn"><img class="icon" src="glyph-quit"/>Quit to menu<img class="advance" src="glyph-arrow"/></button>
                 </div>
             </div>
         </div>

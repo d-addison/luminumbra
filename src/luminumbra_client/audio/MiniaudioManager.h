@@ -1,5 +1,7 @@
 #pragma once
 
+#include "audio/AcousticEnvironmentEstimator.h"
+#include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
@@ -115,6 +117,8 @@ public:
     bool Init(EngineInitializer initialize_engine);
     void Update() override;
     void Shutdown() override;
+    void PlayPropVoices(std::span<const PropVoice> voices) override;
+    void ClearPropVoices() override;
     bool IsPlaybackEnabled() const override {
         return m_engine != nullptr;
     }
@@ -144,12 +148,35 @@ public:
 
     bool LoadBank(const std::string& bankPath) override;
     void UnloadBank(const std::string& bankPath) override;
+    [[nodiscard]] bool HasSpatialOneShot(const AudioEventID& event) const {
+        const auto found = m_eventDefinitions.find(event);
+        return found != m_eventDefinitions.end() && !found->second.is_2d &&
+               !found->second.is_looping && !found->second.files.empty();
+    }
 
     void SetListenerTransform(const glm::vec3& position,
                               const glm::vec3& forward,
                               const glm::vec3& up) override;
 
     bool PlayEvent(const AudioEventID& eventID, AudioEventHandle& outHandle) override;
+    AudioEventHandle PlayPart(const App::PartSound& binding,
+                              std::uint64_t site,
+                              std::size_t lod,
+                              const glm::vec3& position,
+                              float wetness) override;
+
+    static constexpr ma_uint32 kSampleRate = 48000;
+    static constexpr ma_uint32 kPeriodFrames = 480;
+    static constexpr std::size_t kLogicalLimit = 1024;
+    static constexpr std::size_t kRenderLimit = 64;
+    struct SpatialState {
+        std::size_t logical = 0;
+        std::size_t rendered = 0;
+        std::array<std::uint64_t, kRenderLimit> ids{};
+    };
+    [[nodiscard]] SpatialState SpatialSources() const;
+    [[nodiscard]] ma_uint64 VoiceFrames(AudioEventHandle handle) const;
+
     // NOTE: the re-stated defaults MUST match IAudioManager's (callers holding a
     // concrete MiniaudioManager* — e.g. EnvironmentalAudioSystem — bind these).
     bool PlayOneShot(const AudioEventID& eventID,
@@ -182,12 +209,20 @@ public:
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);
     void SetGlobalReverb(float wet, float dry, float decay);
+    void SetGlobalReverb(const Audio::AcousticReverbParameters& params);
+    [[nodiscard]] const Audio::AcousticReverbParameters& CurrentReverbParameters() const {
+        return m_reverbParameters;
+    }
 
     // Environmental Audio
     void
     PlayAmbientLoop(const AudioEventID& eventID, const glm::vec3& position, float radius) override;
     void StopAmbientLoop(const AudioEventID& eventID) override;
     void SetAmbientVolume(const AudioEventID& eventID, float scale) override;
+    AudioEventHandle UpdateBiomeLoop(const AudioEventID& eventID,
+                                     AudioEventHandle handle,
+                                     const glm::vec3& position,
+                                     float scale) override;
 
     // Spatial Audio Clustering Integration
     void SetPhysicsSystem(::Luminumbra::Systems::PhysicsSystem* physics_system);
@@ -206,6 +241,17 @@ public:
     bool IsSpatialClusteringEnabled() const {
         return m_spatial_clustering_enabled;
     }
+
+    // Bounded library occlusion, transmission, and doorway diffraction controls.
+    void SetAcousticOcclusionEnabled(bool enabled);
+    [[nodiscard]] bool IsAcousticOcclusionEnabled() const;
+    void SetAcousticOcclusionConfig(const Audio::AcousticOcclusionConfig& config);
+    [[nodiscard]] Audio::AcousticOcclusionConfig AcousticOcclusionConfig() const;
+    void SetAcousticMaterials(Audio::AcousticOcclusionMaterialTable materials);
+    void SetAcousticRaycastOverride(Audio::AcousticRaycastFn raycast);
+    [[nodiscard]] std::optional<Audio::AcousticOcclusionState>
+    GetVoiceOcclusionState(AudioEventHandle handle) const;
+    [[nodiscard]] std::uint32_t LastOcclusionRayCount() const;
 
     //  read-back ceiling: geometry occlusion never scales a voice below
     // this fraction of its base gain (0.7 => a FULLY blocked sound keeps 30% of
@@ -266,6 +312,8 @@ private:
     void ApplyEnvironmentalEffects(ma_sound* sound);
     void UpdateWindEffect();
     float CalculateOcclusion(const glm::vec3& source, const glm::vec3& listener);
+    void ApplySpatialOcclusionAndTransmission(const glm::vec3& listener_pos);
+    void TryLoadAcousticMaterialsFromDisk();
 
     // / bus plumbing. GroupFor maps a BusId to the ma_sound_group
     // playback attaches to (nullptr => engine endpoint, the pre-bus behaviour —
@@ -284,24 +332,36 @@ private:
     std::unordered_map<AudioEventHandle, std::unique_ptr<ma_sound>> m_activeSounds;
     AudioEventHandle m_nextHandle = 1;
 
-    // authored (pre-occlusion) volume per active 3D voice. Update
-    // re-derives each voice's live volume from this base every frame, so the
-    // physics-occlusion read-back is IDEMPOTENT — it never compounds frame to
-    // frame. Populated for 3D voices in PlayEvent, kept in sync by the volume
-    // setters, erased when the voice stops (Update reap / immediate StopEvent).
-    // 2D/UI voices (NO_SPATIALIZATION) are never occluded, so they are not tracked.
-    std::unordered_map<AudioEventHandle, float> m_soundBaseVolume;
+    struct SpatialVoice;
+    std::unordered_map<AudioEventHandle, std::unique_ptr<SpatialVoice>> m_spatialVoices;
+    std::unordered_map<std::uint64_t, AudioEventHandle> m_partSites;
+    void SelectSpatialVoices();
+    void RemoveSpatialVoice(AudioEventHandle handle);
+    bool StartVoice(const AudioEventID& eventID,
+                    AudioEventHandle& outHandle,
+                    const glm::vec3& position,
+                    BusId bus,
+                    float radius = 0.0f,
+                    const App::PartSound* part = nullptr,
+                    std::uint64_t site = 0,
+                    float gain = 1.0f);
 
-    // Fire-and-forget one-shots (PlayOneShot / PlayOneShot2D). These MUST outlive the
-    // call: miniaudio's mixing thread reads the ma_sound until it finishes, so the node
-    // has to stay alive (and be ma_sound_uninit'd, not just freed) — Update reaps the
-    // ones that have stopped playing. The bus is remembered so reaping an Events-bus
-    // voice releases the sidechain duck.
+    // Fire-and-forget 2D one-shots. Spatial one-shots share the handle budget.
     struct OneShotVoice {
         std::unique_ptr<ma_sound> sound;
         BusId bus = BusId::Sfx;
     };
     std::vector<OneShotVoice> m_oneShotSounds;
+
+    struct PropSound {
+        ma_audio_buffer buffer{};
+        ma_sound sound{};
+        bool buffered = false;
+        bool initialized = false;
+        ~PropSound();
+    };
+    std::vector<std::unique_ptr<PropSound>> m_propSounds;
+    std::uint64_t m_propSample = 0, m_propFrame = 0;
 
     // the mix-bus groups. sfx hangs off the engine endpoint;
     // ambient/events/ui are CHILDREN of sfx (so user.audio_sfx scales them all).
@@ -331,8 +391,8 @@ private:
     float m_musicVolume = 1.0f; // music-bus gain (user.audio.music); multiplies the bank volume
 
     // Environmental Audio
-    AudioEnvironment m_currentEnvironment;
-    std::unordered_map<AudioEventID, std::unique_ptr<ma_sound>> m_ambientSounds;
+    AudioEnvironment m_currentEnvironment{};
+    std::unordered_map<AudioEventID, AudioEventHandle> m_ambientSounds;
 
     // Wind system
     std::unique_ptr<ma_sound> m_windSound;
@@ -343,25 +403,18 @@ private:
     ma_delay m_echoDelay;
     bool m_echoInitialized = false;
 
-    //  ( rank ~100): global reverb PROXY. miniaudio 0.11.22 has
-    // NO built-in reverb node, so SetGlobalReverb drives a single feedback
-    // delay line (ma_delay_node, core miniaudio >= 0.11) spliced between the
-    // AMBIENT bus group and its parent (ambient -> delay -> sfx -> endpoint):
-    // one attach, so the /10 ambient gain + sidechain duck stay
-    // upstream and keep working unchanged. wet/dry map straight onto the
-    // node's mix; biome decay maps to a stability-capped feedback gain; the
-    // delay TIME is fixed at node init (see AudioModel::ReverbProxyFromParams
-    // for the honest limitations of the proxy). Lazily created on the first
-    // SetGlobalReverb call; requires the ambient group (no group => the proxy
-    // stays off and SetGlobalReverb just logs, the old log-only behavior).
-    ma_delay_node m_reverbNode;
-    bool m_reverbNodeInitialized = false;
+    struct ReverbNode;
+    std::unique_ptr<ReverbNode> m_reverbNode;
+    Audio::AcousticReverbParameters m_reverbParameters{};
 
     // For random selection in banks
     std::mt19937 m_rng;
 
     // Spatial audio clustering system
     std::unique_ptr<AudioSpatialCluster> m_spatial_cluster;
+    std::unique_ptr<Audio::AcousticOcclusionMaterialTable> m_acousticMaterials;
+    std::unique_ptr<Audio::AcousticOcclusionSolver> m_occlusionSolver;
+    Audio::AcousticRaycastFn m_acousticRaycastOverride;
     bool m_spatial_clustering_enabled = true;
     // Last physics system handed to the spatial cluster. SetPhysicsSystem is re-issued
     // every in-game frame so a world (re)load rebinds automatically; the binding is

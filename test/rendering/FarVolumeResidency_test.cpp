@@ -4462,6 +4462,52 @@ TEST(FarVolumeHandoff, FailedUploadDebitsOnceAndRetainsServingCoverage) {
     EXPECT_FALSE(IsFarTileCovering(HandoffObserve(owner, key).target_coverage));
 }
 
+TEST(FarVolumeHandoff, PoolRetryWaitsForSiblingScratchAndRetainedResult) {
+    JobSystem jobs;
+    jobs.startup(1);
+    auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+    HandoffWorkerGate gate;
+    FarVolumeHandoff owner(jobs, *memory, Limits(), &gate);
+    HandoffGateRelease const release{gate};
+    const FarTileKey near_key{2, 0, 0}, far_key{2, -3, -1};
+    const std::array inputs{HandoffInput(memory, {5, 0, 0}, 1, false),
+                            HandoffInput(memory, near_key, 1, true),
+                            HandoffInput(memory, far_key, 1, true)};
+    ASSERT_TRUE(owner.StageTarget(HandoffManifest(1, inputs)));
+    std::size_t calls = 0;
+    const auto backend = Backend(calls);
+    ASSERT_EQ(owner.AdvanceFrame(0, 0, {1, 0, 0}, backend).tiers[4].dispatched, 1u);
+    jobs.shutdown();
+    jobs.startup(2);
+    gate.Arm();
+    ASSERT_EQ(owner.AdvanceFrame(0, 0, {1, 1, 0}, backend).tiers[1].dispatched, 1u);
+    ASSERT_TRUE(HandoffWait([&] { return gate.Entered(); }));
+    auto* pool = memory->Pool(2);
+    pool->RefuseAttemptsFrom(pool->attempts());
+    ASSERT_EQ(owner.AdvanceFrame(0, 0, {1, 0, 0}, backend).dispatched, 1u);
+    ASSERT_TRUE(HandoffWait([&] {
+        const auto frame = owner.AdvanceFrame(0, 0, {2, 0, 0}, backend);
+        EXPECT_EQ(frame.build_attempts, 0u);
+        return frame.rejected == 1;
+    }));
+    EXPECT_EQ(HandoffObserve(owner, far_key).target_eligibility, FarVolumeEligibility::Wanted);
+    pool->RefuseAttemptsFrom(std::numeric_limits<std::uint64_t>::max());
+    gate.Release();
+    jobs.shutdown();
+    jobs.startup(1);
+    const auto held = owner.AdvanceFrame(0, 0, {2, 0, 0}, backend);
+    EXPECT_EQ(held.completed, 1u);
+    EXPECT_EQ(held.build_attempts, 0u);
+    EXPECT_EQ(HandoffObserve(owner, near_key).target_eligibility, FarVolumeEligibility::Ready);
+    const auto retry = owner.AdvanceFrame(0, 0, {2, 2, 4ULL * 1024 * 1024}, backend);
+    EXPECT_EQ(retry.uploaded, 1u);
+    ASSERT_EQ(retry.dispatched, 1u);
+    jobs.shutdown();
+    EXPECT_EQ(owner.AdvanceFrame(0, 0, {2, 2, 4ULL * 1024 * 1024}, backend).uploaded, 1u);
+    EXPECT_TRUE(owner.TryPromote());
+    EXPECT_TRUE(IsFarTileCovering(HandoffObserve(owner, far_key).serving_coverage));
+}
+
 TEST(FarVolumeHandoff, HeldSupersededWorkerCannotIntegrateAndRetainsInputCharge) {
     JobSystem jobs;
     jobs.startup(2);

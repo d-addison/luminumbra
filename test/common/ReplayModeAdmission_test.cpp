@@ -1,9 +1,11 @@
+#include "../support/SystemConfigVariants.h"
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/net/LockstepSession.h"
+#include "luminumbra_common/net/ReplicationAdmission.h"
 #include "luminumbra_common/persistence/ReplacementOutputFile.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
@@ -122,6 +124,38 @@ private:
 namespace {
 namespace fs = std::filesystem;
 namespace replay = Luminumbra::Replay;
+
+std::shared_ptr<const Luminumbra::Systems::WeatherSchedule> RecordingWeatherSchedule() {
+    using Schedule = Luminumbra::Systems::WeatherSchedule;
+    using Category = Luminumbra::Systems::WeatherCategory;
+    return std::make_shared<const Schedule>(Schedule{.phases = {{0, Category::Clear, 0, 0},
+                                                                {2, Category::Rain, 65535, 65535},
+                                                                {5, Category::Clear, 0, 0}},
+                                                     .strike_tick = 3});
+}
+
+const char* SetScheduledWorkload(ServerCliOptions& options, unsigned setting) {
+    switch (setting) {
+        case 0:
+            options.avatars = 2;
+            return "avatars";
+        case 1:
+            options.ecology_roster = true;
+            return "ecology roster";
+        case 2:
+            options.planted_roster = true;
+            return "planted roster";
+        case 3:
+            options.moving = true;
+            return "moving anchor";
+        case 4:
+            options.water_smoke = true;
+            return "water smoke";
+        default:
+            options.parked_bytes_limit = 1;
+            return "parked bytes limit";
+    }
+}
 
 std::string ReadReplayModeFile(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
@@ -281,6 +315,108 @@ protected:
         options.root = root.string();
     }
 };
+
+class SimulationContentAdmission : public ReplayModeAdmission {
+protected:
+    Luminumbra::TestSupport::SpeciesIdentityFixture content;
+
+    void SetUp() override {
+        ReplayModeAdmission::SetUp();
+        options.root = content.Root().string();
+        options.ticks = 1;
+        auto preset = content.Preset();
+        preset["generation_params"]["terrain"]["surface_sampling_revision"] = 1;
+        options.preset_json_override = preset.dump();
+        const auto sim = content.Root() / "data/common/sim";
+        fs::create_directories(sim);
+        std::ofstream policy(sim / "distant_policy.json");
+        policy << R"({"schema":"luminumbra.distant_policy.v1","creature_species":{},
+            "population":{"max_creatures":4,"max_per_species":3,"max_per_region":2}})";
+        policy.close();
+        ASSERT_TRUE(policy.good());
+    }
+};
+
+TEST_F(SimulationContentAdmission, PeersAndPlaybackRequireTheRecordedContentBeforeBoot) {
+    namespace net = Luminumbra::Net;
+    using replay::ConfigurationRefusal;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recording = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recording.has_value());
+    if (!recording)
+        return;
+    const auto& header = recording->header;
+    const auto host = RuntimeHelloFrom(options);
+    ASSERT_EQ(header.system_config_identity, host.system_config_identity);
+    ASSERT_EQ(header.preset_content_hash, host.preset_content_hash);
+    ASSERT_FALSE(header.preset_content_hash.empty());
+
+    ConfigurationRefusal refusal{};
+    auto incompatible = header;
+    incompatible.system_config_identity.clear();
+    EXPECT_FALSE(ReplayRunnerConfigFrom(options, incompatible, &refusal));
+    EXPECT_EQ(refusal, ConfigurationRefusal::IncompatibleConfiguration);
+    for (const bool match : {false, true}) {
+        SCOPED_TRACE(match);
+        content.Write("deer.json",
+                      match ? content.OriginalBytes()
+                            : R"({"id":"deer","brain":{"wander_weight":0.9}})");
+        const auto peer = RuntimeHelloFrom(options);
+        ASSERT_EQ(peer.system_config_identity, host.system_config_identity);
+        ASSERT_FALSE(peer.preset_content_hash.empty());
+        EXPECT_EQ(peer.preset_content_hash == host.preset_content_hash, match);
+        const auto frame = net::EncodeHello(peer);
+        net::LockstepConfig config;
+        config.seed = host.seed;
+        config.preset = host.preset;
+        config.system_config_identity = header.system_config_identity;
+        config.preset_content_hash = header.preset_content_hash;
+        auto [local, remote] = net::MakeLoopbackPair();
+        ASSERT_TRUE(remote->SendFrame(frame));
+        net::LockstepSession lockstep(config, local.get(), {});
+        EXPECT_EQ(lockstep.Handshake(), match);
+        EXPECT_EQ(lockstep.AgreedTick(), 0u);
+
+        net::ReplicationAdmissionState admission(
+            net::ReplicationAdmissionRole::Host, host, peer.client_id);
+        admission.Begin(0);
+        if (admission.OnFrame(frame, net::FrameDelivery::Reliable) ==
+            net::ReplicationAdmissionAction::SendAck) {
+            admission.OnAckSendResult(true);
+        }
+        EXPECT_EQ(admission.admitted(), match);
+        EXPECT_EQ(admission.failed(), !match);
+
+        EXPECT_EQ(ReplayRunnerConfigFrom(options, header, &refusal).has_value(), match);
+        EXPECT_EQ(refusal,
+                  match ? ConfigurationRefusal::None
+                        : ConfigurationRefusal::SimulationContentIdentityMismatch);
+        logs.str("");
+        EXPECT_EQ(RunReplay(options), match ? 0 : 1) << logs.str();
+        if (match) {
+            EXPECT_EQ(Artifact().at("passed"), true);
+        } else {
+            EXPECT_NE(logs.str().find("simulation content identity mismatch"), std::string::npos)
+                << logs.str();
+            EXPECT_FALSE(fs::exists(options.artifact_path));
+            EXPECT_EQ(logs.str().find("Water resolution wired:"), std::string::npos);
+        }
+    }
+}
+
+TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentityBytes) {
+    options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
+        R"({"sim":{"active_regions":{"enabled":false}}})");
+    const auto hello = Luminumbra::Net::EncodeHello(RuntimeHelloFrom(options));
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    // Two consecutive little-endian length-prefixed identities, with the new-world
+    // calendar and the original preset/species hash, even with an authored policy.
+    // Revision 20 cave contacts replaced the revision 19 identity 018fcb6984d41804.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2fa782446b278e3" +
+                               std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
+    EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
+    EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
+}
 
 using CaptureRefusalCase = std::tuple<std::uint64_t, std::size_t, bool>;
 
@@ -476,6 +612,55 @@ INSTANTIATE_TEST_SUITE_P(CaptureBoundaries,
                          testing::Combine(testing::Values(std::size_t{1}, 2, 3, 4),
                                           testing::Bool()));
 
+TEST_F(ReplayModeAdmission, HeavyRegionalWaterSurvivesZeroAvatarReload) {
+    options.ticks = 60;
+    options.heavy_resim = 30;
+    for (const auto* seed : {"424242", "1337"}) {
+        SCOPED_TRACE(seed);
+        options.seed = seed;
+        EXPECT_EQ(RunHeavy(options), 0) << logs.str();
+        ASSERT_TRUE(fs::exists(options.artifact_path));
+        const auto artifact = Artifact();
+        ASSERT_EQ(artifact.at("seed"), seed);
+        ASSERT_TRUE(artifact.at("original_at_save").at("sub_hashes").contains("regions"));
+        ExpectHeavySettleContract(artifact);
+        EXPECT_GT(artifact.at("boot_settle_original").at("water_chunks").get<std::size_t>(), 0u);
+        const auto& loaded = artifact.at("boot_settle_loaded");
+        EXPECT_GT(loaded.at("water_chunks").get<std::size_t>(), 0u);
+        EXPECT_EQ(loaded.at("iterations"), 0);
+        EXPECT_EQ(artifact.at("water_sim_cursor_at_load"), artifact.at("water_sim_cursor_at_save"));
+        EXPECT_EQ(artifact.at("roundtrip_match"), true);
+        EXPECT_EQ(artifact.at("resim_match"), true);
+    }
+}
+
+TEST_F(ReplayModeAdmission, HeavyRegionalRostersRoundTripAndContinue) {
+    const fs::path species = "data/common/creatures/species";
+    fs::create_directories(root / species.parent_path());
+    fs::copy(
+        fs::path(LUMINUMBRA_SOURCE_ROOT) / species, root / species, fs::copy_options::recursive);
+    options.ecology_roster = true;
+    options.planted_roster = true;
+    EXPECT_EQ(RunHeavy(options), 0) << logs.str();
+    ASSERT_TRUE(fs::exists(options.artifact_path));
+    const auto artifact = Artifact();
+    const auto& saved = artifact.at("original_at_save").at("sub_hashes");
+    const auto& final = artifact.at("original_final").at("sub_hashes");
+    for (const auto* key : {"creatures", "ecology", "plants", "regions"}) {
+        SCOPED_TRACE(key);
+        EXPECT_NE(saved.at(key), "");
+        EXPECT_NE(saved.at(key), final.at(key));
+        EXPECT_EQ(artifact.at("loaded_at_load").at("sub_hashes").at(key), saved.at(key));
+        EXPECT_EQ(artifact.at("loaded_final").at("sub_hashes").at(key), final.at(key));
+    }
+    // Both owner comparisons include the scheduler's next persistent ID.
+    EXPECT_EQ(artifact.at("roundtrip_owner_difference"), "");
+    EXPECT_EQ(artifact.at("resim_owner_difference"), "");
+    EXPECT_EQ(artifact.at("roundtrip_match"), true);
+    EXPECT_EQ(artifact.at("resim_match"), true);
+    ExpectHeavySettleContract(artifact);
+}
+
 TEST_F(ReplayModeAdmission, HeavyCliComparesUnchangedOwnerCheckpoints) {
     ConfigureLegacyHeavyCheckpoints();
     ASSERT_EQ(RunHeavy(options), 0) << logs.str();
@@ -525,6 +710,35 @@ TEST_F(ReplayModeAdmission, HeavyCliWeatherScheduleLogsSkippedOwnerComparison) {
     EXPECT_NE(logs.str().find("owner comparison skipped: weather schedule"), std::string::npos)
         << logs.str();
 }
+
+// A passing comparison must still fail the run when its artifact cannot be published, and
+// must not log the artifact or the pass verdict.
+void ExpectHeavyArtifactFailureReported(const std::string& logs, int result) {
+    EXPECT_EQ(result, 1) << logs;
+    EXPECT_NE(logs.find("Failed to finish JSON artifact"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Heavy artifact written"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Headless server HEAVY passed"), std::string::npos) << logs;
+}
+
+TEST_F(ReplayModeAdmission, HeavyDirectoryArtifactPathReturnsFailure) {
+    ConfigureLegacyHeavyCheckpoints();
+    options.artifact_path = (root / "artifact_dir").string();
+    fs::create_directories(options.artifact_path);
+    const int result = RunHeavy(options);
+    ExpectHeavyArtifactFailureReported(logs.str(), result);
+    EXPECT_TRUE(fs::is_directory(options.artifact_path));
+    EXPECT_TRUE(fs::is_empty(options.artifact_path));
+}
+
+#ifdef __linux__
+// Unlike a directory, this device opens successfully and refuses the payload.
+TEST_F(ReplayModeAdmission, HeavyFullDeviceArtifactReturnsFailure) {
+    ConfigureLegacyHeavyCheckpoints();
+    options.artifact_path = "/dev/full";
+    const int result = RunHeavy(options);
+    ExpectHeavyArtifactFailureReported(logs.str(), result);
+}
+#endif
 
 TEST_F(ReplayModeAdmission, HeavyCliInvalidWeatherScheduleStillRefusesBeforeSave) {
     ConfigureLegacyHeavyCheckpoints();
@@ -709,11 +923,7 @@ class ReplayModeWeatherRoundtrip : public ReplayModeAdmission,
 
 TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeBoot) {
     using Schedule = Luminumbra::Systems::WeatherSchedule;
-    using Category = Luminumbra::Systems::WeatherCategory;
-    const Schedule schedule{.phases = {{0, Category::Clear, 0, 0},
-                                       {2, Category::Rain, 65535, 65535},
-                                       {5, Category::Clear, 0, 0}},
-                            .strike_tick = 3};
+    const auto schedule = *RecordingWeatherSchedule();
     const bool regional = GetParam();
     SCOPED_TRACE(regional);
     options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
@@ -782,6 +992,171 @@ TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeB
 
 INSTANTIATE_TEST_SUITE_P(WeatherBackends, ReplayModeWeatherRoundtrip, testing::Bool());
 
+TEST_F(ReplayModeAdmission, ScheduledRecordWithNonDefaultWorkloadRefusesBeforeBoot) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    options.ticks = 0;
+    const auto defaults = options;
+    for (unsigned setting = 0; setting < 6; ++setting) {
+        options = defaults;
+        const auto* name = SetScheduledWorkload(options, setting);
+        SCOPED_TRACE(name);
+        for (const bool retained : {false, true}) {
+            SCOPED_TRACE(retained);
+            if (retained) {
+                std::ofstream output(options.record_path, std::ios::binary);
+                output << "retained";
+                ASSERT_TRUE(output.good());
+            }
+            logs.str("");
+            logs.clear();
+            EXPECT_EQ(RunRecord(options), 1);
+            EXPECT_NE(logs.str().find("record: Scheduled weather recordings cannot record " +
+                                      std::string(name)),
+                      std::string::npos)
+                << logs.str();
+            EXPECT_FALSE(fs::exists(root / "worlds/saves"));
+            EXPECT_FALSE(fs::exists(options.record_path + ".incomplete"));
+            EXPECT_FALSE(fs::exists(options.record_path + ".regions.json"));
+            if (retained) {
+                EXPECT_EQ(ReadReplayModeFile(options.record_path), "retained");
+                ASSERT_TRUE(fs::remove(options.record_path));
+            } else {
+                EXPECT_FALSE(fs::exists(options.record_path));
+            }
+        }
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledWorkloadAdmissionHandlesDefaultsAndAvatarBounds) {
+    EXPECT_TRUE(ScheduledWorkloadRefusal(options).empty());
+    options.weather_schedule = RecordingWeatherSchedule();
+    EXPECT_TRUE(ScheduledWorkloadRefusal(options).empty());
+    for (const int avatars :
+         {(std::numeric_limits<int>::min)(), -1, 1025, (std::numeric_limits<int>::max)()}) {
+        SCOPED_TRACE(avatars);
+        options.avatars = avatars;
+        EXPECT_NE(ScheduledWorkloadRefusal(options).find("avatars"), std::string::npos);
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledPlaybackRefusesNonDefaultWorkloadBeforeBoot) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    options.ticks = 0;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    options.weather_schedule.reset();
+    ASSERT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
+    const auto defaults = options;
+    for (unsigned setting = 0; setting < 6; ++setting) {
+        options = defaults;
+        const auto* name = SetScheduledWorkload(options, setting);
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(ScheduledWorkloadRefusal(options).empty());
+        for (const auto version :
+             {replay::kLrec1WeatherVersion, replay::kLrec1WeatherElidedVersion}) {
+            auto header = recorded->header;
+            header.version = version;
+            EXPECT_FALSE(ReplayRunnerConfigFrom(options, header).has_value());
+            EXPECT_NE(ScheduledWorkloadRefusal(options, header).find(name), std::string::npos);
+        }
+        ExpectAdmissionRefused("replay: Cannot apply " + std::string(name));
+        EXPECT_NE(logs.str().find("a scheduled recording only reconstructs the default workload"),
+                  std::string::npos)
+            << logs.str();
+        EXPECT_TRUE(fs::is_empty(root / "worlds/saves"));
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledLockstepWithNonDefaultWorkloadRefusesBeforeBoot) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    options.ticks = 0;
+    options.lockstep_dump_path = (root / "refused-loopback.lrec").string();
+    const auto defaults = options;
+    for (unsigned setting = 0; setting < 6; ++setting) {
+        options = defaults;
+        const auto* name = SetScheduledWorkload(options, setting);
+        SCOPED_TRACE(name);
+        for (const auto run : {&RunLockstepLoopback, &RunRecordedLockstepLoopback}) {
+            for (const bool retained : {false, true}) {
+                SCOPED_TRACE(retained);
+                if (retained) {
+                    std::ofstream output(options.lockstep_dump_path, std::ios::binary);
+                    output << "retained";
+                    ASSERT_TRUE(output.good());
+                }
+                logs.str("");
+                logs.clear();
+                EXPECT_EQ(run(options), 1);
+                EXPECT_NE(logs.str().find("lockstep: Scheduled weather recordings cannot record " +
+                                          std::string(name)),
+                          std::string::npos)
+                    << logs.str();
+                EXPECT_FALSE(fs::exists(root / "worlds/saves"));
+                EXPECT_FALSE(fs::exists(options.lockstep_dump_path + ".peer"));
+                EXPECT_FALSE(fs::exists(options.artifact_path));
+                if (retained) {
+                    EXPECT_EQ(ReadReplayModeFile(options.lockstep_dump_path), "retained");
+                    ASSERT_TRUE(fs::remove(options.lockstep_dump_path));
+                } else {
+                    EXPECT_FALSE(fs::exists(options.lockstep_dump_path));
+                }
+            }
+        }
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledWorkloadCaptureRefusesDirectRunnerWithAvatars) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    for (const int avatars : {0, 2}) {
+        SCOPED_TRACE(avatars);
+        options.avatars = avatars;
+        Luminumbra::Server::ThrowawaySaveDirGuard cleanup;
+        Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(options),
+                                                     {.owner_continuation = false});
+        ASSERT_TRUE(runner.Boot());
+        cleanup.Arm(runner.Session()->GetWorldSaveDir());
+        if (avatars == 0) {
+            const auto header = runner.CaptureReplayHeader();
+            EXPECT_EQ(header.version, replay::kLrec1WeatherVersion);
+            EXPECT_FALSE(header.authority_boot.has_value());
+        } else {
+            EXPECT_THROW(static_cast<void>(runner.CaptureReplayHeader()), std::invalid_argument);
+        }
+        Luminumbra::world::AuthorityBootDescriptor changed;
+        changed.ecology_roster = true;
+        EXPECT_THROW(
+            static_cast<void>(replay::CaptureReplayHeader(*runner.Session(), 0, 0, changed)),
+            std::invalid_argument);
+    }
+}
+
+TEST_F(ReplayModeAdmission, UnscheduledRecordPlaybackRestoresNonDefaultWorkload) {
+    options.avatars = 2;
+    options.ticks = 1;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
+    ASSERT_TRUE(recorded->header.authority_boot.has_value());
+    if (!recorded->header.authority_boot.has_value()) {
+        return;
+    }
+    EXPECT_EQ(recorded->header.authority_boot->avatar_count, 2u);
+    options.avatars = 0;
+    ASSERT_EQ(RunReplay(options), 0) << logs.str();
+    const auto artifact = Artifact();
+    EXPECT_EQ(artifact.at("passed"), true);
+    EXPECT_EQ(artifact.at("start_world_hash_match"), true);
+    EXPECT_EQ(artifact.at("end_hash_match"), true);
+}
+
 TEST_F(ReplayModeAdmission, InvalidRecordingSchedulePreservesOutputAndDoesNotCreateWorld) {
     {
         std::ofstream output(options.record_path);
@@ -807,12 +1182,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 14u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 25u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 9; ++mutation) {
+    for (unsigned mutation = 0; mutation < 19; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -846,11 +1221,61 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "8f3c209a22e1ba6c";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 12;
-        } else {
+        } else if (mutation == 8) {
             // Revision 13 predates the canonical MSVC terrain arithmetic.
             changed.header.system_config_identity = "d927d41f80a63381";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 13;
+        } else if (mutation == 9) {
+            // Revision 14 predates colocated disease pressure and fallow soil recovery.
+            changed.header.system_config_identity = "458db7209241a996";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 14;
+        } else if (mutation == 10) {
+            // Revision 15 predates the new seeded-river boot budget.
+            changed.header.system_config_identity = "342142f30fc7d753";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 15;
+        } else if (mutation == 11) {
+            // Revision 16 predates persistent regional creature ownership.
+            changed.header.system_config_identity = "2f9b14f07886cb10";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 16;
+        } else if (mutation == 12) {
+            // Revision 17 has creature continuation but predates stable plant IDs.
+            changed.header.system_config_identity = "76ed4b4f10779f45";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 17;
+        } else if (mutation == 13) {
+            // Revision 18 predates the large-coordinate storm drift rules.
+            changed.header.system_config_identity = "c77b015c7d1db61a";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 18;
+        } else if (mutation == 14) {
+            // Revision 19 predates stable plant persistence and checkpoint identity.
+            changed.header.system_config_identity = "817f21186553d7c7";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 19;
+        } else if (mutation == 15) {
+            // Revision 20 predates creature tier selection and coarse steps.
+            changed.header.system_config_identity = "85ad75eb0241b724";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 20;
+        } else if (mutation == 16) {
+            // Revision 21 predates source-inclusive water activity and edited-terrain settling.
+            changed.header.system_config_identity = "150e44861315f399";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 21;
+        } else if (mutation == 17) {
+            // Revision 22 predates container state in the world hash.
+            changed.header.system_config_identity = "20d5aab174fec48e";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 22;
+        } else {
+            // Revision 23 projected roofed floors onto a single heightfield.
+            changed.header.system_config_identity = "0a43814eb2168d0b";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 23;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {
@@ -1141,7 +1566,7 @@ TEST_P(ReplayShippingProducerBoot, ShippingLoopbackAutomaticallyCapturesTheCliBo
     }
     options.ticks = 30;
     options.seed = "replay-seed";
-    options.avatars = 1;
+    options.avatars = scheduled ? 0 : 1;
     options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
         R"({"sim":{"active_regions":{"enabled":false}}})");
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
@@ -1957,6 +2382,31 @@ TEST_P(ReplayModeTerminal, MissingTerminalIsExplicitlyRefusedBeforeConfiguration
     contents->checkpoints.pop_back();
     Rewrite(*contents);
     ExpectAdmissionRefused("missing authenticated terminal checkpoint");
+}
+
+TEST_F(ReplayModeAdmission, MatchingWorldHashCannotHideChangedWaterCursor) {
+    options.ticks = 1;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    auto recording = replay::ReadReplay(options.record_path);
+    if (!recording.has_value()) {
+        FAIL() << "recorded replay could not be read";
+    }
+    ASSERT_EQ(recording->checkpoints.size(), 1u);
+    auto& terminal = recording->checkpoints.front();
+    // Retain the recorded grid checksum and every other field, including the composite.
+    ASSERT_GE(terminal.water.size(), 16u);
+    const auto grids = terminal.water.substr(0, 16);
+    for (const bool malformed : {false, true}) {
+        SCOPED_TRACE(malformed);
+        const auto suffix = malformed ? "0123456789abcdeg" : "0123456789abcdef";
+        terminal.water = grids + "|waterSimCursor:v1:" + suffix;
+        ASSERT_NO_FATAL_FAILURE(Rewrite(*recording));
+        ASSERT_EQ(RunReplay(options), 1) << logs.str();
+        const auto artifact = Artifact();
+        EXPECT_EQ(artifact.at("divergence_tick"), 1u);
+        EXPECT_EQ(artifact.at("expected_world_hash"), artifact.at("actual_world_hash"));
+        EXPECT_EQ(artifact.at("divergence_section"), malformed ? "water" : "water/cursor");
+    }
 }
 
 TEST_P(ReplayModeTerminal, EveryTerminalHashIsVerifiedAndLocalized) {

@@ -14,13 +14,9 @@ namespace fs = std::filesystem;
 // ---------------------------------------------------------------------------
 int RunNetHostServerMode(const ServerCliOptions& options) {
     const std::uint32_t expected_clients = ExpectedNetworkClients(options);
-    std::uint16_t last_accept_port = 0;
-    if (!ResolveNetworkClientPort(options.port, expected_clients, last_accept_port)) {
-        LUMINUMBRA_CORE_ERROR("net-host server-mode: cannot map {} client(s) from base port {}",
-                              expected_clients,
-                              options.port);
-        return 2;
-    }
+    RuntimeTcpHost host;
+    if (!host.Listen(options, expected_clients))
+        return 1;
 
     Luminumbra::Server::ServerWorldRunnerConfig config = RunnerConfigFrom(options);
     config.world_id.clear();
@@ -31,14 +27,13 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         config.avatar_count = required_avatars;
     }
     LUMINUMBRA_CORE_INFO("Net HOST server-mode: preset={} seed={} avatars={} ticks={} "
-                         "client_slots={} -- polling TCP ports {}..{}",
+                         "client_slots={} -- listening on TCP port {}",
                          options.preset,
                          options.seed,
                          config.avatar_count,
                          options.ticks,
                          expected_clients,
-                         options.port,
-                         last_accept_port);
+                         host.port());
 
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
@@ -46,25 +41,12 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         return 1;
     }
 
-    Luminumbra::Net::ReplicationServer server;
+    auto& server = runner.Replication();
     auto expected_hello = RuntimeHelloFrom(options);
-    std::vector<RuntimeTcpClientSlot> slots;
-    slots.reserve(expected_clients);
-    for (std::uint32_t client_id = 1; client_id <= expected_clients; ++client_id) {
-        std::uint16_t client_port = 0;
-        if (!ResolveNetworkClientPort(options.port, client_id, client_port)) {
-            LUMINUMBRA_CORE_ERROR("net-host server-mode: cannot map client {} from base port {}",
-                                  client_id,
-                                  options.port);
-            return 2;
-        }
-        RuntimeTcpClientSlot slot;
-        slot.client_id = client_id;
-        slot.port = client_port;
-        if (client_id < runner.Avatars().size()) {
-            slot.initial_x = runner.Avatars()[client_id].position.x;
-        }
-        slots.push_back(std::move(slot));
+    auto& slots = host.slots();
+    for (auto& slot : slots) {
+        if (slot.client_id < runner.Avatars().size())
+            slot.initial_x = runner.Avatars()[slot.client_id].position.x;
     }
 
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
@@ -73,47 +55,29 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
     // Refusals share the requested tick budget; permanent pressure reaches the stall path.
     const std::uint64_t max_preparation_retries = options.ticks;
     std::uint64_t preparation_retries = 0;
-    std::uint32_t accepted_count = 0;
-    std::uint32_t left_count = 0;
+    std::uint32_t accept_events = 0;
+    std::uint32_t leave_events = 0;
+    const auto stop = [&](std::uint32_t id) {
+        runner.StopAvatarMove(id);
+    };
     auto next_tick_time = std::chrono::steady_clock::now();
     while (executed < options.ticks) {
         expected_hello.system_config_identity = runner.Session()->SystemConfigIdentity();
         expected_hello.preset_content_hash = runner.Session()->PresetContentHash();
-        for (RuntimeTcpClientSlot& slot : slots) {
-            if (PollRuntimeTcpAccept(slot, expected_hello)) {
-                slot.joined_tick = executed;
-                server.AddClient(slot.client_id, slot.transport.get());
-                accepted_count += 1;
-                LUMINUMBRA_CORE_INFO(
-                    "net-host server-mode: client {} joined on port {} at host tick {}",
-                    slot.client_id,
-                    slot.port,
-                    executed);
-            }
-        }
-
         server.PumpInbound();
-        for (RuntimeTcpClientSlot& slot : slots) {
-            if (!slot.accepted || !slot.transport) {
-                continue;
-            }
-            const bool connected_now = slot.transport->IsPeerConnected();
-            if (connected_now) {
-                if (const Luminumbra::Net::UsercmdMsg* got = server.LatestUsercmd(slot.client_id)) {
-                    runner.SetAvatarMove(got->player_id,
-                                         static_cast<float>(got->move_x) / 32767.0f,
-                                         static_cast<float>(got->move_z) / 32767.0f);
-                }
-            } else if (slot.connected) {
-                slot.connected = false;
-                slot.left_tick = executed;
-                left_count += 1;
-                runner.SetAvatarMove(slot.client_id, 0.0f, 0.0f);
-                LUMINUMBRA_CORE_INFO(
-                    "net-host server-mode: client {} left at host tick {}; server continues",
-                    slot.client_id,
-                    executed);
-            }
+        leave_events += host.Prune(server, executed, stop);
+        for (const auto* slot : host.Poll(expected_hello, executed)) {
+            if (!runner.AttachClient(slot->client_id, slot->transport.get()))
+                return 1;
+            ++accept_events;
+            LUMINUMBRA_CORE_INFO("net-host: client {} joined on port {} at host tick {}",
+                                 slot->client_id,
+                                 host.port(),
+                                 executed);
+        }
+        for (const auto& slot : slots) {
+            if (slot.transport && !runner.SetAvatarMove(slot.client_id))
+                return 1;
         }
 
         const auto step = runner.RunFixedTicks(1);
@@ -129,26 +93,33 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         if (step.region_fault || step.ticks_executed == 0) {
             LUMINUMBRA_CORE_ERROR("net-host server-mode: tick {} did not advance", executed + 1);
             for (RuntimeTcpClientSlot& slot : slots) {
+                server.RemoveClient(slot.client_id);
                 CloseRuntimeTcpSlot(slot);
             }
             return 1;
         }
 
-        const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-        server.BroadcastSnapshot(executed, states);
+        if (runner.BodyIdentity()) {
+            if (!runner.BroadcastBodies())
+                return 1;
+        } else {
+            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
+            server.BroadcastSnapshot(executed, states);
+        }
         next_tick_time += std::chrono::milliseconds(33);
         std::this_thread::sleep_until(next_tick_time);
     }
 
     server.PumpInbound();
+    leave_events += host.Prune(server, executed, stop);
     std::uint32_t connected_at_shutdown = 0;
     nlohmann::json clients = nlohmann::json::array();
-    for (RuntimeTcpClientSlot& slot : slots) {
-        const bool connected_now =
-            slot.accepted && slot.transport && slot.transport->IsPeerConnected();
+    for (const auto& slot : slots) {
+        const bool connected_now = slot.transport && slot.transport->IsPeerConnected();
         if (connected_now) {
             connected_at_shutdown += 1;
         }
+        const auto ack = slot.transport ? server.AckedSnapshotSeq(slot.client_id) : slot.last_ack;
         const float final_x = slot.client_id < runner.Avatars().size()
                                   ? runner.Avatars()[slot.client_id].position.x
                                   : 0.0f;
@@ -159,19 +130,18 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
                              connected_now,
                              slot.joined_tick,
                              slot.left_tick,
-                             server.AckedSnapshotSeq(slot.client_id),
+                             ack,
                              final_x - slot.initial_x);
         clients.push_back({
             {"client_id", slot.client_id},
-            {"accept_port", slot.port},
+            {"accept_port", host.port()},
             {"accepted", slot.accepted},
             {"connected_at_shutdown", connected_now},
             {"joined_tick", slot.joined_tick},
             {"left_tick", slot.left_tick},
-            {"acked_snapshot_seq", server.AckedSnapshotSeq(slot.client_id)},
+            {"acked_snapshot_seq", ack},
             {"avatar_dx_m", final_x - slot.initial_x},
         });
-        CloseRuntimeTcpSlot(slot);
     }
 
     if (!options.artifact_path.empty()) {
@@ -183,11 +153,13 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             {"ticks_requested", options.ticks},
             {"ticks_executed", executed},
             {"expected_clients", expected_clients},
-            {"accepted_clients", accepted_count},
-            {"left_clients", left_count},
+            {"endpoint", host.Endpoint()},
+            {"listen_port", host.port()},
+            {"accepted_clients", accept_events},
+            {"left_clients", leave_events},
             {"connected_at_shutdown", connected_at_shutdown},
-            {"base_port", options.port},
-            {"last_accept_port", last_accept_port},
+            {"base_port", host.port()},
+            {"last_accept_port", host.port()},
             {"clients", clients},
             {"passed", executed == options.ticks},
         };
@@ -206,8 +178,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
     LUMINUMBRA_CORE_INFO(
         "net-host server-mode: ran {} ticks with {} accepted, {} left, {} connected at shutdown.",
         executed,
-        accepted_count,
-        left_count,
+        accept_events,
+        leave_events,
         connected_at_shutdown);
     return executed == options.ticks ? 0 : 1;
 }

@@ -30,10 +30,11 @@ class GraphicsUiContract(unittest.TestCase):
         header = compact_cpp(ROOT / "src/luminumbra_common/core/GraphicsPresets.h")
         resolver = compact_cpp(ROOT / "src/luminumbra_common/core/GraphicsPresets.cpp")
         loader = compact_cpp(ROOT / "src/luminumbra_common/core/SystemConfig.cpp")
-        self.assertIn("kGraphicsPresetRevision=4;", header)
+        self.assertIn("kGraphicsPresetRevision=5;", header)
         self.assertIn("constexprstd::arraykRevision2{kUltraRevision1,kUltraRevision1,"
                       "kUltraRevision1,kUltraRevision1};", resolver)
-        self.assertIn("settings.preset_revision==kGraphicsPresetRevision?kRevision4[index]:"
+        self.assertIn("settings.preset_revision==kGraphicsPresetRevision?kRevision5[index]:"
+                      "settings.preset_revision==4?kRevision4[index]:"
                       "settings.preset_revision==2?kRevision2[index]:kRevision1[index]", resolver)
         self.assertIn("autovalues=kRevision1;values[2].terrain_near_refinement=true;"
                       "values[3].terrain_near_refinement=true;returnvalues;", resolver)
@@ -46,10 +47,11 @@ class GraphicsUiContract(unittest.TestCase):
         positions = [resolver.index(fragment) for fragment in ordered]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("settings.preset_revision!=1&&settings.preset_revision!=2&&"
-                      "settings.preset_revision!=3&&settings.preset_revision!=kGraphicsPresetRevision", resolver)
+                      "settings.preset_revision!=3&&settings.preset_revision!=4&&"
+                      "settings.preset_revision!=kGraphicsPresetRevision", resolver)
         self.assertIn('parsed.preset_revision=graphics["preset_revision"].get<std::uint32_t>();', loader)
         self.assertIn('(graphics["preset_revision"]!=1&&graphics["preset_revision"]!=2&&'
-                      'graphics["preset_revision"]!=3&&'
+                      'graphics["preset_revision"]!=3&&graphics["preset_revision"]!=4&&'
                       'graphics["preset_revision"]!=kGraphicsPresetRevision)', loader)
 
     def test_frame_pacing_choices_reach_resolved_graphics_and_persistence(self):
@@ -77,32 +79,41 @@ class GraphicsUiContract(unittest.TestCase):
                       "graphics_state.ScheduleSave(glfwGetTime());", main)
 
     def test_every_authored_backdrop_has_off_and_half_rules(self):
-        authored = 0
+        # The pause document links both sheets, so a backdrop authored in the
+        # theme may take its quality overrides from the page sheet.
+        quality = {}
         for name in ("game_theme.rcss", "pages.rcss"):
-            entries = rules(ROOT / "data/ui" / name)
-            quality = {}
-            for selectors, body in entries:
+            for selectors, body in rules(ROOT / "data/ui" / name):
                 match = re.search(r"backdrop-filter\s*:\s*([^;]+);", body)
                 if match:
                     for selector in selectors:
                         quality[selector] = match[1].strip()
-            expected = ({"button": 12, ".settings-panel": 22, ".list-item": 14,
-                         ".creation-panel": 22} if name == "game_theme.rcss" else
-                        {".pause-overlay": 10, ".pause-panel": 10})
-            for selector, radius in expected.items():
-                self.assertEqual(quality[selector], f"blur({radius}px)")
-            for selector, value in quality.items():
-                if "backdrop-" in selector or value == "none":
-                    continue
-                with self.subTest(sheet=name, selector=selector):
-                    radius = re.fullmatch(r"blur\((\d+(?:\.\d+)?)px\)", value)
-                    self.assertIsNotNone(radius)
-                    authored += 1
-                    expected = float(radius.group(1)) / 2
-                    self.assertEqual(quality[f"body.backdrop-half {selector}"], f"blur({expected:g}px)")
-                    self.assertEqual(quality[f"body.backdrop-off {selector}"], "none")
-            self.assertFalse(any("backdrop-full" in selector for selector in quality))
-        self.assertEqual(authored, 6)
+        expected = {"#pause #nav button": 12, "#graphics_reset": 12, ".settings-panel": 22,
+                    ".creation-panel": 22, ".folio": 22, ".pause-overlay": 10,
+                    ".pause-panel": 10}
+        for selector, radius in expected.items():
+            self.assertEqual(quality[selector], f"blur({radius}px)")
+
+        def scoped(mode, selector):
+            # "#pause x" is scoped by the body id, so its overrides read "body#pause.mode x".
+            body_id, _, rest = selector.partition(" ")
+            if body_id.startswith("#") and rest:
+                return f"body{body_id}.backdrop-{mode} {rest}"
+            return f"body.backdrop-{mode} {selector}"
+
+        authored = 0
+        for selector, value in quality.items():
+            if "backdrop-" in selector or value == "none":
+                continue
+            with self.subTest(selector=selector):
+                radius = re.fullmatch(r"blur\((\d+(?:\.\d+)?)px\)", value)
+                self.assertIsNotNone(radius)
+                authored += 1
+                half = float(radius.group(1)) / 2
+                self.assertEqual(quality[scoped("half", selector)], f"blur({half:g}px)")
+                self.assertEqual(quality[scoped("off", selector)], "none")
+        self.assertFalse(any("backdrop-full" in selector for selector in quality))
+        self.assertEqual(authored, len(expected))
 
     def test_preset_targets_ranges_and_enum_choices(self):
         body = ET.parse(ROOT / "data/ui/settings.rml").getroot()
@@ -122,6 +133,7 @@ class GraphicsUiContract(unittest.TestCase):
                 self.assertEqual(element.get("data-key"), key)
         for key, choices in {
             "shadow_resolution": ["1024", "1536", "2048"],
+            "bloom_quality": ["0", "1", "2"],
             "volumetric_quality": ["0", "1"], "ui_blur": ["off", "half", "full"],
             "grass_enabled": ["on", "off"],
         }.items():

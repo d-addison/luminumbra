@@ -15,6 +15,7 @@ discovered implicitly.
 Usage:
     python tools/timelapse.py <frames_dir> -o out.gif [--fps 12] [--scale 0.5]
                                             [--pattern "*.ppm"] [--mp4 out.mp4] [--manifest PATH]
+    python tools/timelapse.py <new_dir> --midnight-showcase CLIENT -o midnight.gif --fps 1
     python tools/timelapse.py --selftest          # headless self-check (no engine)
 
 Exit code 0 on success, non-zero on failure.
@@ -371,6 +372,47 @@ def write_mp4(images, out_path, fps):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def capture_midnight_showcase(root, client):
+    """Capture and judge each still separately. Different views can share a simulation tick."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import timelapse_critique as critique
+
+    root.mkdir(parents=True, exist_ok=False)
+    files = []
+    failed = []
+    for name, flags in (("grove", []), ("vista", ["--timelapse-vista"]), ("moon", ["--timelapse-moon"])):
+        frames = root / name
+        # A positive daystep pins frame zero for the original two views.
+        command = [client, "--hidden-window", "--no-audio", "--no-ui", "--auto-create-world",
+                   "--auto-enter-world", "--world-preset", "default", "--save-root", str(root / (name + "-saves")),
+                   "--timelapse-frames", "1", "--timelapse-tod", "0.5", "--timelapse-daystep", "0.01",
+                   "--timelapse-weather", "clear", "--timelapse-dir", str(frames), *flags]
+        # Keep the whole client log, including refusals that precede a later
+        # successful transition. Slow-frame diagnostics prefix both keys.
+        with (root / f"{name}.log").open("w+", encoding="utf-8", errors="replace") as log:
+            subprocess.run(command, env=dict(os.environ, LUMIN_MOON="1"), check=True,
+                           stdout=log, stderr=subprocess.STDOUT)
+            log.seek(0)
+            for line in log:
+                if (re.search(r"\b(?:far_)?requested=ladder\b", line) and
+                        re.search(r"\b(?:far_)?effective=legacy\b", line)):
+                    raise ValueError(f"{name} far world fell back to legacy in {log.name}: {line.strip()}")
+        report = critique.analyze_frames(critique.load_pairs(frames))
+        (root / (name + ".json")).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
+                                             encoding="utf-8")
+        if report["n_frames"] != 1:
+            raise ValueError(f"{name} expected one still")
+        if name == "moon" and "moon_disc_pixels" not in report["frames"][0]:
+            raise ValueError("missing --timelapse-moon camera tag")
+        defects = sorted(critique.HARD_FLAGS.intersection(report["flags"]))
+        if defects:
+            failed.append(f"{name} ({', '.join(defects)})")
+        files.append(frames / "frame_0000.ppm")
+    if failed:
+        raise ValueError("midnight showcase failed for " + ", ".join(failed))
+    return files
+
+
 def build(frames_dir, out_gif, fps, scale, pattern, mp4, *, manifest=None):
     # Keep the original no-manifest pipeline, including encoder fallback, intact.
     if manifest is not None:
@@ -382,7 +424,10 @@ def build(frames_dir, out_gif, fps, scale, pattern, mp4, *, manifest=None):
             return build_sequence(root, sequence, out_gif, fps, scale, pattern, mp4, open_regular)
         except (OSError, ValueError, RuntimeError) as error:
             raise SystemExit(f"timelapse: manifest {manifest!s}: {error}") from error
-    files = collect_frames(frames_dir, pattern)
+    return assemble(collect_frames(frames_dir, pattern), out_gif, fps, scale, mp4)
+
+
+def assemble(files, out_gif, fps, scale, mp4):
     images = load_frames(files, scale)
     write_gif(images, out_gif, fps)
     print(f"timelapse: wrote {out_gif} ({len(images)} frames @ {fps} fps)")
@@ -425,8 +470,11 @@ def main(argv=None):
     ap.add_argument("--scale", type=float, default=1.0, help="downscale factor (e.g. 0.5)")
     ap.add_argument("--pattern", default="*.ppm", help="frame glob (default *.ppm)")
     ap.add_argument("--mp4", default=None, help="also write an MP4 here (needs ffmpeg)")
-    ap.add_argument("--manifest", default=None,
-                    help="explicit sequence manifest path (strict verified assembly)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--manifest", default=None,
+                      help="explicit sequence manifest path (strict verified assembly)")
+    mode.add_argument("--midnight-showcase", metavar="CLIENT",
+                      help="capture and strictly check grove, vista and moon in a new directory")
     ap.add_argument("--selftest", action="store_true", help="run the headless self-check")
     args = ap.parse_args(argv)
 
@@ -434,8 +482,15 @@ def main(argv=None):
         return selftest()
     if not args.frames_dir:
         ap.error("frames_dir is required (or use --selftest)")
-    build(args.frames_dir, args.out, args.fps, args.scale, args.pattern, args.mp4,
-          manifest=args.manifest)
+    if args.midnight_showcase is not None:
+        try:
+            files = capture_midnight_showcase(Path(args.frames_dir).resolve(), args.midnight_showcase)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+            raise SystemExit(f"timelapse: {error}") from error
+        assemble(files, args.out, args.fps, args.scale, args.mp4)
+    else:
+        build(args.frames_dir, args.out, args.fps, args.scale, args.pattern, args.mp4,
+              manifest=args.manifest)
     return 0
 
 

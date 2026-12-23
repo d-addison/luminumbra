@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fnmatch
+import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -18,7 +23,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
+    "tools/test_capture_repetition.py",
+    "tools/test_placement_repetition.py",
+    "tools/test_frame_defects.py",
+    "tools/test_world_anomaly_report.py",
     "tools/test_timelapse_critique.py",
+    "tools/test_timelapse_verdict.py",
     "tools/test_visual_critique_gate.py",
     "tools/gates/test_temporal_montages.py",
     "tools/gates/test_temporal_capture.py",
@@ -28,14 +38,19 @@ PYTHON_TESTS = (
     "tools/gates/test_temporal_assembly.py",
     "tools/gates/test_shader_scenes.py",
     "tools/test_frozen_terrain_presets.py",
+    "tools/roadmap/test_generate_roadmap.py",
     "test/tools/test_regenerate_region_fixtures.py",
     "tools/gates/test_diagnostic_rois.py",
     "tools/gates/test_diagnostic_checks.py",
     "tools/gates/test_diagnostic_capture.py",
 
     "tools/ci/test_compile_shaders.py",
+    "tools/ci/test_shader_sources.py",
+    "tools/ci/test_shader_module_cache.py",
     "tools/ci/test_ui_layout_contract.py",
     "tools/ci/test_rmlui_source.py",
+    "tools/ci/test_dependency_source.py",
+    "tools/ci/test_rmlui_source_cancellation.py",
     "tools/ci/test_local_rmlui_recipe.py",
     "tools/gates/test_station_discovery.py",
     "tools/gates/test_common_library_isa.py",
@@ -45,20 +60,28 @@ PYTHON_TESTS = (
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
+    "test/tools/test_fixture_shebangs.py",
     "tools/ci/test_git_argv_braces.py",
+    "test/tools/test_strict_warning_regex_guard.py",
     "tools/ci/test_bare_bash_argv.py",
+    "tools/ci/test_undefined_names.py",
     "test/tools/check_audio_shutdown_contract.py",
     "test/tools/test_frame_audio_state_contract.py",
     "tools/ci/test_audio_propagation_metrics.py",
     "test/tools/check_profiler_contract.py",
     "test/persistence/test_world_entry_filesystem_wiring.py",
     "test/rendering/test_frame_attribution_wiring.py",
+    "test/rendering/test_transparency_motion_plan.py",
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
+    "test/rendering/test_particle_motion_wiring.py",
     "test/rendering/test_cave_flourish_world_reset_contract.py",
+    "test/rendering/test_foliage_motion_wiring.py",
     "test/rendering/test_gl_name_scan_wiring.py",
+    "test/rendering/test_lighting_adr.py",
     "tools/ci/test_ci_paths.py",
     "tools/ci/test_ratchet.py",
+    "tools/ci/test_check_literal_arrays.py",
     "tools/ci/test_check_naming.py",
     "tools/ci/test_check_python_text_encoding.py",
     "tools/ci/test_strict_ratchet.py",
@@ -66,33 +89,48 @@ PYTHON_TESTS = (
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
     "tools/ci/test_ctest_headroom.py",
+    "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
+    "tools/ci/test_package_cache.py",
+    "tools/ci/test_ci_image.py",
+    "tools/ci/test_devel_health.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
+    "tools/ci/test_self_hosted_listener.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_wallclock_waits.py",
+    "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
+    "tools/ci/test_public_api.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
+    "tools/ci/test_workflow_fast_linker.py",
     "tools/ci/test_msvc_environment_reads.py",
+    "tools/ci/test_engine_version_scan.py",
     "test/tools/test_region_fixture_capture_contract.py",
+    "test/tools/test_foliage_completion_publication.py",
 
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
     "tools/ci/test_water_mesh_contract.py",
+    "tools/ci/test_storm_lighting.py",
     "tools/ci/test_shader_hash_contract.py",
     "tools/ci/test_cache_retention.py",
     "tools/ci/test_ccache_report.py",
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_support_flow_contract.py",
     "tools/ci/test_check_client_hidden_window.py",
     "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
+    "tools/ci/test_glad_reproducible.py",
+    "tools/ci/test_fault_injection.py",
     "tools/ci/test_jolt_startup.py",
     "tools/ci/test_local_check_contracts.py",
+    "tools/ci/test_cmake_minimum_floor.py",
     "tools/ci/test_check_ctest_junit.py",
     "tools/ci/test_containment_link_closure.py",
     "tools/ci/test_shared_test_sources.py",
@@ -104,12 +142,17 @@ PYTHON_TESTS = (
     "tools/static_preview/test_refusal_filesystem_calls.py",
     "tools/ci/test_slowest_tests.py",
     "tools/ci/test_validate_performance_measurement.py",
+    "tools/ci/test_validate_assets.py",
     "tools/ci/test_validate_public_tree.py",
     "tools/ci/test_validate_visual_catalog.py",
     "tools/ci/test_tidy_cache.py",
     "tools/ci/test_check_tidy_suppressions.py",
     "tools/ci/test_check_pinned_source_links.py",
     "tools/ci/test_check_range_for_temporaries.py",
+    "tools/ci/test_check_json_string_view_compare.py",
+    "tools/ci/test_check_relative_includes.py",
+    "tools/ci/test_check_python_floor.py",
+    "tools/ci/test_wmain_municode.py",
     "tools/ci/test_text_input_codepoints.py",
     "tools/perf/test_capture_active_regions.py",
     "tools/perf/test_capture_regional_cadence.py",
@@ -118,6 +161,8 @@ PYTHON_TESTS = (
     "tools/perf/test_capture_sim_budget.py",
     "tools/perf/test_active_region_scale.py",
     "tools/perf/test_field_page_evidence.py",
+    "tools/perf/test_check_active_region_tour.py",
+    "tools/perf/test_capture_active_region_tour.py",
     "tools/perf/test_storm_reload_evidence.py",
     "tools/perf/test_capture_deferred_stack.py",
     "tools/perf/test_check_gl_debug_log.py",
@@ -128,6 +173,7 @@ PYTHON_TESTS = (
     "tools/perf/test_run_shader_cache_identity.py",
     "tools/perf/test_check_residency.py",
     "tools/perf/test_check_soak_drift.py",
+    "tools/perf/test_v1_soak_bar.py",
     "tools/perf/test_fixture_hash.py",
     "tools/perf/test_foliage_evidence.py",
     "tools/perf/test_far_world_report.py",
@@ -135,15 +181,18 @@ PYTHON_TESTS = (
     "tools/perf/test_perf.py",
     "tools/perf/test_plan_qualification.py",
     "tools/perf/test_prepare_server_comparison.py",
+    "tools/perf/test_reference_workloads.py",
     "tools/perf/test_regional_admission_report.py",
     "tools/perf/test_render_budget.py",
     "tools/perf/test_render_contract.py",
     "tools/perf/test_far_budget.py",
+    "tools/perf/test_far_budget_world_specs.py",
     "tools/perf/test_run_far_budget.py",
     "tools/perf/test_render_runner_evidence.py",
     "tools/perf/test_render_crash_capture.py",
     "tools/perf/test_run_qualification.py",
     "tools/perf/test_sim_budget_gate.py",
+    "tools/perf/test_report_perf_levers.py",
     "tools/perf/test_report_sim_budget.py",
     "tools/perf/test_summarize_process_receipts.py",
     "tools/perf/test_terrain_aov_paths.py",
@@ -153,19 +202,42 @@ PYTHON_TESTS = (
     "tools/release/test_source_release_rehearsal.py",
     "tools/release/test_sbom_requirements.py",
     "tools/release/test_validate_package.py",
+    "tools/release/test_packaging_policy.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
+    "tools/release/test_release_notes.py",
     "tools/release/test_release_records.py",
     "tools/release/test_native_smoke.py",
     "tools/release/test_check_binary_identity.py",
     "tools/release/test_validate_release_gates.py",
+    "tools/security/test_audit_sbom.py",
+    "tools/release/test_v1_milestone_gate.py",
+    "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
+    "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
+    "tools/audio/test_loudness_spectral_reference.py",
+    "tools/audio/test_validate_acoustic_materials.py",
+    "tools/audio/test_check_audio_hygiene.py",
+    "tools/audio/test_validate_audio_pack.py",
+    "tools/ui/test_l10n_a11y.py",
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
+    "tools/persistence/test_powerloss_model.py",
+    "tools/persistence/test_recovery_cell_validator.py",
+    "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/rendering/acceptance/test_lighting_baseline.py",
+    "tools/ci/test_vendor_hermetic.py",
+    "test/static_preview/test_runtime_closure.py",
+    "test/static_preview/test_shader_install_closure.py",
+    "test/tools/test_region_authority_wiring.py",
+    "tools/blender/authoring/probes/test_probes.py",
 )
 PYTHON_MODULES = {
+    "tools/ci/check_public_api.py",
+    "tools/ci/public_api_snapshot.py",
+    "tools/ci/check_python_floor.py",
     "tools/gates/build-visual-sweep-montages.py",
     "tools/gates/shader-scenes.py",
     "tools/gates/visual_lint.py",
@@ -174,36 +246,48 @@ PYTHON_MODULES = {
     "tools/gates/check-diagnostic-capture.py",
 
     "tools/ci/compile_shaders.py",
-    "tools/ci/rmlui_source.py",
+    "tools/ci/reflect_shader.py",
+    "tools/ci/rmlui_source.py", "tools/ci/dependency_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
-    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/hang_guard.py", "tools/ci/check_docs.py",
+    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/fault_paths.py",
+    "tools/ci/hang_guard.py", "tools/ci/check_docs.py",
     "tools/ci/check_client_hidden_window.py",
     "tools/ci/check_workflow_trusted_checkout.py",
     "tools/ci/self_hosted_admission.py",
+    "tools/ci/self_hosted_listener.py",
+    "tools/ci/qualify_self_hosted.py",
+    "tools/ci/devel_health.py",
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
     "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
+    "tools/ci/check_literal_arrays.py",
     "tools/ci/check_python_text_encoding.py",
     "tools/ci/strict_ratchet.py",
     "tools/ci/check_pinned_source_links.py",
     "tools/ci/check_range_for_temporaries.py",
+    "tools/ci/check_json_string_view_compare.py",
+    "tools/ci/check_relative_includes.py",
+    "tools/ci/check_python_floor.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
-    "tools/ci/check_ctest_junit.py", "tools/ci/ctest_headroom.py", "tools/ci/slowest_tests.py",
+    "tools/ci/check_ctest_junit.py", "tools/ci/ctest_headroom.py", "tools/ci/job_headroom.py", "tools/ci/slowest_tests.py",
     "tools/ci/ccache_report.py",
     "tools/ci/validate_performance_measurement.py",
     "tools/ci/validate_public_tree.py", "tools/ci/validate_visual_catalog.py",
     "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
+    "tools/perf/capture_active_region_tour.py", "tools/perf/check_active_region_tour.py",
     "tools/perf/capture_regional_cadence.py",
     "tools/perf/check_residency.py", "tools/perf/check_sim_budgets.py",
     "tools/perf/check_gpu_pass_timing.py",
     "tools/perf/check_soak_drift.py",
+    "tools/perf/v1_soak_bar.py",
     "tools/perf/check_shader_cache_evidence.py",
     "tools/perf/check_shader_cache_identity.py",
     "tools/perf/compare_runtime_boot.py",
     "tools/perf/run_shader_cache_identity.py",
     "tools/perf/capture_deferred_stack.py",
     "tools/perf/propose_sim_budgets.py", "tools/perf/sim_budget_compare.py",
+    "tools/perf/report_perf_levers.py",
     "tools/perf/report_sim_budget.py",
     "tools/perf/sim_budget_io.py", "tools/perf/render_budget.py",
     "tools/perf/active_region_scale.py",
@@ -211,6 +295,8 @@ PYTHON_MODULES = {
     "tools/perf/storm_reload_evidence.py",
     "tools/perf/far_budget.py", "tools/perf/run_far_budget.py",
     "tools/perf/fixture_paths.py",
+    "tools/perf/capture_identity.py",
+    "tools/perf/reference_workloads.py",
     "tools/perf/regional_admission_report.py",
     "tools/perf/far_world_report.py",
     "tools/gates/far_ladder_oracle.py",
@@ -219,13 +305,27 @@ PYTHON_MODULES = {
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
     "tools/release/release_cut.py", "tools/release/release_records.py",
+    "tools/release/release_notes.py",
     "tools/release/native_smoke.py",
     "tools/release/check_binary_identity.py",
     "tools/release/resolve_release_target.py",
+    "tools/security/audit_sbom.py",
+    "tools/release/v1_milestone_gate.py",
+    "tools/release/cross_platform_determinism.py",
     "tools/assets/acquire.py",
-    "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
+    "tools/assets/validate_prop_container.py",
+    "tools/audio/bank_validate.py", "tools/audio/validate_acoustic_materials.py",
+    "tools/audio/loudness_spectral_reference.py",
+    "tools/audio/check_audio_hygiene.py",
+    "tools/audio/validate_audio_pack.py",
+    "tools/ui/check_l10n_a11y.py",
+    "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
+    "tools/persistence/powerloss_model.py",
+    "tools/persistence/recovery_cell_validator.py",
+    "tools/persistence/recovery_qualification_runner.py",
     "tools/rendering/acceptance/scene_matrix.py",
+    "tools/rendering/acceptance/lighting_baseline.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.
 # The service implementation, package/launch scripts and prefab fixture stay on
@@ -255,20 +355,47 @@ AUTHORING_PYTHON_FILES = {
     "test/viewport/probe_windows_client.py",
 }
 PYTHON_SELF_CHECKS = {
-    "tools/visual_critique.py": ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py"),
+    "tools/visual_critique.py": (
+        "tools/test_visual_critique.py", "tools/test_visual_critique_gate.py",
+        "tools/test_capture_repetition.py",
+    ),
+    "tools/capture_repetition.py": ("tools/test_capture_repetition.py",),
+    "tools/test_capture_repetition.py": ("tools/test_capture_repetition.py",),
+    "tools/placement_repetition.py": ("tools/test_placement_repetition.py",),
+    "tools/test_placement_repetition.py": ("tools/test_placement_repetition.py",),
+    "tools/frame_defects.py": ("tools/test_frame_defects.py",),
+    "tools/test_frame_defects.py": ("tools/test_frame_defects.py",),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
     "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
     "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
+    "tools/test_timelapse_verdict.py": ("tools/test_timelapse_verdict.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
+    "tools/roadmap/generate_roadmap.py": ("tools/roadmap/test_generate_roadmap.py",),
+    "tools/roadmap/test_generate_roadmap.py": ("tools/roadmap/test_generate_roadmap.py",),
     "tools/check_sdf_contract_doc.py": ("tools/check_sdf_contract_doc.py",),
     "tools/check_runtime_data_manifest.py": ("tools/check_runtime_data_manifest.py",),
     "tools/gates/build-visual-sweep-montages.py": ("tools/gates/test_visual_sweep_montages.py",),
     "tools/gates/test_visual_sweep_montages.py": ("tools/gates/test_visual_sweep_montages.py",),
     "tools/blender/geonodes_bake_core.py": ("tools/blender/test_geonodes_bake.py",),
     "tools/blender/test_geonodes_bake.py": ("tools/blender/test_geonodes_bake.py",),
-    "tools/blender/validate_glb.py": ("tools/blender/test_validate_glb.py",),
+    "tools/blender/validate_glb.py": (
+        "tools/blender/test_validate_glb.py",
+        "tools/blender/test_validate_glb_kit.py",
+    ),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
+    "tools/blender/test_validate_glb_kit.py": ("tools/blender/test_validate_glb_kit.py",),
+    "tools/blender/qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
+    "tools/blender/test_qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
+    "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
+    "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
+    "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
+    "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
+    "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
+    "tools/assets/test_matlib.py": ("tools/assets/test_matlib.py",),
+    "tools/blender/validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
+    "tools/blender/test_validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
+    "test/fixtures/fracture/make_fracture_fixture.py": ("tools/blender/test_validate_fracture.py",),
 }
 
 
@@ -298,7 +425,7 @@ COVERED_PYTHON_FILES = (
 
 # CI infrastructure and executable test/validation entrypoints cannot exempt
 # themselves from native qualification. Keep this ahead of the Python allowlist.
-CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/")
+CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/", "tools/sdk/", "test/sdk/")
 CI_ENTRYPOINTS = (
     set(PYTHON_TESTS)
     | {command[0] for command in python_self_check_commands()}
@@ -306,22 +433,30 @@ CI_ENTRYPOINTS = (
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
         "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/ui/check_l10n_a11y.py",
+        "tools/assets/test_kit_lod_visual.py",
         "tools/gates/shader-scenes.py",
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
+        "tools/world_anomaly_report.py",
         "tools/config_codegen.py", "tools/perf/capture_sim_budget.py",
         "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
+        "tools/perf/capture_active_region_tour.py", "tools/perf/check_active_region_tour.py",
         "tools/perf/capture_regional_cadence.py",
         "tools/perf/capture_deferred_stack.py",
         "tools/perf/check_sim_budgets.py", "tools/perf/fixture_hash.py",
         "tools/perf/perf.py", "tools/perf/propose_sim_budgets.py",
+        "tools/perf/report_perf_levers.py",
         "tools/perf/report_sim_budget.py",
         "tools/release/generate_sbom.py", "tools/release/validate_package.py",
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
         "tools/release/verify_release.py",
         "tools/release/release_cut.py", "tools/release/release_records.py",
+        "tools/release/release_notes.py",
         "tools/release/native_smoke.py",
         "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
+        "tools/release/v1_milestone_gate.py",
+        "tools/release/cross_platform_determinism.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}
@@ -353,6 +488,10 @@ def needs_server_perf(path: str) -> bool:
         return True
     if path.startswith(("docs/", "src/luminumbra_client/")):
         return False
+    # The comparison runs tools/perf and persistence receipts; other reviewed
+    # Python and documentation cannot change the server binary or its fixture.
+    if not needs_native(path) and not path.startswith(SERVER_PERF_PYTHON_PREFIXES):
+        return False
     if path in {"README.md", "CONTRIBUTING.md", "LICENSE", ".editorconfig"}:
         return False
     # Unknown inputs stay on the measurement path, including new tooling.
@@ -382,6 +521,34 @@ def needs_cpp(path: str) -> bool:
     return True
 
 
+# Reviewed Python that a native configure, build, generator or install step
+# names. These keep the native lanes even though their standalone suites cover
+# the logic: they can change compiled sources or the data native tests read.
+NATIVE_PYTHON_INPUTS = frozenset({
+    "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
+    "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
+    "test/fixtures/world_content/kit_browser.py", "test/fixtures/world_content/kit_materials.py",
+    "tools/assets/prepare_kit_browser.py", "tools/assets/make_matlib_seed.py",
+    "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
+    "tools/ui/check_l10n_a11y.py",
+})
+SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
+
+
+def needs_native(path: str) -> bool:
+    """Whether a path can change C++ compilation, clang-tidy or sanitizer results.
+
+    needs_cpp() also sends reviewed Python suites to the Linux lane because CTest
+    registers them. Static analysis, the GNS compile probe and ASan add nothing for
+    those files, so covered Python outside CI inputs is native-inert here.
+    """
+    if path.startswith(CI_PREFIXES) or path in NATIVE_PYTHON_INPUTS:
+        return True
+    if path.endswith(".py") and covered_python(path):
+        return False
+    return needs_cpp(path)
+
+
 RMLUI_CALLER_INPUTS = frozenset({
     "CMakePresets.json", "tools/gates/run-coverage.ps1", "tools/gates/validate-engine-frontier.ps1",
     "README.md", "CONTRIBUTING.md", "docs/development.md", "docs/static-morph-assets.md",
@@ -400,7 +567,10 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
+            or path in {"CMakeLists.txt", "vendor/CMakeLists.txt", "docs/lighting-adr.md",
+                        "tools/release/packaging_policy.json", "docs/v1-compatibility-charter.md",
+                        "docs/v1-release-candidate-process.md",
+                        "res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
                         "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"}
@@ -410,26 +580,37 @@ def needs_python(path: str) -> bool:
                         "src/luminumbra_client/rendering/passes/WaterPass.cpp",
                         "src/luminumbra_client/rendering/passes/WaterPass.h"}
             or path == "tools/gates/baselines/diagnostic-rois.json"
+            or path == "tools/release/v1_determinism.json"
+            or path == "tools/gates/validate-determinism-matrix.ps1"
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
-            or path == "vendor/rmlui/rmlui-6.1-source.json"
-            or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
+            or path == "tools/perf/qualification/reference-workloads.v1.json"
+            or path == "docs/schemas/reference-workloads.v1.schema.json"
+            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json"}
+            or path == "test/fixtures/world_content/placements.json"
+            or path == "tools/rendering/acceptance/world_content_routes.v1.json"
+            or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"
+            or path in {"vendor/rmlui/rmlui-6.1-source.json", "cmake/rmlui_source.cmake",
+                        "vendor/basisu/basisu-v1_60-source.json", "vendor/basisu/CMakeLists.txt"}
+            or path.startswith(("cmake/patches/rmlui-", "cmake/patches/basisu-")))
 
 
-def changed_paths(root: Path, base: str, head: str) -> list[str]:
-    merge_base = subprocess.check_output(
-        ["git", "merge-base", base, head], cwd=root, text=True
-    ).strip()
+def changed_paths(root: Path, base: str, head: str, *, event: str = "pull_request") -> list[str]:
+    # A queue head already combines the candidates with the event's exact base.
+    if event != "merge_group":
+        base = subprocess.check_output(
+            ["git", "merge-base", base, head], cwd=root, text=True, encoding="utf-8"
+        ).strip()
     # Disable rename detection so both the deleted source and added destination
     # are classified. NUL separation also preserves unusual filenames.
     result = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", merge_base, head, "--"], cwd=root
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"], cwd=root
     )
     return [os.fsdecode(path) for path in result.split(b"\0") if path]
 
 
 def classify(root: Path, event: str, base: str, head: str,
              repository: str, head_repository: str, base_ref: str = "") -> tuple[bool, bool, bool, str]:
-    if event != "pull_request":
+    if event not in ("pull_request", "merge_group"):
         return True, True, True, "non_pr_event"
     if base_ref != "devel":
         return True, True, True, "main_or_unknown_base"
@@ -437,17 +618,17 @@ def classify(root: Path, event: str, base: str, head: str,
         if not repository or not head_repository or repository != head_repository:
             raise ValueError("fork PR or missing repository identity")
         shallow = subprocess.check_output(
-            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8"
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
         if not base or not head:
-            raise ValueError("missing PR base/head SHA")
-        paths = changed_paths(root, base, head)
+            raise ValueError("missing candidate base/head SHA")
+        paths = changed_paths(root, base, head, event=event)
         if not paths:
-            raise ValueError("empty PR diff")
+            raise ValueError("empty candidate diff")
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        print(f"Cannot classify PR diff; running all lanes: {error}", file=sys.stderr)
+        print(f"Cannot classify {event} diff; running all lanes: {error}", file=sys.stderr)
         return True, True, True, "classification_uncertain"
     heavy = any(needs_heavy(path) for path in paths)
     # Persistence and other heavy-sensitive tooling must reach native tests even
@@ -459,23 +640,45 @@ def classify(root: Path, event: str, base: str, head: str,
 
 def classify_performance(root: Path, event: str, base: str, head: str,
                          repository: str, head_repository: str, base_ref: str) -> bool:
-    if event != "pull_request" or base_ref != "devel":
+    if event not in ("pull_request", "merge_group") or base_ref != "devel":
         return True
     try:
         if not repository or repository != head_repository or not base or not head:
-            raise ValueError("missing or untrusted PR identity")
+            raise ValueError("missing or untrusted candidate identity")
         shallow = subprocess.check_output(
-            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True,
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
-        paths = changed_paths(root, base, head)
+        paths = changed_paths(root, base, head, event=event)
         if not paths:
-            raise ValueError("empty PR diff")
+            raise ValueError("empty candidate diff")
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        print(f"Cannot classify PR diff; running server performance: {error}", file=sys.stderr)
+        print(f"Cannot classify {event} diff; running server performance: {error}", file=sys.stderr)
         return True
     return any(needs_server_perf(path) for path in paths)
+
+
+def classify_native(root: Path, event: str, base: str, head: str,
+                    repository: str, head_repository: str, base_ref: str) -> bool:
+    """Route static analysis, GNS and ASan; fail open to the native lanes."""
+    if event not in ("pull_request", "merge_group") or base_ref != "devel":
+        return True
+    try:
+        if not repository or repository != head_repository or not base or not head:
+            raise ValueError("missing or untrusted candidate identity")
+        shallow = subprocess.check_output(
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
+        ).strip()
+        if shallow != "false":
+            raise ValueError("shallow repository or unknown history depth")
+        paths = changed_paths(root, base, head, event=event)
+        if not paths:
+            raise ValueError("empty candidate diff")
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(f"Cannot classify {event} diff; running native analysis lanes: {error}", file=sys.stderr)
+        return True
+    return any(needs_native(path) for path in paths)
 
 
 def needs_shader_scenes(path: str) -> bool:
@@ -488,21 +691,185 @@ def needs_shader_scenes(path: str) -> bool:
 
 
 def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool:
-    if event != "pull_request":
+    if event not in ("pull_request", "merge_group"):
         return True
     # Unlike native routing, unknown classification is an error in this lane.
     if not base or not head:
         raise ValueError("missing shader-scene comparison revisions")
-    paths = changed_paths(root, base, head)
+    paths = changed_paths(root, base, head, event=event)
     if not paths:
         raise ValueError("empty shader-scene comparison diff")
     return any(needs_shader_scenes(path) for path in paths)
 
 
+# The native evidence contract suites. Each is its own command so that a failure
+# names one suite. The roster is finite and fixed here; a suite is scheduled when
+# its file exists, and the integration job requires the whole list
+# (`native_contract_roster`). Files outside this list are never added implicitly:
+# `unrunnable_python_tests` still reports them.
+NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
+NATIVE_CONTRACT_NAMES = (
+    "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end",
+)
+NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
+                              for name in NATIVE_CONTRACT_NAMES)
+
+
+def native_contract_commands(root: Path) -> list[tuple[str, ...]]:
+    """One command per rostered native suite that exists, in roster order."""
+    return [(test,) for test in NATIVE_CONTRACT_TESTS if (root / test).is_file()]
+
+
+def native_contract_roster(root: Path, commands: list[tuple[str, ...]] | None = None) -> dict[str, list[str]]:
+    """Compare the scheduled commands with the roster.
+
+    `missing` lists rostered suites that are not scheduled, `duplicated` lists
+    suites scheduled more than once, and `unlisted` lists scheduled native suites
+    outside the roster. The integration job requires all three to be empty.
+    """
+    scheduled = [command[0] for command in (python_test_commands(root) if commands is None else commands)
+                 if len(command) == 1]
+    rostered = set(NATIVE_CONTRACT_TESTS)
+    return {
+        "missing": [test for test in NATIVE_CONTRACT_TESTS if test not in scheduled],
+        "duplicated": sorted({test for test in scheduled if scheduled.count(test) > 1} & rostered),
+        "unlisted": sorted({test for test in scheduled
+                            if re.fullmatch(r"tools/qualify/test_native_[a-z_]+\.py", test)} - rostered),
+    }
+
+
 def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
+    commands.extend(command for command in native_contract_commands(root) if command not in commands)
     commands.extend(sorted(python_self_check_commands() - set(commands)))
     return commands
+
+
+def tracked_paths(root: Path) -> list[str]:
+    """Include new working-tree tests so coverage fails before they are staged."""
+    raw = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=root, stdout=subprocess.PIPE, check=True).stdout
+    return sorted({os.fsdecode(path) for path in raw.split(b"\0") if path})
+
+
+def _python_runner(argv: list[str]) -> tuple[set[str], list[tuple[PurePosixPath, str]]]:
+    """Recognize script execution and unittest discovery, not arbitrary .py arguments."""
+    if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}", argv[0]):
+        return set(), []
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "-m":
+            if argv[index + 1:index + 3] != ["unittest", "discover"]:
+                return set(), []
+            options = argv[index + 3:]
+            if any(option in {"-h", "--help"} for option in options):
+                return set(), []
+            directory, pattern = ".", "test*.py"
+            for flag, destination in (("-s", "directory"), ("-p", "pattern")):
+                if flag in options:
+                    position = options.index(flag) + 1
+                    if position == len(options):
+                        return set(), []
+                    if destination == "directory":
+                        directory = options[position]
+                    else:
+                        pattern = options[position]
+            return set(), [(PurePosixPath(directory), pattern)]
+        if arg in {"-c", "--"}:
+            return set(), []
+        if arg in {"-W", "-X"}:
+            index += 2
+        elif re.fullmatch(r"-[bBdEiIOPqsSuvxR]+|-W.+|-X.+", arg):
+            index += 1
+        elif arg.startswith("-"):
+            return set(), []
+        else:
+            return ({PurePosixPath(arg).as_posix()} if arg.endswith(".py") else set()), []
+    return set(), []
+
+
+def _workflow_run_lines(source: str) -> list[str]:
+    """Read run scalars, with the same YAML layout as the workflow policy suite."""
+    commands = []
+    for match in re.finditer(r"^( *)(- )?run: *(.*)$", source, re.MULTILINE):
+        indent = len(match[1]) + len(match[2] or "")
+        scalar = match[3]
+        if scalar in ("|", "|-", "|+", ">", ">-", ">+"):
+            lines = []
+            for line in source[match.end():].splitlines()[1:]:
+                if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                    break
+                lines.append(line.strip())
+            if scalar.startswith(">"):
+                commands.append(" ".join(lines))
+            else:
+                commands.extend(lines)
+        else:
+            commands.append(scalar[1:-1] if scalar.startswith(("'", '"')) else scalar)
+    return commands
+
+
+def unrunnable_python_tests(root: Path) -> list[str]:
+    """Inventory the finite tracked roster against script and discovery runners.
+
+    This recognizes the repository's literal CMake/YAML command layouts. It does
+    not interpret either build language. Unknown commands grant no coverage.
+    """
+    paths = tracked_paths(root)
+    path_set = set(paths)
+    covered = {command[0] for command in python_test_commands(root)}
+    cmakes = {path for path in paths if path.endswith(("CMakeLists.txt", ".cmake"))}
+    cmakes.update(("CMakeLists.txt", "test/CMakeLists.txt", "tools/CMakeLists.txt"))
+    for path in sorted(cmakes):
+        try:
+            source = (root / path).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        source = re.sub(r"#\[(=*)\[.*?\]\1\]", "", source, flags=re.S)
+        source = re.sub(r"(?m)#.*$", "", source)
+        for block in re.findall(r"add_test\((.*?)\)\s*", source, re.S | re.I):
+            if not re.search(r"\bCOMMAND\b", block):
+                continue
+            block = block.split("COMMAND", 1)[1]
+            for prefix, base in (("${CMAKE_SOURCE_DIR}/", ""),
+                                 ("${PROJECT_SOURCE_DIR}/", ""),
+                                 ("${STATIC_PREVIEW_ROOT}/", ""),
+                                 ("${CMAKE_CURRENT_LIST_DIR}/", str(PurePosixPath(path).parent) + "/"),
+                                 ("${CMAKE_CURRENT_SOURCE_DIR}/", str(PurePosixPath(path).parent) + "/")):
+                block = block.replace(prefix, base.removeprefix("./"))
+            try:
+                scripts, _ = _python_runner(shlex.split(block))
+            except ValueError:
+                continue
+            covered.update(scripts)
+    discovery = []
+    workflows = sorted((root / ".github/workflows").glob("*.y*ml"))
+    for workflow in workflows:
+        for command in _workflow_run_lines(workflow.read_text(encoding="utf-8")):
+            try:
+                scripts, directories = _python_runner(shlex.split(command, comments=True))
+            except ValueError:
+                continue
+            covered.update(scripts)
+            discovery.extend(directories)
+
+    def discovered(path):
+        item = PurePosixPath(path)
+        for directory, pattern in discovery:
+            if not item.is_relative_to(directory) or not fnmatch.fnmatchcase(item.name, pattern):
+                continue
+            # unittest does not descend into non-package subdirectories on 3.10.
+            relative = item.relative_to(directory)
+            if all((directory / parent / "__init__.py").as_posix() in path_set
+                   for parent in relative.parents if parent != PurePosixPath(".")):
+                return True
+        return False
+
+    return [path for path in paths if PurePosixPath(path).match("test_*.py")
+            and path not in covered and not discovered(path)]
 
 
 # Test commands that must not overlap other test files when python-tests runs
@@ -511,6 +878,21 @@ def python_test_commands(root: Path) -> list[tuple[str, ...]]:
 PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
 
 DURATION_SUMMARY_LIMIT = 10
+
+
+# Child-process deadlines in the Python tests are tuned for an idle host. This lane
+# runs files concurrently on shared hosts, where load alone can starve a child past
+# them (#1902), so it multiplies those deadlines. A test that honours the variable
+# (tools/ci/test_check_acceptance_matrix.py) caps the product at a hard limit; an
+# explicit value from the caller wins.
+PYTHON_TEST_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+PYTHON_TEST_TIMEOUT_SCALE = "10"
+
+
+def python_test_environment() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.setdefault(PYTHON_TEST_TIMEOUT_SCALE_VARIABLE, PYTHON_TEST_TIMEOUT_SCALE)
+    return environment
 
 
 # Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
@@ -560,13 +942,14 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
         "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
         "if os.name == 'nt':\n"
         "    import ctypes\n"
-        "    def _ci_break_to_sigint(event):\n"
-        "        if event != signal.CTRL_BREAK_EVENT:\n"
-        "            return False\n"
+        "    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)\n"
+        "    def _break_to_sigint(kind):\n"
+        "        if kind != signal.CTRL_BREAK_EVENT:\n"
+        "            return 0\n"
         "        signal.raise_signal(signal.SIGINT)\n"
-        "        return True\n"
-        "    _ci_break_handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)(_ci_break_to_sigint)\n"
-        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_ci_break_handler, 1)\n"
+        "        return 1\n"
+        "    sys._ci_break_to_sigint = _break_to_sigint\n"
+        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_break_to_sigint, 1)\n"
         "del sys.argv[0]\n"
         "_ci_script = os.path.abspath(sys.argv[0])\n"
         "if not getattr(sys.flags, 'safe_path', False):\n"
@@ -722,7 +1105,8 @@ def _start_python_test(root: Path, command: tuple[str, ...]) -> subprocess.Popen
     try:
         try:
             process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       env=python_test_environment(), **kwargs)
             process._ci_job = None
             if job is not None:
                 try:
@@ -966,7 +1350,12 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
             if (reader is None or not reader.is_alive()) and process.stdout is not None:
                 process.stdout.close()
     with output_lock:
-        output = b"".join(chunks).decode("utf-8", errors="replace")
+        raw = b"".join(chunks)
+        # Retain at most two payload copies during conversion: the chunks and
+        # joined bytes, then the joined bytes and decoded text (no third copy).
+        chunks.clear()
+        output = raw.decode("utf-8", errors="replace")
+        del raw
         if limited.is_set():
             output += "\n[output truncated: buffer limit reached]\n"
     output += note + getattr(process, "_ci_start_error", "")
@@ -980,6 +1369,24 @@ def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall
         print(f"  {seconds:8.1f}s  {' '.join(command)}")
     print(f"Total test time: {sum(seconds for _, seconds in durations):.1f}s "
           f"(wall {wall:.1f}s, {len(durations)} files)", flush=True)
+
+
+@contextmanager
+def _defer_report_interrupt():
+    """Finish publishing before redelivering Ctrl+C to the original handler."""
+    interrupted = False
+
+    def defer(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        signal.raise_signal(signal.SIGINT)
 
 
 def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
@@ -1041,7 +1448,8 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
         for command in commands:
             print("Running:", " ".join(command), flush=True)
             begin = time.monotonic()
-            code = subprocess.run(_python_test_argv(command), cwd=root).returncode
+            code = subprocess.run(_python_test_argv(command), cwd=root,
+                                  env=python_test_environment()).returncode
             durations.append((command, time.monotonic() - begin))
             if code != 0:
                 failed.append(command)
@@ -1068,8 +1476,10 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
         pending = {}
 
         def report_future(future) -> None:
-            report(pending[future], *future.result())
-            del pending[future]
+            result = future.result()
+            with _defer_report_interrupt():
+                command = pending.pop(future)
+                report(command, *result)
 
         try:
             for command in batch:
@@ -1092,16 +1502,17 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
                 pool.shutdown(wait=True)
                 # Workers have completed their bounded drain. Publish every unreported
                 # result, even after a second interrupt during graceful shutdown.
-                for future in tuple(pending):
-                    if not future.cancelled():
-                        command = pending[future]
-                        try:
-                            result = future.result()
-                        except (Exception, KeyboardInterrupt) as error:
-                            # A failed worker must not hide the other children's output.
-                            result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
-                        report(command, *result)
-                        del pending[future]
+                with _defer_report_interrupt():
+                    for future in tuple(pending):
+                        if not future.cancelled():
+                            command = pending[future]
+                            try:
+                                result = future.result()
+                            except (Exception, KeyboardInterrupt) as error:
+                                # A failed worker must not hide the other children's output.
+                                result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
+                            del pending[future]
+                            report(command, *result)
             print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
             return INTERRUPTED_EXIT_CODE
         finally:
@@ -1121,7 +1532,8 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("classify", "classify-performance", "classify-shader-scenes", "python-tests"))
+    parser.add_argument("mode", choices=("classify", "classify-performance", "classify-native",
+                                           "classify-shader-scenes", "python-tests"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--event", default=os.environ.get("CI_EVENT", ""))
     parser.add_argument("--base", default=os.environ.get("CI_BASE_SHA", ""))
@@ -1132,12 +1544,21 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=os.environ.get("GITHUB_OUTPUT"))
     parser.add_argument("--jobs", type=int, default=1,
                         help="python-tests: number of test files to run concurrently (default 1, serial)")
+    parser.add_argument("--require-native-roster", action="store_true",
+                        help="python-tests: fail unless every native contract suite is scheduled exactly once")
     args = parser.parse_args()
     root = args.root.resolve()
     if args.mode == "python-tests":
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
-        return run_python_tests(root, python_test_commands(root), args.jobs)
+        commands = python_test_commands(root)
+        if args.require_native_roster:
+            roster = native_contract_roster(root, commands)
+            if any(roster.values()):
+                print(f"python-tests: native contract roster mismatch: {json.dumps(roster, sort_keys=True)}",
+                      file=sys.stderr)
+                return 1
+        return run_python_tests(root, commands, args.jobs)
     if args.mode == "classify-shader-scenes":
         try:
             scenes = classify_shader_scenes(root, args.event, args.base, args.head)
@@ -1149,6 +1570,10 @@ def main() -> int:
         performance = classify_performance(root, args.event, args.base, args.head,
                                           args.repository, args.head_repository, args.base_ref)
         output = f"needs_server_perf={str(performance).lower()}\n"
+    elif args.mode == "classify-native":
+        native = classify_native(root, args.event, args.base, args.head,
+                                 args.repository, args.head_repository, args.base_ref)
+        output = f"needs_native={str(native).lower()}\n"
     else:
         cpp, python, heavy, reason = classify(root, args.event, args.base, args.head,
                                args.repository, args.head_repository, args.base_ref)

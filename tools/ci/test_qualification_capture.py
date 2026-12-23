@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Refusal regressions for manual CI evidence; no native processes are launched."""
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import subprocess
 import tempfile
 import types
 import unittest
@@ -181,15 +184,15 @@ class CaptureContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             capture.successful_producers("linux-gcc", outcomes)
 
-    def asan_binding(self):
-        return {**capture.identity("asan", HEAD, environment("asan"), HEAD),
+    def asan_binding(self, lane="asan"):
+        return {**capture.identity(lane, HEAD, environment(lane), HEAD),
                 "source_dirty": False, "fixture_scope": "headless-server", "fixture_hash": HASH}
 
     def asan_records(self):
         return [{**self.asan_binding(), "shard": shard,
                  "producers": dict.fromkeys(capture.LANES["asan"][2], "success"),
                  "binary_sha256": "2" * 64, "junit_sha256": HASH,
-                 **({"ambient": RECEIPT} if shard == 2 else {})} for shard in (1, 2, 3)]
+                 **({"ambient": RECEIPT} if shard == 2 else {})} for shard in capture.capture_shard_ids("asan")]
 
     def test_asan_combines_all_producers_and_uses_receipt_producers_binary(self):
         records = self.asan_records()
@@ -200,25 +203,25 @@ class CaptureContract(unittest.TestCase):
                              ("workflow_sha", OTHER), ("fixture_hash", "0" * 64),
                              ("source_dirty", True), ("job_name", "other"),
                              ("binary_sha256", ""), ("junit_sha256", "")):
-            changed = [records[0], {**records[1], field: value}, records[2]]
+            changed = [records[0], {**records[1], field: value}, *records[2:]]
             with self.subTest(field=field), self.assertRaises(ValueError):
                 capture.asan_producers(self.asan_binding(), changed)
         for state in ("failure", "skipped", "cancelled", ""):
-            changed = [records[0], {**records[1], "producers": {**records[1]["producers"], "tests": state}}, records[2]]
+            changed = [records[0], {**records[1], "producers": {**records[1]["producers"], "tests": state}}, *records[2:]]
             with self.subTest(state=state), self.assertRaises(ValueError):
                 capture.asan_producers(self.asan_binding(), changed)
         for changed in ([], records[:2], records + [records[0]], records[::-1],
-                        [records[0], records[0], records[2]],
-                        [records[0], records[1], {**records[2], "shard": 4}],
-                        [records[0], records[1], {}],
+                        [records[0], records[0], *records[2:]],
+                        [*records[:-1], {**records[-1], "shard": len(records) + 1}],
+                        [*records[:-1], {}],
                         [{**records[0], "shard": True}, *records[1:]],
                         [{**records[0], "ambient": RECEIPT}, *records[1:]],
-                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}, records[2]]):
+                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}, *records[2:]]):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 capture.asan_producers(self.asan_binding(), changed)
 
     def test_asan_producers_reject_different_binaries_in_every_shard_or_attempt(self):
-        for shard in (1, 2, 3):
+        for shard in capture.capture_shard_ids("asan"):
             for attempt in (1, 2):
                 records = self.asan_records()
                 records[shard - 1].update(binary_sha256="3" * 64, run_attempt=attempt)
@@ -245,7 +248,7 @@ class CaptureContract(unittest.TestCase):
         self.assertIn("ambient", capture.read_json(args.output))
         self.assertEqual(capture.read_json(args.output)["ambient"], RECEIPT)
         previous = args.output.read_bytes()
-        for shard in (0, 4, True, "3", None):
+        for shard in (0, len(capture.capture_shard_ids("asan")) + 1, True, "3", None):
             args.shard = shard
             with self.subTest(shard=shard), self.assertRaisesRegex(ValueError, "invalid ASan shard"), \
                     patch.object(capture, "source_identity") as source:
@@ -253,45 +256,108 @@ class CaptureContract(unittest.TestCase):
             source.assert_not_called()
             self.assertEqual(args.output.read_bytes(), previous)
 
-    def write_asan_capture(self, shard_attempts=(2, 2, 2)):
+    def write_asan_capture(self, shard_attempts=(2, 2, 2), lane="asan"):
         binary = self.root / "common_tests"
         binary.write_bytes(b"binary digest fixture")
-        producers = dict.fromkeys(capture.LANES["asan"][2], "success")
-        for shard in (1, 2, 3):
+        producers = dict.fromkeys(capture.LANES[lane][2], "success")
+        shard_ids = list(capture.capture_shard_ids(lane))
+        # Unlisted trailing shards repeat the last attempt so fixtures fit every lane's count.
+        shard_attempts = (*shard_attempts, *[shard_attempts[-1]] * (len(shard_ids) - len(shard_attempts)))
+        for shard in shard_ids:
             source = self.root / f"shard-{shard}"
             source.mkdir()
             junit = self.junit(producers=1 if shard == 2 else 0)
             destination = source / "ctest.junit.xml"
             destination.write_bytes(junit.read_bytes())
-            args = types.SimpleNamespace(lane="asan", expected_sha=HEAD, shard=shard,
+            args = types.SimpleNamespace(lane=lane, expected_sha=HEAD, shard=shard,
                                          binary=binary, junit=destination,
                                          output=source / "qualification-shard.json")
-            with patch.object(capture, "source_identity", return_value={**self.asan_binding(), "run_attempt": shard_attempts[shard - 1]}), \
+            with patch.object(capture, "source_identity", return_value={**self.asan_binding(lane), "run_attempt": shard_attempts[shard - 1]}), \
                     patch.dict(capture.os.environ, {"QUALIFICATION_PRODUCERS": json.dumps(producers)}), \
                     patch.object(capture, "module", return_value=self.comparator()):
-                capture.write_asan_shard(args)
-        args = types.SimpleNamespace(lane="asan", expected_sha=HEAD, binary=None,
-                                     asan_shards=self.root, junit=self.junit(),
+                capture.write_shard(args)
+        args = types.SimpleNamespace(lane=lane, expected_sha=HEAD, binary=None,
+                                     asan_shards=self.root, shards=self.root, junit=self.junit(),
                                      output=self.root / "qualification-capture.json")
-        with patch.object(capture, "source_identity", return_value=self.asan_binding()), \
+        with patch.object(capture, "source_identity", return_value=self.asan_binding(lane)), \
                 patch.dict(capture.os.environ, {"QUALIFICATION_PRODUCERS": '{"tests":"success"}'}), \
                 patch.object(capture, "module", return_value=self.comparator()):
             capture.write_manifest(args)
         return args, producers, binary
 
+    def test_linux_gcc_uses_same_shard_contract_and_preserves_partial_attempts(self):
+        self.assertEqual(list(capture.capture_shard_ids("linux-gcc")), list(capture._SHARDS.shard_ids("gcc")))
+        args, producers, binary = self.write_asan_capture((1, 2, 1), lane="linux-gcc")
+        document = capture.read_json(args.output)
+        self.assertEqual(document["status"], "complete")
+        self.assertEqual(document["job_name"], "Linux / GCC")
+        self.assertEqual(document["producers"], producers)
+        self.assertEqual(document["binary_sha256"], capture.digest(binary))
+        self.assertEqual(document["files"], {"ctest.junit.xml": capture.digest(args.junit)})
+        self.assertEqual([record["run_attempt"] for record in document["shards"]], [1, 2, 1])
+        records = document["shards"]
+        binding = self.asan_binding("linux-gcc")
+        self.assertEqual(capture.shard_producers(binding, records)["ambient"], RECEIPT)
+        self.assertEqual(capture.shard_producers(binding, [{**record, "run_attempt": 1} for record in records])["ambient"], RECEIPT)
+        for field, bad in (("run_attempt", 0), ("run_attempt", 3), ("run_attempt", True),
+                           ("run_id", 11), ("lane", "asan"), ("candidate_sha", OTHER),
+                           ("fixture_hash", "0" * 64), ("source_dirty", True),
+                           ("binary_sha256", "3" * 64), ("junit_sha256", ""),
+                           ("producers", {**producers, "build": "failure"})):
+            changed = [{**records[0], field: bad}, *records[1:]]
+            with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                capture.shard_producers(binding, changed)
+        for changed in ([], records[:1], records[:2], records[::-1], [records[0], records[0], records[2]],
+                        [{**records[0], "shard": True}, *records[1:]],
+                        [{**records[0], "ambient": RECEIPT}, *records[1:]],
+                        [records[0], {key: value for key, value in records[1].items() if key != "ambient"}, records[2]]):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                capture.shard_producers(binding, changed)
+        # Merged manifests bind the exact selected shard JUnit, even on reruns.
+        args.output.unlink()
+        (self.root / "shard-1/ctest.junit.xml").write_text("changed", encoding="utf-8")
+        with patch.object(capture, "source_identity", return_value=binding), \
+                patch.dict(capture.os.environ, {"QUALIFICATION_PRODUCERS": '{"tests":"success"}'}), \
+                self.assertRaisesRegex(ValueError, "JUnit digest differs"):
+            capture.write_manifest(args)
+        self.assertEqual(capture.read_json(args.output)["status"], "incomplete")
+
+    def test_linux_gcc_sharded_chain_refuses_mixed_binaries_before_producer_proof(self):
+        args, _, _ = self.write_asan_capture((1, 2, 1), lane="linux-gcc")
+        document = capture.read_json(args.output)
+        document["shards"][0]["binary_sha256"] = "3" * 64
+        args.output.write_text(json.dumps(document), encoding="utf-8")
+        with patch.object(capture, "command", side_effect=[HEAD, ""]), \
+                patch.object(capture, "module", return_value=types.SimpleNamespace(fixture_hash=lambda *_args, **_kwargs: HASH)), \
+                patch.object(capture, "verify_producer") as proof, \
+                self.assertRaisesRegex(ValueError, "binary digests differ"):
+            capture.validate_chain(HEAD, [args.output])
+        proof.assert_not_called()
+
+    def test_linux_gcc_sharded_capture_requires_the_successful_required_aggregate(self):
+        doc = {**self.document(), "shards": []}
+        run = {"head_sha": HEAD, "event": "workflow_dispatch", "run_attempt": 2, "path": doc["workflow_path"]}
+        aggregate = {"id": 1, "name": "Linux / GCC", "status": "completed", "conclusion": "success", "completed_at": "done"}
+        with patch.object(capture, "api", side_effect=[run, {"total_count": 1, "jobs": [aggregate]}]):
+            self.assertEqual(capture.verify_producer(doc)["job_id"], 1)
+        for rows in ([], [aggregate, aggregate], [{**aggregate, "conclusion": "failure"}],
+                     [{**aggregate, "status": "in_progress"}], [{**aggregate, "conclusion": "cancelled"}]):
+            with self.subTest(rows=rows), patch.object(capture, "api", side_effect=[run, {"total_count": len(rows), "jobs": rows}]), self.assertRaises(ValueError):
+                capture.verify_producer(doc)
+
     def test_asan_aggregate_only_rerun_accepts_original_successful_producers(self):
-        args, _, _ = self.write_asan_capture((1, 1, 1))
+        args, _, _ = self.write_asan_capture((1, 1, 1, 1, 1))
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["run_attempt"], 2)
-        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 1, 1])
+        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 1, 1, 1, 1, 1, 1, 1])
 
     def test_asan_single_shard_rerun_preserves_each_producers_actual_attempt(self):
-        args, _, _ = self.write_asan_capture((1, 2, 1))
+        args, _, _ = self.write_asan_capture((1, 2, 1, 1, 1))
         document = capture.read_json(args.output)
         self.assertEqual(document["status"], "complete")
         self.assertEqual(document["run_attempt"], 2)
-        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 2, 1])
+        self.assertEqual([record["run_attempt"] for record in document["asan_shards"]], [1, 2, 1, 1, 1, 1, 1, 1])
 
     def test_asan_manifest_writer_refuses_different_shard_binaries(self):
         args, _, _ = self.write_asan_capture((1, 2, 1))
@@ -342,7 +408,7 @@ class CaptureContract(unittest.TestCase):
         self.assertEqual(document["producers"], producers)
         self.assertEqual(document["binary_sha256"], capture.digest(binary))
         self.assertEqual(document["files"], {"ctest.junit.xml": capture.digest(args.junit)})
-        self.assertEqual(len(document["asan_shards"]), 3)
+        self.assertEqual(len(document["asan_shards"]), 8)
         for state in ("failure", "skipped", "cancelled", ""):
             args.output.unlink()
             with patch.object(capture, "source_identity", return_value=self.asan_binding()), \
@@ -515,14 +581,70 @@ class CaptureContract(unittest.TestCase):
         with patch.object(capture, "command", return_value=OTHER), self.assertRaisesRegex(ValueError, "same candidate"):
             capture.validate_chain(HEAD, [])
 
+    def test_git_status_timeout_refuses_with_both_timings_and_trace(self):
+        lane = "windows-ucrt64"
+        git = str(self.root / "Git tools" / "git.exe")
+        local_git = [git, "-C", str(capture.ROOT)]
+        status = ["status", "--porcelain"]
+        version = "git version 2.51.0"
+        for retry_times_out in (False, True):
+            with self.subTest(retry_times_out=retry_times_out):
+                output = self.root.resolve() / str(retry_times_out) / "qualification-capture.json"
+                trace = output.with_name("qualification-git-status.trace")
+                calls = []
+
+                def run(argv, *, timeout, env=None, **_kwargs):
+                    calls.append((argv, timeout))
+                    if argv[-1] == "--version":
+                        return subprocess.CompletedProcess(argv, 0, stdout=version)
+                    if argv[-1] == "HEAD":
+                        return subprocess.CompletedProcess(argv, 0, stdout=HEAD)
+                    if argv[-1] == "--porcelain":
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    self.assertEqual(env["GIT_TRACE_PERFORMANCE"], "1")
+                    self.assertTrue(Path(env["GIT_TRACE2_PERF"]).is_absolute())
+                    self.assertEqual(Path(env["GIT_TRACE2_PERF"]), trace)
+                    trace.write_bytes(b"git trace")
+                    if retry_times_out:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return subprocess.CompletedProcess(argv, 0, stdout="")
+
+                elapsed = 120.5 if retry_times_out else 0.75
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with patch("shutil.which", return_value=git), patch("subprocess.run", side_effect=run), \
+                        patch("time.monotonic", side_effect=(0, 120.25, 200, 200 + elapsed)), \
+                        patch.dict(capture.os.environ, environment(lane), clear=True), \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(capture.main(["write", "--lane", lane, "--expected-sha", HEAD,
+                                                   "--output", str(output)]), 1)
+                document = capture.read_json(output)
+                self.assertEqual(document["status"], "incomplete")
+                for part in (git, version, "120.250 s", f"{elapsed:.3f} s", str(trace),
+                             "retry timed out" if retry_times_out else "retry exited 0"):
+                    self.assertIn(part, document["error"])
+                self.assertIn(document["error"], stderr.getvalue())
+                self.assertIn(f"Qualification git status ({git}, {version}) took 120.250 s", stdout.getvalue())
+                self.assertEqual(trace.read_bytes(), b"git trace")
+                self.assertIn(([git, "--version"], 120), calls)
+                self.assertEqual([call for call in calls if "status" in call[0]], [
+                    (local_git + status, 120),
+                    (local_git + status + ["--untracked-files=no"], 120),
+                ])
+
     def test_dirty_source_refusal_names_the_paths(self):
         # The server-capture lane refused three dispatches as dirty without saying why;
         # a server run had written logs/crash/ into the checkout.
         status = "?? logs/\n M tools/perf/capture_sim_budget.py"
+        stdout = io.StringIO()
         with patch.object(capture, "identity", return_value={}), \
-                patch.object(capture, "command", side_effect=[HEAD, status]):
+                patch("shutil.which", return_value="git"), \
+                patch.object(capture, "command", side_effect=[HEAD, "git version test", status]), \
+                patch("time.monotonic", side_effect=(1, 1.25)), redirect_stdout(stdout):
             with self.assertRaisesRegex(ValueError, r"dirty: \?\? logs/; M tools/perf/capture_sim_budget\.py$"):
-                capture.source_identity("server-capture", HEAD)
+                capture.source_identity("server-capture", HEAD, self.root)
+        self.assertIn("Qualification git status (git, git version test) took 0.250 s", stdout.getvalue())
+        self.assertFalse((self.root / "qualification-git-status.trace").exists())
 
     def test_server_capture_wrong_revision_dirty_parameters_and_command_refuse(self):
         source = self.root.resolve()

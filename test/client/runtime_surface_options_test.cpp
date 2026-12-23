@@ -3,13 +3,16 @@
 #include "core/RuntimeScenarioConfig.h"
 #include "core/StrictNumeric.h"
 #include "core/TimelapseVista.h"
+#include "core/scenarios/PerfLeverTiming.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -37,6 +40,313 @@ auto ParsePaths(std::vector<std::string> arguments) {
         static_cast<int>(argv.size()), argv.data());
 }
 
+template<class Parser>
+auto ParseNumericOption(std::vector<std::string> arguments,
+                        const Parser& parser,
+                        const std::string& flag = "--value") {
+    std::vector<char*> argv;
+    for (auto& argument : arguments)
+        argv.push_back(argument.data());
+    return parser(static_cast<int>(argv.size()), argv.data(), flag);
+}
+
+template<class Parser>
+void ExpectInvalidNumericOption(const std::vector<std::string>& arguments, const Parser& parser) {
+    decltype(ParseNumericOption(arguments, parser)) result;
+    EXPECT_THROW(
+        {
+            try {
+                result = ParseNumericOption(arguments, parser);
+            } catch (const std::invalid_argument& error) {
+                EXPECT_NE(std::string(error.what()).find("--value"), std::string::npos);
+                throw;
+            }
+        },
+        std::invalid_argument);
+    EXPECT_FALSE(result.has_value()) << "no partial result may escape a failed parse";
+}
+
+struct LeverTimestamps {
+    static inline std::array<std::uint64_t, 10> stamps;
+    static inline std::uint64_t time;
+    static bool supported() {
+        return true;
+    }
+    static unsigned counter_bits() {
+        return 64;
+    }
+    static void create(std::uint32_t* ids, std::size_t count) {
+        ASSERT_EQ(count, stamps.size());
+        for (std::size_t i = 0; i < count; ++i)
+            ids[i] = static_cast<std::uint32_t>(i);
+    }
+    static void stamp(std::uint32_t id) {
+        time += (1 + id) * 1000000;
+        stamps.at(id) = time;
+    }
+    static std::uint64_t result(std::uint32_t id) {
+        return stamps.at(id);
+    }
+    static void destroy(const std::uint32_t*, std::size_t) {}
+};
+
+TEST(PerfLeverTiming, RecordsTheGlAdapterAndSoftwareClassification) {
+    using Luminumbra::Client::ScenarioHarness::PerfLeverTimingHeader;
+    luminumbra::core::GraphicsHardwareInputs inputs;
+    inputs.vendor = "AMD";
+    inputs.renderer = "AMD Radeon RX 6800 XT (radeonsi, LLVM 18.1.8)";
+    inputs.version = "4.6 Mesa";
+    const auto header = PerfLeverTimingHeader(inputs);
+    const nlohmann::json expected{{"vendor", inputs.vendor},
+                                  {"renderer", inputs.renderer},
+                                  {"version", inputs.version},
+                                  {"software", false}};
+    EXPECT_EQ(header.at("schema"), "luminumbra.perf_lever_timing.v1");
+    EXPECT_EQ(header.at("gl_renderer"), expected);
+
+    inputs.vendor = "Mesa";
+    constexpr auto software =
+        std::to_array<const char*>({"llvmpipe (LLVM 18.1)", "D3D12 (AMD Radeon RX 6800 XT)"});
+    for (const auto* renderer : software) {
+        inputs.renderer = renderer;
+        const auto fixture = PerfLeverTimingHeader(inputs);
+        EXPECT_EQ(fixture.at("gl_renderer").at("software"), true) << renderer;
+    }
+    inputs.version.clear();
+    EXPECT_THROW(PerfLeverTimingHeader(inputs), std::runtime_error);
+}
+
+TEST(PerfLeverTiming, ReplaysIdenticalPathAndResolvesEachPassInItsOwnArm) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Rendering;
+    const auto* original = &PerformanceLevers();
+    const auto ids = PerfLeverSwitches::Ids();
+    std::vector<std::string> observed;
+    const auto rounds = MeasurePerfLevers<LeverTimestamps>([&](PerfLeverPose pose) {
+        const auto expected = kPerfLeverPath[observed.size() % kPerfLeverPath.size()];
+        EXPECT_EQ(pose.yaw, expected.yaw);
+        EXPECT_EQ(pose.solar_time, expected.solar_time);
+        std::string off;
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            if (!PerformanceLevers().Enabled(static_cast<PerfLever>(i)))
+                off += ids[i];
+        observed.push_back(off);
+        auto& probe = *PerfLeverProbe::current;
+        probe.opaque_copies = off == "opaque_copy_prune" ? 1u : 0u;
+        for (const auto pass : {PerfLeverProbe::Pass::SkyView,
+                                PerfLeverProbe::Pass::GBuffer,
+                                PerfLeverProbe::Pass::OpaqueSnapshot,
+                                PerfLeverProbe::Pass::Water}) {
+            const PerfLeverProbe::Interval interval(pass);
+            EXPECT_EQ(probe.active, pass);
+        }
+    });
+    EXPECT_EQ(&PerformanceLevers(), original);
+    ASSERT_EQ(rounds.size(), 8u);
+    std::size_t index = 5 * kPerfLeverPath.size(); // discarded warmup
+    ASSERT_EQ(observed.size(), 9 * index);
+    for (const auto& runs : rounds) {
+        ASSERT_EQ(runs.size(), 5u);
+        EXPECT_EQ(runs[0]["off"], "");
+        std::set<std::string> seen;
+        for (const auto& run : runs) {
+            const auto off = run["off"].get<std::string>();
+            EXPECT_TRUE(seen.insert(off).second);
+            ASSERT_EQ(run["frames"].size(), kPerfLeverPath.size());
+            for (const auto& frame : run["frames"]) {
+                EXPECT_EQ(observed.at(index++), off);
+                EXPECT_EQ(frame["opaque_snapshot"]["copies"], off == "opaque_copy_prune" ? 1 : 0);
+                EXPECT_EQ(frame["gbuffer"]["gpu_ms"], 4);
+                EXPECT_EQ(frame["water"]["gpu_ms"], 6);
+                EXPECT_EQ(frame["opaque_snapshot"]["gpu_ms"], 8);
+                EXPECT_EQ(frame["sky_view_refresh"]["gpu_ms"], 10);
+                EXPECT_GE(frame["gbuffer"]["cpu_ms"].get<double>(), 0);
+            }
+        }
+    }
+}
+
+TEST(PerfLeverTiming, MissingPassCannotReusePriorQueriesAndRestoresSwitches) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Rendering;
+    const auto* original = &PerformanceLevers();
+    PerfLeverTimers<LeverTimestamps> timers;
+    EXPECT_THROW(timers.frame(PerfLeverSwitches::Parse("static_prop_spatial"), [] {}),
+                 std::runtime_error);
+    EXPECT_EQ(&PerformanceLevers(), original);
+    EXPECT_EQ(PerfLeverProbe::current, nullptr);
+}
+
+TEST(PerfLeverTiming, StartsOneFreshWorldAndRefusesCompetingDrivers) {
+    const auto config = Parse({"client", "--scenario", "perf_lever_timing"});
+    EXPECT_TRUE(config.auto_create_world);
+    EXPECT_TRUE(config.auto_enter_world);
+    EXPECT_TRUE(config.no_ui);
+    EXPECT_EQ(config.world_preset, "flat_lands");
+    EXPECT_EQ(config.software_renderer_refusal({}), "perf_lever_timing");
+    const auto fixture =
+        Parse({"client", "--scenario", "perf_lever_timing", "--allow-software-renderer"});
+    EXPECT_TRUE(fixture.software_renderer_refusal({}).empty());
+    for (const auto option : {"--load-world=existing",
+                              "--world-preset=archipelago",
+                              "--preset-json=custom.json",
+                              "--render-benchmark=out.json",
+                              "--runtime-boot-metrics",
+                              "--isolation-layers=water",
+                              "--frame-scan=scan"}) {
+        EXPECT_THROW(Parse({"client", "--scenario=perf_lever_timing", option}),
+                     std::invalid_argument)
+            << option;
+    }
+}
+
+TEST(RuntimeSurfaceOptionsTest, SoftwareRendererRefusesOnlyTimingModesUnlessExplicitlyAllowed) {
+    const auto play = Parse({"client"});
+    EXPECT_TRUE(play.software_renderer_refusal({}).empty());
+    EXPECT_EQ(play.software_renderer_refusal({.render_benchmark = true}), "--render-benchmark");
+    EXPECT_EQ(play.software_renderer_refusal({.runtime_boot = true}), "--runtime-boot-metrics");
+    EXPECT_EQ(play.software_renderer_refusal({.gpu_pass_timing = true}), "--gpu-pass-timing");
+    EXPECT_EQ(play.software_renderer_refusal({.profile_fly = true}), "--profile-fly");
+    EXPECT_EQ(play.software_renderer_refusal({.frame_csv = true}), "--frame-attribution-csv");
+    EXPECT_EQ(play.software_renderer_refusal({.frame_attribution = true}), "--frame-attribution");
+    const auto visual = Parse({"client", "--scenario", "water_visual_smoke", "--timed-run", "30"});
+    EXPECT_TRUE(visual.software_renderer_refusal({}).empty());
+    auto performance = play;
+    performance.scenario = "perf_example";
+    EXPECT_EQ(performance.software_renderer_refusal({}), performance.scenario);
+    performance.allow_software_renderer = true;
+    EXPECT_TRUE(performance.software_renderer_refusal({}).empty());
+    EXPECT_TRUE(performance.software_renderer_refusal({.render_benchmark = true}).empty());
+
+    const auto foliage = Parse({"client", "--scenario", "foliage_visual_smoke"});
+    EXPECT_EQ(foliage.software_renderer_refusal({}), foliage.scenario);
+    const auto diagnostic =
+        Parse({"client", "--scenario", "foliage_visual_smoke", "--allow-software-renderer"});
+    EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
+    EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
+}
+
+TEST(RuntimeSurfaceOptionsTest, TerrainCullingIsOptOutForCaptures) {
+    EXPECT_TRUE(Parse({"client"}).terrain_culling);
+    const auto config = Parse({"client",
+                               "--timelapse-frames",
+                               "2",
+                               "--no-terrain-culling",
+                               "--isolation-layers=terrain,skybox"});
+    EXPECT_FALSE(config.terrain_culling);
+    EXPECT_EQ(config.isolation_layers, "terrain,skybox");
+    EXPECT_TRUE(Parse({"client", "--no-terrain-culling=false"}).terrain_culling);
+}
+
+TEST(RuntimeSurfaceOptionsTest, DuskIsATimelapseStartTimeOnly) {
+    const auto parse = Luminumbra::Client::ScenarioHarness::ParseCommandLineFloatOption;
+    const std::string tod = "--timelapse-tod";
+    EXPECT_EQ(ParseNumericOption({"client", tod, "dusk"}, parse, tod), 0.25f);
+    EXPECT_EQ(ParseNumericOption({"client", "--timelapse-tod=dusk"}, parse, tod),
+              ParseNumericOption({"client", tod, "0.25"}, parse, tod));
+    EXPECT_THROW(ParseNumericOption({"client", tod, "dusky"}, parse, tod), std::invalid_argument);
+    EXPECT_THROW(
+        ParseNumericOption({"client", "--timelapse-daystep=dusk"}, parse, "--timelapse-daystep"),
+        std::invalid_argument);
+}
+
+TEST(RuntimeSurfaceOptionsTest, StrictFloatOperandsDistinguishAbsentValidAndInvalid) {
+    using Luminumbra::Client::ScenarioHarness::ParseCommandLineFloatOption;
+    struct ValidCase {
+        std::vector<std::string> arguments;
+        std::optional<float> expected;
+    };
+    const ValidCase valid[] = {
+        {{"client"}, std::nullopt},
+        {{"client", "--other=3", "--value-extra=4"}, std::nullopt},
+        {{"client", "--value", "0"}, 0.0f},
+        {{"client", "--value=-2.5"}, -2.5f},
+        {{"client", "--value", "-2.5"}, -2.5f},
+        {{"client", "--value=+3.5"}, 3.5f},
+        {{"client", "--value", "+3.5"}, 3.5f},
+        {{"client", "--value", "1", "--value=2"}, 1.0f},
+        {{"client", "--value=2", "--value", "1"}, 2.0f},
+        {{"client", "--value=2", "--value"}, 2.0f},
+    };
+    for (const auto& test : valid) {
+        SCOPED_TRACE(testing::PrintToString(test.arguments));
+        EXPECT_EQ(ParseNumericOption(test.arguments, ParseCommandLineFloatOption), test.expected);
+    }
+    const std::vector<std::string> invalid[] = {
+        {"client", "--value"},
+        {"client", "--value="},
+        {"client", "--value", ""},
+        {"client", "--value", "--other", "3"},
+        {"client", "--value=", "--value", "2"},
+        {"client", "--value", "", "--value=2"},
+    };
+    for (const auto& arguments : invalid) {
+        SCOPED_TRACE(testing::PrintToString(arguments));
+        ExpectInvalidNumericOption(arguments, ParseCommandLineFloatOption);
+    }
+    for (const std::string operand :
+         {"1abc", " 1", "1 ", "\t1", "1\n", "nan", "inf", "-inf", "1e9999"}) {
+        SCOPED_TRACE(operand);
+        ExpectInvalidNumericOption({"client", "--value", operand}, ParseCommandLineFloatOption);
+        ExpectInvalidNumericOption({"client", "--value=" + operand}, ParseCommandLineFloatOption);
+    }
+}
+
+TEST(RuntimeSurfaceOptionsTest, StrictFloat3OperandsDistinguishAbsentValidAndInvalid) {
+    using Luminumbra::Client::ScenarioHarness::ParseCommandLineFloat3Option;
+    struct ValidCase {
+        std::vector<std::string> arguments;
+        std::optional<std::array<float, 3>> expected;
+    };
+    const ValidCase valid[] = {
+        {{"client"}, std::nullopt},
+        {{"client", "--value-extra=1,2,3"}, std::nullopt},
+        {{"client", "--value", "0,-2.5,+3.5"}, std::array{0.0f, -2.5f, 3.5f}},
+        {{"client", "--value=+1,-2,3"}, std::array{1.0f, -2.0f, 3.0f}},
+        {{"client", "--value", "1,2,3", "--value=4,5,6"}, std::array{1.0f, 2.0f, 3.0f}},
+        {{"client", "--value=4,5,6", "--value", "1,2,3"}, std::array{4.0f, 5.0f, 6.0f}},
+        {{"client", "--value=4,5,6", "--value"}, std::array{4.0f, 5.0f, 6.0f}},
+    };
+    for (const auto& test : valid) {
+        SCOPED_TRACE(testing::PrintToString(test.arguments));
+        EXPECT_EQ(ParseNumericOption(test.arguments, ParseCommandLineFloat3Option), test.expected);
+    }
+    const std::vector<std::string> invalid[] = {
+        {"client", "--value"},
+        {"client", "--value="},
+        {"client", "--value", ""},
+        {"client", "--value", "--other", "3"},
+        {"client", "--value=", "--value", "1,2,3"},
+        {"client", "--value", "", "--value=1,2,3"},
+    };
+    for (const auto& arguments : invalid) {
+        SCOPED_TRACE(testing::PrintToString(arguments));
+        ExpectInvalidNumericOption(arguments, ParseCommandLineFloat3Option);
+    }
+    for (const std::string operand : {"1,2",
+                                      "1,2,3,4",
+                                      "1,,3",
+                                      ",2,3",
+                                      "1,2,",
+                                      "1,2,3,",
+                                      "1,2,3abc",
+                                      " 1,2,3",
+                                      "1,2,3 ",
+                                      "1, 2,3",
+                                      "1,2,\t3",
+                                      "nan,2,3",
+                                      "1,inf,3",
+                                      "1,2,nan",
+                                      "1,2,inf",
+                                      "1,2,-inf",
+                                      "1,2,1e9999",
+                                      "1e9999,2,3"}) {
+        SCOPED_TRACE(operand);
+        ExpectInvalidNumericOption({"client", "--value", operand}, ParseCommandLineFloat3Option);
+        ExpectInvalidNumericOption({"client", "--value=" + operand}, ParseCommandLineFloat3Option);
+    }
+}
+
 class TemporaryDirectory {
 public:
     TemporaryDirectory() {
@@ -48,6 +358,44 @@ public:
     }
     fs::path path;
 };
+
+TEST(RuntimeSurfaceOptionsTest, RefusesUnknownScenarioByNameBeforeCreatingOutputs) {
+    const TemporaryDirectory temp;
+    const auto save_root = temp.path / "saves";
+    const auto artifact_dir = temp.path / "artifacts";
+    const std::string unknown = "world_visual_swep";
+    for (const std::vector<std::string>& arguments :
+         {std::vector<std::string>{"client", "--scenario", unknown},
+          std::vector<std::string>{"client", "--scenario=" + unknown}}) {
+        auto options = arguments;
+        options.insert(
+            options.end(),
+            {"--save-root", save_root.string(), "--runtime-artifact-dir", artifact_dir.string()});
+        EXPECT_THROW(
+            {
+                try {
+                    (void)ParsePaths(options);
+                } catch (const std::invalid_argument& error) {
+                    EXPECT_NE(std::string(error.what()).find(unknown), std::string::npos);
+                    throw;
+                }
+            },
+            std::invalid_argument);
+        EXPECT_FALSE(fs::exists(save_root));
+        EXPECT_FALSE(fs::exists(artifact_dir));
+    }
+}
+
+TEST(RuntimeSurfaceOptionsTest, StartupAdmitsEveryRegisteredScenarioName) {
+    namespace Harness = Luminumbra::Client::ScenarioHarness;
+    for (const auto scenario : Harness::ScenarioName::kKnownNames) {
+        SCOPED_TRACE(scenario);
+        std::array<std::string, 3> arguments{"client", "--scenario", std::string(scenario)};
+        std::array argv{arguments[0].data(), arguments[1].data(), arguments[2].data()};
+        EXPECT_EQ(Harness::ResolveRuntimeScenario(static_cast<int>(argv.size()), argv.data()),
+                  scenario);
+    }
+}
 
 TEST(StrictNumericParsing, RefusesMalformedAndOutOfRangeNumbersWithoutAssignment) {
     for (const std::string text : {"12abc",
@@ -95,10 +443,14 @@ TEST(StrictNumericParsing, RefusesMalformedAndOutOfRangeNumbersWithoutAssignment
     EXPECT_EQ(integer, 7);
     EXPECT_EQ(wide, 7.0);
     uint64_t count = 7;
+    EXPECT_FALSE(ParseNumber(std::string("12\0abc", 6), count));
+    EXPECT_EQ(count, 7);
     for (const std::string text : {"-1", "18446744073709551616", "12abc", " 12", ""}) {
         EXPECT_FALSE(ParseNumber(text, count)) << text;
         EXPECT_EQ(count, 7);
     }
+    ASSERT_TRUE(ParseNumber("18446744073709551615", count));
+    EXPECT_EQ(count, std::numeric_limits<uint64_t>::max());
 }
 
 TEST(StrictNumericParsing, ValidNumbersMatchPreviousConversionsIncludingSignsAndHexFloats) {
@@ -167,6 +519,32 @@ TEST(StrictNumericParsing, RenderScaleOverrideKeepsSettingsOnFailureAndClampsVal
         ASSERT_NE(actual_scale, nullptr);
         EXPECT_EQ(*actual_scale, test_case.expected);
     }
+}
+
+TEST(StrictNumericParsing, ScenarioCaptureScalePinWinsOverEveryOtherScaleSource) {
+    const auto render_scale = [](const luminumbra::core::GraphicsOverrides& overrides) {
+        const auto found = overrides.find("render_scale");
+        return found == overrides.end() ? std::optional<double>{}
+                                        : std::optional<double>{std::get<double>(found->second)};
+    };
+    // An unpinned host keeps the benchmark profile and the environment scale.
+    EXPECT_EQ(render_scale(Luminumbra::Client::GraphicsSessionOverrides(
+                  "performance", std::nullopt, std::nullopt)),
+              0.67);
+    EXPECT_EQ(render_scale(Luminumbra::Client::GraphicsSessionOverrides("", 0.5f, std::nullopt)),
+              0.5);
+    // A scenario capture pins native scale over every sub-1.0 source.
+    for (const std::string profile : {"", "quality", "performance"}) {
+        for (const std::optional<float> environment :
+             {std::optional<float>{}, std::optional<float>{0.5f}, std::optional<float>{0.8f}}) {
+            SCOPED_TRACE(profile);
+            EXPECT_EQ(render_scale(Luminumbra::Client::GraphicsSessionOverrides(
+                          profile, environment, std::nullopt, true)),
+                      1.0);
+        }
+    }
+    // The pin carries no other override.
+    EXPECT_EQ(Luminumbra::Client::GraphicsSessionOverrides("", std::nullopt, 1, true).size(), 2u);
 }
 
 TEST(StrictNumericParsing, MoonOverridesKeepTheirFallbacksOnFailureAndAcceptFiniteValues) {
@@ -279,6 +657,19 @@ TEST(RuntimeSurfaceOptionsTest, StrictResolutionFailureKeepsBothDimensions) {
         EXPECT_EQ(config.windowed_width, 1600);
         EXPECT_EQ(config.windowed_height, 900);
     }
+}
+
+TEST(StrictNumericParsing, WindowPresetsRoundTripWithoutPartialUpdates) {
+    int width = 0;
+    int height = 0;
+    for (const std::string preset :
+         {"1280x720", "1920x1080", "2560x1440", "3440x1440", "3840x1600", "3840x2160"}) {
+        ASSERT_TRUE(Luminumbra::Core::ParseResolution(preset, width, height));
+        EXPECT_EQ(std::to_string(width) + "x" + std::to_string(height), preset);
+    }
+    EXPECT_FALSE(Luminumbra::Core::ParseResolution("800x600junk", width, height));
+    EXPECT_EQ(width, 3840);
+    EXPECT_EQ(height, 2160);
 }
 
 TEST(StrictNumericParsing, TimelapsePanRefusesPrefixesAndKeepsItsClamp) {

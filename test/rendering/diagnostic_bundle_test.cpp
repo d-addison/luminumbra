@@ -1,5 +1,6 @@
 #include "../support/UniqueTempPath.h"
 #include "core/RuntimeScenarioConfig.h"
+#include "luminumbra_client/app/RenderBenchmarkReport.h"
 #include "luminumbra_common/core/Environment.h"
 #include "rendering/DiagnosticCapture.h"
 #include "rendering/DiagnosticDrawTable.h"
@@ -57,6 +58,22 @@ private:
     const std::optional<std::string> previous_;
 };
 
+TEST(RenderBenchmarkOverrides, JobThrottleEnvironmentValueIsRecordedVerbatim) {
+    for (const char* value : {"0", "1", "invalid"}) {
+        const ScopedEnv environment("LUMINUMBRA_JOB_THROTTLE", value);
+        const auto overrides = Luminumbra::Client::Measurement::render_overrides(0, nullptr);
+        ASSERT_TRUE(overrides.contains("env:LUMINUMBRA_JOB_THROTTLE"));
+        EXPECT_EQ(overrides.at("env:LUMINUMBRA_JOB_THROTTLE"), value);
+        const nlohmann::json report = {{"settings", {{"render_overrides", overrides}}}};
+        const auto decoded = nlohmann::json::parse(report.dump());
+        EXPECT_EQ(decoded.at("settings").at("render_overrides").at("env:LUMINUMBRA_JOB_THROTTLE"),
+                  value);
+    }
+    const ScopedEnv absent("LUMINUMBRA_JOB_THROTTLE", nullptr);
+    EXPECT_FALSE(Luminumbra::Client::Measurement::render_overrides(0, nullptr)
+                     .contains("env:LUMINUMBRA_JOB_THROTTLE"));
+}
+
 template<std::size_t Count>
 auto Arguments(std::array<std::string, Count>& text) {
     std::array<char*, Count> arguments{};
@@ -104,6 +121,7 @@ public:
     std::array<DiagnosticId, 4> identities{};
     int reads = 0;
     int fail_read = 0;
+    bool short_ids = false;
     bool invalid_material = false;
     bool throw_read = false;
     bool read_aov(DiagnosticAov aov, std::span<float> samples) override {
@@ -131,7 +149,11 @@ public:
         if (reads == fail_read) {
             return false;
         }
-        std::copy(identities.begin(), identities.end(), pixels.begin());
+        const auto available =
+            std::span(identities).first(identities.size() - (short_ids ? 1u : 0u));
+        if (available.size() != pixels.size())
+            return false;
+        std::copy(available.begin(), available.end(), pixels.begin());
         return true;
     }
 };
@@ -270,6 +292,17 @@ protected:
                                 .capture_filename = "view.png",
                                 .manifest_filename = "view.manifest.json"};
 };
+
+TEST(RenderBenchmarkOverrides, RecordsExactPerfLeverEnvironmentValue) {
+    using Luminumbra::Client::Measurement::render_overrides;
+    constexpr auto name = "LUMIN_PERF_LEVERS_OFF";
+    constexpr auto key = "env:LUMIN_PERF_LEVERS_OFF";
+    constexpr auto value = "water_caustics_skip,static_prop_spatial";
+    const ScopedEnv unset(name, nullptr);
+    EXPECT_FALSE(render_overrides(0, nullptr).contains(key));
+    const ScopedEnv disabled(name, value);
+    EXPECT_EQ(render_overrides(0, nullptr).at(key), value);
+}
 
 TEST(DiagnosticBundleOptions, ResolvesOptInAndCliPrecedence) {
     EXPECT_FALSE(Options({}).enabled);
@@ -638,10 +671,16 @@ TEST_F(DiagnosticBundleTest, RuntimeAdmissionKeepsExplicitScenarioPrecedence) {
                                             (directory / "must-not-exist").string()};
             auto arguments = Arguments(text);
             const auto argc = static_cast<int>(arguments.size());
-            const auto config =
-                Harness::ParseRuntimeScenarioConfig(argc, arguments.data(), directory);
-            EXPECT_EQ(config.scenario, scenario);
-            EXPECT_FALSE(config.world_visual_sweep());
+            if (std::string_view(scenario) == "unknown") {
+                EXPECT_THROW(
+                    (void)Harness::ParseRuntimeScenarioConfig(argc, arguments.data(), directory),
+                    std::invalid_argument);
+            } else {
+                const auto config =
+                    Harness::ParseRuntimeScenarioConfig(argc, arguments.data(), directory);
+                EXPECT_EQ(config.scenario, scenario);
+                EXPECT_FALSE(config.world_visual_sweep());
+            }
             EXPECT_THROW(Harness::ParseRuntimePathOptions(argc, arguments.data()),
                          std::invalid_argument);
             EXPECT_FALSE(std::filesystem::exists(directory / "must-not-exist"));
@@ -739,7 +778,8 @@ TEST(DiagnosticBundleWiring, SharedAdapterOwnsEveryAdmittedCapturePath) {
               std::string::npos);
     EXPECT_NE(main.find("capture_finished = renderPipeline.capture_diagnostics(image)"),
               std::string::npos);
-    EXPECT_NE(main.find("destination_reservation(renderPipeline, screenshot)"), std::string::npos);
+    EXPECT_NE(main.find("destination_reservation(renderPipeline, screenshot, screenshot_sidecars)"),
+              std::string::npos);
     EXPECT_NE(sweep.find("pipeline->with_diagnostic_capture("), std::string::npos);
     EXPECT_NE(sweep.find("pipeline->end_diagnostic_capture()"), std::string::npos);
     EXPECT_NE(hooks.find("renderPipeline.end_diagnostic_capture()"), std::string::npos);
@@ -764,8 +804,8 @@ TEST(DiagnosticBundleWiring, DestinationAdmissionPrecedesEveryCaptureWriter) {
               std::string::npos);
     EXPECT_LT(header.find("reservation.acquired() && diagnostic_capture_ready() &&"),
               header.find("WithCaptureManifest(path, observe(), write_capture)"));
-    EXPECT_NE(pipeline.find(
-                  "return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics);"),
+    EXPECT_NE(pipeline.find("return DiagnosticCaptureDestinationAvailable(capture, "
+                            "m_capture_diagnostics, false, sidecars);"),
               std::string::npos);
     const std::regex scan_writer(
         R"(destination_available =\s*destination_reservation.acquired\(\);\s*bool capture_finished =\s*destination_available &&\s*renderPipeline.diagnostic_capture_ready\(\) &&\s*Luminumbra::Rendering::WithCaptureManifest\()");
@@ -816,14 +856,16 @@ TEST(DiagnosticBundleWiring, ReservationOwnsAdmissionBeforeEveryPayload) {
     EXPECT_LT(pipeline.find("std::filesystem::create_directories(parent, error);"),
               pipeline.find("pending->journal.bind_existing_root(parent);"));
     EXPECT_LT(pipeline.find("pending->journal.write_file(marker, \"\");"),
-              pipeline.find("if (DiagnosticCaptureDestinationAvailable(capture,"));
+              pipeline.find("if (DiagnosticCaptureDestinationAvailable(\n"));
     EXPECT_NE(pipeline.find("(void)journal.rollback();"), std::string::npos);
     EXPECT_NE(artifacts.find("CREATE_NEW,"), std::string::npos);
     EXPECT_NE(artifacts.find("std::fopen(path.c_str(), \"wbx\")"), std::string::npos);
     EXPECT_LT(header.find("const CaptureDestinationReservation reservation(*this, path);"),
               header.find("WithCaptureManifest(path, observe(), write_capture)"));
-    EXPECT_NE(main.find("renderPipeline, diagnostic_image);"), std::string::npos);
-    EXPECT_NE(main.find("destination_reservation(renderPipeline, screenshot)"), std::string::npos);
+    EXPECT_NE(main.find("renderPipeline, diagnostic_image, frame_scan_sidecars);"),
+              std::string::npos);
+    EXPECT_NE(main.find("destination_reservation(renderPipeline, screenshot, screenshot_sidecars)"),
+              std::string::npos);
     EXPECT_NE(sweep.find("write_water_mask();"), std::string::npos);
     EXPECT_LT(sweep.find("cell.produced = pipeline->with_diagnostic_capture("),
               sweep.find("write_water_mask();"));
@@ -838,14 +880,42 @@ TEST(DiagnosticBundleWiring, DiagnosticRefusalCannotLeaveACompleteManifest) {
     EXPECT_NE(header.find("reservation.acquired() && diagnostic_capture_ready() &&"),
               std::string::npos);
     EXPECT_NE(main.find("renderPipeline.diagnostic_capture_ready() &&"), std::string::npos);
-    EXPECT_NE(pipeline.find("DiagnosticManifestRollback manifest_rollback(capture);"),
-              std::string::npos);
-    EXPECT_LT(pipeline.find("DiagnosticManifestRollback manifest_rollback(capture);"),
-              pipeline.find("const bool captured = ending->finish("));
+    EXPECT_NE(pipeline.find("manifest_rollback.emplace(capture);"), std::string::npos);
+    EXPECT_LT(pipeline.find("manifest_rollback.emplace(capture);"),
+              pipeline.find("m_diagnostic_capture->finish(capture, m_capture_diagnostics"));
+    // A failed rollback acquisition retracts the already published manifest.
+    EXPECT_LT(pipeline.find("manifest_rollback.emplace(capture);"),
+              pipeline.find("RetractPublishedCaptureManifest(capture);"));
     EXPECT_NE(pipeline.find("journal_.record_staged_file(manifest, file);"), std::string::npos);
     EXPECT_NE(pipeline.find("(void)journal_.rollback();"), std::string::npos);
-    EXPECT_NE(pipeline.find("if (captured) {\n            manifest_rollback.preserve();"),
+    EXPECT_NE(pipeline.find("if (captured) {\n            manifest_rollback->preserve();"),
               std::string::npos);
+}
+
+TEST(DiagnosticBundleWiring, CaptureSidecarsAreAdmittedAndReservedWithTheirImage) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    const auto main = ReadSourceFile(root / "src/luminumbra_client/main_client.cpp");
+    const auto readback =
+        ReadSourceFile(root / "src/luminumbra_client/rendering/DiagnosticReadback.h");
+    // One naming helper owns each sidecar, so admission and the writers cannot drift.
+    EXPECT_EQ(main.find(".health.json"), std::string::npos);
+    EXPECT_EQ(main.find("render_benchmark_screenshot + \".json\""), std::string::npos);
+    EXPECT_NE(main.find("Luminumbra::Rendering::FrameScanHealthPath("), std::string::npos);
+    // The frame-scan reservation names the scan report and health sidecars before
+    // the manifest-wrapped writer runs.
+    const std::regex scan_admission(
+        R"(frame_scan_sidecars =[\s\S]*?destination_reservation\(\s*renderPipeline, diagnostic_image, frame_scan_sidecars\);[\s\S]*?WithCaptureManifest\(\s*std::filesystem::path\(g_app.capture.frame_scan_path\))");
+    EXPECT_TRUE(std::regex_search(main, scan_admission));
+    EXPECT_NE(main.find("diagnostic_failure_sidecars = "
+                        "Luminumbra::Rendering::FrameScanCaptureSidecars(report);"),
+              std::string::npos);
+    EXPECT_NE(main.find("diagnostic_failure_sidecars = {report};"), std::string::npos);
+    EXPECT_NE(main.find("const std::vector<std::filesystem::path> screenshot_sidecars{"),
+              std::string::npos);
+    // Admission checks every sidecar after the fixed bundle names and the probe.
+    EXPECT_LT(readback.find("for (const auto& sidecar : sidecars) {"),
+              readback.find("inline bool DiagnosticReadbackBudget("));
+    EXPECT_NE(readback.find("if (sidecar.empty() || !vacant(sidecar)) {"), std::string::npos);
 }
 
 TEST(DiagnosticBundleWiring, FailureReportsReserveDiagnosticDestinations) {
@@ -855,7 +925,8 @@ TEST(DiagnosticBundleWiring, FailureReportsReserveDiagnosticDestinations) {
     EXPECT_NE(
         main.find("if (!renderPipeline.capture_diagnostics_enabled() || destination_reserved)"),
         std::string::npos);
-    EXPECT_NE(main.find("renderPipeline, diagnostic_failure_image);"), std::string::npos);
+    EXPECT_NE(main.find("renderPipeline, diagnostic_failure_image, diagnostic_failure_sidecars);"),
+              std::string::npos);
     EXPECT_NE(main.find("return reservation.acquired() && write_report();"), std::string::npos);
     const std::regex failure_guarded(
         R"(const auto capture_failure =[\s\S]*?if \(!write_capture_failure_report\(\s*report,\s*\[&\] \{\s*if \(!Luminumbra::Rendering::WriteCaptureText\(report, failure.dump\(2\))");
@@ -866,7 +937,7 @@ TEST(DiagnosticBundleWiring, FailureReportsReserveDiagnosticDestinations) {
     const std::regex scan_owned(
         R"(capture_failure\(g_app.capture.frame_scan_path,\s*"frame_capture_incomplete",\s*true\);)");
     const std::regex benchmark_owned(
-        R"(capture_failure\(g_app.capture.render_benchmark_screenshot \+ ".json",\s*"benchmark_screenshot_incomplete",\s*true\);)");
+        R"(capture_failure\(Luminumbra::Rendering::BenchmarkScreenshotFailureReport\(\s*g_app.capture.render_benchmark_screenshot\),\s*"benchmark_screenshot_incomplete",\s*true\);)");
     EXPECT_TRUE(std::regex_search(main, scan_owned));
     EXPECT_TRUE(std::regex_search(main, benchmark_owned));
 }
@@ -1097,6 +1168,27 @@ TEST_F(DiagnosticBundleTest, InvalidMaterialsAndUnresolvedOrMismatchedIdsRefuseB
         EXPECT_FALSE(write(output)) << variant;
         EXPECT_EQ(output.reservations, 0) << variant;
     }
+}
+
+TEST_F(DiagnosticBundleTest, ShortIdsRefuseBeforeReservationAndLastMaterialFailureRollsBack) {
+    source.short_ids = true;
+    MemoryOutput short_plane;
+    EXPECT_FALSE(write(short_plane));
+    EXPECT_EQ(source.reads, 5);
+    EXPECT_EQ(short_plane.reservations, 0);
+    EXPECT_FALSE(short_plane.published);
+    EXPECT_TRUE(short_plane.payloads.empty());
+
+    source.short_ids = false;
+    source.reads = 0;
+    source.fail_read = 9; // Material, after three closed files on the second pass.
+    MemoryOutput last_aov;
+    EXPECT_FALSE(write(last_aov));
+    EXPECT_EQ(source.reads, 9);
+    EXPECT_EQ(last_aov.reservations, 1);
+    EXPECT_EQ(last_aov.rollbacks, 1);
+    EXPECT_FALSE(last_aov.published);
+    EXPECT_TRUE(last_aov.payloads.empty());
 }
 
 TEST_F(DiagnosticBundleTest, EveryReadAndIoFailureLeavesNoPublishedBundle) {

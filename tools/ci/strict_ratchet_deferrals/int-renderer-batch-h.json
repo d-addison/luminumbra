@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "8a29a735b292d1dceee27b095bfe7f749a56776701561df379fd232cde85d296",
+  "reason": "The renderer batch changes shared client rendering headers and test CMake, which select 324 compiler-unit pairs. The pairs beyond CI's per-run limit are not analyzed under the strict flags."
+}

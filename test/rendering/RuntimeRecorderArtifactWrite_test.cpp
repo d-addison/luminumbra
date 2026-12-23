@@ -14,8 +14,11 @@
 
 namespace {
 
+using Luminumbra::Client::App::ProcessMemoryStats;
 using Luminumbra::Client::App::RuntimeBootMetricsRecorder;
 using Luminumbra::Client::App::RuntimeScenarioFrameRecorder;
+using Luminumbra::Client::App::RuntimeStateRecorder;
+using Luminumbra::Client::ScenarioHarness::RuntimeScenarioConfig;
 
 constexpr const char* kFullDevice = "/dev/full";
 
@@ -65,6 +68,17 @@ void ExpectArtifactWriteFailure(const std::filesystem::path& artifact,
 std::string ReadAll(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+RuntimeScenarioConfig ConfigWithArtifactDir(const std::filesystem::path& directory) {
+    RuntimeScenarioConfig config;
+    config.scenario = "recorder_artifact_write";
+    config.artifact_dir = directory;
+    return config;
+}
+
+nlohmann::json ReadJson(const std::filesystem::path& path) {
+    return nlohmann::json::parse(ReadAll(path));
 }
 
 TEST(RuntimeRecorderArtifactWrite, BootMetricsReportSuccessWithCompleteFiles) {
@@ -120,6 +134,84 @@ TEST(RuntimeRecorderArtifactWrite, FrameRecorderReportsCsvWriteFailure) {
     const RuntimeScenarioFrameRecorder recorder(true, 1, directory.path(), camera);
     ExpectArtifactWriteFailure(directory.path() / "runtime-frames.csv",
                                [&recorder] { return recorder.write_artifacts(); });
+}
+
+TEST(RuntimeRecorderArtifactWrite, StateRecorderWritesCompleteRecords) {
+    const ScopedDirectory directory;
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera;
+    RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
+
+    ASSERT_TRUE(recorder.capture("startup_requested", nullptr, nullptr, nullptr, 0, {}));
+    const auto last_known = ReadJson(directory.path() / "last-known-runtime.json");
+    EXPECT_EQ(last_known.at("phase"), "startup_requested");
+    const std::string last_known_text = ReadAll(directory.path() / "last-known-runtime.json");
+    ASSERT_FALSE(last_known_text.empty());
+    EXPECT_EQ(last_known_text.back(), '\n');
+
+    ProcessMemoryStats memory;
+    ASSERT_TRUE(recorder.write_memory_watermark("main_loop", memory, 4096));
+    const auto watermark = ReadJson(directory.path() / "memory-watermark.json");
+    EXPECT_EQ(watermark.at("schema"), "luminumbra.memory_watermark.v1");
+    EXPECT_EQ(watermark.at("measured_bytes"), 4096);
+
+    ASSERT_TRUE(recorder.write_shutdown_progress({"query_cleanup_started"}));
+    const auto progress = ReadJson(directory.path() / "shutdown.json");
+    EXPECT_EQ(progress.at("complete"), false);
+    ASSERT_EQ(progress.at("milestones").size(), 1u);
+
+    const Luminumbra::JobSystem::RuntimeStats job_stats;
+    ASSERT_TRUE(
+        recorder.write_shutdown({"query_cleanup_started", "job_system_shutdown"}, job_stats));
+    const auto shutdown = ReadJson(directory.path() / "shutdown.json");
+    EXPECT_EQ(shutdown.at("schema"), "luminumbra.shutdown.v1");
+    EXPECT_EQ(shutdown.at("complete"), true);
+    EXPECT_EQ(shutdown.at("milestones").size(), 2u);
+    const std::string shutdown_text = ReadAll(directory.path() / "shutdown.json");
+    ASSERT_FALSE(shutdown_text.empty());
+    EXPECT_EQ(shutdown_text.back(), '\n');
+
+    ASSERT_TRUE(recorder.mark_unhandled_exception(7));
+    EXPECT_EQ(ReadJson(directory.path() / "last-known-runtime.json").at("phase"),
+              "unhandled_exception");
+}
+
+TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsLastKnownWriteFailure) {
+    const ScopedDirectory directory;
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera;
+    RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
+    // Both writers must refuse to report success; `||` reports success if either one does.
+    ExpectArtifactWriteFailure(directory.path() / "last-known-runtime.json", [&recorder] {
+        return recorder.capture("startup_requested", nullptr, nullptr, nullptr, 0, {}) ||
+               recorder.mark_unhandled_exception(7);
+    });
+}
+
+TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsMemoryWatermarkWriteFailure) {
+    const ScopedDirectory directory;
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera;
+    RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
+    ExpectArtifactWriteFailure(directory.path() / "memory-watermark.json", [&recorder] {
+        return recorder.write_memory_watermark("main_loop", ProcessMemoryStats{}, 4096);
+    });
+}
+
+TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsShutdownWriteFailure) {
+    const ScopedDirectory directory;
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera;
+    RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
+    const Luminumbra::JobSystem::RuntimeStats job_stats;
+    ExpectArtifactWriteFailure(directory.path() / "shutdown.json", [&recorder, &job_stats] {
+        return recorder.write_shutdown({"job_system_shutdown"}, job_stats);
+    });
+}
+
+TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsShutdownProgressWriteFailure) {
+    const ScopedDirectory directory;
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera;
+    RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
+    ExpectArtifactWriteFailure(directory.path() / "shutdown.json", [&recorder] {
+        return recorder.write_shutdown_progress({"query_cleanup_started"});
+    });
 }
 
 } // namespace

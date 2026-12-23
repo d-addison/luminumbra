@@ -41,7 +41,7 @@ def artifact():
     data = {'schema': contract.SCHEMA, 'frames': len(rows), 'warmup_frames': 2,
             'width': 1280, 'height': 720, 'render_scale': 1.0,
             'internal_width': 1280, 'internal_height': 720, 'gpu_timers_supported': True,
-            'frame_samples': rows,
+            'frame_samples': rows, 'far_world': far_capture()['far_world'],
             'adapter': {'vendor': 'NVIDIA Corporation', 'renderer': QUALIFIED, 'version': '4.5 synthetic fixture'},
             'profile': {'name': 'quality', 'render_scale': 1.0, 'width': 1280, 'height': 720},
             'debug_overrides': {'active': {}, 'declared': {}},
@@ -52,6 +52,7 @@ def artifact():
                          'preset_revision': 6, 'preset_identity': '0000000000000000',
                          'content_identity': '0', 'expected_frames': len(rows)},
             'avg': {}, 'avg_ms': {}, 'distribution': {}}
+    data['gl_renderer'] = dict(data['adapter'], software=False)
     for name in contract.METRICS:
         summary = perf.summarize([row[name] for row in rows], 'ms')
         data['distribution'][name] = {key: summary[key] for key in contract.STATS}
@@ -171,6 +172,7 @@ class RenderContractTests(unittest.TestCase):
     def test_diagnostics_binding_refusal_runs_through_v3_and_capture_validator(self):
         data = artifact()
         refused = refused_diagnostics_capture()
+        refused['gl_renderer'] = data['gl_renderer']
         templates = data['frame_samples']
         data.update(refused)
         data['frame_samples'] = [dict(copy.deepcopy(templates[index % len(templates)]),
@@ -241,7 +243,7 @@ class RenderContractTests(unittest.TestCase):
         mutations = [dict(world_epoch=0), dict(manifest_fingerprint='0'), dict(serving_serial=6),
                      dict(target_serial=0, serving_serial=0), dict(latest_target_ready=False),
                      dict(committed_generation=10), dict(serving_committed_generation=8),
-                     dict(source_error=10), dict(capture_error=10), dict(effective_mode='legacy'),
+                     dict(source_error=10), dict(capture_error=10), dict(effective_mode='legacy', refusal='ImmutableAuthorityUnavailable'),
                      dict(suppressed=True), dict(coverage_settled=False), dict(refusal='AdmissionFailed')]
         # Every measured position, rather than just the report frame, must be current.
         for index in range(4):
@@ -482,6 +484,30 @@ class RenderContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contract.validate(data, QUALIFIED, far_budget=True)
 
+    def test_far_budget_work_totals_match_capture_and_measured_renders(self):
+        data = budget_artifact()
+        block = data['far_budget']
+        contract.validate_far_budget(data)  # Earlier v1 artifacts have only per-render work.
+        block['work_scope'] = 'per_render_frame'
+        rows = block['frames']
+        block['work_totals'] = []
+        for tier in rows[0]['tiers']:
+            def totals(count):
+                return {key: value * count for key, value in tier['work'].items()}
+            block['work_totals'].append(dict(tier=tier['tier'], capture=totals(len(rows)),
+                                             measured=totals(len(rows) - 2)))
+        contract.validate_far_budget(data)
+        for mutation in (lambda b: b.pop('work_scope'), lambda b: b.pop('work_totals'),
+                         lambda b: b.update(work_scope='cumulative'),
+                         lambda b: b['work_totals'].pop(),
+                         lambda b: b['work_totals'][1]['capture'].update(dispatched=0),
+                         lambda b: b['work_totals'][1]['measured'].update(uploaded=len(rows)),
+                         lambda b: b['work_totals'][0]['capture'].update(rejected=False)):
+            broken = copy.deepcopy(data)
+            mutation(broken['far_budget'])
+            with self.assertRaisesRegex(ValueError, 'far budget work'):
+                contract.validate_far_budget(broken)
+
     def test_far_budget_fill_summaries_cannot_hide_incomplete_or_timeout(self):
         for key, value in [('completed_ms', 10), ('accepted_ms', 0), ('status', 'timeout'),
                            ('tier_completed_ms', [10] * 5), ('kind', 'refill')]:
@@ -511,8 +537,8 @@ class RenderContractTests(unittest.TestCase):
     def test_gallery_capture_omits_only_personal_metadata(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / 'src/luminumbra_client/ui/Rml_UIManager.cpp').read_text(encoding='utf-8')
-        gallery = source.split('void Rml_UIManager::PopulateGallery(', 1)[1].split(
-            'void Rml_UIManager::PopulateSettingsForm(', 1)[0]
+        gallery = source.split('void RmlUiManager::PopulateGallery(', 1)[1].split(
+            'void RmlUiManager::PopulateSettingsForm(', 1)[0]
         # Check the actual file-open boundary, including the closing brace of
         # its inactive-only block. A guard around parsing alone still reads
         # private metadata and is insufficient.
@@ -551,6 +577,34 @@ class RenderContractTests(unittest.TestCase):
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', file_interface)
         self.assertIn('if (stars >= 4)', gallery)
 
+    def test_far_cpu_and_submission_evidence_is_complete_and_consistent(self):
+        data = artifact()
+        fields = dict(cpu_far_session_ms=1.0, cpu_far_wait_ms=0.8,
+                      cpu_far_pump_ms=0.1, cpu_far_submit_ms=0.05,
+                      far_mdi_commands=2, far_mdi_indices=6)
+        for row in data['frame_samples']:
+            row.update(fields)
+        data['avg'].update(fields)
+        contract.validate(data, QUALIFIED)
+        for key in fields:
+            with self.subTest(key=key):
+                broken = copy.deepcopy(data)
+                broken['avg'][key] += 1
+                with self.assertRaises(ValueError):
+                    contract.validate(broken, QUALIFIED)
+                broken = copy.deepcopy(data)
+                del broken['frame_samples'][0][key]
+                with self.assertRaises(ValueError):
+                    contract.validate(broken, QUALIFIED)
+        for key, bad in [('cpu_far_wait_ms', 1.1), ('cpu_far_session_ms', -1.0),
+                         ('far_mdi_commands', 0), ('far_mdi_indices', 7)]:
+            broken = copy.deepcopy(data)
+            for row in broken['frame_samples']:
+                row[key] = bad
+            broken['avg'][key] = bad
+            with self.assertRaises(ValueError):
+                contract.validate(broken, QUALIFIED)
+
     def test_valid_capture(self):
         self.assertEqual(capture.validate(artifact(), args())['verdict'], 'PASS')
 
@@ -570,7 +624,7 @@ class RenderContractTests(unittest.TestCase):
         data['far_world'] = far_capture()['far_world']
         self.assertEqual(capture.validate(data, args(ladder_baseline=True))['verdict'], 'PASS')
         self.assertEqual(contract.validate(data, QUALIFIED, ladder_baseline=True)['verdict'], 'PASS')
-        for mutation in [dict(effective_mode='legacy'), dict(suppressed=True),
+        for mutation in [dict(effective_mode='legacy', refusal='ImmutableAuthorityUnavailable'), dict(suppressed=True),
                          dict(coverage_settled=False), dict(refusal='SpanRejected')]:
             refused = copy.deepcopy(data)
             refused['far_world']['frames'][-1].update(mutation)
@@ -581,8 +635,11 @@ class RenderContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Ladder baseline refused'):
                     contract.validate(refused, QUALIFIED, ladder_baseline=True)
                 self.assertEqual(capture.validate(refused, args())['verdict'], 'PASS')
-        with self.assertRaisesRegex(ValueError, 'requires far-world frame evidence'):
-            capture.validate(artifact(), args(ladder_baseline=True))
+        missing = artifact()
+        del missing['far_world']
+        for baseline in (False, True):
+            with self.assertRaisesRegex(ValueError, 'requires far-world frame evidence'):
+                capture.validate(missing, args(ladder_baseline=baseline))
 
     def test_outstanding_batches_refuse_baseline_with_zero_deferred_work(self):
         for field in ('generation_outstanding', 'meshing_outstanding'):
@@ -711,11 +768,76 @@ class RenderContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete timer'):
             contract.validate(data, QUALIFIED)
 
+    def test_unresolved_issued_pass_timers_fail_on_software_and_hardware(self):
+        # Issued passes must either resolve cleanly or be explicitly reported
+        # unavailable with a concrete reason; both hardware and software
+        # captures with unresolved issued pass timers fail validation.
+        unresolved_passes = ('final_blit', 'foliage_emit', 'particle', 'taau_resolve')
+        for software in (True, False):
+            data = artifact()
+            data['gl_renderer']['software'] = software
+            for row in data['frame_samples']:
+                for name in contract.GPU_STAGES:
+                    row['passes'][name] = {'issued': True, 'ms': 0.01}
+                row['gpu_pass_sum_ms'] += 0.08
+            for name in contract.GPU_STAGES:
+                data['avg_ms'][name] = 0.01
+            refresh_pass_statistics(data)
+            row = data['frame_samples'][0]
+            for name in unresolved_passes:
+                row['passes'][name] = {'issued': True, 'ms': None}
+            row['gpu_pass_sum_ms'] = None
+            row['gpu_timer_unavailable'] = {
+                name: 'unsupported_or_unresolved' for name in unresolved_passes
+            }
+            expected_diag = (
+                'frame 2 GPU timers: final_blit=unsupported_or_unresolved, '
+                'foliage_emit=unsupported_or_unresolved, '
+                'particle=unsupported_or_unresolved, '
+                'taau_resolve=unsupported_or_unresolved'
+            )
+            with self.subTest(software=software):
+                if not software:
+                    with self.assertRaisesRegex(ValueError, expected_diag):
+                        contract.validate(data, QUALIFIED)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+                        contract.validate(data, QUALIFIED)
+                    hardware_identity = dict(
+                        copy.deepcopy(data),
+                        gl_renderer=dict(data['gl_renderer'], software=False),
+                    )
+                    with self.assertRaisesRegex(ValueError, expected_diag):
+                        contract.validate(hardware_identity, QUALIFIED)
+                # Silently omitting an unresolved issued pass from gpu_timer_unavailable
+                # must also fail the contract explicitly.
+                silent = dict(
+                    copy.deepcopy(data),
+                    gl_renderer=dict(data['gl_renderer'], software=False),
+                )
+                silent['frame_samples'][0]['gpu_timer_unavailable'] = {}
+                with self.assertRaisesRegex(ValueError, 'GPU timer diagnostic'):
+                    contract.validate(silent, QUALIFIED)
+
+    def test_resolved_software_capture_keeps_whole_frame_bracketing(self):
+        data = artifact()
+        data['gl_renderer']['software'] = True
+        with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+            contract.validate(data, QUALIFIED)
+        data['gl_renderer']['software'] = False
+        self.assertEqual(contract.validate(data, QUALIFIED)['verdict'], 'PASS')
+        data['frame_samples'][0]['gpu_frame_ms'] = 0.5
+        with self.assertRaisesRegex(ValueError, 'whole-frame GPU'):
+            contract.validate(data, QUALIFIED)
+
     def test_adapter_mismatch_committed_fixture(self):
         data = json.loads((FIXTURES / 'adapter-mismatch.v3.json').read_text(encoding="utf-8"))
         with self.assertRaisesRegex(ValueError, 'adapter does not match'):
             contract.validate(data, QUALIFIED)
         data['adapter']['renderer'] = QUALIFIED
+        with self.assertRaisesRegex(ValueError, 'gl_renderer'):
+            contract.validate(data, QUALIFIED)
+        data['gl_renderer']['renderer'] = QUALIFIED
         self.assertEqual(contract.validate(data, QUALIFIED)['verdict'], 'PASS')
 
     def test_adapter_mismatch_cli_fails(self):
@@ -723,6 +845,17 @@ class RenderContractTests(unittest.TestCase):
                                                '--qualified-renderer', QUALIFIED), capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn('adapter does not match', json.loads(result.stdout)['reason'])
+
+    def test_renderer_is_required_even_with_an_identified_adapter(self):
+        for data in (self.report_capture(), artifact()):
+            options = args(position=[0, 0, 0], yaw=0, pitch=0, tod=0,
+                           qualified_renderer=QUALIFIED if 'adapter' in data else None)
+            data['gl_renderer']['software'] = True
+            with self.assertRaisesRegex(ValueError, 'software'):
+                capture.validate(data, options)
+            del data['gl_renderer']
+            with self.assertRaisesRegex(ValueError, 'missing gl_renderer'):
+                capture.validate(data, options)
 
     def test_adapter_identity_required(self):
         data = artifact()
@@ -818,12 +951,12 @@ class RenderContractTests(unittest.TestCase):
 
     def test_current_and_legacy_preset_revisions(self):
         text = (FIXTURES / 'surface-flight.traversal').read_text(encoding="utf-8")
-        for revision in (6, 7, 8):
-            parsed = contract.traversal_manifest(text.replace('preset_revision 8', f'preset_revision {revision}'))
+        for revision in (6, 7, 8, 9):
+            parsed = contract.traversal_manifest(text.replace('preset_revision 9', f'preset_revision {revision}'))
             self.assertEqual(parsed['preset_revision'], revision)
-        for revision in (5, 9):
+        for revision in (5, 10):
             with self.assertRaises(ValueError):
-                contract.traversal_manifest(text.replace('preset_revision 8', f'preset_revision {revision}'))
+                contract.traversal_manifest(text.replace('preset_revision 9', f'preset_revision {revision}'))
 
     def test_traversal_manifest_and_camera_oracle(self):
         manifest = contract.traversal_manifest((FIXTURES / 'surface-flight.traversal').read_bytes().decode('utf-8'))
@@ -855,7 +988,8 @@ class RenderContractTests(unittest.TestCase):
         cave = (FIXTURES / 'cave.traversal').read_bytes().decode('utf-8')
         ticks = [int(line.split()[1]) for line in cave.splitlines() if line.startswith('action ')]
         self.assertGreater(len(ticks), 1)
-        self.assertEqual(set(ticks), {0})
+        self.assertEqual(set(ticks[:-1]), {0})
+        self.assertEqual(ticks[-1], 120)
         contract.traversal_manifest(cave)
 
     def test_traversal_capture_and_refusals(self):
@@ -900,6 +1034,8 @@ class RenderContractTests(unittest.TestCase):
     def report_capture(self, position=None, yaw=0, pitch=0, view=None, inverse=None):
         position = [0, 0, 0] if position is None else position
         data = {'schema': 'luminumbra.render_benchmark.v2', 'width': 1280, 'height': 720,
+                'frames': 4, 'warmup_frames': 2, 'far_world': far_capture()['far_world'],
+                'gl_renderer': artifact()['gl_renderer'],
                 'camera': {'position': position, 'yaw': yaw, 'pitch': pitch, 'fov': 90},
                 'capture_context': {'time_of_day_at_report': 0, 'last_world_streaming_position': position},
                 'render_uniforms': {'matrix_layout': 'column_major', 'observation': 'report_time_shader_state'}}
@@ -1228,6 +1364,16 @@ class RenderContractTests(unittest.TestCase):
         self.assertTrue(all(isinstance(value, (int, float)) for value in result['max_absolute_errors'].values()))
 
 
+def checkpoint(manifest, warmup):
+    edit = manifest['actions'][-1]['tick']
+    tick = manifest['commit_and_bake']
+    return dict(edit=manifest['actions'][-1],
+                edit_tick=edit, edit_frame=warmup + edit - 1, tick=tick, frame=warmup + tick - 1,
+                committed=True, previous_generation=2, generation=3, snapshot_digest='fnv1a64:' + 'a' * 16,
+                tiers=[dict(tier=i, generation=3, tiles=2, bricks=5, digest='fnv1a64:' + str(i) * 16)
+                       for i in range(1, 6)])
+
+
 def workload_artifact(kind, script):
     """Synthetic state evidence; never a native timing or scene qualification."""
     manifest = contract.traversal_manifest(script.read_bytes().decode('utf-8'))
@@ -1235,6 +1381,7 @@ def workload_artifact(kind, script):
     count = manifest['expected_ticks']
     data['schema'] = contract.WORKLOAD_SCHEMA
     data['frames'] = count
+    data['far_world'] = far_capture(count)['far_world']
     original = data['frame_samples']
     data['frame_samples'] = [dict(copy.deepcopy(original[index % len(original)]), frame=index + 2,
                                   gpu_frame=index + 2) for index in range(count)]
@@ -1250,13 +1397,15 @@ def workload_artifact(kind, script):
     data['excluded_windows'][-1].update(first_frame=count + 2, last_frame=count + 2)
     observed = data['workload']
     observed.update({key: value for key, value in manifest.items()
-                     if key not in ('path', 'point_ticks', 'actions')})
+                     if key not in ('path', 'point_ticks', 'actions', 'commit_and_bake')})
     observed.update(expected_frames=count, actual_ticks=count, script=script.read_bytes().decode('utf-8'),
                     script_path=script.name, measured_duration_seconds=0.001,
                     camera_samples=[contract.camera_sample(manifest, tick) for tick in range(1, count + 1)],
                     actions=[dict(tick=a['tick'], name=a['name'], succeeded=True,
                                   modified_chunks=1 if a['name'] in ('dig', 'fill') else 0)
                              for a in manifest['actions']], observations=[], reload=None)
+    if 'commit_and_bake' in manifest:
+        observed['checkpoint'] = checkpoint(manifest, 2)
     state, paused = 'gameplay', False
     document = 'hud'
     for tick in range(1, count + 1):
@@ -1281,7 +1430,7 @@ def workload_artifact(kind, script):
             presentation_seconds=(2 + tick) / manifest['tick_rate'],
             ui_document=document if kind == 'menu_entry' else 'none',
             region=[math.floor(contract.float32(position[0]) / 512), math.floor(contract.float32(position[2]) / 512)],
-            transitions=transitions, far_requested='ladder', far_effective='ladder',
+            transitions=transitions, far_requested='ladder', far_effective='ladder', far_refusal='None',
             cave_requested=0, cave_effective=0, underground=kind == 'cave' and tick >= count // 2,
             camera_in_air=kind == 'cave',
             foliage_build_generation=tick, terrain_uploads=0, stream_queue_depth=0,
@@ -1294,7 +1443,7 @@ def workload_artifact(kind, script):
         observed['reload'] = dict(request_frame=request, first_settled_frame=request, elapsed_ms=1.0, settling_passes=1)
     data['settings'] = dict(gns_enabled=False,
         active_regions=dict(enabled=True, work_limit=0, hold_ticks=30, reduced_shift=1),
-        far_mode=dict(requested='ladder', effective='ladder', cave_requested=0, cave_effective=0),
+        far_mode=dict(requested='ladder', effective='ladder', refusal='None', cave_requested=0, cave_effective=0),
         graphics_preset='high', graphics_preset_status='named',
         effective_render=dict(render_scale=1.0, width=1280, height=720, vsync=False,
                               taau=True, ssao_quality=0, cloud_quality=2, fov=45.0,
@@ -1352,7 +1501,7 @@ class ScriptedWorkloadTests(unittest.TestCase):
                     tokens[1] = '1'
                 elif tokens[0] == 'expected_ticks':
                     tokens[1] = '30'
-                elif tokens[0] in ('point', 'action'):
+                elif tokens[0] in ('point', 'action', 'commit_and_bake'):
                     self.assertEqual(int(tokens[1]) % 60, 0)
                     tokens[1] = str(int(tokens[1]) // 60)
                 lines[index] = ' '.join(tokens)
@@ -1663,6 +1812,18 @@ class ScriptedWorkloadTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises((ValueError, KeyError, TypeError)):
                 capture.validate(data, args(traversal=script))
 
+    def test_far_mode_observations_match_frame_refusals(self):
+        script = FIXTURES / 'save-load.traversal'
+        data = workload_artifact('save_load', script)
+        row = data['workload']['observations'][0]
+        row.update(far_effective='legacy', cave_effective=None)
+        with self.assertRaisesRegex(ValueError, 'far mode observation'):
+            capture.validate(data, args(traversal=script))
+        row['far_refusal'] = 'ImmutableAuthorityUnavailable'
+        data['far_world']['frames'][0].update(effective_mode='legacy', refusal=row['far_refusal'])
+        update_far_summary(data)
+        capture.validate(data, args(traversal=script))
+
     def test_bad_settings_counts_and_window_statistics(self):
         mutations = [lambda d: d['settings'].update(gns_enabled=1),
                      lambda d: d['settings']['active_regions'].update(enabled=1),
@@ -1854,6 +2015,8 @@ class ScriptedWorkloadTests(unittest.TestCase):
         candidate = copy.deepcopy(reference)
         offset = 60
         candidate['warmup_frames'] += offset
+        for row in candidate['far_world']['frames']:
+            row['frame'] += offset
         for row in candidate['frame_samples']:
             row['frame'] += offset
             row['gpu_frame'] += offset
@@ -2086,6 +2249,46 @@ class ScriptedWorkloadTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)['verdict'], 'PASS')
         self.assertEqual(render_budget.evaluate(data)['workload_kind'], 'menu_entry')
+
+
+
+class PresetContractTests(unittest.TestCase):
+    def test_optional_v3_preset_fields_accept_old_and_bind_new(self):
+        data = artifact()
+        contract.validate(data, QUALIFIED)
+        for preset in ('low', 'medium', 'high', 'ultra'):
+            data['settings'].update(graphics_preset=preset, graphics_preset_status='named')
+            data['settings']['effective_render']['graphics'] = {'base_preset': preset, 'preset_revision': 4}
+            contract.validate(data, QUALIFIED)
+        for mutation in (lambda d: d['settings'].update(graphics_preset=''),
+                         lambda d: d['settings'].update(graphics_preset=1),
+                         lambda d: d['settings'].update(graphics_preset_status='detected'),
+                         lambda d: d['settings'].pop('graphics_preset_status'),
+                         lambda d: d['settings']['effective_render']['graphics'].update(base_preset='low'),
+                         lambda d: d['settings']['effective_render'].pop('graphics')):
+            changed = copy.deepcopy(data)
+            mutation(changed)
+            with self.assertRaisesRegex(ValueError, 'graphics_preset'):
+                contract.validate(changed, QUALIFIED)
+
+    def test_shared_v3_capture_block_records_preset_before_v4_identity(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / 'src/luminumbra_client/main_client.cpp').read_text(encoding='utf-8')
+        start = source.index('if (benchmark_v3) {\n                    benchmark_queries->drain();')
+        end = source.index('if (benchmark_v4) {', start)
+        shared = source[start:end]
+        for assignment in ('j["settings"]["graphics_preset"] =',
+                           'j["settings"]["graphics_preset_status"] = "named";',
+                           'j["settings"]["effective_render"]["graphics"] ='):
+            self.assertEqual(source.count(assignment), 1)
+            self.assertIn(assignment, shared)
+        self.assertIn('GraphicsPresetName(resolved_graphics.base_preset)', shared)
+        self.assertIn('Measurement::graphics_configuration(graphics_state.Settings(),', shared)
+        self.assertIn('const bool benchmark_v3 = benchmark_schema == "v3" || benchmark_v4;', source)
+        loader = (root / 'src/luminumbra_common/core/SystemConfig.cpp').read_text(encoding='utf-8')
+        self.assertIn('ParseUserSection(data, candidate);', loader)
+        self.assertIn('if (!ParseGraphicsSection(data, candidate, legacy, error))', loader)
+        self.assertIn('.needs_first_launch_detection = false,', loader)
 
 
 if __name__ == '__main__':

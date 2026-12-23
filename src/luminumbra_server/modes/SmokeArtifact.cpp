@@ -12,25 +12,34 @@ namespace fs = std::filesystem;
 namespace Luminumbra::Server {
 namespace {
 constexpr const char* kServerTickArtifactSchema = "luminumbra.server_tick.v1";
+constexpr const char* kRegionalCadencePassSchema = "luminumbra.regional_cadence_pass.v1";
+
+nlohmann::json SmokeSubHashes(const SmokeRunResult& run, bool summary) {
+    nlohmann::json sub{
+        {"terrain", run.sub_hashes.terrain},
+        {"mesh", run.sub_hashes.mesh},
+        {"water", run.sub_hashes.water},
+        {"entities", run.sub_hashes.entities},
+        {"wind", run.sub_hashes.wind},
+        {"weather", run.sub_hashes.weather},
+        {"aether", run.sub_hashes.aether},
+        {"aether_state", run.sub_hashes.aether_state},
+        {"scents", run.scent_hash},
+        {"ecology", run.ecology_hash},
+    };
+    // The legacy summary omitted plants, while individual runs always carried it.
+    if (!summary || run.regional)
+        sub["plants"] = run.plant_hash;
+    if (run.regional)
+        run.regional->AppendTo(sub);
+    return sub;
+}
 
 nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
-    return nlohmann::json{
+    nlohmann::json result{
         {"ok", run.ok},
         {"world_hash", run.world_hash},
-        {"sub_hashes",
-         {
-             {"terrain", run.sub_hashes.terrain},
-             {"mesh", run.sub_hashes.mesh},
-             {"water", run.sub_hashes.water},
-             {"entities", run.sub_hashes.entities},
-             {"wind", run.sub_hashes.wind},
-             {"weather", run.sub_hashes.weather},
-             {"aether", run.sub_hashes.aether},
-             {"aether_state", run.sub_hashes.aether_state},
-             {"scents", run.scent_hash},
-             {"ecology", run.ecology_hash},
-             {"plants", run.plant_hash},
-         }},
+        {"sub_hashes", SmokeSubHashes(run, false)},
         {"entity_count_start", run.creature_count_start},
         {"entity_count_end", run.creature_count_end},
         {"world_id", run.world_id},
@@ -49,6 +58,43 @@ nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
              {"saved", run.shutdown_save.saved},
          }},
     };
+    const auto& timing = run.ticks.timing;
+    if (timing.ticks != 0) {
+        // Per completed tick. The terminal checkpoint is amortized separately
+        // because wall_seconds ends before capture. Retries fall under other.
+        const auto ticks = static_cast<double>(timing.ticks);
+        result["tick_subsystem_ms"] = {
+            {"physics", timing.physics_ms / ticks},
+            {"simulation", timing.simulation_ms / ticks},
+            {"body_step", timing.body_step_ms / ticks},
+            {"terrain", timing.terrain_ms / ticks},
+            {"water", timing.water_ms / ticks},
+            {"activation", timing.activation_ms / ticks},
+            {"replication", timing.replication_ms / ticks},
+            {"autosave", timing.autosave_ms / ticks},
+            {"other", timing.OtherMs(run.ticks.wall_seconds * 1000.0) / ticks},
+            {"replay_checkpoint", timing.replay_checkpoint_ms / ticks},
+        };
+    }
+    if (run.region_ledger) {
+        const auto& ledger = *run.region_ledger;
+        result["region_ledger"] = {{"tick", ledger.tick},
+                                   {"active", ledger.active},
+                                   {"reduced", ledger.reduced},
+                                   {"frozen", ledger.frozen},
+                                   {"due", ledger.due},
+                                   {"transitions", ledger.transitions},
+                                   {"work", ledger.work},
+                                   {"work_limit", ledger.work_limit},
+                                   {"rejected_anchors", ledger.rejected_anchors},
+                                   {"rejected_work", ledger.rejected_work},
+                                   {"rejected_capacity", ledger.rejected_capacity},
+                                   {"ambient_pages", ledger.ambient_pages},
+                                   {"storms", ledger.storms},
+                                   {"soil_pages", ledger.soil_pages},
+                                   {"irrigation_pages", ledger.irrigation_pages}};
+    }
+    return result;
 }
 
 } // namespace
@@ -56,6 +102,12 @@ nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
 int WriteSmokeArtifact(const ServerCliOptions& options,
                        const SmokeRunResult& first,
                        const SmokeRunResult& replay) {
+    // A single regional pass has its own writer; the paired verdict must never be derived from it.
+    if (options.regional_cadence_pass != 0) {
+        LUMINUMBRA_CORE_ERROR("Smoke artifact refused: --regional-cadence-pass writes a pass "
+                              "artifact, not a paired smoke");
+        return 1;
+    }
     // per-system sub-hashes must also match between run and replay; a
     // mismatch in any one localizes the divergence to that subsystem.
     // The MESH sub-hash is RENDER-only and intentionally NON-DETERMINISTIC: parallel chunk
@@ -64,16 +116,16 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
     // WorldPersistenceRoundtrip kRenderMeshHashExcludedFields), so it is reported for
     // localization but NOT required to match run==replay. Every SIM-truth sub-hash below
     // (terrain/water/entities/wind/weather/aether/scents/ecology/plants) must still match.
-    const bool sub_hashes_match = first.sub_hashes.terrain == replay.sub_hashes.terrain &&
-                                  first.sub_hashes.water == replay.sub_hashes.water &&
-                                  first.sub_hashes.entities == replay.sub_hashes.entities &&
-                                  first.sub_hashes.wind == replay.sub_hashes.wind &&
-                                  first.sub_hashes.weather == replay.sub_hashes.weather &&
-                                  first.sub_hashes.aether == replay.sub_hashes.aether &&
-                                  first.sub_hashes.aether_state == replay.sub_hashes.aether_state &&
-                                  first.scent_hash == replay.scent_hash &&
-                                  first.ecology_hash == replay.ecology_hash &&
-                                  first.plant_hash == replay.plant_hash;
+    const bool sub_hashes_match =
+        first.sub_hashes.terrain == replay.sub_hashes.terrain &&
+        first.sub_hashes.water == replay.sub_hashes.water &&
+        first.sub_hashes.entities == replay.sub_hashes.entities &&
+        first.sub_hashes.wind == replay.sub_hashes.wind &&
+        first.sub_hashes.weather == replay.sub_hashes.weather &&
+        first.sub_hashes.aether == replay.sub_hashes.aether &&
+        first.sub_hashes.aether_state == replay.sub_hashes.aether_state &&
+        first.scent_hash == replay.scent_hash && first.ecology_hash == replay.ecology_hash &&
+        first.plant_hash == replay.plant_hash && first.regional == replay.regional;
 
     const bool deterministic = first.ok && replay.ok && first.world_hash == replay.world_hash &&
                                sub_hashes_match &&
@@ -116,13 +168,17 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         !options.sim_budget || first.sim_budget.WorkMatches(replay.sim_budget);
     if (!sim_budget_match)
         LUMINUMBRA_CORE_ERROR("Simulation budget work trace does not match replay");
-    // Budget profile violations fail the smoke. Unevaluated profile entries do not. The verdict
-    // is recomputed identically by AppendSimBudgetEnforcement when the artifact is written.
-    const bool sim_budget_profile_ok =
-        !options.sim_budget_profile ||
-        EvaluateSimBudgetProfile(*options.sim_budget_profile, first.sim_budget).no_violation;
-    if (!sim_budget_profile_ok)
-        LUMINUMBRA_CORE_ERROR("Simulation budget profile violated (see sim_budget.enforcement)");
+    // WorkMatches also compares the sampled residency peaks and final values.
+    bool sim_budget_profile_ok = true;
+    if (options.sim_budget_profile) {
+        const auto verdict =
+            EvaluateSimBudgetProfile(*options.sim_budget_profile, first.sim_budget);
+        sim_budget_profile_ok = first.sim_budget.Enabled() && replay.sim_budget.Enabled() &&
+                                verdict.no_violation && verdict.coverage_complete;
+        if (!sim_budget_profile_ok)
+            LUMINUMBRA_CORE_ERROR(
+                "Simulation budget exceeded or incomplete (see sim_budget.enforcement)");
+    }
     const bool passed = sim_budget_match && deterministic && sim_budget_profile_ok &&
                         first.ticks.ticks_executed == options.ticks &&
                         replay.ticks.ticks_executed == options.ticks && first.chunks_streamed > 0 &&
@@ -140,32 +196,8 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         {"runs", nlohmann::json::array({SmokeRunJson(first), SmokeRunJson(replay)})},
         {"world_hash", first.world_hash},
         {"world_hash_replay", replay.world_hash},
-        {"sub_hashes",
-         {
-             {"terrain", first.sub_hashes.terrain},
-             {"mesh", first.sub_hashes.mesh},
-             {"water", first.sub_hashes.water},
-             {"entities", first.sub_hashes.entities},
-             {"wind", first.sub_hashes.wind},
-             {"weather", first.sub_hashes.weather},
-             {"aether", first.sub_hashes.aether},
-             {"aether_state", first.sub_hashes.aether_state},
-             {"scents", first.scent_hash},
-             {"ecology", first.ecology_hash},
-         }},
-        {"sub_hashes_replay",
-         {
-             {"terrain", replay.sub_hashes.terrain},
-             {"mesh", replay.sub_hashes.mesh},
-             {"water", replay.sub_hashes.water},
-             {"entities", replay.sub_hashes.entities},
-             {"wind", replay.sub_hashes.wind},
-             {"weather", replay.sub_hashes.weather},
-             {"aether", replay.sub_hashes.aether},
-             {"aether_state", replay.sub_hashes.aether_state},
-             {"scents", replay.scent_hash},
-             {"ecology", replay.ecology_hash},
-         }},
+        {"sub_hashes", SmokeSubHashes(first, true)},
+        {"sub_hashes_replay", SmokeSubHashes(replay, true)},
         {"sub_hashes_match", sub_hashes_match},
         {"entity_count_start", first.creature_count_start},
         {"entity_count_end", first.creature_count_end},
@@ -175,6 +207,10 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         {"passed", passed},
     };
 
+    if (first.ticks.timing.ticks != 0) {
+        LUMINUMBRA_CORE_INFO("Server mean ms/tick (terminal checkpoint amortized separately) {}",
+                             artifact.at("runs").at(0).at("tick_subsystem_ms").dump());
+    }
     // main-thread streaming-wait latency (the cost the activation queue activation queue
     // targets). Wall-clock observability — never feeds world_hash.
     artifact["main_wait_ms"] = {
@@ -342,6 +378,65 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         "Headless server smoke passed: world_hash == world_hash_replay ({}), {} ticks per run",
         first.world_hash,
         options.ticks);
+    return 0;
+}
+
+bool BuildRegionalCadencePassArtifact(const ServerCliOptions& options,
+                                      const SmokeRunResult& run,
+                                      nlohmann::json& artifact) {
+    artifact = nlohmann::json();
+    const std::string refusal = options.RegionalCadencePassRefusal();
+    if (options.regional_cadence_pass == 0 || !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("Regional cadence pass refused: {}",
+                              refusal.empty() ? "no pass selected" : refusal);
+        return false;
+    }
+    if (!run.ok || run.ticks.ticks_executed != options.ticks || !run.ticks.regional_cadence ||
+        !run.sim_budget.Enabled()) {
+        LUMINUMBRA_CORE_ERROR("Regional cadence pass refused: the pass did not complete with "
+                              "regional diagnostics and sim budget traces");
+        return false;
+    }
+    nlohmann::json out{
+        {"schema", kRegionalCadencePassSchema},
+        {"generated_by", "luminumbra_server_app --regional-cadence-pass"},
+        {"pass", options.regional_cadence_pass},
+        {"descriptor",
+         {
+             {"preset", options.preset},
+             {"seed", options.seed},
+             {"tick_rate_hz", 30.0},
+             {"ticks_requested", options.ticks},
+             {"surface_radius", options.surface_radius},
+             {"collision_radius", options.collision_radius},
+             {"autosave_ticks", options.autosave_ticks},
+             {"regional_cadence_anchors", options.regional_cadence_workload.anchors},
+         }},
+        {"gates", run.effective_simulation},
+        {"run", SmokeRunJson(run)},
+    };
+    Luminumbra::Server::AppendRegionalCadencePassArtifact(out, *run.ticks.regional_cadence);
+    Luminumbra::Server::AppendSimBudgetPassArtifact(out, run.sim_budget);
+    artifact = std::move(out);
+    return true;
+}
+
+int WriteRegionalCadencePassArtifact(const ServerCliOptions& options, const SmokeRunResult& run) {
+    nlohmann::json artifact;
+    if (!BuildRegionalCadencePassArtifact(options, run, artifact))
+        return 1;
+    const fs::path artifact_path(options.artifact_path);
+    std::error_code ec;
+    if (artifact_path.has_parent_path()) {
+        fs::create_directories(artifact_path.parent_path(), ec);
+    }
+    std::ofstream out(artifact_path);
+    if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
+        return 1;
+    }
+    LUMINUMBRA_CORE_INFO("Regional cadence pass {} artifact written: {}",
+                         options.regional_cadence_pass,
+                         options.artifact_path);
     return 0;
 }
 

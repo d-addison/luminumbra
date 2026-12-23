@@ -20,6 +20,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_release_gates as gate
 from test_native_smoke import smoke_record
@@ -115,7 +118,9 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
              "sky_band_luma": None, "horizon_row_step_excess": None,
              "horizon_bright_band_excess": None, "horizon_band_unsupported": False,
              "horizon_band_unjudged": False,
-             "horizon_glow": None,
+             "horizon_glow": {
+                 "judged": True, "excess_rgb": [0.0, 0.0, 0.0], "excess_luma": 0.0,
+                 "chroma_ratio": 0.0, "peak_column_fraction": 0.0},
              "water_mesh_horizon": None, "frame_health": "healthy",
              "frame_health_flags": {"anomalous": False, "likely_black_frame": False,
                                     "likely_unlit": False, "likely_blown": False,
@@ -161,6 +166,11 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
             "weather_eligible": True, "weather_ineligible_reason": None,
             "weather_plus2": dict(weather), "weather_minus5": dict(weather)}])
     report["checks"][1].update(sky_band_min_luma=None, ground_band_min_luma=None)
+    # A passing night capture has measured horizon input, even when no excess exists.
+    report["checks"].append({
+        "id": "predawn_glow", "measured": 0.0, "limit": 2.0, "status": "pass",
+        "detail": "within limit", "achromatic_frames": 0, "max_chroma_ratio": 0.0,
+        "first_flagged_frame": None})
     return report
 
 
@@ -616,9 +626,15 @@ class RecordTests(unittest.TestCase):
         path = ROOT / "docs/release-gates/v0.3.2.json"
         value = gate.parse_json(path.read_bytes(), gate.RECORD_LIMIT)
         self.assertEqual(tuple(item["id"] for item in value["gates"]), gate.GATE_IDS)
-        # The record names the engine version in VERSION.
+        # The record names the engine version in VERSION until the release ships. After that
+        # VERSION moves on to the next -dev and the record stays behind as the qualified record.
         version = gate.parse_release_version((ROOT / "VERSION").read_text(encoding="utf-8").strip(), "file")
-        self.assertEqual(version.core, value["version"])
+        def numeric(core):
+            return tuple(int(part) for part in core.split("."))
+        if version.core != value["version"]:
+            self.assertGreater(numeric(version.core), numeric(value["version"]))
+            self.assertIsNotNone(value["qualified_commit"],
+                                 "VERSION moved past a release whose record is still a template")
         if value["qualified_commit"] is None:
             # A pending template can never publish.
             gate.validate_record_template(value, "0.3.2")
@@ -661,7 +677,7 @@ class RecordTests(unittest.TestCase):
     def test_passing_native_verdicts_are_accepted(self):
         self.assertEqual(self.check_verdicts({"a.json": verdict(), "b.json": verdict(),
                                               "notes.txt": "ignored"}), ["a.json", "b.json"])
-        survey = dict(verdict(), mode="survey", checks=verdict()["checks"][3:])
+        survey = dict(verdict(), mode="survey", checks=verdict()["checks"][3:6])
         self.assertEqual(self.check_verdicts({"survey.json": survey}), ["survey.json"])
         # A build of the qualified commit is accepted when the tag commit adds only the record.
         other = "89abcdef" * 5
@@ -900,14 +916,14 @@ class RecordTests(unittest.TestCase):
         self.refuse(report, "bright_specks")
         # Live precipitation particles also make specks unmeasurable (rain drains first).
         draining = verdict()
-        draining.update(mode="survey", checks=draining["checks"][3:])
+        draining.update(mode="survey", checks=draining["checks"][3:6])
         draining["frame_records"][0]["bright_specks"]["precipitation_particles"] = 3
         self.refuse(draining, "evaluated")
         draining["frame_records"][0]["bright_specks"]["evaluated"] = False
         self.validate(draining)
         for field in ("weather_intensity", "rain_intensity", "storm_intensity"):
             wet = verdict()
-            wet.update(mode="survey", checks=wet["checks"][3:])
+            wet.update(mode="survey", checks=wet["checks"][3:6])
             wet["frame_records"][0][field] = .1
             self.refuse(wet, "evaluated")
             wet["frame_records"][0]["bright_specks"]["evaluated"] = False
@@ -979,7 +995,7 @@ class RecordTests(unittest.TestCase):
 
     def test_frame_count_cap_with_matching_record_count(self):
         report = verdict()
-        report.update(mode="survey", checks=report["checks"][3:], frames=10000)
+        report.update(mode="survey", checks=report["checks"][3:6], frames=10000)
         report["frame_records"] = [copy.deepcopy(report["frame_records"][0]) for _ in range(10000)]
         self.validate(report)
         report["frames"] = 10001
@@ -991,7 +1007,7 @@ class RecordTests(unittest.TestCase):
             report = verdict()
             report["frame_records"][1]["simulation_tick"] = tick
             self.refuse(report, "simulation_tick")
-            report.update(mode="survey", checks=report["checks"][3:])
+            report.update(mode="survey", checks=report["checks"][3:6])
             self.validate(report)
         report["frame_records"][0]["simulation_tick"] = (1 << 64) - 1
         self.validate(report)
@@ -1087,7 +1103,7 @@ class RecordTests(unittest.TestCase):
             report["checks"].append(dict(report["checks"][-1], id=name))
             self.refuse(report, name)
         report = verdict()
-        report["checks"].pop()
+        report["checks"] = [check for check in report["checks"] if check["id"] != "bright_specks"]
         self.refuse(report, "missing required checks")
         report = verdict()
         report["mode"] = "survey"
@@ -1141,7 +1157,7 @@ class RecordTests(unittest.TestCase):
             root_reads = 0
             def replaced_root(path, **kwargs):
                 nonlocal root_reads
-                if Path(path) == root:
+                if same_path(path, root):
                     root_reads += 1
                     if root_reads > 1:
                         return other_directory
@@ -1521,6 +1537,13 @@ class RecordTests(unittest.TestCase):
         report["frame_records"][-1]["cloud_coverage"] = .6
         self.assert_frame_mismatch(report, 0)
 
+    def test_original_underexposed_moon_matches_native_verdict(self):
+        fixture = json.loads((ROOT / "test/rendering/fixtures/underexposed_moon.json")
+                             .read_text(encoding="utf-8"))
+        moon = gate.recompute_moon_night(fixture["frame_records"])
+        self.assertEqual(moon["status"], "fail")
+        self.assertEqual(moon, fixture["expected"])
+
     def test_moon_night_qualifiers_minimum_and_boundaries(self):
         frame = verdict()["frame_records"][2]
         for field, value, qualifies in (
@@ -1734,7 +1757,7 @@ class RecordTests(unittest.TestCase):
                 report = verdict()
                 report["mode"] = mode
                 if mode == "survey":
-                    report["checks"] = report["checks"][3:]
+                    report["checks"] = report["checks"][3:6]
                 report["checks"] = [c for c in report["checks"] if c["id"] != name]
                 with self.subTest(mode=mode, missing=name):
                     self.refuse(report, f"missing required checks: {name}")
@@ -1966,6 +1989,8 @@ class RecordTests(unittest.TestCase):
     def band_report() -> dict:
         report = verdict()
         frames = report["frame_records"]
+        for frame in frames:
+            frame["horizon_glow"] = None
         for frame, sky, ground in zip(frames, (100.0, 30.0, 20.0, 10.0), (90.0, 60.0, 50.0, 40.0)):
             frame.update(sky_band_luma=sky, ground_band_luma=ground)
         glow = lambda luma, chroma, judged=True: {
@@ -2036,7 +2061,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(sorted(gate.recompute_band_checks(self.band_report()["frame_records"])),
                          ["night_horizon_bright_band", "night_horizon_row_step", "predawn_glow",
                           "water_above_horizon", "water_near_vertical"])
-        self.assertEqual(gate.recompute_band_checks(verdict()["frame_records"]), {})
+        self.assertEqual(set(gate.recompute_band_checks(verdict()["frame_records"])), {"predawn_glow"})
 
     def test_band_checks_follow_the_frame_inputs_exactly(self):
         report = self.band_report()
@@ -2051,23 +2076,28 @@ class RecordTests(unittest.TestCase):
                              ("horizon_row_step_excess", {"night_horizon_row_step",
                                                           "night_horizon_bright_band"}),
                              ("water_mesh_horizon", {"water_above_horizon", "water_near_vertical"})):
-            plain = verdict()
+            plain = self.band_report()
+            copied = (field, "horizon_bright_band_excess") if field == "horizon_row_step_excess" else (field,)
+            for frame in plain["frame_records"]:
+                for key in copied:
+                    frame[key] = None
+            derive_checks(plain)
+            initial_ids = {check["id"] for check in plain["checks"]}
             for name in names:
                 forged = copy.deepcopy(plain)
                 forged["checks"].insert(3, dict(self.by_id(report, name)))
                 self.refuse(forged, "no input in the frame records|band checks")
-            copied = (field, "horizon_bright_band_excess") if field == "horizon_row_step_excess" else (field,)
             for frame, source in zip(plain["frame_records"], report["frame_records"]):
                 for key in copied:
                     frame[key] = copy.deepcopy(source[key])
             derive_checks(plain)
-            self.assertEqual({check["id"] for check in plain["checks"]}
-                             - gate.VERDICT_REQUIRED_CHECK_IDS["timelapse"], names)
+            self.assertEqual({check["id"] for check in plain["checks"]} - initial_ids, names)
             self.validate(plain)
         survey = dict(report, mode="survey", checks=report["checks"][-3:])
         self.validate(dict(survey, frame_records=[
             dict(f, horizon_glow=None, horizon_row_step_excess=None,
-                 horizon_bright_band_excess=None, water_mesh_horizon=None)
+                 horizon_bright_band_excess=None, water_mesh_horizon=None,
+                 horizon_band_unjudged=f["sun_elevation_degrees"] < -18.0)
             for f in report["frame_records"]]))
         survey["checks"] = report["checks"][3:]
         self.refuse(survey, "unknown check id")
@@ -2285,6 +2315,7 @@ class RecordTests(unittest.TestCase):
     def parity_records(scenario: dict) -> list:
         """Frame records for one shared fixture case, on the full engine record template."""
         template = verdict()["frame_records"][0]
+        template["horizon_glow"] = None
         return [dict(copy.deepcopy(template), simulation_tick=tick, **copy.deepcopy(frame))
                 for tick, frame in enumerate(scenario["frames"], 1)]
 
@@ -2307,7 +2338,14 @@ class RecordTests(unittest.TestCase):
         for scenario in fixture["cases"]:
             with self.subTest(case=scenario["name"]):
                 records = self.parity_records(scenario)
-                gate.validate_frame_records(records, "timelapse", "capture.json")
+                if scenario["name"] in ("supported_without_band_input",
+                                        "mixed_unsampled_supported_night_beside_unsupported_daylight"):
+                    # Aggregation fixtures can describe inconsistent producer records;
+                    # they still pin recomputation, but cannot qualify a release.
+                    with self.assertRaisesRegex(gate.GateError, "night frame.*horizon_band_unjudged"):
+                        gate.validate_frame_records(records, "timelapse", "capture.json")
+                else:
+                    gate.validate_frame_records(records, "timelapse", "capture.json")
                 reference = verdict()
                 reference["frame_records"] = records
                 derive_checks(reference)
@@ -2332,7 +2370,7 @@ class RecordTests(unittest.TestCase):
             for frame in report["frame_records"]:
                 frame.update(horizon_glow=None, horizon_row_step_excess=None,
                              horizon_bright_band_excess=None)
-            report["frame_records"][2][flag] = True
+                frame[flag] = frame["sun_elevation_degrees"] < -18.0
             derive_checks(report)
             for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
                 check = self.by_id(report, name)
@@ -2348,12 +2386,13 @@ class RecordTests(unittest.TestCase):
             for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
                 self.by_id(claimed, name)["status"] = "pass"
             self.refuse(claimed, "predawn_glow status does not match the frame records")
-            # Without the flag the same records owe no band check at all.
-            report["frame_records"][2][flag] = False
+            # Removing both night coverage flags must refuse the inconsistent frames.
+            for frame in report["frame_records"]:
+                frame[flag] = False
             derive_checks(report)
             self.assertFalse({"predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"}
                              & {c["id"] for c in report["checks"]})
-            self.validate(report)
+            self.refuse(report, "night frame.*horizon_band_unjudged")
 
     def test_unaudited_night_frame_keeps_a_clean_band_from_passing(self):
         report = self.band_report()
@@ -2420,6 +2459,33 @@ class RecordTests(unittest.TestCase):
         report = verdict()
         report["frame_records"][0].update(horizon_band_unsupported=True, horizon_band_unjudged=True)
         self.refuse(report, "horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
+
+    def test_all_null_night_horizon_requires_a_coverage_flag(self):
+        template = verdict()["frame_records"][0]
+        template.update(horizon_glow=None, horizon_row_step_excess=None,
+                        horizon_bright_band_excess=None)
+        for mode in ("timelapse", "survey"):
+            for elevation in (-90.0, -18.001):
+                for water in (None, self.band_report()["frame_records"][0]["water_mesh_horizon"]):
+                    frame = dict(copy.deepcopy(template), sun_elevation_degrees=elevation,
+                                 water_mesh_horizon=water)
+                    with self.subTest(mode=mode, elevation=elevation, water=water), \
+                            self.assertRaisesRegex(gate.GateError, "night frame.*horizon_band_unjudged"):
+                        gate.validate_frame_records([frame], mode, "capture.json")
+            for elevation in (-18.0, 0.0, 90.0):
+                frame = dict(copy.deepcopy(template), sun_elevation_degrees=elevation)
+                self.assertEqual(gate.validate_frame_records([frame], mode, "capture.json"), 0)
+            for fields in ({"horizon_band_unjudged": True}, {"horizon_band_unsupported": True},
+                           {"horizon_glow": self.band_report()["frame_records"][2]["horizon_glow"]},
+                           {"horizon_row_step_excess": 0.0}, {"horizon_bright_band_excess": 0.0}):
+                frame = dict(copy.deepcopy(template), sun_elevation_degrees=-19.0, **fields)
+                self.assertEqual(gate.validate_frame_records([frame], mode, "capture.json"), 0)
+        report = verdict()
+        for frame in report["frame_records"]:
+            frame.update(horizon_glow=None, horizon_row_step_excess=None,
+                         horizon_bright_band_excess=None)
+        report["checks"] = [check for check in report["checks"] if check["id"] != "predawn_glow"]
+        self.refuse(report, "night frame.*horizon_band_unjudged")
 
     def test_v1_records_predating_coverage_flags_require_recapture(self):
         for missing in (("horizon_band_unjudged",),
@@ -3402,7 +3468,8 @@ class _GitFixture:
                            GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
         fixture.trees = {}
         fixture.git("init", "-q", "--template=")
-        fixture.base_files = {"shipping.txt": ("100644", b"qualified content\n")}
+        fixture.base_files = {"shipping.txt": ("100644", b"qualified content\n"),
+                              f"docs/release-notes-v{VERSION}.md": ("100644", b"Release notes\n")}
         fixture.base = fixture.commit(fixture.base_files)
         fixture.tag = fixture.candidate(record(fixture.base))
         fixture.promote(fixture.tag)
@@ -3635,6 +3702,24 @@ class SmokeRecordTests(unittest.TestCase):
 
 
 class GitTests(_GitFixture, unittest.TestCase):
+    def test_notes_at_candidate_must_be_regular_bounded_utf8_for_rc_and_final(self):
+        for version in (VERSION, VERSION + "-rc.1"):
+            path = f"docs/release-notes-v{version}.md"
+            for entry in (None, ("120000", b"shipping.txt"), ("100644", b"x" * 125001),
+                          ("100644", b"\xff"), ("100644", b" \n"), ("100644", b"Ready\n")):
+                with self.subTest(version=version, entry=None if entry is None else (entry[0], len(entry[1]))):
+                    files = dict(self.base_files)
+                    files.pop(path, None)
+                    if entry is not None:
+                        files[path] = entry
+                    commit = self.commit(files)
+                    if entry == ("100644", b"Ready\n"):
+                        gate.validate_committed_notes(self.root, version, commit)
+                    else:
+                        with self.assertRaisesRegex(gate.GateError, re.escape(path)):
+                            gate.validate_committed_notes(self.root, version, commit)
+
+
     def test_version_verdicts_may_be_committed_alongside_gate_record(self):
         directory = f"docs/release-gates/verdicts/v{VERSION}"
         files = dict(self.base_files, **{
@@ -3751,6 +3836,8 @@ class GitTests(_GitFixture, unittest.TestCase):
                 with self.assertRaises(gate.GateError):
                     gate.main_first_parent_history(self.root)
 
+
+class GitHistoryTests(_GitFixture, unittest.TestCase):
     def test_absent_record_even_with_worktree_file_refuses(self):
         self.promote(self.base)
         path = self.root / RECORD_PATH
@@ -3902,6 +3989,61 @@ class GitTests(_GitFixture, unittest.TestCase):
 
 
 class CliTests(_GitFixture, unittest.TestCase):
+    def test_waiting_exit_code_only_after_all_other_gates_pass(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux", "Windows")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID,
+                "--version", VERSION, "--tag-commit", self.tag,
+                "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path), "--waiting-exit-code", "3"]
+        pending = run(head_sha=self.tag, status="in_progress", conclusion=None)
+        success = run(2, "Windows", head_sha=self.tag)
+        for runs, statuses, expected in (
+                ([pending, success], [], 3),
+                ([], [], 3),
+                ([dict(pending, status="queued"), success], [], 3),
+                ([run(head_sha=self.tag), success], [status(state="pending")], 3),
+                ([pending, dict(success, conclusion="failure")], [], 1),
+                ([dict(success, conclusion="failure"), pending], [], 1),
+                ([pending, success], [status(state="error")], 1),
+                ([dict(pending, status="unknown"), success], [], 1),
+                ([run(head_sha=self.tag), success], [], 0)):
+            with self.subTest(runs=runs, statuses=statuses):
+                self.statuses_path.write_bytes(rule_stream(statuses))
+                result = self.invoke_gate(args, input=rule_stream(*pages(*runs)))
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 3:
+                    self.assertIn(f"waiting for CI on {self.tag}".encode(), result.stderr)
+                else:
+                    self.assertNotIn(b"waiting for CI", result.stderr)
+        (self.verdicts_path / "smoke.json").unlink()
+        result = self.invoke_gate(args, input=rule_stream(*pages(pending, success)))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"waiting for CI", result.stderr)
+
+    def test_missing_committed_release_notes_blocks_cut_preflight(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID,
+                "--version", VERSION, "--tag-commit", self.tag,
+                "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path)]
+        original = gate.git
+        notes = f"docs/release-notes-v{VERSION}.md"
+        # An untracked checkout copy must not substitute for a committed file.
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / notes).write_text("Uncommitted notes", encoding="utf-8")
+        def missing_notes(root, *arguments):
+            if arguments[0] == "ls-tree" and arguments[-1] == notes:
+                return b""
+            return original(root, *arguments)
+        with mock.patch.object(gate, "git", side_effect=missing_notes):
+            result = self.invoke_gate(args, input=rule_stream(*pages(run(head_sha=self.tag))))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(notes.encode(), result.stderr)
+
     def test_cli_success_and_refusals_are_read_only(self):
         rules_path, checks_path = self.root / "rules.json", self.root / "checks.json"
         rules_path.write_bytes(rule_stream(rules("Linux")))
@@ -3970,6 +4112,7 @@ class CliTests(_GitFixture, unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"survey.json", result.stderr)
 
+class CliRepositoryTests(_GitFixture, unittest.TestCase):
     def test_cli_requires_repository_and_refuses_foreign_links(self):
         rules_path = self.root / "rules.json"
         first = [{"ruleset_id": index, "type": "required_signatures"} for index in range(1, 101)]
@@ -4304,7 +4447,10 @@ class WiringTests(unittest.TestCase):
         expected = {
             "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests",
             "ReleaseGatesGitContract": "GitTests",
-            "ReleaseGatesCliContract": "CliTests ProvenanceTests",
+            "ReleaseGatesGitHistoryContract": "GitHistoryTests",
+            "ReleaseGatesCliContract": "CliTests",
+            "ReleaseGatesCliRepositoryContract": "CliRepositoryTests",
+            "ReleaseGatesProvenanceContract": "ProvenanceTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
         }
         self.assertEqual(len(registrations), len(expected))
@@ -4396,7 +4542,7 @@ class WiringTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         commands = [shlex.split(line.strip()) for line in workflow.splitlines()
                     if "gh release create " in line]
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 1)
         for command in commands:
             with self.subTest(command=command):
                 self.assertEqual(command[:3], ["gh", "release", "create"])
@@ -4404,13 +4550,15 @@ class WiringTests(unittest.TestCase):
                 self.assertIn("--verify-tag", command)
                 self.assertNotIn("--draft=false", command)
         self.assertIn("--notes-file", commands[0])
-        self.assertIn("--generate-notes", commands[1])
+        self.assertNotIn("--generate-notes", commands[0])
+        self.assertLess(workflow.index('release_notes.py "$notes"'), workflow.index("gh release create "))
         self.assertNotRegex(workflow, r"--draft(?:=|\s+)false\b")
         self.assertNotRegex(workflow, r"--latest\b")
         self.assertNotRegex(workflow, r"gh\s+release\s+edit\b")
-        self.assertNotRegex(workflow, r"gh\s+api[^\n]*(?:/releases|draft.*false)")
+        self.assertNotRegex(workflow, r"gh\s+api[^\n]*draft.*false")
+        self.assertIn("/releases/generate-notes", workflow)
         release_commands = re.findall(r"gh\s+release\s+(\S+)", workflow)
-        self.assertEqual(release_commands, ["create", "create", "view", "upload"])
+        self.assertEqual(release_commands, ["create", "view", "upload"])
 
     def test_artifacts_and_attestations_support_draft_until_owner_publication(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

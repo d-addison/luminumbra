@@ -16,13 +16,51 @@ history for `git merge-base` to succeed. Committed, staged, unstaged and
 untracked files are included by default. `--no-worktree` and
 `--no-include-untracked` are available for callers checking committed inputs.
 
+## Pre-landing gate for devel
+
+Before landing a change, run this from a networked environment with GitHub CLI
+authenticated for the target repository. Replace `OWNER/REPO` with its full name.
+
+```bash
+python3 -B tools/ci/devel_health.py --repo OWNER/REPO
+```
+
+Land only on exit 0. The probe checks push runs of `.github/workflows/ci.yml`
+on `devel`. It skips pending and cancelled runs. The newest remaining completed
+run must have succeeded on the branch tip or one of its two preceding first-parent
+commits. A newer failure blocks landing even if an older success is still in
+that window. Use `--branch NAME` to check another branch and `--k N` to set the
+window length, including the tip.
+
+Exit 1 means CI is red or lacks a recent result. Inspect the reported commit
+and wait for a qualifying green push run before landing. Exit 2 means the
+probe could not verify the result. Check the arguments, GitHub CLI access and
+API response, then rerun. The offline tests use recorded scenarios and need
+no GitHub access.
+
+## Literal array sizes
+
+Run `python3 -B tools/ci/check_literal_arrays.py` to check first-party C++
+sources and header templates. For a fully populated table of eight or more
+entries, use `std::to_array<T>({...})` so concurrent additions cannot leave a
+stale element count. Shorter fixed-size values such as colours and offsets,
+symbolic sizes, partial initializers and empty buffers are outside the check.
+
+`tools/ci/literal_arrays_baseline.txt` records one path and name per existing
+declaration. Repeated lines count separate declarations in the same file.
+Remove the matching line when converting a table. CI refuses new entries and
+reports stale ones. If a table still has a literal size, check for a mismatch
+before removing its entry. Two branches can add different elements and make
+the same size change, leaving the merged list longer than the declared size.
+Use `--report` to list the current declarations.
+
 ## Owner provisioning
 
 Outside the sandbox, install GCC/G++, Clang/Clang++, clang-tidy (prefer version
 18), CMake, Ninja, ccache, Git, Python 3.10 or newer, and the Linux development
-packages used by `.github/workflows/ci.yml`: `build-essential`,
+packages in `tools/ci/packages/apt/build.txt`: `build-essential`,
 `extra-cmake-modules`, `libfreetype6-dev`, `libgl1-mesa-dev`, `libglu1-mesa-dev`,
-`libwayland-dev`, `libxkbcommon-dev`, `pkg-config`, `python3-numpy`,
+`libwayland-dev`, `libxkbcommon-dev`, `mold`, `pkg-config`, `python3-numpy`,
 `python3-pil`, `wayland-protocols`, `xorg-dev`, `xauth`, and `xvfb`.
 Workers cannot install missing packages.
 
@@ -67,7 +105,7 @@ removed before Git runs. Top-level source `.git` directories cannot be symlinks.
 Internal metadata links are checked before Git runs; a linked config receives the same
 execution restrictions as an ordinary config.
 
-All 16 generic FetchContent dependencies must be present:
+The `core` profile covers these 16 FetchContent dependencies.
 
 ```text
 entt glm glfw glad nlohmann_json joltphysics freetype soil2
@@ -75,11 +113,16 @@ miniaudio meshoptimizer luau spdlog imgui_src stb
 googletest lz4_upstream
 ```
 
-RmlUi is delivered separately by `cmake/rmlui_source.cmake`, using the pinned
-manifest and patch through `tools/ci/rmlui_source.py`. It is absent from the
-generic lock and stage; never supply `FETCHCONTENT_SOURCE_DIR_RMLUI` or a
-dependency provider. Each build root needs its own owned source and valid ready
-receipt. A shared FetchContent base directory cannot supply that ownership.
+The default `all` profile also includes DiligentCore, Tracy and
+GameNetworkingSockets. Use the same profile for snapshot, verify and stage.
+The snapshot carries separate Git object packs for RmlUi and Basis Universal.
+The resolved lock records a digest for each pack.
+
+`tools/ci/dependency_source.py` verifies each pinned manifest and patch.
+The compatibility command `tools/ci/rmlui_source.py init` enrolls both sources.
+Never supply `FETCHCONTENT_SOURCE_DIR_RMLUI`, `FETCHCONTENT_SOURCE_DIR_BASISU`
+or a dependency provider. Each build root needs its own owner and two ready
+receipts. A shared FetchContent base directory cannot supply that ownership.
 
 A vendor revision or dependency-set change requires a new snapshot and lock.
 Never fill in a digest by guessing, or mark an unresolved lock resolved by
@@ -93,8 +136,8 @@ fails explicitly when neither a database entry nor a configured translation
 unit's dependency closure consumes it. Sources included only by unconfigured
 translation units also fail.
 
-After the generic snapshot is verified, the owner runs this additional
-provisioning step **with network access, outside any sandbox**, from this clone:
+Once the snapshot is verified, the owner can provision both build roots
+offline using the two cached packs.
 
 ```bash
 set -euo pipefail
@@ -103,8 +146,11 @@ nice -n 10 python3 -I -B tools/ci/offline_deps.py prepare \
   --root "$PWD" --cache "$LUMINUMBRA_DEPS_CACHE"
 for build_root in scratch/local-gcc scratch/local-tidy; do
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py init --root "$build_root"
-  nice -n 10 python3 -I -B tools/ci/rmlui_source.py download --root "$build_root"
+  nice -n 10 python3 -I -B tools/ci/rmlui_source.py download --root "$build_root" --pack "$LUMINUMBRA_DEPS_CACHE/rmlui.pack"
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py verify --root "$build_root"
+  nice -n 10 python3 -I -B tools/ci/dependency_source.py download --dependency basisu \
+    --root "$build_root" --pack "$LUMINUMBRA_DEPS_CACHE/basisu.pack"
+  nice -n 10 python3 -I -B tools/ci/dependency_source.py verify --dependency basisu --root "$build_root"
 done
 ```
 
@@ -113,9 +159,9 @@ creating only `scratch/tmp` and `scratch/ccache`. Absent build roots remain
 absent, so `init` can enroll them afterwards. `init` refuses every preexisting
 build root, even an empty one; do not create those directories manually. An
 unknown, interrupted, nonempty or unowned root requires a fresh root, never
-adoption. Reuse only roots whose existing owner and readiness receipt verify
-with the unchanged helper, manifest and patch. On reuse, omit `init` and
-`download` and run `verify` for both roots. Keep both roots exclusive to this
+adoption. Reuse only roots whose existing owner and both receipts verify
+with the unchanged helper, manifests and patches. On reuse, omit `init` and
+`download` and run both `verify` commands for each root. Keep both roots exclusive to this
 checkout. The worker checks below perform no download or network operation.
 
 ## Worker recipe
@@ -158,6 +204,8 @@ export GIT_OPTIONAL_LOCKS=0
 
 for build_root in scratch/local-gcc scratch/local-tidy; do
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py preflight \
+    --root "$build_root" --fully-disconnected
+  nice -n 10 python3 -I -B tools/ci/dependency_source.py preflight --dependency basisu \
     --root "$build_root" --fully-disconnected
 done
 
@@ -287,7 +335,7 @@ first-party sources; dependency-only generation entries are outside selection.
 Other pass-through, unknown separate-value options and MSVC/clang-cl driver
 syntax are refused, including plugins, specs, tool wrappers, profile-data paths
 and response files.
-There is no cached dependency graph. Each invocation reports selected files,
+The selector scans dependencies afresh. Each invocation reports selected files,
 variant/scan counts, scope, selection time and check time. `included_sources`
 lists first-party source inputs without their own database entries that the
 ordinary or analyzer scans prove are consumed. No-native selections report
@@ -398,8 +446,10 @@ updating CMake and regenerating the database using the CI configuration.
 Tidy runs the repository `.clang-tidy`, whose `WarningsAsErrors` is empty.
 `--also-ci-gate` additionally reproduces the curated blocking configuration
 from `scripts/tidy.sh` used by `.github/workflows/ci.yml`, including its
-thresholds, header filter, fatal diagnostics, and existing per-TU global-state
-exceptions. The helper reads the literal configuration without executing the
+thresholds and fatal diagnostics. All gated translation units share the same
+global-state checks. The header filter covers checkout paths under `src/`,
+`include/`, `test/` and `tools/` and excludes build and dependency trees.
+The helper reads the literal configuration without executing the
 script, and fails if that format is unsupported. The additional gate reads the
 script's file filter too: only TUs under `src/`, `test/`, and `tools/`, excluding
 the GL3 backend. Other selected TUs still receive the repository configuration.
@@ -425,7 +475,11 @@ CI infrastructure, generators and unknown files take the native path. Missing
 history and empty diffs require conservative full selection; manual runs use
 that path too. Routing does not fetch or change the existing lane classifier.
 
-For native work the job installs Linux configuration dependencies plus GCC,
+Hosted Ubuntu builds use the [Linux CI image](@ref linux-ci-image) when its
+digest is set and the pull succeeds. Otherwise `tools/ci/packages` installs
+the selected lists using the layered cache and Ubuntu-only apt sources.
+
+For native work the job uses Linux configuration dependencies plus GCC,
 Clang 18, clang-tidy 18 and ccache. It configures separate
 Release GCC and Clang compile databases with tests exposed and Diligent off.
 The pilot reflection executable remains in both databases without `slangc`,
@@ -437,9 +491,9 @@ compile and both tidy plans. Native database generation remains CI qualification
 Configuration generates engine/stb headers; the only build target is `glad`
 for its generated headers. It does not link engine/test targets or run CTest.
 
-The two configurations restore an exact `fast-deps-v1` source snapshot keyed by
-the vendor declarations, dependency lock template, verifier and Jolt overlay
-inputs. There is no prefix fallback. A miss fetches the 17 generic dependencies
+The two configurations restore an exact `sources-v1-Linux-core` snapshot keyed by
+the vendor declarations, dependency lock template, RmlUi manifest, verifier and
+Jolt overlay inputs. A miss fetches the 16 core dependencies and both packs
 once with `offline_deps.py snapshot`; the committed lock remains unchanged.
 The resolved lock travels with the cache. Each `stage --build-local` verifies
 declarations, resolved Git revisions, submodules and SHA-256 source digests,
@@ -447,9 +501,9 @@ then copies sources into separate GCC and Clang scratch directories. No build
 tree, generated headers, Git administration for staged sources or compiler
 objects are restored. FetchContent builds remain local to each build root.
 `GLAD_REPRODUCIBLE=ON` uses the verified bundled registry and platform header
-instead of downloading `gl.xml`. RmlUi retains its fresh owned delivery and
-complete manifest/patch verification in each build root; it is excluded from
-this generic source cache. Fully disconnected mode is not enabled by this stage.
+instead of downloading `gl.xml`. Each build root verifies both
+owned sources against their manifests and patches using the staged packs.
+Fully disconnected mode is not enabled by this stage.
 
 Only main/devel pushes save the verified snapshot, before configure can modify
 any sources. The uncompressed bundle, including Git metadata and resolved lock,
@@ -523,6 +577,24 @@ at the deadline. The command then publishes evidence with
 `status: budget_exceeded`, a `reason`, the `unfinished` units per phase and a
 `progress` snapshot, and exits with status 3 instead of being cancelled by the
 job timeout with no evidence.
+
+Tidy time is not budgeted apart from the scans: the job timeout bounds all of
+it, and a slow dependency scan leaves less for tidy. A tidy unit whose recorded
+time is at least the budget left when the tidy phase starts therefore cannot be
+judged, and running it would only end the whole job `budget_exceeded`. The
+recorded seconds per source file live in `tools/ci/fast_tidy_timings.json`
+(`version` 1 and a `tidy_seconds` map of repository path to positive finite
+seconds; a missing file records nothing and a malformed one refuses). Such a
+unit is named up front (`unjudged: <file> [variant N]` on stderr), is not
+tidied, and is listed in `unjudged` in the evidence. The other units still run,
+the result is `status: unjudged` (never `passed`) and the exit status is 0 like a
+`deferred` selection: the full required clang-tidy shards still judge the unit.
+A unit with no recorded time still runs, and if it overruns the result is
+`budget_exceeded` as above. Every finished unit's seconds are in
+`progress.unit_seconds`; refresh the file from there. The seed entry for
+`test/rendering/render_smoke_test.cpp` is a lower bound, not a measurement: its
+tidy did not finish in the 441 seconds left on one run, so it stays until a
+finished run records the real time.
 
 The sizing estimate is 60 CPU-seconds per GCC compile and 90 CPU-seconds per
 tidy configuration, with two tidy configurations per Clang variant. Five total
@@ -623,43 +695,184 @@ diagnostic above its allowed count fails; fix it, do not baseline it. A fixed
 diagnostic leaves a stale entry that also fails until
 `python3 tools/ci/strict_ratchet.py --shrink-only` removes it. The command never
 adds an entry, and `--target REV` refuses a baseline that grew over `REV`. The
-fast-compile job runs it after the selected replay, inside a time budget; exceeding
-the budget exits 3 and fails.
+fast-compile job runs it after the selected replay. The 600-second step budget
+also respects the time left in the job after its reserve. Exhausting that budget
+during a scan or compile fails with exit 3.
 
 A header edit is analyzed through the units whose dependency scan includes it,
 even when `changed_tus.py` falls back to every unit because the configure
 provenance is incomplete. Each compiler's own database is scanned and the
 consumers are kept per compiler, so a unit that only clang (or only gcc) builds
 is not lost. A changed header template such as
-`src/luminumbra_common/core/EngineVersion.h.in` selects the units that include the
-header generated from it (matched by directory and file name), and a diagnostic
-reported in that generated header is attributed to the template path.
+`src/luminumbra_common/core/EngineVersion.h.in` selects the units that include its
+exact generated path in each compiler's build directory. The ratchet attributes
+diagnostics at that path to the template. Before scanning, it checks the hashes
+of both files against the adjacent `.sha256` file written by CMake. Reconfigure
+each affected build directory after a template edit or if the hashes are missing.
 
-A selection above `--max-pairs` (default 40 compiler-unit pairs) cannot finish
-inside the CI step. The ratchet analyzes the first 40 pairs in path order, which
-samples both compilers, and then exits 4 with `strict ratchet deferred`: the
-remaining pairs were not analyzed, so the gate fails instead of passing. A
-violation in the analyzed subset still exits 1. Run `--all` or name units with
-`--tu` to check the whole change. A reviewed change may accept one deferral by
-committing `tools/ci/strict_ratchet_deferral.json` with the selection fingerprint
-the failure message prints and a reason:
+For header changes, fast-checks passes its raw, per-command dependencies to
+the committed-only ratchet through a temporary file on the same runner. The
+ratchet checks the SHA-256 from the preceding step, both ordered compile
+databases, the job and include environment, and the configured checkout's
+content digest. The digest includes generated and untracked files, so even
+a new header that shadows an existing include invalidates the scans. The
+ratchet repeats selection using these dependencies. The merged fast-checks
+file list cannot establish per-compiler consumers. Missing, incomplete or
+mismatched scans trigger fresh scans of both databases. Local runs scan
+afresh. Only the usual fast-checks evidence is uploaded.
+
+In committed-only CI runs, a `release/vX.Y.Z(-rc.N)` pull request to `main`,
+or a main push merging newly promoted devel ancestry, can reuse devel's ratchet.
+The checker finds a common ancestor with `origin/devel` and requires identical
+content and modes, except `VERSION` and `docs/release-gates/` metadata. It prints
+`promotion: units already ratcheted on devel` in the log and step summary and
+analyzes zero pairs. This also works when devel has advanced since the cut.
+Missing history, release-only code changes, ordinary PRs/pushes and local runs
+retain the normal selection and limit. Explicit `--all`/`--tu` runs still analyze
+units. No per-release override is needed.
+
+For pull requests and pushes, the fast job checks up to 40 compiler-unit pairs
+directly. Above 40, `--shard-output` sends the entire selection to the
+**Strict diagnostics** matrix. Each job rebuilds one compiler's database and
+runs `--shard` with at most 40 compile commands and the same 600-second budget.
+All target variants of a source stay together because they share a baseline
+count. A missing source or changed command count fails the job. All shards
+run even if one finds a violation. CI validates deferral records but always
+analyzes the full selection, including reviewed pairs.
+
+### Recording a strict diagnostics deferral
+
+The following rules apply to local runs without `--shard-output`. A local diff
+above `--max-pairs` (default 40) samples the first pairs in path then compiler
+order, up to the same cap. It plans one pair per worker for each full 15
+seconds left after selection. This allows 25% headroom over the estimated 12 seconds per pair.
+For example, 200 seconds left with two jobs permits a sample of 26 pairs.
+The summary records the full selection size, remaining time and sample size.
+
+If even one sample pair cannot fit, the ratchet fails with exit 5
+(`insufficient_sample_budget`) before compiling, even with a matching
+schema 1 override. A violation in any analyzed pair exits 1. A clean sample
+without an accepted override exits 4 with `strict ratchet deferred`.
+
+For a local review, use one `tools/ci/strict_ratchet_deferrals/<slug>.json`
+per PR. Choose an unused, descriptive slug such as `audio-header-rename` and keep it across merges
+from devel. Use 1–64 lowercase ASCII letters, digits and single hyphens. Start
+with a letter, end with a letter or digit and omit PR numbers. If another
+change has a similar name, add a distinctive suffix. Update only your own file.
+
+Local diff checks and CI validate every `*.json` directly in that directory and,
+during the transition, the legacy `tools/ci/strict_ratchet_deferral.json` if
+present. A malformed record fails the check with exit 2 and its filename,
+even if the record is unchanged or a different record matches.
+
+Both schemas and the legacy file apply only when the oversized diff under
+review adds or modifies the record. Local runs include staged, unstaged and
+untracked changes unless you pass `--committed-only`.
+Once landed, unchanged records are inert and may be pruned at any time.
+The log counts ignored records and names them when there are five or fewer.
+To test one file in isolation, pass `--deferral-override PATH` with its
+checkout-relative path. The same diff rule applies.
+
+**Schema 2** records the compiler-unit pairs checked locally. Run the full diff
+with both compile databases. This example checks the entire scope.
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2 \
+  --all \
+  --write-reviewed-override tools/ci/strict_ratchet_deferrals/audio-header-rename.json \
+  --reason "Reviewed both compilers after the shared header rename"
+```
+
+The writer requires a non-empty reason. After a clean full run it creates the
+directory if needed and writes or replaces the named file. A partial run,
+`--tu`, `--seed` or `--shrink-only` cannot produce it.
+Commit the generated file for review. Its only keys are `schema`, `reviewed`
+and `reason`. The `reviewed` array contains sorted, unique fingerprint lines,
+each with `gcc` or `clang`, one space and a repository-relative POSIX path.
+
+For an oversized diff without an exact schema 1 match, the local ratchet
+combines the schema 2 lists added or modified in that diff. Each compiler and path pair counts once,
+even if several records cover it.
+It skips reviewed pairs still selected and logs the count outside the selection.
+If the reviews cover everything, it analyzes zero pairs. Up to 40 remaining
+pairs are checked within the same time budget. If four pairs join 78 reviewed
+pairs, the gate reports
+`strict ratchet (schema 2): accepted reviewed override: 78 reviewed, 4 analyzed`
+on success. If more than 40 pairs remain, it applies the bounded sample to
+those pairs and still defers. Extend the review by repeating the full local run
+for the new total.
+
+**Schema 1** accepts only the exact lowercase SHA-256 fingerprint printed on
+deferral. Save the following object in your own slug file. An exact match takes
+precedence over schema 2 so the entire original bounded sample must pass.
 
 ```json
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
-The override applies to that exact set of pairs only, so any later change to the
-selection invalidates it, and the run logs the reason when it applies. Remove the
-file once the change has landed.
+A `selection` fingerprint covers the sorted pair list and the paths and contents
+of changed C++ sources, headers, header templates and configure inputs. Changing
+an unsampled source invalidates the approval even when the same pairs remain
+selected. Use `--refresh-deferral` to update older pair-only records for review.
+For a **full-tree** selection with a changed header, template or configure input,
+the deferred message suggests `full_tree_inputs`.
+
+```json
+{"schema": 1, "full_tree_inputs": "<sha256 from the deferred message>", "reason": "<why>"}
+```
+
+This fingerprint covers the diff's changed sources, headers, header templates
+and configure inputs
+(`CMakeLists.txt`, `CMakePresets.json`, `*.cmake` and `cmake/`). For each one it
+records the path and a digest of the diff's own added and removed lines, without
+line numbers or context. A devel landing that adds or renames a unit, or edits
+another part of a shared file such as `test/CMakeLists.txt`, keeps the record
+valid. Changing the PR's own edits to those inputs invalidates it. With
+`--committed-only`, a selection still counts as full when it misses only units
+devel added after the
+branch tip. A full-tree selection without such an input (only source edits)
+offers `selection` alone. A schema 1 record holds exactly one of the two keys.
+
+A `selection` record can still go stale when devel adds or removes a unit.
+In a committed-only local check of a single merge, the ratchet can verify the
+selection at the branch tip by discounting the units devel added and restoring
+up to four units devel removed. The changed input identities must still match.
+On success the log prints `strict ratchet warning:` with the replacement record
+and raises a GitHub warning annotation. Any other mismatch, including a change to
+the PR's own selection, still defers. The message names the unmatched records.
+
+To refresh or migrate a record, run the following from the branch, with no
+compile. It keeps the reason and rewrites the fingerprint in place. A full-tree
+selection with changed inputs gets `full_tree_inputs`; any other selection gets
+the current `selection`. Commit the result.
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel \
+  --refresh-deferral tools/ci/strict_ratchet_deferrals/<slug>.json
+```
+
+Pass `--committed-only` to ignore uncommitted edits, as CI does. The command
+refuses schema 2 records and leaves a record unchanged when the selection is
+within `--max-pairs`.
+
+The step summary identifies the matching schema. The log names the accepted
+records and their reasons.
+
+### Running the ratchet locally
 
 Local runs also cover staged, unstaged and untracked changes, so the command
-checks an edit before it is committed; CI passes `--committed-only`. Run it
-locally with the same build directories:
+checks an edit before it is committed. CI passes `--committed-only`. Use the
+same build directories locally.
 
 ```bash
 python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
   --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2
 ```
+
+If either Ninja compile database is stale, `strict_ratchet.py` and `changed_tus.py`
+exit 2 before selection and print the CMake command to run for that directory.
 
 Pass `--tu PATH` to check named translation units instead of the diff. Seeding
 the whole scope (`--seed --all`) is a maintainer operation for a deliberate
@@ -705,8 +918,10 @@ invocation, including tool fallback and failure propagation.
 
 Acceptance refresh and restart custody are specified in
 [acceptance-refresh.md](acceptance-refresh.md). Its registered contract partitions include
-recovery and custody tests, with four separate public-tree partitions; all keep
-the existing labels and 30-second deadlines. Run the complete Python suite and
+recovery and custody tests, with eight separate public-tree partitions; all keep
+the existing labels and 30-second deadlines. The headroom tooling contract pins
+at least eight public-tree scans and bounds the active-region report fixtures
+and C++ source-search scope without wall-clock assertions. Run the complete Python suite and
 static inventories without a project build. For document generation, choose a
 fresh receipt path in an existing caller metadata directory outside the checkout
 and Git metadata (the `callerMetadata` variable below):

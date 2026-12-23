@@ -1,6 +1,10 @@
+#include "compute_readback.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/HizPyramidReference.h"
 #include "luminumbra_client/rendering/passes/HizPyramidPass.h"
+#include "rendering/passes/InstanceCullPass.h"
+#include "rendering/rhi/gl/Compute.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -26,6 +30,14 @@ namespace {
 
 namespace Hiz = Luminumbra::Rendering::Hiz;
 using Luminumbra::Rendering::HizPyramidPass;
+using Luminumbra::Rendering::RenderResourceRegistry;
+namespace Rhi = Luminumbra::Rendering::Rhi;
+
+HizPyramidPass::Input
+Input(RenderResourceRegistry& registry, GLuint texture, std::uint32_t width, std::uint32_t height) {
+    return {
+        Rhi::Gl::Resources::import_texture(registry, "depth", texture), width, height, &registry};
+}
 
 // Deterministic depth image in reversed-Z: exact sky (0.0) and exact near (1.0)
 // texels mixed with arbitrary values, so every reduction ordering is exercised.
@@ -266,6 +278,7 @@ public:
         current() = this;
         m_create_program = glad_glCreateProgram;
         m_create_textures = glad_glCreateTextures;
+        m_texture_storage = glad_glTextureStorage2D;
         m_gen_textures = glad_glGenTextures;
         m_use_program = glad_glUseProgram;
         m_bind_texture_unit = glad_glBindTextureUnit;
@@ -282,6 +295,7 @@ public:
     ~GlCallCounter() {
         glad_glCreateProgram = m_create_program;
         glad_glCreateTextures = m_create_textures;
+        glad_glTextureStorage2D = m_texture_storage;
         glad_glGenTextures = m_gen_textures;
         glad_glUseProgram = m_use_program;
         glad_glBindTextureUnit = m_bind_texture_unit;
@@ -318,8 +332,16 @@ public:
     int dispatch_compute() const {
         return count_dispatch_compute;
     }
+    void refuse_storage() {
+        glad_glTextureStorage2D = RefuseStorage;
+    }
+    GLuint refused_texture() const {
+        return m_refused_texture;
+    }
 
 private:
+    GLuint m_refused_texture = 0;
+    PFNGLTEXTURESTORAGE2DPROC m_texture_storage = nullptr;
     int count_create_program = 0;
     int count_create_textures = 0;
     int count_gen_textures = 0;
@@ -338,6 +360,10 @@ private:
     static void GLAPIENTRY CreateTextures(GLenum target, GLsizei n, GLuint* textures) {
         ++current()->count_create_textures;
         current()->m_create_textures(target, n, textures);
+    }
+    static void GLAPIENTRY RefuseStorage(GLuint texture, GLsizei, GLenum, GLsizei, GLsizei) {
+        // Leave a real texture name with no storage, without exhausting GPU memory.
+        current()->m_refused_texture = texture;
     }
     static void GLAPIENTRY GenTextures(GLsizei n, GLuint* textures) {
         ++current()->count_gen_textures;
@@ -363,7 +389,8 @@ private:
     }
     static void GLAPIENTRY DispatchCompute(GLuint x, GLuint y, GLuint z) {
         ++current()->count_dispatch_compute;
-        current()->m_dispatch_compute(x, y, z);
+        if (!current()->m_refused_texture)
+            current()->m_dispatch_compute(x, y, z);
     }
 
     PFNGLCREATEPROGRAMPROC m_create_program = nullptr;
@@ -401,12 +428,12 @@ GLuint UploadDepth(const std::vector<float>& depth, std::uint32_t width, std::ui
 std::vector<float> ReadLevel(GLuint texture, std::uint32_t level, Hiz::Extent extent) {
     std::vector<float> texels(static_cast<std::size_t>(extent.width) *
                               static_cast<std::size_t>(extent.height));
-    glGetTextureImage(texture,
-                      static_cast<GLint>(level),
-                      GL_RED,
-                      GL_FLOAT,
-                      static_cast<GLsizei>(texels.size() * sizeof(float)),
-                      texels.data());
+    ComputeTest::ReadTexture(texture,
+                             static_cast<GLint>(level),
+                             GL_RED,
+                             GL_FLOAT,
+                             texels.data(),
+                             texels.size() * sizeof(float));
     return texels;
 }
 
@@ -419,13 +446,14 @@ std::size_t CompareAgainstReference(const HizPyramidPass& pass,
     if (pass.level_count() != reference.levels.size()) {
         return reference.levels.size() + 1;
     }
-    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_ALL_BARRIER_BITS);
-    glFinish();
     for (std::uint32_t level = 0; level < pass.level_count(); ++level) {
         EXPECT_TRUE(pass.level_extent(level) == reference.extents[level])
             << label << " level " << level;
         const std::vector<float> gpu =
-            ReadLevel(pass.pyramid_texture(), level, reference.extents[level]);
+            ReadLevel(Rhi::Gl::image_name(pass.pyramid_texture()), level, reference.extents[level]);
+        ComputeTest::Capture("hiz-" + label + "-mip" + std::to_string(level) + ".r32f",
+                             gpu.data(),
+                             gpu.size() * sizeof(float));
         const std::vector<float>& cpu = reference.levels[level];
         for (std::size_t texel = 0; texel < cpu.size(); ++texel) {
             if (std::bit_cast<std::uint32_t>(gpu[texel]) !=
@@ -444,6 +472,7 @@ std::size_t CompareAgainstReference(const HizPyramidPass& pass,
 
 TEST(HizPyramidPassGl, IsDisabledByDefaultAndTouchesNothingWhileOff) {
     const HizGlContext gl;
+    RenderResourceRegistry registry;
     ASSERT_TRUE(gl.ready()) << gl.error();
     const auto depth = MakeDepth(16, 16, 7);
     const GLuint depth_texture = UploadDepth(depth, 16, 16);
@@ -459,14 +488,14 @@ TEST(HizPyramidPassGl, IsDisabledByDefaultAndTouchesNothingWhileOff) {
         HizPyramidPass pass;
         EXPECT_FALSE(pass.enabled());
         EXPECT_FALSE(pass.prewarm(LUMINUMBRA_SOURCE_ROOT));
-        const HizPyramidPass::Input input{depth_texture, 16, 16};
+        const auto input = Input(registry, depth_texture, 16, 16);
         EXPECT_EQ(pass.execute(input, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Disabled);
         EXPECT_EQ(pass.execute(input, LUMINUMBRA_SOURCE_ROOT, nullptr),
                   HizPyramidPass::Status::Disabled);
         // Even a missing shader root and invalid input are not looked at while off.
         EXPECT_EQ(pass.execute({}, "missing-root"), HizPyramidPass::Status::Disabled);
         EXPECT_FALSE(pass.program_ready());
-        EXPECT_EQ(pass.pyramid_texture(), 0u);
+        EXPECT_EQ(Rhi::Gl::image_name(pass.pyramid_texture()), 0u);
         EXPECT_EQ(pass.level_count(), 0u);
         pass.destroy();
         EXPECT_EQ(counter.total(), 0) << "program " << counter.create_program() << " textures "
@@ -488,15 +517,16 @@ TEST(HizPyramidPassGl, IsDisabledByDefaultAndTouchesNothingWhileOff) {
 
 TEST(HizPyramidPassGl, EnablingThenDisablingStopsAllWorkAgain) {
     const HizGlContext gl;
+    RenderResourceRegistry registry;
     ASSERT_TRUE(gl.ready()) << gl.error();
     const GLuint depth_texture = UploadDepth(MakeDepth(8, 8, 3), 8, 8);
     HizPyramidPass pass;
     pass.set_enabled(true);
-    ASSERT_EQ(pass.execute({depth_texture, 8, 8}, LUMINUMBRA_SOURCE_ROOT),
+    ASSERT_EQ(pass.execute(Input(registry, depth_texture, 8, 8), LUMINUMBRA_SOURCE_ROOT),
               HizPyramidPass::Status::Built);
     pass.set_enabled(false);
     const GlCallCounter counter;
-    EXPECT_EQ(pass.execute({depth_texture, 8, 8}, LUMINUMBRA_SOURCE_ROOT),
+    EXPECT_EQ(pass.execute(Input(registry, depth_texture, 8, 8), LUMINUMBRA_SOURCE_ROOT),
               HizPyramidPass::Status::Disabled);
     EXPECT_EQ(counter.total(), 0);
     pass.destroy();
@@ -506,23 +536,60 @@ TEST(HizPyramidPassGl, EnablingThenDisablingStopsAllWorkAgain) {
 
 TEST(HizPyramidPassGl, EnabledPassRejectsBadInputWithoutDispatching) {
     const HizGlContext gl;
+    RenderResourceRegistry registry;
     ASSERT_TRUE(gl.ready()) << gl.error();
     HizPyramidPass pass;
     pass.set_enabled(true);
     const GlCallCounter counter;
-    EXPECT_EQ(pass.execute({0, 16, 16}, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Failed);
-    EXPECT_EQ(pass.execute({1, 0, 16}, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Failed);
-    EXPECT_EQ(pass.execute({1, 16, 0}, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Failed);
+    EXPECT_EQ(pass.execute(Input(registry, 0, 16, 16), LUMINUMBRA_SOURCE_ROOT),
+              HizPyramidPass::Status::Failed);
+    EXPECT_EQ(pass.execute(Input(registry, 1, 0, 16), LUMINUMBRA_SOURCE_ROOT),
+              HizPyramidPass::Status::Failed);
+    EXPECT_EQ(pass.execute(Input(registry, 1, 16, 0), LUMINUMBRA_SOURCE_ROOT),
+              HizPyramidPass::Status::Failed);
     EXPECT_EQ(counter.total(), 0);
     const GLuint depth_texture = UploadDepth(MakeDepth(4, 4, 1), 4, 4);
-    EXPECT_EQ(pass.execute({depth_texture, 4, 4}, "missing-root"), HizPyramidPass::Status::Failed);
+    EXPECT_EQ(pass.execute(Input(registry, depth_texture, 4, 4), "missing-root"),
+              HizPyramidPass::Status::Failed);
     EXPECT_EQ(counter.dispatch_compute(), 0);
     EXPECT_FALSE(pass.program_ready());
     glDeleteTextures(1, &depth_texture);
 }
 
+TEST(HizPyramidPassGl, FailedStorageIsDeletedWithoutDispatchAndSameSizeRetries) {
+    const HizGlContext gl;
+    RenderResourceRegistry registry;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    const auto depth = MakeDepth(8, 8, 3);
+    const GLuint depth_texture = UploadDepth(depth, 8, 8);
+    const auto input = Input(registry, depth_texture, 8, 8);
+    HizPyramidPass pass;
+    pass.set_enabled(true);
+    {
+        GlCallCounter counter;
+        counter.refuse_storage();
+        EXPECT_EQ(pass.execute(input, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Failed);
+        EXPECT_NE(counter.refused_texture(), 0u);
+        EXPECT_FALSE(glIsTexture(counter.refused_texture()));
+        EXPECT_EQ(counter.dispatch_compute(), 0);
+        EXPECT_EQ(Rhi::Gl::image_name(pass.pyramid_texture()), 0u);
+        ASSERT_EQ(pass.level_count(), 0u);
+    }
+    {
+        const GlCallCounter counter;
+        EXPECT_EQ(pass.execute(input, LUMINUMBRA_SOURCE_ROOT), HizPyramidPass::Status::Built);
+        EXPECT_EQ(counter.create_textures(), 1);
+        EXPECT_EQ(counter.dispatch_compute(), static_cast<int>(Hiz::LevelCount(8, 8)));
+        EXPECT_EQ(CompareAgainstReference(pass, Hiz::BuildReference(depth, 8, 8), "retry"), 0u);
+    }
+    pass.destroy();
+    glDeleteTextures(1, &depth_texture);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
 TEST(HizPyramidPassGl, EveryLevelMatchesTheCpuReferenceBitForBit) {
     const HizGlContext gl;
+    RenderResourceRegistry registry;
     ASSERT_TRUE(gl.ready()) << gl.error();
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> sizes = {
         {1, 1}, {2, 2}, {3, 3}, {5, 3}, {1, 9}, {7, 2}, {16, 16}, {33, 17}, {64, 48}, {100, 75}};
@@ -533,21 +600,29 @@ TEST(HizPyramidPassGl, EveryLevelMatchesTheCpuReferenceBitForBit) {
         const std::string label = std::to_string(size.first) + "x" + std::to_string(size.second);
         const auto depth = MakeDepth(size.first, size.second, seed++);
         const GLuint depth_texture = UploadDepth(depth, size.first, size.second);
-        ASSERT_EQ(pass.execute({depth_texture, size.first, size.second}, LUMINUMBRA_SOURCE_ROOT),
+        const ComputeTest::DispatchTrace trace;
+        ASSERT_EQ(pass.execute(Input(registry, depth_texture, size.first, size.second),
+                               LUMINUMBRA_SOURCE_ROOT),
                   HizPyramidPass::Status::Built)
             << label;
         const Hiz::Pyramid reference = Hiz::BuildReference(depth, size.first, size.second);
+        EXPECT_EQ(trace.visibility,
+                  std::vector<GLbitfield>(reference.levels.size(),
+                                          GL_TEXTURE_FETCH_BARRIER_BIT |
+                                              GL_SHADER_IMAGE_ACCESS_BARRIER_BIT))
+            << label;
         EXPECT_EQ(CompareAgainstReference(pass, reference, label), 0u) << label;
         EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR)) << label;
         glDeleteTextures(1, &depth_texture);
     }
     pass.destroy();
-    EXPECT_EQ(pass.pyramid_texture(), 0u);
+    EXPECT_EQ(Rhi::Gl::image_name(pass.pyramid_texture()), 0u);
     EXPECT_FALSE(pass.program_ready());
 }
 
 TEST(HizPyramidPassGl, RebuildReusesTheProgramAndPyramidAtTheSameSizeAndLeavesTheDepthUntouched) {
     const HizGlContext gl;
+    RenderResourceRegistry registry;
     ASSERT_TRUE(gl.ready()) << gl.error();
     HizPyramidPass pass;
     pass.set_enabled(true);
@@ -556,31 +631,31 @@ TEST(HizPyramidPassGl, RebuildReusesTheProgramAndPyramidAtTheSameSizeAndLeavesTh
 
     const auto first = MakeDepth(21, 13, 5);
     const GLuint first_texture = UploadDepth(first, 21, 13);
-    ASSERT_EQ(pass.execute({first_texture, 21, 13}, LUMINUMBRA_SOURCE_ROOT),
+    ASSERT_EQ(pass.execute(Input(registry, first_texture, 21, 13), LUMINUMBRA_SOURCE_ROOT),
               HizPyramidPass::Status::Built);
-    const GLuint pyramid = pass.pyramid_texture();
+    const auto first_handle = pass.pyramid_texture();
+    const GLuint pyramid = Rhi::Gl::image_name(first_handle);
     EXPECT_NE(pyramid, 0u);
 
     const GlCallCounter counter;
     const auto second = MakeDepth(21, 13, 6);
     const GLuint second_texture = UploadDepth(second, 21, 13);
     const int textures_before = counter.create_textures() + counter.gen_textures();
-    ASSERT_EQ(pass.execute({second_texture, 21, 13}, LUMINUMBRA_SOURCE_ROOT),
+    ASSERT_EQ(pass.execute(Input(registry, second_texture, 21, 13), LUMINUMBRA_SOURCE_ROOT),
               HizPyramidPass::Status::Built);
     EXPECT_EQ(counter.create_program(), 0);
     EXPECT_EQ(counter.create_textures() + counter.gen_textures(), textures_before);
-    EXPECT_EQ(pass.pyramid_texture(), pyramid);
+    EXPECT_EQ(Rhi::Gl::image_name(pass.pyramid_texture()), pyramid);
     EXPECT_EQ(CompareAgainstReference(pass, Hiz::BuildReference(second, 21, 13), "rebuild"), 0u);
 
     // The source depth is read only.
     std::vector<float> readback(second.size());
-    glMemoryBarrier(GL_ALL_BARRIER_BITS);
-    glGetTextureImage(second_texture,
-                      0,
-                      GL_DEPTH_COMPONENT,
-                      GL_FLOAT,
-                      static_cast<GLsizei>(readback.size() * sizeof(float)),
-                      readback.data());
+    ComputeTest::ReadTexture(second_texture,
+                             0,
+                             GL_DEPTH_COMPONENT,
+                             GL_FLOAT,
+                             readback.data(),
+                             readback.size() * sizeof(float));
     EXPECT_EQ(readback.size(), second.size());
     std::size_t differing = 0;
     for (std::size_t i = 0; i < second.size() && i < readback.size(); ++i) {
@@ -593,11 +668,14 @@ TEST(HizPyramidPassGl, RebuildReusesTheProgramAndPyramidAtTheSameSizeAndLeavesTh
     // A new size reallocates the chain and still matches.
     const auto resized = MakeDepth(40, 9, 8);
     const GLuint resized_texture = UploadDepth(resized, 40, 9);
-    ASSERT_EQ(pass.execute({resized_texture, 40, 9}, LUMINUMBRA_SOURCE_ROOT),
+    ASSERT_EQ(pass.execute(Input(registry, resized_texture, 40, 9), LUMINUMBRA_SOURCE_ROOT),
               HizPyramidPass::Status::Built);
+    EXPECT_NE(first_handle, pass.pyramid_texture());
+    EXPECT_EQ(Rhi::Gl::image_name(first_handle), 0u);
     EXPECT_EQ(CompareAgainstReference(pass, Hiz::BuildReference(resized, 40, 9), "resized"), 0u);
 
     pass.destroy();
+    EXPECT_EQ(Rhi::Gl::image_name(first_handle), 0u);
     EXPECT_FALSE(glIsTexture(pyramid));
     glDeleteTextures(1, &first_texture);
     glDeleteTextures(1, &second_texture);
@@ -607,6 +685,7 @@ TEST(HizPyramidPassGl, RebuildReusesTheProgramAndPyramidAtTheSameSizeAndLeavesTh
 
 TEST(HizPyramidPassGl, ReversedZSkyAndNearTexelsReduceToTheFarthestInTheGpuChain) {
     const HizGlContext gl;
+    RenderResourceRegistry registry;
     ASSERT_TRUE(gl.ready()) << gl.error();
     // A near wall (1.0) with one sky texel (0.0): the sky texel must win every level.
     // Taking the maximum instead would report the wall and hide whatever sits behind the gap.
@@ -615,19 +694,143 @@ TEST(HizPyramidPassGl, ReversedZSkyAndNearTexelsReduceToTheFarthestInTheGpuChain
     const GLuint depth_texture = UploadDepth(depth, 9, 7);
     HizPyramidPass pass;
     pass.set_enabled(true);
-    ASSERT_EQ(pass.execute({depth_texture, 9, 7}, LUMINUMBRA_SOURCE_ROOT),
+    ASSERT_EQ(pass.execute(Input(registry, depth_texture, 9, 7), LUMINUMBRA_SOURCE_ROOT),
               HizPyramidPass::Status::Built);
-    glMemoryBarrier(GL_ALL_BARRIER_BITS);
     const std::uint32_t last = pass.level_count() - 1;
-    const std::vector<float> top = ReadLevel(pass.pyramid_texture(), last, pass.level_extent(last));
+    const std::vector<float> top =
+        ReadLevel(Rhi::Gl::image_name(pass.pyramid_texture()), last, pass.level_extent(last));
     ASSERT_EQ(top.size(), 1u);
     EXPECT_EQ(top[0], 0.0f);
     const std::vector<float> first_level =
-        ReadLevel(pass.pyramid_texture(), 1, pass.level_extent(1));
+        ReadLevel(Rhi::Gl::image_name(pass.pyramid_texture()), 1, pass.level_extent(1));
     EXPECT_EQ(first_level[0], 1.0f); // Texels away from the sky stay near.
     EXPECT_EQ(first_level.back(), 0.0f);
     pass.destroy();
     glDeleteTextures(1, &depth_texture);
+}
+
+TEST(InstanceCulling, RejectsOverlappingHistoryAndInsufficientBinCapacity) {
+    using namespace Luminumbra::Rendering;
+    CullLayout layout;
+    std::array<CullInstance, 2> items{};
+    std::array<CullGroup, 1> groups{};
+    for (auto& level : groups.front().levels)
+        level.indices = 3;
+    std::array bins{CullBin{0, 2}};
+    EXPECT_EQ(layout.command_count(items, groups, bins, 2), 0u);
+    items.back().slot = 1;
+    EXPECT_EQ(layout.command_count(items, groups, bins, 2), 2u);
+    bins.front().capacity = 1;
+    EXPECT_EQ(layout.command_count(items, groups, bins, 2), 0u);
+}
+
+TEST(InstanceCullingGl, CompactedBinsMatchCpuAcrossHistoryZoomAndDisocclusion) {
+    using namespace Luminumbra::Rendering;
+    const HizGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry registry;
+    InstanceCullPass pass;
+    CullView view;
+    view.planes[0] = {-1, 0, 0, 60};
+    view.current[0][0] = .01f;
+    view.current[1][1] = .01f;
+    view.current[2][2] = .001f;
+    view.current[3][2] = .5f;
+    view.focal = 100;
+    const std::vector<float> wall(17 * 9, .6f);
+    const std::vector<float> clear(wall.size(), 0.f);
+    const auto wallCpu = Hiz::BuildReference(wall, 17, 9);
+    const auto skyCpu = Hiz::BuildReference(clear, 17, 9);
+    // These two inputs live until teardown of this private context.
+    const auto wallInput = Input(registry, UploadDepth(wall, 17, 9), 17, 9);
+    pass.terrain(view, wallInput, LUMINUMBRA_SOURCE_ROOT, 1);
+    ASSERT_EQ(view.use_hiz, 0u);
+    pass.terrain(view, wallInput, LUMINUMBRA_SOURCE_ROOT, 2);
+    ASSERT_EQ(view.use_hiz, 1u);
+
+    constexpr auto distances = std::to_array<float>({9, 10, 11, 12, 20, 40, 80, 160, 320});
+    constexpr auto n = distances.size();
+    std::array<CullInstance, n> items{};
+    std::array<int, n> history{-1, -1, 0, 0, 2, 1, 3, 4, -1};
+    for (std::size_t i = 0; i < n; ++i) {
+        items[i].slot = static_cast<Luminumbra::u32>(i);
+        items[i].model[3].z = distances[i];
+    }
+    items[6].model[3].x = 80;
+    items[7].scale = 2;
+    CullGroup group;
+    group.radius = 1;
+    std::array<CullBin, kStaticPropLodCount> bins{};
+    for (Luminumbra::u32 i = 0; i < bins.size(); ++i) {
+        group.levels[i] = {{0, 0, 0, 1}, .2f * static_cast<float>(i), 0, 30 - 3 * i, i};
+        bins[i] = {static_cast<Luminumbra::u32>(i * n), n};
+    }
+    const auto compare = [&](bool seed, const Hiz::Pyramid& current) {
+        ASSERT_TRUE(pass.dispatch(LUMINUMBRA_SOURCE_ROOT,
+                                  view,
+                                  items,
+                                  std::span(&group, 1),
+                                  bins,
+                                  seed ? std::span<const int>(history) : std::span<const int>{},
+                                  pass.prior_depth(),
+                                  pass.current_depth()));
+        std::array<Luminumbra::u32, 4 + kStaticPropLodCount> counts{};
+        std::array<Rhi::IndexedRange, n * kStaticPropLodCount> commands{};
+        ASSERT_TRUE(pass.readback(counts, commands));
+        std::array<int, n> actual{};
+        actual.fill(-1);
+        for (std::size_t i = 0; i < bins.size(); ++i) {
+            ASSERT_LE(counts[4 + i], n);
+            for (std::size_t j = 0; j < n; ++j) {
+                const auto& cmd = commands[i * n + j];
+                if (j >= counts[4 + i]) {
+                    EXPECT_EQ(cmd.count, 0u);
+                    continue;
+                }
+                ASSERT_LT(cmd.base_instance, n);
+                EXPECT_EQ(actual[cmd.base_instance], -1);
+                actual[cmd.base_instance] = static_cast<int>(i);
+                EXPECT_EQ(cmd.count, group.levels[i].indices);
+                EXPECT_EQ(cmd.instances, 1u);
+                EXPECT_EQ(cmd.first_index, 0u);
+                EXPECT_EQ(cmd.base_vertex, 0);
+            }
+        }
+        CullCounters cpu;
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& previous = history[items[i].slot];
+            auto choice = CullInstanceCpu(view, group, items[i], previous, cpu, &wallCpu, &current);
+            EXPECT_EQ(actual[i], choice.level) << i;
+            previous = choice.history;
+        }
+        std::array<int, n> gpu{};
+        ASSERT_TRUE(pass.history(gpu));
+        EXPECT_EQ(gpu, history);
+        EXPECT_EQ(counts[0], cpu.visible);
+        EXPECT_EQ(counts[1], cpu.frustum);
+        EXPECT_EQ(counts[2], cpu.tested);
+        EXPECT_EQ(counts[3], cpu.occluded);
+        EXPECT_EQ(cpu.frustum, 1u);
+        EXPECT_EQ(cpu.tested, n - 1);
+        EXPECT_EQ(cpu.occluded, &current == &wallCpu ? 6u : 0u);
+    };
+    ASSERT_NO_FATAL_FAILURE(compare(true, wallCpu));
+    const auto sky = Input(registry, UploadDepth(clear, 17, 9), 17, 9);
+    pass.terrain(view, sky, LUMINUMBRA_SOURCE_ROOT, 3);
+    ASSERT_NO_FATAL_FAILURE(compare(false, skyCpu));
+    EXPECT_EQ(history[1], 1);
+    EXPECT_EQ(history[2], 0); // outward equality stays in the old band
+    EXPECT_EQ(history[3], 1);
+    std::reverse(items.begin(), items.end());
+    view.focal = 200;
+    view.bias = 1.3f;
+    group.hero = 1;
+    view.coarse_heroes = 1;
+    group.levels[3].deviation = 0;
+    ASSERT_NO_FATAL_FAILURE(compare(false, skyCpu));
+
+    pass.terrain(view, sky, LUMINUMBRA_SOURCE_ROOT, 5);
+    EXPECT_EQ(view.use_hiz, 0u); // missed frame invalidates history
 }
 
 } // namespace

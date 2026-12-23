@@ -1,0 +1,242 @@
+#pragma once
+
+#include "../DrawHistory.h"
+#include "../RenderResourceHandles.h"
+#include "RhiBackend.h"
+
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <variant>
+
+namespace Luminumbra::Rendering {
+class RenderResourceRegistry;
+
+namespace Rhi {
+
+struct Capabilities {
+    Backend backend;
+    u32 fragment_texture_slots;
+    bool sampled_volume;
+};
+
+// Layout order, with an explicit binding for sparse or reordered sets.
+struct SampledTexture {
+    std::string_view name;
+    TextureHandle texture;
+    ViewDimension dimension = ViewDimension::Image2D;
+    bool allow_unbound = false;
+    int binding = -1;
+};
+
+void set_uniform(ProgramHandle, std::string_view, std::span<const Vec3>);
+
+struct Parameter {
+    std::string_view name;
+    std::variant<int, float, Vec2, Vec3, Mat4, std::span<const Vec3>> value;
+};
+
+enum class Blend {
+    Additive,
+    SourceAlpha
+};
+enum class BindingExit {
+    Keep,
+    Unbind
+};
+struct Extent {
+    u32 width, height;
+};
+
+// A window is always explicit. An empty or retired offscreen target must
+// never redirect a rejected operation to the window.
+struct Presentation {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
+    bool window;
+};
+struct ClearColor {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
+    bool set_viewport;
+    Extent restore_viewport{};
+    unsigned exit_binding = 0;
+};
+struct Resolve {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
+    TextureHandle output;
+    TargetHandle copy_to;
+    Extent copy_extent;
+    TextureHandle disocclusion{};
+};
+struct Deferred {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
+    bool depth_enabled;
+    TargetHandle copy_depth_from{};
+    TextureHandle second_color{};
+    ProgramHandle second_output_program{};
+    TextureHandle retained_array{};
+};
+struct Dome {
+    static constexpr HistoryClass history_class = HistoryClass::Sky;
+
+    bool cull_enabled;
+    bool inherited_target;
+    bool reduced;
+};
+struct Composite {
+    static constexpr HistoryClass history_class = HistoryClass::Sky;
+};
+struct Overlay {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
+    // When present, first copy the destination color for sampling.
+    TextureHandle snapshot{};
+    TextureHandle retained_position{};
+};
+using DrawState =
+    std::variant<Blend, ClearColor, Resolve, Deferred, Dome, Composite, Overlay, Presentation>;
+
+// Large indexed parameter sets use the same immediate Shader setters as the
+// small spans. Invoke only after validation and binding the selected program.
+// The encoder never retains the callable or allocates a closure.
+class ParameterWriter {
+public:
+    ParameterWriter() = default;
+    template<class F>
+    explicit ParameterWriter(const F& write)
+        : data_(&write)
+        , write_([](const void* data, ProgramHandle program) {
+            (*static_cast<const F*>(data))(program);
+        }) {}
+    void operator()(ProgramHandle program) const {
+        if (write_)
+            write_(data_, program);
+    }
+
+private:
+    const void* data_ = nullptr;
+    void (*write_)(const void*, ProgramHandle) = nullptr;
+};
+
+// Handles select a specific generation. All spans are consumed synchronously.
+struct Draw {
+    ProgramHandle program;
+    const RenderResourceRegistry& resources;
+    TargetHandle target;
+    u32 width;
+    u32 height;
+    GeometryHandle geometry;
+    DrawState state;
+    BindingExit binding_exit;
+    std::span<const SampledTexture> textures;
+    std::span<const Parameter> parameters{};
+    ParameterWriter write{};
+    TransparencyMasks transparency{};
+
+    HistoryClass history_class() const {
+        return std::visit(
+            []<class State>(const State&) {
+                if constexpr (std::is_same_v<State, Blend>)
+                    return HistoryClass::Transparent;
+                else
+                    return State::history_class;
+            },
+            state);
+    }
+};
+
+// Indexed, premultiplied UI in an active layer or the explicit window.
+// The UI pass selects its program and sets loose parameters before submission.
+struct UiDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Other;
+
+    const RenderResourceRegistry& resources;
+    ProgramHandle program;
+    GeometryHandle geometry;
+    int index_count;
+    TargetHandle target;
+    bool window;
+    TextureHandle image;
+    TextureHandle mask;
+    bool keep_image = false;
+};
+
+struct Blit {
+    const RenderResourceRegistry& resources;
+    TargetHandle source, destination;
+    Extent from, to;
+    bool window = false;
+};
+
+struct ComputeDispatch;
+struct SceneDraw;
+struct ShadowDraw;
+struct ParticleDraw;
+struct WaterfallDraw;
+struct WaterDraw;
+struct WaterResult;
+struct StaticBatch;
+struct GBufferBegin;
+struct GBufferProgram;
+struct SkinnedDraw;
+struct SkinnedCasterDraw;
+struct InstanceDraw;
+struct CasterDraw;
+struct ImpostorDraw;
+struct GlassAccum;
+struct GlassResolve;
+struct AtlasBake;
+class BakedAtlas;
+struct FoliageDraw;
+struct FoliageResult;
+
+class CommandEncoder {
+public:
+    virtual ~CommandEncoder() = default;
+    // Rejection leaves the current command stream and state untouched.
+    [[nodiscard]] virtual bool draw(const Draw& draw) = 0;
+    [[nodiscard]] virtual bool draw_ui(const UiDraw& draw) = 0;
+    [[nodiscard]] bool draw_fullscreen(const Draw& command) {
+        return draw(command);
+    }
+    [[nodiscard]] virtual bool dispatch(const ComputeDispatch& command) = 0;
+    [[nodiscard]] virtual bool present(const Blit& blit) = 0;
+    [[nodiscard]] virtual bool copy_depth(const Blit& blit, bool already_copied) = 0;
+    [[nodiscard]] virtual bool
+    copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
+    [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
+    [[nodiscard]] virtual FoliageResult draw_foliage(const FoliageDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_particles(const ParticleDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_waterfalls(const WaterfallDraw& draw) = 0;
+    [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
+    [[nodiscard]] virtual BakedAtlas bake_atlas(const AtlasBake&, std::string& error) = 0;
+    [[nodiscard]] virtual bool begin_gbuffer(const GBufferBegin&) = 0;
+    [[nodiscard]] virtual bool bind_gbuffer(const GBufferProgram&) = 0;
+    [[nodiscard]] virtual bool draw_skinned(const SkinnedDraw&) = 0;
+    [[nodiscard]] virtual bool draw_skinned_caster(const SkinnedCasterDraw&) = 0;
+    [[nodiscard]] virtual bool draw_instances(const InstanceDraw&) = 0;
+    [[nodiscard]] virtual bool draw_casters(const CasterDraw&) = 0;
+    [[nodiscard]] virtual bool draw_impostors(const ImpostorDraw&) = 0;
+    [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
+    [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;
+};
+
+class Device {
+public:
+    virtual ~Device() = default;
+    [[nodiscard]] virtual Capabilities capabilities() const = 0;
+    virtual CommandEncoder& graphics() = 0;
+};
+
+// The render thread owns the current context. No selection or device creation
+// happens here. The headless Diligent probe remains a separate test target.
+Device& current_device();
+
+} // namespace Rhi
+} // namespace Luminumbra::Rendering

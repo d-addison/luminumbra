@@ -2,6 +2,7 @@
 
 #include "../core/ResidencyContract.h"
 
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -13,6 +14,25 @@ namespace luminumbra::mods {
 inline constexpr std::size_t kMaxManifestBytes = 65536;
 inline constexpr std::size_t kMaxModRelations = 128;
 inline constexpr std::size_t kMaxModCount = 1024;
+
+// Authoring schemas scoped strictly to the client_cosmetic mod tier (render/client
+// residency only; they never enter sim_data authority or world_hash).
+inline constexpr auto kClientCosmeticAudioSchemas = std::to_array<std::string_view>({
+    "luminumbra.acoustic_profile.v1",
+    "luminumbra.ambient_layer.v1",
+    "luminumbra.weather_loop_set.v1",
+    "luminumbra.thunder_profile.v1",
+    "luminumbra.audio_bank_manifest.v1",
+});
+
+[[nodiscard]] constexpr bool IsClientCosmeticAudioSchema(std::string_view schema) noexcept {
+    for (const std::string_view candidate : kClientCosmeticAudioSchemas) {
+        if (candidate == schema) {
+            return true;
+        }
+    }
+    return false;
+}
 
 enum class ModTier {
     ClientCosmetic,

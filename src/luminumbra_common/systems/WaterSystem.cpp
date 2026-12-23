@@ -13,8 +13,10 @@
 #include "WeatherSystem.h" // Weather-driven per-cell rain.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono> // (water-kernel perf) sub-phase wall timers — telemetry only, never hashed
 #include <cmath>
+#include <exception>
 #include <glm/gtx/compatibility.hpp>
 #include <limits>
 #include <memory>
@@ -304,7 +306,19 @@ int PositiveMod(int value, int divisor) {
     return result < 0 ? result + divisor : result;
 }
 
+// While a worker steps one chunk of the parallel interior pass, the kernel's dirty marks are
+// only counted here. The marks feed shared, order-sensitive queues (distant-world change
+// notices and the water-change queue), so update() replays them in chunk-id order after the join.
+int*& DeferredWaterMarks() {
+    thread_local int* marks = nullptr;
+    return marks;
+}
+
 void MarkRuntimeWaterMutation(Chunk& chunk, bool make_authoritative = false) {
+    if (DeferredWaterMarks() != nullptr && !make_authoritative) {
+        ++*DeferredWaterMarks();
+        return;
+    }
     if (make_authoritative || chunk.has_water_authority())
         chunk.mark_water_data_dirty();
     else
@@ -356,7 +370,8 @@ void StepChunkWaterFixed(Chunk& c,
                          const WeatherSystem* weather_rain,
                          std::int32_t weather_scale_mm,
                          WaterKernels::Result& result,
-                         WaterKernels::OverflowPolicy policy) {
+                         WaterKernels::OverflowPolicy policy,
+                         bool advance_cadence) {
     const int res = GetWaterResolution(c);
     if (!HasCompleteIntegerWaterGrid(c, res))
         return;
@@ -480,6 +495,10 @@ void StepChunkWaterFixed(Chunk& c,
     // At the Medium default these are the exact historical integers -> byte-identical.
     const std::int32_t min_flow_mm = MinFlowForResolution(res);
     auto compute_edge = [&](std::size_t i, std::size_t j, std::size_t eidx) {
+        // Two dry cells at rest have no donor. Any tentative slope flow
+        // would clamp back to zero before transfer.
+        if ((depth[i] | depth[j] | flux[eidx]) == 0)
+            return;
         const std::int64_t dSurf = surf[i] - surf[j];
         const auto k_accel = KAccelForEdge(res, surf[i], bed[i], surf[j], bed[j]);
         std::int64_t q =
@@ -637,7 +656,7 @@ void StepChunkWaterFixed(Chunk& c,
     out_depth_before += sum_before;
     out_depth_after += sum_after;
     c.max_water_delta_last_tick = static_cast<float>(max_delta) / static_cast<float>(MM_PER_M);
-    if (max_delta > 1) {
+    if (advance_cadence && max_delta > 1) {
         result.water_mesh_invalidated = WaterKernels::AdvanceWaterMeshCadence(c);
     }
     if (max_delta > 0 || !std::equal(flux.begin(), flux.end(), tl_flux_entry.begin())) {
@@ -658,10 +677,13 @@ bool WaterKernels::AdvanceWaterMeshCadence(Chunk& chunk) noexcept {
     return false;
 }
 
-WaterKernels::Result WaterKernels::StepInterior(Chunk& chunk,
-                                                SHIELD_WorldSystem& shield,
-                                                const InteriorInputs& inputs,
-                                                OverflowPolicy policy) {
+namespace WaterKernels {
+namespace {
+Result RunInterior(Chunk& chunk,
+                   SHIELD_WorldSystem& shield,
+                   const InteriorInputs& inputs,
+                   OverflowPolicy policy,
+                   bool advance_cadence) {
     Result result;
     const int resolution = GetWaterResolution(chunk);
     if (!HasCompleteIntegerWaterGrid(chunk, resolution)) {
@@ -686,7 +708,139 @@ WaterKernels::Result WaterKernels::StepInterior(Chunk& chunk,
                         inputs.weather_rain,
                         inputs.weather_scale_mm,
                         result,
-                        policy);
+                        policy,
+                        advance_cadence);
+    return result;
+}
+} // namespace
+} // namespace WaterKernels
+
+WaterKernels::Result WaterKernels::StepInterior(Chunk& chunk,
+                                                SHIELD_WorldSystem& shield,
+                                                const InteriorInputs& inputs,
+                                                OverflowPolicy policy) {
+    return RunInterior(chunk, shield, inputs, policy, true);
+}
+
+void WaterKernels::ActivityBaseline::Reset() noexcept {
+    m_depth.clear();
+    m_resolution = 0;
+    m_finalized = false;
+}
+
+bool WaterKernels::ActivityBaseline::Matches(const Chunk& chunk) const noexcept {
+    return !m_finalized && m_resolution != 0 && m_id == chunk.get_id() &&
+           m_resolution == GetWaterResolution(chunk) &&
+           HasCompleteIntegerWaterGrid(chunk, m_resolution) &&
+           m_depth.size() == chunk.water_depth_mm.size();
+}
+
+bool WaterKernels::ActivityBaseline::Capture(const Chunk& chunk) {
+    if (m_finalized) {
+        return false;
+    }
+    if (m_resolution != 0) {
+        return Matches(chunk);
+    }
+    const int resolution = GetWaterResolution(chunk);
+    if (!HasCompleteIntegerWaterGrid(chunk, resolution)) {
+        return false;
+    }
+    m_depth = chunk.water_depth_mm;
+    m_id = chunk.get_id();
+    m_resolution = resolution;
+    m_calm_ticks = chunk.ticks_below_threshold;
+    m_sleeping = chunk.is_water_sleeping.load(std::memory_order_relaxed);
+    return true;
+}
+
+WaterKernels::Result WaterKernels::ActivityBaseline::Inject(Chunk& chunk,
+                                                            std::size_t cell,
+                                                            std::int32_t millimetres,
+                                                            OverflowPolicy policy) {
+    Result result;
+    const auto resolution = GetWaterResolution(chunk);
+    if (m_finalized || !HasCompleteIntegerWaterGrid(chunk, resolution) ||
+        (m_resolution != 0 && !Matches(chunk)) || cell >= chunk.water_depth_mm.size() ||
+        millimetres < 0) {
+        return result;
+    }
+    const std::int64_t before = chunk.water_depth_mm[cell];
+    const auto after =
+        ClampWaterDepth(static_cast<std::int64_t>(ClampWaterDepth(before)) + millimetres);
+    result.saturated = after - before != millimetres;
+    if (policy == OverflowPolicy::Refuse && result.saturated) {
+        return result;
+    }
+    if (after != before) {
+        if (!Capture(chunk)) {
+            return result;
+        }
+        chunk.water_depth_mm[cell] = after;
+        if (chunk.water_level_data.size() == chunk.water_depth_mm.size()) {
+            chunk.water_level_data[cell] =
+                static_cast<float>(static_cast<std::int64_t>(chunk.water_bed_mm[cell]) + after) /
+                1000.0f;
+        }
+        chunk.is_water_sleeping.store(false, std::memory_order_relaxed);
+        MarkRuntimeWaterMutation(chunk);
+    }
+    result.applied = true;
+    result.source_mm = after - before;
+    result.depth_before = before;
+    result.depth_after = after;
+    result.cells_visited = 1;
+    return result;
+}
+
+WaterKernels::Result WaterKernels::ActivityBaseline::StepInterior(Chunk& chunk,
+                                                                  SHIELD_WorldSystem& shield,
+                                                                  const InteriorInputs& inputs,
+                                                                  OverflowPolicy policy) {
+    if (inputs.rain_mm < 0 || inputs.evap_mm < 0 || inputs.weather_scale_mm < 0 ||
+        !Capture(chunk)) {
+        return {};
+    }
+    // Defer all cadence effects, including the mesh invalidation version.
+    return RunInterior(chunk, shield, inputs, policy, false);
+}
+
+WaterKernels::Result WaterKernels::ActivityBaseline::Finalize(Chunk& chunk, bool advance_calm) {
+    Result result;
+    if (!Matches(chunk)) {
+        return result;
+    }
+    std::int64_t delta = 0;
+    for (std::size_t cell = 0; cell < m_depth.size(); ++cell) {
+        const auto change = static_cast<std::int64_t>(chunk.water_depth_mm[cell]) - m_depth[cell];
+        delta = std::max(delta, change < 0 ? -change : change);
+    }
+    const auto previous_delta = chunk.max_water_delta_last_tick;
+    const auto previous_calm = chunk.ticks_below_threshold;
+    const auto previous_sleep = chunk.is_water_sleeping.load();
+    chunk.max_water_delta_last_tick = static_cast<float>(delta) / 1000.0f;
+    if (delta > 1) {
+        result.water_mesh_invalidated = AdvanceWaterMeshCadence(chunk);
+    }
+    if (delta > 0) {
+        chunk.ticks_below_threshold = 0;
+        chunk.is_water_sleeping.store(false);
+    } else if (advance_calm) {
+        chunk.ticks_below_threshold =
+            m_calm_ticks < std::numeric_limits<int>::max() ? m_calm_ticks + 1 : m_calm_ticks;
+        chunk.is_water_sleeping.store(m_sleeping || chunk.ticks_below_threshold >= 120);
+    } else {
+        chunk.ticks_below_threshold = m_calm_ticks;
+        chunk.is_water_sleeping.store(m_sleeping);
+    }
+    if (previous_delta != chunk.max_water_delta_last_tick ||
+        previous_calm != chunk.ticks_below_threshold ||
+        previous_sleep != chunk.is_water_sleeping.load()) {
+        MarkWaterBookkeeping(chunk);
+    }
+    m_finalized = true;
+    result.applied = true;
+    result.cells_visited = m_depth.size();
     return result;
 }
 
@@ -916,10 +1070,9 @@ Vec3 WaterSystem::get_camera_position(entt::registry& registry) const {
 }
 
 std::vector<std::shared_ptr<HighWaterSeedInputs>>
-WaterSystem::prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
-                                            bool defer_fallback,
-                                            std::span<const std::vector<float>> terrain) {
-    // At most six handles in live play; boot uses one per resident init candidate.
+WaterSystem::prepare_high_water_seed_inputs(std::span<Chunk* const> to_init) {
+    // Only take completed worker payloads. Leave misses empty so boot jobs can
+    // prepare them or live initialization can batch the entire terrain grid.
     std::vector<std::shared_ptr<HighWaterSeedInputs>> high_seed_inputs;
     if (m_sim_resolution == HighWaterSeedInputs::kResolution) {
         if (to_init.size() > high_seed_inputs.max_size()) {
@@ -945,15 +1098,6 @@ WaterSystem::prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
             } else {
                 ++m_seed_attribution.fallback_columns;
                 inputs.reset();
-                if (!defer_fallback) {
-                    inputs = std::make_shared<HighWaterSeedInputs>();
-                    inputs->generation = generation;
-                    ComputeWaterSeedInputs(*inputs,
-                                           chunk.get_coords(),
-                                           m_sim_resolution,
-                                           *m_shield_system,
-                                           terrain[i]);
-                }
             }
             high_seed_inputs[i] = std::move(inputs);
         }
@@ -1014,73 +1158,34 @@ void WaterSystem::initialize_water_chunks(std::span<Chunk* const> pending,
         const auto seed_start = WaterAttribution::CurrentFrame()
                                     ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-        // (worst-frame fix) The dominant moving cost is INIT re-sampling worldgen per cell
-        // (~16ms/frame, profiled). The terrain half (GetTerrainHeightAt) is BYTE-IDENTICAL to the
-        // heightmap the mesher already computed into heightmap_data (proven by the EXPECT_EQ parity
-        // gate), so REUSE it — a cheap array read instead of a ~125us multi-octave
-        // sample. Read it HERE on the MAIN THREAD: an active chunk's LIVE heightmap_data is only
-        // ever (re)written by the main-thread LOD publish (process_completed_meshing_jobs);
-        // off-thread meshing writes scratch/pending, never the live array. So this read cannot
-        // race, and the initializer below gets a PRIVATE copy (never touches live heightmap_data).
-        const int hm_stride = CHUNK_SIZE_X + 1; // heightmap is (CHUNK_SIZE_X+1)^2, x-fastest
-        // The heightmap-node reuse below requires each water-cell CENTRE to land on an
-        // integer heightmap node: centre = step*x + step/2 with step = CHUNK_SIZE_X /
-        // resolution, so step must divide evenly AND be even (Medium: step 2 -> node
-        // 2x+1, the historical fast path). Generated High cells (step 1) retain exact
-        // scalar samples at half-metre centres; admitted edits interpolate their heightmap.
-        const int hm_step = (m_sim_resolution > 0 && CHUNK_SIZE_X % m_sim_resolution == 0)
-                                ? CHUNK_SIZE_X / m_sim_resolution
-                                : 0;
-        const bool reuse_heightmap = hm_step > 0 && hm_step % 2 == 0;
-        std::vector<std::vector<float>> terrain_seed(
-            to_init.size()); // [i] empty => use analytic terrain samples
-        {
-            const int res = m_sim_resolution;
-            for (std::size_t i = 0; i < to_init.size(); ++i) {
-                const Chunk* cp = to_init[i];
-                const bool edited = deterministic_authority &&
-                                    cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
-                // Generated terrain reuses only exact LOD0 nodes; coarser renderer data
-                // may differ from the sampler. Admitted edits own their heightmap at every
-                // renderer LOD, including interpolated High cell centres.
-                if (!edited &&
-                    (!reuse_heightmap || cp->current_lod.load(std::memory_order_acquire) != 0))
-                    continue;
-                if (cp->heightmap_data.size() != static_cast<std::size_t>(hm_stride * hm_stride))
-                    continue;
-                terrain_seed[i].resize(static_cast<std::size_t>(res) *
-                                       static_cast<std::size_t>(res));
-                for (int z = 0; z < res; ++z) {
-                    for (int x = 0; x < res; ++x) {
-                        // Even steps hit exact heightmap nodes, including the historical
-                        // Medium path. High edits interpolate the four surrounding nodes.
-                        const int node_x = hm_step * x + hm_step / 2;
-                        const int node_z = hm_step * z + hm_step / 2;
-                        const auto node = static_cast<std::size_t>(node_x + node_z * hm_stride);
-                        float height = cp->heightmap_data[node];
-                        if (hm_step % 2 != 0) {
-                            // Edited High cells lie halfway between four heightmap nodes.
-                            const float top =
-                                height + (cp->heightmap_data[node + 1] - height) * 0.5f;
-                            const float bottom_left = cp->heightmap_data[node + hm_stride];
-                            const float bottom =
-                                bottom_left +
-                                (cp->heightmap_data[node + hm_stride + 1] - bottom_left) * 0.5f;
-                            height = top + (bottom - top) * 0.5f;
-                        }
-                        terrain_seed[i][static_cast<std::size_t>(z * res + x)] = height;
-                    }
-                }
-            }
+        // Only the owner publishes the live heightmap. Copy the cell heights
+        // here before dispatch so workers never observe a renderer LOD change.
+        const int res = m_sim_resolution;
+        const bool exact_nodes = CHUNK_SIZE_X % (2 * res) == 0 && CHUNK_SIZE_Z % (2 * res) == 0;
+        std::vector<std::vector<float>> terrain_seed(to_init.size());
+        for (std::size_t i = 0; i < to_init.size(); ++i) {
+            const Chunk* cp = to_init[i];
+            const bool edited = deterministic_authority &&
+                                cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+            // Generated beds can reuse only exact LOD0 nodes. Admitted edits
+            // own their heightmap at any LOD, including High half-cell centres.
+            if (!edited && (!exact_nodes || cp->current_lod.load(std::memory_order_acquire) != 0))
+                continue;
+            if (cp->heightmap_data.empty())
+                continue;
+            auto& heights = terrain_seed[i];
+            heights.resize(static_cast<std::size_t>(res * res));
+            if (!SampleWaterSeedHeightmap(heights, cp->heightmap_data, res))
+                heights.clear(); // incomplete heightmap uses analytic fallback
         }
 
         // A ready payload only avoids sampling; it never affects selection, the cap,
         // publication, or cell order. Retire the request even on fallback so a late
         // worker cannot retain storage in an already initialized column.
         // At most six handles in live play; boot uses one per resident init candidate.
-        auto high_seed_inputs =
-            use_seed_inputs ? prepare_high_water_seed_inputs(to_init, parallel_boot, terrain_seed)
-                            : std::vector<std::shared_ptr<HighWaterSeedInputs>>{};
+        auto high_seed_inputs = use_seed_inputs
+                                    ? prepare_high_water_seed_inputs(to_init)
+                                    : std::vector<std::shared_ptr<HighWaterSeedInputs>>{};
         if (parallel_boot) {
             high_seed_inputs.resize(to_init.size());
             std::vector<Job> jobs;
@@ -1217,11 +1322,11 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     const bool rivers_enabled = m_shield_system->get_params().rivers_enabled;
     // Legacy session resolutions have at most 256 cells. An explicit complete
     // bed takes precedence; otherwise an edited chunk owns its heightmap.
-    std::array<float, HighWaterSeedInputs::kCells> edited_terrain{};
+    std::array<float, HighWaterSeedInputs::kCells> sampled_terrain{};
     if (rivers_enabled && edited_bed && terrain.size() != sim_size &&
         SampleWaterSeedHeightmap(
-            std::span(edited_terrain).first(sim_size), cp->heightmap_data, initial_resolution)) {
-        terrain = std::span(edited_terrain).first(sim_size);
+            std::span(sampled_terrain).first(sim_size), cp->heightmap_data, initial_resolution)) {
+        terrain = std::span(sampled_terrain).first(sim_size);
     }
     const bool have_terrain = (terrain.size() == sim_size);
     const auto cell_world_x = [&](int x) {
@@ -1237,10 +1342,10 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     // position (height_sampling_equivalence_test), but resolves each hydro region once
     // per call instead of taking the shared hydro-cache lock four times per cell. That
     // lock traffic contends with streaming workers and dominated the init tail.
-    std::vector<float> sampled_terrain;
+    static_assert(CHUNK_SIZE_X * CHUNK_SIZE_Z <= HighWaterSeedInputs::kCells);
     if (!inputs && !have_terrain) {
-        std::vector<float> xs(sim_size);
-        std::vector<float> zs(sim_size);
+        std::array<float, HighWaterSeedInputs::kCells> xs;
+        std::array<float, HighWaterSeedInputs::kCells> zs;
         for (int z = 0; z < initial_resolution; ++z) {
             for (int x = 0; x < initial_resolution; ++x) {
                 const std::size_t cell = static_cast<std::size_t>(z * initial_resolution + x);
@@ -1248,7 +1353,6 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
                 zs[cell] = cell_world_z(z);
             }
         }
-        sampled_terrain.resize(sim_size);
         m_shield_system->ComputeShapedHeightsAtPositions(
             xs.data(), zs.data(), sim_size, sampled_terrain.data());
     }
@@ -1303,6 +1407,20 @@ void WaterSystem::retain_mesh_invalidation(ChunkID id) {
 
 void WaterSystem::acknowledge_mesh_invalidation(ChunkID id) {
     m_mesh_invalidations.erase(id);
+}
+
+WaterKernels::ActivityBaseline& WaterSystem::activity_for(Chunk& chunk) {
+    const auto [position, inserted] =
+        m_activity_indices.try_emplace(chunk.get_id(), m_activity_count);
+    if (inserted) {
+        if (m_activity_count == m_activity_targets.size()) {
+            m_activity_targets.emplace_back();
+        }
+        auto& target = m_activity_targets[m_activity_count++];
+        target.chunk = &chunk;
+        target.baseline.Reset();
+    }
+    return m_activity_targets[position->second].baseline;
 }
 
 void WaterSystem::inject_water_sources(entt::registry& registry, bool deterministic_authority) {
@@ -1365,6 +1483,12 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
             // sim-relevant float mutation the mm solver never saw.
             const std::int32_t add_mm = QuantizedWaterMm(water_added * 1000.0f + 0.5f);
             if (add_mm > 0 && index < static_cast<int>(chunk.water_depth_mm.size())) {
+                // Capture once, before the first accepted millimetre. Keep the legacy
+                // wake and dirty marks even for a spring already at saturation.
+                if (chunk.water_depth_mm[static_cast<std::size_t>(index)] <
+                    std::numeric_limits<std::int32_t>::max()) {
+                    activity_for(chunk).Capture(chunk);
+                }
                 m_debug_source_injected_mm +=
                     AddWaterDepth(chunk.water_depth_mm[static_cast<std::size_t>(index)], add_mm);
                 if (index < static_cast<int>(chunk.water_level_data.size()) &&
@@ -1383,6 +1507,26 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
             }
         }
     }
+}
+
+bool WaterSystem::HasPerpetualBootRiver(const entt::registry& registry) const {
+    if (!m_boot_settle_mode || m_boot_paused || m_regional_scheduling || !m_active_chunks ||
+        m_finite_hydrology || m_rain_mm_per_tick > 0 || m_evap_mm_per_tick > 0 ||
+        (m_weather_rain && m_weather_rain_scale_mm > 0) ||
+        !registry.view<const Components::FlowingWaterSourceComponent>().empty())
+        return false;
+
+    // The uncapped init pass has built the fixed-point source masks. A preset
+    // can enable rivers without a single channel in the resident footprint.
+    for (const auto& [id, chunk] : *m_active_chunks) {
+        (void)id;
+        if (chunk && chunk->has_water_sim.load(std::memory_order_acquire) &&
+            std::any_of(chunk->water_src_mm.begin(),
+                        chunk->water_src_mm.end(),
+                        [](std::int32_t rate) { return rate > 0; }))
+            return true;
+    }
+    return false;
 }
 
 bool WaterSystem::TryContinueSleepingBootPasses(
@@ -1466,6 +1610,112 @@ bool WaterSystem::TryContinueSleepingBootPasses(
     return true;
 }
 
+namespace {
+
+WaterKernels::Result StepLegacyInterior(Chunk& chunk,
+                                        SHIELD_WorldSystem& shield,
+                                        const WaterKernels::InteriorInputs& inputs,
+                                        bool boot_settle) {
+    // Dry land stays in the boot window until its sleep counter matures.
+    // Every tentative outflow there clamps to zero. Require a complete cached
+    // spring mask and no momentum so the full step still handles first use,
+    // repairs and dirty marks. Seams can deliver water later in this pass.
+    const auto zero = [](std::int32_t value) {
+        return value == 0;
+    };
+    const auto& depth = chunk.water_depth_mm;
+    const auto& flux = chunk.water_edge_flux;
+    const auto& springs = chunk.water_src_mm;
+    const auto& bed = chunk.water_bed_mm;
+    if (boot_settle && !inputs.finite_hydrology && !inputs.weather_rain && inputs.rain_mm == 0 &&
+        HasCompleteIntegerWaterGrid(chunk, GetWaterResolution(chunk)) &&
+        springs.size() == depth.size() && flux.size() == 2 * depth.size() &&
+        std::all_of(depth.begin(), depth.end(), zero) &&
+        std::all_of(springs.begin(), springs.end(), zero) &&
+        std::all_of(flux.begin(), flux.end(), zero) &&
+        std::all_of(bed.begin(), bed.end(), [](std::int32_t mm) { return mm >= 0; })) {
+        if (chunk.water_level_data.size() == bed.size()) {
+            std::transform(
+                bed.begin(), bed.end(), chunk.water_level_data.begin(), [](std::int32_t mm) {
+                    return static_cast<float>(mm) / static_cast<float>(MM_PER_M);
+                });
+        }
+        chunk.max_water_delta_last_tick = 0.0f;
+        return {.applied = true, .cells_visited = depth.size()};
+    }
+    return WaterKernels::StepInterior(
+        chunk, shield, inputs, WaterKernels::OverflowPolicy::Saturate);
+}
+
+// Interior kernels of one update() window, spread over the job system. Each kernel reads and
+// writes only its own chunk (plus thread-local scratch), so chunks are independent. Everything
+// shared and order-sensitive (dirty-mark queues, mesh invalidations, mass totals) stays in
+// update()'s id-ordered serial pass, which consumes `results` and `marks` afterwards: the
+// outcome is byte-identical to stepping the window serially.
+//
+// The calling thread drains the window too, so progress never depends on worker availability.
+// Late jobs find `closed` set and return without touching chunk memory; the caller waits only
+// for workers that are mid-chunk, and a job that never gets scheduled costs nothing.
+struct ParallelInteriorStep {
+    std::vector<Chunk*> chunks;
+    std::vector<WaterKernels::Result> results;
+    std::vector<std::uint8_t> marks;
+    SHIELD_WorldSystem* shield = nullptr;
+    WaterKernels::InteriorInputs inputs;
+    bool boot_settle = false;
+    std::atomic<std::size_t> next{0};
+    std::atomic<int> in_flight{0};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+
+    void fail(std::exception_ptr cause) {
+        bool expected = false;
+        if (failed.compare_exchange_strong(expected, true))
+            error = std::move(cause);
+        next.store(chunks.size(), std::memory_order_relaxed);
+    }
+
+    void drain() {
+        struct MarkScope {
+            int count = 0;
+            MarkScope() {
+                DeferredWaterMarks() = &count;
+            }
+            ~MarkScope() {
+                DeferredWaterMarks() = nullptr;
+            }
+        };
+        for (;;) {
+            const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= chunks.size())
+                return;
+            if (!chunks[i])
+                continue; // Stepped on the owner after the worker drain.
+            try {
+                MarkScope scope;
+                results[i] = StepLegacyInterior(*chunks[i], *shield, inputs, boot_settle);
+                marks[i] = static_cast<std::uint8_t>(std::min(scope.count, 255));
+            } catch (...) {
+                fail(std::current_exception());
+                return;
+            }
+        }
+    }
+
+    void run_on_worker() {
+        in_flight.fetch_add(1, std::memory_order_seq_cst);
+        if (!closed.load(std::memory_order_seq_cst))
+            drain();
+        in_flight.fetch_sub(1, std::memory_order_seq_cst);
+    }
+};
+
+constexpr std::size_t kParallelInteriorMinChunks = 16;
+constexpr std::size_t kParallelInteriorChunksPerJob = 8;
+
+} // namespace
+
 void WaterSystem::update(entt::registry& registry,
                          const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& active_chunks,
                          bool deterministic_authority) {
@@ -1524,9 +1774,8 @@ void WaterSystem::update(entt::registry& registry,
         WaterDetailLevel level;
     };
     std::vector<ResizeRequest> resize_requests;
-    // Preserve the historical active-map order and deterministic initialization cap.
+    // Select uninitialized chunks in canonical ChunkID order across STL implementations.
     std::vector<Chunk*> to_init;
-    bool init_cap_reached = false;
     const auto chunk_less = [](const Chunk* lhs, const Chunk* rhs) {
         return lhs->get_id() < rhs->get_id();
     };
@@ -1560,9 +1809,10 @@ void WaterSystem::update(entt::registry& registry,
                     resize_requests.push_back(request);
                 }
             }
-        } else if (deterministic_authority) {
+        } else {
             // Live admission retains only the six lowest ids, so selection storage
-            // stays bounded even with a large participating set. Boot keeps all candidates.
+            // stays bounded and STL-independent even with a large participating set.
+            // Boot-settle mode keeps all pending candidates so boot can reach its fixed point.
             if (m_boot_settle_mode || to_init.size() < MAX_WATER_INITS_PER_TICK) {
                 to_init.push_back(chunk_ptr.get());
                 if (!m_boot_settle_mode)
@@ -1572,19 +1822,9 @@ void WaterSystem::update(entt::registry& registry,
                 to_init.back() = chunk_ptr.get();
                 std::push_heap(to_init.begin(), to_init.end(), chunk_less);
             }
-        } else if (!init_cap_reached) {
-            //  boot-settle mode: no init cap — seed the ENTIRE pending backlog this
-            // call so the boot settle can reach its fixed point (see SetBootSettleMode).
-            if (!m_boot_settle_mode &&
-                static_cast<int>(to_init.size()) >= MAX_WATER_INITS_PER_TICK) {
-                init_cap_reached = true; // same cap as the old water_inits_this_tick counter
-            } else {
-                to_init.push_back(chunk_ptr.get());
-            }
         }
     }
-    if (deterministic_authority)
-        std::sort(to_init.begin(), to_init.end(), chunk_less);
+    std::sort(to_init.begin(), to_init.end(), chunk_less);
     if (!resize_requests.empty()) {
         std::sort(resize_requests.begin(),
                   resize_requests.end(),
@@ -1615,6 +1855,8 @@ void WaterSystem::update(entt::registry& registry,
         dbg_split(m_dbg_water.init);
     }
 
+    m_activity_indices.clear();
+    m_activity_count = 0;
     inject_water_sources(registry, deterministic_authority);
 
     // --- Step 2: Wake up sleeping chunks that are adjacent to active ones (propagation) ---
@@ -1814,19 +2056,68 @@ void WaterSystem::update(entt::registry& registry,
     // argument — they feed only the debug mass invariant below, never the hash).
     std::int64_t depth_before = 0, depth_after = 0;
     std::int64_t src_mm = 0, sink_mm = 0;
+    const WaterKernels::InteriorInputs interior_inputs{.finite_hydrology = m_finite_hydrology,
+                                                       .rain_mm = m_rain_mm_per_tick,
+                                                       .evap_mm = m_evap_mm_per_tick,
+                                                       .weather_rain = m_weather_rain,
+                                                       .weather_scale_mm = m_weather_rain_scale_mm};
+    // Large windows step their chunk kernels in parallel (see ParallelInteriorStep); the id-ordered
+    // loop below then replays each chunk's dirty marks exactly where the serial kernel made them.
+    // Only spring targets need the owner-thread activity baseline.
+    std::shared_ptr<ParallelInteriorStep> parallel;
+    if (m_job_system != nullptr && m_weather_rain == nullptr &&
+        chunks_to_sim.size() >= kParallelInteriorMinChunks && !m_job_system->is_current_worker()) {
+        const std::size_t workers = m_job_system->get_runtime_stats().worker_count;
+        if (workers > 0) {
+            parallel = std::make_shared<ParallelInteriorStep>();
+            parallel->chunks = chunks_to_sim;
+            if (!m_activity_indices.empty()) {
+                for (auto*& target : parallel->chunks) {
+                    if (m_activity_indices.contains(target->get_id()))
+                        target = nullptr;
+                }
+            }
+            parallel->results.assign(chunks_to_sim.size(), WaterKernels::Result{});
+            parallel->marks.assign(chunks_to_sim.size(), 0);
+            parallel->shield = m_shield_system;
+            parallel->inputs = interior_inputs;
+            parallel->boot_settle = m_boot_settle_mode;
+            const std::size_t job_count =
+                std::min(workers,
+                         (chunks_to_sim.size() + kParallelInteriorChunksPerJob - 1) /
+                             kParallelInteriorChunksPerJob);
+            std::vector<Job> jobs;
+            jobs.reserve(job_count);
+            for (std::size_t j = 0; j < job_count; ++j) {
+                jobs.emplace_back([state = parallel] { state->run_on_worker(); });
+            }
+            (void)m_job_system->dispatch_batch(jobs, JobPriority::High);
+            parallel->drain();
+            parallel->closed.store(true, std::memory_order_seq_cst);
+            while (parallel->in_flight.load(std::memory_order_seq_cst) > 0)
+                std::this_thread::yield();
+            if (parallel->failed.load(std::memory_order_seq_cst))
+                std::rethrow_exception(parallel->error);
+        }
+    }
+    std::size_t window_index = 0;
     for (Chunk* chunk : chunks_to_sim) {
         if (deterministic_authority && !chunk->has_water_authority()) {
             chunk->mark_water_data_dirty();
         }
-        const auto result =
-            WaterKernels::StepInterior(*chunk,
-                                       *m_shield_system,
-                                       {.finite_hydrology = m_finite_hydrology,
-                                        .rain_mm = m_rain_mm_per_tick,
-                                        .evap_mm = m_evap_mm_per_tick,
-                                        .weather_rain = m_weather_rain,
-                                        .weather_scale_mm = m_weather_rain_scale_mm},
-                                       WaterKernels::OverflowPolicy::Saturate);
+        WaterKernels::Result result;
+        if (m_activity_indices.contains(chunk->get_id())) {
+            result = activity_for(*chunk).StepInterior(
+                *chunk, *m_shield_system, interior_inputs, WaterKernels::OverflowPolicy::Saturate);
+        } else if (parallel) {
+            result = parallel->results[window_index];
+            for (int mark = 0; mark < parallel->marks[window_index]; ++mark)
+                MarkRuntimeWaterMutation(*chunk);
+        } else {
+            result =
+                StepLegacyInterior(*chunk, *m_shield_system, interior_inputs, m_boot_settle_mode);
+        }
+        ++window_index;
         src_mm += result.source_mm;
         sink_mm += result.sink_mm;
         depth_before += result.depth_before;
@@ -1867,6 +2158,16 @@ void WaterSystem::update(entt::registry& registry,
     }
     dbg_split(m_dbg_water.seam);
 
+    // This also covers sources outside the solver window.
+    for (std::size_t index = 0; index < m_activity_count; ++index) {
+        auto& target = m_activity_targets[index];
+        const auto result = target.baseline.Finalize(*target.chunk, true);
+        if (result.water_mesh_invalidated)
+            m_mesh_invalidations.insert(target.chunk->get_id());
+        if (deterministic_authority)
+            MarkWaterBookkeeping(*target.chunk, true);
+    }
+
     m_dbg_last_source_mm = src_mm;
     m_dbg_last_sink_mm = sink_mm;
     m_dbg_mass_ok = ((depth_after - depth_before) == (src_mm - sink_mm));
@@ -1877,6 +2178,12 @@ void WaterSystem::update(entt::registry& registry,
     const float SLEEP_THRESHOLD = 0.0001f; // The max water level change to be considered "calm"
 
     for (Chunk* chunk : chunks_to_sim) {
+        if (m_activity_indices.contains(chunk->get_id())) {
+            if (m_sim_resolution != static_cast<int>(WaterDetailLevel::Medium)) {
+                m_water_activity_cache[chunk->get_id()] = WaterActivityScore(*chunk);
+            }
+            continue;
+        }
         const auto previous_counter = chunk->ticks_below_threshold;
         const bool was_sleeping = chunk->is_water_sleeping.load(std::memory_order_relaxed);
         if (chunk->max_water_delta_last_tick < SLEEP_THRESHOLD) {

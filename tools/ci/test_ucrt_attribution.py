@@ -17,6 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ci_shell import bash_executable
 from test_check_worldgen_probe_smoke import valid_report
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 SCRIPT = Path(__file__).with_name("ucrt_attribution.sh")
 CHECKER = SCRIPT.with_name("check_worldgen_probe_smoke.py")
 BASH = None
@@ -123,6 +126,8 @@ elif name == "cmake":
         build = local(args[-1])
         expected = ["--preset", "release", "-DPython3_EXECUTABLE=" + Path(sys.executable).as_posix(),
                     "-B", build.relative_to(root).as_posix()]
+        if scenario == "cached":
+            expected[3:3] = ["-C", "scratch/offline-init.cmake"]
         if args != expected or args[-1] not in ["build/cell-" + str(cell) for cell in range(6)]:
             raise AssertionError("configure interpreter or build root mismatch: " + repr(args))
         if (root / "cmake/rmlui_source.cmake").is_file():
@@ -474,9 +479,19 @@ class AttributionTests(unittest.TestCase):
                                STUB_SCENARIO=scenario, MSYSTEM="UCRT64",
                                MSYSTEM_PREFIX=prefix.as_posix(), CELLS=cells,
                                GITHUB_STEP_SUMMARY=(root / "step-summary.md").as_posix())
-            result = subprocess.run([BASH or bash_executable(), "--noprofile", "--norc", script.as_posix()],
+            command = [BASH or bash_executable(), "--noprofile", "--norc", script.as_posix()]
+            if scenario == "cached":
+                stage = subprocess.run([*command, "--stage-packages"], cwd=root, env=environment,
+                                       capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(stage.returncode, 0, stage.stderr)
+                fetches = read_calls(root / "calls.bin")
+                self.assertEqual(sum(call[0] == "curl" for call in fetches), 4)
+                self.assertFalse(any(call[0] == "cmake" for call in fetches))
+                (root / "calls.bin").unlink()
+                command.append("--cached")
+            result = subprocess.run(command,
                                     cwd=root, env=environment, capture_output=True,
-                                    stdin=subprocess.DEVNULL, text=True, timeout=20)
+                                    stdin=subprocess.DEVNULL, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             artifacts = {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
                          for path in (root / "diag").rglob("*") if path.is_file()}
             state_path = root / "package-state.json"
@@ -635,6 +650,14 @@ class AttributionTests(unittest.TestCase):
                                            "--mode", "full"])
         self.assertEqual(json.loads(artifacts["diag/cell-0/probe.json"]), valid_report("full"))
 
+    def test_cached_cohort_uses_staged_archives_and_cmake_inputs(self):
+        result, artifacts, calls, summary = self.run_script("cached")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_finalized(artifacts, summary, "COMPLETE")
+        self.assertFalse(any(call[0] == "curl" for call in calls))
+        configure, = [call for call in calls if call[0] == "cmake" and "--preset" in call]
+        self.assertIn("scratch/offline-init.cmake", configure)
+
     def test_source_enrollment_and_interpreter_binding_precede_configure(self):
         result, artifacts, calls, summary = self.run_script("good", cells="0 5")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -701,7 +724,7 @@ class MockTests(unittest.TestCase):
             script.write_text(shell, encoding="utf-8")
             result = subprocess.run([BASH or bash_executable(), "--noprofile", "--norc", script.as_posix()],
                                     cwd=root, env=self.environment(root), stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=20)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("unrecognized Python call", result.stderr)
             self.assertEqual(read_calls(root / "calls.bin"), [["python", *args] for args in invalid])
@@ -849,7 +872,7 @@ done
             script.write_bytes(shell.encode("utf-8"))
             result = subprocess.run([BASH or bash_executable(), "--noprofile", "--norc", script.as_posix()],
                                     cwd=root, env=self.environment(root), stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=20)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((root / "interpreter-starts.txt").read_text(encoding="utf-8"), "startup\n")
             calls = read_calls(root / "calls.bin")

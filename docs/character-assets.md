@@ -13,8 +13,26 @@ Joint transforms determine skinned placement; glTF mesh-node transforms do not.
 The skeleton contains every joint ancestor, including non-joint armature and
 helper nodes, in parent-before-child order. Vertex influences and inverse binds
 are remapped together. Ancestors can carry animation tracks. The combined palette
-must fit 256 transforms, and vertices must fit four influences. Extra influence
-sets require an explicit reduction before import.
+must form one tree of at most 256 transforms. A declared glTF skeleton must
+contain every joint. Supply exactly one dense, unnormalized float MAT4 inverse
+bind per skin joint. The importer and LMS2 reader require finite affine matrices
+whose absolute linear determinant exceeds `1e-12` times the product of the three
+column lengths. Non-joint helpers receive identity inverse binds.
+
+Supply consecutive pairs of `JOINTS_n` and `WEIGHTS_n` starting at zero.
+Indices must be unsigned bytes or unsigned shorts in range, even in zero-weight
+lanes. Weights may be floats or normalized unsigned bytes or shorts. The importer
+rejects negative or nonfinite weights and repeated positive weights for one
+joint, including in discarded lanes. A single set keeps its lane order.
+With multiple sets, the importer keeps the four largest weights in descending
+order, breaking ties by lower set number and then lower lane. The separate
+Blender export profile in `tools/blender/validate_glb.py` still requires one set.
+
+The retained sum must be positive and fit a float. The importer divides by that
+sum and distributes 255 units by largest remainder, breaking ties by output
+lane. The stored bytes sum to exactly 255. Decoding them as fractions of 255
+gives a unit sum within `1e-6` in float arithmetic, with less than `1/255`
+absolute quantization error per retained weight.
 
 Matrix-form bind nodes are decomposed into translation, rotation and signed
 scale. Nonfinite or singular transforms, joint shear, duplicate joint identities,
@@ -25,28 +43,143 @@ to `1e-5` in normalized matrix columns. Joint and ancestor names currently use
 Persistent authoring IDs are not represented in LMS2.
 
 The output bounding sphere covers the quantized skin in its default bind pose.
-It is not an animated-bounds guarantee. Renderer fidelity under animated scale,
-morphs, sockets, retargeting, IK and physical animation need their own contracts.
-The separate [static morph asset profile](static-morph-assets.md) adds owned
-geometry and CPU weight evaluation. Skinned morphs, animated weights and renderer
-integration remain outside that profile and are still required for a complete
-character baseline.
+It does not guarantee animated bounds. The separate
+[static morph asset profile](static-morph-assets.md) covers CPU evaluation of
+unskinned geometry.
+
+## Skinned morph targets
+
+Use the explicit `skinned_morph` validation profile and the matching compiler
+switch. Ordinary skin, kit and static morph conversions keep their existing
+restrictions. The shared triangle fixture exercises both paths.
+
+```sh
+python3 -I -B tools/blender/validate_glb.py --profile skinned_morph test/fixtures/skinned_morph.glb
+build/release/bin/asset_processor test/fixtures/skinned_morph.glb creature.lmesh --skinned-morph --emit-lods
+```
+
+Supply one embedded GLB buffer without extensions, one skin with inverse binds
+and one instance of one indexed triangle primitive per level.
+Use dense float POSITION, NORMAL and TEXCOORD_0 with one JOINTS_0 and
+WEIGHTS_0 pair. The limits are one million vertices and three million
+indices. Each of the one to four targets
+supplies POSITION, NORMAL or both as dense, finite, unnormalized float VEC3
+deltas matching the base vertex count. Missing streams contribute zero.
+Give each target a distinct name in `mesh.extras.targetNames` in target order.
+Use 1–63 printable ASCII bytes without leading or trailing spaces.
+
+Mesh and node defaults, when present, each have one finite value in [0, 1] per
+target. Node defaults take precedence, followed by mesh defaults and then zero.
+Weights are independent. A clip may contain one `weights` channel on the mesh
+node alongside the joint tracks. Its STEP or LINEAR sampler uses tightly packed
+float SCALAR streams. Each strictly increasing nonnegative time has one complete
+set of weights in target order. Cubic interpolation remains available for joint
+tracks only.
+
+The compiler preserves source vertex order, including equal base vertices with
+different deltas. Bind bounds include simultaneous target displacement across
+all levels. For an untagged mesh with `--emit-lods`,
+`creature.lod1.lmesh` and `creature.lod2.lmesh` retain all
+vertices, influences and targets. Only the index list is simplified, aiming for
+half and a quarter of the original triangle count within 10% relative error.
+Topology can prevent reduction. An empty result uses the original indices.
+Select the desired mesh path explicitly and share the base clips across levels.
+Use LOD0 when variants are absent.
+
+For automatic distance selection, supply the authored body levels described
+below and use `--skinned-morph` without `--emit-lods`. Each level has its own
+geometry and deltas. Keep the vertex count at or below the index count and
+use the same ordered names and effective defaults at every level. Animate the
+LOD0 mesh node. The renderer applies those weights to the selected level in
+both the main and shadow passes. All body budgets apply before morphing.
+
+LMS2 version 3 keeps the 36-byte header, base vertices, indices, joints and
+the complete version 2 body chain described below. For a standalone mesh,
+the role and level count are `0xffffffff` and `1`, with no coarse records.
+A `u32` target count follows the chain. Each target has a 64-byte zero-padded
+name and a float32 default. The table is followed by one block per level in
+ascending order starting at LOD0. Each block stores the deltas in target order,
+then vertex order, with six float32 values per delta (position XYZ, normal XYZ).
+
+A clip with weights uses LANM version 3 and the version 2 track layout.
+Target type 3 stores the target count as its component count and the
+32-bit FNV-1a of the concatenated padded names in the joint hash field.
+A missing track or mismatched count or signature leaves defaults in effect.
+
+Fixed-tick sampling writes `Pose::morphWeights`. For replication between peers
+using the same asset, copy its first `Skeleton::morph.count` bytes in target
+order. Each byte is the nearest integer to 255 times the sampled weight,
+rounding ties up. Spare lanes stay zero. Transport and asset identification
+belong to the caller. Rendering divides the bytes by 255 and applies the
+weighted deltas in bind space before the joint palette. Zero lanes skip the
+addition. Normals are normalized after skinning, with a cancelled bind normal
+falling back to the base normal. The body shadow caster uses the same positions.
+
+## Skinned body LODs
+
+Declare one `asset.extras.body_role` per character or creature GLB and set
+`meshes[].extras.body_lod` to an integer on every mesh. See the
+glTF schema supplement (`docs/schemas/skinned-body-lods.schema.json`).
+Instance all levels with the same skin in the selected scene. Multiple meshes,
+primitives and instances at one level share that level's triangle allowance.
+Use `python3 tools/blender/validate_glb.py source.glb` followed by
+`asset_processor source.glb character.lmesh`. Supply authored geometry for each
+level and omit the static `--emit-lods` option. Untagged legacy skins retain
+their single-mesh LMS2 version 1 layout.
+
+| Role | LOD0 | LOD1 | LOD2 | LOD3 | Final target |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `player`, `npc` | 50,000 | 30,000 | 17,500 | 10,000 | 5,000–8,000 |
+| `large_creature`, `hero_creature` | 50,000 | 30,000 | 17,500 | 10,000 | 5,000–8,000 |
+| `creature`, `mob` | 35,000 | 21,000 | 12,250 | 7,000 | ≤5,600 |
+
+LOD0 through LOD3 are mandatory. Counts must stay positive and never increase.
+The percentages apply to the role cap even for smaller assets. The upper end
+of the final target is a hard ceiling. Smaller tails such as a large creature
+with 40,000 / 20,000 / 10,000 / 4,000 triangles are valid. Supply LOD4 exactly
+when LOD3 exceeds the final ceiling. LOD4 must meet that ceiling.
+
+| Budget | LOD0 | LOD1 | LOD2 | LOD3 | LOD4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Expanded or retained bones | 128 | 96 | 64 | 32 | 24 |
+| Positive influences per vertex | 4 | 4 | 2 | 1 | 1 |
+
+The importer counts positive source weights across all sets before quantization.
+For coarse meshes it collapses optional finger, facial and twist leaves first,
+then removes optional leaves in reverse expanded order until the palette fits.
+Every removed joint maps to its nearest retained ancestor. Equal slots merge
+and weights are normalized to 255 with deterministic remainder assignment.
+Declare gameplay frames and sockets through the sibling `.body_rig_source.json`.
+Every bound role and its ancestors must fit every palette, including the bound
+parents of virtual roles. An impossible palette fails import. Rig readback
+checks all bindings against the stored slots.
+
+LMS2 version 2 keeps the base geometry and full skeleton, then appends the role
+index in schema order and total level count as two little-endian `u32` values.
+Each successive level stores three `u32` counts for slots, vertices and indices,
+followed by ascending full joint indices (`u32`), 40-byte vertices referencing
+compact slots, then triangle indices (`u32`). The rig manifest covers the entire
+file. The sphere includes every level in the bind pose. At 10, 25, 50 and 100 m
+the renderer switches to the next available mesh and gathers its matrices from
+the full pose. Local first-person geometry retains its LOD0 interior mask.
 
 ## Clip versions
 
-LMS2's version and layout remain unchanged. LANM has a 16-byte file header:
-magic, version and track count as `u32`, followed by duration as `f32`.
+The 16-byte LANM header stores magic, version and track count as `u32`,
+followed by duration as `f32`.
 Records use little-endian scalar fields on the supported platforms.
 
 | LANM version | Track header | Playback |
 | --- | --- | --- |
 | 1 | Four `u32`: joint name hash, target type, key count, component count | Existing vector lerp and quaternion nlerp |
 | 2 | Version 1 fields followed by a `u32` interpolation mode | Explicit STEP, LINEAR or CUBICSPLINE |
+| 3 | Version 2 fields with one weights track | Joint playback plus STEP or LINEAR weights |
 
-The importer writes version 2. Existing version 1 clips retain their original
+The importer writes version 2 for clips with only joint tracks.
+Existing version 1 clips retain their original
 playback math, and the committed legacy pose checksum remains applicable.
-Consumers must support version 2 before using newly compiled clips; old consumers
-refuse the new version. No committed clip files are rewritten by this change.
+Consumers need version 2 support for newly compiled joint clips and version 3
+for clips containing weights. Existing clip files need no conversion.
 
 The single-rig skinned visual smoke deliberately writes version 1 to preserve its
 original bytes and motion. Its CPU regression runs the same fixture producer used
@@ -54,7 +187,7 @@ by the visual scenario, reloads the mesh and clip through the runtime readers,
 and checks legacy playback. Importer regressions separately exercise version 2
 LINEAR, STEP and CUBICSPLINE clips.
 
-Target types are translation `0`, rotation `1`, and scale `2`, with three
+Joint target types are translation `0`, rotation `1`, and scale `2`, with three
 components for translation/scale and four XYZW components for rotation.
 Interpolation modes in version 2 are STEP `1`, LINEAR `2`, and CUBICSPLINE `3`.
 Each header is followed by `keyCount` float times, then float values. STEP and
@@ -70,12 +203,21 @@ error regression limit is `0.001` radians. Legacy nlerp and pose blending retain
 their existing arithmetic. Animation sampling keeps contraction disabled.
 
 Times must be finite, nonnegative and strictly increasing; values must be finite.
-Version 2 rotation keys must have unit length (squared-norm tolerance `0.001`);
+Version 2 and 3 rotation keys must have unit length (squared-norm tolerance `0.001`);
 legacy version 1 retains its nonzero-key requirement.
-Import currently accepts dense float accessors. Morph
-channels and tracks outside the compiled skeleton are refused. Clip names use
+Import requires densely packed float accessors backed by aligned buffer views
+for times and values. Ordinary skin conversion refuses morph channels and tracks
+outside the compiled skeleton. Clip names use
 portable ASCII letters, digits, spaces, dots, underscores and hyphens, with no
 trailing dots/spaces or case-insensitive duplicates.
+
+The generated rig tests compare sampled local poses and skinning palettes to
+a double-precision glTF reference with absolute component tolerance `2e-4`.
+The mixed clip fixture samples five frames half a second apart, starting at
+zero. For each joint in palette order it rounds local translation, XYZW rotation
+and scale to thousandths (ties away from zero) and hashes each signed 64-bit
+integer least significant byte first with FNV-1a. This qualification checksum
+leaves the runtime's exact-bit pose checksum unchanged.
 
 The importer validates all clips before opening any mesh or clip output. The
 readers validate file sizes before allocating from counts and leave the caller's

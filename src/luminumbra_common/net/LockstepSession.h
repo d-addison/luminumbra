@@ -61,6 +61,8 @@
 namespace Luminumbra::Replay {
 class QueuedReplayRecorder;
 struct ReplayHeader;
+struct BodyTickRecord;
+struct BodyReplayBoot;
 } // namespace Luminumbra::Replay
 
 namespace Luminumbra::Net {
@@ -390,7 +392,8 @@ public:
     // single-listen-socket fan-out) as a ready transport -- adopts the socket, sets it
     // non-blocking, and owns ONLY that connection (no listen socket). Returns nullptr if
     // `sock` is invalid. `sock` is a native SOCKET cast to intptr_t (-1 = none).
-    static std::unique_ptr<TcpTransport> FromAcceptedSocket(std::intptr_t sock);
+    static std::unique_ptr<TcpTransport>
+    FromAcceptedSocket(std::intptr_t sock, std::size_t first_frame_limit = kMaxFramePayloadBytes);
 
     // Diagnostics only: read-only buffer accounting, with no polling or I/O.
     // receive_bytes includes the consumed prefix until compaction or full drain.
@@ -420,6 +423,7 @@ private:
     std::intptr_t m_socket = -1; // SOCKET (winsock) / fd; -1 = none
     std::intptr_t m_listen_socket = -1;
     bool m_peer_closed = false;
+    std::size_t m_first_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t> m_recv_buffer; // accumulates partial frames and bounded read-ahead
     std::size_t m_recv_offset = 0;           // first unread byte; consuming a frame moves no bytes
     OutboundByteQueue m_send_q;              // bounded outbound queue; no busy-spin
@@ -443,11 +447,13 @@ public:
 
     // Bind+listen on `port` (0 = OS-assigned ephemeral; read back via port), with a
     // backlog sized for the expected concurrent client count. Returns false on failure.
-    bool Listen(std::uint16_t port, int backlog = 32);
+    bool Listen(std::uint16_t port, int backlog = 32, const std::string& address = "0.0.0.0");
 
     // Non-blocking: accepts ONE pending connection into its own transport, or nullptr if
     // none is pending right now. Returned as the IConnectionAcceptor base.
     std::unique_ptr<ILockstepTransport> AcceptOne() override;
+    // Reject oversized first frames at the TCP prefix, before buffering the payload.
+    std::unique_ptr<TcpTransport> AcceptOne(std::size_t first_frame_limit);
 
     // Blocks (bounded by timeout_ms via select) for the next inbound connection, then
     // accepts it. Returns nullptr on timeout / error. Convenience for accept loops/tests.
@@ -581,6 +587,10 @@ struct LockstepAdmissionStatus {
 // The host side provides per-tick local inputs and applies the agreed input set. These
 // simulation callbacks and optional replay sink keep the session engine-generic.
 // (The headless server passes empty inputs and an apply that just steps the world.)
+// The lower client ID controls the first external typed key. Source IDs
+// are independent, so the confirmed replay order can differ from peer order.
+[[nodiscard]] std::uint32_t LockstepBodySource(const Replay::BodyReplayBoot& boot, bool first);
+
 struct LockstepHooks {
     // Returns the LOCAL client's opaque input blob for `tick` (empty allowed). Called
     // once when the session schedules the local input for that tick.
@@ -610,6 +620,10 @@ struct LockstepHooks {
     // Borrow the consumed tick's schedule digest; null means regions disabled.
     // The automatic recorder copies the fixed 16 bytes before returning.
     const std::string* (*region_schedule_digest)(void* user) = nullptr;
+
+    // Body sessions only. Receives both agreed external slots. Fills the
+    // committed gap, late decisions and recomputed AI before any sink runs.
+    bool (*apply_body_step)(Replay::BodyTickRecord& input, void* user) = nullptr;
 };
 
 // --- LockstepSession ---------------------------------------------------------------
@@ -759,6 +773,10 @@ private:
     std::size_t m_peer_input_count = 0;
     std::size_t m_retained_peer_bytes = 0;
     std::uint64_t m_confirmed_peer_hash_tick = 0;
+    std::uint64_t m_body_final_tick = 0;
+    bool ApplyBodyInputs(std::uint64_t tick,
+                         const std::map<std::uint32_t, std::vector<std::uint8_t>>& slots,
+                         std::vector<std::uint8_t>& consumed);
 
     // Execution pauses at the checkpoint window until the oldest hash confirms.
     // Admission additionally reserves both horizons of remote lead. All limits

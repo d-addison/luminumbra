@@ -17,9 +17,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 LAUNCHER = re.compile(r"COMPILER_LAUNCHER=ccache\b")
 PROVIDES = re.compile(
     r"^\s*- name: Stage ccache$"            # Windows MSVC: verified archive put on GITHUB_PATH
-    r"|\bGet-Command ccache\b"               # guarded: launcher only when ccache resolves
-    r"|^\s*build-essential ccache\b"        # Ubuntu apt package list
-    r"|\bmingw-w64-ucrt-x86_64-ccache\b",   # MSYS2 UCRT64 package
+    r"|\bGet-Command ccache\b",               # guarded: launcher only when ccache resolves
     re.MULTILINE)
 
 
@@ -32,11 +30,26 @@ def jobs(text):
             for i, h in enumerate(headers)}
 
 
+def provides_ccache(before_launcher):
+    if PROVIDES.search(before_launcher):
+        return True
+    for step in re.split(r"^      - ", before_launcher, flags=re.M):
+        if not re.search(r"uses: \./(?:ci-tools/)?tools/ci/packages$", step, re.M):
+            continue
+        item = re.search(r"^          list: ((apt|pacman)/[a-z0-9-]+\.txt)$", step, re.M)
+        if item:
+            packages = (ROOT / "tools/ci/packages" / item[1]).read_text(encoding="utf-8").split()
+            if ("ccache" if item[2] == "apt" else "mingw-w64-ucrt-x86_64-ccache") in packages:
+                return True
+    return False
+
+
 def unprovisioned(root=WORKFLOWS):
     found = []
     for path in sorted(root.glob("*.yml")):
         for name, job in jobs(path.read_text(encoding="utf-8")).items():
-            if LAUNCHER.search(job) and not PROVIDES.search(job):
+            launcher = LAUNCHER.search(job)
+            if launcher and not provides_ccache(job[:launcher.start()]):
                 found.append(f"{path.name}:{name}")
     return found
 
@@ -50,6 +63,18 @@ class CcacheProvisioningTests(unittest.TestCase):
                      for n, j in jobs(p.read_text(encoding="utf-8")).items() if LAUNCHER.search(j)]
         self.assertIn("native-smoke.yml:smoke", launching)
         self.assertGreaterEqual(len(launching), 5)
+
+    def test_only_lists_containing_ccache_provision_the_launcher(self):
+        step = "      - uses: ./tools/ci/packages\n        with:\n          list: "
+        self.assertTrue(provides_ccache(step + "apt/build.txt"))
+        self.assertTrue(provides_ccache(step + "pacman/ucrt64.txt"))
+        self.assertFalse(provides_ccache(step + "apt/docs.txt"))
+        self.assertFalse(provides_ccache(step + "pacman/attribution.txt"))
+        # Workflows that build a base checkout load the helper from a
+        # separate infrastructure checkout of the running revision.
+        helper = step.replace("./tools/", "./ci-tools/tools/")
+        self.assertTrue(provides_ccache(helper + "apt/server.txt"))
+        self.assertFalse(provides_ccache(helper + "apt/docs.txt"))
 
     def test_an_unguarded_launcher_is_refused(self):
         import tempfile

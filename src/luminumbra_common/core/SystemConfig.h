@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 
 #include <glm/glm.hpp>
 
@@ -31,7 +32,7 @@
 namespace luminumbra::core {
 
 // Settings overlays have their own version, independent of world/save/protocol formats.
-inline constexpr std::uint32_t kSettingsSchemaVersion = 1;
+inline constexpr std::uint32_t kSettingsSchemaVersion = 2;
 
 enum class SettingsLoadState : std::uint8_t {
     FirstLaunch,
@@ -71,9 +72,14 @@ struct UserSettings {
     std::string resolution;                 // "" = native/default; else "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
     bool vsync = true;                      // Saved user choices override this default.
-    int frame_cap = 0;                      // 0 = unlimited; choices in kFrameCaps.
+    bool lod_crossfade_all = false;
+    int frame_cap = 0; // 0 = unlimited; choices in kFrameCaps.
     float fov = 45.0f;
     float render_scale = 1.0f; // Compatibility mirror on load; graphics owns persistence.
+    float text_scale = 1.0f;
+    bool high_contrast = false;
+    std::string theme_id = "C";
+    bool reduced_motion = false;
     float ui_scale = 1.0f; // HUD/UI density-independent-pixel ratio (0.5..2.5); 1.0 = native px.
                            // Lets players scale the HUD up on big/4K/ultrawide displays.
     float mouse_sensitivity = 0.025f; // 25% of the prior 0.1 default (owner request 2026-06-18)
@@ -116,7 +122,24 @@ enum class SysParam : std::uint8_t {
 struct SimulationIdentityValues {
     // Bump whenever compiled authority membership/advancement rules change.
     // Negotiated by every transport and recorded in replay admission identity.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 14;
+    // Revision 19 covers storm drift far from the origin, one checked water cursor
+    // per regional capture and checkpoint, pending event and retained energy hash
+    // bindings, and idle region eviction without streamed residency.
+    // Revision 20 adds indexed plant persistence, which also applies without regions.
+    // Revision 21 adds regional creature tiers, coarse steps and controller continuation.
+    // Revision 22 settles objects on edited terrain. Both profiles include source
+    // injection in water activity, advancing the independent off profile from 18.
+    // Revision 23 adds prop container state hashing and replication.
+    // Revision 24 (20 without active regions) adds SDF cave floor, wall and
+    // roof contacts. Both hosts simulate these contacts, including after edits.
+    // Revision 25 binds destructible props, rubble and terrain carves to authority.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 25;
+    // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
+    // them advance and hash exactly as under revision 17, except that revision 18
+    // adds indexed plant persistence in both region modes. Revision 22 water
+    // activity applies in both region modes and advances this profile to 19;
+    // revision 24 cave contacts apply in both modes and advance it to 20.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 20;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.
@@ -139,6 +162,14 @@ struct SimulationIdentityValues {
     std::uint32_t daylight_denominator = 3;
     std::uint32_t lunar_cycle_days = 8;
 
+    // Only explicit body fixtures supply these pins. Historical and ordinary
+    // identities have no additional bytes.
+    struct BodyPins {
+        std::uint32_t controller_version;
+        std::uint32_t policy_epoch;
+        std::string_view profile, rig, items, modules;
+    };
+    [[nodiscard]] std::string ComputeBodyIdentity(const BodyPins& pins) const;
     SimulationIdentityValues();
     [[nodiscard]] std::uint32_t EffectiveAuthorityRulesRevision() const;
     [[nodiscard]] std::string ComputeIdentity() const;
@@ -146,7 +177,8 @@ struct SimulationIdentityValues {
     [[nodiscard]] std::string ComputeLegacyRevision3Identity() const;
 
 private:
-    [[nodiscard]] std::string ComputeIdentityForRevision(std::uint32_t revision) const;
+    [[nodiscard]] std::string ComputeIdentityForRevision(std::uint32_t revision,
+                                                         const BodyPins* pins = nullptr) const;
 };
 
 class SystemConfig {
@@ -222,6 +254,9 @@ public:
     // Per-user overlay location: %APPDATA%/Luminumbra/settings.json (Windows) or
     // $XDG_CONFIG_HOME/luminumbra/settings.json (POSIX), with HOME fallbacks.
     [[nodiscard]] static std::filesystem::path DefaultUserOverlayPath();
+
+    // Parent of worlds/saves for packaged games. Empty if no absolute user root exists.
+    [[nodiscard]] static std::filesystem::path DefaultUserSaveRoot();
 
 private:
     static constexpr std::size_t kParamCount = static_cast<std::size_t>(SysParam::Count);

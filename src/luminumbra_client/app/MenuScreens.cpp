@@ -1,12 +1,12 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "app/ClientAppContext.h"
 #include "app/FrameAttribution.h"
 #include "app/MenuSceneSchedule.h"
 #include "app/MenuScreens.h"
 #include "app/UiInputRouter.h"
+#include "luminumbra_common/world/WorldMetadata.h"
 
 #include "core/Log.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
@@ -17,6 +17,7 @@
 #include "rendering/Camera.h"
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
+#include "rendering/rhi/ReadPixels.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/UiLayout.h"
 #include "world/WorldgenOverride.h"
@@ -29,6 +30,7 @@
 #include <exception>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Client::App {
@@ -36,7 +38,22 @@ namespace Luminumbra::Client::App {
 using namespace Luminumbra::Client::ScenarioHarness;
 
 namespace {
-using Luminumbra::Rendering::WritePixelBufferPpm;
+
+// The rebuild key and candidate must use the same resolved seed.
+std::pair<std::string, int> PreviewCandidateKey(const Rml_UIManager::PreviewState& pv) {
+    std::string sig = pv.worldType;
+    for (const auto& p : pv.params) {
+        sig += '|';
+        sig += p.path;
+        sig += '=';
+        sig += p.value;
+    }
+    const int seedVal = pv.seed.empty() ? 4242
+                                        : static_cast<int>(Luminumbra::world::ResolveWorldSeed(
+                                              pv.seed, Luminumbra::world::kSeedConversionVersion));
+    sig += "|seed=" + std::to_string(seedVal);
+    return {std::move(sig), seedVal};
+}
 
 bool ReadPreviewPreset(const std::filesystem::path& path, nlohmann::json& preset) {
     bool missing = false;
@@ -63,6 +80,8 @@ MenuCameraRevision::State MenuCameraState(const Luminumbra::Rendering::Camera& c
             camera.Zoom};
 }
 
+} // namespace
+
 // Readback overload for the menu capture paths; the shared four-argument writer
 // owns PPM validation and I/O error reporting.
 bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int height) {
@@ -72,9 +91,12 @@ bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int heigh
     try {
         // One tightly packed RGB8 image, bounded by the checked RGBA8 size.
         std::vector<unsigned char> pixels((*rgba_bytes / 4) * 3);
-        glReadBuffer(GL_BACK);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        namespace Rhi = Rendering::Rhi;
+        const Rhi::Extent extent{static_cast<u32>(width), static_cast<u32>(height)};
+        if (!Rhi::read_pixels(
+                Rhi::WindowBackBuffer{extent}, {0, 0, extent}, Rhi::PixelFormat::RGB8, pixels))
+            return false;
+        using Rendering::WritePixelBufferPpm;
         return WritePixelBufferPpm(shot, width, height, pixels);
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_ERROR("Menu capture output failed: {}", error.what());
@@ -82,6 +104,7 @@ bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int heigh
     }
 }
 
+namespace {
 bool WriteUiScreenshot(const std::filesystem::path& shot,
                        GLFWwindow* window,
                        Luminumbra::Client::Rml_UIManager* uiManager,
@@ -114,88 +137,18 @@ bool WriteUiScreenshot(const std::filesystem::path& shot,
 }
 } // namespace
 
-MenuSceneImage::~MenuSceneImage() {
-    release_scene_image();
-}
+MenuSceneImage::~MenuSceneImage() = default;
 
 void MenuSceneImage::release_scene_image() {
-    if (m_scene_framebuffer)
-        glDeleteFramebuffers(1, &m_scene_framebuffer);
-    if (m_scene_texture)
-        glDeleteTextures(1, &m_scene_texture);
-    m_scene_framebuffer = 0;
-    m_scene_texture = 0;
-    m_scene_width = 0;
-    m_scene_height = 0;
+    m_image.reset();
 }
 
 bool MenuSceneImage::ensure_scene_image(int width, int height) {
-    if (m_scene_framebuffer && width == m_scene_width && height == m_scene_height)
-        return true;
-    release_scene_image();
-    if (!menu_image_bytes(width, height))
-        return false;
-    GLint max_size = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
-    if (width > max_size || height > max_size)
-        return false;
-    GLint previous_texture = 0, previous_draw = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
-    glGenTextures(1, &m_scene_texture);
-    if (!m_scene_texture)
-        return false;
-    glBindTexture(GL_TEXTURE_2D, m_scene_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glGenFramebuffers(1, &m_scene_framebuffer);
-    if (!m_scene_framebuffer) {
-        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
-        release_scene_image();
-        return false;
-    }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_scene_framebuffer);
-    glFramebufferTexture2D(
-        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_scene_texture, 0);
-    const bool complete = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
-    if (!complete) {
-        release_scene_image();
-        return false;
-    }
-    m_scene_width = width;
-    m_scene_height = height;
-    return true;
+    return menu_image_bytes(width, height) && m_image.ensure(width, height);
 }
 
 void MenuSceneImage::copy_scene_image(bool capture) const {
-    GLint previous_read = 0, previous_draw = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
-    const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
-    const bool srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB) == GL_TRUE;
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_FRAMEBUFFER_SRGB); // copy the exact displayed bytes in both directions
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, capture ? 0 : m_scene_framebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, capture ? m_scene_framebuffer : 0);
-    glBlitFramebuffer(0,
-                      0,
-                      m_scene_width,
-                      m_scene_height,
-                      0,
-                      0,
-                      m_scene_width,
-                      m_scene_height,
-                      GL_COLOR_BUFFER_BIT,
-                      GL_NEAREST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
-    if (scissor)
-        glEnable(GL_SCISSOR_TEST);
-    if (srgb)
-        glEnable(GL_FRAMEBUFFER_SRGB);
+    m_image.copy_backdrop(capture);
 }
 
 namespace {
@@ -439,14 +392,7 @@ void RenderMenuScreens(ClientAppContext& app,
                 // BuildCustomPreset diffs the form against the base preset;
                 // we hand the resolved JSON + data root to the in-memory
                 // loader seam so biome/structure tables resolve correctly.
-                std::string sig = pv.worldType;
-                for (const auto& p : pv.params) {
-                    sig += '|';
-                    sig += p.path;
-                    sig += '=';
-                    sig += p.value;
-                }
-                const int seedVal = 4242;
+                const auto [sig, seedVal] = PreviewCandidateKey(pv);
                 if (sig != previewState.lastSig) {
                     previewState.candidate_source_failed = true;
                     previewState.lastSig = sig;

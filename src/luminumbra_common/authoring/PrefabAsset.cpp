@@ -3,6 +3,7 @@
 
 #include "PrefabDigest.h"
 #include "PrefabValidation.h"
+#include "WearFinish.h"
 #include "core/FilesystemPath.h"
 
 #include <algorithm>
@@ -28,8 +29,14 @@ using Detail::Require;
 constexpr std::size_t kDocumentLimit = 1024 * 1024;
 constexpr std::size_t kOutputLimit = 256 * 1024 * 1024;
 
-void Fields(const Json& value, std::initializer_list<std::string_view> names) {
-    Require(value.is_object() && value.size() == names.size(), "Unsupported prefab fields");
+void Fields(const Json& value,
+            std::initializer_list<std::string_view> names,
+            std::initializer_list<std::string_view> optional = {}) {
+    std::size_t expected = names.size();
+    for (const auto name : optional)
+        if (value.contains(name))
+            ++expected;
+    Require(value.is_object() && value.size() == expected, "Unsupported prefab fields");
     for (const auto name : names)
         Require(value.contains(std::string(name)), "Missing prefab field");
 }
@@ -138,16 +145,20 @@ std::shared_ptr<const PrefabMesh> Mesh(std::vector<std::uint8_t> bytes, const Js
     Fields(entry, {"format", "vertices", "triangles", "joints", "bytes", "sha256"});
     auto mesh = std::make_shared<PrefabMesh>();
     Reader reader(bytes);
-    Require(reader.Unsigned() == 0x48534d4c, "Expected static LMSH geometry");
+    const auto magic = reader.Unsigned();
+    Require(magic == 0x48534d4c || magic == 0x33534d4c, "Expected static LMSH or LMS3 geometry");
+    mesh->has_wear = magic == 0x33534d4c;
     mesh->vertex_count = reader.Unsigned();
     mesh->index_count = reader.Unsigned();
     for (int i = 0; i < 3; ++i)
         reader.Float();
     Require(reader.Float() >= 0, "Invalid compiled bounding sphere");
     Require(mesh->vertex_count > 0 && mesh->index_count > 0 && mesh->index_count % 3 == 0 &&
-                bytes.size() == 28ull + 32ull * mesh->vertex_count + 4ull * mesh->index_count,
+                bytes.size() == 28ull + (mesh->has_wear ? 36ull : 32ull) * mesh->vertex_count +
+                                    4ull * mesh->index_count,
             "Invalid compiled mesh extent");
-    Require(entry.at("format") == "LMSH" && entry.at("vertices") == mesh->vertex_count &&
+    Require(entry.at("format") == (mesh->has_wear ? "LMS3" : "LMSH") &&
+                entry.at("vertices") == mesh->vertex_count &&
                 entry.at("triangles") == mesh->index_count / 3 && entry.at("joints") == 0,
             "Compiled mesh metrics disagree with manifest");
     for (std::uint32_t v = 0; v < mesh->vertex_count; ++v) {
@@ -204,11 +215,89 @@ void Enumerator(const Json& value, std::initializer_list<int> supported) {
             "Unsupported sampler enumerant");
 }
 
+void Glass(const Json& value) {
+    const auto& glass = value.at("glass");
+    Fields(glass,
+           {"schema",
+            "transmission",
+            "ior",
+            "thickness",
+            "attenuation_distance",
+            "attenuation_color"});
+    Require(glass.at("schema") == "luminumbra.glass.v1" && value.at("alpha_mode") == "BLEND" &&
+                value.at("double_sided") == false && value.at("metallic") == 0 &&
+                value.at("base_color").at(3) > 0,
+            "Invalid glass material");
+    Require(Number(glass.at("transmission"), 0, 1) > 0, "Missing glass transmission");
+    Number(glass.at("ior"), 1, 2.5);
+    Number(glass.at("thickness"), 0, 2);
+    const auto distance = Number(glass.at("attenuation_distance"), 0, 1000);
+    Require(distance == 0 || distance >= .001, "Invalid glass attenuation distance");
+    Vector(glass.at("attenuation_color"), 3, 0, 1);
+}
+
+// The compiled descriptor is closed even for callers loading an independently
+// produced generation. Source UV percentiles are checked during compilation.
+void Finish(const Json& value, const Json& material) {
+    Require(value.is_object() && value.contains("class") && value.at("class").is_string(),
+            "Invalid compiled finish");
+    const auto kind = value.at("class").get<std::string>();
+    const bool metal = kind == "polished_metal" || kind == "brushed_metal";
+    Require(material.at("alpha_mode") != "BLEND" &&
+                (kind == "clearcoat" || material.at("metallic") == (metal ? 1 : 0)),
+            "Finish and base material disagree");
+    std::size_t count = 1;
+    const auto field = [&](const char* key) -> const Json& {
+        Require(value.contains(key), "Missing compiled finish factor");
+        ++count;
+        return value.at(key);
+    };
+    if (!metal) {
+        Number(field("ior"), 1.3, 1.8);
+        Number(field("specularFactor"), .25, 1);
+        Vector(field("specularColorFactor"), 3, 1, 1);
+    }
+    if (kind == "clearcoat" || kind == "eye") {
+        Number(field("clearcoatFactor"), kind == "eye" ? .7 : .1, 1);
+        Number(field("clearcoatRoughnessFactor"), .05, kind == "eye" ? .18 : .45);
+    } else if (kind == "pearlescent") {
+        Number(field("iridescenceFactor"), .1, 1);
+        Number(field("iridescenceIor"), 1.2, 1.8);
+        Number(field("iridescenceThicknessMinimum"), 0, 800);
+        Number(field("iridescenceThicknessMaximum"), 100, 800);
+    } else if (kind == "sheen") {
+        const auto& color = field("sheenColorFactor");
+        Vector(color, 3, 0, 1);
+        Require(*std::max_element(color.begin(), color.end()) >= .05, "Empty sheen layer");
+        Number(field("sheenRoughnessFactor"), .1, 1);
+    } else if (kind == "thin_translucent" || kind == "subsurface") {
+        Number(field("diffuseTransmissionFactor"), .05, .8);
+        if (kind == "subsurface") {
+            Number(field("thicknessFactor"), .001, .1);
+            Number(field("attenuationDistance"), .001, 1);
+            Vector(field("attenuationColor"), 3, .01, 1);
+        }
+    } else if (kind == "brushed_metal") {
+        Number(field("anisotropyStrength"), .1, 1);
+        Number(field("anisotropyRotation"), -6.283186, 6.283186);
+    } else {
+        Require(kind == "glossy_dielectric" || kind == "polished_metal", "Unknown compiled finish");
+    }
+    Require(count == value.size(), "Unexpected compiled finish field");
+}
+
 std::shared_ptr<const PrefabMaterial>
 Material(const Json& value,
          const std::map<std::string, std::shared_ptr<const PrefabTexture>>& textures,
          std::set<std::string>& referenced) {
-    Fields(value,
+    // `wear` is optional so every existing material stays valid unchanged.
+    Json fixed = value;
+    Json wear;
+    if (fixed.is_object() && fixed.contains("wear")) {
+        wear = ResolveWear(fixed.at("wear"));
+        fixed.erase("wear");
+    }
+    Fields(fixed,
            {"base_color",
             "metallic",
             "roughness",
@@ -218,7 +307,8 @@ Material(const Json& value,
             "double_sided",
             "textures",
             "normal_scale",
-            "occlusion_strength"});
+            "occlusion_strength"},
+           {"finish", "emissive_strength", "glass"});
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})
@@ -227,15 +317,30 @@ Material(const Json& value,
     Require(value.at("double_sided").is_boolean(), "Invalid double-sided material flag");
     const auto mode = value.at("alpha_mode").get<std::string>();
     Require(mode == "OPAQUE" || mode == "MASK" || mode == "BLEND", "Unsupported alpha mode");
+    if (value.contains("finish"))
+        Finish(value.at("finish"), value);
+    if (value.contains("glass"))
+        Glass(value);
     const auto& maps = value.at("textures");
-    Require(maps.is_object() && maps.size() <= 5, "Invalid material texture map");
+    Require(maps.is_object() && maps.size() <= 7, "Invalid material texture map");
+    if (value.contains("emissive_strength")) {
+        const auto& factor = value.at("emissive");
+        Require(Number(value.at("emissive_strength"), 0, 8) == 0 ||
+                    maps.contains("emissiveTexture") ||
+                    *std::max_element(factor.begin(), factor.end()) > 0,
+                "Missing prefab emission source");
+    }
     auto material = std::make_shared<PrefabMaterial>();
     material->properties = value;
+    if (!wear.is_null())
+        material->properties["wear"] = wear; // Resolved: every knob present.
     Json common_coordinates;
     for (const auto& [role, map] : maps.items()) {
         const bool srgb = role == "baseColorTexture" || role == "emissiveTexture";
         Require(srgb || role == "metallicRoughnessTexture" || role == "normalTexture" ||
-                    role == "occlusionTexture",
+                    role == "occlusionTexture" ||
+                    (value.contains("glass") &&
+                     (role == "thicknessTexture" || role == "transmissionTexture")),
                 "Unsupported material texture role");
         Fields(map, {"file", "encoding", "sampler", "coordinates"});
         Require(map.at("encoding") == (srgb ? "srgb" : "linear"), "Invalid texture encoding");
@@ -294,16 +399,17 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
     asset->m_generation_id = generation_id;
     asset->m_manifest_sha256 = manifest_sha256;
     const auto& outputs = manifest.at("outputs");
+    const bool hasVignette = outputs.contains("vignette.json");
     Require(outputs.is_object() && outputs.contains("prefab.json") && outputs.size() >= 2 &&
-                outputs.size() <= 129,
+                outputs.size() <= (hasVignette ? 130u : 129u),
             "Invalid prefab generation member count");
     std::map<std::string, std::shared_ptr<const PrefabMesh>> meshes;
     std::map<std::string, std::shared_ptr<const PrefabTexture>> textures;
     Json descriptor;
     std::size_t total = 0;
     for (const auto& [name, entry] : outputs.items()) {
-        Require(name == "prefab.json" || MemberName(name, 'm', ".lmesh") ||
-                    MemberName(name, 't', ".ltex"),
+        Require(name == "prefab.json" || name == "vignette.json" ||
+                    MemberName(name, 'm', ".lmesh") || MemberName(name, 't', ".ltex"),
                 "Unsupported prefab generation member name");
         auto bytes = Read(Child(directory, name), kOutputLimit - total);
         total += bytes.size();
@@ -317,6 +423,16 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
                         entry.at("schema") == "luminumbra.asset.prefab.v1",
                     "Unsupported prefab descriptor format");
             descriptor = Document(bytes);
+        } else if (name == "vignette.json") {
+            Fields(entry, {"format", "schema", "bytes", "sha256"});
+            const auto sidecar = Document(bytes);
+            Require(entry.at("format") == "VIGNETTE" &&
+                        entry.at("schema") == "luminumbra.vignette.v1" &&
+                        sidecar.at("schema") == entry.at("schema") &&
+                        sidecar.at("slots").is_array() && !sidecar.at("slots").empty(),
+                    "Invalid vignette descriptor");
+            asset->m_vignette_json.assign(reinterpret_cast<const char*>(bytes.data()),
+                                          bytes.size());
         } else if (MemberName(name, 'm', ".lmesh")) {
             meshes.emplace(name, Mesh(std::move(bytes), entry));
         } else {
@@ -342,9 +458,12 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
                 descriptor.at("runtime_components") == false,
             "Unsupported prefab descriptor contract");
     std::set<std::string> referenced;
+    if (hasVignette) {
+        referenced.insert("vignette.json");
+    }
     std::map<std::string, std::shared_ptr<const PrefabMaterial>> materials;
     const auto& material_descriptions = descriptor.at("materials");
-    Require(material_descriptions.is_object() && !material_descriptions.empty() &&
+    Require(material_descriptions.is_object() && (hasVignette || !material_descriptions.empty()) &&
                 material_descriptions.size() <= 128,
             "Invalid prefab materials");
     for (const auto& [id, material] : material_descriptions.items()) {
@@ -353,7 +472,7 @@ std::shared_ptr<const PrefabAsset> PrefabAsset::Load(const std::filesystem::path
     }
     std::map<std::string, std::vector<PrefabDraw>> mesh_draws;
     const auto& mesh_descriptions = descriptor.at("meshes");
-    Require(mesh_descriptions.is_object() && !mesh_descriptions.empty() &&
+    Require(mesh_descriptions.is_object() && (hasVignette || !mesh_descriptions.empty()) &&
                 mesh_descriptions.size() <= 4096,
             "Invalid prefab meshes");
     std::set<std::string> used_materials;

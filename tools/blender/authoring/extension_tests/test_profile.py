@@ -1,32 +1,43 @@
 """Portable regressions for the qualified Blender authoring profile."""
 import ast
+import configparser
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
-import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+if sys.version_info >= (3, 11):  # tomllib is absent on the Python 3.10 floor
+    import tomllib
+
 
 AUTHORING = Path(__file__).resolve().parents[1]
 EXTENSION = AUTHORING / "extension"
-EXPORTER_ID = "blender.gltf.5.2.41"
-EXPORTER_PIN = "06723e7f58aa29513f951b67f1a5788d74693066c0cae6432da7230b162172fd"
+EXPORTER_ID = "blender.gltf.5.2.42"
+EXPORTER_PIN = "22833456a1fdd4dab13a33d1a5c686b674b96d784f6058afa17da771283e3500"
 
 
 class ProfileContracts(unittest.TestCase):
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
     def test_manifest_version_range(self):
-        with (EXTENSION / "blender_manifest.toml").open("rb") as stream:
-            manifest = tomllib.load(stream)
-        self.assertEqual(manifest["blender_version_min"], "5.2.4")
-        self.assertEqual(manifest["blender_version_max"], "5.2.5")
+        fields = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        fields.optionxform = str
+        fields.read_string("[manifest]\n" + (EXTENSION / "blender_manifest.toml").read_text(encoding="utf-8"))
+        manifest = {key: json.loads(value) for key, value in fields["manifest"].items()}
+        manifest["permissions"] = {key: json.loads(value) for key, value in fields["permissions"].items()}
+        self.assertEqual(manifest["blender_version_min"], "5.2.5")
+        self.assertEqual(manifest["blender_version_max"], "5.2.6")
 
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
     def test_manifest_permission_and_tagline_lengths(self):
-        with (EXTENSION / "blender_manifest.toml").open("rb") as stream:
-            manifest = tomllib.load(stream)
+        fields = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        fields.optionxform = str
+        fields.read_string("[manifest]\n" + (EXTENSION / "blender_manifest.toml").read_text(encoding="utf-8"))
+        manifest = {key: json.loads(value) for key, value in fields["manifest"].items()}
+        manifest["permissions"] = {key: json.loads(value) for key, value in fields["permissions"].items()}
         values = {"tagline": manifest["tagline"], **manifest["permissions"]}
         for name, value in values.items():
             with self.subTest(field=name):
@@ -69,12 +80,12 @@ class ProfileContracts(unittest.TestCase):
                     with self.subTest(path=path.name, line=node.lineno):
                         self.assertEqual(len(node.ops), 1)
                         self.assertIsInstance(node.ops[0], (ast.Eq, ast.NotEq))
-                        self.assertEqual(ast.literal_eval(operands[1 - index]), (5, 2, 4))
+                        self.assertEqual(ast.literal_eval(operands[1 - index]), (5, 2, 5))
         self.assertTrue(required <= checked, f"Missing version gates: {required - checked}")
 
     def test_evaluated_probe_build_pin(self):
         source = (AUTHORING / "extension_tests/native_evaluated_asset_probe.py").read_text(encoding="utf-8")
-        self.assertIn('bpy.app.build_hash == b"cd5dc428cce1"', source)
+        self.assertIn('bpy.app.build_hash == b"5f2fd03c4701"', source)
 
     def test_exporter_identity_and_encoding(self):
         source = (EXTENSION / "export_worker.py").read_text(encoding="utf-8")
@@ -98,7 +109,7 @@ class ProfileContracts(unittest.TestCase):
 
 class WorkerVersionGate(unittest.TestCase):
     def setUp(self):
-        self.bpy = SimpleNamespace(app=SimpleNamespace(version=(5, 2, 4)))
+        self.bpy = SimpleNamespace(app=SimpleNamespace(version=(5, 2, 5)))
         # Restore both the module cache and the worker's import-path insertion.
         with patch.dict(sys.modules, {"bpy": self.bpy}), patch.object(sys, "path", list(sys.path)):
             for name in ("logic", "blender_asset"):
@@ -116,10 +127,19 @@ class WorkerVersionGate(unittest.TestCase):
     def test_previous_version_is_refused_before_project_access_or_metadata(self):
         self.bpy.app.version = (5, 1, 0)
         with patch.object(self.worker.Path, "resolve") as resolve, patch.object(self.worker, "atomic_json") as publish:
-            with self.assertRaisesRegex(RuntimeError, "qualified for Blender 5.2.4 only"):
+            with self.assertRaisesRegex(RuntimeError, "qualified for Blender 5.2.5 only"):
                 self.worker.main()
             resolve.assert_not_called()
             publish.assert_not_called()
+
+    def test_not_qualified_neighbours_are_refused(self):
+        for version in ((5, 2, 4), (5, 2, 6)):
+            with self.subTest(version=version):
+                self.bpy.app.version = version
+                with patch.object(self.worker.Path, "resolve") as resolve:
+                    with self.assertRaisesRegex(RuntimeError, "qualified for Blender 5.2.5 only"):
+                        self.worker.main()
+                    resolve.assert_not_called()
 
     def test_qualified_version_passes_gate(self):
         # Stop at the first operation after the gate, without touching disk.

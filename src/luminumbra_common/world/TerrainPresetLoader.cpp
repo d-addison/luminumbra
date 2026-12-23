@@ -1,6 +1,9 @@
 #include "TerrainPresetLoader.h"
+#include "KnobLayer.h"
+#include "TerrainSettings.h"
 #include "core/Profiler.h"
 #include "persistence/SavedJsonAdmission.h"
+#include <cmath>
 
 #include <algorithm>
 #include <array>
@@ -11,6 +14,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -144,6 +148,8 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
                 return false;
             const auto path = data_root / Filesystem::LexicallyNormalPath(relative);
             if (!dependency_exists(path)) {
+                preset.warnings.push_back("Missing biome table " + logical +
+                                          ", using legacy classification");
                 state(logical, "biome-table-absent:legacy-classification");
             } else {
                 snapshot->biome_table = World::BiomeTable::Load(path, read_file);
@@ -151,7 +157,8 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
                 if (!errors.empty())
                     return false;
                 if (!table.ok() || table.empty()) {
-                    errors.push_back("invalid worldgen biome table: " + logical);
+                    errors.push_back("invalid worldgen biome table: " + logical +
+                                     (table.errors().empty() ? "" : " " + table.errors().front()));
                     return false;
                 }
                 state(logical, "biome-table-accepted");
@@ -208,6 +215,16 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
                     snapshot->structure_pools.push_back(std::move(pool));
                 }
             }
+        }
+        if (!preset.extras.biomes.culture_table.empty()) {
+            const World::WorldgenFileReader read_relative =
+                [&](const std::filesystem::path& relative, std::string& bytes) {
+                    const auto logical = logical_path(relative);
+                    return !logical.empty() &&
+                           read_file(data_root / Filesystem::PathFromUtf8(logical), bytes);
+                };
+            snapshot->biome_table.BindCultures(
+                preset.extras.biomes.culture_table, snapshot->structure_pools, read_relative);
         }
         // Species are session inputs even when biome/structure generation is off.
         // Parse through the manifest reader, then retain that exact registry so
@@ -274,6 +291,100 @@ void WarnUnknownKeys(const nlohmann::json& object,
 
 bool JsonHasObject(const nlohmann::json& data, const char* key) {
     return data.contains(key) && data[key].is_object();
+}
+
+// Validate authored values even behind disabled switches, before narrowing,
+// parsing splines, reading dependencies or serializing the identity.
+void ValidateSettings(const nlohmann::json& gen, TerrainPresetLoadResult& result) {
+    const auto& terrain = gen.at("terrain");
+    const auto& features = gen.at("features");
+    if (terrain.contains("shaping") && !terrain.at("shaping").is_object())
+        result.errors.emplace_back("generation_params.terrain.shaping must be an object");
+    auto inRange = [](const nlohmann::json& v, double low, double high) {
+        if (!v.is_number())
+            return false;
+        const double number = v.get<double>();
+        return std::isfinite(number) && number >= low && number <= high;
+    };
+    for (const auto& spec : terrainSettings) {
+        std::string path(spec.path);
+        std::replace(path.begin(), path.end(), '.', '/');
+        const nlohmann::json::json_pointer key("/" + path);
+        if (!gen.contains(key))
+            continue;
+        const auto& v = gen.at(key);
+        const auto error = [&](const std::string& message) {
+            result.errors.push_back("failed to resolve world preset: generation_params." +
+                                    std::string(spec.path) + " " + message);
+        };
+        switch (spec.kind) {
+            case SettingKind::Table:
+                if (!v.is_string())
+                    error("must be a table path or empty string");
+                break;
+            case SettingKind::Flag:
+                if (!v.is_boolean())
+                    error("must be boolean");
+                break;
+            case SettingKind::Spline: {
+                float last = -2;
+                if (!v.is_array() || v.size() < 2 || v.size() > 128) {
+                    error("requires 2..128 [input, output] points");
+                    break;
+                }
+                for (const auto& point : v) {
+                    if (!point.is_array() || point.size() != 2 || !inRange(point[0], -1, 1) ||
+                        !inRange(point[1], spec.low, spec.high) || point[0].get<float>() <= last) {
+                        error("requires finite strictly increasing inputs in [-1,1] and outputs in "
+                              "[" +
+                              std::to_string(spec.low) + "," + std::to_string(spec.high) + "]");
+                        break;
+                    }
+                    last = point[0].get<float>();
+                }
+                break;
+            }
+            case SettingKind::Real:
+            case SettingKind::Integer:
+                // Frozen flat lands explicitly encode no caves with zero frequency.
+                if (spec.path == "features.cave_frequency" &&
+                    !features.at("caves_enabled").get<bool>() && v == 0)
+                    break;
+                if (!inRange(v, spec.low, spec.high) ||
+                    (spec.kind == SettingKind::Integer && !v.is_number_integer()))
+                    error(std::string(spec.kind == SettingKind::Integer ? "must be an integer"
+                                                                        : "must be finite") +
+                          " in [" + std::to_string(spec.low) + "," + std::to_string(spec.high) +
+                          "]");
+                break;
+        }
+    }
+    if (!result.errors.empty())
+        return;
+    const auto& defaults = result.params;
+    if (features.value("river_pv_min", defaults.river_pv_min) >=
+        features.value("river_pv_max", defaults.river_pv_max))
+        result.errors.emplace_back("features.river_pv_min must be less than river_pv_max");
+    if (features.value("max_feature_radius", defaults.max_feature_radius) >=
+        features.value("feature_cell_size", defaults.feature_cell_size))
+        result.errors.emplace_back(
+            "features.max_feature_radius must be less than feature_cell_size");
+    if (gen.contains("knob_layer")) {
+        const auto& layer = gen.at("knob_layer");
+        if (!layer.is_object() || !JsonHasObject(layer, "knobs")) {
+            result.errors.emplace_back("knob_layer.knobs must be an object");
+            return;
+        }
+        for (const auto& [id, value] : layer.at("knobs").items()) {
+            Knob knob{};
+            if (!KnobFromId(id, knob) ||
+                !inRange(value,
+                         semanticSettings[static_cast<std::size_t>(knob)].low,
+                         semanticSettings[static_cast<std::size_t>(knob)].high))
+                result.errors.push_back("knob_layer.knobs." + id +
+                                        " must be a known, finite knob in [0,1]");
+        }
+    }
 }
 
 std::vector<std::array<float, 2>> ParseSplinePoints(const nlohmann::json& block, const char* key) {
@@ -378,6 +489,7 @@ void ParseBiomesBlock(const nlohmann::json& gen_params,
     biomes.relief_enabled = block.value("relief_enabled", biomes.relief_enabled);
     biomes.relief_strength = block.value("relief_strength", biomes.relief_strength);
     biomes.table = block.value("table", biomes.table);
+    biomes.culture_table = block.value("culture_table", std::string{});
     biomes.enabled = !biomes.table.empty();
     if (biomes.enabled) {
         // The table path is relative to the data/ root, resolved against the
@@ -390,6 +502,7 @@ void ParseBiomesBlock(const nlohmann::json& gen_params,
                     {"temperature_frequency",
                      "humidity_frequency",
                      "table",
+                     "culture_table",
                      "relief_enabled",
                      "relief_strength"},
                     provenance,
@@ -446,11 +559,15 @@ nlohmann::json ResolveEffectivePreset(const nlohmann::json& preset, TerrainPrese
         return resolved;
     auto& terrain = resolved["generation_params"]["terrain"];
     if (!terrain.contains("surface_sampling_revision") && use == TerrainPresetUse::NewWorld)
-        terrain["surface_sampling_revision"] = Systems::kSurfaceSamplingRevision;
+        terrain["surface_sampling_revision"] = Systems::kClimateTerrainRevision;
     const auto revision = terrain.find("surface_sampling_revision");
     // Invalid selectors are left for the loader to diagnose without typed reads.
-    if (revision != terrain.end() && revision->is_number_integer() && *revision == 2)
+    if (revision != terrain.end() && revision->is_number_integer() &&
+        (*revision == Systems::kClimateTerrainRevision ||
+         *revision == Systems::kCaveRoofTerrainRevision))
         resolved["schema_rev"] = kTerrainPresetSchemaRevision;
+    else if (revision != terrain.end() && revision->is_number_integer() && *revision == 2)
+        resolved["schema_rev"] = 8;
     else if (revision == terrain.end() || (revision->is_number_integer() && *revision == 1))
         resolved["schema_rev"] = kHistoricalTerrainPresetIdentityRevision;
     return resolved;
@@ -624,25 +741,36 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         return result;
     }
 
+    ValidateSettings(gen_params, result);
+    if (!result.errors.empty())
+        return result;
+
     // Consume the versioned, materialized generation parameters.
     Systems::TerrainGenParams& params = result.params;
     // Absent in existing saved presets: preserve their activation schedule and
-    // persisted vertex materials. CreateWorld stamps revision 2 for new worlds.
+    // persisted vertex materials. CreateWorld stamps revision 3 for new worlds.
     if (const auto revision = terrain.find("surface_sampling_revision");
         revision != terrain.end()) {
         if (!revision->is_number_integer() || *revision < 1 ||
-            *revision > Systems::kSurfaceSamplingRevision) {
+            *revision > Systems::kCaveRoofTerrainRevision) {
             result.errors.push_back("surface_sampling_revision must be an integer in 1.." +
-                                    std::to_string(Systems::kSurfaceSamplingRevision) + ": " +
+                                    std::to_string(Systems::kCaveRoofTerrainRevision) + ": " +
                                     provenance);
             return result;
         }
         params.surface_sampling_revision = revision->get<int>();
     }
     if (params.surface_sampling_revision == Systems::kSurfaceSamplingRevision &&
-        schema_revision < kTerrainPresetSchemaRevision) {
+        schema_revision < 8) {
         result.errors.push_back("surface_sampling_revision 2 requires preset schema revision 8: " +
                                 provenance);
+        return result;
+    }
+    if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision &&
+        schema_revision < 9) {
+        result.errors.push_back("surface_sampling_revision " +
+                                std::to_string(params.surface_sampling_revision) +
+                                " requires preset schema revision 9: " + provenance);
         return result;
     }
     // Missing optional blocks retain historical off semantics in revision 6.
@@ -771,14 +899,6 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         params.max_feature_radius = features.value("max_feature_radius", params.max_feature_radius);
         params.carve_smoothness = features.value("carve_smoothness", params.carve_smoothness);
         params.entrance_min_cap = features.value("entrance_min_cap", params.entrance_min_cap);
-        // The 3x3 doline-cell scan only suffices if a feature's finite support
-        // stays inside the immediate neighborhood. Clamp defensively rather than
-        // crash a release world load on a bad preset.
-        if (params.max_feature_radius >= params.feature_cell_size) {
-            result.warnings.push_back(
-                "surface_breaks: max_feature_radius >= feature_cell_size; clamping radius");
-            params.max_feature_radius = params.feature_cell_size * 0.49f;
-        }
     }
     // Cliffs: the resolver supplies the versioned missing-field choice.
     params.cliffs_enabled = features.value("cliffs_enabled", false);
@@ -893,3 +1013,16 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 }
 
 } // namespace Luminumbra::world
+
+namespace Luminumbra::World {
+std::optional<std::vector<CapturedSpeciesRow>>
+CapturedSpeciesRows(const WorldgenDependencySnapshot& snapshot) {
+    if (!snapshot.species_table)
+        return std::nullopt;
+    std::vector<CapturedSpeciesRow> rows;
+    rows.reserve(snapshot.species_table->size());
+    for (const auto& species : snapshot.species_table->all())
+        rows.push_back({species.id, species.species_id()});
+    return rows;
+}
+} // namespace Luminumbra::World

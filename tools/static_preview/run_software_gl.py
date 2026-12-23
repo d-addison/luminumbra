@@ -14,16 +14,34 @@ import xml.etree.ElementTree as ET
 # Exact registrations in test/rendering/static_preview_render_test.cpp. Keep the
 # evidence inventory explicit so a removed obligation cannot be substituted.
 EXPECTED_CASES = frozenset({
+    ("RhiMigration", "StaticAlphaAndIsolation"),
     ("StaticPreviewRendererProfile", "NativeRequiresExactPinsAndRefusesSoftwareIdentities"),
 } | {
     ("StaticPreviewRender", name) for name in (
+        "AdapterRoundTrip",
         "ProductionBackgroundDepthCoverageAndShaderBindingsAgree",
         "OrthographicDepthKeepsApparentSizeAndNearestSurfaceWins",
         "OrthographicPanZoomAndResizeChangeActualCoverage",
+        "GlossyDielectricSpecularLevelControlsHighlight",
+        "ClearcoatAddsSeparateLobeOverRoughBase",
+        "EyeKeepsDarkPupilOutsideCornealGlint",
+        "PearlFilmChangesHighlightHue",
+        "SheenTintsTheGrazingFibreLobe",
+        "ThinSheetTransfersDiffuseEnergyToBacklight",
+        "PolishedConductorRetainsSharpReflection",
+        "BrushedConductorHighlightFollowsUvRotation",
+        "FinishTagsPreserveModerateGlowAcrossTheBloomThreshold",
+        "EmissionProfileDrivesHdrInDarknessWithoutStackingSourceStrength",
+        "MaskedHdrTileBloomsAcrossTheUnlitEdge",
+        "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",
         "DistantAuthoredPositionsRemainFiniteBeyondBinary16Range",
         "TransformUpdatesReuseImmutableMeshAndChangeActualPixels",
         "TrueSamplerWrapChangesSamplingWithoutChangingRawGeometry",
+        "KitGlassTintsVisibleBackgroundWithoutWritingDepth",
+        "KitGlassStripeOffsetGrowsWithIndexAndThickness",
+        "KitGlassAbsorbsPerChannelWithThicknessAndLinearMasks",
+        "KitGlassFrostReducesStripeContrast",
         "MaskUsesNumericCutoffAndOpaqueIgnoresTextureAlpha",
         "NormalBasisUsesRawUvAndNormalScaleChangesActualLighting",
         "FullAffineMirrorPreservesWindingAndShearRemainsVisible",
@@ -31,6 +49,11 @@ EXPECTED_CASES = frozenset({
         "UnsupportedMaterialRefusesAndDoesNotConsumeFrameSequence",
         "RepeatedFailedUploadsReleaseResourcesAndPreserveSuccessfulCache",
         "TerrainSnowPreservesAuthoredMaterialButStillAffectsLegacySurface",
+        "WearOffRendersByteIdenticalToTheUnwornMaterial",
+        "ConvexEdgesExposeTheWearLayerWithinMeasuredLimits",
+        "CrevicesDarkenWithGrimeWithinMeasuredLimits",
+        "ReliefHeightBlendWearsRaisedAreasFirst",
+        "MacroTintVariesAcrossTheSurfaceAndStaysBounded",
     )
 })
 
@@ -38,7 +61,15 @@ EXPECTED_CASES = frozenset({
 SHADER_CASES = frozenset({("ShaderScene", name) for name in (
     "MaterialLinearReferenceAndOcclusionBlend", "TreeImpostorAtlasCutout",
     "NightSkyHorizonAndRadialStars", "DuskSkyAzimuthContinuity", "TerrainMaterialTransition",
-    "GrassHasSeparatedBladesAndClutterHasCutoutCorners")})
+    "BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged",
+    "CanopyReducesCoveredSnowTexelsAndHollowsCollectWater",
+    "GrassHasSeparatedBladesAndClutterHasCutoutCorners")} | {
+        ("HdrScene", name) for name in ("GlossyMetalVarianceAgainstSixteenSamples",
+                                        "IndirectSpecularUsesViewDependentOcclusion",
+                                        "EmissionBloomThresholdAndTonemapOnly")})
+
+SHADERBALL_CASES = frozenset({("ShaderBallCapture", "EveryFinishClassUnderEveryPinnedRig")})
+SHADERBALL_CHECK = Path(__file__).resolve().parents[1] / 'shaderball' / 'band_check.py'
 
 # Every wait is bounded so display startup, the test child and server cleanup
 # finish inside the smallest CTest TIMEOUT that registers this runner. A CTest
@@ -67,7 +98,7 @@ def main():
     destination.add_argument('--output')
     # Repeatable registrations get a fresh child directory per invocation.
     destination.add_argument('--output-parent')
-    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes'), default='static-preview')
+    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes', 'shaderball', 'matlib'), default='static-preview')
     args = parser.parse_args()
     if args.output:
         output = Path(args.output)
@@ -81,7 +112,7 @@ def main():
     env = dict(os.environ)
     for pin in ('LUMINUMBRA_PREVIEW_EXPECT_NATIVE_VENDOR', 'LUMINUMBRA_PREVIEW_EXPECT_NATIVE_RENDERER'):
         env.pop(pin, None)
-    env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe',
+    env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe', LUMINUMBRA_SHADER_CACHE='0',
                MESA_LOADER_DRIVER_OVERRIDE='swrast', __GLX_VENDOR_LIBRARY_NAME='mesa',
                LP_NUM_THREADS='2', MESA_GLTHREAD='false')
     read_fd, write_fd = os.pipe()
@@ -108,6 +139,8 @@ def main():
             env['DISPLAY'] = ':' + display
             if args.profile == 'shader-scenes':
                 env['LUMINUMBRA_SHADER_SCENE_OUTPUT'] = str(output.resolve())
+            if args.profile == 'shaderball':
+                env['LUMINUMBRA_SHADERBALL_OUTPUT'] = str(output.resolve())
             result = subprocess.run([args.binary, '--gtest_output=xml:' + str(output / 'tests.xml')],
                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=CHILD_TIMEOUT_SECONDS, check=False)
@@ -116,8 +149,23 @@ def main():
             if result.returncode:
                 raise RuntimeError(f'Production software rendering tests exited {result.returncode}')
             root = ET.parse(output / 'tests.xml').getroot()
-            expected = SHADER_CASES if args.profile == 'shader-scenes' else EXPECTED_CASES
+            expected = {'shader-scenes': SHADER_CASES, 'shaderball': SHADERBALL_CASES}.get(
+                args.profile, EXPECTED_CASES)
+            if args.profile == 'matlib':
+                expected = {('MaterialLibrary', 'CompiledBaseColorSpace'),
+                            ('MaterialLibraryGL', 'SharedPartsAndLinearTile'),
+                            ('MaterialLibraryGL', 'DarkGradientRoundTrip')}
             validate_report(root, expected)
+            if args.profile == 'shaderball':
+                # The capture only writes planes; the band check is the pass/fail detector.
+                band = subprocess.run([sys.executable, '-B', str(SHADERBALL_CHECK), str(output),
+                                       '--overlays', str(output / 'overlays')],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      timeout=CHILD_TIMEOUT_SECONDS, check=False)
+                (output / 'band_check.log').write_bytes(band.stdout)
+                print(band.stdout.decode('utf-8', errors='replace'), end='')
+                if band.returncode:
+                    raise RuntimeError(f'Shader-ball band check exited {band.returncode}')
             print(f'Software GL: {len(expected)} exact {args.profile} cases passed; artifacts: {output}')
     finally:
         if write_fd >= 0:

@@ -1,10 +1,22 @@
+#include "../support/UniqueTempPath.h"
+#include "DisplayProbe.h"
+#include "luminumbra_client/core/IsolationConfig.h"
+#include "luminumbra_client/core/TimelapseVista.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarWorldDepthPosition.h"
 #include "luminumbra_client/rendering/FarWorldFog.h"
+#include "luminumbra_client/rendering/FrameHealth.h"
+#include "luminumbra_client/rendering/RenderResourceRegistry.h"
+#include "luminumbra_client/rendering/SkyAtmosphereLut.h"
+#include "luminumbra_client/rendering/SkyBandMetrics.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_client/rendering/passes/LightingPass.h"
+#include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
+#include "luminumbra_client/rendering/passes/SkyboxPass.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/Shader.h"
 
 #include <gtest/gtest.h>
@@ -18,15 +30,18 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace {
 using namespace Luminumbra::Rendering;
 using namespace Luminumbra::World;
+using Luminumbra::Test::DisplayProbe;
 
 class FarWorldFogGl : public ::testing::Test {
 protected:
@@ -101,7 +116,7 @@ protected:
         return texture;
     }
 
-    std::unique_ptr<Shader> Production(const char* fragment) {
+    std::unique_ptr<Shader> Production(const char* fragment, int first_unit = 0) {
         const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
         auto shader = std::make_unique<Shader>((root / "fullscreen_tri.vert").string().c_str(),
                                                (root / fragment).string().c_str());
@@ -113,7 +128,7 @@ protected:
         // Every active sampler gets a complete texture on its own unit. This
         // also prevents cross-type sampler aliasing on branches the test disables.
         std::vector<glm::vec4> defaults(extent * extent * 4, glm::vec4(0, 0, 0, 1));
-        int unit = 0;
+        int unit = first_unit;
         for (const auto& sampler : shader->Reflected().samplers) {
             const GLenum target = sampler.type == GL_SAMPLER_3D         ? GL_TEXTURE_3D
                                   : sampler.type == GL_SAMPLER_2D_ARRAY ? GL_TEXTURE_2D_ARRAY
@@ -192,6 +207,22 @@ protected:
                 static_cast<float>(-axial)};
     }
 
+    void DiffuseGround(Shader& shader) {
+        Input(shader,
+              "gPosition",
+              GL_RGB32F,
+              GL_RGB,
+              std::vector<glm::vec3>(extent * extent, {0, 0, -10}));
+        Input(shader,
+              "gNormalMaterial",
+              GL_RGBA32F,
+              GL_RGBA,
+              std::vector<glm::vec4>(extent * extent, {.5f, 1, 0, 0}));
+        Input(shader, "u_ssao", GL_R32F, GL_RED, std::vector<float>(extent * extent, 1));
+    }
+
+    void CheckTwilightGround(bool vista);
+
     GLFWwindow* window = nullptr;
     bool initialized = false, loaded = false;
     GLuint vao = 0, fbo = 0;
@@ -199,7 +230,62 @@ protected:
     std::map<std::string, int> units;
 };
 
+// Links a full-screen display stage (post.frag unless named) for full-frame
+// probes. A failed link fails the test.
+std::unique_ptr<Shader> DisplayShader(const char* fragment = "post.frag") {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    auto post = std::make_unique<Shader>((root / "fullscreen_tri.vert").string().c_str(),
+                                         (root / fragment).string().c_str());
+    EXPECT_TRUE(post->IsValid()) << post->Diagnostic();
+    return post;
+}
+
+TEST_F(FarWorldFogGl, StormDuskMistLosesTheClearSunTintWithoutChangingOpacityOrLuma) {
+    const auto sun = ComputeSunGeometry(.24f, -kSeasonalTiltAmplitude);
+    SkyAtmosphereLut sky;
+    ASSERT_TRUE(sky.initialize(-sun.direction));
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    Bind(shader, "u_transmittanceLut", sky.transmittance_texture());
+    Bind(shader, "u_skyViewLut", sky.sky_view_texture());
+    shader.setVec3("u_sunDirection", -sun.direction);
+    shader.setFloat("u_sunCosZenith", sun.upFactor);
+    shader.setFloat("u_skyDayFactor", sun.skyDomeDayFactor);
+    shader.setFloat("u_aerialMaxDistance", 3000);
+    shader.setMat4("u_inverseProjection",
+                   glm::inverse(ReversedZPerspective(glm::radians(45.f), 1, .1f, 3000)));
+    Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(2000, 3000)));
+    constexpr glm::vec3 weights(.2126f, .7152f, .0722f);
+    float worst = 0;
+    for (const float yaw : {35.f, 120.f, 240.f}) {
+        Camera camera;
+        camera.Yaw = yaw;
+        camera.Pitch = -2;
+        camera.Position = {8, 19.1f, 8};
+        camera.updateCameraVectors();
+        shader.setMat4("u_inverseView", glm::inverse(camera.GetViewMatrix()));
+        shader.setVec3("u_viewPos", camera.Position);
+        shader.setFloat("u_stormIntensity", 0);
+        const auto clear = Draw();
+        shader.setFloat("u_stormIntensity", 1);
+        const auto storm = Draw();
+        EXPECT_GT(storm.a, .5f);
+        EXPECT_FLOAT_EQ(storm.a, clear.a);
+        EXPECT_NEAR(glm::dot(glm::vec3(storm - clear), weights), 0, .001f);
+        const auto chroma = [](glm::vec4 c) {
+            return (std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b})) * 255;
+        };
+        EXPECT_GT(chroma(clear), 18);
+        worst = std::max(worst, chroma(storm));
+        EXPECT_LE(chroma(storm), 8)
+            << "storm fog RGB " << storm.r << " " << storm.g << " " << storm.b;
+    }
+    RecordProperty("storm_chroma", std::to_string(worst));
+}
+
 TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
+    DisplayProbe display;
     auto program = Production("volumetric_lighting.frag");
     ASSERT_TRUE(program->IsValid());
     auto& shader = *program;
@@ -229,9 +315,6 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
               GL_RGBA,
               std::vector<glm::vec4>(extent * extent, glm::vec4(sky, sky, sky, 1)));
         const float radiance = sky * 60 * day;
-        const float mapped = std::pow(radiance * (2.51f * radiance + .03f) /
-                                          (radiance * (2.43f * radiance + .59f) + .14f),
-                                      1.0f / 2.2f);
         for (const float density : {0.0f, .022f}) {
             shader.setFloat("u_groundFogDensity", density);
             for (const bool ladder : {false, true}) {
@@ -241,7 +324,7 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
                     const auto actual = Draw();
                     const float luma =
                         glm::dot(glm::vec3(actual), glm::vec3(.2126f, .7152f, .0722f));
-                    EXPECT_LE(luma, mapped + 2e-5f);
+                    EXPECT_LE(luma, radiance + 2e-5f);
                     const float ground_fog = ValleyMistDensity(500, density, 1, elevation, day);
                     const float expected_alpha =
                         std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f)) *
@@ -256,18 +339,25 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
                             std::max(1 - std::exp(-500 * .00045f), std::min(devel_mist, .9f));
                         EXPECT_LE(actual.a, devel_alpha + 2e-5f);
                     }
-                    const auto mist = LitValleyMist(glm::vec3(mapped), glm::vec3(1));
+                    const auto mist = LitValleyMist(glm::vec3(radiance), glm::vec3(1));
+                    // Mist supplies the colour in proportion to the opacity it supplies.
+                    const float fog =
+                        std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f));
                     const auto expected_color = glm::mix(
-                        glm::vec3(mapped), mist, std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
+                        glm::vec3(radiance), mist, std::clamp(ground_fog / fog, 0.0f, 1.0f));
                     for (int channel = 0; channel < 3; ++channel) {
                         EXPECT_NEAR(actual[channel], expected_color[channel], 2e-5f);
                     }
                     if (degrees >= 20) {
+                        // The legacy veil was a display colour. Compare it with
+                        // the presented mist at neutral exposure.
+                        const auto mapped = glm::vec3(display.pixel(glm::vec4(radiance)));
                         const auto legacy_color =
-                            glm::mix(glm::vec3(mapped),
+                            glm::mix(mapped,
                                      glm::mix(glm::vec3(.82f, .84f, .90f), glm::vec3(1), .35f),
                                      std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
-                        const float change = glm::dot(glm::abs(glm::vec3(actual) - legacy_color),
+                        const auto shown = glm::vec3(display.pixel(actual));
+                        const float change = glm::dot(glm::abs(shown - legacy_color),
                                                       glm::vec3(.2126f, .7152f, .0722f)) *
                                              actual.a;
                         EXPECT_LE(change, 3.0f / 255.0f);
@@ -358,36 +448,32 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
     auto program = Production("lighting_pass.frag");
     ASSERT_TRUE(program->IsValid());
     auto& shader = *program;
-    const std::array<glm::vec3, 2> albedos{{{.18f, .10f, .025f}, {.025f, .18f, .015f}}};
+    // The filmic curve compresses daylight more on bright ground. Include
+    // the flat stone, grass and sand from g_buffer.frag alongside the two
+    // TwilightScene cards and the textured soil and grass samples.
+    const std::array<glm::vec3, 7> albedos{{{.18f, .10f, .025f},
+                                            {.025f, .18f, .015f},
+                                            glm::vec3(.12f),
+                                            glm::vec3(.30f),
+                                            glm::vec3(.5f),
+                                            {.2f, .6f, .15f},
+                                            {.9f, .8f, .5f}}};
     const glm::vec3 weights(.2126f, .7152f, .0722f);
-    Input(shader,
-          "gPosition",
-          GL_RGB32F,
-          GL_RGB,
-          std::vector<glm::vec3>(extent * extent, {0, 0, -10}));
-    Input(shader,
-          "gNormalMaterial",
-          GL_RGBA32F,
-          GL_RGBA,
-          std::vector<glm::vec4>(extent * extent, {.5f, 1, 0, 0}));
-    Input(shader, "u_ssao", GL_R32F, GL_RED, std::vector<float>(extent * extent, 1));
-    shader.setFloat("u_saturation", 1.30f);
-    shader.setFloat("u_contrast", 1.42f);
-    shader.setVec3("u_lightWarmth", 1.06f, 1, .92f);
-    shader.setVec3("u_shadowTint", .88f, .96f, 1.14f);
-    shader.setVec3("u_highlightTint", 1.14f, 1.04f, .84f);
-    shader.setFloat("u_splitToneStrength", .55f);
-    shader.setVec3("u_sun.direction", 0, -1, 0);
-    shader.setVec3("u_sun.color", glm::vec3(0));
+    DisplayProbe post;
+    auto grade = PostPass::cinematic_defaults();
+    const auto display = [&] {
+        return post.pixel(Draw(), grade);
+    };
+    DiffuseGround(shader);
     for (int index = 0; index < 4; ++index) {
         shader.setMat4("u_lightSpaceMatrices[" + std::to_string(index) + "]", glm::mat4(1));
     }
     const auto projection = ReversedZPerspective(glm::radians(45.0f), 1, .1f, 2000);
     shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
     Depth(shader, "u_sceneDepth", std::vector<float>(extent * extent, DepthAt(10, 2000)));
-    // Bounded product: two saturated materials, both position backends,
-    // live/tagged distant receivers, three lunar elevations and three phases.
-    // Draw the actual shipped grade/BRDF for all 72 night stimuli.
+    // Exercise the release timelapse's midnight elevation as well as the
+    // overhead extreme on both position backends and near/distant receivers.
+    const float midnight = -ComputeSunGeometry(.5f, -kSeasonalTiltAmplitude).upFactor;
     for (const auto& albedo : albedos) {
         Input(shader,
               "gAlbedoRoughness",
@@ -409,25 +495,26 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                 shader.setVec3("u_sun.color",
                                SunBaseHue() * SunIrradiance(glm::vec3(1), glm::vec3(1), day_up));
                 shader.setVec3("u_skyAmbientColor", glm::vec3(.1f, .15f, .2f) * glm::pi<float>());
-                shader.setFloat("u_exposure", AutoExposureForElevation(day_up));
-                const float day_luma = 255 * glm::dot(glm::vec3(Draw()), weights);
+                grade.exposure = AutoExposureForElevation(day_up);
+                const float day_luma = 255 * glm::dot(glm::vec3(display()), weights);
                 ASSERT_GT(day_luma, 0);
-                shader.setVec3("u_sun.direction", 0, -1, 0);
                 shader.setVec3("u_sun.color", glm::vec3(0));
                 glm::vec4 moonless(0);
                 for (const float phase : {0.0f, .5f, 1.0f}) {
-                    for (const float moon_up : {-1.0f, .35f, 1.0f}) {
+                    for (const float moon_up : {-1.0f, .35f, midnight, 1.0f}) {
                         SCOPED_TRACE(::testing::Message()
                                      << albedo.r << ' ' << albedo.g << ' ' << ladder << ' '
                                      << distant << ' ' << phase << ' ' << moon_up);
-                        shader.setVec3("u_moonDir", std::sqrt(1 - moon_up * moon_up), -moon_up, 0);
+                        const glm::vec3 moon(std::sqrt(1 - moon_up * moon_up), -moon_up, 0);
+                        shader.setVec3("u_sun.direction", -moon);
+                        shader.setVec3("u_moonDir", moon);
                         shader.setVec3("u_moonRadiance",
                                        MoonKeyRadiance({.40f, .52f, .92f}, moon_up));
                         shader.setFloat("u_moonIllum", phase);
                         shader.setVec3("u_skyAmbientColor", NightAmbientColor(phase, moon_up));
-                        shader.setFloat("u_exposure",
-                                        MoonScaledAutoExposure(1.75f, -1, phase, moon_up));
-                        const auto actual = Draw();
+                        grade.exposure = MoonScaledAutoExposure(
+                            AutoExposureForElevation(-1), -1, phase, moon_up);
+                        const auto actual = display();
                         const float luma = 255 * glm::dot(glm::vec3(actual), weights);
                         if (phase == 0 && moon_up == -1) {
                             moonless = actual;
@@ -437,16 +524,21 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                             // Independent pre-change floor, from the same production
                             // draw with the lunar radiance explicitly absent.
                             shader.setVec3("u_moonRadiance", glm::vec3(0));
-                            Near(actual, Draw(), 1e-6f);
+                            Near(actual, display(), 1e-6f);
                             EXPECT_GE(luma, 4);
                             EXPECT_LT(luma, 20);
                         }
                         if (phase == 1 && moon_up > 0) {
-                            // Fully lit lunar ground stays below 75% of this material's
-                            // daylight value; a bright key fails this. Issue #2199 raised
-                            // the bound from 40% so the clear-moon release gate (frame
-                            // mean >= 35) passes; #2202 tracks restoring a darker night.
-                            EXPECT_LE(luma, .75f * day_luma);
+                            // Limit reflected moonlight independently of the frame-mean
+                            // gate. Brightening the sky cannot hide overlit ground here.
+                            if (!ladder && !distant) {
+                                const auto sample = std::to_string(albedo.r) + "_" +
+                                                    std::to_string(albedo.g) + "_" +
+                                                    std::to_string(moon_up);
+                                RecordProperty("ratio_" + sample, std::to_string(luma / day_luma));
+                            }
+                            EXPECT_LE(luma / day_luma, .49f)
+                                << "night " << luma << " day " << day_luma;
                             if (moon_up == 1) {
                                 EXPECT_GE(luma, 28);
                                 if (albedo.g > albedo.r) {
@@ -458,19 +550,584 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                             // Key direction must still affect the result: face the
                             // same surface away from an equally elevated moon.
                             shader.setVec3("u_moonDir", 0, 1, 0);
-                            EXPECT_GT(luma, 255 * glm::dot(glm::vec3(Draw()), weights));
+                            EXPECT_GT(luma, 255 * glm::dot(glm::vec3(display()), weights));
                         }
                         // Daylight removes every new lunar adjustment exactly.
                         shader.setVec3("u_sun.color", glm::vec3(1));
-                        const auto daylight = Draw();
+                        const auto daylight = display();
                         shader.setVec3("u_moonRadiance", glm::vec3(0));
-                        Near(Draw(), daylight, 1e-6f);
+                        Near(display(), daylight, 1e-6f);
                         shader.setVec3("u_sun.color", glm::vec3(0));
                     }
                 }
             }
         }
     }
+}
+
+TEST_F(FarWorldFogGl, MoonlitVegetationAndTerrainRetainDetail) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    Shader blades((root / "foliage.vert").string().c_str(),
+                  (root / "foliage.frag").string().c_str());
+    ASSERT_TRUE(blades.IsValid()) << blades.Diagnostic();
+    blades.use();
+    blades.setMat4("u_projection", glm::mat4(1));
+    blades.setMat4("u_view", glm::mat4(1));
+    blades.setVec3("u_cameraPos", 0, 0, 3);
+    blades.setFloat("u_fadeStart", 10);
+    blades.setFloat("u_fadeEnd", 20);
+    // The visual sweep's fair-weather deck still casts cloud shadows.
+    blades.setInt("u_cloudShadowEnabled", 1);
+    blades.setFloat("u_cloudCoverageAmount", .50f);
+    blades.setFloat("u_cloudShadowStrength", .75f);
+    blades.setFloat("u_cloudPlaneHeight", 1100);
+    glVertexAttrib3f(0, 0, -1, 0);
+    glVertexAttrib2f(1, 1, 2);
+    glVertexAttrib4f(2, .19f, .34f, .11f, 1);
+    glVertexAttrib2f(3, 0, 0);
+    glVertexAttrib1f(4, 0);
+    glVertexAttrib1f(5, 0);
+
+    auto ground = Production("lighting_pass.frag");
+    ASSERT_TRUE(ground->IsValid());
+    DiffuseGround(*ground);
+    for (int i = 0; i < 4; ++i) {
+        ground->setMat4("u_lightSpaceMatrices[" + std::to_string(i) + "]", glm::mat4(1));
+    }
+    // Three equal strips of matte soil, grass and the underside of a thin leaf.
+    // The two terrain patches have nearly equal reflectance luminance.
+    constexpr std::size_t count = extent * extent;
+    constexpr std::size_t patch = count / 3;
+    std::vector<glm::vec4> normals(count), albedos(count);
+    std::vector<float> occlusion(count, 1);
+    for (std::size_t i = 0; i < patch; ++i) {
+        normals[i] = {.5f, 1, 0, 2.f / 255};
+        normals[i + patch] = {.5f, 1, 0, 3.f / 255};
+        normals[i + 2 * patch] = {.5f, 0, 0, 201.f / 255};
+        albedos[i] = {.14f, .10f, .06f, 1};
+        albedos[i + patch] = {.08f, .12f, .06f, 1};
+        albedos[i + 2 * patch] = {.11f, .24f, .09f, .85f};
+        occlusion[i + 2 * patch] = .5f;
+    }
+    Input(*ground, "gNormalMaterial", GL_RGBA32F, GL_RGBA, normals);
+    Input(*ground, "gAlbedoRoughness", GL_RGBA32F, GL_RGBA, albedos);
+    Input(*ground, "u_ssao", GL_R32F, GL_RED, occlusion);
+
+    const glm::vec3 weights(.2126f, .7152f, .0722f);
+    DisplayProbe post;
+    std::vector<glm::vec4> pixels(count);
+    for (const float time : {.28f, .5f}) {
+        SCOPED_TRACE(time);
+        const auto sun = ComputeSunGeometry(time, 0);
+        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        const auto key = MoonKeyRadiance({.40f, .52f, .92f}, moon.upFactor);
+        const auto night = NightAmbientColor(1, moon.upFactor);
+        ASSERT_EQ(sun.sunIntensity, 0);
+        const auto ambient = glm::max(night, TwilightAmbientFloor(sun.upFactor, night));
+        auto grade = PostPass::cinematic_defaults();
+        grade.exposure = MoonScaledAutoExposure(
+            AutoExposureForElevation(sun.upFactor), sun.upFactor, 1, moon.upFactor);
+        const auto display = [&](std::size_t i) {
+            return 255.f * glm::vec3(post.pixel(pixels[i], grade));
+        };
+
+        blades.use();
+        blades.setVec3("u_sunDirection", sun.direction);
+        blades.setVec3("u_cloudSunDir", sun.direction);
+        blades.setVec3("u_ambientColor", ambient);
+        blades.setVec3("u_moonDir", moon.lightDir);
+        blades.setVec3("u_moonRadiance", key);
+        blades.setFloat("u_moonIllum", 1);
+        const std::array<float, 4> clear{};
+        glClearBufferfv(GL_COLOR, 0, clear.data());
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 12, 1);
+        glReadPixels(0, 0, extent, extent, GL_RGBA, GL_FLOAT, pixels.data());
+        // Coverage alone defines the mask, so even black blades count.
+        std::size_t covered = 0;
+        float blade_luma = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (pixels[i].a >= .5f) {
+                ++covered;
+                blade_luma += glm::dot(display(i), weights);
+            }
+        }
+        ASSERT_GE(covered, count / 10);
+        ASSERT_LT(covered, count / 2);
+        EXPECT_GE(blade_luma / static_cast<float>(covered), 46);
+
+        ground->use();
+        ground->setVec3("u_sun.direction", sun.direction);
+        ground->setVec3("u_skyAmbientColor", ambient);
+        ground->setVec3("u_moonDir", moon.lightDir);
+        ground->setVec3("u_moonRadiance", key);
+        ground->setFloat("u_moonIllum", 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(0, 0, extent, extent, GL_RGBA, GL_FLOAT, pixels.data());
+        ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+        float leaf_luma = 0, soil = 0, grass = 0;
+        for (std::size_t i = 0; i < patch; ++i) {
+            leaf_luma += glm::dot(display(i + 2 * patch), weights);
+            const auto earth = display(i);
+            const auto turf = display(i + patch);
+            soil += earth.r - earth.g;
+            grass += turf.r - turf.g;
+        }
+        EXPECT_GE(leaf_luma / patch, 24);
+        if (time == .5f) {
+            // Variance of the two mean red-green opponent signals in display bytes.
+            // Averaging within each material first rejects high-frequency noise.
+            const float difference = (soil - grass) / patch;
+            EXPECT_GT(soil, 0);
+            EXPECT_LT(grass, 0);
+            EXPECT_GE(difference * difference / 4, 110);
+        }
+    }
+}
+
+TEST_F(FarWorldFogGl, GrassDoesNotBrightenOrFlashGreenWhenTheSunSets) {
+    // One swaying grass_tuft from scatter_set.json. The centre of the first
+    // card faces the camera, the second card is edge-on. No wind or clouds.
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    Shader shader((root / "foliage.vert").string().c_str(),
+                  (root / "foliage.frag").string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    SkyAtmosphereLut lut;
+    ASSERT_TRUE(lut.initialize({0, 1, 0}));
+    shader.use();
+    shader.setMat4("u_projection", glm::mat4(1));
+    shader.setMat4("u_view", glm::mat4(1));
+    shader.setVec3("u_cameraPos", 0, 3, 0);
+    shader.setFloat("u_fadeStart", 10);
+    shader.setFloat("u_fadeEnd", 20);
+    glVertexAttrib3f(0, 0, -.5f, 0);
+    glVertexAttrib2f(1, 1, 1);
+    glVertexAttrib4f(2, .19f, .34f, .11f, 1);
+    glVertexAttrib2f(3, 0, 0);
+    glVertexAttrib1f(4, 0);
+    glVertexAttrib1f(5, 0);
+    // Isolate the shared twilight fill. With the direct light fading to zero
+    // the same blade must not get brighter or greener than before sunset.
+    DisplayProbe display;
+    glm::vec4 previous{};
+    for (int frame = 23; frame <= 26; ++frame) {
+        SCOPED_TRACE(frame);
+        const auto sun = ComputeSunGeometry(static_cast<float>(frame) / 96, 0);
+        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        const auto key = SunIrradiance(
+            lut.sun_transmittance(sun.upFactor), lut.sun_transmittance(1), sun.upFactor);
+        shader.setVec3("u_sunDirection", sun.direction);
+        shader.setVec3("u_sunColor", SunBaseHue() * key);
+        shader.setFloat("u_sunIntensity", sun.sunIntensity);
+        shader.setVec3(
+            "u_ambientColor",
+            TwilightAmbientFloor(sun.upFactor, NightAmbientColor(kNewMoonFloor, moon.upFactor)));
+        shader.setVec3("u_moonDir", moon.lightDir);
+        shader.setFloat("u_moonIllum", kNewMoonFloor);
+        shader.setVec3("u_moonRadiance", MoonKeyRadiance({.40f, .52f, .92f}, moon.upFactor));
+        const float exposure = MoonScaledAutoExposure(
+            AutoExposureForElevation(sun.upFactor), sun.upFactor, kNewMoonFloor, moon.upFactor);
+        const std::array<float, 4> clear{};
+        glClearBufferfv(GL_COLOR, 0, clear.data());
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 12, 1);
+        glm::vec4 pixel;
+        glReadPixels(extent / 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(pixel));
+        pixel = display.pixel(pixel, {.exposure = exposure});
+        ASSERT_GT(pixel.a, .25f);
+        ASSERT_GT(pixel.g, .05f);
+        RecordProperty("green_" + std::to_string(frame), std::to_string(pixel.g));
+        RecordProperty("green_excess_" + std::to_string(frame), std::to_string(pixel.g - pixel.r));
+        if (frame > 23) {
+            constexpr float tolerance = 2.0f / 255;
+            EXPECT_LE(pixel.g, previous.g + tolerance);
+            EXPECT_LE(pixel.g - pixel.r, previous.g - previous.r + tolerance);
+        }
+        previous = pixel;
+    }
+}
+
+TEST_F(FarWorldFogGl, PostSkipsTheCinematicGradeOnlyForClearedSkyDepth) {
+    // Left columns are cleared sky (reversed-Z depth zero), right columns hold geometry.
+    const glm::vec4 hdr(.03f, .035f, .07f, 1);
+    const auto grade = PostPass::cinematic_defaults();
+    std::vector<float> depths(extent * extent, .5f);
+    for (int y = 0; y < extent; ++y)
+        for (int x = 0; x < extent / 2; ++x)
+            depths[static_cast<std::size_t>(y * extent + x)] = 0;
+    const auto scene = Texture(
+        GL_TEXTURE_2D, GL_RGBA32F, GL_RGBA, std::vector<glm::vec4>(extent * extent, hdr).data());
+    const auto depth = Texture(GL_TEXTURE_2D, GL_R32F, GL_RED, depths.data());
+    const auto post = DisplayShader();
+    ASSERT_TRUE(post->IsValid());
+    post->use();
+    glBindTextureUnit(0, scene);
+    glBindTextureUnit(2, depth);
+    post->setInt("u_scene", 0);
+    post->setInt("u_bloom", 0);
+    post->setInt("u_lookLut", 1);
+    post->setInt("u_sceneDepth", 2);
+    DisplayProbe::setGrade(post->Id(), grade);
+
+    // Fixed display samples for this HDR swatch at the shipped defaults. The
+    // expected values stay independent of the shader under test.
+    const glm::vec4 tonemapped(.182254f, .203633f, .331935f, 1);
+    const glm::vec4 graded(.147380f, .171206f, .307553f, 1);
+    ASSERT_GT(glm::length(glm::vec3(graded - tonemapped)), .02f) << "the probe must separate";
+
+    for (const int ungraded : {0, 1}) {
+        SCOPED_TRACE(ungraded);
+        post->setInt("u_skyDomeUngraded", ungraded);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glm::vec4 sky, ground;
+        glReadPixels(1, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(sky));
+        glReadPixels(extent - 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(ground));
+        ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+        Near(sky, ungraded ? tonemapped : graded, .002f);
+        Near(ground, graded, .002f);
+    }
+}
+
+TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlone) {
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    lighting.init_lighting_fbo(registry, extent, extent);
+    const auto& scene = lighting.lighting_fbo();
+    const auto depth = Texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, nullptr);
+    glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    constexpr float clearDepth = 0;
+    glClearNamedFramebufferfv(scene.fbo_id, GL_DEPTH, 0, &clearDepth);
+    const std::vector<PointLight> lights;
+    RenderContext ctx;
+    ctx.registry = &registry;
+    ctx.screen_width = ctx.screen_height = extent;
+    ctx.lit_scene = adopt_fbo(scene.fbo_id);
+    ctx.gbuffer_depth = {depth};
+    ctx.point_lights = &lights;
+    ctx.sun.direction = {0, -1, 0};
+    ctx.sun.intensity = 0;
+    ctx.sky_ambient_color = glm::vec3(.3f);
+
+    const auto post = DisplayShader();
+    ASSERT_TRUE(post->IsValid());
+    post->use();
+    post->setInt("u_scene", 0);
+    post->setInt("u_bloom", 0);
+    post->setInt("u_lookLut", 1);
+    post->setInt("u_sceneDepth", 2);
+    post->setInt("u_skyDomeUngraded", 1);
+    DisplayProbe probe;
+    auto grade = PostPass::cinematic_defaults();
+    grade.exposure = 1.12f;
+    PostPass::Grade neutral{};
+    neutral.exposure = grade.exposure;
+    DisplayProbe::setGrade(post->Id(), grade);
+
+    // The odd extent puts the billboard centre on a texel. Its narrow footprint
+    // leaves the next column untouched in both blend modes.
+    const glm::vec4 sky(.03f, .035f, .07f, 1);
+    for (bool rain : {true, false}) {
+        SCOPED_TRACE(rain ? "rain" : "additive");
+        glClearTexImage(scene.color_texture, 0, GL_RGBA, GL_FLOAT, glm::value_ptr(sky));
+        Luminumbra::TestSupport::ScopedTempFile emitter("sky-particle-", ".json");
+        std::ofstream(emitter.Path())
+            << R"({"spawn_rate":4,"lifetime":2,"size_curve":[0.35],"color_a_curve":[0.5],)"
+               R"("color_r_curve":[0.35],"color_g_curve":[0.1],"color_b_curve":[0.05],)"
+            << (rain ? R"("atlas_layer":1,"streak_aspect":3,"blend":"alpha"})"
+                     : R"("atlas_layer":0,"blend":"additive"})");
+        ParticlePass particles;
+        particles.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        particles.init_buffers();
+        ASSERT_NE(particles.add_emitter(emitter.Path(), {0, 0, -4}), ParticlePass::kInvalidEmitter);
+        particles.rebuild_emitter_descriptors(1337, 120);
+        particles.update(.25f);
+        ASSERT_EQ(particles.execute(ctx, Camera{}), 1u);
+        particles.destroy_buffers();
+        glm::vec4 hdr;
+        glReadPixels(extent / 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(hdr));
+        ASSERT_GT(glm::length(glm::vec3(hdr - sky)), .05f);
+        const auto graded = probe.pixel(hdr, grade);
+        ASSERT_GT(glm::length(glm::vec3(graded - probe.pixel(hdr, neutral))), .02f);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glBindVertexArray(vao);
+        glDisable(GL_DEPTH_TEST);
+        post->use();
+        glBindTextureUnit(0, scene.color_texture);
+        glBindTextureUnit(2, depth);
+        const auto covered = Draw();
+        glm::vec4 adjacent;
+        glReadPixels(extent / 2 + 1, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, glm::value_ptr(adjacent));
+        Near(covered, glm::vec4(glm::vec3(graded), 1), .002f);
+        Near(adjacent, probe.pixel(sky, neutral), .002f);
+    }
+    lighting.destroy_lighting_fbo(registry);
+}
+
+TEST_F(FarWorldFogGl, FullMoonGroveKeepsGroundDimAndFrameReadable) {
+    CheckTwilightGround(false);
+}
+
+TEST_F(FarWorldFogGl, FullMoonGroveAndVistaShareCivilTwilightGroundFloor) {
+    CheckTwilightGround(true);
+}
+
+// Replace the land below the geometric horizon with a diffuse card. Keep
+// the full-resolution clear grove calibration and also exercise the sunset
+// vista's sky-view LUT, solar transmittance and diffuse fill at 0 to -6 degrees.
+void FarWorldFogGl::CheckTwilightGround(bool vista) {
+    const int width = vista ? 480 : 3840, height = vista ? 200 : 1600;
+    const auto framing = vista ? Luminumbra::TimelapseVista::VistaFraming(glm::vec3(0))
+                               : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(0));
+    const auto forward = glm::normalize(framing.target - framing.position);
+    SkyAtmosphereLut lut;
+    if (vista) {
+        ASSERT_TRUE(lut.initialize({0, 1, 0}));
+    }
+    Camera camera;
+    camera.Yaw = glm::degrees(std::atan2(forward.z, forward.x));
+    camera.Pitch = glm::degrees(std::asin(forward.y));
+    camera.Zoom = 45;
+    camera.updateCameraVectors();
+    const double horizon =
+        HorizonRowFromTop(height, glm::radians(camera.Zoom), std::asin(forward.y));
+    ASSERT_GT(horizon, 0);
+    ASSERT_LT(horizon, height);
+
+    SkyboxPass sky;
+    sky.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_NE(sky.shader(), nullptr);
+    ASSERT_TRUE(sky.shader()->IsValid());
+    sky.init_geometry();
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    WeatherRenderState weather;
+    std::size_t draws = 0;
+    RenderContext ctx;
+    ctx.screen_width = static_cast<unsigned>(width);
+    ctx.screen_height = static_cast<unsigned>(height);
+    ctx.moon_illumination = 1;
+    ctx.cloud_state.coverage_amount = 0;
+    ctx.weather_state = &weather;
+    ctx.isolation = &isolation;
+    ctx.skybox_draw_counter = &draws;
+    glDisable(GL_DITHER);
+    const auto post = DisplayShader();
+    const auto display = Texture(GL_TEXTURE_2D, GL_RGBA8, GL_RGBA, nullptr);
+    glBindTexture(GL_TEXTURE_2D, display);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    const auto output = Texture(GL_TEXTURE_2D, GL_RGBA16F, GL_RGBA, nullptr);
+    glBindTexture(GL_TEXTURE_2D, output);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output, 0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+              static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    // Match the half-resolution sky and its bilinear composite. A
+    // low-resolution, unfiltered dome aliases single stars into specks.
+    GLuint dome = 0;
+    glGenFramebuffers(1, &dome);
+    glBindFramebuffer(GL_FRAMEBUFFER, dome);
+    const auto sky_color = Texture(GL_TEXTURE_2D, GL_RGBA16F, GL_RGBA, nullptr);
+    glBindTexture(GL_TEXTURE_2D, sky_color);
+    glTexImage2D(
+        GL_TEXTURE_2D, 0, GL_RGBA16F, width / 2, height / 2, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sky_color, 0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+              static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    lighting.init_environment_brdf(registry);
+    // Keep the lighting inputs clear of the two dome sampler units.
+    auto shader = Production("lighting_pass.frag", 2);
+    ASSERT_TRUE(shader->IsValid());
+    // Reversed-Z scene depth for post.frag: the lit ground rows hold geometry,
+    // the rows above the horizon stay at the cleared sky value zero.
+    const int ground_rows = height - static_cast<int>(horizon);
+    std::vector<float> scene_depth(
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height), 0.f);
+    std::fill_n(scene_depth.begin(),
+                static_cast<std::size_t>(width) * static_cast<std::size_t>(ground_rows),
+                .5f);
+    const auto depth = Texture(GL_TEXTURE_2D, GL_R32F, GL_RED, nullptr);
+    glBindTexture(GL_TEXTURE_2D, depth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, width, height, 0, GL_RED, GL_FLOAT, scene_depth.data());
+    // The first unit after the lighting inputs, so the ground draw keeps its bindings.
+    const int depth_unit = 2 + static_cast<int>(units.size());
+    glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(depth_unit));
+    glBindTexture(GL_TEXTURE_2D, depth);
+    glActiveTexture(GL_TEXTURE0);
+    // The production upsample: bilinear display colour, radiance on sky depth only.
+    glBindTexture(GL_TEXTURE_2D, sky_color);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    const auto composite = DisplayShader("cloud_composite.frag");
+    DiffuseGround(*shader);
+    Bind(*shader, "u_environmentBrdf", lighting.environment_brdf_texture());
+    Input(
+        *shader, "gMetallicAO", GL_RG32F, GL_RG, std::vector<glm::vec2>(extent * extent, {0, -2}));
+    std::vector<unsigned char> pixels(ctx.screen_width * ctx.screen_height * 3);
+    const auto timeAt = [](float degrees) {
+        const float peak = ComputeSunGeometry(0, -kSeasonalTiltAmplitude).upFactor;
+        return std::acos(std::sin(glm::radians(degrees)) / peak) / glm::two_pi<float>();
+    };
+    const std::array<glm::vec3, 2> materials{glm::vec3(.07f), glm::vec3(.9f, .8f, .5f)};
+    std::array<double, materials.size()> day_ground{}, sunset_mean{};
+    const float day = timeAt(24), sunset = timeAt(2), dusk = timeAt(-5);
+    const std::array<float, 3> civil{timeAt(0), timeAt(-3), timeAt(-6)};
+    const auto grove = std::to_array<float>(
+        {day, sunset, dusk, timeAt(-12), timeAt(-18), 30.f / 96, .5f, 66.f / 96});
+    const auto times = vista ? std::span<const float>(civil) : std::span<const float>(grove);
+    for (const float time : times) {
+        const auto sun = ComputeSunGeometry(time, -kSeasonalTiltAmplitude);
+        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        ctx.sun.direction = sun.direction;
+        ctx.sun.intensity = sun.sunIntensity;
+        ctx.sky_day_factor = sun.skyDomeDayFactor;
+        ctx.moon_direction = moon.direction;
+        // The pipeline publishes one exposure. The dome divides it out.
+        ctx.exposure = MoonScaledAutoExposure(
+            AutoExposureForElevation(sun.upFactor), sun.upFactor, 1, moon.upFactor);
+        if (vista) {
+            glActiveTexture(GL_TEXTURE0);
+            ASSERT_TRUE(lut.refresh_sky_view(-sun.direction));
+            ctx.sky_lut_ready = true;
+            ctx.sky_view_lut.id = lut.sky_view_texture();
+            ctx.transmittance_lut.id = lut.transmittance_texture();
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, dome);
+        glViewport(0, 0, width / 2, height / 2);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, (height - static_cast<int>(horizon)) / 2 - 1, width / 2, height / 2);
+        auto reduced = SkyboxPass::CallerState::QueryExternal();
+        reduced.reduced = true;
+        sky.execute(ctx, camera, false, reduced);
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glViewport(0, 0, width, height);
+        composite->use();
+        composite->setInt("u_cloudColor", 0);
+        composite->setInt("u_sceneDepth", depth_unit);
+        composite->setFloat("u_displayExposure", ctx.exposure);
+        glBindTextureUnit(0, sky_color);
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Preserve the grove's identity transmittance and fallback daylight ambient.
+        const auto transmittance = [&](float up) {
+            return vista ? lut.sun_transmittance(up) : glm::vec3(1);
+        };
+        glBindVertexArray(vao);
+        glViewport(0, 0, width, height - static_cast<int>(horizon));
+        shader->use();
+        shader->setVec3("u_sun.direction", sun.direction);
+        shader->setVec3("u_sun.color",
+                        SunBaseHue() * SunIrradiance(transmittance(sun.upFactor),
+                                                     transmittance(1),
+                                                     sun.upFactor));
+        shader->setVec3("u_moonDir", moon.lightDir);
+        shader->setVec3("u_moonRadiance", MoonKeyRadiance({.40f, .52f, .92f}, moon.upFactor));
+        shader->setFloat("u_moonIllum", ctx.moon_illumination);
+        const auto dayAmbient =
+            vista ? 8.49f * lut.sky_ambient() : glm::vec3(.1f, .15f, .2f) * glm::pi<float>();
+        const auto night = NightAmbientColor(1, moon.upFactor);
+        const auto ambient = glm::mix(night, dayAmbient, sun.sunIntensity);
+        shader->setVec3("u_skyAmbientColor",
+                        glm::max(ambient, TwilightAmbientFloor(sun.upFactor, night)));
+        auto grade = PostPass::cinematic_defaults();
+        grade.exposure = ctx.exposure;
+        for (std::size_t i = 0; i < materials.size(); ++i) {
+            const std::string sample = (i == 0 ? "dark_" : "sand_") + std::to_string(time);
+            SCOPED_TRACE(sample);
+            Input(*shader,
+                  "gAlbedoRoughness",
+                  GL_RGBA8,
+                  GL_RGBA,
+                  std::vector<glm::vec4>(extent * extent, glm::vec4(materials[i], 1)));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, display, 0);
+            glViewport(0, 0, width, height);
+            post->use();
+            post->setInt("u_lookLut", 1);
+            DisplayProbe::setGrade(post->Id(), grade);
+            post->setInt("u_sceneDepth", depth_unit);
+            post->setInt("u_skyDomeUngraded", 1);
+            glBindTextureUnit(0, output);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output, 0);
+            glViewport(0, 0, width, height - static_cast<int>(horizon));
+            shader->use();
+            ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+            const auto health = AnalyzeFrameHealth(width, height, pixels);
+            ASSERT_TRUE(health.ok);
+            const double ground = 255 * health.ground_band_mean_luminance;
+            const double mean = 255 * health.mean_luminance;
+            RecordProperty(sample + "_ground", std::to_string(ground));
+            RecordProperty(sample + "_mean", std::to_string(mean));
+            if (time == day) {
+                ASSERT_GT(ground, 0);
+                day_ground[i] = ground;
+            }
+            if (time == sunset) {
+                ASSERT_GT(mean, 0);
+                sunset_mean[i] = mean;
+            }
+            if (time == dusk) {
+                EXPECT_GE(mean / sunset_mean[i], .40);
+            }
+            if (vista || time == dusk) {
+                const double sky_luma = 255 * health.sky_band_mean_luminance;
+                ASSERT_GT(sky_luma, 0);
+                EXPECT_GE(ground / sky_luma, .20);
+                RecordProperty(sample + "_ground_sky", std::to_string(ground / sky_luma));
+            }
+            if (time < 30.f / 96) {
+                // Compare complete RGB8 readbacks across builds on the same driver.
+                const auto hash = Luminumbra::Core::Fnv1a64(
+                    pixels.data(), pixels.size(), Luminumbra::Core::kFnv1a64StandardBasis);
+                RecordProperty(sample + "_rgb", std::to_string(hash));
+                continue;
+            }
+            ASSERT_LT(glm::degrees(sun.elevationRad), kSkyBandNightSunElevationDegrees);
+            const auto band = MeasureHorizonRowStep(pixels, width, height, horizon);
+            const auto glow = MeasureHorizonGlow(pixels, width, height, horizon);
+            ASSERT_TRUE(band.judged && glow.judged);
+            RecordProperty(sample + "_ratio", std::to_string(ground / day_ground[i]));
+            RecordProperty(sample + "_step", std::to_string(band.worst_step_excess));
+            RecordProperty(sample + "_band", std::to_string(band.bright_band_excess));
+            RecordProperty(sample + "_glow", std::to_string(glow.excess_luma));
+            RecordProperty(sample + "_specks", std::to_string(health.defects.bright_speck_count));
+            // Sample one of the four bilinear peaks per half-resolution texel.
+            // At least one resolved star per 25k sky pixels must retain 48
+            // display levels of contrast against the full-moon atmosphere.
+            if (time == .5f && i == 0) {
+                const auto luma = [&](int x, int y) {
+                    const auto j = static_cast<std::size_t>(y * width + x) * 3;
+                    return .2126 * pixels[j] + .7152 * pixels[j + 1] + .0722 * pixels[j + 2];
+                };
+                int stars = 0;
+                for (int y = height - static_cast<int>(horizon) + 8; y < height - 6; y += 2) {
+                    for (int x = 6; x < width - 6; x += 2) {
+                        const double surround = std::max(
+                            {luma(x - 6, y), luma(x + 6, y), luma(x, y - 6), luma(x, y + 6)});
+                        if (luma(x, y) - surround >= 48)
+                            ++stars;
+                    }
+                }
+                RecordProperty("resolved_stars", stars);
+                EXPECT_GE(stars, width * static_cast<int>(horizon) / 25000);
+            }
+            EXPECT_FALSE(health.verdict.anomalous);
+            EXPECT_LE(ground / day_ground[i], .50);
+            EXPECT_GE(mean, 35);
+            EXPECT_LE(band.worst_step_excess, kHorizonRowStepMaxExcess);
+            EXPECT_LE(band.bright_band_excess, kHorizonBrightBandMaxExcess);
+            EXPECT_LE(glow.excess_luma, kHorizonGlowMaxExcessLuma);
+            EXPECT_LT(health.defects.bright_speck_per_megapixel,
+                      FrameHealthThresholds::speck_flag_per_megapixel);
+        }
+    }
+    EXPECT_EQ(draws, times.size());
+    glDeleteFramebuffers(1, &dome);
+    lighting.destroy_environment_brdf(registry);
+    sky.destroy_geometry();
 }
 
 TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialFade) {

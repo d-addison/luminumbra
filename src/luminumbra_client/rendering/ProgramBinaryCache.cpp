@@ -14,6 +14,7 @@
 #include <memory>
 #include <random>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #if defined(_WIN32)
@@ -27,6 +28,17 @@
 #endif
 
 namespace Luminumbra::Rendering::ProgramBinaryCache {
+#if defined(_WIN32)
+namespace Detail {
+using RenameOperation = BOOL(WINAPI*)(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
+// Narrow filesystem compatibility probe, deliberately absent from public headers.
+RenameOperation& CacheRenameOperation() {
+    static RenameOperation operation = &SetFileInformationByHandle;
+    return operation;
+}
+} // namespace Detail
+#endif
+
 namespace {
 
 class Sha256State {
@@ -275,8 +287,9 @@ public:
         // FileNameLength excludes the NUL, but the Win32 path conversion also
         // requires that terminator to be present within the supplied buffer.
         const auto buffer_bytes =
-            std::max(sizeof(RenameInformation),
-                     offsetof(RenameInformation, file_name) + name_bytes + sizeof(wchar_t));
+            std::max({sizeof(RenameInformation),
+                      sizeof(FILE_RENAME_INFO),
+                      offsetof(RenameInformation, file_name) + name_bytes + sizeof(wchar_t)});
         auto storage = std::make_unique<std::byte[]>(buffer_bytes);
         auto* information = std::construct_at(reinterpret_cast<RenameInformation*>(storage.get()));
         // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS.
@@ -287,11 +300,64 @@ public:
         std::memcpy(information->file_name, name.data(), name_bytes);
         information->file_name[name.size()] = L'\0';
         // FILE_INFO_BY_HANDLE_CLASS FileRenameInfoEx (22).
-        const bool published =
-            SetFileInformationByHandle(m_handle,
-                                       static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
-                                       information,
-                                       static_cast<DWORD>(buffer_bytes)) != 0;
+        // Concurrent writers replacing the same NTFS directory entry can observe
+        // transient sharing/lock contention; bound retries without retrying access errors.
+        constexpr int kMaxSharingRetries = 64;
+        constexpr int kYieldOnlyRetries = 4;
+        bool published = false;
+        DWORD error = ERROR_SUCCESS;
+        for (int attempt = 0; attempt <= kMaxSharingRetries; ++attempt) {
+            published = Detail::CacheRenameOperation()(m_handle,
+                                                       static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
+                                                       information,
+                                                       static_cast<DWORD>(buffer_bytes)) != 0;
+            if (published) {
+                break;
+            }
+            error = GetLastError();
+            if ((error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
+                attempt == kMaxSharingRetries) {
+                break;
+            }
+            if (attempt < kYieldOnlyRetries) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (!published) {
+            if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+                error == ERROR_INVALID_FUNCTION) {
+                // Legacy rename retains replace-existing semantics and uses the
+                // same owning handle. No pathname is reopened for publication.
+                auto* legacy =
+                    std::construct_at(reinterpret_cast<FILE_RENAME_INFO*>(storage.get()));
+                legacy->ReplaceIfExists = TRUE;
+                legacy->FileNameLength = static_cast<DWORD>(name_bytes);
+                std::memcpy(legacy->FileName, name.data(), name_bytes);
+                legacy->FileName[name.size()] = L'\0';
+                for (int attempt = 0; attempt <= kMaxSharingRetries; ++attempt) {
+                    published =
+                        Detail::CacheRenameOperation()(
+                            m_handle, FileRenameInfo, legacy, static_cast<DWORD>(buffer_bytes)) !=
+                        0;
+                    if (published) {
+                        break;
+                    }
+                    const auto legacy_error = GetLastError();
+                    if ((legacy_error != ERROR_SHARING_VIOLATION &&
+                         legacy_error != ERROR_LOCK_VIOLATION) ||
+                        attempt == kMaxSharingRetries) {
+                        break;
+                    }
+                    if (attempt < kYieldOnlyRetries) {
+                        std::this_thread::yield();
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            }
+        }
 #else
         std::error_code error;
         std::filesystem::rename(m_path, destination, error);
@@ -502,6 +568,11 @@ EnvironmentPaths ReadEnvironmentPaths() {
     paths.xdg_cache_home = Core::ReadEnvironment("XDG_CACHE_HOME");
     paths.home = Core::ReadEnvironment("HOME");
 #endif
+    // A relative environment default must never put cache files in the launch directory.
+    for (auto* base : {&paths.local_app_data, &paths.xdg_cache_home, &paths.home}) {
+        if (*base && !Filesystem::IsAbsolutePath(Filesystem::PathFromUtf8(**base)))
+            base->reset();
+    }
     return paths;
 }
 

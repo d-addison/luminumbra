@@ -25,6 +25,27 @@ def body(source, signature):
 
 
 class FrameAudioOwnershipContract(unittest.TestCase):
+    def test_footstep_uses_live_wetness_at_the_support_and_one_voice(self):
+        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertIn("fws->SurfaceVertexMaterial(fp.x, fp.z, fth)", frame)
+        self.assertIn("fws->IsUnderwater(contact)", frame)
+        self.assertIn("FrameAudioState::FootstepEvent(support,", frame)
+        self.assertEqual(frame.count("audioManager->PlayOneShot("), 1)
+
+    def test_plant_visual_changes_never_request_contact_voices(self):
+        # Only the patch sampled at the listener owns a rustle. A band change
+        # or a leaf emitted into the plant batch must never request playback.
+        frame = read(APP / "FrameAudio.cpp")
+        self.assertEqual(frame.count("foliage->rustle_source()"), 1)
+        self.assertEqual(frame.count("audio.UpdateRustle("), 1)
+        self.assertIn("audio.UpdateRustle(*audioManager, rustle.sound, rustle.site,", frame)
+        for path in (APP / "PlantVisuals.cpp", APP / "PlantVisuals.h",
+                     APP / "ProcgenPalettes.cpp",
+                     APP.parent / "rendering/passes/PlantProcgenPass.cpp"):
+            with self.subTest(source=path.name):
+                self.assertNotRegex(read(path), r"\b(?:PlayPart|PlayEvent|PlayOneShot(?:2D)?|"
+                                                r"PlayAmbientLoop|UpdateRustle)\s*\(")
+
     def test_no_process_lifetime_mutable_history(self):
         source = read(APP / "FrameAudio.cpp")
         # Immutable probe/species tables can remain shared; histories cannot.

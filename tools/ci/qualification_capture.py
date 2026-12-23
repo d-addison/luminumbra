@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -34,6 +36,7 @@ PARAMETERS = {"seed": "1337", "ticks": 600, "surface_radius": 1, "collision_radi
 PREFIX = "AMBIENT_RECEIPT "
 SERVER_BINARY = "build/qualification-build/bin/luminumbra_server_app"
 BASELINE = ROOT / "tools/perf/baselines/sim-budgets.json"
+COMMAND_TIMEOUT = 120
 
 
 def require(value, message):
@@ -77,7 +80,7 @@ def module(name):
 
 def command(argv):
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                            text=True, encoding="utf-8", timeout=120, check=False)
+                            text=True, encoding="utf-8", timeout=COMMAND_TIMEOUT, check=False)
     require(result.returncode == 0, f"command failed: {argv[0]}")
     return result.stdout.strip()
 
@@ -99,9 +102,48 @@ def identity(lane, expected, environment, checkout):
             "lane": lane, "job_name": LANES[lane][1]}
 
 
-def source_identity(lane, expected):
-    result = identity(lane, expected, os.environ, command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]))
-    dirty = command(["git", "-C", str(ROOT), "status", "--porcelain"]).splitlines()
+def git_status(argv, version, evidence_dir):
+    binary = argv[0]
+    started = time.monotonic()
+    try:
+        try:
+            return command(argv)
+        finally:
+            elapsed = time.monotonic() - started
+            print(f"Qualification git status ({binary}, {version}) took {elapsed:.3f} s", flush=True)
+    except subprocess.TimeoutExpired:
+        pass
+
+    # A tracked-only retry can identify where Git stalls, but cannot prove the
+    # checkout clean. Inherit stderr so the legacy performance trace reaches CI.
+    trace = evidence_dir.resolve() / "qualification-git-status.trace"
+    started = time.monotonic()
+    try:
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace.unlink(missing_ok=True)
+        retry = subprocess.run([*argv, "--untracked-files=no"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, timeout=COMMAND_TIMEOUT, check=False,
+                               env=dict(os.environ, GIT_TRACE_PERFORMANCE="1", GIT_TRACE2_PERF=trace.as_posix()))
+        outcome = f"retry exited {retry.returncode}"
+    except subprocess.TimeoutExpired:
+        outcome = "retry timed out"
+    except OSError as error:
+        outcome = f"retry failed ({error})"
+    retry_elapsed = time.monotonic() - started
+    raise ValueError(f"git status ({binary}, {version}) timed out after {elapsed:.3f} s; "
+                     f"tracked-only {outcome} after {retry_elapsed:.3f} s; performance trace: {trace}")
+
+
+def source_identity(lane, expected, evidence_dir):
+    git = shutil.which("git")
+    require(git, "git not found on PATH")
+    local_git = [git, "-C", str(ROOT)]
+    result = identity(lane, expected, os.environ, command([*local_git, "rev-parse", "HEAD"]))
+    try:
+        version = command([git, "--version"])
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        version = f"version unavailable ({error})"
+    dirty = git_status([*local_git, "status", "--porcelain"], version, evidence_dir).splitlines()
     # Name the paths: a step that writes into the checkout is otherwise hard to find.
     require(not dirty, "source checkout is dirty: " + "; ".join(line.strip() for line in dirty[:8]))
     result["source_dirty"] = False
@@ -111,7 +153,7 @@ def source_identity(lane, expected):
 
 
 def preflight(lane, expected):
-    source_identity(lane, expected)
+    source_identity(lane, expected, ROOT / "build/qualification")
     dependencies = ("capture_sim_budget", "sim_budget_io", "propose_sim_budgets", "check_sim_budgets") if lane == "server-capture" else ("compare_ambient_receipts",)
     for name in dependencies:
         module(name)
@@ -173,38 +215,51 @@ def successful_producers(lane, outcomes):
     require(all(value == "success" for value in outcomes.values()), "producer failed, skipped, cancelled or missing")
 
 
+SHARDED_LANES = {"asan": "asan", "linux-gcc": "gcc"}
+
+
+def capture_shard_ids(lane):
+    return _SHARDS.shard_ids(SHARDED_LANES[lane])
+
+
 def asan_shard_ids():
-    return _SHARDS.shard_ids("asan")
+    return capture_shard_ids("asan")
 
 
-def asan_producers(binding, records):
-    expected = list(asan_shard_ids())
+def shard_producers(binding, records):
+    lane = binding["lane"]
+    label = "ASan" if lane == "asan" else "Linux GCC"
+    expected = list(capture_shard_ids(lane))
     require(isinstance(records, list) and len(records) == len(expected) and
             all(isinstance(item, dict) and type(item.get("shard")) is int for item in records) and
             [item["shard"] for item in records] == expected,
-            f"exactly {len(expected)} ordered ASan shard records required")
+            f"exactly {len(expected)} ordered {label} shard records required")
     for record in records:
         require(all(record[key] == binding[key] for key in binding if key != "run_attempt"),
-                "ASan shard identity differs")
+                f"{label} shard identity differs")
         # Partial reruns reuse successful shards from earlier attempts of this run.
         require(type(record["run_attempt"]) is int and 1 <= record["run_attempt"] <= binding["run_attempt"],
-                "ASan shard attempt is invalid or newer than the aggregate")
-        successful_producers("asan", record["producers"])
+                f"{label} shard attempt is invalid or newer than the aggregate")
+        successful_producers(lane, record["producers"])
         require(re.fullmatch(r"[0-9a-f]{64}", record["binary_sha256"])
-                and re.fullmatch(r"[0-9a-f]{64}", record["junit_sha256"]), "ASan shard digest missing")
+                and re.fullmatch(r"[0-9a-f]{64}", record["junit_sha256"]), f"{label} shard digest missing")
     require(all(record["binary_sha256"] == records[0]["binary_sha256"] for record in records),
-            "ASan shard binary digests differ")
+            f"{label} shard binary digests differ")
     receipts = [record for record in records if "ambient" in record]
-    require(len(receipts) == 1, "exactly one ASan shard must produce the ambient receipt")
+    require(len(receipts) == 1, f"exactly one {label} shard must produce the ambient receipt")
     return receipts[0]
 
 
-def write_asan_shard(args):
-    require(args.lane == "asan", "ASan shard requires the ASan lane")
-    require(type(args.shard) is int and args.shard in asan_shard_ids(), "invalid ASan shard")
-    binding = source_identity("asan", args.expected_sha)
+def asan_producers(binding, records):
+    return shard_producers(binding, records)
+
+
+def write_shard(args):
+    require(args.lane in SHARDED_LANES, "shard requires a sharded lane")
+    require(type(args.shard) is int and args.shard in capture_shard_ids(args.lane), "invalid capture shard")
+    binding = source_identity(args.lane, args.expected_sha, args.output.parent)
     outcomes = json.loads(os.environ.get("QUALIFICATION_PRODUCERS", "{}"))
-    successful_producers("asan", outcomes)
+    successful_producers(args.lane, outcomes)
     record = dict(binding, shard=args.shard, producers=outcomes,
                   binary_sha256=digest(args.binary), junit_sha256=digest(args.junit))
     cases = ET.parse(args.junit).getroot().iter("testcase")
@@ -216,6 +271,12 @@ def write_asan_shard(args):
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(record, stream, sort_keys=True, indent=2)
         stream.write("\n")
+
+
+def write_asan_shard(args):
+    require(args.lane == "asan", "ASan shard requires the ASan lane")
+    require(type(args.shard) is int and args.shard in asan_shard_ids(), "invalid ASan shard")
+    return write_shard(args)
 
 
 def capture_contract(directory, expected, fixture, binary_hash, producer_root):
@@ -251,20 +312,21 @@ def write_manifest(args):
     document = {"schema": SCHEMA, "status": "incomplete", "lane": args.lane,
                 "native_qualified": False, "binary_availability": "not-exported"}
     try:
-        binding = source_identity(args.lane, args.expected_sha)
+        binding = source_identity(args.lane, args.expected_sha, args.output.parent)
         outcomes = json.loads(os.environ.get("QUALIFICATION_PRODUCERS", "{}"))
-        if args.lane == "asan":
-            require(outcomes == {"tests": "success"}, "ASan aggregate checks did not succeed")
+        if args.lane in SHARDED_LANES:
+            label = "ASan" if args.lane == "asan" else "Linux GCC"
+            require(outcomes == {"tests": "success"}, f"{label} aggregate checks did not succeed")
             records = []
-            for shard in asan_shard_ids():
-                source = args.asan_shards / f"shard-{shard}"
+            for shard in capture_shard_ids(args.lane):
+                source = (args.asan_shards if args.lane == "asan" else args.shards) / f"shard-{shard}"
                 record = read_json(source / "qualification-shard.json")
-                require(record["junit_sha256"] == digest(source / "ctest.junit.xml"), "ASan shard JUnit digest differs")
+                require(record["junit_sha256"] == digest(source / "ctest.junit.xml"), f"{label} shard JUnit digest differs")
                 records.append(record)
-            producer = asan_producers(binding, records)
-            require(producer["ambient"] == ambient_receipt(args.junit), "merged ASan receipt differs")
-            document["asan_shards"] = records
-            outcomes = dict.fromkeys(LANES["asan"][2], "success")
+            producer = shard_producers(binding, records)
+            require(producer["ambient"] == ambient_receipt(args.junit), f"merged {label} receipt differs")
+            document["asan_shards" if args.lane == "asan" else "shards"] = records
+            outcomes = dict.fromkeys(LANES[args.lane][2], "success")
             document["binary_sha256"] = producer["binary_sha256"]
         else:
             require(args.binary is not None and args.binary.is_file(), "producer binary missing")
@@ -342,10 +404,11 @@ def verify_producer(document):
         require(companion.get("status") == "completed" and companion.get("conclusion") == "success",
                 "MSVC Python contracts companion not successful")
     matches = [job for job in jobs if job["name"] == document["job_name"]]
-    # Native qualification remains a single full producer with the original
-    # binary-bound manifest. New runs also have a required-name aggregate.
+    # Windows and legacy GCC captures have a full native producer. Sharded
+    # GCC, like ASan, binds its records to the required-name aggregate.
     full = [job for job in jobs if job["name"] == document["job_name"] + " full qualification"]
-    if document["lane"] in ("linux-gcc", "windows-msvc", "windows-ucrt64"):
+    sharded_gcc = document["lane"] == "linux-gcc" and "shards" in document
+    if document["lane"] in ("linux-gcc", "windows-msvc", "windows-ucrt64") and not sharded_gcc:
         if full:
             require(len(matches) == 1 and matches[0]["status"] == "completed" and
                     matches[0]["conclusion"] == "success", "qualification aggregate not successful")
@@ -386,12 +449,12 @@ def validate_chain(expected, paths):
                 and document["job_name"] == LANES[lane][1], "workflow/job declaration differs")
         require(document["source_dirty"] is False and document["fixture_scope"] == "headless-server", "dirty source or fixture definition mismatch")
         successful_producers(lane, document["producers"])
-        if lane == "asan":
+        if lane == "asan" or (lane == "linux-gcc" and "shards" in document):
             binding = {**identity(lane, expected, env, document["candidate_sha"]),
                        "source_dirty": False, "fixture_scope": "headless-server", "fixture_hash": fixture}
-            producer = asan_producers(binding, document["asan_shards"])
+            producer = shard_producers(binding, document["asan_shards" if lane == "asan" else "shards"])
             require(producer["binary_sha256"] == document["binary_sha256"]
-                    and producer["ambient"] == document["ambient"], "ASan producer binding differs")
+                    and producer["ambient"] == document["ambient"], "shard producer binding differs")
         require(re.fullmatch(r"[0-9a-f]{64}", document["binary_sha256"]), "binary identity missing")
         require(document["files"], "manifest has no evidence files")
         for name, value in document["files"].items():
@@ -514,12 +577,12 @@ def validate_archives(expected, selections):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for name in ("preflight", "write", "asan-shard"):
+    for name in ("preflight", "write", "asan-shard", "shard"):
         sub = commands.add_parser(name)
         sub.add_argument("--lane", choices=tuple(LANES), required=True)
         sub.add_argument("--expected-sha", required=True)
-        if name in ("write", "asan-shard"):
-            sub.add_argument("--binary", type=Path, required=name == "asan-shard")
+        if name in ("write", "asan-shard", "shard"):
+            sub.add_argument("--binary", type=Path, required=name in ("asan-shard", "shard"))
             sub.add_argument("--output", type=Path, required=True)
             sub.add_argument("--junit", type=Path)
             sub.add_argument("--capture", type=Path)
@@ -527,8 +590,9 @@ def main(argv=None):
             sub.add_argument("--check", type=Path)
             sub.add_argument("--baseline", type=Path)
             sub.add_argument("--asan-shards", type=Path)
-        if name == "asan-shard":
-            sub.add_argument("--shard", type=int, choices=asan_shard_ids(), required=True)
+            sub.add_argument("--shards", type=Path)
+        if name in ("asan-shard", "shard"):
+            sub.add_argument("--shard", type=int, choices=asan_shard_ids() if name == "asan-shard" else None, required=True)
     sub = commands.add_parser("validate-chain")
     sub.add_argument("--expected-sha", required=True)
     sub.add_argument("--artifact", nargs=4, action="append", required=True,
@@ -540,6 +604,8 @@ def main(argv=None):
             preflight(args.lane, args.expected_sha)
         elif args.mode == "write":
             write_manifest(args)
+        elif args.mode == "shard":
+            write_shard(args)
         elif args.mode == "asan-shard":
             write_asan_shard(args)
         else:

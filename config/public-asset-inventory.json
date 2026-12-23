@@ -1,6 +1,13 @@
 {
   "files": [
     {
+      "bytes": 3593,
+      "license": "MIT",
+      "path": "data/audio/acoustic_materials.json",
+      "sha256": "899386ff5bd0b370e80421c9973f6fe7a528473ca82e5b1796f8d087e3f52f94",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 547,
       "license": "MIT",
       "path": "data/audio/music.bank.json",
@@ -15,6 +22,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 2137,
+      "license": "MIT",
+      "path": "data/audio/soundscape.json",
+      "sha256": "2fd016207e86cab16d796e77bac2513e24c4c8abf19c3034c0aac4756349c561",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 5427,
       "license": "MIT",
       "path": "data/common/albedo_calibration_reference.json",
@@ -26,6 +40,20 @@
       "license": "MIT",
       "path": "data/common/archetypes/grovestrider.json",
       "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 6223,
+      "license": "MIT",
+      "path": "data/common/atlas_biomes.json",
+      "sha256": "9ac722dd13544dfd8c4dad3b42006e54d4d2393c731845a7e9ec6a17abb65a89",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 430,
+      "license": "MIT",
+      "path": "data/common/atlas_content.json",
+      "sha256": "70cab6f3c94cac26bb2431f821fa02ee836376f9fcd5520fa8795a68fad9a4a4",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -106,59 +134,38 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1577,
+      "bytes": 3894,
+      "license": "MIT",
+      "path": "data/common/decal_stamps.json",
+      "sha256": "a4d37aad3aa339a8c1f5db045bd1a9e9693e03d8e171b50c20bd0b666432e848",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 6797,
       "license": "MIT",
       "path": "data/common/foliage/scatter_set.json",
-      "sha256": "6d7b68bc3ea05c54f0a8df5f6f031b2fa036aeae2e35f8cac6c45c8ae19c6823",
+      "sha256": "b7aa3a23dc47952a086b820dca9e304df0f70ba5d318473dd9fadd33d352f6e9",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 387,
+      "bytes": 210,
       "license": "MIT",
-      "path": "data/common/foliage/species/frostberry.json",
-      "sha256": "80095b612ee1b0f9d90b68839291ca98c6698b3624a0bfa1a500c56a591d50ac",
+      "path": "data/common/foliage/species/annual.json",
+      "sha256": "05df496592ae07dac18b33bb4b1fe60ceb6be2543ba70a67fc21181e609aae03",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 382,
+      "bytes": 212,
       "license": "MIT",
-      "path": "data/common/foliage/species/maize.json",
-      "sha256": "b2e9dc25f06edef7518f79f062c89df8cdbc671210c302fb9f60e230ed08ade0",
+      "path": "data/common/foliage/species/perennial.json",
+      "sha256": "561d86043a6292e51dc639b2b54082637482f8abaae40d2f70fb77f322e14763",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 387,
-      "license": "MIT",
-      "path": "data/common/foliage/species/moonpetal.json",
-      "sha256": "eb1d873a2396b5f70619f1b89f273b699813f2c7d2ba724a6b169e1738bc196f",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 383,
-      "license": "MIT",
-      "path": "data/common/foliage/species/oak.json",
-      "sha256": "308bfb604bdfb653fcc57be8191ee1e4d2336a28dc87c023b20b5a0fda59125d",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 385,
-      "license": "MIT",
-      "path": "data/common/foliage/species/sungourd.json",
-      "sha256": "9f35db584231a12bf6e33b46cfef93476ee23e45fb75a1cb62b11c085a4b661b",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 381,
-      "license": "MIT",
-      "path": "data/common/foliage/species/wheat.json",
-      "sha256": "66ab38676f4e436daa37425354915a28a7928228630586dd95168eb7d5ad5e92",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 148,
+      "bytes": 189,
       "license": "MIT",
       "path": "data/common/items/items.json",
-      "sha256": "186f8eede4d0ffcc9ff10f9544b2ec47748afa1793195ee6bd902644ea9d3d54",
+      "sha256": "aa5888ada7ae2db93428a5167393c58f3444b4adbef724342693c4c1005e37f6",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -208,6 +215,13 @@
       "license": "MIT",
       "path": "data/common/particles/waterfall_spray.json",
       "sha256": "08f6016d9719f0df013f52a92e6efdaddc5d9c1cb627631824cc3cbb6ec1b13c",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 32525,
+      "license": "MIT",
+      "path": "data/common/physical_materials.json",
+      "sha256": "d08f34f23ce214edc39920a33e2a18ce79f8b1ae7cd7891f089a549960c72b80",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -351,6 +365,13 @@
       "source": "Lora"
     },
     {
+      "bytes": 4917,
+      "license": "MIT",
+      "path": "data/locales/en-US.json",
+      "sha256": "4a3a7775069648ef9c1504b67b14f0ce4df4e34c1489fdc874564a7331f7cc0b",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 16617,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.gltf",
@@ -379,10 +400,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1786,
+      "bytes": 1878,
       "license": "MIT",
       "path": "data/models/trees/tree_textures.json",
-      "sha256": "facfadf7cef30d4919277a6adc15c9ce2ab87b5aa3fdb5e5ff2d401186c85e94",
+      "sha256": "f008a11df41ac8a1b5617c49cd2b07635f153b4ad1d39c55eaa0573afd1d3c33",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1037,10 +1058,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 967,
+      "bytes": 1289,
       "license": "MIT",
       "path": "data/ui/codex.rml",
-      "sha256": "804c0c6f0e5623a9bf1183b397d8aa959b9b3e82ce100c005df4688c21fd8e01",
+      "sha256": "5b668cafca8a0b15e0e9bf8a50e4eda920b53a51813fe0b998127a8284e1b8a8",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1072,59 +1093,66 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2311,
+      "bytes": 2228,
       "license": "MIT",
       "path": "data/ui/gallery.rml",
-      "sha256": "04da371f8d6ce86ebae9598caa17ed5cb10a3942025236577e3f9277c1345ef8",
+      "sha256": "8248ce48b97f1b49cbca5d2767e23541209ea68b3300b34a5a3aa0309214821a",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 26110,
+      "bytes": 22469,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "c464c9a44fac0965fe5a561c2bfacfb2b69f294eb9f0aed77374e956f9c1ba14",
+      "sha256": "35e9f4a177ba9a326850accca047197d8bf518f91dbef45f15d2ce26d60f6593",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2694,
+      "bytes": 1955,
       "license": "MIT",
       "path": "data/ui/hud.rml",
-      "sha256": "46bb268ab4576a5df2d029f3c620e5eb6e51a36ec4d82313b9ff45f4b7a0b387",
+      "sha256": "7bc08ed1d460af47af0a70be6443a71c1295566f0c96d095c7e4eafca882e631",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1647,
+      "bytes": 1706,
       "license": "MIT",
       "path": "data/ui/main_menu.rml",
-      "sha256": "8b622f8d448561d9d4dc5493b2898cf6ba5b473849df99db90ca2b8c7fd5fa70",
+      "sha256": "3776ccad26c0db5c8b976809f9c96cefcde395af9d768d23d7c99388c62ab17a",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 14218,
+      "bytes": 5632,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "670c4e67aaa14f12f54d14ae46b80cf8045062f5b66567a44307b8a45cc4c2ef",
+      "sha256": "2e588314a8ecf5be5737fbebda88ca33818b7b4a1b16f83ea65de7f48e35a4af",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1064,
+      "bytes": 1416,
       "license": "MIT",
       "path": "data/ui/pause.rml",
-      "sha256": "17bea90774441eb14bf0f51634c36382387b97c266151b84bc4852d8723ada5a",
+      "sha256": "8113190beaa26f0b7d427aefbcbe691b75638fc2d2c3a9e2ad2d1d3f36264f91",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 4359,
+      "bytes": 3409,
       "license": "MIT",
       "path": "data/ui/photo_mode.rml",
-      "sha256": "a95a6b77336eec961b8dd29061341ad4a9f54027182e9906e5ca3325696c8e98",
+      "sha256": "cd1ced620b251bf91dbe5535b5cdd8e7d860401e240d864b3cb260bcf87df7db",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 16094,
+      "bytes": 19164,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "7547bbf594f3131452c0e19bfe0718b79e6095fa0b1e6abf3864c090e634df05",
+      "sha256": "202426f1c3a74ea2e119d59254879537841fb70581109eb0afaea8cb41d59fba",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 959,
+      "license": "MIT",
+      "path": "data/ui/themes.json",
+      "sha256": "593794237bff2b2f0a81e7bfd45a667b64d999d678a8649cde695a4e9eb78ce0",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1184,24 +1212,24 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 174,
+      "bytes": 186,
       "license": "MIT",
       "path": "data/ui/window.rml",
-      "sha256": "28e508c2094ef6f130f2814b4cb292062780faea02889dad4c1bf4f651eb64ff",
+      "sha256": "3c2c740ecd3ce9a3071ec18a863e942868e3f93ed77f9fc72f79a9670eab8f57",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 27506,
+      "bytes": 26692,
       "license": "MIT",
       "path": "data/ui/world_creation.rml",
-      "sha256": "fa6d3d5f578cdbb7132898692d9d36f313b7f2ec7b20e135e94f114caba2e5f6",
+      "sha256": "f755c2718c8e8ac9084159253e4d3e9fd1afe3bc22844bc799399a61c988fc0a",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1229,
+      "bytes": 1283,
       "license": "MIT",
       "path": "data/ui/world_selection.rml",
-      "sha256": "7966bb229cfcf443c1fa396fdfcdb23f1ab47c63999b4f0c8c8c8723e1cceb54",
+      "sha256": "df65cf38fd7ce067a05e6188292f991957c0a67de481332e647eca2e2a6d84f4",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1272,6 +1300,13 @@
       "license": "MIT",
       "path": "docs/assets/prefab-runtime/20260913/verification.json",
       "sha256": "497575e2d11296aaba999bcdcbe0f0e53f11b52dc2b40e7ac57997b64f413ef8",
+      "source": "Luminumbra documentation assets"
+    },
+    {
+      "bytes": 5865,
+      "license": "MIT",
+      "path": "docs/assets/prefab-runtime/20261217/verification.json",
+      "sha256": "d9c8d527de6d3f4d0b8931f058b876eed7db1d3b62dcb3633e85ca973617886d",
       "source": "Luminumbra documentation assets"
     },
     {
@@ -1401,6 +1436,27 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 525,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/plant-entities.json",
+      "sha256": "f63e7dd1e258b3e767e4ee52e936dc02bad7a4031c0d3fc85c7a776d6f254da2",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 509,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/snapshot.json",
+      "sha256": "97c208859c37a7b8d96f5a69cdd921e866cd2faa78c75b8b8965617501b02271",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 184,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/world-manifest.json",
+      "sha256": "8f56e13d35b7e597958a905d2097f0a183948ff8b031a3f06638e3449ad32781",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 114,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/world-manifest.json",
@@ -1415,10 +1471,87 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 188,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off/v2/plant-entities.json",
+      "sha256": "4f38505637440d7d176d030d34fd501dd5b5a4922291eeb9ce7462ca90b54bd9",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 509,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off/v2/snapshot.json",
+      "sha256": "9274a209afbf79787ee9e1b3884b0f52d0ea1cdc7163eae5dceb83a10ae106b6",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 184,
+      "license": "MIT",
+      "path": "test/fixtures/active-regions/devel-off/v2/world-manifest.json",
+      "sha256": "8f56e13d35b7e597958a905d2097f0a183948ff8b031a3f06638e3449ad32781",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 114,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/world-manifest.json",
       "sha256": "8fbfdd8d115f612b7ec3c5c7fe27ce9d18f95af846c5b91906f2f4aba66c6bea",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4689,
+      "license": "MIT",
+      "path": "test/fixtures/audio/loudness_spectral_reference.json",
+      "sha256": "4fcd25ef4e4e5c1a01cb8a5442c116b37652b873bc01221a046e56b2273ccfc5",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 612,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/layers/meadow_bed.ambient.json",
+      "sha256": "2a846879d2baf26d70bf57fddc3c7027e97bd8d0566144a7f345e7520bb4c613",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 3345,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/make_audio_pack.py",
+      "sha256": "f083e285ddac3600d37dae62c4137722b61806bd38b687a84653361601b060d7",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 139,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/mod.json",
+      "sha256": "21500691ed5ade58fe190adfc084c758b5a189b06782e8b3afe6219e04d3a7ed",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 554,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/profiles/clearing.acoustic.json",
+      "sha256": "940a74da5eda0e32e75051e997d212ce9d188ef7e78f80c5d13608b00f3f62ef",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1465,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/synthetic.bank.json",
+      "sha256": "fa37fd97456b33cce102d082f46503e13550a70cff2d32e2bea6b53033e5aa1c",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 675,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/thunder/distant_storm.thunder.json",
+      "sha256": "1e43eb53e74e75096810aaaff9636190f29d1da9e7e76ff1d296d8e19eea2ea8",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 866,
+      "license": "MIT",
+      "path": "test/fixtures/audio_pack/weather/temperate.weather.json",
+      "sha256": "9972f5e5460010caae7fa8d02a465572c9ca67d8ecfb2aaf9d1bc9619d9737cf",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1471,10 +1604,45 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 634,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/field.json",
+      "sha256": "17f8745554f7bc20213377585280ed6516c8c8244e9653ceddd49c3b0e8e88d6",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4477,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/outer.json",
+      "sha256": "7c1f998c7a4f7a0ad61119b387560fd366bac61166bdf9629e08a4f48dbdd673",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 10649,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/presets.json",
+      "sha256": "93aeaa5355f74f4355776124deae297d0f7d5909073422f1111f6e59e3148e65",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4563,
+      "license": "MIT",
+      "path": "test/fixtures/extraction/regional.json",
+      "sha256": "f16477f7858ca0e68cf1fb1070c381d364ee840192248a9cffcace96c77ce2bf",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 960,
       "license": "MIT",
       "path": "test/fixtures/far_volume/FoundationFixture.h",
       "sha256": "b3780cfb56beec8ae50f5f675e524a97e5dbd168de884e2593b33b5667af5003",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 3970,
+      "license": "MIT",
+      "path": "test/fixtures/far_volume/cave-dense.json",
+      "sha256": "0be0b3590916e15f7932cd1ec3151ccb0479338d12cbe22d72adb662fc8cc2df",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1499,6 +1667,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 5356,
+      "license": "MIT",
+      "path": "test/fixtures/fracture/make_fracture_fixture.py",
+      "sha256": "e261ea3e75bf028d15470ce1abcc53267b7130c05e9402974026aa1c90fdf1e3",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 3340,
       "license": "MIT",
       "path": "test/fixtures/historical-defaults-off.json",
@@ -1506,10 +1681,38 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 236,
+      "bytes": 901,
+      "license": "MIT",
+      "path": "test/fixtures/prop_containers/container_kit.json",
+      "sha256": "f90592bfa65f8fa4571e45822a2527a80a24837a496b35c6b8cbaeb58df780cc",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 302,
       "license": "MIT",
       "path": "test/fixtures/saves/revision6-hills/world_info.json",
-      "sha256": "d3533f6645966aac7cd3d11c284b6595c2590dc1c6f9a62fbfacacdda31b482d",
+      "sha256": "99cc4516039b12f121f376a4ee8a724fa790a46566dceb8c91485254c440e2ed",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 338,
+      "license": "MIT",
+      "path": "test/fixtures/shaders/dual_compute.comp",
+      "sha256": "30a4f3370b3711c3bad3aefa8276bc93ee40bb50517cd0c6685a78787ed094f6",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 705,
+      "license": "MIT",
+      "path": "test/fixtures/shaders/shader_block.frag",
+      "sha256": "4e0b160e8efae49658de6c39a0ddc7b41ee30532c396a1542a1efa551abb59f0",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2912,
+      "license": "MIT",
+      "path": "test/fixtures/skinned_morph.glb",
+      "sha256": "a1dd7e9a0a8de5b5ba8a3129acaa6d4cda87146e529049de9ae87cf838b93ab8",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1594,6 +1797,174 @@
       "license": "MIT",
       "path": "test/fixtures/tidy_header_smoke.h",
       "sha256": "93ccbaeb17192aeaaab1e134a764ebc41d1b49fad386ead8715fe4b49ba93cdb",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2141,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/atlas_kit.json",
+      "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1085,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/canopy.json",
+      "sha256": "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 519,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/cultures.json",
+      "sha256": "f5058394201839dcf543f8e4f0c96fb097b3f2828641d2777ea8a5d79341f3e4",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 644,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope.json",
+      "sha256": "fdd05bf38df3db15edb6c97bbef6ec8e9cdc9441caa28c0a30f2a55c266da686",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 527,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope.luau",
+      "sha256": "bb96b4f82bbdc719281eaa1578dad78a6c8ed382411bdc85907ddbc8bb5fcb61",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 112,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_biomes.json",
+      "sha256": "de194b93dae50ec5a2e9aed20a2a35813d1f56b718b49729b1d1dfb5a27605fe",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 424,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_cover.json",
+      "sha256": "3df1aea01615b1d1f64b9213832de0376569c61a80e8ab6658bdee39ff4b0b32",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 814,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_pools.json",
+      "sha256": "0c894167c763d973621a9890367cadb17f024b2de41808372ab16c507b4602ce",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 386,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/ecotope_preview.json",
+      "sha256": "c9149b1fda94893137f564cbff61d8cf29a40f799e6736ff81a0a34fec1005fd",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 5905,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/kit_browser.py",
+      "sha256": "c629f3aafccf1f07fa67a7c1e3e6bb4607b61b177728707a5b2f496158bf7e2d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4990,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/kit_materials.py",
+      "sha256": "2c3fb22efa25ed99db086466e077d5a3e9ad5b2727fe6549a7ee6c74a95b12d1",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 4778,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_canopy.py",
+      "sha256": "b807ae338443e2fa20c1f02850037536603d2404acbfce42a1cb4759b077e101",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1593,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_glbs.py",
+      "sha256": "a3ae1a3b26a25aafbcbc7d4ace0ebdafc132a5c7de71e31e8f81fab3f2c0b1ad",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2083,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_kit_materials.py",
+      "sha256": "c323eedb3da3cf4d2ec4ad3ae210ffeadb3f790cce3dce33f16b0e84adf6af6f",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2005,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/placements.json",
+      "sha256": "e4f2c1a4af65ebabf2126632e4e301c539fde90edb641c102404722377729724",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1687,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/prop_kit.json",
+      "sha256": "1a120ab4741b39ad10d2725ca61b079bf675a627e3d529f93fb1c5f9c222063a",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1692,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/story_stamps.json",
+      "sha256": "27d49d3f7ed739e26a43d59d960b47b658388a118c2f6b95e2fccd111e8b81f0",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1212,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/terrain_layers.json",
+      "sha256": "2eadb373952e9cd3565045cec8fd2bed8bb4390f98e10fc7a077698ef2fc3ac3",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2188,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/variation_cases.json",
+      "sha256": "d52385cc02448b9861625ea316a9f83ae8b4a087d680358ca785b8742baa4089",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 857,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/variation_sets.json",
+      "sha256": "0d643edfb96aa1819d60ef397957bc10e90b5dfea62da3d5d3516388e43c069e",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1271,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/vignette.json",
+      "sha256": "0d21957dc75d45f26071b8740e9ae926ef94a2cef6c9fe2d4176fc7cd08b4811",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1115,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/vignette_sets.json",
+      "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2890,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/default-rev8.json",
+      "sha256": "54d96e92cf6c08037ac3cb822d76cf60ab1c7c8b45abbfb2757ae867578c7466",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1121,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/digests.json",
+      "sha256": "3b39041d3e032fc5636e3ac22665796b0b86b114529c52e4843b58d021706238",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1723,66 +2094,66 @@
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2157,
+      "bytes": 2203,
       "license": "MIT",
       "path": "worlds/atlas/presets/amplified.json",
-      "sha256": "eafc6542e1961226b03c6fff14d9a146bc12704f5ce73dac67cb951365e362e2",
+      "sha256": "d642ccd74a0c81c2a890685c21061f580c2d598d84b9a614b6767e400dcb514c",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1716,
+      "bytes": 1784,
       "license": "MIT",
       "path": "worlds/atlas/presets/archipelago.json",
-      "sha256": "7a2eca05ad9fc2145529cfcd2eaee3237b0fe97bddde61989ab6b9a7ca0575f0",
+      "sha256": "084a3ab430956b2740daa0bc31a9825ecdaf31acd7e23f910f810b965e730daa",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2137,
+      "bytes": 2181,
       "license": "MIT",
       "path": "worlds/atlas/presets/cave_dense.json",
-      "sha256": "416c5a8d847c31e240fe3d103ed73e769131e3488a9ef1096076f01235d67a18",
+      "sha256": "23b28d23e30b9aa20d9dca488ec08a1b2f628c0a8b7d592c802cb234e11cf798",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2164,
+      "bytes": 2208,
       "license": "MIT",
       "path": "worlds/atlas/presets/caverns.json",
-      "sha256": "ce2b4554cb192a0b933389dcf156c45050f09faaa85ce7ddf958b64263c2dd25",
+      "sha256": "b6dc362f8212bfe9ac5f9956d2f82756b6f35a42d3ffc647e4d549f47dca3c8a",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2890,
+      "bytes": 2934,
       "license": "MIT",
       "path": "worlds/atlas/presets/default.json",
-      "sha256": "54d96e92cf6c08037ac3cb822d76cf60ab1c7c8b45abbfb2757ae867578c7466",
+      "sha256": "8e54090138660b18b751445831cb1a2daba8dfc322c1abaa4552260d1b7983bd",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1392,
+      "bytes": 1416,
       "license": "MIT",
       "path": "worlds/atlas/presets/flat_lands.json",
-      "sha256": "ed5193fec54cd59b1c41484f598c9a42bca92fb5fd39bed7956b71f6cb9d14e9",
+      "sha256": "59ba606ea5012fc188c2436ff0de3d93438482fa2cf6e0f68121c4a647e3892c",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1800,
+      "bytes": 1844,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains.json",
-      "sha256": "d9166554506783e4ac45d97aac4c757ea3117bac5004ac97fc927b7407e91b0b",
+      "sha256": "9be1b55ac5210e7828ef5b63239b8c7548c7e84c50ee35811e5b4989aafe17c8",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1807,
+      "bytes": 1851,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains_band_limited.json",
-      "sha256": "b027bb37db2baf7bffda18e0d48f58d8e144de96c2c61240d9d2defff9c08632",
+      "sha256": "3d965860d4164546e271bcf0915b3371a9357d6f18fa70eea83379c252898ed7",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1530,
+      "bytes": 1642,
       "license": "MIT",
       "path": "worlds/atlas/presets/temperate_forest.json",
-      "sha256": "611c0a6e2d6bcdca79c2ebcad07dd3bb8d7fd0bae1d44f9a5cccfba318b77bb2",
+      "sha256": "70108ef913490035a3a4d54b7ae6c696240246f5d09c0955a2a6a2645f4330e4",
       "source": "Luminumbra authored worlds"
     }
   ],

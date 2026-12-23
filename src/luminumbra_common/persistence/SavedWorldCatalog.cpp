@@ -144,6 +144,10 @@ SavedWorld InspectSavedWorld(const fs::path& root,
     }
     try {
         const auto save = root / "worlds/saves" / world_id;
+        if (const char* error = PublicationFilesystem::SaveVolumeError(save)) {
+            result.error = error;
+            return result;
+        }
         if (!PublicationFilesystem::is_directory(save) || PublicationFilesystem::is_symlink(save))
             return result;
         const auto metadata_path = save / "world_info.json";
@@ -211,8 +215,11 @@ SavedWorld InspectSavedWorld(const fs::path& root,
         result.metadata.name = json.value("name", "Unnamed World");
         result.metadata.seed = json.value("seed", "0");
         result.error = world::ValidateWorldSeedMetadata(json);
+        if (result.error.empty())
+            result.error = world::ValidateTerrainMesherRevisionMetadata(json);
         if (!result.error.empty())
             return result;
+        result.metadata.terrainMesherRevision = world::ReadTerrainMesherRevision(json);
         if (json.contains("seedConversionVersion")) {
             result.metadata.seedConversionVersion =
                 json.at("seedConversionVersion").get<std::uint32_t>();

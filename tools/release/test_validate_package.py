@@ -22,7 +22,7 @@ import validate_package as validator
 
 
 class PackageTests(unittest.TestCase):
-    SENTINELS = ("res/shaders/g_buffer.vert", "data/audio/music.bank.json",
+    SENTINELS = ("res/shaders/g_buffer.vert", "data/common/albedo_calibration_reference.json",
                  "worlds/atlas/presets/default.json")
 
     def asset_members(self, root="pkg/"):
@@ -95,6 +95,17 @@ class PackageTests(unittest.TestCase):
                         self.assertEqual(rc, 0 if accepted else 1, output)
                         if not accepted:
                             self.assertIn("no packaged runtime root", output)
+
+    # Content the game package is taking over. Runtime discovery must not depend on it,
+    # or the content could never leave the engine tree.
+    GAME_OWNED_PREFIXES = ("data/audio/", "data/common/foliage/", "data/common/creatures/",
+                           "data/common/structures/", "data/models/", "data/textures/",
+                           "data/ui/")
+
+    def test_runtime_sentinels_are_engine_owned(self):
+        for sentinel in validator.runtime_sentinels():
+            with self.subTest(sentinel=sentinel):
+                self.assertFalse(sentinel.startswith(self.GAME_OWNED_PREFIXES), sentinel)
 
     def test_runtime_sentinels_follow_source_and_refuse_drift(self):
         self.assertEqual(validator.runtime_sentinels(), self.SENTINELS)
@@ -235,9 +246,19 @@ class PackageTests(unittest.TestCase):
                         with self.subTest(suffix=suffix, separator=separator, transform=label), \
                                 patch.object(zipfile.os, "sep", separator):
                             self.make_archive(path, {transform(name): self.member_payload(name) for name in valid})
+                            if suffix == ".zip" and separator == "\\" and label == "backslash":
+                                with validator.open_archive(path) as archive:
+                                    member = next(item for item in archive.infolist()
+                                                  if item.orig_filename.endswith("game-asset-packs.json"))
+                                    # Exercise the real Windows index mismatch: raw-name reads fail,
+                                    # while the normalized name and the retained ZipInfo both work.
+                                    with self.assertRaises(KeyError):
+                                        archive.getinfo(member.orig_filename)
+                                    self.assertIs(archive.getinfo(member.filename), member)
+                                    self.assertTrue(validator.manifest_paths(archive, member))
                             code, output = self.run_main(path)
                             self.assertEqual(code, 0, output)
-                self.make_archive(path, valid + ["pkg/DATA/audio/music.bank.json"])
+                self.make_archive(path, valid + ["pkg/DATA/common/albedo_calibration_reference.json"])
                 self.assertEqual(self.run_main(path)[0], 1)
                 for invalid in ("../pkg/bin/luminumbra_client_app.exe",
                                 "/pkg/bin/luminumbra_client_app.exe",
@@ -461,11 +482,21 @@ class PackageTests(unittest.TestCase):
         for filename, interpreter, build in (("ci.yml", "python3", "package-linux"),
                                               ("windows-build.yml", "python", "package-windows")):
             text = (root / ".github/workflows" / filename).read_text(encoding="utf-8")
-            step = re.search(r"      - name: Validate dormant and enabled .*?packaging\n(.*?)(?=\n      -|\Z)",
-                             text, re.DOTALL)[1]
+            match = re.search(r"      - name: Validate dormant and enabled .*?packaging\n(.*?)(?=\n      -|\Z)",
+                              text, re.DOTALL)
+            step = match[1]
             acquire = interpreter + " -I -B tools/assets/acquire.py"
-            self.assertLess(step.index(acquire), step.index("cmake -S . -B build/" + build))
-            self.assertNotIn("--root", step[step.index(acquire):].splitlines()[0])
+            if acquire in step:
+                self.assertLess(step.index(acquire), step.index("cmake -S . -B build/" + build))
+                self.assertNotIn("--root", step[step.index(acquire):].splitlines()[0])
+            else:
+                # Jobs that run steps inside the toolchain image acquire on the host in
+                # the step right before packaging, under the same condition.
+                previous = text[:match.start()].rsplit("\n      - name: ", 1)[1]
+                self.assertTrue(previous.startswith("Acquire runtime assets for packaging\n"), previous)
+                self.assertEqual(re.search(r"\n        if: (.*)", previous)[1],
+                                 re.search(r"^        if: (.*)", step, re.MULTILINE)[1])
+                self.assertNotIn("--root", previous[previous.index(acquire):].splitlines()[0])
         self.assertIn('"tools/release/test_validate_package.py",',
                       (root / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
         cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
@@ -490,7 +521,7 @@ class PackageTests(unittest.TestCase):
 
     def test_forbidden_rules_and_portable_separators(self):
         paths = ["references", "references/x", "pkg/references", "pkg/references/x"]
-        for rule in (".banso", "assets/audio", "res/audio", "vendor/steamworks"):
+        for rule in (".banso", "assets/audio", "res/audio", "vendor/steamworks", "worlds/saves"):
             for prefix in ("", "pkg/", "pkg/nested/"):
                 paths.extend((prefix + rule, prefix + rule + "/x"))
         for suffix in ("aac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma"):
@@ -581,6 +612,31 @@ class PackageTests(unittest.TestCase):
                             # Reading under a backslash separator replays Windows,
                             # where ZipInfo rewrites .filename on every host read.
                             self.assertEqual(validator.names(path), members)
+
+    def assert_nul_member_refused(self, names):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "package.zip"
+            for name in names:
+                for separator in ("/", "\\"):
+                    with self.subTest(name=name, separator=separator), patch.object(zipfile.os, "sep", separator):
+                        self.make_archive(path, [name])
+                        with validator.open_archive(path) as archive:
+                            member = archive.infolist()[0]
+                            self.assertEqual(member.orig_filename, name)
+                            self.assertEqual(member.filename, name.split("\x00")[0].replace(separator, "/"))
+                        code, output = self.run_main(path)
+                        self.assertEqual(code, 1, output)
+                        self.assertIn("NUL in package entry", output)
+                        self.assertNotIn("PASS", output)
+
+    def test_nul_in_forbidden_extension_is_refused(self):
+        self.assert_nul_member_refused(("pkg/sound.wav\x00.txt", "pkg\\sound.WAV\x00.txt",
+                                        "pkg/readme\x00.txt", "\x00readme", "pkg/readme\x00"))
+
+    def test_nul_in_forbidden_path_is_refused(self):
+        self.assert_nul_member_refused(("pkg/.banso\x00suffix", "pkg\\references\x00suffix",
+                                        "pkg/assets/audio\x00suffix", "pkg/res/audio\x00suffix",
+                                        "pkg/vendor/steamworks\x00suffix", "pkg/dir\x00suffix/"))
 
     def test_main_and_cli_real_archives_and_multiple_inputs(self):
         with tempfile.TemporaryDirectory() as temp:

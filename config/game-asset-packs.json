@@ -276,6 +276,108 @@
           "sha256": "138cc05b2ac638b319b360114c859a7b17f14dc5d77f86a3486cc1fa6476bc4c"
         }
       ]
+    },
+    "foliage-profiles": {
+      "version": "1.0.0",
+      "install_dir": "game-assets/foliage/1.0.0",
+      "archive": {
+        "url": "https://github.com/d-addison/luminumbra-game/releases/download/foliage-profiles-v1.0.0/foliage-profiles-v1.0.0.tar.gz",
+        "size": 20503,
+        "sha256": "ff2673de2bf553ac82afe0770b300d9edd76b1b11b958a4c4205bd20aa4b6f31",
+        "uncompressed_size": 20480
+      },
+      "files": [
+        {
+          "path": "data/common/foliage/scatter_set.json",
+          "size": 5498,
+          "sha256": "6f7a6ad2339f7193cbdb1db32f71f684a33c88f97d20bba6a3dfe6f9e9a13980"
+        },
+        {
+          "path": "data/common/foliage/species/frostberry.json",
+          "size": 387,
+          "sha256": "80095b612ee1b0f9d90b68839291ca98c6698b3624a0bfa1a500c56a591d50ac"
+        },
+        {
+          "path": "data/common/foliage/species/maize.json",
+          "size": 382,
+          "sha256": "b2e9dc25f06edef7518f79f062c89df8cdbc671210c302fb9f60e230ed08ade0"
+        },
+        {
+          "path": "data/common/foliage/species/moonpetal.json",
+          "size": 387,
+          "sha256": "eb1d873a2396b5f70619f1b89f273b699813f2c7d2ba724a6b169e1738bc196f"
+        },
+        {
+          "path": "data/common/foliage/species/oak.json",
+          "size": 383,
+          "sha256": "308bfb604bdfb653fcc57be8191ee1e4d2336a28dc87c023b20b5a0fda59125d"
+        },
+        {
+          "path": "data/common/foliage/species/sungourd.json",
+          "size": 385,
+          "sha256": "9f35db584231a12bf6e33b46cfef93476ee23e45fb75a1cb62b11c085a4b661b"
+        },
+        {
+          "path": "data/common/foliage/species/wheat.json",
+          "size": 381,
+          "sha256": "66ab38676f4e436daa37425354915a28a7928228630586dd95168eb7d5ad5e92"
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "matlib-seed": {
+      "kind": "luminumbra.matlib.v1",
+      "version": "0.1.0",
+      "files": [
+        {
+          "path": "matlib.json",
+          "size": 1336,
+          "sha256": "973955db9902cf7c1278756e16640568556a69459ad2908f1a86b65f24a3962d"
+        },
+        {
+          "path": "wood_raw.base_color.rgb8",
+          "size": 192,
+          "sha256": "1e175d88c73d37c152a424407bb07f969c9c5c298a4aaf6ed47a8e837ae080cb"
+        },
+        {
+          "path": "wood_raw.height.r8",
+          "size": 64,
+          "sha256": "12db1fca3d221be8882d999e758cee856b8ea8f73b0bde2ba4bef5987ddad6c9"
+        },
+        {
+          "path": "wood_raw.normal.rgb8",
+          "size": 192,
+          "sha256": "7f0694140812f1df655c0e38008103c42af623c5ad8477f4b8c3bcd313b05e1f"
+        },
+        {
+          "path": "wood_raw.orm.rgb8",
+          "size": 192,
+          "sha256": "ceac2511b394ee5be3980d7bd8379dc92bf6cf2c333b97487a09bb60b0747725"
+        },
+        {
+          "path": "wood_trim.base_color.rgb8",
+          "size": 192,
+          "sha256": "886497b5ffd2762ac36d361378cac86917a34f7c8e64e598166b6ef7ec06ae32"
+        },
+        {
+          "path": "wood_trim.normal.rgb8",
+          "size": 192,
+          "sha256": "7f0694140812f1df655c0e38008103c42af623c5ad8477f4b8c3bcd313b05e1f"
+        },
+        {
+          "path": "wood_trim.orm.rgb8",
+          "size": 192,
+          "sha256": "8f688a07b522691cdc90b8900e78091505c23c20791b5eb05b9d50aa3eef8ce2"
+        }
+      ],
+      "install_dir": "build/matlib-seed",
+      "archive": {
+        "url": "fixture:matlib-seed",
+        "size": 10263,
+        "uncompressed_size": 10240,
+        "sha256": "54fcb7af856dfbd3fe55541fffe621de81a253535c83f50f2f1d2d09d2cdb77e"
+      }
     }
   }
 }

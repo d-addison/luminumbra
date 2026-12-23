@@ -15,6 +15,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 SPEC = importlib.util.spec_from_file_location("ci_paths", ROOT / "tools/ci/ci_paths.py")
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
@@ -78,6 +82,13 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(properties["TIMEOUT"], 90)
             self.assertEqual(properties["LABELS"], ["ci", "net", "tools"])
             command = test["command"]
+            # The inner configure must run the outer generator and build program,
+            # not rediscover them.
+            self.assertIn("-DNETWORK_TEST_GENERATOR=Ninja", command)
+            make_programs = [arg for arg in command
+                             if arg.startswith("-DNETWORK_TEST_MAKE_PROGRAM=")
+                             and len(arg) > len("-DNETWORK_TEST_MAKE_PROGRAM=")]
+            self.assertEqual(len(make_programs), 1, command)
             info_argument = f"-DNETWORK_TEST_COMPILER_INFO={info.as_posix()}"
             self.assertIn(info_argument, command)
             self.assertEqual(command[-2:], ["-P", driver.as_posix()])
@@ -100,6 +111,15 @@ class RegistrationTests(unittest.TestCase):
                 '  set(_arguments ${ARGV})\n'
                 f'  if(NOT [==[{info_argument}]==] IN_LIST _arguments)\n'
                 '    message(FATAL_ERROR "Compiler information was not forwarded")\n'
+                '  endif()\n'
+                '  list(FIND _arguments -G _generator_index)\n'
+                '  math(EXPR _generator_index "${_generator_index} + 1")\n'
+                '  list(GET _arguments ${_generator_index} _generator)\n'
+                '  if(NOT _generator STREQUAL NETWORK_TEST_GENERATOR)\n'
+                '    message(FATAL_ERROR "First configure did not use the outer generator")\n'
+                '  endif()\n'
+                '  if(NOT "-DCMAKE_MAKE_PROGRAM=${NETWORK_TEST_MAKE_PROGRAM}" IN_LIST _arguments)\n'
+                '    message(FATAL_ERROR "Outer build program was not forwarded")\n'
                 '  endif()\n'
                 '  foreach(_tool IN ITEMS OBJDUMP DUMPBIN NM)\n'
                 '    string(TOLOWER "${_tool}" _name)\n'
@@ -195,6 +215,47 @@ class RegistrationTests(unittest.TestCase):
                         encoding="utf-8").splitlines()[1:]]
                     self.assertFalse(any(event["cmd"] == "enable_language" for event in events))
 
+    def test_networking_driver_reports_phase_seconds_and_keeps_its_deadlines(self):
+        driver = (ROOT / "tools/ci/test_networking_runtime_integration.cmake").read_text(
+            encoding="utf-8")
+        # Neither the per-step nor the whole-test deadline is raised to hide cost.
+        self.assertEqual(re.findall(r"TIMEOUT (\d+)\)", driver), ["25"])
+        production = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        registration = production[production.index("NAME NetworkingRuntimeBuildIntegration"):]
+        self.assertIn("TIMEOUT 90)", registration.split("endif()", 1)[0])
+        helpers = driver[driver.index("function(run_step"):driver.index("function(assert_staged")]
+        self.assertIn("function(report_phases)", helpers)
+        with tempfile.TemporaryDirectory(prefix="network phase timing ") as temporary:
+            script = Path(temporary) / "phase timing.cmake"
+            script.write_text(
+                'cmake_minimum_required(VERSION 3.20)\n'
+                'string(TIMESTAMP _started "%s")\nset(_phases "")\n'
+                + helpers +
+                'run_step("Configure first" "${CMAKE_COMMAND}" -E sleep 1)\n'
+                'run_step("Build second" "${CMAKE_COMMAND}" -E true)\n'
+                'run_step("Build third" "${CMAKE_COMMAND}" -E true)\n'
+                'report_phases()\n', encoding="utf-8")
+            result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            for description in ("Configure first", "Build second", "Build third"):
+                self.assertRegex(output, rf"networking-runtime-step: {description}: \d+s")
+            match = re.search(
+                r"networking-runtime-phases: Configure=(\d+)s Build=(\d+)s total=(\d+)s", output)
+            self.assertIsNotNone(match, output)
+            configure, build, total = map(int, match.groups())
+            self.assertGreaterEqual(configure, 1)
+            self.assertLessEqual(build, total)
+            self.assertGreaterEqual(total, configure)
+
+            script.write_text(
+                'cmake_minimum_required(VERSION 3.20)\n' + helpers +
+                'run_step("Stage broken" "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/missing.cmake")\n',
+                encoding="utf-8")
+            result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Stage broken failed", result.stderr)
+
     def test_borrowed_source_contracts_share_an_effective_resource_lock(self):
         production = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
         start = production.index("    add_test(\n        NAME RmlUiSourceScriptContract")
@@ -271,6 +332,10 @@ class RegistrationTests(unittest.TestCase):
             for test in tests.values():
                 properties = {item["name"]: item["value"] for item in test["properties"]}
                 self.assertEqual(properties["RESOURCE_LOCK"], ["rmlui_offline_input"])
+                if not test["name"].startswith("RmlUiSourceCommandContract"):
+                    self.assertEqual(Path(properties["WORKING_DIRECTORY"]).resolve(), build.resolve())
+                    self.assertIn("LUMINUMBRA_RMLUI_TEST_BUILD_ROOT=.",
+                                  properties.get("ENVIRONMENT", []), test["name"])
                 self.assertFalse(properties.get("RUN_SERIAL", False))
                 self.assertEqual(properties["TIMEOUT"], 60)
                 self.assertFalse(properties.get("DISABLED", False))
@@ -374,7 +439,8 @@ class RegistrationTests(unittest.TestCase):
                 run = steps["Run registered local-check deadlines"]
                 self.assertIsNone(policy.value(run, "if", 8))
                 self.assertIsNone(policy.value(run, "continue-on-error", 8))
-                self.assertEqual(policy.value(run, "shell", 8), "bash")
+                self.assertEqual(policy.value(run, "shell", 8), "bash" if job == "windows-msvc" else
+                                 "python3 -I -B tools/ci/image/runner.py --pipefail run {0}")
                 self.assertEqual(policy.value(run, "id", 8), "local-contracts")
                 configure = "cmake -S tools/ci/contracts -B build/local-check-contracts -G Ninja"
                 normalization = []
@@ -454,7 +520,10 @@ class RegistrationTests(unittest.TestCase):
         workflow = workflow_sources()
         jobs = policy.jobs(workflow)
         names = []
-        for job, platform in (("linux", "linux"), ("windows-msvc", "windows")):
+        # Linux runs the same three-shard union for routine and qualification
+        # runs; Windows keeps its single full qualification producer.
+        for job, platform, expected in (("linux", "linux", [[1, 2, 3]]),
+                                        ("windows-msvc", "windows", [[0], [1, 2]])):
             with self.subTest(job=job):
                 steps = {step.splitlines()[0].removeprefix("      - name: "): step
                          for step in policy.steps(jobs[job])}
@@ -465,7 +534,9 @@ class RegistrationTests(unittest.TestCase):
                                  "${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}")
                 matrix = policy.value(jobs[job], "shard", 8)
                 selections = [json.loads(value) for value in re.findall(r"fromJSON\('([^']+)'\)", matrix)]
-                self.assertEqual(selections, [[0], [1, 2]])
+                if not selections and matrix.startswith("["):
+                    selections = [json.loads(matrix)]
+                self.assertEqual(selections, expected)
                 for selection in selections:
                     for shard in selection:
                         rendered = name
@@ -631,7 +702,7 @@ class RegistrationTests(unittest.TestCase):
                                  "${{ steps.python.outputs.python-path }}")
                 configure = policy.value(configure_step, "run", 8)
                 self.assertEqual(configure.count('"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"'), 1)
-        self.assertEqual(direct, ["windows-msvc", "windows-ucrt64", "windows-ucrt64"])
+        self.assertEqual(direct, ["windows-msvc", "windows-ucrt64", "windows-ucrt64", "windows-ucrt64"])
 
     def test_ucrt_bash_contract_rejects_missing_unquoted_or_mismatched_python(self):
         workflow = workflow_sources()
@@ -687,8 +758,9 @@ class RegistrationTests(unittest.TestCase):
                             environment = dict(os.environ, CI_PYTHON_EXECUTABLE=native,
                                                SELECTED_BASH_PYTHON=converted,
                                                CONVERSION_STATUS=status, LOCAL_CHECK_JUNIT="junit result.xml")
-                            result = policy.run_bash_script(setup + script, env=environment,
-                                                            capture_output=True, text=True, timeout=10)
+                            result = policy.run_bash_script(
+                                setup + script, env=environment, capture_output=True,
+                                text=True, timeout=HANG_GUARD_SECONDS)
                             output = result.stdout.split("\0")[:-1]
                             if status != "0":
                                 self.assertEqual(result.returncode, 91, result.stderr)

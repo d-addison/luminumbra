@@ -1,7 +1,7 @@
 #include "FarLodSystem.h"
 #include "DiagnosticDrawTable.h"
 #include "core/Profiler.h"
-#include "rendering/AttributedGl.h"
+#include "rhi/FarDraw.h"
 
 #include "FarLodIntegrationBudget.h"
 #include "FarWorldSelection.h"
@@ -15,7 +15,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/MarchingCubes.h"
-#include "passes/PassGlHelpers.h"
+#include "rhi/DebugGroups.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -51,11 +51,7 @@ std::size_t far_lod_tile_bytes(const Luminumbra::World::FarLodTile& tile) {
 
 // Point-to-rect horizontal distances of a region footprint from a position.
 float region_nearest_distance(int rx, int rz, const glm::vec3& position) {
-    const float min_x = static_cast<float>(rx) * kRegionSize;
-    const float min_z = static_cast<float>(rz) * kRegionSize;
-    const float dx = std::max({min_x - position.x, 0.0f, position.x - (min_x + kRegionSize)});
-    const float dz = std::max({min_z - position.z, 0.0f, position.z - (min_z + kRegionSize)});
-    return std::sqrt(dx * dx + dz * dz);
+    return Luminumbra::World::FarLodRegionNearestDistance(rx, rz, position.x, position.z);
 }
 
 bool aabb_outside_frustum(const glm::vec3& aabb_min,
@@ -549,7 +545,7 @@ bool derive_assembly_water(World::FarLodTile& tile,
                                 b = World::DequantizeFarLodSdf(next->second);
                     if (a <= 0.0f && b > 0.0f) {
                         top = static_cast<float>(it->first) +
-                              (-a / (b - a)) * (next->first - it->first);
+                              (-a / (b - a)) * static_cast<float>(next->first - it->first);
                         crossing = true;
                     }
                 }
@@ -1016,30 +1012,8 @@ void FarLodSystem::prepare_world_swap() {
 }
 
 void FarLodSystem::release_region(ResidentRegion& region) {
-    if (region.vao) {
-        glDeleteVertexArrays(1, &region.vao);
-        region.vao = 0;
-    }
-    if (region.vbo) {
-        glDeleteBuffers(1, &region.vbo);
-        region.vbo = 0;
-    }
-    if (region.ebo) {
-        glDeleteBuffers(1, &region.ebo);
-        region.ebo = 0;
-    }
-    if (region.water_vao) {
-        glDeleteVertexArrays(1, &region.water_vao);
-        region.water_vao = 0;
-    }
-    if (region.water_vbo) {
-        glDeleteBuffers(1, &region.water_vbo);
-        region.water_vbo = 0;
-    }
-    if (region.water_ebo) {
-        glDeleteBuffers(1, &region.water_ebo);
-        region.water_ebo = 0;
-    }
+    region.terrain.reset();
+    region.water.reset();
     region.element_count = 0;
     region.water_element_count = 0;
     region.resident_bytes = 0;
@@ -1172,82 +1146,18 @@ void FarLodSystem::integrate_completed_builds() {
         region.rx = result.rx;
         region.rz = result.rz;
 
-        glGenVertexArrays(1, &region.vao);
-        glGenBuffers(1, &region.vbo);
-        glGenBuffers(1, &region.ebo);
         const std::string label_prefix =
             "farlod.region." + std::to_string(result.rx) + "." + std::to_string(result.rz);
 
-        glBindVertexArray(region.vao);
-        PassGl::label_gl_object(GL_VERTEX_ARRAY, region.vao, label_prefix + ".vao");
-        glBindBuffer(GL_ARRAY_BUFFER, region.vbo);
-        PassGl::label_gl_object(GL_BUFFER, region.vbo, label_prefix + ".vbo");
-        glBufferData(GL_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(result.mesh.vertices.size() * sizeof(VoxelVertex)),
-                     result.mesh.vertices.data(),
-                     GL_STATIC_DRAW);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, region.ebo);
-        PassGl::label_gl_object(GL_BUFFER, region.ebo, label_prefix + ".ebo");
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(result.mesh.indices.size() * sizeof(u32)),
-                     result.mesh.indices.data(),
-                     GL_STATIC_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(
-            0, 3, GL_FLOAT, GL_FALSE, sizeof(VoxelVertex), (void*)offsetof(VoxelVertex, position));
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(
-            1, 3, GL_FLOAT, GL_FALSE, sizeof(VoxelVertex), (void*)offsetof(VoxelVertex, normal));
-        glEnableVertexAttribArray(2);
-        glVertexAttribIPointer(
-            2, 1, GL_UNSIGNED_INT, sizeof(VoxelVertex), (void*)offsetof(VoxelVertex, material_id));
-        glBindVertexArray(0);
-
+        region.terrain =
+            Rhi::upload_far_region(result.mesh.vertices, result.mesh.indices, label_prefix);
         region.element_count = static_cast<u32>(result.mesh.indices.size());
 
         // upload the flat water sheet (separate VAO so
         // it draws with the far-water material in its own depth-biased sub-pass).
         if (!result.water_mesh.vertices.empty() && !result.water_mesh.indices.empty()) {
-            glGenVertexArrays(1, &region.water_vao);
-            glGenBuffers(1, &region.water_vbo);
-            glGenBuffers(1, &region.water_ebo);
-
-            glBindVertexArray(region.water_vao);
-            PassGl::label_gl_object(GL_VERTEX_ARRAY, region.water_vao, label_prefix + ".water.vao");
-            glBindBuffer(GL_ARRAY_BUFFER, region.water_vbo);
-            PassGl::label_gl_object(GL_BUFFER, region.water_vbo, label_prefix + ".water.vbo");
-            glBufferData(
-                GL_ARRAY_BUFFER,
-                static_cast<GLsizeiptr>(result.water_mesh.vertices.size() * sizeof(VoxelVertex)),
-                result.water_mesh.vertices.data(),
-                GL_STATIC_DRAW);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, region.water_ebo);
-            PassGl::label_gl_object(GL_BUFFER, region.water_ebo, label_prefix + ".water.ebo");
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                         static_cast<GLsizeiptr>(result.water_mesh.indices.size() * sizeof(u32)),
-                         result.water_mesh.indices.data(),
-                         GL_STATIC_DRAW);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0,
-                                  3,
-                                  GL_FLOAT,
-                                  GL_FALSE,
-                                  sizeof(VoxelVertex),
-                                  (void*)offsetof(VoxelVertex, position));
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1,
-                                  3,
-                                  GL_FLOAT,
-                                  GL_FALSE,
-                                  sizeof(VoxelVertex),
-                                  (void*)offsetof(VoxelVertex, normal));
-            glEnableVertexAttribArray(2);
-            glVertexAttribIPointer(2,
-                                   1,
-                                   GL_UNSIGNED_INT,
-                                   sizeof(VoxelVertex),
-                                   (void*)offsetof(VoxelVertex, material_id));
-            glBindVertexArray(0);
+            region.water = Rhi::upload_far_region(
+                result.water_mesh.vertices, result.water_mesh.indices, label_prefix + ".water");
             region.water_element_count = static_cast<u32>(result.water_mesh.indices.size());
         }
 
@@ -1276,9 +1186,9 @@ void FarLodSystem::integrate_completed_builds() {
         auto existing = m_residents.find(key);
         if (existing != m_residents.end()) {
             release_region(existing->second);
-            existing->second = region;
+            existing->second = std::move(region);
         } else {
-            m_residents.emplace(key, region);
+            m_residents.emplace(key, std::move(region));
         }
         ++m_stats.builds_completed_total;
         ++m_stats.builds_integrated_ok; //  completed build became resident this frame
@@ -1488,10 +1398,10 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
                         return (flags & World::kFarLodSampleFlagEdited) != 0;
                     });
                 // Check each exact GL byte size and the combined sum before any
-                // GLsizeiptr/u32 conversion or frame-budget accounting.
+                // std::intptr_t/u32 conversion or frame-budget accounting.
                 const auto add_bytes = [&result](std::size_t count, std::size_t stride) {
                     const auto limit =
-                        static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
+                        static_cast<std::size_t>(std::numeric_limits<std::intptr_t>::max());
                     if (count > limit / stride)
                         return false;
                     const std::size_t bytes = count * stride;
@@ -1502,9 +1412,9 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
                 };
                 result.authority_build_failed =
                     result.mesh.indices.size() >
-                        static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()) ||
+                        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
                     result.water_mesh.indices.size() >
-                        static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()) ||
+                        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
                     !add_bytes(result.mesh.vertices.size(), sizeof(VoxelVertex)) ||
                     !add_bytes(result.mesh.indices.size(), sizeof(u32)) ||
                     !add_bytes(result.water_mesh.vertices.size(), sizeof(VoxelVertex)) ||
@@ -1645,7 +1555,7 @@ FarLodSystem::RegionAdmission
 FarLodSystem::region_admission(int rx, int rz, const glm::vec3& anchor) const {
     const float nearest = region_nearest_distance(rx, rz, anchor);
     return {.nearest_m = nearest,
-            .tier = nearest < kF1OuterRangeMeters ? World::FarLodTier::F1 : World::FarLodTier::F2,
+            .tier = World::FarLodTierForNearestDistance(nearest),
             .wanted = nearest <= m_wanted_radius_m};
 }
 
@@ -1780,7 +1690,7 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
                                 const glm::vec4 frustum_planes[6],
                                 std::size_t& draws_out,
                                 std::size_t& indices_out) {
-    Luminumbra::Rendering::PassGl::ScopedDebugGroup group("far_lod");
+    Rhi::ScopedDebugGroup group("far_lod");
     draws_out = 0;
     indices_out = 0;
     if (!m_enabled || m_residents.empty()) {
@@ -1790,9 +1700,7 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
     // Push far geometry behind coincident live geometry (live wins), and
     // discard far fragments inside the guaranteed-live ring so the
     // under-terrain fill cannot peek through live seam cracks at close range.
-    glEnable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(-2.0f, -4.0f);
-    geometry_shader.setFloat("u_farClipInnerRadius", kFarClipInnerRadiusMeters);
+    Rhi::FarRegionPass pass(geometry_shader.handle(), kFarClipInnerRadiusMeters);
     // clip far geometry at the GEOMETRY level
     // (gl_ClipDistance[0]) to a radial band. The near radius removes the camera-
     // straddling triangles; the far radius removes the far-plane/frustum-edge
@@ -1803,7 +1711,6 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
     // Keep the exact fragment discard as well as this interpolated vertex clip;
     // absent live meshes are not permission to fill near caves or edits with far
     // geometry. Their readiness remains the live streaming path's responsibility.
-    glEnable(GL_CLIP_DISTANCE0);
     geometry_shader.setFloat("u_farClipNearRadius", kFarClipInnerRadiusMeters);
     geometry_shader.setFloat("u_farClipFarRadius", m_outer_clip_m);
     // Worldgen-preview far-field: for the external orbit camera the camera-
@@ -1861,33 +1768,31 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
         const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(view * model)));
         geometry_shader.setMat4("model", model);
         geometry_shader.setMat3("normalMatrix", normal_matrix);
-        glBindVertexArray(region.vao);
-        if (auto* capture = GBufferDiagnosticCapture::Current()) {
-            // Fixed-width numeric inputs bound the complete key to 256 bytes.
-            const auto& generation = region.diagnostic_generation;
-            const std::string mesh_key =
-                "legacy/terrain/" + std::to_string(static_cast<unsigned int>(region.tier)) + "/" +
-                std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
-                std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
-                "/params/" + std::to_string(generation[2]) + "/revision/" +
-                std::to_string(generation[3]);
-            capture->write(geometry_shader,
-                           {.mesh_path = {},
-                            .shader_variant = "legacy_far_terrain",
-                            .chunk = {},
-                            .lod = static_cast<std::uint32_t>(region.tier),
-                            .ownership = DiagnosticOwnership::LegacyFar,
-                            .pass = DiagnosticPass::GBuffer,
-                            .provenance = region.terrain_has_sdf
-                                              ? DiagnosticProvenance::Unknown
-                                              : DiagnosticProvenance::Heightfield,
-                            .generated_mesh = mesh_key});
-        }
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                    GLenum{GL_TRIANGLES},
-                                                    static_cast<GLsizei>(region.element_count),
-                                                    GLenum{GL_UNSIGNED_INT},
-                                                    nullptr);
+        const auto identity = [&](Rhi::ProgramHandle) {
+            if (auto* capture = GBufferDiagnosticCapture::Current()) {
+                // Fixed-width numeric inputs bound the complete key to 256 bytes.
+                const auto& generation = region.diagnostic_generation;
+                const std::string mesh_key =
+                    "legacy/terrain/" + std::to_string(static_cast<unsigned int>(region.tier)) +
+                    "/" + std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
+                    std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
+                    "/params/" + std::to_string(generation[2]) + "/revision/" +
+                    std::to_string(generation[3]);
+                capture->write(geometry_shader,
+                               {.mesh_path = {},
+                                .shader_variant = "legacy_far_terrain",
+                                .chunk = {},
+                                .lod = static_cast<std::uint32_t>(region.tier),
+                                .ownership = DiagnosticOwnership::LegacyFar,
+                                .pass = DiagnosticPass::GBuffer,
+                                .provenance = region.terrain_has_sdf
+                                                  ? DiagnosticProvenance::Unknown
+                                                  : DiagnosticProvenance::Heightfield,
+                                .generated_mesh = mesh_key});
+            }
+        };
+        const Rhi::FarRegionDraw draw{HistoryClass::Rigid, Rhi::ParameterWriter(identity)};
+        pass.draw(region.terrain, region.element_count, draw);
         ++draws_out;
         indices_out += region.element_count;
     }
@@ -1899,7 +1804,7 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
     // sitting under the live surface. Material id kFarWaterMaterialId tints them
     // deep water in the G-buffer (no live water.frag reflections far out).
     {
-        PassGl::ScopedDebugGroup water_group("far_water");
+        Rhi::ScopedDebugGroup water_group("far_water");
         for (const auto& [key, region] : m_residents) {
             (void)key;
             // The same exact near discard used for terrain protects the live
@@ -1917,49 +1822,35 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
             const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(view * model)));
             geometry_shader.setMat4("model", model);
             geometry_shader.setMat3("normalMatrix", normal_matrix);
-            glBindVertexArray(region.water_vao);
-            if (auto* capture = GBufferDiagnosticCapture::Current()) {
-                // Fixed-width numeric inputs bound the complete key to 256 bytes.
-                const auto& generation = region.diagnostic_generation;
-                const std::string mesh_key =
-                    "legacy/water/" + std::to_string(static_cast<unsigned int>(region.tier)) + "/" +
-                    std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
-                    std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
-                    "/params/" + std::to_string(generation[2]) + "/revision/" +
-                    std::to_string(generation[3]);
-                capture->write(geometry_shader,
-                               {.mesh_path = {},
-                                .shader_variant = "legacy_far_water",
-                                .chunk = {},
-                                .lod = static_cast<std::uint32_t>(region.tier),
-                                .ownership = DiagnosticOwnership::LegacyFar,
-                                .pass = DiagnosticPass::GBuffer,
-                                .provenance = DiagnosticProvenance::Mesh,
-                                .generated_mesh = mesh_key});
-            }
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawElements,
-                GLenum{GL_TRIANGLES},
-                static_cast<GLsizei>(region.water_element_count),
-                GLenum{GL_UNSIGNED_INT},
-                nullptr);
+            const auto identity = [&](Rhi::ProgramHandle) {
+                if (auto* capture = GBufferDiagnosticCapture::Current()) {
+                    // Fixed-width numeric inputs bound the complete key to 256 bytes.
+                    const auto& generation = region.diagnostic_generation;
+                    const std::string mesh_key =
+                        "legacy/water/" + std::to_string(static_cast<unsigned int>(region.tier)) +
+                        "/" + std::to_string(region.rx) + "/" + std::to_string(region.rz) +
+                        "/epoch/" + std::to_string(generation[0]) + "/capture/" +
+                        std::to_string(generation[1]) + "/params/" + std::to_string(generation[2]) +
+                        "/revision/" + std::to_string(generation[3]);
+                    capture->write(geometry_shader,
+                                   {.mesh_path = {},
+                                    .shader_variant = "legacy_far_water",
+                                    .chunk = {},
+                                    .lod = static_cast<std::uint32_t>(region.tier),
+                                    .ownership = DiagnosticOwnership::LegacyFar,
+                                    .pass = DiagnosticPass::GBuffer,
+                                    .provenance = DiagnosticProvenance::Mesh,
+                                    .generated_mesh = mesh_key});
+                }
+            };
+            const Rhi::FarRegionDraw draw{HistoryClass::Water, Rhi::ParameterWriter(identity)};
+            pass.draw(region.water, region.water_element_count, draw);
             ++draws_out;
             indices_out += region.water_element_count;
             ++water_draws;
             water_indices += region.water_element_count;
         }
     }
-
-    glBindVertexArray(0);
-    glDisable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(0.0f, 0.0f);
-    glDisable(GL_CLIP_DISTANCE0);
-    // The geometry program is shared with the live chunk draws: the clip
-    // uniforms MUST reset to their inert defaults.
-    geometry_shader.setFloat("u_farClipInnerRadius", 0.0f);
-    geometry_shader.setFloat("u_farClipNearRadius", 0.0f);
-    geometry_shader.setFloat("u_farClipFarRadius", 0.0f);
-    geometry_shader.setFloat("u_farPreviewInnerRadius", 0.0f);
 
     m_stats.region_draws = draws_out;
     m_stats.indices_drawn = indices_out;

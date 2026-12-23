@@ -1,0 +1,55 @@
+{
+  "source": "Issue #2199, WSLg clear timelapse at b105d927907d. Frames 30, 47, 48 and 66 include the frame and band minima.",
+  "frame_records": [
+    {
+      "simulation_tick": 1912,
+      "sun_elevation_degrees": -19.16754722595215,
+      "moon_illumination": 1.0,
+      "cloud_coverage": 0.0,
+      "storm_intensity": 0.0,
+      "rain_intensity": 0.0,
+      "mean_display_luma": 23.085306730047485,
+      "sky_band_luma": 24.615044050647864,
+      "ground_band_luma": 25.441117752648598
+    },
+    {
+      "simulation_tick": 2958,
+      "sun_elevation_degrees": -58.88633346557617,
+      "moon_illumination": 1.0,
+      "cloud_coverage": 0.0,
+      "storm_intensity": 0.0,
+      "rain_intensity": 0.0,
+      "mean_display_luma": 25.146405105755967,
+      "sky_band_luma": 23.77396632120132,
+      "ground_band_luma": 30.14116877082168
+    },
+    {
+      "simulation_tick": 3019,
+      "sun_elevation_degrees": -59.0906982421875,
+      "moon_illumination": 1.0,
+      "cloud_coverage": 0.0,
+      "storm_intensity": 0.0,
+      "rain_intensity": 0.0,
+      "mean_display_luma": 25.171083761552993,
+      "sky_band_luma": 23.776353032896544,
+      "ground_band_luma": 30.189968354314605
+    },
+    {
+      "simulation_tick": 4126,
+      "sun_elevation_degrees": -19.168033599853516,
+      "moon_illumination": 1.0,
+      "cloud_coverage": 0.0,
+      "storm_intensity": 0.0,
+      "rain_intensity": 0.0,
+      "mean_display_luma": 24.092831009584277,
+      "sky_band_luma": 24.688459931642598,
+      "ground_band_luma": 27.40166808119879
+    }
+  ],
+  "expected": {
+    "measured": 23.085306730047485,
+    "status": "fail",
+    "sky_band_min_luma": 23.77396632120132,
+    "ground_band_min_luma": 25.441117752648598
+  }
+}

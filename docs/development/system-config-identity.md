@@ -33,8 +33,9 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32: 14 in both region modes). All six values are included even when their associated feature is disabled. No float conversion loses
-adjacent integer values. The enabled defaults append `0119000000ffffffffffffffff1e000000010e000000`.
+revision (u32, 24 with active regions, 20 otherwise). All six values are included even when their
+associated feature is disabled. No float conversion loses adjacent integer values.
+The enabled defaults append `0119000000ffffffffffffffff1e0000000117000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
 `0119000000ffffffffffffffff1e00000001`, without an appended revision integer.
 Next comes ASCII `calendar-epoch:v1:`, followed by five little-endian u32 values:
@@ -53,38 +54,40 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `458db7209241a996`** for revision 14 with active regions enabled.
+to **359 bytes → `51ac3566060bf9a8`** for revision 24 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 14 and **339 bytes → `c9bde1ac55e9be1f`**.
+The off profile uses revision 20 and **339 bytes → `777187cfc7a26889`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
 `struct.pack('<f' / '<d' / '<I', value)`, and folds each byte as
 `h = ((h ^ byte) * 1099511628211) & ((1 << 64) - 1)`.
 
-## Planned stable simulation identity
+## Stable simulation identity
 
-PLANNED for v0.3.3 (in preparation), issue #629: stable simulation identity uses
+Stable simulation identity uses
 one ledger-owned allocator for plants, creatures, ground objects and other
 authoritative participants in both region modes. The mandatory
 `luminumbra.plants.v2` envelope replaces v1 and the sidecar entirely, persists
 the consumed cursor even for zero plants and refuses pre-v2 saves without a
-converter. A genuinely absent world remains a clean bootstrap. Creature IDs
-are stable within a session only until issue #137 provides creature persistence;
-reopening creates new wildlife incarnations from the restored cursor.
+converter. A genuinely absent world remains a clean bootstrap. Revision 17
+preserves the IDs of admitted regional creatures across reloads (issue #137).
+Wildlife recreated from runtime spawn requests still represents new incarnations.
 
-The planned plant field inventory and ecology projection inventory in
-`docs/distant-world.md` are independent requirements for the future codec and canonical `plant:v2` and
-`ecology:v3` projections. Preparatory paths stay unselected by shipping sessions.
-Saved bytes, hashes, fixtures, `kAuthorityRulesRevision` and current configuration
-identity remain unchanged in this preparation.
+`kAuthorityRulesRevision` 20 activates the plant field inventory in `docs/distant-world.md`.
+The indexed `chunks/region/plant-entities.json` member stores strictly ascending
+simulation IDs and component names. The `plant:v2` checkpoint covers the shared
+cursor, stable IDs, component presence and each field in inventory order.
+A state reload replaces the saved roster and retains the greater live or saved
+cursor. It refuses an ID collision with a retained resident before adoption.
+Admitted creatures use the canonical snapshot for `ecology:v3` since revision 17,
+as described in `docs/creature-entities.md`.
 
-Only activation increments the then-current authority revision by one and
-selects stable seeds, ordering, projections and v2 session paths together. No
-future numeric revision or digest is pinned here. Existing configuration and
+Plant growth, pollination and births use stable identity ordering. The
+plant envelope and checkpoint share the session allocator. Configuration and
 resolved-content identity fields reject earlier rules before advancement in
 TCP on Windows/POSIX, loopback, Steam, GNS and replay recording/playback.
 Hello, checkpoint and LREC layouts remain unchanged; replication's `uint32_t`
@@ -95,8 +98,8 @@ still requires a boot contract supplying its stable IDs and cursor.
 
 Regional foliage pages, plant ownership and water continuation use the existing
 identity slots. Enabled active regions select fixed-tick regional water in production.
-These consumers add no configuration field or mutable-state hash binding;
-revisions 10 through 14 change the rules identity for the corrections described below.
+These consumers add no configuration field or mutable-state hash binding.
+Revisions 10 through 24 change the rules identity as described below.
 Persistence resource limits and autosave intervals remain outside the simulation identity.
 
 `GameSession` supplies the current finite-hydrology boolean, signed rain scale, all
@@ -127,8 +130,8 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The current encoder selects authority-rules revision 14 in both region modes so admission can distinguish
-compiled authority rules as well as configured values. It retains the resolved
+The encoder selects authority-rules revision 24 with active regions and 20
+otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
 field was added, and revision 5 (regional scent eligibility, advancement and persistence rules)
@@ -152,22 +155,97 @@ the window around each simulation anchor widens from 3x3 to 5x5 columns, and det
 waterfall crest columns are admitted alongside explicit flowing-water sources, so crest
 chunks hold a live water grid. The page file format is unchanged. Revision-11 enabled recordings (`b371f110a92c82ef`) and off
 identities (`24b22697cd1d73c2`) are refused by admission.
-Revision 13 binds the water scheduling envelope in checked replay capture.
+Revision 13 reserves the water scheduling envelope identity for checked replay capture.
 Revision 14 makes MSVC Windows AVX2 Simplex unskew and fractal accumulation match
 GCC/Linux arithmetic. GCC/Linux terrain output and the existing mesh goldens are
 unchanged. Revision-13 peers and replays are refused in both region modes before
 advancement: their enabled identity is `d927d41f80a63381` and their off identity is
-`f3262c50214c5f40`. Current enabled configurations retain the regional cadence
-suffix and identify as `458db7209241a996`; off configurations identify as `c9bde1ac55e9be1f`.
+`f3262c50214c5f40`.
+Revision 15 (issues #1387 and #818) lets distinct colocated infected plants contribute
+disease pressure while excluding the receiving entity itself. Existing soil grids keep
+regenerating toward baseline with no feeders; existing regional soil pages retain staged
+publication and rollback. The page file format is unchanged. Revision-14 enabled recordings
+(`458db7209241a996`) and off identities (`c9bde1ac55e9be1f`) are refused by admission.
+
+Revision 16 (issue #1592) changes the fresh boot budget for generated rivers with
+perpetual springs. The shorter run changes the initial water depths, momentum
+and sleep counters. Both region modes share the authority revision.
+Revision-15 peers and replays with enabled identity `342142f30fc7d753` or off
+identity `50ee4cebf51212de` fail admission before advancement. The water schedule
+envelope still starts at revision 13. Validated saves retain their water and cursor,
+skip settling on load and resume under current rules.
+
+Revision 17 covers persistent creature ownership, regional travel and promotion,
+and the full persistent ecology projection. Admission rejects revision-16 peers
+and replays (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
+
+`kAuthorityRulesRevision` 18 adds strict distant species and population admission for active
+regions. Enabled sessions reject revision-17 peers and recordings
+(`76ed4b4f10779f45`).
+
+`kAuthorityRulesRevision` 19 (`kNonRegionalAuthorityRulesRevision` 17) is one bump covering
+these rule changes:
+
+- One checked water cursor for the streamed, regional and diagnostic projections.
+  Replay and lockstep compare every captured checkpoint field.
+- Idle ledger retention without streamed chunk residency. The shipping active-region
+  gate selects this eviction policy and fixed-tick regional water.
+- Pending event delivery order and payloads and retained regional energy deposits
+  bound to enabled world hashes. Legacy Frozen digests without
+  a declared projection are rebuilt on load. The optional indexed member
+  `chunks/region/simulation-pending.spn` uses SPN1 version 1. Ground notifications
+  remain in the ground member and share the sequence cursor.
+- Game-hour storms keep drifting far from the origin: the regional weather scheduler
+  advances each storm centre in binary64 and resolves a sub-spacing step with a
+  deterministic per-tick dither instead of rounding it away in binary32.
+
+Disabled sessions retain revision 17: every rule above is gated on active regions,
+and the checkpoint water comparison only verifies sections that both revisions
+already compute identically. Enabled peers and recordings from revision 18
+(`c77b015c7d1db61a`) and revision 17 (`76ed4b4f10779f45`) fail admission before
+advancement.
+
+`kAuthorityRulesRevision` 20 (`kNonRegionalAuthorityRulesRevision` 18) adds plant persistence
+and checkpoint identity in both region modes. Plant identities come from the shared ledger
+allocator, and saves require the indexed plant envelope even after extinction. Enabled peers
+and replays using revision 19 (`817f21186553d7c7`) and disabled ones using revision 17
+(`55226f4e073e8f0c`) fail admission before advancement.
+
+`kAuthorityRulesRevision` 21 covers creature tier selection, coarse steps and controller
+continuation in active regions. The full set ships together. Enabled peers and replays using
+revision 20 (`85ad75eb0241b724`) fail admission before advancement. Disabled sessions retain
+revision 18, but the save marker is shared, so saves from revision 20 and earlier require a
+new world in both region modes.
+
+Revision 22 (19 without active regions) includes source injection in mesh cadence
+and calm time. Regional ground objects use the first supporting surface in edited
+terrain. Revision 21 and off revision 18 are incompatible. Save layouts are unchanged.
+
+`kAuthorityRulesRevision` 23 (`kNonRegionalAuthorityRulesRevision` stays 19) adds prop
+container state hashing and replication in active regions. Enabled peers and replays using
+revision 22 (`20d5aab174fec48e`) fail admission before advancement. Disabled sessions retain
+revision 19, but the save marker is shared, so saves from revision 22 and earlier require a
+new world in both region modes.
+
+`kAuthorityRulesRevision` 24 (`kNonRegionalAuthorityRulesRevision` 20) introduces
+[layered terrain collision](@ref terrain-layer-contacts). Both profiles simulate
+underground contacts. Peers and replays with the previous identities
+`0a43814eb2168d0b` and `b796dfbcb733780a` fail admission. Both save modes require
+the shared revision 24 marker, including worlds with caves disabled because
+terrain edits can create enclosed rooms.
+
+`kAuthorityRulesRevision` 25 binds destructible props, rubble and terrain carves
+to simulation authority. The shipping configuration retains the regional cadence
+suffix and advances from `51ac3566060bf9a8` to `8beb22a82a91d65d`. Disabling only
+active regions keeps revision 20 and identity `777187cfc7a26889`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
-advancement. Historical replay parsing remains available for inspection. Existing
-save readers retain their validation and resume admitted saves under current rules;
-no historical simulation lane or save converter is introduced. World-state,
-water, save-format and replay checkpoint encodings remain unchanged. Existing
-MSVC Windows saves can therefore resume with corrected generation for new chunks;
-the authority revision does not add a save migration or a save rejection path.
+advancement. Historical replay parsing remains available for inspection. Save admission requires the plant envelope even after extinction.
+Older regional saves without a creature binding validate the roster against the resolved policy
+before adoption. Bound ledgers also require matching content on reload. Save
+metadata and region manifests require [authority rules revision 25](@ref simulation-authority-compatibility).
+World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
 (339 bytes off, 359 bytes enabled): the 297-byte registry/session prefix with the
@@ -190,8 +268,8 @@ revision-3 identity `60ab3c242d54ce89`, earlier authority identity
 Existing matching codec literals are fixtures, not a live admission fallback.
 Hello version and wire layout are unchanged.
 
-The current historical-defaults-off configuration has identity `2171ad2c13d77cf3`;
-its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
+The current historical-defaults-off configuration has identity `c1990d0be08c03cd`.
+Its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
 record the current render calendar even when active regions are disabled, so the
 live identity continues to follow that marker.
 
@@ -205,8 +283,10 @@ Preserving an override on an absent-ledger load can change nondefault scheduling
 derived world/replay hashes compared with the previous default-substitution bug; no pins
 for that incorrect behavior are retained or introduced.
 
-Lockstep Hello is version 4. Complete LREC1 streams use version 3; diagnostic suffixes
-with an elided prefix use version 4. Replay readers accept both versions. Hello and
+Lockstep Hello is version 4. LREC1 complete and diagnostic versions come in pairs.
+The legacy layout uses 3/4, authority boot v1 uses 5/6, weather schedules use
+7/8 and the isolated body fixture uses 9/10 with authority boot v2. Only a
+complete recording supports playback from seed. Hello and
 replay headers carry length-prefixed configuration identity and `preset_content_hash`
 strings. Versions 1
 and 2 are explicitly rejected because they cannot bind resolved preset content.
@@ -215,11 +295,20 @@ runtime/soak modes) hosts validate the same Hello compatibility fields before ad
 replication client. TCP joiners send Hello before user commands. TCP lockstep and replay
 enforce both identities before simulation starts.
 
-Runtime and soak TCP client slots allow 10 seconds from accept completion (when the
-host begins awaiting Hello) for a complete matching Hello frame. A monotonic
-`std::chrono::steady_clock` deadline closes peers that miss this window, logs the
-client slot, and releases it for another connection. This transport deadline does
-not use simulation ticks or affect simulation hashes or replay.
+Runtime and soak hosts keep one TCP listener open across joins and departures.
+All players use the logged address and port. The default advertisement uses loopback.
+For remote players, set `--host` to the server's LAN IPv4 address. With `--port 0`
+the OS chooses the port.
+With `--artifact <path>` the host publishes a live JSON record containing
+`endpoint.host`, `endpoint.port` and `endpoint.transport`. Discovery clients can pass
+that host and port directly to `--net-join` for any `--player-id`. The final run report
+replaces the record and retains the same endpoint.
+
+Each accepted connection gets 10 seconds of `std::chrono::steady_clock` time to send
+a complete matching Hello. The host polls up to eight new sockets per iteration and
+retains up to 32 incomplete handshakes, closing the oldest excess connections first.
+Only a valid Hello can claim a free player ID. Expiry is independent of simulation
+ticks, simulation hashes and replay.
 
 `GameSession::PresetContentHash()` captures the preset used at world creation or load.
 Its canonical form first materializes revision-dependent defaults, then stamps the
@@ -286,8 +375,9 @@ additional files; `brain` and `genome_ranges` are inline blocks.
 
 The species loader parses the bytes supplied by the manifest reader. Its immutable
 registry is retained in `WorldgenDependencySnapshot` and adopted by GameSession
-on both create and load, without reopening the files. Invalid JSON warns and skips
-that entry, preserving compiled fallback behavior while still binding its bytes.
+on both create and load, without reopening the files. The general registry warns and
+skips malformed entries. Active-region sessions validate species strictly
+during the same read and refuse malformed or duplicate species.
 A present unreadable species input, non-directory species path or enumeration
 failure refuses resolution without publishing an identity. The runtime world is
 not replaced on this refusal. The registry reports directory-open, entry-status and
@@ -297,16 +387,26 @@ within the registry, including for client metadata callers. Registry order uses
 the same generic UTF-8 filename order, including when native UTF-16 path order
 would differ.
 
+An authored `data/common/sim/distant_policy.json` in an active-region
+session extends the 16-digit preset hash with `:distant-v1:` and three
+16-digit checksums for the canonical policy, captured species manifest and
+population limits. See [Distant policy](@ref distant-creature-policy)
+for the schema and ledger binding. Without that document the authority
+revision fixes the compiled defaults and the preset manifest binds species.
+
 The same string continues through protocol-v4 Hello, replay-header-v3 (or v4 for
 elided diagnostic suffixes), server modes and NetworkedSessionDriver. Hello v4
 appends negotiated lockstep admission limits; the configuration identity encoding
 and complete replay layout are unchanged. Earlier JSON-only identities will
-mismatch the expanded identity and refuse admission/verification. The existing
-content-mismatch diagnostics apply; lockstep and replay explicitly identify
-`preset/species` content. Binding species introduces no additional identity field
-or wire version.
-The older numeric replay `preset_hash` remains name
-provenance only; admission and verification require `preset_content_hash` as well.
+mismatch the expanded identity and refuse admission/verification.
+
+Lockstep, replication and replay compare the full `preset_content_hash` captured
+by the session. The numeric replay `preset_hash` identifies the preset name only.
+If the configuration matches but neither supported preset resolution matches the
+recorded content, replay refuses before creating the world with
+`ConfigurationRefusal::SimulationContentIdentityMismatch` and logs
+`simulation content identity mismatch`. The boot check also requires the
+recorded identity so a dependency edit after preflight cannot enter playback.
 
 The GNS and Steam transports are optional and disabled by default. Both use the
 unconditionally compiled `Luminumbra::Net` replication admission gate from issue #278.
@@ -335,7 +435,7 @@ connection establishment; the joiner starts when its Hello is successfully enque
 Expiry is at elapsed tick `>= 150`. Each admission pump drains at most 32 frames, so
 continuous traffic cannot postpone deadline checks. The connection-establishment limit
 remains separately 30 seconds. Runtime and soak TCP slots use their separate
-10-second `RuntimeTcpClientSlot::kHelloTimeout` steady-clock deadline. This
+10-second `RuntimeTcpHost::kHelloTimeout` steady-clock deadline. This
 optional-transport gate does not alter TCP admission or add a TCP acknowledgement.
 
 Hello and user commands share tag `0x01`. Admission validates the complete outer frame
@@ -359,9 +459,10 @@ with no extension path. `ReplicationClient::SendUsercmd` sends those bytes uncha
 uses these same endpoints. TCP lockstep instead encodes `InputMsg` through
 `EncodeInput`/`DecodeInput` with a separately length-prefixed opaque blob. Desync dumps
 write those merged blobs through `ReplayWriter::RecordInput`; replay streams use
-`RecordInput`/`ReadReplay`, never `DecodeUsercmd`. Headless recordings use empty input
-blobs. Replay regression fixtures generate empty or arbitrary opaque blobs with those
-replay APIs; smoke artifact fixtures contain options and result/hash metadata, not encoded
+`RecordInput`/`ReadReplay`, never `DecodeUsercmd`. Ordinary headless recordings use
+empty input blobs. The body fixture encodes each confirmed set with `EncodeBodyTick`.
+Legacy replay regression fixtures generate empty or arbitrary opaque blobs with those
+replay APIs. Smoke artifact fixtures contain options and result/hash metadata, not encoded
 replication commands. No checked-in binary replay/command stream or alternate command
 encoder was found. Thus no existing valid command stream requires trailing bytes; opaque
 lockstep/replay blobs keep their existing independent length contracts.
@@ -384,9 +485,9 @@ are refused before playback when the runtime resolves species records, just like
 the earlier expansion from JSON-only to biome/structure dependencies. This is
 symmetric: older engines also refuse the expanded hash. Versions 1/2 remain
 unsupported. A dependency-free installation with no species directory has no
-additional records and retains its former identity. Existing v0.3.0-format saves
-adopt the loading installation's species definitions, as they already adopt
-current biome/structure dependencies; they do not store this session content hash.
+additional records and retains its former identity. Unbound v0.3.0-format saves
+adopt the loading installation's species definitions after roster validation.
+Bound saves retain the separate creature identity in the regional ledger.
 The optional historical `presetIdentity` metadata check remains a distinct frozen
 preset JSON check and is unchanged. No save migration or container-version change
 is introduced; pre-v0.3.0 format refusals remain unchanged.
@@ -438,15 +539,46 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 14 retains the current configuration identity encoding and
+Authority rules revision 24 retains the current configuration identity encoding and
 its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional
 projection. Zero retains the existing bytes. Frozen region digests and per-chunk
 content projections do not acquire another cursor envelope. Both load entries
 restore the saved cursor before subsequent captures or water updates.
+Missing cursor metadata in legacy saves still means zero. An absent or replaced
+live scheduler refuses capture, save and state adoption.
+
+Callers supply ordered region keys and digests. Capture alone constructs
+`authoritative_chunks:v2:` using the same raw cursor as the streamed and named
+water hashes, before any reduction by the number of awake chunks. An empty
+regional list still carries the cursor. A cursor-only mismatch between valid
+water fields reports `water/cursor`. Unknown shapes report `water`.
+
+### Persisted scheduler audit
+
+- The active-region ecology projection includes the world clock, regional ledger,
+  field pages and pending ground notifications. The ledger binds cadence, holds,
+  completed work, energy ages, water debt and each region's separate water cursor.
+  Its empty, initial-allocator projection omits the local anchor until a record
+  exists or the allocator advances. That anchor can affect the next proximity pass.
+- Scheduled weather hashes the schedule, tick and horizontal anchor. Legacy
+  weather hashes its tick, storms and lightning schedule. The water resize
+  cursor is transient and deterministic authority starts resize work at zero.
+- Opt-in owner continuation persists `stream_tick` for moving anchors. The heavy
+  continuation comparison checks this field separately. Ordinary world and
+  checkpoint hashes have no independent contribution from that counter.
+  Revision 24 keeps both the owner comparison and empty-ledger conventions intact.
+- The [isolated biped save](@ref player-controller-save) calls
+  `ComputeBodyIdentity` with the effective simulation values. The encoder
+  appends the domain `body-controller:`, precision-tagged controller version,
+  policy epoch and the SHA-256 hex digests for profile, rig, items and
+  modules in that order. The module digest includes the motion parameters,
+  standing shapes and sorted frozen collision and traversal inputs of the
+  isolated host. Production identity omits this suffix. Regional
+  revision 24 and nonregional revision 20 cover both controllers.
 
 A mismatched Hello is terminal before simulation, input admission, checkpoint
 comparison or replay publication. Pending connected handshakes and transient send
 refusals remain retryable without duplicate Hello transmission. This changes no
-Hello, checkpoint, replay, configuration or save layout.
+Hello, checkpoint, replay or configuration layout.

@@ -4,6 +4,8 @@ name: Performance observations
 run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main, devel]
@@ -39,8 +41,21 @@ concurrency:
   # can resolve them.
   # Main pushes and manual runs (including qualification captures) have isolated
   # groups and never cancel. PR ref grouping/cancellation stays unchanged.
-  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}', github.workflow, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/devel' && format('{0}-{1}-push', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ github.event_name != 'push' && github.event_name != 'workflow_dispatch' }}
+  # Queue revisions must finish independently even if GitHub reuses the ref.
+  group: >-
+    ${{ github.event_name == 'merge_group' &&
+    format('{0}-queue-{1}', github.workflow, github.sha) ||
+    github.event_name == 'workflow_dispatch' &&
+    format('{0}-manual-{1}', github.workflow, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+    format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/devel' &&
+    format('{0}-{1}-push', github.workflow, github.ref) ||
+    format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: >-
+    ${{ github.event_name != 'merge_group' &&
+    github.event_name != 'push' &&
+    github.event_name != 'workflow_dispatch' }}
 
 env:
   QUALIFICATION_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -48,6 +63,7 @@ env:
   QUALIFICATION_EXPECTED_SHA: ${{ inputs.expected_sha }}
   CCACHE_COMPILERCHECK: content
   CCACHE_MAXSIZE: 250M
+  CCACHE_SLOPPINESS: pch_defines,time_macros
 
 jobs:
   # Keep required job names and PR triggers unconditional. Heavy jobs need only
@@ -68,15 +84,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Classify merge-base diff (all lanes for non-PR events)
+      - name: Classify PR or merge group diff
         id: paths
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Use already-fetched base history; never execute the PR's classifier.
           # The explicit guard also handles bases predating the fail-open rules.
@@ -84,7 +100,8 @@ jobs:
             echo 'Classification uncertain or CI inputs changed; running all lanes'
             printf 'needs_cpp=true\nneeds_python=true\nneeds_heavy=true\nheavy_reason=classification_uncertain\n' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_lanes
@@ -118,16 +135,17 @@ jobs:
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Load policy from the base; old or invalid policy keeps measurements on.
           all_perf() {
             echo 'needs_server_perf=true' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_perf
@@ -161,11 +179,17 @@ jobs:
         os: [ubuntu-24.04, windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'ubuntu-24.04' && 'python3 -I -B tools/ci/image/runner.py --pipefail run {0}' || 'bash' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test performance result contract
+      - name: Select pinned Linux toolchain
+        if: runner.os == 'Linux'
         shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Test performance result contract
         run: |
           python tools/perf/test_perf.py
           python tools/perf/test_fixture_hash.py
@@ -198,6 +222,9 @@ jobs:
     if: ${{ !cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -211,15 +238,15 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install measurement dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         timeout-minutes: 25
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
-            xauth xorg-dev xvfb
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
       - name: Restore compiler cache
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -229,10 +256,14 @@ jobs:
           restore-keys: |
             perf-linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             perf-linux-x64-gcc-ccache-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Prepare fresh RmlUi build root
         run: python3 -I -B tools/ci/rmlui_source.py init --root build/perf
       - name: Configure
-        run: cmake --preset perf "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: cmake --preset perf "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake
       - name: Build measurement target
         run: cmake --build --preset perf --target worldgen_preview_test luminumbra_client_app --parallel 4
       - name: Test native render runner
@@ -300,6 +331,9 @@ jobs:
       github.event.before != '0000000000000000000000000000000000000000'))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: python3 -I -B ci-tools/tools/ci/image/runner.py run {0}
     steps:
       - name: Check out candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -320,6 +354,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TIP_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
         run: |
           set -euo pipefail
           sha="$TIP_SHA"
@@ -338,14 +373,26 @@ jobs:
         with:
           ref: ${{ steps.comparison-base.outputs.sha }}
           path: base
+      # The dependency helper and package lists are CI infrastructure, so they
+      # come from the revision this workflow runs at. A candidate branch older than the
+      # helper must still install the same packages as its base.
+      - name: Check out dependency helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: ci-tools
+          sparse-checkout: tools/ci/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B ci-tools/tools/ci/image/runner.py select
       - name: Install build dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         timeout-minutes: 25
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols xorg-dev
+        uses: ./ci-tools/tools/ci/packages
+        with:
+          list: apt/server.txt
       - name: Restore compiler cache
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -357,12 +404,20 @@ jobs:
         run: |
           python3 head/tools/perf/prepare_server_comparison.py --base base --head head \
             --receipt build/server-comparison-fixture.json
+      - name: Stage pinned base dependencies
+        uses: ./ci-tools/tools/ci/sources
+        with:
+          checkout: base/
+      - name: Stage pinned head dependencies
+        uses: ./ci-tools/tools/ci/sources
+        with:
+          checkout: head/
       - name: Configure identical builds
         run: |
           if [[ -f base/tools/ci/rmlui_source.py ]]; then
             python3 -I -B base/tools/ci/rmlui_source.py init --root build/base
           fi
-          cmake -S base -B build/base "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
+          cmake -S base -B build/base "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -C base/scratch/offline-init.cmake \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -374,7 +429,7 @@ jobs:
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/head/cmake/performance_manifest.cmake"
           python3 -I -B head/tools/ci/rmlui_source.py init --root build/head
-          cmake -S head -B build/head "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
+          cmake -S head -B build/head "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -C head/scratch/offline-init.cmake \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -717,22 +772,26 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out exact dispatched candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Verify manual qualification identity and dependencies
         id: identity
         run: python3 tools/ci/qualification_capture.py preflight --lane server-capture --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install candidate build dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
         timeout-minutes: 25
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols xorg-dev
+        uses: ./tools/ci/packages
+        with:
+          list: apt/server.txt
       - name: Disable compiler cache for qualification captures
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -744,11 +803,15 @@ jobs:
           path: ~/.cache/ccache
           key: qualification-server-linux-x64-gcc-${{ github.sha }}
           restore-keys: qualification-server-linux-x64-gcc-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Configure candidate
         id: configure
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/qualification-build
-          cmake -S . -B build/qualification-build "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
+          cmake -S . -B build/qualification-build "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -C scratch/offline-init.cmake \
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \

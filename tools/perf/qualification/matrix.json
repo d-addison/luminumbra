@@ -3,6 +3,11 @@
  "qualified_renderer": "NVIDIA GeForce RTX 5070 Ti",
  "floor_ms": 16.67,
  "target_ms": 8.33,
+ "preset_scenarios": {
+  "high":  {"preset_revision": 5, "target_fps": 120},
+  "ultra": {"preset_revision": 5, "target_fps": 120},
+  "low":   {"preset_revision": 5, "target_fps": 60}
+ },
  "profiles": [
   {"id": "quality", "resolution_scale": 1.0},
   {"id": "performance", "resolution_scale": 0.67}
@@ -30,11 +35,15 @@
    "pose_provenance": "unrecorded: operator records position/yaw/pitch on the qualification machine"},
   {"id": "surface-flight", "kind": "traversal",
    "script": "tools/perf/fixtures/surface-flight.traversal",
-   "script_sha256": "99d5ec201f0ac19118b05d6b5cebef9c7db9943aeaa3ca299339b85131393868",
+   "script_sha256": "a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6",
    "blocked_by": null},
-  {"id": "cave-walk", "kind": "traversal", "script": null, "script_sha256": null,
-   "blocked_by": "traversal v2 events (fw #132); spec only"},
-  {"id": "edited-world-tour", "kind": "traversal", "script": null, "script_sha256": null,
-   "blocked_by": "edited-world authority (fw #132); spec only"}
+  {"id": "cave-walk", "kind": "traversal",
+   "script": "tools/perf/fixtures/cave.traversal",
+   "script_sha256": "199ca744ae7fa53ed775120afeb956acbc7790e9f3c8f9e2882bb4ec9e86938c",
+   "blocked_by": null},
+  {"id": "edited-world-tour", "kind": "traversal",
+   "script": "tools/perf/fixtures/far-edited.traversal",
+   "script_sha256": "b03f7c9ea144f7cc5d3e1ed29aae2b05f2e516486072364c61c0b2ee5c0e0151",
+   "blocked_by": null}
  ]
 }

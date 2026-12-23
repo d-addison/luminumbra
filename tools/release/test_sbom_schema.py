@@ -2,6 +2,7 @@
 """Explicit release-only schema tests; requires requirements-sbom.txt."""
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
@@ -12,7 +13,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from generate_sbom import document_namespace
+from generate_sbom import canonical_text, document_namespace, make_document
 from test_sbom import SCRIPT, fixture_document, write_archive
 from validate_sbom import validate_schema, validate_semantics
 
@@ -58,6 +59,139 @@ class ValidatorCliTests(unittest.TestCase):
                               env={**os.environ, "SOURCE_DATE_EPOCH": "1788784496"})
 
     IDENTITY = ("--package-name", "luminumbra-source", "--package-version", "1.2.3")
+
+    def test_binary_generator_and_validator_cli_bind_the_released_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            stage, package, sbom = base / "stage", base / "released package.zip", base / "binary.spdx.json"
+            stage.mkdir()
+            (stage / "app").write_bytes(b"staged executable")
+            package.write_bytes(b"archive bytes" * 200000)
+            for platform in ("linux", "windows"):
+                name = f"luminumbra-{platform}"
+                identity = ("--package-name", name, "--package-version", "1.2.3-rc.1")
+                made = self.run_tool(SCRIPT, "--root", stage, "--package-file", package,
+                                     "--name", name, "--version", "1.2.3-rc.1", "--output", sbom)
+                self.assertEqual(made.returncode, 0, made.stderr)
+                raw = sbom.read_bytes()
+                original = json.loads(raw)
+                validate_schema(original)
+                validate_semantics(original)
+                self.assertEqual(original["packages"][0]["packageFileName"], package.name)
+                self.assertEqual(original["packages"][0]["checksums"], [{
+                    "algorithm": "SHA256", "checksumValue": hashlib.sha256(package.read_bytes()).hexdigest()}])
+                command = (sbom, "--package", package, *identity)
+                script = SCRIPT.with_name("validate_sbom.py")
+                passed = self.run_tool(script, *command)
+                self.assertEqual(passed.returncode, 0, passed.stderr)
+                self.assertIn("SBOM validation: PASS", passed.stdout)
+                defects = ("name", "version", "document name", "checksum", "missing checksum", "extra checksum",
+                           "wrong algorithm", "filename", "missing filename", "empty inventory", "schema",
+                           "namespace", "noncanonical", "duplicate key", "invalid bytes")
+                for defect in defects:
+                    with self.subTest(platform=platform, defect=defect):
+                        document = copy.deepcopy(original)
+                        item = document["packages"][0]
+                        message = "SBOM validation: FAIL"
+                        if defect == "name":
+                            item["name"] = "foreign"
+                            document["name"] = "foreign-1.2.3-rc.1"
+                            message = "package name mismatch"
+                        elif defect == "version":
+                            item["versionInfo"] = "9.9.9"
+                            document["name"] = f"{name}-9.9.9"
+                            message = "package version mismatch"
+                        elif defect == "document name":
+                            document["name"] = "foreign"
+                        elif defect == "checksum":
+                            item["checksums"][0]["checksumValue"] = "0" * 64
+                            message = "package checksum mismatch"
+                        elif defect == "missing checksum":
+                            del item["checksums"]
+                            message = "package checksum mismatch"
+                        elif defect == "extra checksum":
+                            item["checksums"] *= 2
+                            message = "package checksum mismatch"
+                        elif defect == "wrong algorithm":
+                            item["checksums"] = [{"algorithm": "SHA1", "checksumValue": "0" * 40}]
+                            message = "package checksum mismatch"
+                        elif defect == "filename":
+                            item["packageFileName"] = "foreign.zip"
+                            message = "packageFileName mismatch"
+                        elif defect == "missing filename":
+                            del item["packageFileName"]
+                            message = "packageFileName mismatch"
+                        elif defect == "empty inventory":
+                            document = make_document({}, name, "1.2.3-rc.1", "2026-09-07T12:34:56Z", "Test.",
+                                                     package_file_name=package.name,
+                                                     package_checksum=hashlib.sha256(package.read_bytes()).hexdigest())
+                            message = "non-empty file inventory"
+                        elif defect == "schema":
+                            del document["creationInfo"]
+                            message = "SPDX schema"
+                        elif defect == "namespace":
+                            document["documentNamespace"] = "https://example.org/foreign"
+                            message = "namespace"
+                        if defect != "namespace":
+                            document["documentNamespace"] = document_namespace(document)
+                        mutated = canonical_text(document).encode()
+                        if defect == "noncanonical":
+                            mutated = raw.replace(b"\n", b"\r\n")
+                            message = "not canonical"
+                        elif defect == "duplicate key":
+                            mutated = raw.replace(b'{\n', b'{\n  "name": "duplicate",\n', 1)
+                            message = "duplicate JSON key"
+                        elif defect == "invalid bytes":
+                            mutated = b"\xff arbitrary bytes"
+                        sbom.write_bytes(mutated)
+                        failed = self.run_tool(script, *command)
+                        self.assertEqual(failed.returncode, 1, failed.stderr)
+                        self.assertIn(message, failed.stderr)
+                sbom.write_bytes(raw)
+                package.unlink()
+                failed = self.run_tool(script, *command)
+                self.assertEqual(failed.returncode, 1, failed.stderr)
+                self.assertIn("SBOM validation: FAIL", failed.stderr)
+                package.write_bytes(b"archive bytes" * 200000)
+
+    def test_binary_validator_flag_combinations_are_argparse_errors(self):
+        script = SCRIPT.with_name("validate_sbom.py")
+        for identity, missing in (((), "--package-name, --package-version"),
+                                  (("--package-name", "binary"), "--package-version"),
+                                  (("--package-version", "1.2.3"), "--package-name")):
+            with self.subTest(identity=identity):
+                failed = self.run_tool(script, "binary.spdx.json", "--package", "package.zip", *identity)
+                self.assertEqual(failed.returncode, 2)
+                self.assertIn(f"the following arguments are required: {missing}", failed.stderr)
+        for extra in (("--archive", "source.tar"), ("--source-date-epoch", "0"),
+                      ("--archive", "source.tar", "--source-date-epoch", "0")):
+            with self.subTest(extra=extra):
+                failed = self.run_tool(script, "binary.spdx.json", "--package", "package.zip",
+                                       *self.IDENTITY, *extra)
+                self.assertEqual(failed.returncode, 2)
+                self.assertIn("mutually exclusive", failed.stderr)
+        for extra, missing in (((), "--archive, --source-date-epoch"),
+                               (("--archive", "source.tar"), "--source-date-epoch"),
+                               (("--source-date-epoch", "0"), "--archive")):
+            with self.subTest(extra=extra):
+                failed = self.run_tool(script, "source.spdx.json", *self.IDENTITY, *extra)
+                self.assertEqual(failed.returncode, 2)
+                self.assertIn(f"the following arguments are required: {missing}", failed.stderr)
+
+    def test_source_validator_refuses_added_package_checksum(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive, sbom = Path(temp) / "source.tar.gz", Path(temp) / "source.spdx.json"
+            write_archive(archive, [("pkg/app", b"source bytes")])
+            made = self.run_tool(SCRIPT, "--archive", archive, "--package-file", archive,
+                                 "--name", "luminumbra-source", "--version", "1.2.3", "--output", sbom)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            document = json.loads(sbom.read_bytes())
+            validate_schema(document)
+            validate_semantics(document)
+            failed = self.run_tool(SCRIPT.with_name("validate_sbom.py"), sbom, "--archive", archive,
+                                   "--source-date-epoch", "1788784496", *self.IDENTITY)
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            self.assertIn("not the reproducible regeneration", failed.stderr)
 
     def test_validator_cli_accepts_exact_archive_and_rejects_drift(self):
         validator_script = SCRIPT.with_name("validate_sbom.py")

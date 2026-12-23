@@ -756,10 +756,15 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             self.assertIn('capture_content_paths().read_file(', body)
             self.assertNotIn('capture_content_paths().allows(', body)
         self.assertIn('stbi_load_from_memory(', image)
-        self.assertIn('SOIL_load_OGL_texture_from_memory(', rml)
+        ui = ROOT / 'src/luminumbra_client/ui'
+        renderer = (ui / 'gl3/RmlUi_Renderer_GL3.cpp').read_text(encoding='utf-8')
+        tga = (ui / 'TgaTexture.h').read_text(encoding='utf-8')
+        self.assertIn('UiTexture::LoadTga(*Rml::GetFileInterface(), source)', renderer)
+        self.assertIn('files.Read(bytes.data() + header.size(), remaining, handle)', tga)
+        self.assertIn('return DecodeTga(bytes);', tga)
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', rml)
         self.assertIn('capture_config.pResourceManagerVFS = &m_captureVfs;', audio)
-        self.assertIn('initialize_engine(capture ? &capture_config : nullptr, m_engine.get())', audio)
+        self.assertIn('initialize_engine(&capture_config, m_engine.get())', audio)
         self.assertIn('m_captureVfs = CaptureAudioCallbacks();', audio)
         callbacks = audio.split('ma_vfs_callbacks CaptureAudioCallbacks()', 1)[1].split(
             'ma_result InitSoundFromFile(', 1)[0]
@@ -885,7 +890,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "asset_processor"),
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "animation_readback"),
             ("test/CMakeLists.txt", "game_assets_test"),
-            ("test/CMakeLists.txt", "morph_asset_test"),
+            ("test/CMakeLists.txt", "asset_import_test_support"),
             ("tools/prefab_runtime/CMakeLists.txt", "luminumbra_prefab_runtime"),
             ("tools/static_preview/CMakeLists.txt", "luminumbra_render_static"),
             ("src/luminumbra_common/CMakeLists.txt", "luminumbra_common"),
@@ -900,7 +905,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "asset_processor"),
             ("tools/blender/authoring/probes/tool_build/CMakeLists.txt", "animation_readback"),
             ("test/CMakeLists.txt", "game_assets_test"),
-            ("test/CMakeLists.txt", "morph_asset_test"),
+            ("test/CMakeLists.txt", "asset_import_test_support"),
             ("tools/prefab_runtime/CMakeLists.txt", "luminumbra_prefab_runtime"),
         ):
             with self.subTest(target=name, cmake=cmake):

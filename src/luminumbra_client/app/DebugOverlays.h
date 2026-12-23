@@ -9,13 +9,14 @@
 #include "core/GameState.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "debug/DeveloperConsole.h"
+#include "player/PlayerCommands.h"
 
 struct GLFWwindow;
 
 namespace Luminumbra::Client {
 class IAudioManager;
 class PlayerController;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
 class Camera;
@@ -30,9 +31,29 @@ class SystemConfig;
 
 namespace Luminumbra::Client::App {
 
+// Borrowed for one overlay call. The pointer conversion keeps the legacy
+// caller building until main owns the local host.
+class PlayerOverlayInput {
+public:
+    PlayerOverlayInput(PlayerController* legacy)
+        : m_legacy(legacy) {}
+    PlayerOverlayInput(PlayerCommands& commands)
+        : m_commands(&commands) {}
+    [[nodiscard]] const PlayerOverlayInput* get() const {
+        return m_commands || m_legacy ? this : nullptr;
+    }
+    [[nodiscard]] bool photo_mode_active() const;
+    [[nodiscard]] PlayerHudCommands TakeHud() const;
+    [[nodiscard]] PhotoEnvironmentCommands TakeEnvironment() const;
+
+private:
+    PlayerController* m_legacy = nullptr;
+    PlayerCommands* m_commands = nullptr;
+};
+
 // Consume environment input after live defaults, before scenario pins and rendering.
 void UpdatePhotoEnvironment(ClientAppContext& app,
-                            Luminumbra::Client::PlayerController* playerController,
+                            PlayerOverlayInput input,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             bool capture_pinned);
 
@@ -43,9 +64,9 @@ void UpdatePhotoModeAndHud(ClientAppContext& app,
                            GameState currentState,
                            GLFWwindow* window,
                            const std::string& root_path_str,
-                           Luminumbra::Client::PlayerController* playerController,
+                           PlayerOverlayInput input,
                            Luminumbra::Rendering::Camera* camera,
-                           Luminumbra::Client::Rml_UIManager* uiManager,
+                           Luminumbra::Client::RmlUiManager* uiManager,
                            Luminumbra::Client::IAudioManager* audioManager,
                            Luminumbra::world::GameSession* gameSession,
                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
@@ -65,7 +86,7 @@ void DrawCreatureNameplates(ClientAppContext& app,
 // Registered widget contents; visibility/window ownership belongs to the registry.
 void DrawFarmDiagnosticsContents(ClientAppContext& app);
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                             Luminumbra::Client::Rml_UIManager* uiManager);
+                             Luminumbra::Client::RmlUiManager* uiManager);
 
 // --debug-glass-pane: stage the three stained-glass panes near spawn once.
 void SpawnDebugGlassPanes(ClientAppContext& app,

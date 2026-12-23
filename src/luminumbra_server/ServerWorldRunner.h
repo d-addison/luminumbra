@@ -12,6 +12,7 @@
 // identical scheduling sequence and converge to the same world_hash. The
 // HeadlessServerTick gate asserts that equality.
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -23,8 +24,10 @@
 #include <vector>
 
 #include "RegionalCadenceWorkload.h"
+#include "TerrainEditRoster.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
@@ -67,6 +70,35 @@ public:
 
 private:
     std::filesystem::path m_save_dir;
+};
+
+// The server grants control. Neither a packet's player_id nor an avatar pool
+// index identifies a body. The player id only names its legacy projection.
+struct ServerAvatarOwner {
+    std::uint32_t player_id;
+    std::uint32_t client_id;
+    luminumbra::body::BodyKey key;
+};
+
+// Explicit transient hosts only. The CLI keeps the v1 path until cutover.
+struct ServerBodyPlan {
+    luminumbra::body::ContinuationPlan spawn;
+    std::vector<ServerAvatarOwner> owners;
+};
+
+// Shared by the synthetic joiners. A body setup supplies the sealed command
+// address and the first due tick, including after a late join.
+class ServerMovementSender {
+public:
+    bool Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move);
+
+    [[nodiscard]] std::optional<float> ControlledX(const Net::ReplicationClient& client) const;
+
+private:
+    Net::BodyIdTable::Ident m_control;
+    std::optional<luminumbra::body::BodyIntentV1> m_first;
+    std::uint64_t m_start = 0;
+    std::uint64_t m_sent = 0;
 };
 
 struct ServerWorldRunnerConfig {
@@ -158,21 +190,65 @@ struct ServerWorldRunnerConfig {
     bool water_smoke = false;
     // Workload input only; dormant unless the session host authority profile is enabled.
     bool simulation_smoke = false;
+    // Heavy exercises regional persistence with a live spawn anchor when there are no
+    // avatars. Its creature roster needs durable identities even on the first tick.
+    bool heavy_snapshot = false;
     RegionalCadenceSelection regional_cadence_workload{}; // Explicit distributed smoke inputs.
     bool regional_diagnostics = false; // Independent observation toggle for parity checks.
+    bool sim_residency = false;        // Only scan payloads for explicit residency profiles.
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // Applied via GameSession::SetRegionSchedulerConfig right after the root path is set, so it
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
+    std::optional<ServerBodyPlan> body_plan;
+};
+
+// Exclusive host-thread totals. Simulation and streaming contain narrower
+// intervals. Subtract these at the point of observation, once per tick.
+struct ServerTickTiming {
+    std::uint64_t ticks = 0;
+    double physics_ms = 0.0;
+    double simulation_ms = 0.0;
+    double body_step_ms = 0.0;
+    double terrain_ms = 0.0;
+    double water_ms = 0.0;
+    double activation_ms = 0.0;
+    double replication_ms = 0.0;
+    double autosave_ms = 0.0;
+    // Smoke captures one combined checkpoint after the timed loop.
+    double replay_checkpoint_ms = 0.0;
+
+    void AddSimulation(double elapsed_ms, const world::SimulationTickTiming& nested) {
+        physics_ms += nested.physics_ms;
+        body_step_ms += nested.body_step_ms;
+        water_ms += nested.water_ms;
+        simulation_ms +=
+            std::max(0.0, elapsed_ms - nested.physics_ms - nested.body_step_ms - nested.water_ms);
+    }
+
+    void AddStreaming(double update_ms, double water_update_ms, double wait_ms, double sync_ms) {
+        const double water = std::clamp(water_update_ms, 0.0, update_ms);
+        terrain_ms += update_ms - water;
+        water_ms += water + sync_ms;
+        activation_ms += wait_ms;
+    }
+
+    [[nodiscard]] double OtherMs(double wall_ms) const {
+        return std::max(0.0,
+                        wall_ms - physics_ms - simulation_ms - body_step_ms - terrain_ms -
+                            water_ms - activation_ms - replication_ms - autosave_ms);
+    }
 };
 
 struct ServerTickReport {
+    ServerTickTiming timing;
     std::optional<RegionalCadenceDiagnostics> regional_cadence;
     std::uint64_t ticks_executed = 0;
     std::uint64_t frames_executed = 0;
     bool region_fault = false;
     std::string region_fault_message;
+    // Counts completions collected in this batch, including explicit drains into it.
     std::uint64_t autosave_passes = 0;
     std::uint64_t autosave_writes = 0;
     double simulated_seconds = 0.0;
@@ -210,6 +286,14 @@ struct ServerTickReport {
         int seam_wet_pairs_max = 0; // cross-chunk continuity non-vacuity (>0 required)
     };
     WaterTelemetry water;
+};
+
+// How the shutdown save ended. WorldStateSaveReport::saved cannot say this: it is also
+// false when a never-edited world had nothing to write.
+struct ServerShutdownResult {
+    bool save_failed = false;
+    // The session's first fault, including one raised after the last tick report.
+    std::optional<std::string> fault_message;
 };
 
 class ServerWorldRunner {
@@ -265,7 +349,13 @@ public:
     // Runs exactly tick_count fixed 30 Hz simulation ticks (one per frame:
     // physics -> TickSimulation -> spawn-anchor streaming update -> streaming
     // quiesce). Returns the per-run report. Requires Boot to have succeeded.
-    ServerTickReport RunFixedTicks(std::uint64_t tick_count);
+    // A route station replaces the zero-avatar streaming anchor for this batch
+    // only. It never publishes a new simulation owner.
+    ServerTickReport RunFixedTicks(std::uint64_t tick_count,
+                                   std::optional<Vec3> station = std::nullopt);
+
+    // Fresh heavy workload only. Capture each edit at the same counted boundary.
+    [[nodiscard]] TerrainEditRoster ApplyTerrainEdits(MaterialType material = MaterialType::Stone);
 
     // Deterministic hash over the in-memory streamed-chunk snapshot and water cursor
     // (WorldSaveService::world_hash; format-independent persistence hash).
@@ -287,7 +377,8 @@ public:
     // minimal. out_world_hash and out_sub are filled together and are exactly the
     // values the separate calls would produce.
     void ComputeWorldHashAndSubHashes(std::string& out_world_hash,
-                                      Persistence::WorldStreamingStateSubHashes& out_sub);
+                                      Persistence::WorldStreamingStateSubHashes& out_sub,
+                                      ServerTickTiming* timing = nullptr);
 
     //  heavy oracle support: persists the COMPLETE in-memory streamed-
     // chunk snapshot via WorldSaveService::save_world, regardless of the voxel
@@ -297,6 +388,9 @@ public:
     // or zero if any required writer fails. Preset/identity refusal preserves disk bytes
     // and pending state; dirty chunks are acknowledged only after metadata, plants and energy.
     std::size_t SaveFullSnapshot();
+
+    // Owner boundary for callers that need a durable checkpoint or final counters.
+    void DrainAutosave(ServerTickReport& report);
 
     std::size_t StreamedChunkCount();
     std::size_t LoadedChunkCount() const;
@@ -377,6 +471,22 @@ public:
         return m_water_hash_trace;
     }
 
+    Net::ReplicationServer& Replication() {
+        return m_replication;
+    }
+    const Net::BodyWireIdentity* BodyIdentity() const {
+        return m_booted && m_config.body_plan ? &m_bodyIdentity : nullptr;
+    }
+    // Attach only after admission. The transport outlives the registered link.
+    bool AttachClient(std::uint32_t client_id, Net::ILockstepTransport* transport);
+    bool SetAvatarMove(std::uint32_t client_id);
+    void StopAvatarMove(std::uint32_t client_id);
+    bool AttachNpc(entt::entity entity, luminumbra::body::BodyKey key);
+    bool SetNpcMove(entt::entity entity, std::size_t legacy_slot, glm::vec2 wish);
+    // Exactly one projection of a published tick. Non-body registry entities
+    // such as arrows retain membership alongside the typed owners.
+    bool BroadcastBodies();
+
     //  apply a player's network movement input (normalized world XZ in
     // [-1,1]) to its avatar's physics for the next tick. player_id == avatar index.
     // The caller decodes this from the replicated usercmd; persists until changed.
@@ -384,10 +494,20 @@ public:
 
     // Saves world state through WorldSaveService (incremental contract: a
     // never-edited world writes nothing) and tears the session down.
-    // Called by the destructor when not invoked explicitly.
-    void Shutdown(world::WorldStateSaveReport* shutdown_save_report = nullptr);
+    // Called by the destructor when not invoked explicitly. Later calls do nothing
+    // and return the first call's result.
+    ServerShutdownResult Shutdown(world::WorldStateSaveReport* shutdown_save_report = nullptr);
 
 private:
+    void CollectAutosave(ServerTickReport& report, bool wait);
+    void ServiceAutosave(ServerTickReport& report, std::uint64_t tick);
+    bool PrepareBodyPlan();
+    bool SpawnBody(const World::PlayerAvatar& avatar);
+    const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
+    bool CommitBodies(std::uint64_t tick, ServerTickTiming& timing);
+    Net::ReplicationServer m_replication;
+    Net::BodyWireIdentity m_bodyIdentity;
+    std::uint64_t m_snapshotTick = 0;
     std::string m_bootError;
     ServerWorldRunnerConfig m_config;
     std::optional<RegionalCadenceWorkload> m_regionalWorkload;
@@ -397,7 +517,7 @@ private:
     std::size_t m_ownerAnchorVisits = 0;
     Vec3 m_ownerOrigin{};
     Vec3 m_ownerAnchor{};
-    std::vector<Vec3> m_ownerStreamingAnchors;
+    std::vector<Vec3> m_streamingAnchors;
     Luminumbra::JobSystem m_jobSystem;
     std::unique_ptr<world::GameSession> m_session;
     // Selected once at boot from fixed seam candidates; never follows presentation.
@@ -414,8 +534,11 @@ private:
     std::string ComputeAvailabilityDigest();
     bool m_booted = false;
     bool m_shutdown = false;
-    // Ticks until a failed scheduled autosave is retried; 0 when none is pending.
-    std::uint64_t m_autosave_retry_countdown = 0;
+    ServerShutdownResult m_shutdownResult;
+    // Measure retry distance from capture even when collection happens several ticks later.
+    std::uint64_t m_autosave_tick = 0;
+    bool m_autosave_scheduled = false;
+    bool m_autosave_retry = false;
     BootSettleStats m_boot_settle; //  settle-exit stats (see getter)
 };
 

@@ -80,7 +80,7 @@ class ShardPartitionTests(unittest.TestCase):
 
 class ShardShellTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="tidy-shard-test-")
+        self.temp = tempfile.TemporaryDirectory(prefix="tidy-shard (test)+-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "scripts").mkdir()
@@ -88,14 +88,16 @@ class ShardShellTests(unittest.TestCase):
             shutil.copyfile(REPO_ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "tools/ci").mkdir(parents=True)
         shutil.copyfile(REPO_ROOT / "tools/ci/path_safety.py", self.root / "tools/ci/path_safety.py")
+        shutil.copyfile(REPO_ROOT / "tools/ci/check_tidy_suppressions.py",
+                        self.root / "tools/ci/check_tidy_suppressions.py")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         stub = self.bin / "clang-tidy-18"
         stub.write_text(
-            f"#!{sys.executable}\nimport json, os, sys\n"
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
             "with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as log:\n"
             "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            "sys.exit(int(os.environ.get('STUB_EXIT', '0')))\n", encoding="utf-8",
+            "sys.exit(int(os.environ.get('STUB_EXIT', '0')))\n", encoding="utf-8", newline="\n",
         )
         stub.chmod(0o755)
         self.log = self.root / "calls.jsonl"
@@ -133,13 +135,16 @@ class ShardShellTests(unittest.TestCase):
             config = json.loads(next(arg.removeprefix("--config=") for arg in call if arg.startswith("--config=")))
             units = [str(Path(arg).relative_to(self.root)) for arg in call if arg.endswith(".cpp")]
             seen.extend(units)
-            for unit in units:
-                tracked = unit == self.files[0]
-                self.assertEqual(config["Checks"].endswith(
-                    ",-cppcoreguidelines-avoid-non-const-global-variables"), tracked)
+            self.assertIn("cppcoreguidelines-avoid-non-const-global-variables", config["Checks"].split(","))
+            self.assertNotIn("-cppcoreguidelines-avoid-non-const-global-variables", config["Checks"].split(","))
+            pattern = re.compile(config["HeaderFilterRegex"])
+            for subtree in ("src", "test", "include", "tools"):
+                self.assertRegex((self.root / subtree / "included.h").as_posix(), pattern)
+            for subtree in ("vendor/include", "build/_deps/lib/src", "other/test"):
+                self.assertNotRegex((self.root / subtree / "included.h").as_posix(), pattern)
         self.assertCountEqual(seen, expected)
 
-    def test_default_and_all_shards_keep_scope_and_tracked_global_configuration(self):
+    def test_default_and_all_shards_check_headers_and_globals_in_every_unit(self):
         result, calls = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("shard 1/1, 5 translation unit(s)", result.stdout)
@@ -277,18 +282,34 @@ class ShardWorkflowTests(unittest.TestCase):
         cls.workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         cls.jobs = dict(re.findall(r"(?ms)^  (tidy(?:-shard)?):\n(.*?)(?=^  [\w-]+:\n|\Z)", cls.workflow))
 
-    def test_three_standard_runners_keep_full_push_analysis_and_separate_caches(self):
+    def test_eight_standard_runners_keep_full_push_analysis_and_separate_caches(self):
         job = self.jobs["tidy-shard"]
-        self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/3\n", job)
+        self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/8\n", job)
         self.assertIn("runs-on: ubuntu-24.04\n", job)
         self.assertIn("timeout-minutes: 60\n", job)
-        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      matrix:\n        shard: \[1, 2, 3\]")
-        self.assertIn("--shard ${{ matrix.shard }}/3", job)
+        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      max-parallel: 4\n      matrix:\n        shard: \[1, 2, 3, 4, 5, 6, 7, 8\]")
+        self.assertIn("--shard ${{ matrix.shard }}/8", job)
         self.assertIn("TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}", job)
-        self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-${{ github.sha }}"), 2)
-        self.assertIn("restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-\n", job)
+        self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}"), 2)
+        self.assertIn("restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-\n", job)
         self.assertIn("if: github.event_name == 'pull_request'\n", job)
         self.assertIn("github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')", job)
+
+    def test_no_shard_exceeds_the_unit_cap_for_the_fixed_timeout(self):
+        # Three shards of about 240 units each hit the fixed 60-minute timeout
+        # (shard 2 analysed 278 of its passes in 57 minutes, then was cancelled
+        # before its cache was saved). Cap tracked first-party units per shard;
+        # when growth trips this, add a shard rather than raising the timeout.
+        cap = 180
+        job = self.jobs["tidy-shard"]
+        count = int(re.search(r"--shard \$\{\{ matrix\.shard \}\}/([0-9]+)", job).group(1))
+        listed = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-z", "src", "test", "tools"],
+                                check=True, capture_output=True).stdout.decode("utf-8").split("\0")
+        units = [path for path in listed if path.endswith(".cpp") and "/vendor" not in path]
+        self.assertGreater(len(units), 0)
+        sizes = [len(MODULE.select_shard(units, ".", (index, count))) for index in range(1, count + 1)]
+        self.assertEqual(sum(sizes), len(units))
+        self.assertLessEqual(max(sizes), cap, f"{count} tidy shards hold {sizes} units; add a shard")
 
     def test_required_name_dependency_and_draft_guards(self):
         aggregate = self.jobs["tidy"]
@@ -301,10 +322,11 @@ class ShardWorkflowTests(unittest.TestCase):
                       "(needs.tidy-shard.result != 'success' && needs.tidy-shard.result != 'skipped')) "
                       "&& (" + guard + ") }}\n", aggregate)
         self.assertIn("    needs: changes\n", self.jobs["tidy-shard"])
-        self.assertIn("    if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (" + guard + ") }}\n",
+        # Static analysis follows the native route: docs and reviewed Python skip.
+        self.assertIn("    if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (" + guard + ") }}\n",
                       self.jobs["tidy-shard"])
         self.assertIn("CI_PATHS_RESULT: ${{ needs.changes.result }}", aggregate)
-        self.assertIn("NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}", aggregate)
+        self.assertIn("NEEDS_CPP: ${{ needs.changes.outputs.needs_native }}", aggregate)
         self.assertIn("    runs-on: ubuntu-24.04\n", aggregate)
         self.assertIn("    timeout-minutes: 5\n", aggregate)
         self.assertIn("TIDY_SHARD_RESULT: ${{ needs.tidy-shard.result }}", aggregate)

@@ -43,7 +43,9 @@ jobs:
       result: ${{ steps.result.outputs.result }}
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 4G
+      # Must equal windows-build.yml: both jobs write Luminumbra/ccache-msvc, and
+      # ccache trims the shared directory to the cap of whichever job runs.
+      CCACHE_MAXSIZE: 20G
       CMAKE_C_COMPILER_LAUNCHER: ''
       CMAKE_CXX_COMPILER_LAUNCHER: ''
     steps:
@@ -79,8 +81,8 @@ jobs:
       - name: Refresh frozen preset bytes
         shell: bash
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -106,6 +108,11 @@ jobs:
           if ($env:REQUESTED_VERSION -and $env:REQUESTED_VERSION -cne $version) { throw 'VERSION mismatch' }
           "commit=$sha" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Build Windows client
         id: build
         shell: pwsh
@@ -134,7 +141,7 @@ jobs:
           }
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
             -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF -DBUILD_TESTING=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers

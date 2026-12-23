@@ -1,13 +1,14 @@
 #include "Mesh.h"
 #include "UploadBudget.h"
 #include "core/Log.h"
+#include "kit/KitTexture.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
-#include "passes/PassGlHelpers.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -18,9 +19,6 @@
 namespace Luminumbra::Rendering {
 namespace {
 
-constexpr uint32_t kLMeshMagic = static_cast<uint32_t>('L') | (static_cast<uint32_t>('M') << 8) |
-                                 (static_cast<uint32_t>('S') << 16) |
-                                 (static_cast<uint32_t>('H') << 24);
 std::atomic<std::uint64_t>& MeshFileReads() {
     static std::atomic<std::uint64_t> count{0};
     return count;
@@ -115,22 +113,57 @@ Filesystem::ContentInput OpenMeshFile(const std::string& path,
     return {};
 }
 
-} // namespace
+bool ReadMaps(std::istream& file, std::filesystem::path path, MeshMaps& maps) {
+    Authoring::LMeshMaps record;
+    if (!file.read(reinterpret_cast<char*>(&record), sizeof(record)) || !record.valid())
+        return false;
+    if (record.generated_level) {
+        const auto suffix = ".lod" + std::to_string(record.generated_level);
+        if (path.extension() != ".lmesh" || path.stem().extension() != suffix)
+            return false;
+        path.replace_filename(path.stem().stem().string() + ".lmesh");
+    }
+    StaticMaterial material;
+    material.identity = path.string();
+    const auto open = [](const std::filesystem::path& sidecar) -> std::unique_ptr<std::istream> {
+        return std::make_unique<Filesystem::ContentInput>(sidecar, std::ios::binary);
+    };
+    try {
+        Kit::LoadTextures(material, path, record.material, {}, open, true);
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_ERROR("Failed to load kit maps for {}: {}", path.string(), error.what());
+        return false;
+    }
+    maps.base = material.textures[static_cast<std::size_t>(StaticTextureRole::BaseColor)];
+    maps.emission = material.textures[static_cast<std::size_t>(StaticTextureRole::Emissive)];
+    const auto roles = (maps.base.texture ? Authoring::LMeshMaps::kBase : 0u) |
+                       (maps.emission.texture ? Authoring::LMeshMaps::kEmissive : 0u);
+    return roles == record.roles && (!maps.base.texture || !maps.emission.texture ||
+                                     maps.base.source_uv_set == maps.emission.source_uv_set);
+}
 
-struct LMeshHeader {
-    uint32_t magic;
-    uint32_t vertexCount;
-    uint32_t indexCount;
-    float boundingSphere[4];
-};
+} // namespace
 
 std::uint64_t MeshLoader::file_read_count() {
     return MeshFileReads().load(std::memory_order_relaxed);
 }
 
 std::size_t MeshPayload::upload_bytes() const {
-    return vertices.size() * sizeof(Vertex) + skinnedVertices.size() * sizeof(SkinnedVertex) +
-           indices.size() * sizeof(uint32_t);
+    size_t bytes = vertices.size() * sizeof(Vertex) +
+                   skinnedVertices.size() * sizeof(SkinnedVertex) +
+                   morphDeltas.size() * sizeof(luminumbra::animation::MorphDelta) +
+                   wind.size() * sizeof(Authoring::WindWeights) + indices.size() * sizeof(uint32_t);
+    for (const auto* binding : {&maps.base, &maps.emission}) {
+        if (binding->texture)
+            for (const auto& mip : binding->texture->mips)
+                bytes += mip.rgba8.size();
+    }
+    for (const auto& lod : skinLods) {
+        bytes += lod.skinnedVertices.size() * sizeof(SkinnedVertex) +
+                 lod.morphDeltas.size() * sizeof(luminumbra::animation::MorphDelta) +
+                 lod.indices.size() * sizeof(uint32_t);
+    }
+    return bytes;
 }
 
 std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool optional) {
@@ -146,13 +179,16 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         return nullptr;
     }
 
+    using Authoring::LMeshHeader;
     LMeshHeader header;
     inFile.read(reinterpret_cast<char*>(&header), sizeof(LMeshHeader));
     if (!inFile) {
         LUMINUMBRA_CORE_ERROR("Failed to read mesh header: {}", resolvedPath.string());
         return nullptr;
     }
-    if (header.magic != kLMeshMagic) {
+    const bool hasWind = header.magic == Authoring::kLMeshWindMagic;
+    if (!hasWind && header.magic != Authoring::kLMeshLegacyMagic &&
+        header.magic != Authoring::kLMeshMagic) {
         LUMINUMBRA_CORE_ERROR("Invalid mesh file format for: {}", resolvedPath.string());
         return nullptr;
     }
@@ -163,8 +199,11 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
 
     const auto vertexBytes = static_cast<std::uintmax_t>(header.vertexCount) * sizeof(Vertex);
     const auto indexBytes = static_cast<std::uintmax_t>(header.indexCount) * sizeof(uint32_t);
+    const auto windStride = hasWind ? sizeof(Authoring::WindWeights) : 0;
+    const auto windBytes = static_cast<std::uintmax_t>(header.vertexCount) * windStride;
     const auto expectedSize =
-        static_cast<std::uintmax_t>(sizeof(LMeshHeader)) + vertexBytes + indexBytes;
+        static_cast<std::uintmax_t>(sizeof(LMeshHeader)) + vertexBytes + indexBytes + windBytes +
+        (header.magic == Authoring::kLMeshMagic ? sizeof(Authoring::LMeshMaterial) : 0);
 
     // Measure and consume the same stream; never stat/reopen the pathname.
     const auto payloadStart = inFile.tellg();
@@ -174,9 +213,18 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     std::size_t uploadBytes = 0;
     const auto maximumRead =
         static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max());
-    if (!inFile || actualSize < 0 || static_cast<std::uintmax_t>(actualSize) != expectedSize ||
+    const auto size = static_cast<std::uintmax_t>(actualSize);
+    const bool has_maps =
+        header.magic == Authoring::kLMeshMagic &&
+        (size == expectedSize + sizeof(Authoring::LMeshMaps) ||
+         size == expectedSize + sizeof(Authoring::LMeshMaps) + sizeof(Authoring::LMeshGlass));
+    const auto mappedSize = expectedSize + (has_maps ? sizeof(Authoring::LMeshMaps) : 0);
+    const bool has_glass = header.magic == Authoring::kLMeshMagic &&
+                           size == mappedSize + sizeof(Authoring::LMeshGlass);
+    if (!inFile || actualSize < 0 || (!has_glass && size != mappedSize) ||
         vertexBytes > maximumRead || indexBytes > maximumRead ||
-        !mesh_upload_bytes(header.vertexCount, sizeof(Vertex), header.indexCount, uploadBytes)) {
+        !mesh_upload_bytes(
+            header.vertexCount, sizeof(Vertex) + windStride, header.indexCount, uploadBytes)) {
         LUMINUMBRA_CORE_ERROR("Mesh file size mismatch for: {}", resolvedPath.string());
         return nullptr;
     }
@@ -196,6 +244,20 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     }
 
     auto payload = std::make_unique<MeshPayload>();
+    if (hasWind) {
+        payload->wind.resize(header.vertexCount);
+        if (!inFile.read(reinterpret_cast<char*>(payload->wind.data()),
+                         static_cast<std::streamsize>(windBytes))) {
+            LUMINUMBRA_CORE_ERROR("Failed to read mesh wind: {}", resolvedPath.string());
+            return nullptr;
+        }
+    }
+    if (!Authoring::ReadLMeshMaterial(inFile, header.magic, payload->material) ||
+        (has_maps && !ReadMaps(inFile, resolvedPath, payload->maps)) ||
+        (has_glass && !Authoring::ReadLMeshGlass(inFile, payload->material, payload->glass))) {
+        LUMINUMBRA_CORE_ERROR("Invalid compiled mesh material: {}", resolvedPath.string());
+        return nullptr;
+    }
     payload->vertices = std::move(vertices);
     payload->indices = std::move(indices);
     payload->boundingSphere = {header.boundingSphere[0],
@@ -211,14 +273,20 @@ std::unique_ptr<Mesh> MeshLoader::Load(const std::string& path) {
     return payload ? Adopt(*payload) : nullptr;
 }
 
+Mesh::Mesh(Rhi::SceneGeometry geometry)
+    : geometry_(std::move(geometry)) {}
+
 std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& vertices,
                                                    const std::vector<uint32_t>& indices) {
-    auto mesh = std::make_unique<Mesh>();
     if (vertices.empty() || indices.empty())
-        return mesh; // empty mesh (caller checks indexCount)
+        return std::make_unique<Mesh>(); // empty mesh (caller checks indexCount)
     std::size_t uploadBytes = 0;
     if (!mesh_upload_bytes(vertices.size(), sizeof(Vertex), indices.size(), uploadBytes))
         return nullptr;
+    auto geometry = Rhi::SceneGeometry::upload(vertices, indices);
+    if (!geometry.handle())
+        return nullptr;
+    auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(indices.size());
 
     // Bounding sphere from the AABB centre + farthest vertex (the instanced renderer frustum-
@@ -234,30 +302,6 @@ std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& ve
         r2 = glm::max(r2, glm::dot(v.pos - c, v.pos - c));
     mesh->boundingSphere = glm::vec4(c, std::sqrt(r2));
 
-    glGenVertexArrays(1, &mesh->vao);
-    glGenBuffers(1, &mesh->vbo);
-    glGenBuffers(1, &mesh->ebo);
-    glBindVertexArray(mesh->vao);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_VERTEX_ARRAY, mesh->vao, "mesh.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->vbo, "mesh.vbo");
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)),
-                 vertices.data(),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->ebo, "mesh.ebo");
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(indices.size() * sizeof(uint32_t)),
-                 indices.data(),
-                 GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, norm));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
-    glBindVertexArray(0);
     return mesh;
 }
 
@@ -286,8 +330,11 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
     }
 
     std::size_t uploadBytes = 0;
-    if (!mesh_upload_bytes(
-            asset.vertices.size(), sizeof(SkinnedVertex), asset.indices.size(), uploadBytes)) {
+    if (!mesh_upload_bytes(asset.vertices.size(),
+                           sizeof(SkinnedVertex) +
+                               asset.morphTargets.size() * sizeof(anim::MorphDelta),
+                           asset.indices.size(),
+                           uploadBytes)) {
         LUMINUMBRA_CORE_ERROR("Invalid LMS2 skinned mesh file: {}", resolvedPath.string());
         return nullptr;
     }
@@ -299,10 +346,26 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
                 asset.vertices.size() * sizeof(SkinnedVertex));
     payload->indices = std::move(asset.indices);
     payload->jointCount = asset.header.jointCount;
+    payload->morph = anim::BindMorphTargets(asset.morphTargets);
+    payload->morphDeltas = std::move(asset.morphDeltas);
     payload->boundingSphere = {asset.header.boundingSphere[0],
                                asset.header.boundingSphere[1],
                                asset.header.boundingSphere[2],
                                asset.header.boundingSphere[3]};
+    for (auto& lod : asset.lods) {
+        auto& coarse = payload->skinLods.emplace_back();
+        coarse.skinnedVertices.resize(lod.vertices.size());
+        std::memcpy(coarse.skinnedVertices.data(),
+                    lod.vertices.data(),
+                    lod.vertices.size() * sizeof(SkinnedVertex));
+        coarse.indices = std::move(lod.indices);
+        coarse.jointCount = static_cast<uint32_t>(lod.slots.size());
+        coarse.morph = payload->morph;
+        coarse.morphDeltas = std::move(lod.morphDeltas);
+        coarse.jointSlots = std::move(lod.slots);
+        coarse.boundingSphere = payload->boundingSphere;
+        coarse.resolvedPath = resolvedPath.string();
+    }
     payload->resolvedPath = resolvedPath.string();
     return payload;
 }
@@ -312,55 +375,50 @@ std::unique_ptr<Mesh> MeshLoader::LoadSkinned(const std::string& path) {
     return payload ? Adopt(*payload) : nullptr;
 }
 
-std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
+namespace {
+
+std::unique_ptr<Mesh> AdoptLevel(const MeshPayload& payload) {
     const bool skinned = payload.jointCount != 0;
     const auto count = skinned ? payload.skinnedVertices.size() : payload.vertices.size();
     std::size_t uploadBytes = 0;
-    if (count == 0 || payload.indices.empty() ||
-        !mesh_upload_bytes(count,
-                           skinned ? sizeof(SkinnedVertex) : sizeof(Vertex),
-                           payload.indices.size(),
-                           uploadBytes))
+    const bool hasWind = !payload.wind.empty();
+    const auto windStride = hasWind ? sizeof(Authoring::WindWeights) : 0;
+    namespace anim = luminumbra::animation;
+    if (payload.morph.count > anim::kMaxSkinMorphs || (!skinned && payload.morph.count) ||
+        payload.morphDeltas.size() != count * payload.morph.count) {
         return nullptr;
-    auto mesh = std::make_unique<Mesh>();
+    }
+    const auto skinStride = sizeof(SkinnedVertex) + payload.morph.count * sizeof(anim::MorphDelta);
+    if (count == 0 || payload.indices.empty() ||
+        (hasWind && (skinned || payload.wind.size() != count)) ||
+        !mesh_upload_bytes(count,
+                           skinned ? skinStride : sizeof(Vertex) + windStride,
+                           payload.indices.size(),
+                           uploadBytes)) {
+        return nullptr;
+    }
+    if ((skinned && !payload.vertices.empty()) || (!skinned && !payload.skinnedVertices.empty()) ||
+        payload.jointCount > luminumbra::animation::kMaxJointsPerSkeleton) {
+        return nullptr;
+    }
+    auto geometry =
+        skinned
+            ? Rhi::SceneGeometry::upload(
+                  payload.skinnedVertices, payload.jointCount, payload.indices, payload.morphDeltas)
+            : Rhi::SceneGeometry::upload(
+                  payload.vertices, payload.indices, payload.wind, &payload.maps);
+    if (!geometry.handle()) {
+        return nullptr;
+    }
+    auto mesh = std::make_unique<Mesh>(std::move(geometry));
     mesh->indexCount = static_cast<uint32_t>(payload.indices.size());
     mesh->jointCount = payload.jointCount;
+    mesh->morph = payload.morph;
+    mesh->jointSlots = payload.jointSlots;
+    mesh->hasWind = hasWind;
+    mesh->material = payload.material;
+    mesh->glass = payload.glass;
     mesh->boundingSphere = payload.boundingSphere;
-    glGenVertexArrays(1, &mesh->vao);
-    glGenBuffers(1, &mesh->vbo);
-    glGenBuffers(1, &mesh->ebo);
-    glBindVertexArray(mesh->vao);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_VERTEX_ARRAY, mesh->vao, "mesh.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->vbo, "mesh.vbo");
-    const auto vertexBytes = skinned ? count * sizeof(SkinnedVertex) : count * sizeof(Vertex);
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(vertexBytes),
-                 skinned ? static_cast<const void*>(payload.skinnedVertices.data())
-                         : static_cast<const void*>(payload.vertices.data()),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
-    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->ebo, "mesh.ebo");
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(payload.indices.size() * sizeof(uint32_t)),
-                 payload.indices.data(),
-                 GL_STATIC_DRAW);
-    const auto stride = static_cast<GLsizei>(skinned ? sizeof(SkinnedVertex) : sizeof(Vertex));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, pos));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, norm));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(Vertex, uv));
-    if (skinned) {
-        glEnableVertexAttribArray(3);
-        glVertexAttribIPointer(
-            3, 4, GL_UNSIGNED_BYTE, stride, (void*)offsetof(SkinnedVertex, joints));
-        glEnableVertexAttribArray(4);
-        glVertexAttribPointer(
-            4, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)offsetof(SkinnedVertex, weights));
-    }
-    glBindVertexArray(0);
     if (skinned) {
         LUMINUMBRA_CORE_INFO("Loaded skinned mesh '{}' ({} verts, {} indices, {} joints)",
                              payload.resolvedPath,
@@ -372,6 +430,29 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
                              payload.resolvedPath,
                              count,
                              mesh->indexCount);
+    }
+    return mesh;
+}
+
+} // namespace
+
+std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
+    auto mesh = AdoptLevel(payload);
+    if (!mesh) {
+        return nullptr;
+    }
+    for (const auto& lod : payload.skinLods) {
+        if (!lod.skinLods.empty() || !lod.jointCount || lod.jointSlots.size() != lod.jointCount ||
+            lod.jointCount > mesh->jointCount || lod.morph.count != mesh->morph.count ||
+            lod.morph.signature != mesh->morph.signature ||
+            lod.morph.defaults != mesh->morph.defaults) {
+            return nullptr;
+        }
+        auto coarse = AdoptLevel(lod);
+        if (!coarse) {
+            return nullptr;
+        }
+        mesh->skinLods.push_back(std::move(coarse));
     }
     return mesh;
 }

@@ -45,6 +45,12 @@ uniform vec3  u_scene_light = vec3(1.0);
 // authored sheet; ->0 = upstream dammed/drained, the veil thins out. Default 1
 // keeps the standalone WaterfallVisual gate (which never sets it) byte-stable.
 uniform float u_live_factor = 1.0;
+// Horizontal frame of the baked sheet (WaterfallPass::ComputeSheetFrame): crest XZ and the
+// unit downstream flow XZ, then (sheet half width, crest-to-foot run, pool half size).
+// A zero extent (the standalone WaterfallVisual gate never sets these) disables the
+// edge and pool shaping, so that capture keeps a plain frontal curtain.
+uniform vec4 u_sheet_frame = vec4(0.0);
+uniform vec3 u_sheet_extent = vec3(0.0);
 
 // Cheap hash + value noise for the procedural flow turbulence.
 float hash21(vec2 p) {
@@ -87,11 +93,12 @@ void main() {
     float streaks = pow(turbulence, 1.3);
 
     // --- Colour: AERATED blue-white cascade so it reads as falling water, NOT
-    // the calm blue lake surface behind it. The body is a bright churned blue and
-    // the streaks lift to near-white froth. ---
+    // the calm blue lake surface behind it. The body is churned blue and only the
+    // streak cores lift to near-white froth, so the sheet keeps visible texture
+    // instead of saturating to one flat white panel. ---
     vec3 aerated_body = vec3(0.55, 0.74, 0.88);  // bright churned water (lighter than the lake)
     vec3 bright_foam  = vec3(0.95, 0.98, 1.0);
-    vec3 cascade = mix(aerated_body, bright_foam, clamp(streaks * 1.6, 0.0, 1.0));
+    vec3 cascade = mix(aerated_body, bright_foam, clamp(streaks * 1.2, 0.0, 1.0));
 
     // --- Foam bands at the crest and the plunge foot (widened so they read). ---
     // Crest froth (top ~18%) and plunge-pool foam (bottom ~30%) churn white.
@@ -102,6 +109,38 @@ void main() {
     plunge_foam *= (0.6 + 0.4 * roil);
 
     float foam = clamp(crest_foam + plunge_foam, 0.0, 1.0);
+
+    // --- Sheet and pool shape (only when the pass supplies the baked frame). ---
+    // Both pieces are flat quads. Without shaping, the curtain has hard straight
+    // sides and the pool (all at fall_t = 1) is a uniform opaque foam plate:
+    // the "white rectangle + white trapezoid" look. Fade the curtain toward
+    // ragged sides and turn the pool into a radial patch of broken foam over
+    // translucent aerated water that fades out before the quad edge.
+    float shape = 1.0;
+    float pool_body = 0.0; // 1 on the plunge pool: alpha comes from its foam cover
+    if (u_sheet_extent.x > 0.0) {
+        vec2 flow = u_sheet_frame.zw;
+        vec2 cross_axis = vec2(flow.y, -flow.x); // cross(up, flow) in XZ, as baked
+        vec2 rel = FragPos.xz - u_sheet_frame.xy;
+        float across = dot(rel, cross_axis);
+        float along = dot(rel, flow);
+        if (Normal.y > 0.5) {
+            pool_body = 1.0;
+            vec2 pool = vec2(across, along - u_sheet_extent.y) / max(u_sheet_extent.z, 0.001);
+            float radius = length(pool);
+            float churn = value_noise(FragPos.xz * 1.1 + vec2(u_time * 0.35, -u_time * 0.25)) * 0.65
+                        + value_noise(FragPos.xz * 2.7 - vec2(u_time * 0.6, 0.0)) * 0.35;
+            // Foam is densest where the fall lands and breaks into patches outward.
+            float cover = smoothstep(0.42, 0.70, churn + 0.45 * (1.0 - radius) - 0.1);
+            foam = cover;
+            float rim = radius + (value_noise(FragPos.xz * 0.9 + 7.0) - 0.5) * 0.3;
+            shape = 1.0 - smoothstep(0.35, 0.92, rim);
+        } else {
+            float side = abs(across) / u_sheet_extent.x;
+            float ragged = value_noise(vec2(fall_t * 7.0 + scroll * 0.6, sign(across) * 3.0));
+            shape = 1.0 - smoothstep(0.55, 1.0, side + (ragged - 0.5) * 0.35);
+        }
+    }
     cascade = mix(cascade, bright_foam, foam);
 
     // Light the cascade by the SCENE (sun colour+intensity via u_scene_light) instead of
@@ -110,10 +149,13 @@ void main() {
     // waterfall fix.
     vec3 lit = cascade * mix(vec3(1.0), u_sun_color, 0.25) * u_scene_light;
 
-    // Sheet opacity: the brightness/"too bright" complaint is now handled by u_scene_light
-    // (scene exposure), so keep the veil clearly VISIBLE as falling water — a solid floor so it
-    // reads against the cliff instead of vanishing, denser at the foam/streaks.
-    float alpha = clamp(0.66 + streaks * 0.30 + foam * 0.30, 0.66, 0.97);
+    // Sheet opacity: a thin veil between the streaks (the cliff shows through) that
+    // densifies at the streak cores and the foam bands, so the fall reads as
+    // threads of water instead of a painted panel. The pool is mostly clear water
+    // with opaque foam patches.
+    float sheet_alpha = clamp(0.22 + streaks * 0.55 + foam * 0.62, 0.0, 0.95);
+    float pool_alpha = 0.16 + 0.70 * foam;
+    float alpha = mix(sheet_alpha, pool_alpha, pool_body) * shape;
 
     // a starving fall thins toward transparent (the CPU side skips the
     // draw entirely below 0.02, so this only shades partially-starved sheets).

@@ -1,10 +1,10 @@
 name: Bound Actions cache storage
 
 on:
-  # Every cache writer is covered here. Completion-only cleanup avoids pending
+  # These pushes trigger repository-wide cleanup. Completion-only cleanup avoids pending
   # push runs being replaced by completions in GitHub's concurrency queue.
   workflow_run:
-    workflows: [CI, AddressSanitizer, Performance observations]
+    workflows: [CI, AddressSanitizer, Performance observations, Daily Windows]
     types: [completed]
 
 permissions:
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   cleanup:
     name: Retain rolling caches within the storage budget
-    # Only main/devel pushes save caches; other completions need no runner time.
+    # Sweep package and source entries alongside the rolling compiler caches.
     if: >-
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'push' &&
@@ -45,10 +45,11 @@ jobs:
 
           PREFIXES = (
               'linux-x64-gcc-ccache-', 'diligent-rhi-linux-x64-gcc-ccache-',
-              'linux-x64-gcc-asan-ccache-', 'windows-x64-msvc-ccache-',
+              'linux-x64-gcc-asan-ccache-', 'windows-x64-msvc-ccache-shard-1-',
+              'windows-x64-msvc-ccache-shard-2-', 'windows-x64-msvc-ccache-',
               'windows-x64-ucrt64-gcc-ccache-', 'perf-linux-x64-gcc-ccache-',
               'perf-paired-linux-x64-gcc-', 'qualification-server-linux-x64-gcc-',
-              'tidy-cache-', 'fast-deps-v1-',
+              'tidy-cache-', 'sources-v1-Linux-core-',
           )
           BUDGET = 9_500_000_000
           RECENCY_GRACE = timedelta(hours=1)
@@ -68,6 +69,9 @@ jobs:
               return is_current_head(cache, heads) or bool(
                   trigger_sha and cache['key'].endswith('-' + trigger_sha)) or any(
                   cache['key'].endswith('-' + sha) for sha in active_shas if sha)
+
+          def is_pull_request(cache):
+              return cache['ref'].startswith('refs/pull/')
 
           def is_recent(cache, now):
               # Creation time only: every pull-request restore refreshes access
@@ -94,7 +98,9 @@ jobs:
               newest = {}
               for cache in caches:
                   group = retention_group(cache)
-                  if group is not None:
+                  # Pull request caches only serve that pull request's reruns; they
+                  # are kept while recent or while a run of their SHA is active.
+                  if group is not None and not is_pull_request(cache):
                       newest.setdefault(group, cache['id'])
               protected_ids = set(newest.values())
               # Delayed cleanup must preserve its triggering SHA, live heads and
@@ -112,6 +118,9 @@ jobs:
               obsolete = []
               for cache in caches:
                   if cache['id'] in protected_ids:
+                      continue
+                  if is_pull_request(cache):
+                      obsolete.append(cache['id'])
                       continue
                   group = retention_group(cache)
                   duplicate = group is not None and group in retained

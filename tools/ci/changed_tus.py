@@ -35,6 +35,10 @@ _SPEC.loader.exec_module(_DEPS)
 _PATH_SPEC = importlib.util.spec_from_file_location("_changed_tus_paths", ROOT / "tools/ci/ci_paths.py")
 _PATHS = importlib.util.module_from_spec(_PATH_SPEC)
 _PATH_SPEC.loader.exec_module(_PATHS)
+_TIDY_SPEC = importlib.util.spec_from_file_location("_changed_tus_tidy", ROOT / "tools/ci/check_tidy_suppressions.py")
+_TIDY = importlib.util.module_from_spec(_TIDY_SPEC)
+_TIDY_SPEC.loader.exec_module(_TIDY)
+TIDY_POLICY_FILES = (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py")
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
 HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc"}
 # Total GCC + Clang variants after union/target expansion. At 60 CPU-s per
@@ -56,6 +60,15 @@ CI_JOB_TIMEOUT_SECONDS = 35 * 60
 CI_JOB_RESERVE_SECONDS = 180
 CI_BUDGET_RESULT = "budget_exceeded"
 CI_BUDGET_EXIT_STATUS = 3
+# A tidy unit whose recorded time cannot fit the budget left after the scans and
+# compiles is named and left unjudged up front instead of burning the budget and
+# ending the whole job `budget_exceeded` (#1816). Like a `deferred` selection it
+# is never a pass: the full required clang-tidy shards still judge the unit.
+CI_UNJUDGED_RESULT = "unjudged"
+CI_UNJUDGED_EXIT_STATUS = 0
+# Recorded fast-lane tidy time per source file, in seconds. Maintained from the
+# `progress.unit_seconds.tidy` evidence of finished runs; see docs/ci/local-checks.md.
+CI_TIDY_TIMINGS_FILE = "tools/ci/fast_tidy_timings.json"
 _EXECUTE_TIMEOUT_SECONDS = 1800
 INPUT_VALUE_OPTIONS = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
                        "-isysroot", "--sysroot", "-D", "-U", "-x", "-target", "--target"}
@@ -100,6 +113,10 @@ class SelectionError(ValueError):
     pass
 
 
+class StaleCompileDatabase(SelectionError):
+    """CMake must regenerate the build before either selector can use it."""
+
+
 class BudgetExceeded(SelectionError):
     """The `ci` command ran out of its own wall-clock budget."""
 
@@ -127,6 +144,7 @@ class CiBudget:
         self.deadline = started + seconds
         self.lock = threading.Lock()
         self.phases: dict[str, dict] = {}
+        self.unit_seconds: dict[str, dict[str, float]] = {}
         self.exceeded: str | None = None
 
     def remaining(self) -> float:
@@ -151,7 +169,8 @@ class CiBudget:
             return {"budget_seconds": self.seconds,
                     "elapsed_seconds": round(max(0.0, time.monotonic() - self.started), 3),
                     "phases": {phase: {"total": len(state["names"]), "finished": len(state["finished"])}
-                               for phase, state in self.phases.items()}}
+                               for phase, state in self.phases.items()},
+                    "unit_seconds": {phase: dict(units) for phase, units in self.unit_seconds.items()}}
 
     def map(self, phase: str, function, items, jobs: int, name):
         """Run `function` over `items` like `parallel`, logging each finished unit."""
@@ -174,12 +193,14 @@ class CiBudget:
             except BudgetExceeded:
                 self.note_exceeded(phase)
                 return None
+            took = time.monotonic() - began
             with self.lock:
                 state["finished"].add(names[index])
+                self.unit_seconds.setdefault(phase, {})[names[index]] = round(took, 1)
                 counter["done"] += 1
                 done = counter["done"]
             self.log(f"{phase} {done}/{len(items)} finished {names[index]} in "
-                     f"{time.monotonic() - began:.1f}s ({time.monotonic() - self.started:.0f}s of "
+                     f"{took:.1f}s ({time.monotonic() - self.started:.0f}s of "
                      f"{self.seconds:g}s budget used)")
             return result
 
@@ -210,8 +231,12 @@ _PCH_SEARCH_CACHE: dict[tuple, tuple[dict, Path | None, int]] = {}
 
 
 _CONFIGURATION_ONLY_SOURCES = frozenset({
+    "src/luminumbra_client/rendering/rhi/Device.cpp",
     "test/core/profiler_enabled_compile.cpp",
+    "test/rendering/dual_backend_diligent.cpp",
+    "test/rendering/rhi_device_bringup_test.cpp",
     "test/static_scene/static_scene_test.cpp",
+    "tools/persistence/powerloss_shim.c",
 })
 
 
@@ -219,7 +244,10 @@ def first_party(relative: Path) -> bool:
     # The profiler fixture requires the Tracy-enabled configuration, qualified
     # by the existing profile compile probe. The static-scene test only builds
     # in the standalone tools/static_scene project, so the repository compile
-    # database never lists it. Like the GL3 backend, changes to either still
+    # database never lists it. The power-loss shim is a Linux LD_PRELOAD library
+    # that the recovery qualification runner compiles itself, so CMake never
+    # lists it either. The Diligent device and its bring-up test only build with
+    # LUMINUMBRA_ENABLE_DILIGENT, which the fast compile databases leave off. Like the GL3 backend, changes to any of them still
     # force full selection instead of claiming coverage in the default build.
     return (relative.parts[0] in {"src", "include", "test", "tools"}
             and relative.parts[:4] != ("src", "luminumbra_client", "ui", "gl3")
@@ -251,7 +279,47 @@ def changed_paths(root: Path, base_ref: str, worktree=True, include_untracked=Tr
     return paths
 
 
+def ninja_needs_cmake(build_dir: Path) -> bool | None:
+    """Ask Ninja about its actual configure inputs without running any build rules."""
+    env = diagnostic_environment()
+    env["NINJA_STATUS"] = ""
+    try:
+        result = run_bounded(["ninja", "-n", "build.ninja"], build_dir, env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # CONFIGURE_DEPENDS globs (including static preview in CI) always schedule
+    # verification. A dry run cannot see that its stamp would stay unchanged,
+    # so it prints "Re-running CMake" even in a freshly configured directory.
+    if result.returncode or "Re-checking globbed directories" in result.stdout:
+        return None
+    if "Re-running CMake" in result.stdout:
+        return True
+    if "ninja: no work to do." in result.stdout:
+        return False
+    return None
+
+
+def check_database_freshness(root: Path, build_dir: Path) -> None:
+    manifest = build_dir / "build.ninja"
+    if not manifest.is_file():
+        return  # Standalone compile databases have no Ninja regeneration rule or timestamp.
+    stale = ninja_needs_cmake(build_dir)
+    if stale is None:
+        # When Ninja is unavailable or inconclusive, compare tracked CMake
+        # inputs only. CMake can leave an unchanged compile_commands.json
+        # untouched on reconfigure, so use the generated manifest's timestamp.
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "CMakeLists.txt", "*/CMakeLists.txt", "*.cmake"], cwd=root)
+        inputs = (root / os.fsdecode(name) for name in tracked.split(b"\0") if name)
+        configured = manifest.stat().st_mtime_ns
+        stale = any(path.stat().st_mtime_ns > configured for path in inputs if path.is_file())
+    if stale:
+        command = shlex.join(["cmake", "-S", str(root), "-B", str(build_dir)])
+        raise StaleCompileDatabase(f"stale compile database in {build_dir}, run {command}")
+
+
 def read_database(root: Path, build_dir: Path) -> list[dict]:
+    check_database_freshness(root, build_dir)
     data = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise SelectionError("compile database must be an array")
@@ -1150,29 +1218,9 @@ def profile_diagnostics(result, entry: dict, profile: str, root: Path,
     return records, errors, unknown_error or (fatal_errors and bool(errors))
 
 
-def gate_config(root: Path, source: Path) -> dict:
-    """Read the literal curated configuration; never evaluate shell code."""
-    text = (root / "scripts/tidy.sh").read_text(encoding="utf-8")
-    checks = re.findall(r'^gate_checks(?:\+)?="([^"\n]*)"$', text, re.M)
-    if not checks or checks[0] != "-*":
-        raise SelectionError("cannot read curated tidy checks")
-    tracked = re.search(r"^tracked_global_tus=\((.*?)^\)", text, re.M | re.S)
-    exception = re.search(r'^tracked_global_gate_checks="\$gate_checks([^"\n]*)"$', text, re.M)
-    if not tracked or not exception:
-        raise SelectionError("cannot read curated tidy configuration")
-    check_string = "".join(checks)
-    names = re.findall(r'^\s*"([^"\n]+)"\s*$', tracked[1], re.M)
-    is_tracked = source.relative_to(root).as_posix() in names
-    if is_tracked:
-        check_string += exception[1]
-    variable = "tracked_global_gate_config" if is_tracked else "gate_config"
-    match = re.search(r"^" + variable + r"='(.*?)'\n", text, re.M | re.S)
-    if not match:
-        raise SelectionError("cannot read curated tidy configuration")
-    placeholder = "'\"$tracked_global_gate_checks\"'" if is_tracked else "'\"$gate_checks\"'"
-    config = match[1].replace(placeholder, check_string)
+def gate_config(root: Path) -> dict:
     try:
-        return json.loads(config)
+        return _TIDY.gate_config(root)
     except ValueError as error:
         raise SelectionError("unsupported curated tidy configuration") from error
 
@@ -1260,7 +1308,7 @@ def run_checks(args, root: Path, selected: list[dict], build_dir: Path) -> list[
                              f"--config-file={config}", str(entry["file"])]]
                 if args.also_ci_gate and ci_gate_file(root, entry["file"]):
                     commands.append([tidy, "-quiet", "-p", str(directory),
-                                     "--config=" + json.dumps(gate_config(root, entry["file"])),
+                                     "--config=" + json.dumps(gate_config(root)),
                                      str(entry["file"])])
                 output = []
                 for command in commands:
@@ -1343,6 +1391,34 @@ def publish_ci_evidence(destination: Path | None, report: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def scan_identity(root: Path, databases: dict[str, list[dict]]) -> str:
+    """Bind the same-job handoff to every variant and the actual configured tree.
+
+    HEAD alone misses generated headers and newly shadowing, untracked includes.
+    Keep the handoff and CI reports outside the tree so writing them cannot change
+    the digest. Compiler installations are fixed between steps of this job.
+    """
+    spec = importlib.util.spec_from_file_location("_scan_inputs", ROOT / "tools/ci/offline_deps.py")
+    inputs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inputs)
+    identity = [root, inputs.source_digest(root), databases, _DEPS.environment_fingerprint(),
+                os.environ.get("PATH"), os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_RUN_ATTEMPT"),
+                os.environ.get("GITHUB_JOB")]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def publish_ci_scans(destination: Path, output: Path, identity: str, scans: dict) -> None:
+    """Store raw dependency sets in database order, before any cross-compiler union."""
+    # Intern repeated paths so large system include closures stay small.
+    paths = {}
+    rows = {label: [[paths.setdefault(path, len(paths)) for path in scan] for scan in variants]
+            for label, variants in scans.items()}
+    data = {"identity": identity, "paths": list(map(str, paths)), "scans": rows}
+    publish_ci_evidence(destination, data)
+    with output.open("a", encoding="utf-8") as stream:
+        stream.write(f"scan_sha256={_DEPS.sha256_file(destination)}\n")
+
+
 def ci_route(args, root: Path) -> int:
     """Only proven non-native changes avoid provisioning; uncertainty validates."""
     full, reason = args.full_selection, "configured native validation"
@@ -1384,9 +1460,10 @@ def ci_cache_key(root: Path, entries: list[dict], tracked: list[Path]) -> str:
     for path in sorted(tracked):
         relative = path.relative_to(root)
         if (path.name in {"CMakeLists.txt", "CMakePresets.json", ".clang-tidy"}
+                or relative.as_posix() in TIDY_POLICY_FILES
                 or path.suffix == ".cmake" or relative.parts[0] in {"cmake", "deps", "vcpkg"}
                 or relative.as_posix() in {"tools/ci/changed_tus.py", "tools/ci/deps-lock.json",
-                                           "scripts/tidy.sh", "scripts/tidy_cache.py"}):
+                                           "scripts/tidy_cache.py"}):
             inputs[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     data = {"configuration": "Linux Release; Diligent OFF; warnings ON",
             "warning_profile": "msvc-approx; fatal for helper targets; other targets use database flags; no calibration",
@@ -1399,7 +1476,45 @@ def ci_cache_key(root: Path, entries: list[dict], tracked: list[Path]) -> str:
         json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None) -> None:
+def load_tidy_timings(root: Path) -> dict[str, float]:
+    """Recorded fast-lane tidy seconds per source file; an absent file records nothing."""
+    path = root / CI_TIDY_TIMINGS_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(checked_resolve(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise SelectionError(f"cannot read {CI_TIDY_TIMINGS_FILE}: {error}") from error
+    units = data.get("tidy_seconds") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(units, dict) or any(
+            not isinstance(name, str) or isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0
+            for name, seconds in units.items()):
+        raise SelectionError(f"unsupported {CI_TIDY_TIMINGS_FILE}: expected version 1 and a "
+                             "tidy_seconds map of file to positive finite seconds")
+    return {name: float(seconds) for name, seconds in units.items()}
+
+
+def tidy_unjudged(root: Path, selected: list[dict], timings: dict[str, float],
+                  remaining: float) -> dict[int, dict]:
+    """Select the tidy units whose recorded time cannot fit the budget left.
+
+    Only a recorded time can defer a unit; a unit with no record still runs and,
+    if it overruns, ends the job with the budget result as before.
+    """
+    left = max(0.0, remaining)
+    unjudged = {}
+    for index, entry in enumerate(selected):
+        relative = entry["file"].relative_to(root).as_posix()
+        expected = timings.get(relative)
+        if expected is not None and expected >= left:
+            unjudged[index] = {"unit": unit_name(root, entry, index), "file": relative,
+                               "recorded_tidy_seconds": expected, "remaining_seconds": round(left, 1)}
+    return unjudged
+
+
+def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None,
+            skip=frozenset()) -> None:
     tidy = shutil.which("clang-tidy-18") or shutil.which("clang-tidy")
     if not tidy:
         raise SelectionError("clang-tidy-18 or clang-tidy not found")
@@ -1435,7 +1550,8 @@ def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None
         if errors:
             raise SelectionError("\n".join(errors))
         return "".join(outputs)
-    items = list(enumerate(selected))
+    # Skipped units keep their variant index so names stay the same in logs and evidence.
+    items = [(index, entry) for index, entry in enumerate(selected) if index not in skip]
     outputs = (runner(tidy_one, items, jobs) if runner else parallel(tidy_one, items, jobs))
     for output in outputs:
         print(output, end="")
@@ -1502,6 +1618,13 @@ def _ci_checks(args, root: Path) -> int:
             changed.add(root / "CMakeLists.txt")
         report["selection_reason"] = reason
         report["changed_count"] = len(changed)
+        # Admit both databases before spending the scan budget on either one.
+        builds, databases = {}, {}
+        for label, directory in (("gcc", args.build_dir), ("clang", args.clang_build_dir)):
+            builds[label] = checked_resolve(root / directory)
+            databases[label] = read_database(root, builds[label])
+            if not databases[label]:
+                raise SelectionError(f"empty {label} first-party compile database")
         budget.log(f"{reason}; {len(changed)} changed paths"
                    + (": " + ", ".join(sorted(p.relative_to(root).as_posix() for p in changed)[:10])
                       if changed else "") + f"; time budget {budget.seconds:g}s")
@@ -1509,19 +1632,26 @@ def _ci_checks(args, root: Path) -> int:
                    "translation units; the selection below is the real one")
         tracked = [root / os.fsdecode(p) for p in subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=root).split(b"\0") if p]
-        selections, databases = {}, {}
-        for label, directory in (("gcc", args.build_dir), ("clang", args.clang_build_dir)):
-            build = checked_resolve(root / directory)
-            entries = read_database(root, build)
-            if not entries:
-                raise SelectionError(f"empty {label} first-party compile database")
-            databases[label] = entries
+        # Only a changed header or template could need these scans again.
+        scan_id, raw_scans = None, {}
+        if getattr(args, "scan_file", None) and args.output and any(
+                p.suffix.lower() in HEADER_SUFFIXES or p.suffix.lower() == ".in" for p in changed):
+            try:
+                scan_id = scan_identity(root, databases)
+            except (OSError, ValueError) as error:
+                budget.log(f"cannot identify inputs for scan reuse: {error}")
+        selections = {}
+        for label, entries in databases.items():
+            build = builds[label]
             # Dependency scanning proves consumption of included sources as well
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
             def scan_runner(function, items, jobs, label=label):
-                return budget.map("scan-" + label, function, items, jobs,
-                                  lambda index, entry: unit_name(root, entry, index))
+                scans = budget.map("scan-" + label, function, items, jobs,
+                                   lambda index, entry: unit_name(root, entry, index))
+                if scan_id:
+                    raw_scans[label] = scans
+                return scans
             # A full selection that must prove nothing is deferred whenever this
             # database alone exceeds the replay budget, so scanning it is pure
             # delay (the 32-minute silent run): skip the scans in that case.
@@ -1570,10 +1700,11 @@ def _ci_checks(args, root: Path) -> int:
         }
         fingerprint_data = {"commands": commands, "tidy_policy": {
             name: hashlib.sha256(checked_resolve(root / name).read_bytes()).hexdigest()
-            for name in (".clang-tidy", "scripts/tidy.sh")}}
+            for name in TIDY_POLICY_FILES}}
         report["command_fingerprint"] = hashlib.sha256(
             json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
         report["cache_namespace"] = ci_cache_key(root, gcc, tracked)
+        timings = load_tidy_timings(root)
         report["selected_count"] = sum(len(selected) for selected in selections.values())
         report["replay_variant_budget"] = CI_REPLAY_VARIANT_BUDGET
         first = [f"{label}:{e['file'].relative_to(root).as_posix()}"
@@ -1581,6 +1712,11 @@ def _ci_checks(args, root: Path) -> int:
         budget.log(f"selected {report['selected_count']} command variants "
                    f"({', '.join(f'{k} {len(v)}' for k, v in selections.items())}); "
                    f"replay budget {CI_REPLAY_VARIANT_BUDGET}; first entries: {', '.join(first) or 'none'}")
+        if scan_id and raw_scans.keys() == databases.keys():
+            try:
+                publish_ci_scans(args.scan_file, args.output, scan_id, raw_scans)
+            except (OSError, ValueError) as error:
+                budget.log(f"cannot pass scans to the strict ratchet: {error}")
         if report["selected_count"] > CI_REPLAY_VARIANT_BUDGET:
             report["status"] = "deferred"
             report["reason"] = (
@@ -1608,11 +1744,25 @@ def _ci_checks(args, root: Path) -> int:
                 print(output, end="")
             report[phase] = round(time.monotonic() - started, 3)
             phase, started = "tidy_seconds", time.monotonic()
+            unjudged = tidy_unjudged(root, selections["clang"], timings, budget.remaining())
+            if unjudged:
+                report["unjudged"] = list(unjudged.values())
+                budget.log("unjudged: " + ", ".join(u["unit"] for u in unjudged.values())
+                           + f": recorded tidy time cannot fit the {max(0.0, budget.remaining()):.0f}s "
+                           "of budget left; left to the required clang-tidy shards")
             ci_tidy(root, selections["clang"], work, args.jobs,
                     lambda function, items, jobs: budget.map(
                         "tidy", function, items, jobs,
-                        lambda index, item: unit_name(root, item[1], index)))
+                        lambda index, item: unit_name(root, item[1], item[0])),
+                    skip=frozenset(unjudged))
             report[phase] = round(time.monotonic() - started, 3)
+        if unjudged:
+            names = ", ".join(u["unit"] for u in unjudged.values())
+            report["status"] = CI_UNJUDGED_RESULT
+            report["reason"] = (f"unjudged: {names}: the recorded tidy time cannot fit the time budget "
+                                "left after the scans and compiles; the required clang-tidy shards judge it")
+            print(f"fast checks: {CI_UNJUDGED_RESULT}: {names}", file=sys.stderr)
+            return CI_UNJUDGED_EXIT_STATUS
         report["status"] = "passed" if union else "No native work selected."
         return 0
     except BudgetExceeded as error:
@@ -1624,7 +1774,7 @@ def _ci_checks(args, root: Path) -> int:
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"fast checks: {error}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(error, StaleCompileDatabase) else 1
     finally:
         report[phase] = round(time.monotonic() - started, 3)
         report["progress"] = budget.snapshot()
@@ -1661,6 +1811,8 @@ def main(argv=None) -> int:
     parser.add_argument("--clang-build-dir", type=Path)
     parser.add_argument("--full-selection", action="store_true")
     parser.add_argument("--summary-file", type=Path)
+    parser.add_argument("--scan-file", type=Path,
+                        help="ci only: pass dependency scans to the ratchet, writing their digest to --output")
     parser.add_argument("--evidence-file", type=Path,
                         help="atomically publish the CI selection and replay result as JSON")
     parser.add_argument("--time-budget-seconds", type=positive_finite_seconds, default=CI_TIME_BUDGET_SECONDS,
@@ -1736,7 +1888,7 @@ def main(argv=None) -> int:
         print(f"{args.command} seconds: {time.monotonic() - scan_done:.3f}")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"changed translation units: {error}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(error, StaleCompileDatabase) else 1
     return 0
 
 

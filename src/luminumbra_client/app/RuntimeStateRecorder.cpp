@@ -11,6 +11,7 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h" // retained Legacy compatibility telemetry
+#include "rendering/ModelDetailJson.h"
 #include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
 #include "ui/Rml_UIManager.h"
@@ -35,6 +36,38 @@
 using namespace Luminumbra::Client::ScenarioHarness;
 
 namespace Luminumbra::Client::App {
+
+namespace {
+
+// Flushes and closes an artifact stream, reporting a write or close failure that
+// would otherwise leave a truncated file behind while the caller reports success.
+bool FinishArtifactStream(std::ofstream& output,
+                          const std::filesystem::path& path,
+                          const char* description) {
+    output.flush();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to write {}: {}", description, path.string());
+        return false;
+    }
+    output.close();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to close {}: {}", description, path.string());
+        return false;
+    }
+    return true;
+}
+
+// Writes one pretty-printed JSON artifact and reports whether the complete file reached the
+// stream, so a full disk or a delayed filesystem error is not mistaken for a written record.
+bool WriteJsonArtifact(const std::filesystem::path& path,
+                       const nlohmann::json& artifact,
+                       const char* description) {
+    std::ofstream output(path);
+    output << std::setw(2) << artifact << '\n';
+    return FinishArtifactStream(output, path, description);
+}
+
+} // namespace
 
 ProcessMemoryStats QueryProcessMemoryStats() {
     ProcessMemoryStats stats;
@@ -186,7 +219,7 @@ const std::filesystem::path& RuntimeStateRecorder::crash_dir() const {
     return m_config.crash_dir;
 }
 
-void RuntimeStateRecorder::capture(const std::string& phase,
+bool RuntimeStateRecorder::capture(const std::string& phase,
                                    const Luminumbra::JobSystem* job_system,
                                    Luminumbra::world::GameSession* game_session,
                                    const Luminumbra::Rendering::RenderPipeline* render_pipeline,
@@ -194,10 +227,10 @@ void RuntimeStateRecorder::capture(const std::string& phase,
                                    const RuntimeReadinessReport& readiness) {
     m_last_known =
         build_state_json(phase, job_system, game_session, render_pipeline, frame_count, readiness);
-    write_last_known();
+    return write_last_known();
 }
 
-void RuntimeStateRecorder::write_memory_watermark(const std::string& phase,
+bool RuntimeStateRecorder::write_memory_watermark(const std::string& phase,
                                                   const ProcessMemoryStats& memory,
                                                   uint64_t measured_bytes) {
     std::error_code ec;
@@ -208,11 +241,11 @@ void RuntimeStateRecorder::write_memory_watermark(const std::string& phase,
                                {"watermark_mb", m_config.memory_watermark_mb},
                                {"measured_bytes", measured_bytes},
                                {"memory", MemoryToJson(memory)}};
-    std::ofstream output(m_config.artifact_dir / "memory-watermark.json");
-    output << std::setw(2) << artifact << '\n';
+    return WriteJsonArtifact(
+        m_config.artifact_dir / "memory-watermark.json", artifact, "runtime memory watermark");
 }
 
-void RuntimeStateRecorder::write_shutdown(const std::vector<std::string>& milestones,
+bool RuntimeStateRecorder::write_shutdown(const std::vector<std::string>& milestones,
                                           const Luminumbra::JobSystem::RuntimeStats& job_stats) {
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
@@ -229,11 +262,11 @@ void RuntimeStateRecorder::write_shutdown(const std::vector<std::string>& milest
         // otherwise the record keeps exactly its previous shape.
         artifact["complete"] = true;
     }
-    std::ofstream output(m_config.artifact_dir / "shutdown.json");
-    output << std::setw(2) << artifact << '\n';
+    return WriteJsonArtifact(
+        m_config.artifact_dir / "shutdown.json", artifact, "runtime shutdown record");
 }
 
-void RuntimeStateRecorder::write_shutdown_progress(const std::vector<std::string>& milestones) {
+bool RuntimeStateRecorder::write_shutdown_progress(const std::vector<std::string>& milestones) {
     m_wrote_shutdown_progress = true;
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
@@ -242,15 +275,15 @@ void RuntimeStateRecorder::write_shutdown_progress(const std::vector<std::string
                                {"scenario", m_config.scenario},
                                {"milestones", milestones},
                                {"complete", false}};
-    std::ofstream output(m_config.artifact_dir / "shutdown.json");
-    output << std::setw(2) << artifact << '\n';
+    return WriteJsonArtifact(
+        m_config.artifact_dir / "shutdown.json", artifact, "runtime shutdown progress record");
 }
 
-void RuntimeStateRecorder::mark_unhandled_exception(uint32_t exception_code) {
+bool RuntimeStateRecorder::mark_unhandled_exception(uint32_t exception_code) {
     m_last_known["phase"] = "unhandled_exception";
     m_last_known["exception_code"] = exception_code;
     m_last_known["timestamp_utc"] = TimestampUtc();
-    write_last_known();
+    return write_last_known();
 }
 
 nlohmann::json RuntimeStateRecorder::MemoryToJson(const ProcessMemoryStats& memory) {
@@ -334,6 +367,7 @@ nlohmann::json RuntimeStateRecorder::UploadStatsToJson(
 nlohmann::json RuntimeStateRecorder::RenderPassStatsToJson(
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& stats) {
     return {{"snapshot_count", stats.snapshot_count},
+            {"model_detail", stats.model_detail},
             {"culling_hierarchy_rebuilds", stats.culling_hierarchy_rebuilds},
             {"culling_hierarchy_chunks", stats.culling_hierarchy_chunks},
             {"terrain_visible_chunks", stats.terrain_visible_chunks},
@@ -341,12 +375,24 @@ nlohmann::json RuntimeStateRecorder::RenderPassStatsToJson(
             {"terrain_indices_drawn", stats.terrain_indices_drawn},
             {"far_region_draws", stats.far_region_draws},
             {"far_indices_drawn", stats.far_indices_drawn},
+            {"skinned_draws", stats.skinned_draws},
+            {"skinned_triangles", stats.skinned_indices_drawn / 3},
+            {"static_prop_draws", stats.static_prop_draws},
+            {"static_prop_triangles", stats.static_prop_triangles},
             {"gpu_timers_supported", stats.gpu_timers_supported},
             {"gbuffer_gpu_ms", stats.gbuffer_gpu_ms},
             {"water_draws", stats.water_draws},
             {"water_indices_drawn", stats.water_indices_drawn},
             {"shadow_draws", stats.shadow_draws},
-            {"shadow_indices_drawn", stats.shadow_indices_drawn}};
+            {"shadow_indices_drawn", stats.shadow_indices_drawn},
+            {"held_items",
+             {{"budget", Luminumbra::Rendering::kHeldItemTriangleBudget},
+              {"submitted", stats.held_items.submitted()},
+              {"main_triangles", stats.held_items.main_triangles},
+              {"shadow_triangles", stats.held_items.shadow_triangles},
+              {"main_trimmed", stats.held_items.main_trimmed},
+              {"shadow_trimmed", stats.held_items.shadow_trimmed},
+              {"omitted_draws", stats.held_items.omitted_draws}}}};
 }
 
 nlohmann::json RuntimeStateRecorder::RenderRuntimeStatsToJson(
@@ -361,6 +407,10 @@ nlohmann::json RuntimeStateRecorder::RenderRuntimeStatsToJson(
             {"water_vertex_capacity", stats.water_vertex_capacity},
             {"water_index_capacity", stats.water_index_capacity},
             {"estimated_vram_bytes", stats.estimated_vram_bytes},
+            {"texture_pool_bytes", stats.texture_pool.used()},
+            {"texture_pool_budget_bytes", stats.texture_pool.config.budget},
+            {"texture_mip_reduction", stats.texture_pool.resident.dropped},
+            {"texture_lod_bias", stats.texture_pool.resident.bias},
             {"shader_health",
              {{"geometry", stats.geometry_shader_ok},
               {"lighting", stats.lighting_shader_ok},
@@ -542,11 +592,12 @@ RuntimeStateRecorder::build_state_json(const std::string& phase,
     return state;
 }
 
-void RuntimeStateRecorder::write_last_known() const {
+bool RuntimeStateRecorder::write_last_known() const {
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
-    std::ofstream output(m_config.artifact_dir / "last-known-runtime.json");
-    output << std::setw(2) << m_last_known << '\n';
+    return WriteJsonArtifact(m_config.artifact_dir / "last-known-runtime.json",
+                             m_last_known,
+                             "runtime last-known state");
 }
 
 RuntimeScenarioFrameRecorder::RuntimeScenarioFrameRecorder(
@@ -620,28 +671,6 @@ void RuntimeScenarioFrameRecorder::record_frame(
     sample.gl_debug_errors = gl_debug.errors;
     m_samples.push_back(sample);
 }
-
-namespace {
-
-// Flushes and closes an artifact stream, reporting a write or close failure that
-// would otherwise leave a truncated file behind while the caller reports success.
-bool FinishArtifactStream(std::ofstream& output,
-                          const std::filesystem::path& path,
-                          const char* description) {
-    output.flush();
-    if (!output) {
-        LUMINUMBRA_CORE_ERROR("Failed to write {}: {}", description, path.string());
-        return false;
-    }
-    output.close();
-    if (!output) {
-        LUMINUMBRA_CORE_ERROR("Failed to close {}: {}", description, path.string());
-        return false;
-    }
-    return true;
-}
-
-} // namespace
 
 bool RuntimeScenarioFrameRecorder::write_artifacts() const {
     if (!m_enabled) {
@@ -939,7 +968,8 @@ bool RuntimeBootMetricsRecorder::write_json(const std::filesystem::path& path) c
     }
 
     output << "{\n";
-    output << "  \"schema\": \"luminumbra.runtime_boot.v2\",\n";
+    output << "  \"schema\": \"luminumbra.runtime_boot.v3\",\n";
+    output << "  \"gl_renderer\": " << m_gl_renderer << ",\n";
     output << "  \"frames_requested\": " << m_target_frames << ",\n";
     output << "  \"frames_recorded\": " << m_frames.size() << ",\n";
     output << "  \"elapsed_ms\": " << elapsed_ms << ",\n";

@@ -239,14 +239,15 @@ inline void ApplyDepositDiffuseDrain(IrrigationGrid& g,
         if (!allows_index(i)) {
             continue;
         }
-        std::int32_t v = g.m_cells[i];
+        // Sum in 64 bits so an unsaturated caller-supplied deposit cannot overflow
+        // int32 before the clamp; the clamp then narrows back to the stored width.
         const std::int32_t d = (i < deposit.size()) ? deposit[i] : 0;
-        v += d;
+        std::int64_t v = std::int64_t{g.m_cells[i]} + d;
         if (v > kMoistureMax)
             v = kMoistureMax;
         if (v < kMoistureBaseline)
             v = kMoistureBaseline;
-        g.m_cells[i] = v;
+        g.m_cells[i] = static_cast<std::int32_t>(v);
     }
 
     // --- 2) diffuse: conservative integer 4-neighbour stencil, out-of-place ---
@@ -379,11 +380,10 @@ RunIrrigationOnTick(entt::registry& reg,
                                static_cast<std::size_t>(cx);
         // Nonnegative uint16 inputs obey min(cap, a+b): associative and
         // commutative. Capping before the grid's identical saturation prevents
-        // int32 overflow for dense rosters; telemetry retains the full int64 sum.
-        if (source_order == IrrigationSourceOrder::PermutationInvariant)
-            deposit[ci] = (std::min)(kMoistureMax, deposit[ci] + add);
-        else
-            deposit[ci] += add;
+        // int32 overflow for dense rosters in either source order (the cell is
+        // clamped to kMoistureMax right after, so the stored result is unchanged
+        // whenever no overflow occurred); telemetry retains the full int64 sum.
+        deposit[ci] = (std::min)(kMoistureMax, deposit[ci] + add);
         stats.deposited += add;
     }
 

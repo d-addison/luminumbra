@@ -1,7 +1,9 @@
 #pragma once
 
+#include "../ai/DistantPolicy.h"
 #include "../fields/FieldPageState.h"
 #include "IrrigationSystem.h"
+#include "RegionConsumerGate.h"
 #include "SoilNutrientSystem.h"
 
 #include <algorithm>
@@ -26,6 +28,34 @@ using ::Luminumbra::world::FoliageFieldPages;
 using ::Luminumbra::world::RegionKey;
 using ::Luminumbra::world::ScentCellKey;
 using FoliageCellMap = std::map<ScentCellKey, std::int32_t>;
+
+using PlantWindows = ::Luminumbra::world::RegionConsumerGate::PlantWindows;
+
+// Species phases can only add plant work. Pages, water and creatures retain
+// their sealed regional schedules. An engaged zero still acknowledges a thaw.
+inline std::optional<std::uint32_t>
+PlantPolicyWindow(const ::Luminumbra::world::ActiveRegionRecord& record,
+                  RegionKey key,
+                  const ai::DistantPlantRules& rules,
+                  const ::Luminumbra::world::WorldClock& clock,
+                  std::uint64_t stamp) {
+    using ::Luminumbra::world::RegionState;
+    if (record.state == RegionState::Frozen || stamp > clock.tick())
+        return {};
+    const auto elapsed = clock.tick() - stamp;
+    if (record.frozen_at) {
+        const auto resume =
+            ActiveRegionLedger::resume_window(key, record.frozen_at, clock, rules.resume_cap_ticks);
+        return static_cast<std::uint32_t>(std::min(elapsed, resume.elapsed_ticks));
+    }
+    if (record.state == RegionState::Reduced) {
+        const auto shift = std::min(record.cadence_shift, rules.max_cadence_shift);
+        if ((clock.tick() & ((std::uint64_t{1} << shift) - 1)) !=
+            ActiveRegionLedger::phase(key, shift))
+            return {};
+    }
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(elapsed, 65536));
+}
 
 inline ScentCellKey FoliageCell(const ::Luminumbra::Vec3& position) {
     if (!ActiveRegionLedger::valid_anchor(position))
@@ -291,6 +321,10 @@ public:
     struct Owner {
         FlatFoliageCells soil, moisture;
     };
+    void BindPlants(const PlantWindows& windows, std::uint64_t tick) {
+        m_plantWindows = &windows;
+        m_tick = tick;
+    }
     const Work& work() const {
         return m_work;
     }
@@ -441,6 +475,8 @@ private:
     };
     std::map<RegionKey, Sources> m_sources;
     bool m_sourcesPrepared = false;
+    const PlantWindows* m_plantWindows = nullptr;
+    std::uint64_t m_tick = 0;
     // A replay seals the selected registry. Each component pool has EnTT's
     // entity-mask bound; sources are collected and ordered once, then only
     // activated sources of due owners are visited during replay.
@@ -459,13 +495,21 @@ private:
             }
             const auto* growth = registry.try_get<const C::PlantGrowthComponent>(entity);
             const bool live_only = !growth || !registry.all_of<C::PlantTag>(entity);
-            const auto first =
+            auto first =
                 live_only ? std::numeric_limits<std::uint64_t>::max()
                 : owner   ? (growth->planted_tick == owner->region_stamp
                                  ? owner->region_stamp
                                  : owner->region_stamp + (owner->region_stamp !=
                                                         std::numeric_limits<std::uint64_t>::max()))
                           : growth->planted_tick;
+            if (m_plantWindows && owner && !live_only) {
+                const auto found = m_plantWindows->find(entity);
+                if (found != m_plantWindows->end()) {
+                    if (!found->second)
+                        return;
+                    first = std::max(first, m_tick - found->second + 1);
+                }
+            }
             m_sources[key].ordered.push_back({entity, cell, soil, first, live_only});
         };
         for (const auto entity : registry.view<const C::PlantTag,
@@ -505,14 +549,11 @@ private:
     std::map<RegionKey, Owner> m_owners;
     Work m_work;
 };
-// Materialized edits publish matching persisted stamps. Ordinary edits retain
-// that completion evidence while the owner still has a pending resume.
-inline std::uint64_t FoliagePriorTick(const ::Luminumbra::world::ActiveRegionRecord& record) {
-    if (record.frozen_at != 0 &&
-        !(record.last_edit != 0 && record.last_ticked == record.last_edit)) {
-        return record.frozen_at;
-    }
-    return record.last_ticked;
+// Only the exclusive materialization register can advance a pending foliage resume.
+inline std::uint64_t FoliagePriorTick(const ::Luminumbra::world::ActiveRegionRecord& record,
+                                      std::optional<std::uint64_t> completion) {
+    return std::max(record.frozen_at != 0 ? record.frozen_at : record.last_ticked,
+                    completion.value_or(0));
 }
 struct RegionalFoliageWindows {
     std::map<RegionKey, std::uint32_t> elapsed;
@@ -533,7 +574,9 @@ BuildRegionalFoliageWindows(const ActiveRegionLedger& ledger,
         }
         const auto& record = found->second;
         const auto old = previous.find(key);
-        auto prior = old == previous.end() ? FoliagePriorTick(record) : old->second;
+        const auto completion = ledger.foliage_completion(key);
+        auto prior = old == previous.end() ? FoliagePriorTick(record, completion)
+                                           : std::max(old->second, completion.value_or(0));
         if (record.frozen_at == 0) {
             prior = std::max(prior, record.first_active);
         }
@@ -546,10 +589,9 @@ BuildRegionalFoliageWindows(const ActiveRegionLedger& ledger,
                                        .elapsed_ticks
                                  : std::min<std::uint64_t>(clock.tick() - prior, 65536);
         // Scheduling stamps last_ticked before foliage sees a new owner.
-        // Its first due tick still runs once. Only materialization can advance
-        // last_ticked beyond the canonical scheduler tick; an ordinary edit at
-        // that scheduled tick must not suppress the unconsumed first tick.
-        const bool materialized = record.last_ticked > ledger.tick();
+        // Its first due tick still runs once unless materialization completed
+        // this exact tick, including when the scheduler has already stamped it.
+        const bool materialized = completion && completion.value_or(0) == clock.tick();
         result.elapsed[key] = static_cast<std::uint32_t>(
             elapsed == 0 && old == previous.end() && record.frozen_at == 0 && !materialized
                 ? 1
@@ -611,6 +653,12 @@ public:
                 }
             }
         }
+    }
+    void BindPlants(const PlantWindows& windows) {
+        if (!m_tick) {
+            throw std::logic_error("Plant windows need a replay tick");
+        }
+        m_replay.BindPlants(windows, *m_tick);
     }
     [[nodiscard]] std::uint32_t remaining_steps() const {
         return m_maximum - m_step;

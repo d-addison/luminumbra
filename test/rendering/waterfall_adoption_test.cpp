@@ -357,6 +357,117 @@ TEST(WaterfallLatticeStep, FractionalStepsDoNotSurveyBeyondTheWindow) {
     }
 }
 
+// Crest coordinates come straight from the lattice, so every crest must sit on a multiple
+// of the effective step measured from the window corner.
+void ExpectCrestsOnLattice(const std::vector<Luminumbra::World::WaterfallSite>& sites,
+                           int half,
+                           float step) {
+    for (const auto& site : sites) {
+        for (const float coordinate : {site.crest.x, site.crest.z}) {
+            const double index = (static_cast<double>(coordinate) + half) / step;
+            EXPECT_NEAR(index, std::round(index), 1.0e-3)
+                << "crest " << coordinate << " off the " << step << " m lattice";
+        }
+    }
+}
+
+TEST(WaterfallLatticeStep, FractionalStepsSurveyExactlyTheRequestedLattice) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    struct Case {
+        float step;
+        int side;
+    };
+    // side = floor(128 / step) + 1 over the 64 m half extent.
+    for (const Case c : {Case{1.5f, 86}, Case{2.5f, 52}, Case{3.5f, 37}}) {
+        SCOPED_TRACE(c.step);
+        WaterfallDetectParams params;
+        params.half_extent = 64;
+        params.lattice_step = c.step;
+        Luminumbra::World::WaterfallSurveyStats stats;
+        const auto sites = DetectWaterfalls(world, params, &stats);
+        EXPECT_FLOAT_EQ(stats.lattice.step, c.step);
+        EXPECT_EQ(stats.lattice.side, c.side);
+        EXPECT_EQ(stats.river_samples, static_cast<std::int64_t>(c.side) * c.side);
+        ASSERT_FALSE(sites.empty());
+        ExpectCrestsOnLattice(sites, 64, c.step);
+    }
+}
+
+TEST(WaterfallLatticeStep, SubOneStepsSurveyExactlyTheRequestedLattice) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    struct Case {
+        float step;
+        int side;
+    };
+    for (const Case c : {Case{0.5f, 257}, Case{0.75f, 171}}) {
+        SCOPED_TRACE(c.step);
+        WaterfallDetectParams params;
+        params.half_extent = 64;
+        params.lattice_step = c.step;
+        Luminumbra::World::WaterfallSurveyStats stats;
+        const auto sites = DetectWaterfalls(world, params, &stats);
+        EXPECT_FLOAT_EQ(stats.lattice.step, c.step);
+        EXPECT_EQ(stats.lattice.side, c.side);
+        EXPECT_EQ(stats.river_samples, static_cast<std::int64_t>(c.side) * c.side);
+        ExpectCrestsOnLattice(sites, 64, c.step);
+    }
+}
+
+TEST(WaterfallLatticeStep, DegenerateStepsAreValidatedByTheDetector) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    constexpr float kDefaultStep = Luminumbra::World::WaterfallDetectParams{}.lattice_step;
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    struct Case {
+        float requested;
+        float effective;
+        int side;
+    };
+    // A 16 m window: 0.5 m needs 33 samples per axis, 4 m needs 5.
+    for (const Case c : {Case{0.0f, 0.5f, 33},
+                         Case{-0.0f, 0.5f, 33},
+                         Case{-2.0f, 0.5f, 33},
+                         Case{0.1f, 0.5f, 33},
+                         Case{kNaN, kDefaultStep, 5},
+                         Case{kInf, kDefaultStep, 5},
+                         Case{-kInf, kDefaultStep, 5}}) {
+        SCOPED_TRACE(c.requested);
+        WaterfallDetectParams params;
+        params.half_extent = 8;
+        params.lattice_step = c.requested;
+        Luminumbra::World::WaterfallSurveyStats stats;
+        (void)DetectWaterfalls(world, params, &stats);
+        EXPECT_FLOAT_EQ(stats.lattice.step, c.effective);
+        EXPECT_EQ(stats.lattice.side, c.side);
+        EXPECT_EQ(stats.river_samples, static_cast<std::int64_t>(c.side) * c.side);
+    }
+}
+
+TEST(WaterfallLatticeStep, IntegralDefaultSurveyOfTheSeedCensusWorldIsUnchanged) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Systems::TerrainGenParams{}, 424242);
+    const WaterfallDetectParams defaults;
+    ASSERT_FLOAT_EQ(defaults.lattice_step, 4.0f);
+    ASSERT_EQ(defaults.half_extent, 768);
+    Luminumbra::World::WaterfallSurveyStats stats;
+    const auto sites = DetectWaterfalls(world, defaults, &stats);
+    EXPECT_FLOAT_EQ(stats.lattice.step, 4.0f);
+    EXPECT_EQ(stats.lattice.side, 385);
+    EXPECT_EQ(stats.river_samples, 385 * 385);
+    ExpectCrestsOnLattice(sites, 768, 4.0f);
+    // Measured on the unmodified integral-step arithmetic; any change to the survey of the
+    // shipped defaults changes this list.
+    EXPECT_EQ(sites.size(), 303u);
+    EXPECT_EQ(HashWaterfallSites(sites), 13550912307884458580ull);
+}
+
 // The survey reads only generated noise (terrain height, river and lake surfaces), so a
 // terraform edit advances the water epoch and re-keys the render cache without changing
 // the site set. The simulation's crest-column cache is therefore correct to stay keyed on
@@ -766,6 +877,7 @@ public:
     unsigned deleted_buffers = 0;
     unsigned deleted_arrays = 0;
     bool fail_generation = false;
+    bool fail_storage = false;
 
 private:
     static UploadCapture*& Active() {
@@ -776,17 +888,23 @@ private:
     // context-free fixture pattern. One fixed-capacity mapping serves both rings;
     // update writes only one ring at a time and these tests never submit a draw.
     std::vector<ParticlePass::InstanceRecord> m_instances;
+    std::vector<ParticlePass::HistoryRecord> m_history;
     static void* GLAPIENTRY MapInstances(GLenum, GLintptr offset, GLsizeiptr bytes, GLbitfield) {
         EXPECT_EQ(offset, 0);
-        EXPECT_EQ(bytes,
-                  static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
-                                          sizeof(ParticlePass::InstanceRecord)));
-        if (offset != 0 || bytes != static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
-                                                            sizeof(ParticlePass::InstanceRecord))) {
-            return nullptr;
+        constexpr auto kInstanceBytes = static_cast<GLsizeiptr>(
+            ParticlePass::kMaxInstances * sizeof(ParticlePass::InstanceRecord));
+        constexpr auto kHistoryBytes = static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
+                                                               sizeof(ParticlePass::HistoryRecord));
+        if (offset == 0 && bytes == kInstanceBytes) {
+            Active()->m_instances.resize(ParticlePass::kMaxInstances);
+            return Active()->m_instances.data();
         }
-        Active()->m_instances.resize(ParticlePass::kMaxInstances);
-        return Active()->m_instances.data();
+        if (offset == 0 && bytes == kHistoryBytes) {
+            Active()->m_history.resize(ParticlePass::kMaxInstances);
+            return Active()->m_history.data();
+        }
+        ADD_FAILURE() << "unexpected particle mapping size: " << bytes;
+        return nullptr;
     }
     static void GLAPIENTRY Gen(GLsizei count, GLuint* names) {
         for (GLsizei index = 0; index < count; ++index)
@@ -820,12 +938,21 @@ private:
         EXPECT_EQ(source, nullptr);
         ASSERT_GE(bytes, 0);
         ASSERT_LE(bytes, static_cast<GLsizeiptr>(64 * 1024));
+        Active()->m_allocated = Active()->fail_storage ? 0 : static_cast<GLint>(bytes);
+        if (Active()->fail_storage)
+            return;
         Active()->current_page_base = Active()->received.size();
         ASSERT_LT(Active()->m_bound_buffer, Active()->m_page_bases.size());
         Active()->m_page_bases[Active()->m_bound_buffer] = Active()->current_page_base;
         const auto count = static_cast<std::size_t>(bytes) / sizeof(float);
         ASSERT_LE(Active()->received.size(), 1000u * 72u - count);
         Active()->received.resize(Active()->received.size() + count);
+    }
+    GLint m_allocated = 0;
+    static void GLAPIENTRY Size(GLenum target, GLenum parameter, GLint* value) {
+        EXPECT_EQ(target, GL_ARRAY_BUFFER);
+        EXPECT_EQ(parameter, GL_BUFFER_SIZE);
+        *value = Active()->m_allocated;
     }
     static void GLAPIENTRY SubData(GLenum, GLintptr offset, GLsizeiptr bytes, const void* source) {
         ASSERT_GE(offset, 0);
@@ -848,6 +975,7 @@ private:
     ReplaceEntryPoint<PFNGLGENBUFFERSPROC> m_gen_buffers{glad_glGenBuffers, GenBuffers};
     ReplaceEntryPoint<PFNGLBINDVERTEXARRAYPROC> m_bind_array{glad_glBindVertexArray, BindArray};
     ReplaceEntryPoint<PFNGLBINDBUFFERPROC> m_bind_buffer{glad_glBindBuffer, BindBuffer};
+    ReplaceEntryPoint<PFNGLGETBUFFERPARAMETERIVPROC> m_size{glad_glGetBufferParameteriv, Size};
     ReplaceEntryPoint<PFNGLBUFFERDATAPROC> m_data{glad_glBufferData, Data};
     ReplaceEntryPoint<PFNGLBUFFERSUBDATAPROC> m_sub_data{glad_glBufferSubData, SubData};
     ReplaceEntryPoint<PFNGLVERTEXATTRIBPOINTERPROC> m_attribute{glad_glVertexAttribPointer,
@@ -886,6 +1014,88 @@ WaterfallPass::PreparedGeometry Geometry(std::size_t sites) {
     return geometry;
 }
 
+TEST(WaterfallAdoption, FailedPageStorageDoesNotPublishOrAdvanceAndCanRetry) {
+    UploadCapture capture;
+    WaterfallPass pass;
+    ParticlePass particles;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    auto geometry = Geometry(228);
+    const auto original = geometry.vertices;
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_FALSE(pass.adopt_next(&particles, root));
+    capture.fail_storage = true;
+    EXPECT_THROW(pass.adopt_next(&particles, root), std::runtime_error);
+    particles.rebuild_emitter_descriptors(777, 0);
+    EXPECT_EQ(particles.emitter_descriptors().size(), 1u);
+    EXPECT_EQ(capture.writes.size(), 1u);
+    EXPECT_EQ(capture.deleted_buffers, 1u);
+    EXPECT_EQ(capture.deleted_arrays, 1u);
+    capture.fail_storage = false;
+    for (unsigned site = 1; site < 32; ++site)
+        EXPECT_EQ(pass.adopt_next(&particles, root), site == 31);
+    particles.rebuild_emitter_descriptors(777, 1);
+    EXPECT_EQ(particles.emitter_descriptors().size(), 32u);
+    EXPECT_EQ(capture.writes, (std::vector<std::size_t>{227 * 288, 288}));
+    EXPECT_EQ(capture.received, original);
+    pass.destroy_geometry();
+    EXPECT_EQ(capture.deleted_buffers, 3u);
+    EXPECT_EQ(capture.deleted_arrays, 3u);
+}
+
+TEST(WaterfallAdoption, DryUphillCellCannotFeedASheet) {
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    Luminumbra::Rendering::WaterfallSite site;
+    site.crest = {0.0f, world.GetTerrainHeightAt(0, 0), 0.0f};
+    // The centre of the first cell is uphill of the surveyed lip.
+    std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), site.crest.y + 0.4f);
+    std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 0);
+    EXPECT_FLOAT_EQ(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.0f);
+    chunk->water_depth_mm.front() = 125;
+    EXPECT_FLOAT_EQ(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.5f);
+}
+
+TEST(WaterfallAdoption, LandingAndPoolTrackGridArrivalMovementAndRemoval) {
+    UploadCapture capture;
+    WaterfallPass pass;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    auto geometry = Geometry(1);
+    auto& site = geometry.sites.front();
+    const float bed = world.GetTerrainHeightAt(0.5f, 0.5f);
+    site.crest = {-3.5f, bed + 8.0f, 0.5f};
+    site.foot = {0.5f, bed + 2.0f, 0.5f};
+    site.terrain_anchors_known = 1;
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_TRUE(pass.adopt_next(nullptr, {}));
+    const auto check = [&](float y) {
+        pass.update_liveness(world, nullptr);
+        EXPECT_FLOAT_EQ(pass.sheet_uniforms(0).foot_y, y);
+        EXPECT_FLOAT_EQ(pass.waterfall_sites()[0].foot.y, bed + 2.0f);
+        for (const auto vertex : {1u, 2u, 4u})
+            EXPECT_FLOAT_EQ(capture.received.at(vertex * 6 + 1), y);
+        for (std::size_t vertex = 6; vertex < 12; ++vertex)
+            EXPECT_FLOAT_EQ(capture.received.at(vertex * 6 + 1), y + 0.10f);
+    };
+    for (const int depth : {500, 1500, 0}) {
+        const float y = bed + static_cast<float>(depth) * 0.001f;
+        std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), depth);
+        std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), y);
+        check(y);
+    }
+    chunk->has_water_sim.store(false);
+    check(bed);
+    pass.destroy_geometry();
+}
+
 TEST(WaterfallAdoption, UploadIsBoundedAndRetainsEveryVertexInOrder) {
     UploadCapture capture;
     WaterfallPass pass;
@@ -911,14 +1121,15 @@ TEST(WaterfallAdoption, UploadIsBoundedAndRetainsEveryVertexInOrder) {
     EXPECT_EQ(capture.deleted_arrays, 5u);
 }
 
-void ExpectSheetUniformsMatchUploadedTop(const WaterfallPass& pass,
-                                         std::size_t index,
-                                         float top_y) {
+void ExpectSheetUniformsMatchUpload(const WaterfallPass& pass,
+                                    std::size_t index,
+                                    float top_y,
+                                    float foot_y) {
     const auto uniforms = pass.sheet_uniforms(index);
     EXPECT_FLOAT_EQ(uniforms.crest_y, top_y);
     EXPECT_FLOAT_EQ(uniforms.crest_y, pass.sheet_diagnostic(index).top_y);
     EXPECT_NE(uniforms.crest_y, pass.waterfall_sites()[index].crest.y);
-    EXPECT_FLOAT_EQ(uniforms.foot_y, pass.waterfall_sites()[index].foot.y);
+    EXPECT_FLOAT_EQ(uniforms.foot_y, foot_y);
     EXPECT_FLOAT_EQ(uniforms.live_factor, pass.sheet_diagnostic(index).live_factor);
 }
 
@@ -932,14 +1143,15 @@ void ExpectAdoptedSheetUniforms(const WaterfallPass& pass, const std::vector<flo
     const auto count = pass.waterfall_sites().size();
     ASSERT_EQ(vertices.size(), count * 72);
     for (std::size_t index = 0; index < count; ++index) {
-        ExpectSheetUniformsMatchUploadedTop(pass, index, vertices[index * 72 + 1]);
+        ExpectSheetUniformsMatchUpload(
+            pass, index, vertices[index * 72 + 1], vertices[index * 72 + 7]);
         EXPECT_FLOAT_EQ(pass.sheet_uniforms(index).live_factor, 0.0f);
     }
     ExpectMissingSheetUniforms(pass, count);
     ExpectMissingSheetUniforms(pass, std::numeric_limits<std::size_t>::max());
 }
 
-TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitions) {
+TEST(WaterfallAdoption, HeightUpdatesBoundVisitsPreservePagesAndFollowGridTransitions) {
     UploadCapture capture;
     WaterfallPass pass;
     auto params = Luminumbra::Test::SyntheticTerrainParams();
@@ -956,6 +1168,7 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
     auto geometry = Geometry(kSiteCount);
     for (auto& site : geometry.sites) {
         site.crest = {0.5f, bed + 3.82f, 0.5f};
+        site.foot = site.crest;
     }
     auto expected = geometry.vertices;
     pass.begin_adoption(std::move(geometry));
@@ -971,14 +1184,14 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
         for (std::size_t frame = 0; frame < kUpdateFrames; ++frame) {
             const auto previous = capture.writes.size();
             pass.update_liveness(world, nullptr);
-            EXPECT_LE(capture.writes.size() - previous, 16u * 3u);
+            EXPECT_LE(capture.writes.size() - previous, 16u);
         }
-        EXPECT_EQ(capture.writes.size() - writes_before, kSiteCount * 3u);
+        EXPECT_EQ(capture.writes.size() - writes_before, kSiteCount);
         for (std::size_t index = 0; index < kSiteCount; ++index) {
             EXPECT_FLOAT_EQ(pass.sheet_diagnostic(index).top_y, target);
-            ExpectSheetUniformsMatchUploadedTop(pass, index, target);
-            for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
-                expected[index * 72 + vertex * 6 + 1] = target;
+            ExpectSheetUniformsMatchUpload(pass, index, target, target);
+            for (std::size_t vertex = 0; vertex < 12; ++vertex) {
+                expected[index * 72 + vertex * 6 + 1] = target + (vertex >= 6 ? 0.10f : 0.0f);
             }
         }
         EXPECT_EQ(capture.received, expected); // Includes every foot, pool and normal component.
@@ -1008,7 +1221,7 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
     std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed - 1.0f);
     ASSERT_NO_FATAL_FAILURE(expect_updates(bed)); // Live surfaces below the bed clamp to it.
     chunk->has_water_sim.store(false);
-    ASSERT_NO_FATAL_FAILURE(expect_updates(bed)); // Losing a grid is still one state change.
+    // Losing a grid at the same height needs no new upload.
     ASSERT_NO_FATAL_FAILURE(expect_quiet());
     pass.destroy_geometry();
     EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, 0.0f);
@@ -1019,8 +1232,9 @@ TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitio
     EXPECT_TRUE(pass.adopt_next(nullptr, {}));
     auto supported_geometry = Geometry(1);
     supported_geometry.sites[0].crest = {0.5f, bed + 3.82f, 0.5f};
-    for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
-        supported_geometry.vertices[vertex * 6 + 1] = bed;
+    supported_geometry.sites[0].foot = supported_geometry.sites[0].crest;
+    for (std::size_t vertex = 0; vertex < 12; ++vertex) {
+        supported_geometry.vertices[vertex * 6 + 1] = bed + (vertex >= 6 ? 0.10f : 0.0f);
     }
     pass.begin_adoption(std::move(supported_geometry));
     ASSERT_TRUE(pass.adopt_next(nullptr, {}));
@@ -1056,13 +1270,13 @@ TEST(WaterfallAdoption, AddsOneSprayPerFrameInSiteOrderWithExistingCap) {
     UploadCapture capture;
     WaterfallPass pass;
     ParticlePass particles;
-    auto geometry = Geometry(30);
+    auto geometry = Geometry(40);
     for (std::size_t index = 0; index < geometry.sites.size(); ++index)
         geometry.sites[index].foot.x = static_cast<float>(index);
     pass.begin_adoption(std::move(geometry));
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
-    for (std::size_t frame = 0; frame < 24; ++frame) {
-        EXPECT_EQ(pass.adopt_next(&particles, root), frame == 23);
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        EXPECT_EQ(pass.adopt_next(&particles, root), frame == 31);
         particles.rebuild_emitter_descriptors(123, 0);
         ASSERT_EQ(particles.emitter_descriptors().size(), frame + 1);
         EXPECT_EQ(particles.emitter_descriptors().back().origin_region[0],
@@ -1160,12 +1374,12 @@ TEST(WaterfallAdoption, RepeatedLoadCyclesReplaceSprayAndKeepOtherEmitters) {
                                                glm::vec3(-50.0f, 0.0f, 0.0f));
     ASSERT_NE(sparkle, ParticlePass::kInvalidEmitter);
     for (unsigned cycle = 0; cycle < 6; ++cycle) {
-        auto geometry = Geometry(30);
+        auto geometry = Geometry(40);
         for (auto& site : geometry.sites)
             site.foot.x = static_cast<float>(100 + cycle);
         pass.begin_adoption(std::move(geometry));
-        for (unsigned frame = 0; frame < 24; ++frame) {
-            EXPECT_EQ(pass.adopt_next(&particles, root), frame == 23);
+        for (unsigned frame = 0; frame < 32; ++frame) {
+            EXPECT_EQ(pass.adopt_next(&particles, root), frame == 31);
             // Interleave weather and a splash template with spray so replacement
             // also exercises the cached indices of surviving emitters.
             if (cycle == 0 && frame == 0) {
@@ -1181,7 +1395,7 @@ TEST(WaterfallAdoption, RepeatedLoadCyclesReplaceSprayAndKeepOtherEmitters) {
         particles.set_precipitation(particle_root, glm::vec3(0.0f), 1.0f, 1.0f);
         EXPECT_TRUE(pass.adopt_next(&particles, root));
         particles.rebuild_emitter_descriptors(123, 0);
-        ASSERT_EQ(particles.emitter_descriptors().size(), 28u);
+        ASSERT_EQ(particles.emitter_descriptors().size(), 36u);
         EXPECT_EQ(particles.emitter_descriptors().front().id, sparkle);
         EXPECT_EQ(particles.emitter_descriptors().front().origin_region[0], -50000);
     }
@@ -1517,6 +1731,33 @@ protected:
     UploadCapture capture;
     ParticlePass particles;
 };
+
+TEST_F(WaterfallLiveness, SprayFollowsThePoolWithoutMovingAuthoredDescriptors) {
+    WaterfallPass pass;
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const float bed = world.GetTerrainHeightAt(0.5f, 0.5f);
+    auto geometry = Geometry(1);
+    auto& site = geometry.sites[0];
+    site.crest = {-3.5f, bed + 12.0f, 0.5f};
+    site.foot = {0.5f, bed + 4.0f, 0.5f};
+    site.drop_height = 8.0f;
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_TRUE(pass.adopt_next(&particles, std::filesystem::path(LUMINUMBRA_SOURCE_ROOT)));
+    particles.rebuild_emitter_descriptors(123, 0);
+    const auto hash = particles.emitter_descriptor_hash();
+    pass.update_liveness(world, &particles);
+    particles.update(0.05f);
+    const auto states = particles.live_particle_states();
+    ASSERT_FALSE(states.empty());
+    for (const auto& state : states) {
+        // The authored one-metre plume starts at the pool, with one step of motion.
+        EXPECT_NEAR(state.pos.y, bed + 0.5f, 1.0f);
+    }
+    particles.rebuild_emitter_descriptors(123, 0);
+    EXPECT_EQ(particles.emitter_descriptor_hash(), hash);
+    pass.destroy_geometry();
+}
 
 TEST_F(WaterfallLiveness, SprayUsesSiteFactorsAndRetiredParticlesFinishTheirLifetime) {
     ASSERT_NE(particles.add_waterfall_spray(spray, glm::vec3(0), 8, 4, 1),

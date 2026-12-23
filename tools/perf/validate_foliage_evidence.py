@@ -10,6 +10,7 @@ import re
 import struct
 
 from fixture_paths import read_bytes, resolve_reference
+from gl_renderer import require_hardware_gl_renderer
 
 
 # Recorded foliage byte hashes retain the historical FNV-1a seed.
@@ -92,6 +93,10 @@ def validate(root: Path):
     require(report['schema'] == 'luminumbra.foliage_instancing.v3', 'v3 evidence required')
     require(report['profile'] == 'luminumbra.foliage_control.v2', 'wrong workload profile')
     require(not report.get('refusal'), 'producer refused')
+    try:
+        renderer = require_hardware_gl_renderer(report)
+    except ValueError as error:
+        raise Refusal(str(error)) from error
     require(report['functional_control']['passed'] is True, 'functional controls failed')
     require(report['qualification']['visual_approved'] is False, 'visual approval is outside this gate')
     require(report['gl_debug']['errors'] == 0, 'GL errors')
@@ -132,14 +137,16 @@ def validate(root: Path):
             'no independently rebuilt output')
     require(0 < integer(r['first_generation']) < integer(r['second_generation']) == calm['build_generation'] and
             0 < integer(r['first_frame']) < integer(r['second_frame']) == calm['build_frame'], 'rebuild provenance')
-    require(integer(r['input_hash']) > 0 and r['stride_bytes'] == 36, 'input identity/record format')
+    # The original records end with facing. Seasonal records append a palette index.
+    stride = integer(r['stride_bytes'])
+    require(integer(r['input_hash']) > 0 and stride in (36, 40), 'input identity/record format')
     count = integer(r['first_count'])
     require(100000 <= count <= 262144 and count == r['second_count'], 'rebuild counts')
     require(r['first_artifact'] == 'foliage-rebuild-first.bin' and
             r['second_artifact'] == 'foliage-rebuild-second.bin', 'fixed distinct rebuild paths required')
-    first = local(root, r['first_artifact'], 262144 * 36)
-    second = local(root, r['second_artifact'], 262144 * 36)
-    require(len(first) == len(second) == count * 36 and first == second, 'raw rebuild bytes differ')
+    first = local(root, r['first_artifact'], 262144 * stride)
+    second = local(root, r['second_artifact'], 262144 * stride)
+    require(len(first) == len(second) == count * stride and first == second, 'raw rebuild bytes differ')
     require(fnv(first) == r['first_hash'] == r['second_hash'] == calm['instance_snapshot_hash'], 'raw rebuild hashes')
     artifacts[r['first_artifact']] = first; artifacts[r['second_artifact']] = second
     coverage = report['coverage_density']; fade = report['distance_fade']
@@ -148,10 +155,13 @@ def validate(root: Path):
             'coverage/fade workload identity')
     within = 0
     eye = calm['camera']['position']
-    for offset in range(0, len(first), 36):
+    for offset in range(0, len(first), stride):
         x, y, z, half_width, height = struct.unpack_from('<5f', first, offset)
         require(all(math.isfinite(v) for v in (x,y,z,half_width,height)) and half_width > 0 and height > 0,
                 'invalid raw instance')
+        if stride == 40:
+            ramp, = struct.unpack_from('<f', first, offset + 36)
+            require(ramp.is_integer() and 0 <= ramp <= 256, 'invalid seasonal palette index')
         if math.hypot(x-eye[0], z-eye[2]) <= 92: within += 1
     require(within == count == coverage['instances_within_ring'] and fade['instances_beyond_fade'] == 0 and
             abs(number(coverage['calibrated_count_ratio']) - count/873813) < 1e-9 and
@@ -164,13 +174,13 @@ def validate(root: Path):
             motion['rasterizer_discard'] is False and motion['instances_per_phase'] == 64 and
             motion['vertices_per_instance'] == 12, 'invalid actual-draw vertex format')
     require(motion['windy_instance_artifact'] == 'foliage-windy.bin', 'windy artifact path')
-    wind_bytes = local(root, 'foliage-windy.bin', 262144 * 36)
+    wind_bytes = local(root, 'foliage-windy.bin', 262144 * stride)
     require(len(wind_bytes) == len(first) and fnv(wind_bytes) == windy['instance_snapshot_hash'], 'windy raw build')
     artifacts['foliage-windy.bin'] = wind_bytes
     # Every instance must preserve geometry and order; ONLY its wind words may change.
-    for offset in range(0, len(first), 36):
+    for offset in range(0, len(first), stride):
         require(first[offset:offset+24] == wind_bytes[offset:offset+24] and
-                first[offset+32:offset+36] == wind_bytes[offset+32:offset+36], 'wind changed instance geometry')
+                first[offset+32:offset+stride] == wind_bytes[offset+32:offset+stride], 'wind changed instance geometry')
         expected = 6.0 if first[offset+23] else 0.0
         require(struct.unpack_from('<2f', first, offset+24) == (0.0, 0.0) and
                 struct.unpack_from('<2f', wind_bytes, offset+24) == (expected, 0.0), 'instance wind words')
@@ -195,7 +205,7 @@ def validate(root: Path):
             a['blade_heights'] == b['blade_heights'] and a['sways'] == b['sways'], 'unmatched vertex controls')
     roots = []; tips = []; controls = []; visible = 0
     for blade in range(64):
-        offset = (a['first_instance'] + blade) * 36
+        offset = (a['first_instance'] + blade) * stride
         x, y, z, half_width, height = struct.unpack_from('<5f', first, offset)
         facing = struct.unpack_from('<e', first, offset+34)[0]
         sways = first[offset+23] != 0
@@ -210,7 +220,7 @@ def validate(root: Path):
             require(va[3] == vb[3] == int(tip), 'vertex identity/height class')
             yaw = facing + (1.5707963 if j >= 6 else 0)
             side = -1 if j % 6 in (0, 2, 5) else 1
-            expected = [x + math.cos(yaw)*side*half_width, y + (height if tip else -.06),
+            expected = [x + math.cos(yaw)*side*half_width, y + (height if tip else 0),
                         z + math.sin(yaw)*side*half_width]
             require(math.dist(va[:3], expected) <= .0001, 'calm vertices do not belong to selected actual instances')
             for vertex in (va, vb):
@@ -234,6 +244,7 @@ def validate(root: Path):
             len(samples) == 64, 'weakened timing contract')
     for name in ('gl_vendor', 'gl_renderer', 'gl_version'):
         require(type(timer[name]) is str and bool(timer[name].strip()), 'missing actual GL identity')
+        require(timer[name] == renderer[name.removeprefix('gl_')], 'GPU timer differs from gl_renderer')
     frames = set(); counts = [0, 0]; values = []; previous = 0
     for index, sample in enumerate(samples):
         phase_index = integer(sample['phase']) - 1
@@ -251,6 +262,7 @@ def validate(root: Path):
     require(report['passed'] is True and report['qualification']['status'] == 'complete' and
             report['qualification']['missing'] == [], 'producer full qualification failed')
     return {'schema': 'luminumbra.foliage_evidence_validation.v1', 'passed': True,
+            'gl_renderer': renderer,
             'visual_approved': False, 'rebuild_bytes': len(first), 'sampled_vertices': 1536,
             'unique_gpu_frames': 64, 'gpu_mean_ms': sum(values)/64, 'gpu_maximum_ms': max(values),
             'scope': 'same-device native renderer; not cross-host or Blender edit latency',

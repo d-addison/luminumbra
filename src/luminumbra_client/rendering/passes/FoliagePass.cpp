@@ -2,14 +2,14 @@
 #include "../FarWorldReplay.h"
 #include "../FoliageGroundMesh.h"
 #include "../FoliageGroundWork.h"
+#include "../SurfaceWeatherFrame.h"
+#include "../TraceFieldRenderMirror.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
-#include "rendering/AttributedGl.h"
-#include "rendering/BenchmarkGpuQueries.h"
+#include "rendering/rhi/DebugGroups.h"
+#include "rendering/rhi/DrawResources.h"
+#include "rendering/rhi/GraphicsDevice.h"
 
-#include "GBufferPass.h"
-#include "LightingPass.h"
-#include "PassGlHelpers.h"
 #include "app/FrameAttribution.h"
 #include "app/RenderMeasurement.h"
 #include "core/Log.h"
@@ -27,7 +27,6 @@
 #include <glm/ext/vector_float4.hpp>
 #include <glm/ext/vector_int3.hpp>
 #include <glm/geometric.hpp>
-#include <glm/gtc/type_ptr.hpp>
 #include <glm/trigonometric.hpp>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -49,7 +48,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -61,8 +59,9 @@ void GpuPassTimer::begin() const {
     if (benchmark) {
         benchmark->begin_pass(pass);
     }
-    if (begin_query != 0) {
-        glQueryCounter(begin_query, GL_TIMESTAMP);
+    if (begin_query) {
+        *issued = false;
+        Rhi::Timestamps::stamp(begin_query);
     }
 }
 
@@ -70,8 +69,8 @@ void GpuPassTimer::end() const {
     if (benchmark) {
         benchmark->end_pass(pass);
     }
-    if (end_query != 0) {
-        glQueryCounter(end_query, GL_TIMESTAMP);
+    if (end_query) {
+        Rhi::Timestamps::stamp(end_query);
         *issued = true;
     }
 }
@@ -119,11 +118,10 @@ private:
     std::chrono::steady_clock::time_point m_start{};
 };
 
-// the foliage async-readback ring slot layout is
-// [u32 instanceCount][kMaxInstances blade records]. The count is copied from
-// m_count_ssbo (DrawArraysIndirectCommand.instanceCount, at byte offset
-// sizeof(GLuint)*2); the blades follow it.
-constexpr std::size_t kReadbackCountBytes = sizeof(GLuint);
+// The ring stores the indirect instance count followed by the blade records.
+constexpr std::size_t kReadbackCountBytes = sizeof(u32);
+constexpr std::ptrdiff_t kInstanceCountOffset =
+    FoliagePass::kGrassDrawCommandOffsetBytes + sizeof(u32);
 
 // splitmix64 -- the same deterministic mixer the  particle pass uses for seed
 // derivation. PURE: no global RNG, no world-seed offset consumed.
@@ -144,6 +142,13 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     mix(chunk.extent_m);
     mix(chunk.biome_id);
     mix(chunk.density);
+    if (chunk.climate) {
+        mix(chunk.climate->signature);
+    }
+    if (!chunk.density_corners) {
+        return hash;
+    }
+    mix(*chunk.density_corners);
     return hash;
 }
 
@@ -188,45 +193,20 @@ FoliagePass::placement_hash(int chunk_x, int chunk_z, u8 biome_id, uint32_t inst
 }
 
 void FoliagePass::init_shader(const std::filesystem::path& root_path) {
-    m_shader = std::make_unique<Shader>(
-        (root_path / "res/shaders/foliage.vert").string().c_str(),
-        (root_path / "res/shaders/foliage.frag").string().c_str(),
-        std::vector<std::string>{"VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"});
-    cache_draw_uniforms();
-}
-
-void FoliagePass::cache_draw_uniforms() {
-    m_draw_uniforms = {};
-    m_draw_shader_generation = 0;
-    if (!m_shader || !m_shader->IsValid())
-        return;
-    const auto program = m_shader->Id();
-    m_draw_uniforms = {
-        .view = glGetUniformLocation(program, "u_view"),
-        .projection = glGetUniformLocation(program, "u_projection"),
-        .camera_pos = glGetUniformLocation(program, "u_cameraPos"),
-        .time = glGetUniformLocation(program, "u_time"),
-        .sway_amplitude = glGetUniformLocation(program, "u_swayAmplitude"),
-        .sway_speed = glGetUniformLocation(program, "u_swaySpeed"),
-        .fade_start = glGetUniformLocation(program, "u_fadeStart"),
-        .fade_end = glGetUniformLocation(program, "u_fadeEnd"),
-        .sun_direction = glGetUniformLocation(program, "u_sunDirection"),
-        .sun_color = glGetUniformLocation(program, "u_sunColor"),
-        .sun_intensity = glGetUniformLocation(program, "u_sunIntensity"),
-        .ambient_color = glGetUniformLocation(program, "u_ambientColor"),
-        .moon_dir = glGetUniformLocation(program, "u_moonDir"),
-        .moon_radiance = glGetUniformLocation(program, "u_moonRadiance"),
-        .moon_illumination = glGetUniformLocation(program, "u_moonIllum"),
-        .exposure = glGetUniformLocation(program, "u_exposure"),
-        .cloud_shadow_enabled = glGetUniformLocation(program, "u_cloudShadowEnabled"),
-        .cloud_scroll_offset = glGetUniformLocation(program, "u_cloudScrollOffset"),
-        .cloud_coverage_amount = glGetUniformLocation(program, "u_cloudCoverageAmount"),
-        .cloud_biome_variation = glGetUniformLocation(program, "u_cloudBiomeVariation"),
-        .cloud_plane_height = glGetUniformLocation(program, "u_cloudPlaneHeight"),
-        .cloud_shadow_strength = glGetUniformLocation(program, "u_cloudShadowStrength"),
-        .cloud_sun_dir = glGetUniformLocation(program, "u_cloudSunDir"),
-    };
-    m_draw_shader_generation = m_shader->ProgramGeneration();
+    const auto vertex = (root_path / "res/shaders/foliage.vert").string();
+    const auto fragment = (root_path / "res/shaders/foliage.frag").string();
+    const bool feedback = Rhi::foliage_feedback_supported();
+    if (feedback) {
+        m_shader = std::make_unique<Shader>(
+            vertex.c_str(),
+            fragment.c_str(),
+            std::vector<std::string>{"VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"});
+    }
+    // An unavailable feedback link must not disable the ordinary raster pass.
+    if (!feedback || !m_shader->IsValid()) {
+        m_shader = std::make_unique<Shader>(vertex.c_str(), fragment.c_str());
+    }
+    m_draw.cache_draw_uniforms(m_shader->handle());
 }
 
 void FoliagePass::init_buffers() {
@@ -235,85 +215,23 @@ void FoliagePass::init_buffers() {
     m_instances.reserve(4096);
     m_draw_instance_limit = 0;
 
-    glGenVertexArrays(1, &m_vao);
-
-    glBindVertexArray(m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "foliage.vao");
-
-    const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-    const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
-
-    for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-        glGenBuffers(1, &m_instance_vbo[ring]);
-        glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[ring]);
-        glBufferStorage(GL_ARRAY_BUFFER, bytes, nullptr, storage_flags);
-        m_instance_ptr[ring] = static_cast<InstanceRecord*>(
-            glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, storage_flags));
-        PassGl::label_gl_object(
-            GL_BUFFER, m_instance_vbo[ring], "foliage.instances." + std::to_string(ring));
-    }
-
-    glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[0]);
-    glVertexBindingDivisor(0, 1); // one record per instance
-
-    // location 0: pos (vec3)
-    glEnableVertexAttribArray(0);
-    glVertexAttribFormat(0, 3, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, pos));
-    glVertexAttribBinding(0, 0);
-    // location 1: size (vec2)
-    glEnableVertexAttribArray(1);
-    glVertexAttribFormat(1, 2, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, size));
-    glVertexAttribBinding(1, 0);
-    // location 2: color (rgba8 normalized)
-    glEnableVertexAttribArray(2);
-    glVertexAttribFormat(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, color));
-    glVertexAttribBinding(2, 0);
-    // location 3: sway (vec2)
-    glEnableVertexAttribArray(3);
-    glVertexAttribFormat(3, 2, GL_FLOAT, GL_FALSE, offsetof(InstanceRecord, sway));
-    glVertexAttribBinding(3, 0);
-    // location 4: phase (half float)
-    glEnableVertexAttribArray(4);
-    glVertexAttribFormat(4, 1, GL_HALF_FLOAT, GL_FALSE, offsetof(InstanceRecord, phase));
-    glVertexAttribBinding(4, 0);
-    // location 5: facing (half float)
-    glEnableVertexAttribArray(5);
-    glVertexAttribFormat(5, 1, GL_HALF_FLOAT, GL_FALSE, offsetof(InstanceRecord, facing));
-    glVertexAttribBinding(5, 0);
-
-    glBindVertexBuffer(0, m_instance_vbo[0], 0, sizeof(InstanceRecord));
-
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    m_draw.init();
+    if (m_shader)
+        m_draw.cache_draw_uniforms(m_shader->handle());
 }
 
 void FoliagePass::destroy_buffers() {
+    m_traces = {};
     clear_ground_meshes();
-    for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-        if (m_instance_vbo[ring]) {
-            glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo[ring]);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-            glDeleteBuffers(1, &m_instance_vbo[ring]);
-            m_instance_vbo[ring] = 0;
-            m_instance_ptr[ring] = nullptr;
-        }
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    if (m_vao) {
-        glDeleteVertexArrays(1, &m_vao);
-        m_vao = 0;
-    }
+    m_draw.reset();
     m_instances.clear();
     m_instances.shrink_to_fit();
     m_gpu_generated_count.reset();
-    m_ring_cursor = 0;
     m_draw_instance_limit = 0;
 }
 
 void FoliagePass::reset_shader() {
     m_shader.reset();
-    m_draw_uniforms = {};
-    m_draw_shader_generation = 0;
 }
 
 void FoliagePass::update_ground_mesh(ChunkID id,
@@ -336,9 +254,12 @@ void FoliagePass::update_ground_mesh(ChunkID id,
                    {}});
     column.revision = ++m_next_ground_revision;
     m_chunk_cache.erase(key);
+    if (key == m_rustle_column)
+        m_rustle = {};
 }
 
 void FoliagePass::clear_ground_meshes() {
+    m_rustle = {};
     m_ground_queue.invalidate();
     // In-flight jobs keep their immutable snapshots, but can never publish into
     // this world's absent columns (revision zero in the initial world).
@@ -388,6 +309,8 @@ void FoliagePass::remove_ground_mesh(ChunkID id) {
     }
     m_ground_columns.erase(it);
     m_chunk_cache.erase(key);
+    if (key == m_rustle_column)
+        m_rustle = {};
 }
 
 FoliagePass::SurfaceSample FoliagePass::sample_ground(
@@ -409,12 +332,7 @@ FoliagePass::SurfaceSample FoliagePass::sample_ground(
             mesh.payload.reset();
         }
         const auto hit = mesh.query->sample(x, z);
-        if (hit.valid && (!sample.valid || hit.height > sample.height)) {
-            sample.valid = true;
-            sample.height = hit.height;
-            sample.slope = std::clamp(hit.slope, 0.0f, 1.0f);
-            sample.moisture = 1.0f - sample.slope;
-        }
+        sample.include(hit);
     }
     return sample;
 }
@@ -466,7 +384,8 @@ void FoliagePass::poll_ground_builds(const std::vector<ChunkScatter>& chunks,
             m_surf_grid_cache.insert_or_assign(build.input.key,
                                                CachedSurfaceSamples{build.input.version.mesh,
                                                                     ++m_next_surface_revision,
-                                                                    std::move(build.samples)});
+                                                                    std::move(build.samples),
+                                                                    build.first_sample});
         });
     if (Attribution::foliage_frame_active()) {
         const auto& stats = m_ground_queue.stats();
@@ -487,7 +406,8 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
     // allocating a snapshot when the shared executor is already flooded.
     if (!m_ground_queue_available || !m_ground_queue.can_enqueue(surface_key))
         return nullptr;
-    FoliageGroundRequest input{surface_key, version, chunk, {}};
+    FoliageGroundRequest input{
+        surface_key, version, chunk, {}, m_cover, m_density_scale, m_landmarks};
     const auto column = m_ground_meshes.find(key);
     if (column != m_ground_meshes.end()) {
         const auto count = column->second.meshes.size();
@@ -511,7 +431,15 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
 
 bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
                                          const glm::vec3& camera_pos) const {
-    if (chunk.density <= 0.0f) {
+    if (!m_cover) {
+        return false;
+    }
+    if (const auto& ecotopes = m_cover->ecotopes; ecotopes.has_value()) {
+        if (!ecotopes->contains({chunk.chunk_xz.x, chunk.chunk_xz.y})) {
+            return false;
+        }
+    } else if (!(chunk.density > 0.0f) ||
+               (!chunk.climate && m_cover->row(chunk.biome_id).keys.empty())) {
         return false;
     }
     // Preserve the CPU/GPU admission arithmetic and conservative footprint.
@@ -525,14 +453,14 @@ bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
 namespace {
 // Compute-program helper over the shared cached factory. Returns 0
 // on any failure so the caller can fall back to the CPU scatter path.
-AttributedGl::Program compile_compute_program(const std::string& source) {
+Rhi::Program compile_compute_program(const std::string& source) {
     auto result = CreateCachedComputeProgram(source);
     if (result.failure == ComputeProgramFailure::Compile) {
         LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter.comp compile failed: {}", result.log);
     } else if (result.failure == ComputeProgramFailure::Link) {
         LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter program link failed: {}", result.log);
     }
-    return result.program;
+    return std::move(result.program);
 }
 } // namespace
 
@@ -548,85 +476,64 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
     std::stringstream ss;
     ss << in.rdbuf();
     m_compute_prog = compile_compute_program(ss.str());
-    if (m_compute_prog == 0) {
+    if (!m_compute_prog) {
         return; // CPU fallback
     }
     Filesystem::ContentInput prefix_in(root_path / "res/shaders/grass_compact_prefix.comp");
     std::stringstream prefix_source;
     prefix_source << prefix_in.rdbuf();
-    m_prefix_prog =
-        prefix_in ? compile_compute_program(prefix_source.str()) : AttributedGl::Program{};
+    m_prefix_prog = prefix_in ? compile_compute_program(prefix_source.str()) : Rhi::Program{};
     if (!m_prefix_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_compute_prog);
-        m_compute_prog = {};
+        m_compute_prog.reset();
         return;
     }
-    // Locations belong to these linked programs. Refresh after every successful
-    // creation, including recreation after destroy_compute().
-    m_scatter_uniforms = {
-        .chunk_count = glGetUniformLocation(m_compute_prog, "u_chunk_count"),
-        .archetype_count = glGetUniformLocation(m_compute_prog, "u_archetype_count"),
-        .total_weight = glGetUniformLocation(m_compute_prog, "u_total_weight"),
-        .max_candidates = glGetUniformLocation(m_compute_prog, "u_max_candidates"),
-        .max_instances = glGetUniformLocation(m_compute_prog, "u_max_instances"),
-        .density_scale = glGetUniformLocation(m_compute_prog, "u_density_scale"),
-        .camera_xz = glGetUniformLocation(m_compute_prog, "u_camera_xz"),
-        .fade_end_m = glGetUniformLocation(m_compute_prog, "u_fade_end_m"),
-        .wind_xz = glGetUniformLocation(m_compute_prog, "u_wind_xz"),
-        .emit = glGetUniformLocation(m_compute_prog, "u_emit"),
-    };
-    m_prefix_uniforms = {
-        .group_count = glGetUniformLocation(m_prefix_prog, "u_group_count"),
-        .max_instances = glGetUniformLocation(m_prefix_prog, "u_max_instances"),
-        .pass = glGetUniformLocation(m_prefix_prog, "u_pass"),
-    };
-    PassGl::label_gl_object(GL_PROGRAM, m_compute_prog, "shader.grass_scatter");
-    PassGl::label_gl_object(GL_PROGRAM, m_prefix_prog, "shader.grass_prefix");
-    // glCreateBuffers materialises the objects so the labels take effect immediately.
-    glCreateBuffers(1, &m_group_counts_ssbo);
-    glCreateBuffers(1, &m_group_offsets_ssbo);
-    PassGl::label_gl_object(GL_BUFFER, m_group_counts_ssbo, "grass.group_counts.ssbo");
-    PassGl::label_gl_object(GL_BUFFER, m_group_offsets_ssbo, "grass.group_offsets.ssbo");
-    glGenBuffers(1, &m_block_scan_ssbo);
-    // Fixed bound: 256 block sums and 256 exclusive block bases.
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_block_scan_ssbo);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, m_block_scan_ssbo, "foliage_pass.block_scan_ssbo");
-    glBufferData(GL_SHADER_STORAGE_BUFFER, 512 * sizeof(GLuint), nullptr, GL_DYNAMIC_DRAW);
-
-    glGenBuffers(1, &m_chunk_ssbo);
-    glCreateBuffers(1, &m_surf_ssbo);
-    PassGl::label_gl_object(GL_BUFFER, m_surf_ssbo, "grass.surface.ssbo");
-    glGenBuffers(1, &m_blade_ssbo);
-    glGenBuffers(1, &m_count_ssbo);
-    glCreateBuffers(1, &m_arch_ssbo);
-    PassGl::label_gl_object(GL_BUFFER, m_arch_ssbo, "grass.archetypes.ssbo");
-
-    // Bounded metadata retains storage for all 512 logical columns and slots.
-    static_assert(sizeof(GpuMetadata) ==
-                  kMaxGpuChunks * (sizeof(GpuChunk) + sizeof(std::uint32_t)));
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_chunk_ssbo);
-    Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, m_chunk_ssbo, "foliage_pass.chunk_ssbo");
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-                 static_cast<GLsizeiptr>(sizeof(GpuMetadata)),
-                 nullptr,
-                 GL_DYNAMIC_DRAW);
-
-    // The blade SSBO is sized for the full pool and is ALSO bound as the draw's
-    // instance ARRAY_BUFFER in execute (same buffer, two targets).
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_blade_ssbo);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-                 static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord)),
-                 nullptr,
-                 GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_count_ssbo);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(GLuint) * 5, nullptr, GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-
-    PassGl::label_gl_object(GL_BUFFER, m_blade_ssbo, "grass.blades.ssbo");
-    PassGl::label_gl_object(GL_BUFFER, m_count_ssbo, "grass.count_and_draw.ssbo");
-
+    using Rhi::Access;
+    using Rhi::ValueType;
+    constexpr auto blade_bytes = kMaxInstances * sizeof(InstanceRecord);
+    constexpr auto command_bytes = 5 * sizeof(u32);
+    constexpr auto scan_bytes = 512 * sizeof(u32);
+    static_assert(sizeof(GpuMetadata) == kMaxGpuChunks * (sizeof(GpuChunk) + sizeof(u32)));
+    m_compute_prog.label("shader.grass_scatter");
+    m_prefix_prog.label("shader.grass_prefix");
+    // Bindings 0 and 7 intentionally read different parts of the same metadata.
+    if (!Rhi::prepare_compute(
+            m_compute_prog.handle(),
+            {.samples = {{"u_traceField", Rhi::ViewDimension::Image2D, true}},
+             .buffers = {{0, Access::Read, sizeof(GpuMetadata)},
+                         {1, Access::Read, kMaxCandidatesPerChunk * sizeof(glm::vec4)},
+                         {2, Access::Write, blade_bytes},
+                         {3, Access::Read, command_bytes},
+                         {4, Access::Read, 8 * sizeof(float)},
+                         {5, Access::ReadWrite, sizeof(u32)},
+                         {6, Access::Read, sizeof(u32)},
+                         {7, Access::Read, sizeof(GpuMetadata)}},
+             .constants = {{"u_chunk_count", ValueType::Int},
+                           {"u_archetype_count", ValueType::Int},
+                           {"u_total_weight", ValueType::Float},
+                           {"u_max_candidates", ValueType::Int},
+                           {"u_max_instances", ValueType::Uint},
+                           {"u_density_scale", ValueType::Float},
+                           {"u_camera_xz", ValueType::Float2},
+                           {"u_fade_end_m", ValueType::Float},
+                           {"u_wind_xz", ValueType::Float2},
+                           {"u_emit", ValueType::Int},
+                           {"u_traces", ValueType::Int}}}) ||
+        !Rhi::prepare_compute(m_prefix_prog.handle(),
+                              {.buffers = {{3, Access::Write, command_bytes},
+                                           {5, Access::Read, sizeof(u32)},
+                                           {6, Access::ReadWrite, sizeof(u32)},
+                                           {7, Access::ReadWrite, scan_bytes}},
+                               .constants = {{"u_group_count", ValueType::Uint},
+                                             {"u_max_instances", ValueType::Uint},
+                                             {"u_pass", ValueType::Uint}}}) ||
+        !m_block_scan_ssbo.allocate(scan_bytes, "foliage_pass.block_scan_ssbo") ||
+        !m_chunk_ssbo.allocate(sizeof(GpuMetadata), "foliage_pass.chunk_ssbo") ||
+        !m_blade_ssbo.allocate(blade_bytes, "grass.blades.ssbo", Rhi::BufferUsage::Vertex) ||
+        !m_count_ssbo.allocate(
+            command_bytes, "grass.count_and_draw.ssbo", Rhi::BufferUsage::Indirect)) {
+        destroy_compute();
+        return;
+    }
     m_gpu_scatter = true;
     LUMINUMBRA_CORE_INFO("FoliagePass: GPU grass scatter active (compute + SSBO).");
 }
@@ -636,12 +543,7 @@ void FoliagePass::destroy_qualification() {
         m_evidence_queries->queries.shutdown();
     m_evidence_queries.reset();
     m_vertex_readback.shutdown();
-    if (m_vertex_feedback_buffer)
-        glDeleteBuffers(1, &m_vertex_feedback_buffer);
-    if (m_vertex_feedback_object)
-        glDeleteTransformFeedbacks(1, &m_vertex_feedback_object);
-    m_vertex_feedback_object = 0;
-    m_vertex_feedback_buffer = 0;
+    m_draw.reset_feedback();
     m_qualification = {};
     m_phase_query_counts = {};
     m_vertex_selection_ready = false;
@@ -658,34 +560,21 @@ void FoliagePass::destroy_compute() {
     m_metadata_valid = false;
     m_palette_uploaded = false;
     m_scatter_built = false;
-    m_scatter_uniforms = {};
-    m_prefix_uniforms = {};
-    if (m_compute_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_compute_prog);
-        m_compute_prog = {};
-    }
-    if (m_prefix_prog)
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_prefix_prog);
-    m_prefix_prog = {};
-    GLuint bufs[] = {m_chunk_ssbo,
-                     m_surf_ssbo,
-                     m_blade_ssbo,
-                     m_count_ssbo,
-                     m_arch_ssbo,
-                     m_group_counts_ssbo,
-                     m_group_offsets_ssbo,
-                     m_block_scan_ssbo};
-    for (GLuint& b : bufs) {
-        if (b)
-            glDeleteBuffers(1, &b);
-    }
-    m_chunk_ssbo = m_surf_ssbo = m_blade_ssbo = m_count_ssbo = m_arch_ssbo = 0;
+    m_compute_prog.reset();
+    m_prefix_prog.reset();
+    m_chunk_ssbo.reset();
+    m_surf_ssbo.reset();
+    m_blade_ssbo.reset();
+    m_count_ssbo.reset();
+    m_arch_ssbo.reset();
+    m_group_counts_ssbo.reset();
+    m_group_offsets_ssbo.reset();
+    m_block_scan_ssbo.reset();
     // Free the async-readback ring's GL slots HERE, under a live context, matching
     // the explicit-teardown convention of every other GL resource in this class
     // (so the ring's destructor shutdown is a safe no-op even if FoliagePass is
     // destroyed after the GL context is gone).
     m_readback_ring.shutdown();
-    m_group_counts_ssbo = m_group_offsets_ssbo = m_block_scan_ssbo = 0;
     m_gpu_scatter = false;
     m_gpu_generated_count.reset();
     m_gpu_count_generation = 0;
@@ -698,11 +587,28 @@ void FoliagePass::destroy_compute() {
     m_scatter_built = false;
 }
 
-bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path) {
+void FoliagePass::set_landmark_volumes(LandmarkVolumes volumes) {
+    if (volumes.empty() && !m_landmarks)
+        return;
+    m_landmarks =
+        volumes.empty() ? nullptr : std::make_shared<const LandmarkVolumes>(std::move(volumes));
+    invalidate_placement();
+    m_qualification = {};
+}
+
+bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
+                                   const World::BiomeTable* biomes,
+                                   int seed,
+                                   std::optional<glm::vec2> spawn,
+                                   const Client::App::WorldContentKit* kit,
+                                   const World::EcotopeResult* ecotopes,
+                                   const std::filesystem::path& bindings_path) {
+    invalidate_placement();
+    m_palette_dirty = true;
+    m_palette_uploaded = false;
+    m_qualification = {};
     const auto fail = [this]() {
-        m_archetypes.clear();
-        m_palette_dirty = true;
-        m_palette_uploaded = false;
+        m_cover.reset();
         m_instances.clear();
         m_draw_instance_limit = 0;
         m_gpu_active = false;
@@ -735,44 +641,33 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path) {
         LUMINUMBRA_CORE_WARN("FoliagePass: scatter set not found '{}'.", json_path.string());
         return fail();
     }
-    m_archetypes.clear();
-    m_palette_dirty = true;
-    m_palette_uploaded = false;
     try {
-        nlohmann::json doc = nlohmann::json::parse(in);
-        if (!doc.contains("archetypes") || !doc["archetypes"].is_array()) {
-            LUMINUMBRA_CORE_WARN("FoliagePass: scatter set '{}' missing 'archetypes' array.",
-                                 json_path.string());
-            return fail();
-        }
-        for (const auto& node : doc["archetypes"]) {
-            ArchetypeData a;
-            a.name = node.value("name", std::string("archetype"));
-            if (node.contains("color") && node["color"].is_array() && node["color"].size() == 3) {
-                a.color = glm::vec3(node["color"][0].get<float>(),
-                                    node["color"][1].get<float>(),
-                                    node["color"][2].get<float>());
+        Client::App::BiomeScatterBindings bindings;
+        const bool bound = biomes && !bindings_path.empty();
+        if (bound) {
+            Filesystem::ContentInput mapping(bindings_path);
+            if (!mapping) {
+                throw std::invalid_argument("cannot open " + bindings_path.string());
             }
-            a.half_width = node.value("half_width", a.half_width);
-            a.height = node.value("height", a.height);
-            a.sways = node.value("sways", a.sways);
-            a.density_weight = std::max(0.0f, node.value("density_weight", 1.0f));
-            a.loaded = true;
-            m_archetypes.push_back(std::move(a));
+            const std::string bytes(std::istreambuf_iterator<char>{mapping},
+                                    std::istreambuf_iterator<char>{});
+            bindings = Client::App::LoadBiomeScatterBindings(bytes);
         }
+        auto cover = GroundCover::Compile(
+            nlohmann::json::parse(in), biomes, seed, spawn, kit, bound ? &bindings : nullptr);
+        if (ecotopes) {
+            cover.bindEcotopes(*ecotopes);
+        }
+        m_cover = std::make_shared<const GroundCover>(std::move(cover));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN(
             "FoliagePass: failed to parse scatter set '{}': {}", json_path.string(), e.what());
         return fail();
     }
-    if (m_archetypes.empty()) {
-        return fail();
-    }
     m_enabled = true;
     m_scatter_built = false;
-    ++m_chunk_cache_gen; // archetypes changed -> invalidate the per-chunk instance cache
     LUMINUMBRA_CORE_INFO("FoliagePass: loaded {} scatter archetypes from '{}'.",
-                         m_archetypes.size(),
+                         archetype_count(),
                          json_path.string());
     return true;
 }
@@ -870,7 +765,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             }
             ++contributing_columns;
             const std::uint64_t ch = scatter_signature(c);
-            chunk_acc ^= splitmix64(ch); // XOR fold -> order-independent over the chunk list
+            chunk_acc += splitmix64(ch); // Keep duplicate dependencies, independent of input order.
             if (m_use_rendered_ground) {
                 const auto key = detail::pack_foliage_chunk_key(c.chunk_xz.x, c.chunk_xz.y);
                 const auto column = m_ground_meshes.find(key);
@@ -940,6 +835,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     }
 
     signature_timer.stop();
+    m_rustle = {};
     m_uploaded_input_hash.reset();
     ++m_build_generation;
     // A held blade snapshot may outlive its build, but its count cannot
@@ -950,7 +846,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         poll_foliage_readback();
     m_build_frame = m_evidence_frame;
     m_build_phase = m_evidence_phase;
-    if (!m_enabled || m_archetypes.empty() || query == nullptr) {
+    if (!m_enabled || !m_cover || query == nullptr) {
         m_uploaded_chunk_count = 0;
         if (collect_attribution)
             m_rebuild_attribution.path = Attribution::FoliagePath::Inactive;
@@ -984,8 +880,22 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const auto da = distance(a), db = distance(b);
         if (da != db)
             return da < db; // Preserve nearby cover if the fixed pool saturates.
+        if (m_cover->keyed && a.chunk_xz == b.chunk_xz)
+            return scatter_signature(a) < scatter_signature(b);
         return std::tie(a.chunk_xz.x, a.chunk_xz.y) < std::tie(b.chunk_xz.x, b.chunk_xz.y);
     });
+    if (m_cover->keyed) {
+        // Multiple vertical meshes share one XZ footprint and candidate budget.
+        // Order conflicting inputs deterministically as well as exact duplicates.
+        std::unordered_set<std::uint64_t> visited;
+        visited.reserve(ordered_chunks.size());
+        std::erase_if(ordered_chunks, [&](const auto& chunk) {
+            return !contributes_to_scatter(chunk, camera_pos) ||
+                   !visited
+                        .insert(detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y))
+                        .second;
+        });
+    }
     sort_timer.stop();
     //  #4: GPU scatter path. Generates the records on the GPU (compute + SSBO);
     // execute draws from the SSBO directly via glDrawArraysIndirect.
@@ -1014,12 +924,8 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     m_candidate_slots = 0;
     m_candidate_count = 0;
 
-    //  implementation note: emit from the per-chunk CAMERA-INDEPENDENT cache. Each renderable
-    //  chunk's
-    // records are built once (the expensive SurfaceQuery + hashing) and reused as the camera moves;
-    // this loop only applies the cheap camera distance-fade culls and a fresh wind sway. The emit
-    // order (chunk order, then candidate-index order) and the global kMaxInstances truncation match
-    // stable nearby-first ordering used by the GPU compaction path.
+    // Cache triangle hits and choices independently of the camera. Apply the
+    // column quota, distance cull and wind when copying, in GPU compaction order.
     // Budget the uncached chunk BUILDS this frame (see m_foliage_build_backlog). Cached
     // chunks are free to emit; only first-time builds (the SurfaceQuery cost) are
     // rate-limited so a fast-moving streaming burst fades foliage in over a few frames instead of
@@ -1041,11 +947,10 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.x))) |
             (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.y)) << 32);
-        const std::vector<InstanceRecord>* cachedp = nullptr;
+        const CachedChunkRecords* cachedp = nullptr;
         auto cit = m_chunk_cache.find(key);
-        if (cit != m_chunk_cache.end() && cit->second.gen == m_chunk_cache_gen &&
-            cit->second.placement == scatter_signature(chunk)) {
-            cachedp = &cit->second.records;
+        if (cit != m_chunk_cache.end() && cit->second.placement == scatter_signature(chunk)) {
+            cachedp = &cit->second;
         } else if (builds_left > 0) {
             if (m_worker_ground_active && !prepare_ground_samples(chunk)) {
                 if (collect_attribution)
@@ -1058,7 +963,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             LUMIN_PROFILE_ZONE_N("Foliage CPU surface miss");
             if (collect_attribution)
                 ++m_rebuild_attribution.surface_misses;
-            cachedp = &build_or_get_chunk_records(chunk, query, query_ctx);
+            cachedp = &build_chunk_records(key, chunk, query, query_ctx);
             --builds_left;
         } else {
             if (collect_attribution)
@@ -1072,13 +977,13 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const Attribution::FoliageStageTimer repack_timer(
             m_rebuild_attribution, m_rebuild_attribution.repack_ms, collect_attribution);
         LUMIN_PROFILE_ZONE_N("Foliage CPU repack");
-        const std::vector<InstanceRecord>& cached = *cachedp;
+        const auto& cached = cachedp->records;
         m_candidate_slots += kMaxCandidatesPerChunk;
-        m_candidate_count += std::min<std::size_t>(
-            kMaxCandidatesPerChunk,
-            static_cast<std::size_t>(std::lround(
-                chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
-        for (const InstanceRecord& src : cached) {
+        m_candidate_count += FoliagePlacement(chunk, m_cover.get(), m_density_scale).count;
+        if (m_cover->keyed && !cached.empty() && !m_rustle.sound)
+            consider_rustle(key, cachedp->first_sample, camera_pos);
+        const auto limit = std::min<std::size_t>(cached.size(), column_quota(chunk, camera_pos));
+        for (const InstanceRecord& src : std::span(cached).first(limit)) {
             if (m_instances.size() >= kMaxInstances) {
                 break;
             }
@@ -1089,9 +994,14 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
                 continue;
             }
             InstanceRecord rec = src;
-            // sway rides FRESH from the current wind (cached record bakes 0). sway_scale (0/1) is
-            // preserved in color[3] (to_unorm8 -> 0 or 255), so sway = wind * scale reproduces the
-            // uncached loop's baked vector exactly.
+            if (m_traces.mirror) {
+                const float scale =
+                    m_traces.mirror->grass_scale({src.pos[0], src.pos[1], src.pos[2]});
+                if (scale == 0)
+                    continue;
+                rec.size[1] *= scale;
+            }
+            // Alpha carries the tip weight. Only the live wind words are refreshed.
             if (rec.color[3] != 0) {
                 rec.sway[0] = m_wind_xz.x;
                 rec.sway[1] = m_wind_xz.y;
@@ -1138,39 +1048,55 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const Attribution::FoliageStageTimer timer(
             m_rebuild_attribution, m_rebuild_attribution.upload_ms, collect_attribution);
         LUMIN_PROFILE_ZONE_N("Foliage mapped upload");
-        map_instances_for_frame();
-        if (m_instance_ptr[m_ring_cursor] != nullptr) {
-            if (collect_attribution)
-                m_rebuild_attribution.uploaded_bytes +=
-                    m_draw_instance_limit * sizeof(InstanceRecord);
-            if (collect_attribution && m_draw_instance_limit != 0)
-                ++m_rebuild_attribution.uploads;
-            if (collect_attribution)
-                m_rebuild_attribution.copied_bytes +=
-                    m_draw_instance_limit * sizeof(InstanceRecord);
+        m_draw_instance_limit = m_draw.upload(m_instances);
+        if (collect_attribution && m_draw_instance_limit != 0) {
+            m_rebuild_attribution.uploaded_bytes += m_draw_instance_limit * sizeof(InstanceRecord);
+            ++m_rebuild_attribution.uploads;
+            m_rebuild_attribution.copied_bytes += m_draw_instance_limit * sizeof(InstanceRecord);
         }
     }
 }
 
-//  implementation note: build (or fetch the cached) camera-independent instance records for one
-//  chunk.
-// This is the moved body of the old per-instance scatter loop, MINUS the camera distance cull
-// (applied by the caller) and with sway baked as 0 (set fresh per frame at copy). Pure function of
-// chunk_xz + the static terrain surface query + m_density_scale + m_archetypes (keyed by chunk_xz,
-// invalidated by m_chunk_cache_gen).; produces byte-identical output to the old single-pass loop.
-const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_records(
-    const ChunkScatter& chunk, SurfaceQuery query, void* query_ctx) {
-    const std::uint64_t key =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.x))) |
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunk.chunk_xz.y)) << 32);
-    auto it = m_chunk_cache.find(key);
+// Reserve against the full lattice, independent of resident support, worker
+// completion or the occupancy of other columns. Square shell r has 8r columns
+// and sum(r / 2^r, r >= 1) = 2. Rounding down can only reduce the total.
+// Keep the standalone unkeyed palette's original global truncation.
+std::uint32_t FoliagePass::column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const {
+    if (!m_cover->keyed)
+        return kMaxCandidatesPerChunk;
+    const auto dx =
+        std::abs(std::floor(static_cast<double>(camera.x) / CHUNK_SIZE_X) - chunk.chunk_xz.x);
+    const auto dz =
+        std::abs(std::floor(static_cast<double>(camera.z) / CHUNK_SIZE_Z) - chunk.chunk_xz.y);
+    const auto radius = static_cast<unsigned>(std::min(31.0, std::max(dx, dz)));
+    constexpr std::uint32_t share = (kMaxInstances - kMaxCandidatesPerChunk) / 16;
+    return radius == 0 ? kMaxCandidatesPerChunk : share >> radius;
+}
+
+// One spatial loop for the nearest supported patch. The first accepted card
+// in candidate order represents its column across rebuilds, LODs and paths.
+// The backend reuses a site only when the sound binding is unchanged.
+void FoliagePass::consider_rustle(std::uint64_t column,
+                                  const glm::vec4& sample,
+                                  const glm::vec3& camera) {
+    const glm::vec3 position(sample);
+    if (glm::distance(position, camera) > std::min(24.0f, m_fade_end_m))
+        return;
+    const auto& sound = archetype(FoliagePlacement::card_index(sample.w)).sound;
+    auto hash = splitmix64(0x525553544C450001ull ^ m_cover->seed);
+    for (const char byte : sound.soundId)
+        hash = splitmix64(hash ^ static_cast<unsigned char>(byte));
+    m_rustle = {&sound, splitmix64(column ^ hash), position};
+    m_rustle_column = column;
+}
+
+// Cache in candidate order. Distance culling and the current wind are applied on copy.
+const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uint64_t key,
+                                                                        const ChunkScatter& chunk,
+                                                                        SurfaceQuery query,
+                                                                        void* query_ctx) {
     const auto placement = scatter_signature(chunk);
-    if (it != m_chunk_cache.end() && it->second.gen == m_chunk_cache_gen &&
-        it->second.placement == placement) {
-        return it->second.records;
-    }
     CachedChunkRecords& slot = m_chunk_cache[key];
-    slot.gen = m_chunk_cache_gen;
     slot.placement = placement;
     slot.records.clear();
     const std::vector<glm::vec4>* samples = nullptr;
@@ -1179,155 +1105,55 @@ const std::vector<FoliagePass::InstanceRecord>& FoliagePass::build_or_get_chunk_
         surface->second.support_revision == ground_version(chunk).mesh)
         samples = &surface->second.samples;
 
-    // Total archetype weight for the deterministic per-instance archetype pick.
-    float total_weight = 0.0f;
-    for (const auto& a : m_archetypes) {
-        total_weight += a.density_weight;
-    }
-    if (total_weight <= 0.0f) {
-        total_weight = 1.0f;
-    }
-
-    {
-        // Number of candidate slots scales with density (capped). Each candidate
-        // is a deterministic hash draw; slope/moisture decide the emit.
-        const std::size_t candidates = std::min<std::size_t>(
-            kMaxCandidatesPerChunk,
-            static_cast<std::size_t>(std::lround(
-                chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
-
-        if (Attribution::foliage_frame_active())
-            m_rebuild_attribution.surface_samples += candidates;
-
-        for (uint32_t idx = 0; idx < candidates; ++idx) {
-            const uint64_t h0 =
-                placement_hash(chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, idx);
-            const uint64_t h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
-            const uint64_t h2 = splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
-            const uint64_t h3 = splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
-
-            // Jittered position inside the chunk footprint.
-            const float fx = hash_unit(h0);
-            const float fz = hash_unit(h1);
-            const float wx = chunk.origin.x + fx * chunk.extent_m;
-            const float wz = chunk.origin.z + fz * chunk.extent_m;
-
-            // NOTE: the per-instance distance-fade hard cull lives in the CALLER now (it depends on
-            // the camera); these cached records are camera-independent. The caller skips any record
-            // whose anchor is past m_fade_end_m before emitting, preserving the ring-bounded set.
-
-            const SurfaceSample surf = samples ? SurfaceSample{(*samples)[idx].x,
-                                                               (*samples)[idx].z,
-                                                               (*samples)[idx].y,
-                                                               (*samples)[idx].w != 0.0f}
-                                               : sample_ground(chunk, query, query_ctx, wx, wz);
-            if (!surf.valid) {
-                continue; // underwater / no ground here
-            }
-
-            // HARD placement gates so the
-            // scatter only ever lands on WALKABLE LAND. These are belt-and-braces
-            // on top of the surface query (which already rejects underwater
-            // columns): a card must never float on the water surface nor cling to a
-            // steep cliff face.
-            //   * WATER gate: skip any anchor at or below sea level. (The query
-            //     marks underwater columns invalid, but a shoreline sample can sit
-            //     a hair above the query's threshold yet still read as "on water";
-            //     the explicit sea-level reject removes the floaters seen plastered
-            //     on the water in the sweep.)
-            //   * SLOPE gate: skip steep ground above kMaxFoliageSlope. The slope is
-            //     a 0..1 rise-over-run estimate; cliffs/dune faces shed all foliage
-            //     so cards stop appearing pasted on the conical hillsides.
-            constexpr float kSeaLevel = 0.0f;         // Luminumbra::SEA_LEVEL
-            constexpr float kWaterMargin = 0.4f;      // keep blades off the wet fringe
-            constexpr float kMaxFoliageSlope = 0.70f; // ~35deg; steeper = bare cliff
-            if (surf.height <= kSeaLevel + kWaterMargin) {
-                continue; // on/at water -> no ground cover
-            }
-            if (surf.slope >= kMaxFoliageSlope) {
-                continue; // too steep -> bare dirt/cliff
-            }
-
-            // DENSITY MODULATION (documented design): biome density modulated
-            // by slope (steep ground sheds foliage) and moisture (wet ground
-            // grows more). The per-candidate accept threshold is a hash draw, so
-            // the placement stays a pure function of the world grid.
-            // the slope falloff is now
-            // sharpened (square of the remaining headroom under the cutoff) so
-            // gentle ground stays FULLY covered (no bald patches) while ground
-            // approaching the cutoff thins out smoothly instead of abruptly. The
-            // moisture term keeps a high floor so suitable flat land reads as
-            // CONTINUOUS cover rather than scattered tufts.
-            const float slope_head = std::clamp(1.0f - surf.slope / kMaxFoliageSlope, 0.0f, 1.0f);
-            const float slope_factor = slope_head * slope_head;
-            const float moisture_factor = std::clamp(0.78f + 0.22f * surf.moisture, 0.0f, 1.0f);
-            // Boost the effective density so flat, suitable ground reaches near-full
-            // candidate acceptance (continuous cover), still clamped to [0,1] so the
-            // per-chunk candidate budget remains the hard ceiling..
-            // raised the multiplier so the
-            // near-field ground reads as CONTINUOUS cover (no bald patches) in the
-            // down-pitched cells across all times of day.
-            const float accept =
-                std::clamp(chunk.density * 2.4f * m_density_scale * slope_factor * moisture_factor,
-                           0.0f,
-                           1.0f);
-            if (hash_unit(h2) > accept) {
-                continue;
-            }
-
-            // Deterministic per-instance archetype pick (weighted).
-            float pick = hash_unit(h3) * total_weight;
-            std::size_t arch_index = 0;
-            for (std::size_t a = 0; a < m_archetypes.size(); ++a) {
-                if (pick < m_archetypes[a].density_weight) {
-                    arch_index = a;
-                    break;
+    const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale, m_landmarks.get());
+    const bool collect_attribution = Attribution::foliage_frame_active();
+    if (collect_attribution && !chunk.climate)
+        m_rebuild_attribution.surface_samples += placement_data.count;
+    for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
+        const auto sample =
+            samples ? (*samples)[idx] : placement_data.sample(chunk, idx, [&](float x, float z) {
+                if (collect_attribution && chunk.climate) {
+                    ++m_rebuild_attribution.surface_samples;
                 }
-                pick -= m_archetypes[a].density_weight;
-                arch_index = a;
-            }
-            const ArchetypeData& arch = m_archetypes[arch_index];
+                return sample_ground(chunk, query, query_ctx, x, z);
+            });
+        if (sample.w == 0)
+            continue;
+        if (slot.records.empty())
+            slot.first_sample = sample;
+        const auto& arch = archetype(FoliagePlacement::card_index(sample.w));
+        const auto h0 = foliage_candidate_hash(placement_data.basis, idx);
+        const auto h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
+        const auto h2 = splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
+        const auto h3 = splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
+        InstanceRecord rec;
+        rec.pos[0] = sample.x;
+        rec.pos[1] = sample.y;
+        rec.pos[2] = sample.z;
+        // Slight per-instance size jitter (deterministic).
+        const float size_jit = foliage_size_jitter(h3);
+        rec.size[0] = arch.half_width * size_jit;
+        rec.size[1] = arch.height * size_jit;
 
-            // Per-archetype sway FLAG (0/1). Pebbles/clutter (sways=false) never  The actual
-            // sway VECTOR is set by the caller per frame from the live wind (so a re-cached chunk
-            // never carries a stale wind direction); here it bakes 0 and rides the flag in alpha.
-            const float sway_scale = arch.sways ? 1.0f : 0.0f;
-
-            InstanceRecord rec;
-            rec.pos[0] = wx;
-            rec.pos[1] = surf.height;
-            rec.pos[2] = wz;
-            // Slight per-instance size jitter (deterministic).
-            const float size_jit = 0.8f + 0.4f * hash_unit(splitmix64(h3 ^ 0x123456789ABCDEFull));
-            rec.size[0] = arch.half_width * size_jit;
-            rec.size[1] = arch.height * size_jit;
-
-            // per-instance TONAL variation so
-            // the field is not a flat single neon hue. A deterministic value jitter
-            // (darker/lighter) plus a small green<->khaki hue jitter breaks up the
-            // billboard banding; the vertex/frag stage further darkens the ROOT of
-            // each card so blades read with a base-to-tip gradient. The base albedo
-            // is already desaturated in the JSON; here we only spread it. The result
-            // stays well clear of the speckle detector's green-dominance margin.
-            const float val_jit = 0.72f + 0.42f * hash_unit(splitmix64(h2 ^ 0xC2B2AE3D27D4EB4Full));
-            const float hue_jit =
-                (hash_unit(splitmix64(h1 ^ 0x165667B19E3779F9ull)) - 0.5f) * 0.10f;
-            float cr = arch.color.r * val_jit + hue_jit; // toward khaki when +
-            float cg = arch.color.g * val_jit;
-            float cb = arch.color.b * val_jit - 0.4f * hue_jit; // away from blue when +
-            rec.color[0] = to_unorm8(cr);
-            rec.color[1] = to_unorm8(cg);
-            rec.color[2] = to_unorm8(cb);
-            rec.color[3] = to_unorm8(sway_scale); // sway-flag scale rides in alpha
-            rec.sway[0] = 0.0f; // set fresh per frame by the caller from the live wind
-            rec.sway[1] = 0.0f;
-            rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
-            rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
-            slot.records.push_back(rec);
-        }
+        // Keep size, value and hue jitter in sync with grass_scatter.comp.
+        const float val_jit = 0.72f + 0.42f * hash_unit(splitmix64(h2 ^ 0xC2B2AE3D27D4EB4Full));
+        const float hue_jit = (hash_unit(splitmix64(h1 ^ 0x165667B19E3779F9ull)) - 0.5f) * 0.10f;
+        float cr = arch.color.r * val_jit + hue_jit; // toward khaki when +
+        float cg = arch.color.g * val_jit;
+        float cb = arch.color.b * val_jit - 0.4f * hue_jit; // away from blue when +
+        rec.color[0] = to_unorm8(cr);
+        rec.color[1] = to_unorm8(cg);
+        rec.color[2] = to_unorm8(cb);
+        rec.color[3] = to_unorm8(arch.tip_weight); // sway-flag scale rides in alpha
+        rec.sway[0] = 0.0f; // set fresh per frame by the caller from the live wind
+        rec.sway[1] = 0.0f;
+        rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
+        rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
+        rec.rampIndex = arch.rampIndex;
+        slot.records.push_back(rec);
     }
 
-    return slot.records;
+    return slot;
 }
 
 bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
@@ -1336,7 +1162,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                                         const glm::vec3& camera_pos,
                                         Preparation preparation) {
     const bool collect_attribution = Attribution::foliage_frame_active();
-    if (m_compute_prog == 0 || m_blade_ssbo == 0) {
+    if (!m_compute_prog || !m_blade_ssbo.handle()) {
         if (collect_attribution)
             m_rebuild_attribution.fallback = Attribution::FallbackReason::MissingResources;
         return false;
@@ -1371,7 +1197,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     static_assert(kMaxGpuChunks <= std::numeric_limits<std::size_t>::max() /
                                        kMaxCandidatesPerChunk / sizeof(glm::vec4));
     static_assert(kMaxGpuChunks <=
-                  static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) /
+                  static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
                       kMaxCandidatesPerChunk / sizeof(glm::vec4));
     if (collect_attribution)
         m_rebuild_attribution.path = Attribution::FoliagePath::Gpu;
@@ -1412,11 +1238,10 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     if (m_surface_slots.capacity() > m_surface_storage_slots) {
         const Attribution::FoliageStageTimer timer(
             m_rebuild_attribution, m_rebuild_attribution.palette_scratch_ms, collect_attribution);
+        const auto bytes = m_surface_slots.capacity() * kMaxCandidatesPerChunk * sizeof(glm::vec4);
+        if (!m_surf_ssbo.allocate(bytes, "grass.surface.ssbo"))
+            return false;
         m_surface_storage_slots = m_surface_slots.capacity();
-        const auto bytes = m_surface_storage_slots * kMaxCandidatesPerChunk * sizeof(glm::vec4);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_surf_ssbo);
-        glBufferData(
-            GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_DYNAMIC_DRAW);
         m_slot_revisions.fill(0);
         if (collect_attribution)
             m_rebuild_attribution.scratch_bytes += bytes;
@@ -1429,6 +1254,8 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     std::array<bool, kMaxGpuChunks> dirty_slots{};
     for (const auto* admitted_chunk : admitted) {
         const auto& chunk = *admitted_chunk;
+        const FoliagePlacement placement_data(
+            chunk, m_cover.get(), m_density_scale, m_landmarks.get());
 
         const std::uint64_t key =
             detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y);
@@ -1459,18 +1286,16 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                 ++m_surface_scratch_allocations;
             }
             grid.clear();
-            if (collect_attribution)
-                m_rebuild_attribution.surface_samples += kMaxCandidatesPerChunk;
-            for (uint32_t candidate = 0; candidate < kMaxCandidatesPerChunk; ++candidate) {
-                const uint64_t h0 =
-                    placement_hash(chunk.chunk_xz.x, chunk.chunk_xz.y, chunk.biome_id, candidate);
-                const uint64_t h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
-                const float wx = chunk.origin.x + hash_unit(h0) * chunk.extent_m;
-                const float wz = chunk.origin.z + hash_unit(h1) * chunk.extent_m;
-                const SurfaceSample s = sample_ground(chunk, query, query_ctx, wx, wz);
-                grid.emplace_back(s.height, s.moisture, s.slope, s.valid ? 1.0f : 0.0f);
-            }
+            if (collect_attribution && !chunk.climate)
+                m_rebuild_attribution.surface_samples +=
+                    m_cover->keyed ? placement_data.count : kMaxCandidatesPerChunk;
             auto& cached = m_surf_grid_cache[surface_key];
+            cached.first_sample = placement_data.fill(grid, chunk, [&](float x, float z) {
+                if (collect_attribution && chunk.climate) {
+                    ++m_rebuild_attribution.surface_samples;
+                }
+                return sample_ground(chunk, query, query_ctx, x, z);
+            });
             cached.samples.swap(grid);
             cached.support_revision = support_revision;
             cached.revision = ++m_next_surface_revision;
@@ -1483,24 +1308,24 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             continue;
         }
 
+        const auto& surface = m_surf_grid_cache.at(surface_key);
+        if (m_cover->keyed && !m_rustle.sound && surface.first_sample.w > 0)
+            consider_rustle(key, surface.first_sample, camera_pos);
         GpuChunk gc{};
-        gc.origin_extent[0] = chunk.origin.x;
-        gc.origin_extent[1] = chunk.origin.y;
-        gc.origin_extent[2] = chunk.origin.z;
-        gc.origin_extent[3] = chunk.extent_m;
+        gc.quota = column_quota(chunk, camera_pos);
         gc.id_density[0] = static_cast<float>(chunk.chunk_xz.x);
         gc.id_density[1] = static_cast<float>(chunk.chunk_xz.y);
         gc.id_density[2] = static_cast<float>(chunk.biome_id);
-        gc.id_density[3] = chunk.density;
+        gc.id_density[3] = placement_data.anchors ? 1.0f : chunk.density;
+        gc.hash_low = static_cast<std::uint32_t>(placement_data.basis);
+        gc.hash_high = static_cast<std::uint32_t>(placement_data.basis >> 32);
+        gc.count = placement_data.count;
         chunk_params.push_back(gc);
-        candidate_count += std::min<std::size_t>(
-            kMaxCandidatesPerChunk,
-            static_cast<std::size_t>(std::lround(
-                chunk.density * static_cast<float>(kMaxCandidatesPerChunk) * m_density_scale)));
+        candidate_count += placement_data.count;
         const auto slot = *m_surface_slots.find(key, placement);
         m_slot_order.push_back(static_cast<std::uint32_t>(slot));
         m_surface_keys.push_back(surface_key);
-        const auto revision = m_surf_grid_cache.at(surface_key).revision;
+        const auto revision = surface.revision;
         if (m_slot_revisions[slot] != revision && !dirty_slots[slot]) {
             m_dirty_surfaces.push_back({slot, gridp, revision});
             dirty_slots[slot] = true;
@@ -1545,13 +1370,12 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             m_rebuild_attribution, m_rebuild_attribution.upload_ms, collect_attribution);
         LUMIN_PROFILE_ZONE_N("Foliage empty upload");
         if (collect_attribution)
-            m_rebuild_attribution.uploaded_bytes += 5 * sizeof(GLuint);
+            m_rebuild_attribution.uploaded_bytes += 5 * sizeof(u32);
         if (collect_attribution)
             ++m_rebuild_attribution.uploads;
-        const GLuint empty_draw[5] = {0u, 12u, 0u, 0u, 0u};
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_count_ssbo);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(empty_draw), empty_draw);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        const u32 empty_draw[5] = {0u, 12u, 0u, 0u, 0u};
+        if (!m_count_ssbo.update(0, sizeof(empty_draw), empty_draw))
+            return false;
         m_instances.clear();
         m_draw_instance_limit = 0;
         if (m_readback_enabled) {
@@ -1570,27 +1394,28 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     auto& pal = m_palette;
     if (m_palette_dirty) {
         float total_weight = 0.0f;
-        for (const auto& a : m_archetypes)
+        for (const auto& a : m_cover->cards)
             total_weight += a.density_weight;
         if (total_weight <= 0.0f)
             total_weight = 1.0f;
         // Check element and GL byte sizes before multiplication or allocation.
-        if (m_archetypes.size() > pal.max_size() / 8 ||
-            m_archetypes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-            m_archetypes.size() > static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) /
-                                      sizeof(float) / 8)
+        if (archetype_count() > pal.max_size() / 8 ||
+            archetype_count() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+            archetype_count() >
+                static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                    sizeof(float) / 8)
             throw std::length_error("foliage palette size exceeds buffer range");
         pal.clear();
-        pal.reserve(m_archetypes.size() * 8);
-        for (const auto& a : m_archetypes) {
+        pal.reserve(archetype_count() * 8);
+        for (const auto& a : m_cover->cards) {
             pal.push_back(a.color.r);
             pal.push_back(a.color.g);
             pal.push_back(a.color.b);
             pal.push_back(a.density_weight);
             pal.push_back(a.half_width);
             pal.push_back(a.height);
-            pal.push_back(a.sways ? 1.0f : 0.0f);
-            pal.push_back(0.0f);
+            pal.push_back(a.tip_weight);
+            pal.push_back(a.rampIndex);
         }
         m_palette_total_weight = total_weight;
         m_palette_dirty = false;
@@ -1621,11 +1446,8 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             std::copy(chunk_params.begin(), chunk_params.end(), m_uploaded_metadata.params.begin());
             std::copy(m_slot_order.begin(), m_slot_order.end(), m_uploaded_metadata.slots.begin());
             metadata_timer.stop();
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_chunk_ssbo);
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                            0,
-                            static_cast<GLsizeiptr>(sizeof(GpuMetadata)),
-                            &m_uploaded_metadata);
+            if (!m_chunk_ssbo.update(0, sizeof(GpuMetadata), &m_uploaded_metadata))
+                return false;
             m_metadata_count = chunk_params.size();
             m_metadata_valid = true;
             if (collect_attribution) {
@@ -1634,7 +1456,6 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                 ++m_rebuild_attribution.uploads;
             }
         }
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_surf_ssbo);
         constexpr auto surface_bytes = kMaxCandidatesPerChunk * sizeof(glm::vec4);
         // Sorting only the bounded dirty descriptors leaves logical scatter order
         // unchanged. Batch runs of three or more to retain the four-transfer
@@ -1668,10 +1489,9 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
                 if (collect_attribution)
                     m_rebuild_attribution.copied_bytes += count * surface_bytes;
             }
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER,
-                            static_cast<GLintptr>(m_dirty_surfaces[first].slot * surface_bytes),
-                            static_cast<GLsizeiptr>(count * surface_bytes),
-                            data);
+            if (!m_surf_ssbo.update(
+                    m_dirty_surfaces[first].slot * surface_bytes, count * surface_bytes, data))
+                return false;
             for (std::size_t index = first; index < end; ++index)
                 m_slot_revisions[m_dirty_surfaces[index].slot] = m_dirty_surfaces[index].revision;
             if (collect_attribution)
@@ -1683,11 +1503,11 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             m_rebuild_attribution.uploaded_bytes += m_dirty_surfaces.size() * surface_bytes;
         }
         if (!m_palette_uploaded) {
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_arch_ssbo);
-            glBufferData(GL_SHADER_STORAGE_BUFFER,
-                         static_cast<GLsizeiptr>(pal.size() * sizeof(float)),
-                         pal.data(),
-                         GL_DYNAMIC_DRAW);
+            if (!m_arch_ssbo.allocate(pal.size() * sizeof(float),
+                                      "grass.archetypes.ssbo",
+                                      Rhi::BufferUsage::Storage,
+                                      pal.data()))
+                return false;
             m_palette_uploaded = true;
             if (collect_attribution) {
                 m_rebuild_attribution.uploaded_bytes += pal.size() * sizeof(float);
@@ -1699,53 +1519,32 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
         // overwrites all five words before emit/draw. Retain first-build command
         // initialization and the command-only submission for unchanged metadata.
         if (initialize_command || !metadata_changed) {
-            const GLuint draw_command[5] = {0u, 12u, 0u, 0u, 0u};
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_count_ssbo);
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(draw_command), draw_command);
+            const u32 draw_command[5] = {0u, 12u, 0u, 0u, 0u};
+            if (!m_count_ssbo.update(0, sizeof(draw_command), draw_command))
+                return false;
             if (collect_attribution) {
                 m_rebuild_attribution.uploaded_bytes += sizeof(draw_command);
                 ++m_rebuild_attribution.uploads;
             }
         }
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     }
 
     upload_timer.stop();
-    Attribution::FoliageStageTimer dispatch_timer(
-        m_rebuild_attribution, m_rebuild_attribution.dispatch_ms, collect_attribution);
-    // --- Dispatch. ---
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
-    glUniform1i(m_scatter_uniforms.chunk_count, chunk_count);
-    glUniform1i(m_scatter_uniforms.archetype_count, static_cast<int>(m_archetypes.size()));
-    glUniform1f(m_scatter_uniforms.total_weight, total_weight);
-    glUniform1i(m_scatter_uniforms.max_candidates, static_cast<int>(kMaxCandidatesPerChunk));
-    glUniform1ui(m_scatter_uniforms.max_instances, static_cast<GLuint>(kMaxInstances));
-    glUniform1f(m_scatter_uniforms.density_scale, m_density_scale);
-    glUniform2f(m_scatter_uniforms.camera_xz, camera_pos.x, camera_pos.z);
-    glUniform1f(m_scatter_uniforms.fade_end_m, m_fade_end_m);
-    glUniform2f(m_scatter_uniforms.wind_xz, m_wind_xz.x, m_wind_xz.y);
-
-    dispatch_timer.stop();
     Attribution::FoliageStageTimer scratch_timer(
         m_rebuild_attribution, m_rebuild_attribution.palette_scratch_ms, collect_attribution);
     // At most 512 * 128 uints per buffer; count/prefix overwrite every
     // active entry before emit reads it. Retained tail entries are never read.
     constexpr std::size_t groups_per_chunk = (kMaxCandidatesPerChunk + 63) / 64;
     static_assert(kMaxGpuChunks <=
-                  std::numeric_limits<std::size_t>::max() / groups_per_chunk / sizeof(GLuint));
+                  std::numeric_limits<std::size_t>::max() / groups_per_chunk / sizeof(u32));
     static_assert(kMaxGpuChunks <=
-                  static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) /
-                      groups_per_chunk / sizeof(GLuint));
-    const std::size_t group_bytes = chunk_params.size() * groups_per_chunk * sizeof(GLuint);
-    for (const auto buffer : {m_group_counts_ssbo, m_group_offsets_ssbo}) {
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
-        if (group_bytes > m_group_storage_bytes)
-            glBufferData(GL_SHADER_STORAGE_BUFFER,
-                         static_cast<GLsizeiptr>(group_bytes),
-                         nullptr,
-                         GL_DYNAMIC_DRAW);
-    }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+                  static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                      groups_per_chunk / sizeof(u32));
+    const std::size_t group_bytes = chunk_params.size() * groups_per_chunk * sizeof(u32);
+    if (group_bytes > m_group_storage_bytes &&
+        (!m_group_counts_ssbo.allocate(group_bytes, "grass.group_counts.ssbo") ||
+         !m_group_offsets_ssbo.allocate(group_bytes, "grass.group_offsets.ssbo")))
+        return false;
     if (collect_attribution && group_bytes > m_group_storage_bytes)
         m_rebuild_attribution.scratch_bytes += 2 * static_cast<std::uint64_t>(group_bytes);
     m_group_storage_bytes = std::max(m_group_storage_bytes, group_bytes);
@@ -1754,32 +1553,16 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
         const Attribution::FoliageStageTimer timer(
             m_rebuild_attribution, m_rebuild_attribution.dispatch_ms, collect_attribution);
         LUMIN_PROFILE_ZONE_N("Foliage dispatch submission");
-        dispatch_scatter();
+        if (!dispatch_scatter())
+            return false;
     }
 
-    // --- Read the count + the generated blades back into m_instances. This is
-    // ONLY needed by the FoliageInstancing gate's instance_hash — execute
-    // draws straight from m_blade_ssbo via glDrawArraysIndirect (the count lives
-    // in m_count_ssbo, GPU-resident).  : this readback used to
-    // be a synchronous glGetBufferSubData that blocked the CPU on compute
-    // completion (~5 ms on the dense pose). It now routes through the async
-    // AsyncReadbackRing — submit issues the GPU->CPU copy + a fence and returns
-    // immediately; consume yields the most-recent COMPLETED result a later frame
-    // (stale-safe), never stalling. The indirect draw uses the true GPU count
-    // regardless, so play/benchmark still disable the readback entirely. ---
-    if (m_readback_enabled) {
-        // SUBMIT this frame's blade readback into the async ring: copy
-        // the count (draw_instance_count at byte offset sizeof(GLuint)*2 in
-        // m_count_ssbo) + the blade buffer GPU->slot and fence. Returns immediately
-        // (no glGetBufferSubData stall). The COMPLETED result is drained into
-        // m_instances by poll_foliage_readback (called every frame from
-        // rebuild_instances), so it survives the scatter-cache elision.
+    // Only qualification consumes the full set of blades. Window counters
+    // have a separate one-word snapshot and never depend on this publication.
+    if (m_readback_enabled)
         submit_foliage_readback();
-    } else {
-        // Play / benchmark: no readback. m_instances is gate-only and unused in this
-        // mode, so keep it empty (mirrors the prior synchronous path's else branch).
+    else
         m_instances.clear();
-    }
     // GPU draws use the bounded indirect command, independently of whether a
     // CPU snapshot has completed. Public counts still require validated readback.
     m_draw_instance_limit = kMaxInstances;
@@ -1787,23 +1570,42 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     return true;
 }
 
-FoliagePass::CountObservation FoliagePass::observe_counts() const {
-    return observe_foliage_counts(
+void FoliagePass::observe_counts(CountReadback& snapshot) const {
+    if (snapshot.m_pending)
+        snapshot.m_ring.shutdown();
+    snapshot.m_pending = false;
+    snapshot.m_counts = observe_foliage_counts(
         m_enabled,
         m_scatter_built,
         m_gpu_active,
         m_draw_instance_limit,
         m_candidate_slots,
         m_candidate_count,
-        [&]() {
-            GLint previous = 0;
-            glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &previous);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_count_ssbo);
-            GLuint count = 0;
-            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 2 * sizeof(GLuint), sizeof(count), &count);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(previous));
-            return static_cast<std::size_t>(count);
+        [&]() -> std::size_t {
+            snapshot.m_pending = true;
+            auto& ring = snapshot.m_ring;
+            if (ring.ensure(sizeof(u32), 2) && ring.begin()) {
+                ring.copy_region(m_count_ssbo.handle(), kInstanceCountOffset, 0, sizeof(u32));
+                ring.submit();
+            }
+            return 0; // Private until consume resolves the actual command.
         });
+}
+
+std::optional<FoliagePass::CountObservation> FoliagePass::CountReadback::consume() {
+    if (m_pending) {
+        const void* data = nullptr;
+        std::size_t bytes = 0;
+        if (!m_ring.consume(&data, &bytes) || bytes != sizeof(u32))
+            return std::nullopt;
+        u32 instances = 0;
+        std::memcpy(&instances, data, sizeof(instances));
+        if (instances > kMaxInstances)
+            return std::nullopt;
+        m_counts.instances = instances;
+        m_pending = false;
+    }
+    return m_counts;
 }
 
 void FoliagePass::collect_input_hash() {
@@ -1833,67 +1635,104 @@ void FoliagePass::collect_input_hash() {
     m_uploaded_input_hash = hash;
 }
 
-void FoliagePass::dispatch_scatter() {
-    PassGl::ScopedDebugGroup scatter_group("foliage");
-    constexpr GLuint groups_x = (kMaxCandidatesPerChunk + 63) / 64;
+void FoliagePass::set_traces(Rhi::TraceView traces) {
+    if (traces.mirror != m_traces.mirror || (traces.mirror && !traces.mirror->updates().empty()))
+        m_scatter_built = false;
+    m_traces = traces;
+}
+
+bool FoliagePass::dispatch_scatter() {
+    Rhi::ScopedDebugGroup scatter_group("foliage");
+    using Rhi::NextUse;
+    auto& encoder = Rhi::current_device().graphics();
+    constexpr u32 groups_x = (kMaxCandidatesPerChunk + 63) / 64;
+    const auto chunks = static_cast<u32>(m_uploaded_chunk_count);
+    // Use the uploaded settings again for frozen qualification. Only wind
+    // changes between the two builds, independent of program binding state.
+    const auto& [camera_x, camera_z, density, fade_end, total_weight] = m_uploaded_hash_settings;
+    Rhi::ComputeValue scatter_constants[]{m_uploaded_chunk_count,
+                                          static_cast<int>(archetype_count()),
+                                          total_weight,
+                                          static_cast<int>(kMaxCandidatesPerChunk),
+                                          static_cast<u32>(kMaxInstances),
+                                          density,
+                                          glm::vec2(camera_x, camera_z),
+                                          fade_end,
+                                          m_uploaded_wind,
+                                          0,
+                                          m_traces.texture ? 1 : 0};
+    const Rhi::SampleView samples[]{{m_traces.texture}};
+    // Both modes share a layout. Keep its writable buffers visible to storage
+    // even when the selected branch only writes one of them.
+    Rhi::BufferView scatter[]{{m_chunk_ssbo.handle()},
+                              {m_surf_ssbo.handle()},
+                              {m_blade_ssbo.handle(), NextUse::Storage},
+                              {m_count_ssbo.handle()},
+                              {m_arch_ssbo.handle()},
+                              {m_group_counts_ssbo.handle(), NextUse::Storage},
+                              {m_group_offsets_ssbo.handle()},
+                              {m_chunk_ssbo.handle()}};
+    bool submitted = false;
     {
-        PassGl::ScopedDebugGroup group("foliage_count");
+        Rhi::ScopedDebugGroup group("foliage_count");
         m_scatter_gpu_timers[0].begin();
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_chunk_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_surf_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_blade_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_count_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_arch_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_group_counts_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_group_offsets_ssbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
-        glUniform1i(m_scatter_uniforms.emit, GL_FALSE);
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        submitted = encoder.dispatch({.program = m_compute_prog.handle(),
+                                      .x = groups_x,
+                                      .y = chunks,
+                                      .resources = m_traces.resources,
+                                      .samples = samples,
+                                      .buffers = scatter,
+                                      .constants = scatter_constants});
         m_scatter_gpu_timers[0].end();
     }
+    if (!submitted)
+        return false;
     {
-        PassGl::ScopedDebugGroup group("foliage_prefix");
+        Rhi::ScopedDebugGroup group("foliage_prefix");
         m_scatter_gpu_timers[1].begin();
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_prefix_prog);
-        const GLuint group_count = groups_x * static_cast<GLuint>(m_uploaded_chunk_count);
-        constexpr GLuint scan_width = 256;
+        const u32 group_count = groups_x * chunks;
+        constexpr u32 scan_width = 256;
         static_assert(kMaxGpuChunks * groups_x <= scan_width * scan_width);
-        const GLuint block_count = (group_count + scan_width - 1) / scan_width;
-        glUniform1ui(m_prefix_uniforms.group_count, group_count);
-        glUniform1ui(m_prefix_uniforms.max_instances, kMaxInstances);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_block_scan_ssbo);
-        for (GLuint pass = 0; pass < 3; ++pass) {
-            glUniform1ui(m_prefix_uniforms.pass, pass);
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDispatchCompute, pass == 1 ? 1u : block_count, 1u, 1u);
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        const u32 block_count = (group_count + scan_width - 1) / scan_width;
+        const Rhi::BufferView prefix[]{{m_count_ssbo.handle(), NextUse::Storage},
+                                       {m_group_counts_ssbo.handle()},
+                                       {m_group_offsets_ssbo.handle(), NextUse::Storage},
+                                       {m_block_scan_ssbo.handle(), NextUse::Storage}};
+        for (u32 pass = 0; pass < 3 && submitted; ++pass) {
+            const Rhi::ComputeValue constants[]{group_count, static_cast<u32>(kMaxInstances), pass};
+            submitted = encoder.dispatch({.program = m_prefix_prog.handle(),
+                                          .x = pass == 1 ? 1u : block_count,
+                                          .buffers = prefix,
+                                          .constants = constants});
         }
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
         m_scatter_gpu_timers[1].end();
     }
+    if (!submitted)
+        return false;
     {
-        PassGl::ScopedDebugGroup group("foliage_emit");
+        Rhi::ScopedDebugGroup group("foliage_emit");
         m_scatter_gpu_timers[2].begin();
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
-        glUniform1i(m_scatter_uniforms.emit, GL_TRUE);
-        glUniform2f(m_scatter_uniforms.wind_xz, m_wind_xz.x, m_wind_xz.y);
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
-                        GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+        scatter_constants[9] = 1;
+        scatter[2].after = NextUse::Storage | NextUse::CopySource | NextUse::Vertex;
+        scatter[3].after = NextUse::CopySource | NextUse::Indirect;
+        submitted = encoder.dispatch({.program = m_compute_prog.handle(),
+                                      .x = groups_x,
+                                      .y = chunks,
+                                      .resources = m_traces.resources,
+                                      .samples = samples,
+                                      .buffers = scatter,
+                                      .constants = scatter_constants});
         m_scatter_gpu_timers[2].end();
     }
+    return submitted;
 }
 
 void FoliagePass::submit_foliage_readback() {
     constexpr std::size_t kSlotBytes = kReadbackCountBytes + kMaxInstances * sizeof(InstanceRecord);
     if (m_readback_ring.ensure(kSlotBytes, 3) && m_readback_ring.begin()) {
-        m_readback_ring.copy_region(m_count_ssbo, sizeof(GLuint) * 2, 0, kReadbackCountBytes);
-        m_readback_ring.copy_region(m_blade_ssbo,
+        m_readback_ring.copy_region(
+            m_count_ssbo.handle(), kInstanceCountOffset, 0, kReadbackCountBytes);
+        m_readback_ring.copy_region(m_blade_ssbo.handle(),
                                     0,
                                     static_cast<std::ptrdiff_t>(kReadbackCountBytes),
                                     kMaxInstances * sizeof(InstanceRecord));
@@ -1920,9 +1759,9 @@ void FoliagePass::poll_foliage_readback() {
     }
     if (slot_bytes < kReadbackCountBytes)
         return;
-    GLuint count = 0;
+    u32 count = 0;
     std::memcpy(&count, slot, kReadbackCountBytes);
-    count = std::min<GLuint>(count, static_cast<GLuint>(kMaxInstances));
+    count = std::min<u32>(count, static_cast<u32>(kMaxInstances));
     // The ring is bounded to kMaxInstances records. Check by division before
     // allocating/copying so malformed sizes cannot overflow a byte product.
     if (count > (slot_bytes - kReadbackCountBytes) / sizeof(InstanceRecord))
@@ -1953,35 +1792,20 @@ void FoliagePass::poll_foliage_readback() {
     m_instance_available_frame = m_evidence_frame;
 }
 
-void FoliagePass::map_instances_for_frame() {
-    m_ring_cursor = (m_ring_cursor + 1) % kRingFrames;
-    InstanceRecord* dst = m_instance_ptr[m_ring_cursor];
-    if (dst == nullptr) {
-        m_draw_instance_limit = 0;
-        return;
-    }
-    const std::size_t count = std::min(m_instances.size(), kMaxInstances);
-    if (count > 0) {
-        std::memcpy(dst, m_instances.data(), count * sizeof(InstanceRecord));
-    }
-    m_draw_instance_limit = count;
-}
-
-static_assert(std::is_same_v<GLboolean, unsigned char>);
-
 FoliagePass::CallerState FoliagePass::CallerState::QueryExternal() {
-    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+    return {.cull_enabled = Rhi::culling_enabled()};
 }
 
 std::size_t FoliagePass::execute_external(const RenderContext& ctx, const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL FoliagePass.execute_external");
+    Rhi::ScopedDebugMarker group("foliage");
     return execute(ctx, camera, CallerState::QueryExternal());
 }
 
 std::size_t
 FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL FoliagePass.execute");
-    PassGl::ScopedDebugGroup draw_group("foliage_draw");
+    Rhi::ScopedDebugGroup draw_group("foliage_draw");
     const auto saved_draws = m_last_draw_calls;
     const auto saved_time = m_last_draw_shader_time;
     ReplayRollback rollback([this, &ctx, saved_draws, saved_time]() noexcept {
@@ -1991,12 +1815,13 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         }
     });
     m_last_draw_calls = 0;
-    if (!m_enabled || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
-        m_vao == 0) {
+    if (!m_enabled || !m_cover || !m_shader || !m_shader->IsValid() || m_draw_instance_limit == 0 ||
+        !m_draw.handle()) {
         return 0;
     }
 
-    if (!ctx.lit_scene.id) {
+    if ((!ctx.lit_scene.id && !ctx.fullscreen.scene.target) || !ctx.screen_width ||
+        !ctx.screen_height) {
         return 0;
     }
 
@@ -2024,111 +1849,61 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         m_evidence_queries->queries.begin_pass(8); // Foliage pass timestamp index.
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
-    glViewport(0,
-               0,
-               static_cast<GLsizei>(ctx.internal_w()),
-               static_cast<GLsizei>(ctx.internal_h())); // forward foliage into the internal scene
-
-    // Opaque-ish ground cover: depth test AND write against the scene depth so
-    // the cards occlude correctly, alpha-tested in the frag shader. Blend on for
-    // soft edges.
-    glEnable(GL_DEPTH_TEST);
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_GEQUAL);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    const GLboolean cull_was_enabled = caller.cull_enabled;
-    if (cull_was_enabled) {
-        glDisable(GL_CULL_FACE); // two-sided cards
+    glm::mat4 projection = ctx.gbuffer_projection;
+    if (!ctx.far_world_ladder) {
+        projection = ReversedZPerspective(glm::radians(camera.Zoom),
+                                          static_cast<float>(ctx.screen_width) /
+                                              static_cast<float>(ctx.screen_height),
+                                          camera.GetNearPlane(),
+                                          camera.GetFarPlane());
+        projection[2][0] += ctx.taau_jitter_ndc.x;
+        projection[2][1] += ctx.taau_jitter_ndc.y;
     }
-
-    m_shader->use();
-    if (m_draw_shader_generation != m_shader->ProgramGeneration())
-        cache_draw_uniforms();
-    const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
-                                                      static_cast<float>(ctx.screen_width) /
-                                                          static_cast<float>(ctx.screen_height),
-                                                      camera.GetNearPlane(),
-                                                      camera.GetFarPlane());
     const glm::mat4 view = camera.GetViewMatrix();
-    glUniformMatrix4fv(m_draw_uniforms.view, 1, GL_FALSE, glm::value_ptr(view));
-    glUniformMatrix4fv(m_draw_uniforms.projection, 1, GL_FALSE, glm::value_ptr(projection));
-    glUniform3fv(m_draw_uniforms.camera_pos, 1, glm::value_ptr(camera.Position));
-    m_last_draw_shader_time = m_qualification.frozen_inputs ? 1.0f : ctx.time_seconds;
-    glUniform1f(m_draw_uniforms.time, m_last_draw_shader_time);
-    glUniform1f(m_draw_uniforms.sway_amplitude, m_sway_amplitude);
-    glUniform1f(m_draw_uniforms.sway_speed, m_sway_speed);
-    glUniform1f(m_draw_uniforms.fade_start, m_fade_start_m);
-    glUniform1f(m_draw_uniforms.fade_end, m_fade_end_m);
-
-    glUniform3fv(m_draw_uniforms.sun_direction, 1, glm::value_ptr(ctx.sun.direction));
-    glUniform3fv(m_draw_uniforms.sun_color, 1, glm::value_ptr(ctx.sun.color));
-    glUniform1f(m_draw_uniforms.sun_intensity, ctx.sun.intensity);
-    glUniform3fv(m_draw_uniforms.ambient_color, 1, glm::value_ptr(ctx.sky_ambient_color));
-    // foliage-night: feed the SAME moon toward-light direction the deferred lighting
-    // pass keys its moon term off (moon-shadows workstream), so night blades pick up
-    // the identical cool moonlit tone as the terrain instead of glowing.
-    glUniform3fv(m_draw_uniforms.moon_dir, 1, glm::value_ptr(ctx.moon_light_dir));
-    glUniform3fv(m_draw_uniforms.moon_radiance, 1, glm::value_ptr(ctx.moon_radiance));
-    glUniform1f(m_draw_uniforms.moon_illumination, ctx.moon_illumination);
-    glUniform1f(m_draw_uniforms.exposure, ctx.exposure);
-
-    //  feed the SAME projected cloud cast-shadow state the
-    // lighting pass uses, so storm-overcast cells drive the blades DARK like the
-    // terrain (no more teal glow under storm). Cleanly disabled when clouds are
-    // off (enabled==0 -> the shader's cloud term is a no-op).
-    const Luminumbra::Rendering::CloudRenderState& cloud = ctx.cloud_state;
-    const bool cloud_on = cloud.enabled && cloud.shadow_enabled;
-    glUniform1i(m_draw_uniforms.cloud_shadow_enabled, cloud_on ? 1 : 0);
-    glUniform2fv(m_draw_uniforms.cloud_scroll_offset, 1, glm::value_ptr(cloud.scroll_offset));
-    glUniform1f(m_draw_uniforms.cloud_coverage_amount, cloud.coverage_amount);
-    glUniform1f(m_draw_uniforms.cloud_biome_variation, cloud.biome_variation);
-    glUniform1f(m_draw_uniforms.cloud_plane_height, cloud.plane_height);
-    glUniform1f(m_draw_uniforms.cloud_shadow_strength, cloud.shadow_strength);
-    glUniform3fv(m_draw_uniforms.cloud_sun_dir, 1, glm::value_ptr(cloud.sun_travel_dir));
-
-    glBindVertexArray(m_vao);
-    PreserveReplayObject(ReplayObjectKind::VertexArray, m_vao);
-    //  #4/: when the GPU scatter path built this frame, draw straight
-    // from the blade SSBO using the compute-written indirect command. The CPU
-    // fallback path still uses the persistent-mapped ring buffer.
-    if (m_gpu_active && m_count_ssbo != 0) {
-        glBindVertexBuffer(0, m_blade_ssbo, 0, sizeof(InstanceRecord));
-        if (!vertex_due || !capture_vertices(projection * view)) {
-            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, m_count_ssbo);
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawArraysIndirect,
-                GLenum{GL_TRIANGLES},
-                reinterpret_cast<const void*>(kGrassDrawCommandOffsetBytes));
-            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
-            m_last_draw_calls = 1;
-        }
-    } else {
-        glBindVertexBuffer(0, m_instance_vbo[m_ring_cursor], 0, sizeof(InstanceRecord));
-        //  12 verts/instance = two crossed quads (6 verts
-        // each) so a blade reads as upright cover from any angle, not a flat decal.
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstanced,
-                                                    GLenum{GL_TRIANGLES},
-                                                    0,
-                                                    12,
-                                                    static_cast<GLsizei>(m_draw_instance_limit));
-        m_last_draw_calls = 1;
+    const float draw_time = m_qualification.frozen_inputs ? 1.0f : ctx.time_seconds;
+    const float prev_time = m_qualification.frozen_inputs ? draw_time : ctx.prev_time;
+    auto& resources = ctx.registry ? *ctx.registry : m_external;
+    Rhi::FoliageDraw draw{.resources = resources,
+                          .inputs = Rhi::foliage_inputs(ctx, resources),
+                          .extent = {ctx.internal_w(), ctx.internal_h()},
+                          .program = m_shader->handle(),
+                          .geometry = m_draw.handle(),
+                          .view = view,
+                          .projection = projection,
+                          .camera = camera.Position,
+                          .time = draw_time,
+                          .sway_amplitude = m_sway_amplitude,
+                          .sway_speed = m_sway_speed,
+                          .fade_start = m_fade_start_m,
+                          .fade_end = m_fade_end_m,
+                          .cull_enabled = caller.cull_enabled != 0,
+                          .instance_limit = m_draw_instance_limit,
+                          .surface_weather = ctx.surface_weather,
+                          .season_phase = ctx.season_phase,
+                          .packed_ramps = m_cover->packedRamps,
+                          .prev_view_proj = ctx.prev_view_proj,
+                          .jitter_ndc = ctx.taau_jitter_ndc,
+                          .prev_time = prev_time,
+                          .sway_motion_enabled = m_sway_motion_enabled};
+    if (m_gpu_active) {
+        draw.indirect = Rhi::FoliageIndirect{
+            m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};
+        if (vertex_due && select_feedback_range(projection * view))
+            draw.feedback.emplace(
+                m_vertex_readback, m_evidence_frame, m_vertex_first_instance, m_instances.size());
     }
-    glBindVertexArray(0);
-
-    if (cull_was_enabled) {
-        glEnable(GL_CULL_FACE);
-    }
-    glDisable(GL_BLEND);
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_GREATER);
+    const auto result = Rhi::current_device().graphics().draw_foliage(draw);
+    m_last_draw_calls = result.draws;
+    if (result.draws)
+        m_last_draw_shader_time = draw.time;
+    if (result.captured)
+        record_feedback(projection * view);
 
     if (query_due && m_evidence_queries) {
         m_evidence_queries->queries.end_pass(8);
         m_evidence_queries->queries.end_frame();
     }
-    return frame_instance_count();
+    return result.draws ? frame_instance_count() : 0;
 }
 
 bool FoliagePass::begin_qualification() {
@@ -2140,13 +1915,7 @@ bool FoliagePass::begin_qualification() {
     if (!input_hash)
         return false;
     m_qualification.frozen_inputs = true;
-    const auto identity = [](GLenum name) {
-        const auto* value = glGetString(name);
-        return value ? std::string(reinterpret_cast<const char*>(value)) : std::string();
-    };
-    m_qualification.gl_vendor = identity(GL_VENDOR);
-    m_qualification.gl_renderer = identity(GL_RENDERER);
-    m_qualification.gl_version = identity(GL_VERSION);
+    Rhi::foliage_identity(m_qualification);
     auto& proof = m_qualification.rebuild;
     proof.input_hash = Core::Fnv1a64(&m_wind_xz[0], sizeof(float) * 2, *input_hash);
     proof.first_generation = m_build_generation;
@@ -2207,33 +1976,25 @@ void FoliagePass::rebuild_frozen_inputs() {
     LUMIN_PROFILE_ZONE_N("Foliage frozen submission");
     // Reuse only the immutable INPUT buffers. Clear all prior OUTPUT bytes and
     // counters; both count and emit kernels execute again with a fresh generation.
-    const GLuint zero = 0;
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_blade_ssbo);
-    glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_count_ssbo);
-    glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    m_blade_ssbo.clear();
+    m_count_ssbo.clear();
     ++m_build_generation;
     m_gpu_generated_count.reset();
     m_gpu_count_generation = 0;
     m_build_frame = m_evidence_frame;
     m_build_phase = m_evidence_phase;
     m_uploaded_wind = m_wind_xz;
-    dispatch_scatter();
+    if (!dispatch_scatter()) {
+        m_gpu_active = false;
+        m_draw_instance_limit = 0;
+        return;
+    }
     if (m_readback_enabled)
         submit_foliage_readback();
 }
 
-bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
-    if (glIsEnabled(GL_RASTERIZER_DISCARD))
-        return false;
-    GLboolean feedback_active = GL_FALSE;
-    glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback_active);
-    if (feedback_active)
-        return false;
-    constexpr std::size_t sample_count = 64;
-    static_assert(kMaxInstances <= static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()));
-    constexpr std::size_t vertex_bytes = sample_count * 12 * sizeof(std::array<float, 8>);
+bool FoliagePass::select_feedback_range(const glm::mat4& view_projection) {
+    constexpr auto sample_count = Rhi::FoliageFeedback::samples;
     if (!m_vertex_selection_ready) {
         // Search once, in bounded linear time, for a contiguous real draw range
         // with visible swaying blades and a non-swaying control. No injected grass.
@@ -2263,60 +2024,12 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
             }
         }
     }
-    if (!m_vertex_selection_ready || m_vertex_first_instance + sample_count > m_instances.size() ||
-        !m_vertex_readback.ensure(vertex_bytes, 2) || !m_vertex_readback.begin())
-        return false;
-    if (!m_vertex_feedback_buffer) {
-        glGenBuffers(1, &m_vertex_feedback_buffer);
-        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, m_vertex_feedback_buffer);
-        Luminumbra::Rendering::PassGl::label_gl_object(
-            GL_BUFFER, m_vertex_feedback_buffer, "foliage_pass.vertex_feedback_buffer");
-        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, vertex_bytes, nullptr, GL_STREAM_READ);
-        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
-        glGenTransformFeedbacks(1, &m_vertex_feedback_object);
-    }
-    GLint previous_feedback = 0, previous_buffer = 0;
-    glGetIntegerv(GL_TRANSFORM_FEEDBACK_BINDING, &previous_feedback);
-    glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &previous_buffer);
-    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, m_vertex_feedback_object);
-    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, m_vertex_feedback_buffer);
+    return m_vertex_selection_ready && m_vertex_first_instance + sample_count <= m_instances.size();
+}
+
+void FoliagePass::record_feedback(const glm::mat4& view_projection) {
     const auto first = m_vertex_first_instance;
-    // These three ranges partition the ORIGINAL draw. Rasterization remains ON;
-    // there is no replacement shader, duplicate draw, or synthetic geometry.
-    if (first) {
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstancedBaseInstance,
-                                                    GLenum{GL_TRIANGLES},
-                                                    0,
-                                                    12,
-                                                    static_cast<GLsizei>(first),
-                                                    0u);
-        ++m_last_draw_calls;
-    }
-    glBeginTransformFeedback(GL_TRIANGLES);
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstancedBaseInstance,
-                                                GLenum{GL_TRIANGLES},
-                                                0,
-                                                12,
-                                                static_cast<GLsizei>(sample_count),
-                                                first);
-    glEndTransformFeedback();
-    ++m_last_draw_calls;
-    const auto after = first + sample_count;
-    if (after < m_instances.size()) {
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glDrawArraysInstancedBaseInstance,
-            GLenum{GL_TRIANGLES},
-            0,
-            12,
-            static_cast<GLsizei>(m_instances.size() - after),
-            static_cast<GLuint>(after));
-        ++m_last_draw_calls;
-    }
-    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, static_cast<GLuint>(previous_feedback));
-    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLuint>(previous_buffer));
-    glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-    m_vertex_readback.copy_region(m_vertex_feedback_buffer, 0, 0, vertex_bytes);
-    m_vertex_readback.submit(m_evidence_frame);
+    const auto after = first + Rhi::FoliageFeedback::samples;
     auto& result = m_qualification.vertices[m_evidence_phase - 1];
     result.source_frame = m_evidence_frame;
     result.generation = m_build_generation;
@@ -2329,7 +2042,6 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
         result.blade_heights.push_back(m_instances[i].size[1]);
         result.sways.push_back(m_instances[i].color[3] != 0);
     }
-    return true;
 }
 
 void FoliagePass::poll_vertex_evidence() {
@@ -2340,9 +2052,9 @@ void FoliagePass::poll_vertex_evidence() {
         return;
     for (auto& phase : m_qualification.vertices) {
         if (phase.source_frame != frame || !phase.vertices.empty() ||
-            count != 64 * 12 * sizeof(std::array<float, 8>))
+            count != Rhi::FoliageFeedback::bytes)
             continue;
-        phase.vertices.resize(64 * 12);
+        phase.vertices.resize(Rhi::FoliageFeedback::samples * 12);
         std::memcpy(phase.vertices.data(), bytes, count);
         phase.available_frame = m_evidence_frame;
     }

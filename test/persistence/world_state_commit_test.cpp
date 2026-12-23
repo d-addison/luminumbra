@@ -75,7 +75,9 @@ protected:
         ASSERT_TRUE(fields.activate_region({0, 0}, 1234, 0));
         auto ledger = session.GetActiveRegionLedger();
         ledger.mark_edited({0, 0}, session.GetWorldClock());
-        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1},
+                                   {"authorityRulesRevision", 25}};
         session.GetWorldClock().write_metadata(metadata);
         {
             WorldSaveService::SaveFactsScope facts(input);
@@ -114,16 +116,16 @@ protected:
         ASSERT_TRUE(save_incrementally());
         EXPECT_EQ(fs::exists(save / "world_info.json"), GetParam());
         if (!GetParam()) {
-            EXPECT_EQ(fs::exists(save), dirty);
+            EXPECT_TRUE(fs::exists(WorldSaveService::plant_entities_path(save)));
             EXPECT_FALSE(fs::exists(save / "preset.json"));
-            EXPECT_EQ(fs::exists(WorldSaveService::world_manifest_path(save)), dirty);
+            EXPECT_TRUE(fs::exists(WorldSaveService::world_manifest_path(save)));
             EXPECT_EQ(fs::exists(WorldSaveService::region_file_path(save, 0, 0)), dirty);
             std::size_t files = 0;
             if (fs::exists(save)) {
                 for (const auto& entry : fs::recursive_directory_iterator(save))
                     files += entry.is_regular_file() ? 1u : 0u;
             }
-            EXPECT_EQ(files, dirty ? 2u : 0u);
+            EXPECT_EQ(files, dirty ? 4u : 3u);
         }
         session.GetWorldSystem()->SetWaterSimWindowCursor(65);
         ASSERT_TRUE(save_incrementally());
@@ -423,11 +425,11 @@ TEST_P(WorldStateCommit, MetadataOnlySaveCreatesFreshDestinationAfterAdmission) 
     ASSERT_FALSE(fs::exists(destination));
     ASSERT_TRUE(session.SaveWorldStateTo(destination));
     EXPECT_EQ(Metadata(destination).at("waterSimCursor"), 19u);
-    EXPECT_EQ(fs::exists(WorldSaveService::world_manifest_path(destination)), GetParam());
+    EXPECT_TRUE(fs::exists(WorldSaveService::world_manifest_path(destination)));
     EXPECT_FALSE(fs::exists(destination / "aether_state.efs"));
     if (!GetParam()) {
         EXPECT_FALSE(Metadata(destination).contains("renderCalendar"));
-        EXPECT_FALSE(fs::exists(destination / "chunks"));
+        EXPECT_TRUE(fs::exists(WorldSaveService::plant_entities_path(destination)));
         EXPECT_FALSE(fs::exists(destination / "preset.json"));
     }
     // A malformed metadata destination still refuses before creating siblings.

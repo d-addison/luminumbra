@@ -1,4 +1,5 @@
 #include "ModeHelpers.h"
+#include "luminumbra_common/ai/DistantPolicy.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -6,6 +7,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "../ServerCliOptions.h"
@@ -24,6 +27,17 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace {
+std::string_view UnsupportedScheduledOption(const ServerCliOptions& options) {
+    Luminumbra::world::AuthorityBootDescriptor workload;
+    workload.avatar_count = static_cast<std::uint32_t>(options.avatars);
+    workload.ecology_roster = options.ecology_roster;
+    workload.planted_roster = options.planted_roster;
+    workload.moving_anchor = options.moving;
+    workload.water_smoke = options.water_smoke;
+    workload.parked_bytes_limit = options.parked_bytes_limit;
+    return Luminumbra::Replay::UnsupportedScheduledWorkload(workload);
+}
+
 bool ReadPresetInput(const ServerCliOptions& options,
                      const std::filesystem::path& path,
                      nlohmann::json& source) {
@@ -68,10 +82,13 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
         if (!ReadPresetInput(
                 options, root / "worlds/atlas/presets" / (options.preset + ".json"), source))
             return hello;
-        const auto preset = Luminumbra::world::LoadTerrainPresetFromJson(
+        std::shared_ptr<const luminumbra::ai::DistantPolicy> policy;
+        const auto preset = luminumbra::ai::DistantPolicy::LoadSessionPreset(
             Luminumbra::world::ResolveEffectivePreset(
                 source, Luminumbra::world::TerrainPresetUse::NewWorld),
-            root / "data");
+            root / "data",
+            session.ActiveRegionsEnabled(),
+            policy);
         hello.preset_content_hash = preset.preset_content_hash;
     } catch (const nlohmann::json::exception&) {
         // Join and soak clients have no prior world validation. Keep the empty
@@ -103,6 +120,8 @@ Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOpti
     config.water_hash_trace = options.water_hash_trace;
     config.water_smoke = options.water_smoke;
     config.sim_budget = options.sim_budget;
+    config.sim_residency =
+        options.sim_budget_profile && !options.sim_budget_profile->residency_max_bytes.empty();
     config.regional_cadence_workload = options.regional_cadence_workload;
     config.regional_diagnostics = options.regional_cadence_workload;
     if (options.sim_budget_profile && options.sim_budget_profile->region_scheduler)
@@ -111,11 +130,37 @@ Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOpti
     return config;
 }
 
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options) {
+    if (options.weather_schedule) {
+        if (const auto unsupported = UnsupportedScheduledOption(options); !unsupported.empty()) {
+            return "Scheduled weather recordings cannot record " + std::string(unsupported) +
+                   ": the schedule-only replay header cannot reconstruct it.";
+        }
+    }
+    return {};
+}
+
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
+                                     const Luminumbra::Replay::ReplayHeader& header) {
+    if (Luminumbra::Replay::WeatherVersion(header.version)) {
+        if (const auto unsupported = UnsupportedScheduledOption(options); !unsupported.empty()) {
+            return "Cannot apply " + std::string(unsupported) +
+                   ": a scheduled recording only reconstructs the default workload.";
+        }
+    }
+    return {};
+}
+
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
-                       const Luminumbra::Replay::ReplayHeader& header) {
+                       const Luminumbra::Replay::ReplayHeader& header,
+                       Luminumbra::Replay::ConfigurationRefusal* refusal) {
     namespace fs = std::filesystem;
     using Luminumbra::world::TerrainPresetUse;
+    if (refusal)
+        *refusal = Luminumbra::Replay::ConfigurationRefusal::IncompatibleConfiguration;
+    if (!ScheduledWorkloadRefusal(options, header).empty())
+        return std::nullopt;
     // Keep the new-world 4 KiB seed bound before hashing or replacing the input.
     if (header.seed_string.size() > Luminumbra::Persistence::SavedInputLimits::kWorldSeedBytes)
         return std::nullopt;
@@ -218,13 +263,15 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
         // an arbitrary hash or rewrite an explicit selector to obtain a match.
         for (const auto use : {TerrainPresetUse::Historical, TerrainPresetUse::NewWorld}) {
             const auto resolved = Luminumbra::world::ResolveEffectivePreset(source, use);
-            const auto preset =
-                Luminumbra::world::LoadTerrainPresetFromJson(resolved, root / "data");
+            std::shared_ptr<const luminumbra::ai::DistantPolicy> policy;
+            const auto preset = luminumbra::ai::DistantPolicy::LoadSessionPreset(
+                resolved, root / "data", identity_session.ActiveRegionsEnabled(), policy);
             if (preset.ok &&
                 Luminumbra::Replay::ConfigurationMatches(
                     header,
                     identity_session.SystemConfigIdentity(Luminumbra::world::WorldCalendar{}),
-                    preset.preset_content_hash)) {
+                    preset.preset_content_hash,
+                    refusal)) {
                 config.preset_json_override = resolved.dump();
                 config.required_preset_content_hash = header.preset_content_hash;
                 return config;

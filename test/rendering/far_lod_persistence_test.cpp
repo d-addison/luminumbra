@@ -8,6 +8,7 @@
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
+#include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/RegionFileWriteGuard.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -25,6 +26,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <glad/glad.h>
 #include <ios>
 #include <iterator>
 #include <latch>
@@ -182,10 +184,17 @@ bool TryEnqueue(AsyncFarLodStore& writer, const std::filesystem::path& path, Far
 }
 
 Ecs::EntityRegistrySnapshot Plants(const std::string& name) {
-    Ecs::EntityRegistrySnapshot plants;
-    plants.entities.push_back(
-        Ecs::EntitySnapshotRecord{.entity_id = 1, .name = name, .components = {}});
-    return plants;
+    entt::registry registry;
+    if (!name.empty()) {
+        const auto plant = registry.create();
+        registry.emplace<Components::SimulationIdentityComponent>(plant, 1u);
+        registry.emplace<Components::PlantTag>(plant);
+        registry.emplace<Components::TransformComponent>(plant);
+        registry.emplace<Components::PlantGenomeComponent>(plant);
+        registry.emplace<Components::PlantGrowthComponent>(plant).quality =
+            static_cast<std::uint8_t>(name.size() % 100);
+    }
+    return luminumbra::foliage::BuildPlantEntitySnapshot(registry, 2);
 }
 
 void ExpectSiblingOverlap(SiblingSave operation) {
@@ -194,10 +203,13 @@ void ExpectSiblingOverlap(SiblingSave operation) {
     const WorldSaveService service;
     ASSERT_TRUE(service.save_world(state, world.path()));
     const world::WorldClock clock(100);
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     world::ActiveRegionLedger ledger({}, clock);
     ledger.set_local_anchor(Vec3(1, 2, 3));
+    ASSERT_TRUE(ledger.reserve_persistent_ids(2));
     ASSERT_TRUE(
         WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, world.path()));
     ASSERT_TRUE(WorldSaveService::save_plant_entities(Plants("before"), world.path()));
@@ -242,12 +254,14 @@ void ExpectSiblingOverlap(SiblingSave operation) {
                     Plants("after"), world.path(), &save_errors);
                 break;
             case SiblingSave::DeletePlants:
-                saved = WorldSaveService::save_plant_entities({}, world.path(), &save_errors);
+                saved =
+                    WorldSaveService::save_plant_entities(Plants(""), world.path(), &save_errors);
                 break;
             case SiblingSave::RewindClock: {
                 const world::WorldClock rewound(50);
                 world::ActiveRegionLedger restored({}, rewound);
                 restored.set_local_anchor(Vec3(4, 5, 6));
+                EXPECT_TRUE(restored.reserve_persistent_ids(2));
                 rewound.write_metadata(metadata);
                 saved = WorldSaveService::save_metadata_and_active_regions(
                     metadata.dump(), restored, world.path(), &save_errors);
@@ -256,12 +270,12 @@ void ExpectSiblingOverlap(SiblingSave operation) {
         }
         writer_done.store(true);
     });
-    // Release only after a failed try_lock proves actual reader/writer overlap,
-    // or after an unprotected publication attempt exposes the sharing violation.
-    while (Persistence::detail::waiting_file_publishers_for_testing(target) == 0 &&
-           overlap.publications.load() == 0 && !writer_done.load())
+    // An indexed save must acquire snapshot ownership before replacing any
+    // member. Observe that contention while validation still holds the reader.
+    while (WorldSaveService::waiting_save_writers() == 0 && overlap.publications.load() == 0 &&
+           !writer_done.load())
         std::this_thread::yield();
-    EXPECT_GT(Persistence::detail::waiting_file_publishers_for_testing(target), 0u);
+    EXPECT_EQ(WorldSaveService::waiting_save_writers(), 1u);
     EXPECT_EQ(overlap.publications.load(), 0u);
     overlap.release.count_down();
     validator.join();
@@ -274,7 +288,7 @@ void ExpectSiblingOverlap(SiblingSave operation) {
     EXPECT_EQ(overlap.publications.load(), 1u);
     EXPECT_EQ(overlap.readers.load(), 0u);
     if (operation == SiblingSave::DeletePlants) {
-        EXPECT_FALSE(std::filesystem::exists(target));
+        EXPECT_TRUE(nlohmann::json::parse(Bytes(target)).at("entities").empty());
     } else {
         EXPECT_NE(Bytes(target), before);
     }
@@ -327,19 +341,18 @@ TEST(FarLodPersistence, PlantDeletionFailureReportsFailureAndRetainsAuthority) {
     {
         FileOverlap overlap{.path = path, .blocking_path = path};
         const FileOverlapGuard observing(overlap);
-        overlap.refuse_removal = true;
+        overlap.refuse_replacement = true;
         std::vector<std::string> errors;
-        EXPECT_FALSE(WorldSaveService::save_plant_entities({}, world.path(), &errors));
+        EXPECT_FALSE(WorldSaveService::save_plant_entities(Plants(""), world.path(), &errors));
         ASSERT_FALSE(errors.empty());
-        EXPECT_NE(errors.back().find("failed to remove plant entities file"), std::string::npos);
         EXPECT_EQ(overlap.publications.load(), 1u);
         EXPECT_EQ(Bytes(path), before);
     }
     Ecs::EntityRegistrySnapshot loaded;
     ASSERT_TRUE(WorldSaveService::load_plant_entities(loaded, world.path()));
-    EXPECT_EQ(Ecs::SerializeEntityRegistrySnapshotJson(loaded), before);
-    ASSERT_TRUE(WorldSaveService::save_plant_entities({}, world.path()));
-    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(loaded.entities.size(), 1u);
+    ASSERT_TRUE(WorldSaveService::save_plant_entities(Plants(""), world.path()));
+    EXPECT_TRUE(nlohmann::json::parse(Bytes(path)).at("entities").empty());
     ExpectNoTemps(world.path());
 }
 
@@ -1326,14 +1339,14 @@ TEST(FarLodPersistence, PublicationAfterCaptureRefusesTilePersistence) {
     ASSERT_EQ(chunk->get_state(), ChunkState::Loading);
     JobSystem jobs;
     jobs.startup(1);
-    Rendering::FarLodSystem far;
-    far.attach_job_system(&jobs);
-    far.set_save_dir(save.path());
+    Rendering::FarLodSystem far_lod;
+    far_lod.attach_job_system(&jobs);
+    far_lod.set_save_dir(save.path());
     const Vec3 camera(256, 100, 256);
-    far.update(world, camera);
-    ASSERT_GT(far.stats().builds_dispatched, 0u);
+    far_lod.update(world, camera);
+    ASSERT_GT(far_lod.stats().builds_dispatched, 0u);
     // Complete builds without accepting them, then publish the skipped chunk.
-    far.wait_for_world_readers();
+    far_lod.wait_for_world_readers();
     world.activate_due(8);
     ASSERT_EQ(chunk->get_state(), ChunkState::Idle);
     // A local edit after publication is authoritative, but this chunk was
@@ -1344,16 +1357,16 @@ TEST(FarLodPersistence, PublicationAfterCaptureRefusesTilePersistence) {
     chunk->sdf_data.front() += 1.0f;
     chunk->mark_voxel_data_dirty();
     EXPECT_EQ(world.far_lod_authority_revision(), authority_revision);
-    far.update(world, camera);
-    EXPECT_GT(far.stats().stale_results_rejected, 0u);
+    far_lod.update(world, camera);
+    EXPECT_GT(far_lod.stats().stale_results_rejected, 0u);
     // Replacement builds have not been accepted; discard them and flush writes.
-    far.prepare_world_swap();
+    far_lod.prepare_world_swap();
     FarLodTile loaded;
     EXPECT_FALSE(
         FarLodStore(save.path())
             .load_tile(FarLodTier::F1, 0, 0, ComputeTerrainParamsHash(params, 1337), loaded));
     ExpectNoTemps(save.path());
-    far.shutdown();
+    far_lod.shutdown();
     jobs.shutdown();
 }
 
@@ -1367,19 +1380,19 @@ TEST(FarLodPersistence, SaveFenceCompletesAcceptedWritesAndRetainsBindingAndDefe
     const Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
     JobSystem jobs;
     jobs.startup(1);
-    Rendering::FarLodSystem far;
-    far.attach_job_system(&jobs);
-    far.set_save_dir(save.path());
-    far.wait_for_accepted_cache_writes(); // empty writer queue
-    far.wait_for_world_readers();         // no readers yet
+    Rendering::FarLodSystem far_lod;
+    far_lod.attach_job_system(&jobs);
+    far_lod.set_save_dir(save.path());
+    far_lod.wait_for_accepted_cache_writes(); // empty writer queue
+    far_lod.wait_for_world_readers();         // no readers yet
     const Vec3 camera(256, 100, 256);
-    far.update(world, camera);
+    far_lod.update(world, camera);
     jobs.wait(jobs.dispatch_batch({[] {
     }}));
-    far.update(world, camera);
-    ASSERT_GT(far.stats().integration_uploads_deferred, 0u);
-    const auto resident = far.stats().regions_resident;
-    far.wait_for_accepted_cache_writes();
+    far_lod.update(world, camera);
+    ASSERT_GT(far_lod.stats().integration_uploads_deferred, 0u);
+    const auto resident = far_lod.stats().regions_resident;
+    far_lod.wait_for_accepted_cache_writes();
     // The fence returns only after every accepted tile has reached its captured path.
     // Dispatch admits at most kMaxBuildDispatchesPerFrame writes in this first batch.
     std::size_t regions = 0;
@@ -1393,14 +1406,14 @@ TEST(FarLodPersistence, SaveFenceCompletesAcceptedWritesAndRetainsBindingAndDefe
             .load_tile(FarLodTier::F1, 0, 0, ComputeTerrainParamsHash(params, 1337), loaded));
     EXPECT_FALSE(loaded.height_q.empty());
     ExpectNoTemps(save.path());
-    EXPECT_EQ(far.stats().regions_resident, resident);
-    far.wait_for_world_readers(); // reader completion also retains unpublished results
+    EXPECT_EQ(far_lod.stats().regions_resident, resident);
+    far_lod.wait_for_world_readers(); // reader completion also retains unpublished results
     // Resuming the identical world must integrate retained deferred work. An
     // unbound world instead discards it and dispatches a fresh first batch.
-    far.update(world, camera);
-    EXPECT_GT(far.stats().builds_integrated_ok, 0u);
-    EXPECT_EQ(far.stats().tile_save_failures, 0u);
-    far.shutdown();
+    far_lod.update(world, camera);
+    EXPECT_GT(far_lod.stats().builds_integrated_ok, 0u);
+    EXPECT_EQ(far_lod.stats().tile_save_failures, 0u);
+    far_lod.shutdown();
     jobs.shutdown();
 }
 
@@ -1416,11 +1429,11 @@ TEST(FarLodPersistence, SaveFenceFinishesFailedWritesWithoutDiscardingDeferredUp
     const Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
     JobSystem jobs;
     jobs.startup(1);
-    Rendering::FarLodSystem far;
-    far.attach_job_system(&jobs);
-    far.set_save_dir(blocked);
+    Rendering::FarLodSystem far_lod;
+    far_lod.attach_job_system(&jobs);
+    far_lod.set_save_dir(blocked);
     const Vec3 camera(256, 100, 256);
-    far.update(world, camera);
+    far_lod.update(world, camera);
     jobs.wait(jobs.dispatch_batch({[] {
     }}));
     // Finish successful reads before making the captured destination unwritable.
@@ -1431,14 +1444,15 @@ TEST(FarLodPersistence, SaveFenceFinishesFailedWritesWithoutDiscardingDeferredUp
         output << "regular file prevents cache directory creation";
         ASSERT_TRUE(output.good());
     }
-    far.update(world, camera);
-    ASSERT_GT(far.stats().integration_uploads_deferred, 0u);
-    far.wait_for_accepted_cache_writes();
-    far.update(world, camera);
-    EXPECT_GT(far.stats().builds_integrated_ok, 0u);
-    EXPECT_GE(far.stats().tile_save_failures, Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
+    far_lod.update(world, camera);
+    ASSERT_GT(far_lod.stats().integration_uploads_deferred, 0u);
+    far_lod.wait_for_accepted_cache_writes();
+    far_lod.update(world, camera);
+    EXPECT_GT(far_lod.stats().builds_integrated_ok, 0u);
+    EXPECT_GE(far_lod.stats().tile_save_failures,
+              Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
     EXPECT_TRUE(std::filesystem::is_regular_file(blocked));
-    far.shutdown();
+    far_lod.shutdown();
     jobs.shutdown();
 }
 
@@ -1454,28 +1468,30 @@ TEST(FarLodPersistence, ProductionWorldSwapFlushesSavesEvenWhenUploadsAreDeferre
     const Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
     JobSystem jobs;
     jobs.startup(1);
-    Rendering::FarLodSystem far;
-    far.attach_job_system(&jobs);
-    far.set_save_dir(old_world.path());
+    Rendering::FarLodSystem far_lod;
+    far_lod.attach_job_system(&jobs);
+    far_lod.set_save_dir(old_world.path());
     const Vec3 camera(256, 100, 256);
-    far.update(world, camera);
-    ASSERT_EQ(far.stats().builds_dispatched, Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
+    far_lod.update(world, camera);
+    ASSERT_EQ(far_lod.stats().builds_dispatched,
+              Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
     // One FIFO worker and a following fence complete precisely the first batch.
     jobs.wait(jobs.dispatch_batch({[] {
     }}));
-    far.update(world, camera);
-    EXPECT_LE(far.stats().builds_integrated_ok, FarLodIntegrationBudget::kMaxUploads);
-    EXPECT_GT(far.stats().integration_uploads_deferred, 0u);
-    EXPECT_EQ(far.stats().builds_integrated_ok + far.stats().integration_uploads_deferred,
+    far_lod.update(world, camera);
+    EXPECT_LE(far_lod.stats().builds_integrated_ok, FarLodIntegrationBudget::kMaxUploads);
+    EXPECT_GT(far_lod.stats().integration_uploads_deferred, 0u);
+    EXPECT_EQ(far_lod.stats().builds_integrated_ok + far_lod.stats().integration_uploads_deferred,
               Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
     // Cancels builds not accepted for persistence and flushes the eight accepted
     // saves before changing the path. Deferred GL work cannot hold saves back.
-    far.set_save_dir(new_world.path());
-    far.set_enabled(false);
-    far.update(world, camera);
-    EXPECT_EQ(far.stats().tiles_saved_async, Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
-    EXPECT_EQ(far.stats().pending_saves, 0u);
-    EXPECT_EQ(far.stats().tile_save_failures, 0u);
+    far_lod.set_save_dir(new_world.path());
+    far_lod.set_enabled(false);
+    far_lod.update(world, camera);
+    EXPECT_EQ(far_lod.stats().tiles_saved_async,
+              Rendering::FarLodSystem::kMaxBuildDispatchesPerFrame);
+    EXPECT_EQ(far_lod.stats().pending_saves, 0u);
+    EXPECT_EQ(far_lod.stats().tile_save_failures, 0u);
     std::size_t regions = 0;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(old_world.path()))
         if (entry.path().extension() == ".lmr")
@@ -1484,7 +1500,7 @@ TEST(FarLodPersistence, ProductionWorldSwapFlushesSavesEvenWhenUploadsAreDeferre
     EXPECT_TRUE(std::filesystem::is_empty(new_world.path()));
     ExpectNoTemps(old_world.path());
     ExpectNoTemps(new_world.path());
-    far.shutdown();
+    far_lod.shutdown();
     jobs.shutdown();
 }
 
@@ -1498,9 +1514,9 @@ TEST(FarLodPersistence, SaveBackpressureBoundsBuildBacklogAndResumesAfterDrain) 
     const Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
     JobSystem jobs;
     jobs.startup(1);
-    Rendering::FarLodSystem far;
-    far.attach_job_system(&jobs);
-    far.set_save_dir(world_save.path());
+    Rendering::FarLodSystem far_lod;
+    far_lod.attach_job_system(&jobs);
+    far_lod.set_save_dir(world_save.path());
     const Vec3 camera(256, 100, 256);
     std::size_t dispatched = 0;
     const auto path = WorldSaveService::region_file_path(world_save.path(), 0, 0);
@@ -1508,43 +1524,43 @@ TEST(FarLodPersistence, SaveBackpressureBoundsBuildBacklogAndResumesAfterDrain) 
         // This is the unique nearest tile to the camera, hence the first save
         // on the single FIFO worker. Keep it blocked until both queues fill.
         const RegionFileWriteGuard transaction(path);
-        far.update(world, camera);
-        dispatched += far.stats().builds_dispatched;
+        far_lod.update(world, camera);
+        dispatched += far_lod.stats().builds_dispatched;
         jobs.wait(jobs.dispatch_batch({[] {
         }}));
-        far.update(world, camera);
-        dispatched += far.stats().builds_dispatched;
+        far_lod.update(world, camera);
+        dispatched += far_lod.stats().builds_dispatched;
         WaitForCompetingWriter(transaction);
         // Every fence finishes the preceding build batch. Persistence cannot
         // advance, so 24 frames suffice to reach both unchanged capacity limits.
         for (std::size_t frame = 0; frame < 24; ++frame) {
             jobs.wait(jobs.dispatch_batch({[] {
             }}));
-            far.update(world, camera);
-            dispatched += far.stats().builds_dispatched;
-            EXPECT_LE(far.stats().pending_saves, AsyncFarLodStore::kMaxPendingSaves);
-            EXPECT_LE(far.stats().pending_depth, FarLodIntegrationBudget::kMaxBacklog);
-            EXPECT_LE(far.stats().builds_integrated_ok, FarLodIntegrationBudget::kMaxUploads);
+            far_lod.update(world, camera);
+            dispatched += far_lod.stats().builds_dispatched;
+            EXPECT_LE(far_lod.stats().pending_saves, AsyncFarLodStore::kMaxPendingSaves);
+            EXPECT_LE(far_lod.stats().pending_depth, FarLodIntegrationBudget::kMaxBacklog);
+            EXPECT_LE(far_lod.stats().builds_integrated_ok, FarLodIntegrationBudget::kMaxUploads);
         }
-        EXPECT_EQ(far.stats().pending_saves, AsyncFarLodStore::kMaxPendingSaves);
-        EXPECT_EQ(far.stats().pending_depth, FarLodIntegrationBudget::kMaxBacklog);
-        EXPECT_EQ(far.stats().builds_dispatched, 0u);
+        EXPECT_EQ(far_lod.stats().pending_saves, AsyncFarLodStore::kMaxPendingSaves);
+        EXPECT_EQ(far_lod.stats().pending_depth, FarLodIntegrationBudget::kMaxBacklog);
+        EXPECT_EQ(far_lod.stats().builds_dispatched, 0u);
         EXPECT_EQ(dispatched,
                   AsyncFarLodStore::kMaxPendingSaves + FarLodIntegrationBudget::kMaxBacklog);
     }
     // World-boundary flush is a deterministic worker fence. It cancels the
     // unaccepted build backlog and preserves every previously accepted save.
-    far.prepare_world_swap();
-    far.set_enabled(false);
-    far.update(world, camera);
-    EXPECT_EQ(far.stats().pending_saves, 0u);
-    EXPECT_EQ(far.stats().tiles_saved_async, AsyncFarLodStore::kMaxPendingSaves);
-    EXPECT_EQ(far.stats().tile_save_failures, 0u);
-    EXPECT_EQ(far.stats().pending_depth, 0u);
+    far_lod.prepare_world_swap();
+    far_lod.set_enabled(false);
+    far_lod.update(world, camera);
+    EXPECT_EQ(far_lod.stats().pending_saves, 0u);
+    EXPECT_EQ(far_lod.stats().tiles_saved_async, AsyncFarLodStore::kMaxPendingSaves);
+    EXPECT_EQ(far_lod.stats().tile_save_failures, 0u);
+    EXPECT_EQ(far_lod.stats().pending_depth, 0u);
     ExpectNoTemps(world_save.path());
-    far.set_enabled(true);
-    far.update(world, camera);
-    EXPECT_GT(far.stats().builds_dispatched, 0u);
-    far.shutdown();
+    far_lod.set_enabled(true);
+    far_lod.update(world, camera);
+    EXPECT_GT(far_lod.stats().builds_dispatched, 0u);
+    far_lod.shutdown();
     jobs.shutdown();
 }

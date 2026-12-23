@@ -1,4 +1,6 @@
 #pragma once
+#include "SeasonRamp.h"
+#include <string>
 
 //  (Batch-0 struct extraction). Hoisted OUT of the nested
 // RenderPipeline::StaticModelTex so it can be named at namespace scope by the
@@ -23,6 +25,9 @@ struct StaticModelTex {
     bool alphaTest = false;
     bool doubleSided = false;
     float metallicFactor = 1.0f;
+    std::string physicalMaterial;
+    bool retentionMask = false;
+    std::optional<SeasonRamp> seasonRamp{};
 };
 
 } // namespace Luminumbra::Rendering

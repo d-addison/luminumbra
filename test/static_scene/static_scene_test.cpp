@@ -11,6 +11,7 @@
 
 #include <bit>
 #include <fstream>
+#include <span>
 
 namespace {
 using namespace Luminumbra::Authoring;
@@ -200,6 +201,115 @@ TEST_F(StaticSceneTest, DecodesOwnedRawGeometryAndTrueMaterialBindings) {
     EXPECT_EQ(draw.mesh, snapshot->draws[1].mesh);
     EXPECT_EQ(draw.material, snapshot->draws[1].material);
 }
+TEST_F(StaticSceneTest, CompiledEyePreservesSpecularCoatAndRejectsInvalidBindings) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["metallic"] = 0;
+    auto& finish = material["finish"];
+    finish = {{"class", "eye"},
+              {"ior", 1.5},
+              {"specularFactor", .5},
+              {"specularColorFactor", {1, 1, 1}},
+              {"clearcoatFactor", .9},
+              {"clearcoatRoughnessFactor", .08}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "eye", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = snapshot->draws.front().material->finish;
+    EXPECT_EQ(decoded.kind, StaticFinishKind::Coat);
+    EXPECT_DOUBLE_EQ(decoded.dielectric_f0, .02);
+    EXPECT_DOUBLE_EQ(decoded.coat, .9);
+    EXPECT_DOUBLE_EQ(decoded.coat_roughness, .08);
+    finish["clearcoatFactor"] = .5;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish["clearcoatFactor"] = 1;
+    finish["unknown"] = 1;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish.erase("unknown");
+    finish["class"] = "unknown";
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
+TEST_F(StaticSceneTest, CompiledWaxAndEmissionRemainIndependentAndBounded) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["metallic"] = 0;
+    material["emissive_strength"] = 8;
+    auto& finish = material["finish"];
+    finish = {{"class", "subsurface"},
+              {"ior", 1.5},
+              {"specularFactor", 1},
+              {"specularColorFactor", {1, 1, 1}},
+              {"thicknessFactor", .014},
+              {"attenuationDistance", .04},
+              {"attenuationColor", {.95, .6, .3}},
+              {"diffuseTransmissionFactor", .48}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "wax", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = *snapshot->draws.front().material;
+    EXPECT_DOUBLE_EQ(decoded.emissive_strength, 8);
+    EXPECT_DOUBLE_EQ(decoded.emissive[2], .3);
+    EXPECT_EQ(decoded.finish.kind, StaticFinishKind::Subsurface);
+    EXPECT_DOUBLE_EQ(decoded.finish.thickness, .014);
+    EXPECT_DOUBLE_EQ(decoded.finish.attenuation_distance, .04);
+    EXPECT_DOUBLE_EQ(decoded.finish.attenuation_color[1], .6);
+    EXPECT_DOUBLE_EQ(decoded.finish.transmission, .48);
+    for (auto key : {"thicknessFactor", "attenuationDistance", "diffuseTransmissionFactor"}) {
+        const auto saved = finish.at(key);
+        finish[key] = 0;
+        Publish();
+        EXPECT_THROW(Load(), std::runtime_error);
+        finish[key] = saved;
+    }
+    finish["attenuationColor"][1] = 1.1;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    finish["attenuationColor"][1] = .6;
+    material["emissive_strength"] = 9;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
+TEST_F(StaticSceneTest, WearBytesAndResolvedKnobsReachTheRenderDescription) {
+    // Unbaked meshes and wearless materials keep the neutral description.
+    {
+        auto asset = StaticPrefab::Load(project.string(), kGeneration, digest);
+        StaticScene scene;
+        scene.Replace("instance.plain", asset, kStaticIdentity, 0);
+        const auto& draw = scene.Snapshot()->draws[0];
+        EXPECT_TRUE(draw.mesh->wear.empty());
+        EXPECT_FALSE(draw.material->wear.enabled);
+    }
+    auto& mesh = files[kMesh];
+    mesh[3] = '3';
+    for (unsigned byte : {255, 0, 255, 128, 0, 255, 100, 128, 0, 0, 255, 1})
+        Unsigned(mesh, byte, 1);
+    manifest["outputs"][kMesh]["format"] = "LMS3";
+    descriptor["materials"]["mat.copper"]["wear"] = {{"finish_class", "painted_worn_metal"},
+                                                     {"layer_albedo", {0.25, 0.5, 0.75}},
+                                                     {"macro_amplitude", 0.2}};
+    Publish();
+    auto asset = StaticPrefab::Load(project.string(), kGeneration, digest);
+    StaticScene scene;
+    scene.Replace("instance.worn", asset, kStaticIdentity, 0);
+    const auto& draw = scene.Snapshot()->draws[0];
+    ASSERT_EQ(draw.mesh->wear.size(), 3u);
+    EXPECT_EQ(draw.mesh->wear[0], (std::array<std::uint8_t, 4>{255, 0, 255, 128}));
+    EXPECT_EQ(draw.mesh->wear[2], (std::array<std::uint8_t, 4>{0, 0, 255, 1}));
+    EXPECT_TRUE(draw.material->wear.enabled);
+    EXPECT_DOUBLE_EQ(draw.material->wear.edge_gain, 1.0);
+    EXPECT_DOUBLE_EQ(draw.material->wear.layer_metallic, 1.0);
+    EXPECT_DOUBLE_EQ(draw.material->wear.macro_amplitude, 0.2);
+    EXPECT_EQ(draw.material->wear.layer_albedo, (std::array<double, 3>{0.25, 0.5, 0.75}));
+}
 TEST_F(StaticSceneTest, InlineCutoffMipBytesAndAuthoredMaterialSurviveDecoding) {
     namespace Fixture = Luminumbra::TestSupport::InlineTexture;
     for (const auto& sample : Fixture::kCutoffs) {
@@ -247,6 +357,55 @@ TEST_F(StaticSceneTest, InlineCutoffMipBytesAndAuthoredMaterialSurviveDecoding) 
         EXPECT_EQ(draw.mesh->vertices[1].uv, (std::array<float, 2>{1, 0}));
         EXPECT_EQ(draw.material, snapshot->draws[1].material);
     }
+}
+TEST_F(StaticSceneTest, PinnedRefractiveGlassDecodesAndRefusesCorruptOptics) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["alpha_mode"] = "BLEND";
+    material["double_sided"] = false;
+    material["metallic"] = 0;
+    material["glass"] = {{"schema", "luminumbra.glass.v1"},
+                         {"ior", 1.7},
+                         {"thickness", .4},
+                         {"transmission", .8},
+                         {"attenuation_color", {.1, .4, 1}},
+                         {"attenuation_distance", .5}};
+    auto& maps = material["textures"];
+    maps["thicknessTexture"] = maps.at("baseColorTexture");
+    maps["thicknessTexture"]["encoding"] = "linear";
+    maps["transmissionTexture"] = maps.at("thicknessTexture");
+    Publish();
+    StaticScene scene;
+    scene.Replace("instance.glass",
+                  StaticPrefab::Load(project.string(), kGeneration, digest),
+                  kStaticIdentity,
+                  0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_EQ(snapshot->draws.size(), 2u);
+    const auto& decoded = *snapshot->draws.front().material;
+    EXPECT_EQ(decoded.alpha_mode, StaticAlphaMode::Blend);
+    if (!decoded.glass.has_value())
+        FAIL() << "Missing pinned optics";
+    EXPECT_DOUBLE_EQ(decoded.glass->ior, 1.7);
+    EXPECT_DOUBLE_EQ(decoded.glass->thickness, .4);
+    EXPECT_DOUBLE_EQ(decoded.glass->transmission, .8);
+    EXPECT_DOUBLE_EQ(decoded.glass->attenuation_distance, .5);
+    EXPECT_EQ(decoded.glass->attenuation_color, (std::array<double, 3>{.1, .4, 1}));
+    const auto& thickness = decoded.textures[static_cast<size_t>(StaticTextureRole::Thickness)];
+    ASSERT_TRUE(thickness.texture);
+    EXPECT_EQ(thickness.texture->encoding, StaticEncoding::Linear);
+    EXPECT_NE(thickness.texture, decoded.textures[0].texture);
+    EXPECT_EQ(thickness.source_uv_set, 1u);
+    const auto& transmission =
+        decoded.textures[static_cast<size_t>(StaticTextureRole::Transmission)];
+    EXPECT_EQ(transmission.texture, thickness.texture);
+    EXPECT_EQ(transmission.source_uv_set, 1u);
+    material["glass"]["ior"] = .9;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    material["glass"]["ior"] = 1.5;
+    maps["thicknessTexture"]["encoding"] = "srgb";
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
 }
 TEST_F(StaticSceneTest, TransformBatchPreservesGeometryAndImmutableOldSnapshot) {
     auto asset = StaticPrefab::Load(project.string(), kGeneration, digest);
@@ -335,11 +494,23 @@ TEST_F(StaticSceneTest, EqualCountReplacementAndRemovalRetainOldGeneration) {
     EXPECT_TRUE(scene.Snapshot()->draws.empty());
     EXPECT_EQ(before->draws.size(), 2u);
 }
-TEST_F(StaticSceneTest, BlendAndFloatOverflowMaterialsRefuseBeforePublish) {
-    descriptor["materials"]["mat.copper"]["alpha_mode"] = "BLEND";
+TEST_F(StaticSceneTest, KitGlassPreservesBlendAndCoverage) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["alpha_mode"] = "BLEND";
+    material["double_sided"] = false;
     Publish();
-    EXPECT_THROW(StaticPrefab::Load(project.string(), kGeneration, digest), std::runtime_error);
-    descriptor["materials"]["mat.copper"]["alpha_mode"] = "OPAQUE";
+    StaticScene scene;
+    scene.Replace(
+        "glass", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_EQ(snapshot->draws.size(), 2u);
+    const auto& glass = *snapshot->draws.front().material;
+    EXPECT_EQ(glass.alpha_mode, StaticAlphaMode::Blend);
+    EXPECT_DOUBLE_EQ(glass.base_color[3], .9);
+    ASSERT_TRUE(glass.textures[0].texture);
+    EXPECT_EQ(glass.textures[0].texture->mips.front().rgba8[3], 200);
+}
+TEST_F(StaticSceneTest, FloatOverflowMaterialsRefuseBeforePublish) {
     descriptor["materials"]["mat.copper"]["normal_scale"] = 1e100;
     Publish();
     EXPECT_THROW(StaticPrefab::Load(project.string(), kGeneration, digest), std::runtime_error);
@@ -369,7 +540,11 @@ TEST_F(StaticSceneTest, TextureRolesKeepDistinctEncodingAndAllAuthoredMips) {
     StaticScene scene;
     scene.Replace("instance.one", asset, kStaticIdentity, 0);
     const auto& maps = scene.Snapshot()->draws[0].material->textures;
-    for (const auto& map : maps) {
+    // This masked material authors every core role and no glass-only maps.
+    EXPECT_FALSE(maps[static_cast<size_t>(StaticTextureRole::Thickness)].texture);
+    EXPECT_FALSE(maps[static_cast<size_t>(StaticTextureRole::Transmission)].texture);
+    for (const auto& map :
+         std::span(maps).first(static_cast<size_t>(StaticTextureRole::Thickness))) {
         ASSERT_TRUE(map.texture);
         ASSERT_EQ(map.texture->mips.size(), 2u);
         EXPECT_EQ(map.texture->mips[1].rgba8, (std::vector<std::uint8_t>{16, 17, 18, 19}));
@@ -433,6 +608,8 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     ASSERT_EQ(old->revision, 1u);
     ASSERT_EQ(old->draws.size(), 4u);
     instances.resize(1);
+    instances[0].appearance = PropAppearance::Cosmetic({}, 7, 17);
+    instances[0].placement[13] = 3;
     instances[0].locals[0].local[12] += 7;
     scene.ReplaceAll(instances, 1);
     const auto next = scene.Snapshot();
@@ -440,6 +617,11 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     ASSERT_EQ(next->draws.size(), 2u);
     EXPECT_EQ(next->draws[0].mesh, old->draws[0].mesh);
     EXPECT_NE(next->draws[0].model, old->draws[0].model);
+    for (const auto& draw : next->draws) {
+        EXPECT_EQ(draw.story, instances[0].appearance.story);
+        EXPECT_EQ(draw.story_origin_y, 3);
+    }
+    EXPECT_EQ(old->draws[0].story, Luminumbra::Props::StoryPlacement{});
     scene.ReplaceAll({}, 2);
     EXPECT_TRUE(scene.Snapshot()->draws.empty());
     EXPECT_EQ(old->draws.size(), 4u);

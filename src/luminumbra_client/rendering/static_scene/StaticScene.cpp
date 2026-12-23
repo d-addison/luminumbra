@@ -39,6 +39,16 @@ StaticMatrix4 Matrix(const glm::dmat4& matrix) {
         }
     return values;
 }
+StaticMatrix3 NormalMatrix(const glm::dmat3& matrix) {
+    StaticMatrix3 normal;
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r) {
+            const auto value = matrix[c][r];
+            GpuNumber(value);
+            normal[static_cast<std::size_t>(c * 3 + r)] = value;
+        }
+    return normal;
+}
 StaticBounds Bounds(const Authoring::PrefabBounds& source, const glm::dmat4& matrix) {
     StaticBounds bounds;
     for (unsigned mask = 0; mask < 8; ++mask) {
@@ -88,6 +98,16 @@ std::shared_ptr<const StaticMesh> DecodeMesh(const Authoring::PrefabMesh& raw,
     mesh->indices.resize(raw.index_count);
     for (std::size_t i = 0; i < mesh->indices.size(); ++i)
         mesh->indices[i] = Word(raw.bytes, 28 + std::size_t(raw.vertex_count) * 32 + i * 4);
+    if (raw.has_wear) {
+        const std::size_t wear_offset =
+            28 + std::size_t(raw.vertex_count) * 32 + std::size_t(raw.index_count) * 4;
+        Require(raw.bytes.size() == wear_offset + std::size_t(raw.vertex_count) * 4,
+                "Static wear channel has the wrong extent");
+        mesh->wear.resize(raw.vertex_count);
+        for (std::size_t i = 0; i < mesh->wear.size(); ++i)
+            for (std::size_t k = 0; k < 4; ++k)
+                mesh->wear[i][k] = raw.bytes[wear_offset + i * 4 + k];
+    }
     return mesh;
 }
 std::shared_ptr<const StaticTexture> DecodeTexture(const Authoring::PrefabTexture& raw,
@@ -122,7 +142,81 @@ std::array<double, N> Values(const nlohmann::json& value) {
     }
     return result;
 }
+StaticFinish DecodeFinish(const nlohmann::json& value) {
+    StaticFinish result;
+    const auto& kind = value.at("class");
+    if (kind == "polished_metal") {
+        result.kind = StaticFinishKind::Polished;
+    } else if (kind == "brushed_metal") {
+        result.kind = StaticFinishKind::Brushed;
+        result.anisotropy = value.at("anisotropyStrength").get<double>();
+        result.rotation = value.at("anisotropyRotation").get<double>();
+    } else {
+        const double ior = value.at("ior").get<double>();
+        const double amplitude = (ior - 1) / (ior + 1);
+        result.dielectric_f0 = amplitude * amplitude * value.at("specularFactor").get<double>();
+        if (kind == "glossy_dielectric") {
+            result.kind = StaticFinishKind::Glossy;
+        } else if (kind == "clearcoat" || kind == "eye") {
+            result.kind = StaticFinishKind::Coat;
+            result.coat = value.at("clearcoatFactor").get<double>();
+            result.coat_roughness = value.at("clearcoatRoughnessFactor").get<double>();
+        } else if (kind == "sheen") {
+            result.kind = StaticFinishKind::Sheen;
+            result.sheen = Values<3>(value.at("sheenColorFactor"));
+            result.sheen_roughness = value.at("sheenRoughnessFactor").get<double>();
+        } else if (kind == "pearlescent") {
+            result.kind = StaticFinishKind::Pearl;
+            result.iridescence = value.at("iridescenceFactor").get<double>();
+            result.film_ior = value.at("iridescenceIor").get<double>();
+            result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
+        } else {
+            result.transmission = value.at("diffuseTransmissionFactor").get<double>();
+            if (kind == "subsurface") {
+                result.kind = StaticFinishKind::Subsurface;
+                result.thickness = value.at("thicknessFactor").get<double>();
+                result.attenuation_distance = value.at("attenuationDistance").get<double>();
+                result.attenuation_color = Values<3>(value.at("attenuationColor"));
+            } else {
+                Require(kind == "thin_translucent", "Unsupported static finish");
+                result.kind = StaticFinishKind::Thin;
+            }
+        }
+    }
+    return result;
+}
 } // namespace
+
+std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnapshot& source,
+                                                           const std::string& instance,
+                                                           const StaticMatrix4& placement,
+                                                           std::uint64_t revision,
+                                                           PropAppearance appearance) {
+    Require(Authoring::Detail::Identifier(instance) && source.draws.size() <= kDrawLimit,
+            "Invalid static part instance");
+    const auto transform = Matrix(placement);
+    const auto variation = appearance.Sample();
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(source);
+    snapshot->revision = revision;
+    for (auto& draw : snapshot->draws) {
+        Require(draw.mesh && draw.material, "Missing static part mesh or material");
+        draw.key.instance_id = instance;
+        const auto model = transform * Matrix(draw.model);
+        Authoring::Detail::Affine(model);
+        draw.model = Matrix(model);
+        const glm::dmat3 linear(model);
+        draw.normal = NormalMatrix(glm::transpose(glm::inverse(linear)));
+        draw.reverse_front_face = glm::determinant(linear) < 0;
+        const auto& box = draw.mesh->bounds;
+        draw.world_bounds = Bounds({{box.minimum[0], box.minimum[1], box.minimum[2]},
+                                    {box.maximum[0], box.maximum[1], box.maximum[2]}},
+                                   model);
+        draw.variation = variation;
+        draw.story = appearance.story;
+        draw.story_origin_y = transform[3].y;
+    }
+    return snapshot;
+}
 
 struct StaticPrefab::Impl {
     std::shared_ptr<const Authoring::PrefabAsset> asset;
@@ -154,7 +248,8 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             if (!impl->meshes.contains(draw.mesh_file)) {
                 const auto& raw = *draw.mesh;
                 impl->decoded_bytes += std::size_t(raw.vertex_count) * sizeof(StaticVertex) +
-                                       std::size_t(raw.index_count) * sizeof(std::uint32_t);
+                                       std::size_t(raw.index_count) * sizeof(std::uint32_t) +
+                                       (raw.has_wear ? std::size_t(raw.vertex_count) * 4 : 0);
                 Require(impl->decoded_bytes <= kByteLimit,
                         "Static prefab decoded byte budget exceeded");
                 impl->meshes.emplace(draw.mesh_file,
@@ -163,31 +258,65 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             if (impl->materials.contains(draw.material_id))
                 continue;
             const auto& properties = draw.material->properties;
-            Require(properties.at("alpha_mode") != "BLEND",
-                    "Static preview does not support BLEND");
             auto material = std::make_shared<StaticMaterial>();
             material->identity = manifest_sha256 + ":material:" + draw.material_id;
+            if (properties.contains("finish"))
+                material->finish = DecodeFinish(properties.at("finish"));
+            if (properties.contains("glass")) {
+                const auto& optics = properties.at("glass");
+                auto& volume = material->glass.emplace();
+                volume.transmission = optics.at("transmission").get<double>();
+                volume.ior = optics.at("ior").get<double>();
+                volume.thickness = optics.at("thickness").get<double>();
+                volume.attenuation_distance = optics.at("attenuation_distance").get<double>();
+                volume.attenuation_color = Values<3>(optics.at("attenuation_color"));
+            }
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
+            material->emissive_strength = properties.value("emissive_strength", 1.0);
             material->metallic = properties.at("metallic").get<double>();
             material->roughness = properties.at("roughness").get<double>();
             material->normal_scale = properties.at("normal_scale").get<double>();
             material->occlusion_strength = properties.at("occlusion_strength").get<double>();
             material->alpha_cutoff = properties.at("alpha_cutoff").get<double>();
-            material->alpha_mode = properties.at("alpha_mode") == "MASK" ? StaticAlphaMode::Mask
-                                                                         : StaticAlphaMode::Opaque;
+            const auto& mode = properties.at("alpha_mode");
+            if (mode == "MASK")
+                material->alpha_mode = StaticAlphaMode::Mask;
+            else if (mode == "BLEND")
+                material->alpha_mode = StaticAlphaMode::Blend;
             material->double_sided = properties.at("double_sided").get<bool>();
+            if (properties.contains("wear")) {
+                const auto& wear = properties.at("wear");
+                auto& knobs = material->wear;
+                knobs.enabled = wear.at("enabled").get<bool>();
+                knobs.edge_gain = wear.at("edge_gain").get<double>();
+                knobs.edge_threshold = wear.at("edge_threshold").get<double>();
+                knobs.grime_gain = wear.at("grime_gain").get<double>();
+                knobs.grime_threshold = wear.at("grime_threshold").get<double>();
+                knobs.layer_albedo = Values<3>(wear.at("layer_albedo"));
+                knobs.layer_roughness = wear.at("layer_roughness").get<double>();
+                knobs.layer_metallic = wear.at("layer_metallic").get<double>();
+                knobs.grime_color = Values<3>(wear.at("grime_color"));
+                knobs.grime_roughness = wear.at("grime_roughness").get<double>();
+                knobs.layer_contrast = wear.at("layer_contrast").get<double>();
+                knobs.layer_height_influence = wear.at("layer_height_influence").get<double>();
+                knobs.cavity_ao = wear.at("cavity_ao").get<double>();
+                knobs.macro_amplitude = wear.at("macro_amplitude").get<double>();
+                knobs.macro_scale = wear.at("macro_scale").get<double>();
+            }
             for (double value : {material->metallic,
                                  material->roughness,
                                  material->normal_scale,
                                  material->occlusion_strength,
                                  material->alpha_cutoff})
                 GpuNumber(value);
-            constexpr std::array<const char*, 5> roles{"baseColorTexture",
-                                                       "metallicRoughnessTexture",
-                                                       "normalTexture",
-                                                       "occlusionTexture",
-                                                       "emissiveTexture"};
+            constexpr std::array<const char*, kStaticTextureCount> roles{"baseColorTexture",
+                                                                         "metallicRoughnessTexture",
+                                                                         "normalTexture",
+                                                                         "occlusionTexture",
+                                                                         "emissiveTexture",
+                                                                         "thicknessTexture",
+                                                                         "transmissionTexture"};
             for (std::size_t i = 0; i < roles.size(); ++i) {
                 const auto& maps = properties.at("textures");
                 if (!maps.contains(roles[i]))
@@ -232,6 +361,8 @@ struct StaticScene::Impl {
         std::shared_ptr<const StaticPrefab> prefab;
         glm::dmat4 placement{1};
         std::map<std::string, glm::dmat4> local_overrides;
+        PropVariation variation{};
+        Props::StoryPlacement story{};
     };
     using Instances = std::map<std::string, Instance>;
     struct State {
@@ -284,13 +415,7 @@ struct StaticScene::Impl {
                 component.reverse_front_face =
                     glm::determinant(glm::dmat3(component.world_matrix)) < 0;
                 const auto model = Matrix(component.world_matrix);
-                StaticMatrix3 normal;
-                for (int c = 0; c < 3; ++c)
-                    for (int r = 0; r < 3; ++r) {
-                        const auto value = component.normal_matrix[c][r];
-                        GpuNumber(value);
-                        normal[static_cast<std::size_t>(c * 3 + r)] = value;
-                    }
+                const auto normal = NormalMatrix(component.normal_matrix);
                 for (std::size_t i = 0; i < node.draws.size(); ++i) {
                     Require(snapshot->draws.size() < kDrawLimit,
                             "Static scene draw budget exceeded");
@@ -312,7 +437,10 @@ struct StaticScene::Impl {
                                                model,
                                                normal,
                                                component.reverse_front_face,
-                                               bounds});
+                                               bounds,
+                                               instance.variation,
+                                               instance.story,
+                                               instance.placement[3].y});
                 }
             }
         }
@@ -329,12 +457,14 @@ std::shared_ptr<const StaticDrawSnapshot> StaticScene::Snapshot() const {
 void StaticScene::Replace(const std::string& instance_id,
                           std::shared_ptr<const StaticPrefab> prefab,
                           const StaticMatrix4& placement,
-                          std::uint64_t expected_revision) {
+                          std::uint64_t expected_revision,
+                          PropAppearance appearance) {
     m_impl->Check(expected_revision);
     Require(Authoring::Detail::Identifier(instance_id) && prefab != nullptr,
             "Invalid static scene instance");
     auto instances = m_impl->state->instances;
-    instances[instance_id] = {std::move(prefab), Matrix(placement), {}};
+    instances[instance_id] = {
+        std::move(prefab), Matrix(placement), {}, appearance.Sample(), appearance.story};
     m_impl->Commit(std::move(instances));
 }
 void StaticScene::UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
@@ -375,7 +505,11 @@ void StaticScene::ReplaceAll(std::span<const StaticInstanceDescription> descript
                 "Invalid complete static instance");
         const auto& nodes = description.prefab->m_impl->asset->nodes();
         Require(description.locals.size() == nodes.size(), "Incomplete static node set");
-        Impl::Instance instance{description.prefab, Matrix(description.placement), {}};
+        Impl::Instance instance{description.prefab,
+                                Matrix(description.placement),
+                                {},
+                                description.appearance.Sample(),
+                                description.appearance.story};
         for (const auto& local : description.locals)
             Require(instance.local_overrides.emplace(local.node_id, Matrix(local.local)).second,
                     "Duplicate complete static node");

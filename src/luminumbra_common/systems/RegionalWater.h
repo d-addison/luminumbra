@@ -152,7 +152,8 @@ struct Plan {
 // Nonrepresentable int64 volume throws invalid_argument and discards pending work.
 // Accepted ticks are consumed even by Rollback; repeated/backward Begin refuses.
 // Begin costs O(P log P + P*1024 + D log N); Publish costs O(P*1024 + D log N).
-// Storage is O(P*1024 + D), never O(world).
+// Pending work adds O(W log(N + W) + A log N) publication time for W entries and A adoptions.
+// Storage is O(P*1024 + D + U), with U distinct pending owners bounded by kMaxRegions.
 class Transaction {
 public:
     Transaction() = default;
@@ -164,6 +165,12 @@ public:
                std::uint64_t tick,
                std::span<const std::shared_ptr<Chunk>> participants,
                std::span<const RegionPlan> regions);
+    // Production steps finalize activity once, at publication after all staged seams.
+    // Preparation must precede the first source/interior/face on each target.
+    void BeginSourceActivity(world::ActiveRegionLedger& ledger,
+                             std::uint64_t tick,
+                             std::span<const std::shared_ptr<Chunk>> participants,
+                             std::span<const RegionPlan> regions);
     WaterKernels::Result StepInterior(ChunkID id,
                                       SHIELD_WorldSystem& shield,
                                       const WaterKernels::InteriorInputs& inputs);
@@ -175,7 +182,8 @@ public:
     void FinishInterior(ChunkID id);
     // Mesh additions share the water commit; refusal retains the caller's existing IDs.
     void Publish(SHIELD_WorldSystem* shield = nullptr,
-                 std::unordered_set<ChunkID>* mesh_invalidations = nullptr);
+                 std::unordered_set<ChunkID>* mesh_invalidations = nullptr,
+                 std::span<const world::RegionWork> pending_work = {});
     void Rollback() noexcept;
     [[nodiscard]] bool pending() const noexcept {
         return m_ledger != nullptr;
@@ -197,12 +205,17 @@ private:
         // transaction from its first seam change above 1 mm.
         bool interior_stepped = false;
         bool face_cadence_advanced = false;
+        bool source_accepted = false;
     };
+    WaterKernels::ActivityBaseline& Activity(Entry& entry);
     Entry& FindEntry(ChunkID id);
     Chunk& Grid(ChunkID id);
     void AdvanceFaceCadence(Entry& entry, const std::vector<std::int32_t>& before);
     void Account(const WaterKernels::Result& result, const Chunk& grid);
     std::vector<Entry> m_entries;
+    // Reused across transactions, at most kMaxResidents baselines of <= 1024 cells.
+    std::vector<WaterKernels::ActivityBaseline> m_activity;
+    bool m_source_activity = false;
     std::vector<world::ActiveRegionLedger::WaterPatch> m_patches;
     world::ActiveRegionLedger::WaterDebts m_debts;
     world::ActiveRegionLedger* m_ledger = nullptr;

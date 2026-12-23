@@ -313,7 +313,10 @@ TEST(WorldSaveService, LongDirectoryPublicationRenameDiscoveryAndRollback) {
     // Inventory and journal iteration must compare the caller's unprefixed names.
     const auto world = directory / "world";
     const nlohmann::json metadata = {
-        {"container_version", WorldSaveService::kIndexedMetadataVersion}, {"snapshotFormat", 1}};
+        {"container_version", WorldSaveService::kIndexedMetadataVersion},
+        {"terrainGenerationRevision", 1},
+        {"authorityRulesRevision", 25},
+        {"snapshotFormat", 1}};
     ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), world, &errors))
         << (errors.empty() ? "" : errors.front());
     ASSERT_TRUE(WorldSaveService::validate_save(world, &errors))
@@ -848,6 +851,9 @@ TEST(WorldSaveService, StandaloneContainerReclaimsAdjacentStagingAndPreservesRec
 
 TEST(WorldSaveService, ContainerStagingKeepsUnrecognizedRegionSpellingAdjacent) {
     const TempSaveDir save_dir("unrecognized_staging");
+    // The noncanonical path below is a standalone write. Establish the
+    // world's generation before reading the record via its canonical path.
+    ASSERT_TRUE(WorldSaveService{}.save_world(WorldStreamingState{}, save_dir.path()));
     const auto canonical = WorldSaveService::region_file_path(save_dir.path(), 0, 0);
     const auto path = canonical.parent_path() / "." / canonical.filename();
     const WorldSaveService::ContainerRecord original{
@@ -1299,6 +1305,20 @@ TEST(WorldSaveService, StagingCleanupPreservesLinkedAndNonRegularOccupants) {
     EXPECT_FALSE(std::filesystem::exists(destination));
 }
 
+TEST(WorldSaveService, TerrainGenerationRevisionProtectsStandaloneLedger) {
+    const TempSaveDir save("ledger_terrain_revision");
+    Luminumbra::world::ActiveRegionLedger ledger;
+    ledger.set_local_anchor(Vec3(1, 2, 3));
+    const Luminumbra::world::WorldClock clock;
+    ASSERT_TRUE(WorldSaveService::save_active_regions(ledger, clock, save.path()));
+    ASSERT_TRUE(WorldSaveService::has_world_save(save.path()));
+    const auto manifest = WorldSaveService::world_manifest_path(save.path());
+    EXPECT_TRUE(std::filesystem::remove(manifest));
+    EXPECT_FALSE(WorldSaveService::validate_save(save.path()));
+    EXPECT_FALSE(WorldSaveService::save_active_regions(ledger, clock, save.path()));
+    EXPECT_FALSE(std::filesystem::exists(manifest));
+}
+
 TEST(WorldSaveService, EmptyLedgerAndMetadataSavesReclaimBeforeTheirWriteOrNoop) {
     const TempSaveDir save_dir("empty_ledger_cleanup");
     const auto ledger_staging = save_dir.path() / "active-regions.arl.tmp.abandoned";
@@ -1316,6 +1336,8 @@ TEST(WorldSaveService, EmptyLedgerAndMetadataSavesReclaimBeforeTheirWriteOrNoop)
     // Exercise cleanup with supported clock metadata; opaque legacy bytes have
     // a separate compatibility contract and do not test the clock writer.
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25},
                                {"extension", {{"unknown", "preserved"}}}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::write_file_durably(metadata_staging, "partial metadata"));
@@ -1872,7 +1894,9 @@ TEST(WorldSaveService, CreationLedgerStagingCleansFailuresAndJournalsPublication
         const Luminumbra::world::WorldClock clock;
         Luminumbra::world::ActiveRegionLedger ledger;
         ledger.set_local_anchor(Vec3(1, 2, 3));
-        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1},
+                                   {"authorityRulesRevision", 25}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(
             WorldSaveService::save_metadata(metadata.dump(), directory, nullptr, &artifacts));
@@ -2570,6 +2594,35 @@ TEST(ChunkDirtyTracking, SaveDirtyChunksWritesSnapshotAndClearsFlags) {
     EXPECT_FALSE(clean_report.saved);
 }
 
+TEST(ChunkDirtyTracking, SaveWorkCountsWaterDirtyOwnerAsDirtyNotCleanSibling) {
+    const TempSaveDir save_dir("water_dirty_sibling");
+    const WorldSaveService service;
+
+    WorldStreamingState state;
+    auto voxel_dirty = AddFixtureChunk(state, IVec3(0, 0, 0), ChunkState::Ready, 1u);
+    auto water_dirty = AddFixtureChunk(state, IVec3(1, 0, 0), ChunkState::Ready, 2u);
+    auto clean = AddFixtureChunk(state, IVec3(2, 0, 0), ChunkState::Ready, 3u);
+    voxel_dirty->mark_voxel_data_dirty();
+    water_dirty->mark_water_state_dirty();
+    ASSERT_TRUE(voxel_dirty->is_voxel_data_dirty());
+    ASSERT_TRUE(water_dirty->is_water_state_dirty());
+    ASSERT_FALSE(water_dirty->is_voxel_data_dirty());
+    ASSERT_FALSE(clean->is_voxel_data_dirty());
+    ASSERT_FALSE(clean->is_water_state_dirty());
+
+    const auto before = WorldSaveService::work_counts();
+    std::vector<std::string> errors;
+    const auto report = service.save_dirty_chunks(state, save_dir.path(), &errors);
+    const auto work = WorldSaveService::work_counts() - before;
+    EXPECT_TRUE(errors.empty());
+    ASSERT_TRUE(report.saved);
+    EXPECT_EQ(report.chunks_dirty, 1u);
+    // The fresh region has no cached records, so all three owners are serialized. Only the
+    // chunk dirty in neither voxel nor water state is a clean sibling.
+    EXPECT_EQ(work.owners_serialized, 3u);
+    EXPECT_EQ(work.clean_siblings_serialized, 1u);
+}
+
 TEST(ChunkDirtyTracking, SaveDirtyChunksWithoutDirtyChunksWritesNothing) {
     const TempSaveDir save_dir("clean");
     const WorldSaveService service;
@@ -2585,6 +2638,38 @@ TEST(ChunkDirtyTracking, SaveDirtyChunksWithoutDirtyChunksWritesNothing) {
     EXPECT_FALSE(report.saved);
     EXPECT_FALSE(std::filesystem::exists(WorldSaveService::world_state_path(save_dir.path())));
     EXPECT_FALSE(std::filesystem::exists(WorldSaveService::region_directory(save_dir.path())));
+}
+
+TEST(ChunkDirtyTracking, WaterOnlyDirtyOwnerIsNotCountedAsCleanSibling) {
+    const TempSaveDir save_dir("water_only_sibling");
+    const WorldSaveService service;
+
+    // Three owners share region (0, 0). Only the voxel edit selects the region; the others are
+    // serialized with it because they are not yet recorded on disk.
+    WorldStreamingState state;
+    const auto voxel = AddFixtureChunk(state, IVec3(0, 0, 0), ChunkState::Idle, 1u);
+    const auto water = AddFixtureChunk(state, IVec3(1, 0, 0), ChunkState::Idle, 2u);
+    const auto clean = AddFixtureChunk(state, IVec3(2, 0, 0), ChunkState::Idle, 3u);
+    voxel->sdf_data[1] = 9.5f;
+    voxel->mark_voxel_data_dirty();
+    water->max_water_delta_last_tick = 0.5f;
+    water->mark_water_state_dirty();
+    ASSERT_TRUE(voxel->is_voxel_data_dirty());
+    ASSERT_FALSE(water->is_voxel_data_dirty());
+    ASSERT_TRUE(water->is_water_state_dirty());
+    ASSERT_FALSE(clean->is_voxel_data_dirty());
+    ASSERT_FALSE(clean->is_water_state_dirty());
+
+    const auto before = WorldSaveService::work_counts();
+    std::vector<std::string> errors;
+    const auto report = service.save_dirty_chunks(state, save_dir.path(), &errors);
+    const auto work = WorldSaveService::work_counts() - before;
+    ASSERT_TRUE(report.saved);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(report.chunks_dirty, 1u);
+    EXPECT_EQ(work.owners_serialized, 3u);
+    // The voxel owner and the water-only owner are dirty; only the untouched owner is clean.
+    EXPECT_EQ(work.clean_siblings_serialized, 1u);
 }
 
 TEST(ChunkDirtyTracking, GenerationAndMeshingLeaveChunkClean) {
@@ -2619,10 +2704,13 @@ TEST(WorldSaveService, ClockMetadataValidationPrecedesEveryWrite) {
     };
     std::vector<std::string> errors;
     EXPECT_FALSE(WorldSaveService::save_metadata(
-        R"({"container_version":2,"simulationTick":-1})", save_dir.path(), &errors));
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25,"simulationTick":-1})",
+        save_dir.path(),
+        &errors));
     EXPECT_FALSE(std::filesystem::exists(metadata_path));
     EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "chunks"));
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     Luminumbra::world::WorldClock(123, {12000, 4}).write_metadata(metadata);
     // This fixture exercises indexed validation; clock metadata alone remains legacy.
     metadata["container_version"] = WorldSaveService::kIndexedMetadataVersion;
@@ -2634,7 +2722,9 @@ TEST(WorldSaveService, ClockMetadataValidationPrecedesEveryWrite) {
     ASSERT_TRUE(std::filesystem::exists(index_path));
     std::ifstream index_file(index_path, std::ios::binary);
     const std::string index_before(std::istreambuf_iterator<char>{index_file}, {});
-    EXPECT_FALSE(WorldSaveService::save_metadata(R"({"container_version":2})", save_dir.path()));
+    EXPECT_FALSE(WorldSaveService::save_metadata(
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25})",
+        save_dir.path()));
     EXPECT_EQ(read(), valid);
     metadata["calendar"]["daysPerYear"] = 0;
     EXPECT_FALSE(WorldSaveService::save_metadata(metadata.dump(), save_dir.path()));
@@ -2662,7 +2752,9 @@ TEST(WorldSaveService, ClockMetadataValidationPrecedesEveryWrite) {
 TEST(WorldSaveService, LegacyMetadataWriterPreservesOpaqueBytesAndMissingDirectoryFailure) {
     const TempSaveDir root("legacy_metadata");
     const auto missing = root.path() / "missing";
-    EXPECT_FALSE(WorldSaveService::save_metadata(R"({"container_version":2})", missing));
+    EXPECT_FALSE(WorldSaveService::save_metadata(
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25})",
+        missing));
     EXPECT_FALSE(std::filesystem::exists(missing));
     for (const std::string bytes : {"{}", "{", "[]", "null", "opaque legacy input"}) {
         SCOPED_TRACE(bytes);
@@ -2678,6 +2770,8 @@ TEST(WorldSaveService, LegacyMetadataWriterPreservesOpaqueBytesAndMissingDirecto
 TEST(WorldSaveService, DirectLegacySnapshotsKeepLargeMetadata) {
     const TempSaveDir destination("large_metadata");
     const nlohmann::json metadata = {{"container_version", 2},
+                                     {"terrainGenerationRevision", 1},
+                                     {"authorityRulesRevision", 25},
                                      {"extension", std::string(std::size_t{1024} * 1024u, 'x')}};
     const auto bytes = metadata.dump();
     ASSERT_TRUE(WorldSaveService::save_metadata(bytes, destination.path()));
@@ -2914,11 +3008,15 @@ TEST(WorldSaveService, WaterCursorMetadataChecksTypeAndNativeSizeBeforeConversio
     std::size_t cursor = 19;
     ASSERT_TRUE(read_cursor(cursor));
     EXPECT_EQ(cursor, 0u);
-    for (const auto& bytes :
-         {std::string(R"({"container_version":2})"),
-          nlohmann::json{{"container_version", 2},
-                         {"waterSimCursor", std::numeric_limits<std::size_t>::max()}}
-              .dump()}) {
+    for (
+        const auto& bytes :
+        {std::string(
+             R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25})"),
+         nlohmann::json{{"container_version", 2},
+                        {"terrainGenerationRevision", 1},
+                        {"authorityRulesRevision", 25},
+                        {"waterSimCursor", std::numeric_limits<std::size_t>::max()}}
+             .dump()}) {
         {
             std::ofstream output(path, std::ios::binary | std::ios::trunc);
             output << bytes;
@@ -2987,7 +3085,8 @@ TEST(WorldSaveService, LedgerAdmissionStopsBeforeTheFileCapSoBothWritersStaySave
     EXPECT_TRUE(errors.empty());
     EXPECT_TRUE(std::filesystem::exists(WorldSaveService::active_regions_path(save_dir.path())));
 
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     WorldClock{}.write_metadata(metadata);
     errors.clear();
     EXPECT_TRUE(WorldSaveService::save_metadata_and_active_regions(
@@ -3000,7 +3099,9 @@ TEST(WorldSaveService, BothCalendarKindsAreValidatedBeforeEveryWriter) {
     for (const auto& patch : Luminumbra::TestSupport::InvalidCalendarMetadata()) {
         SCOPED_TRACE(patch.dump());
         TempSaveDir save_dir("calendar_matrix");
-        auto metadata = nlohmann::json{{"container_version", 2}};
+        auto metadata = nlohmann::json{{"container_version", 2},
+                                       {"terrainGenerationRevision", 1},
+                                       {"authorityRulesRevision", 25}};
         metadata.update(patch);
         EXPECT_FALSE(WorldSaveService::save_metadata(metadata.dump(), save_dir.path()));
         EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "world_info.json"));
@@ -3022,10 +3123,13 @@ TEST(WorldSaveService, BothCalendarKindsAreValidatedBeforeEveryWriter) {
             WorldSaveService::region_file_path(save_dir.path(), 0, 0), {}));
         EXPECT_FALSE(WorldSaveService::save_active_regions(
             ledger, Luminumbra::world::WorldClock{}, save_dir.path()));
-        EXPECT_FALSE(
-            WorldSaveService::save_metadata(R"({"container_version":2})", save_dir.path()));
+        EXPECT_FALSE(WorldSaveService::save_metadata(
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25})",
+            save_dir.path()));
         EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
-            R"({"container_version":2,"simulationTick":0})", ledger, save_dir.path()));
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25,"simulationTick":0})",
+            ledger,
+            save_dir.path()));
         EXPECT_EQ(read(), before);
         EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "chunks"));
     }
@@ -3035,7 +3139,9 @@ TEST(WorldSaveService, SupportedCalendarWritesNormalizeOnlyOnSuccessfulExplicitS
     for (const auto* key : {"calendar", "renderCalendar"}) {
         TempSaveDir save_dir("calendar_normalize");
         const auto path = save_dir.path() / "world_info.json";
-        auto metadata = nlohmann::json{{"container_version", 2}};
+        auto metadata = nlohmann::json{{"container_version", 2},
+                                       {"terrainGenerationRevision", 1},
+                                       {"authorityRulesRevision", 25}};
         metadata[key] = key == std::string("calendar")
                             ? nlohmann::json{{"dayLengthTicks", 36000}, {"daysPerYear", 3}}
                             : Luminumbra::TestSupport::DefaultCalendarMetadata();
@@ -3114,12 +3220,15 @@ TEST(WorldSaveService, UnindexedCorruptClockRefusesWithoutCreatingChunkDirectory
     const TempSaveDir save_dir("unindexed_corrupt_clock");
     {
         std::ofstream output(save_dir.path() / "world_info.json", std::ios::binary);
-        output << R"({"container_version":2,"simulationTick":-1})";
+        output
+            << R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25,"simulationTick":-1})";
     }
     WorldStreamingState state;
     PopulateFixtureWorld(state);
     EXPECT_FALSE(WorldSaveService{}.save_world(state, save_dir.path()));
-    EXPECT_FALSE(WorldSaveService::save_metadata(R"({"container_version":2})", save_dir.path()));
+    EXPECT_FALSE(WorldSaveService::save_metadata(
+        R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":25})",
+        save_dir.path()));
     EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "chunks"));
 }
 
@@ -3182,7 +3291,84 @@ struct RemovalHookReset {
         Luminumbra::Persistence::set_snapshot_step_hook_for_testing(nullptr);
     }
 };
+
+#if defined(_WIN32)
+bool& RetainedParentPinObserved() {
+    static bool observed = false;
+    return observed;
+}
+
+void VerifyRetainedParentPin(const char* step, const std::filesystem::path& source) {
+    if (std::string_view(step) != "retained-journal-parent-bound")
+        return;
+    RetainedParentPinObserved() = true;
+    const auto parent = source.parent_path();
+    const auto deletion = ::CreateFileW(parent.c_str(),
+                                        DELETE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr,
+                                        OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS,
+                                        nullptr);
+    const auto deletion_error = ::GetLastError();
+    EXPECT_EQ(deletion, INVALID_HANDLE_VALUE);
+    EXPECT_EQ(deletion_error, static_cast<DWORD>(ERROR_SHARING_VIOLATION));
+    if (deletion != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(::CloseHandle(deletion));
+    }
+    const auto writer = ::CreateFileW(parent.c_str(),
+                                      FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS,
+                                      nullptr);
+    EXPECT_NE(writer, INVALID_HANDLE_VALUE);
+    if (writer != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(::CloseHandle(writer));
+    }
+}
+#endif
 } // namespace
+
+#if defined(_WIN32)
+TEST(WorldSaveService, RetainedJournalParentPinDeniesDeletionAndPermitsChildRename) {
+    const TempSaveDir save("retained_parent_pin");
+    const auto source = save.path() / "journal";
+    const auto destination = save.path() / "retained-journal";
+    ASSERT_TRUE(std::filesystem::create_directory(source));
+    ASSERT_TRUE(WorldSaveService::create_file_durably(source / "payload", "owned bytes"));
+    WorldSaveService::ArtifactIdentity parent_identity{}, source_identity{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(save.path(), parent_identity, missing, true));
+    ASSERT_FALSE(missing);
+    ASSERT_TRUE(WorldSaveService::artifact_identity(source, source_identity, missing, true));
+    ASSERT_FALSE(missing);
+    RetainedParentPinObserved() = false;
+    const RemovalHookReset reset;
+    Luminumbra::Persistence::set_snapshot_step_hook_for_testing(&VerifyRetainedParentPin);
+    ASSERT_TRUE(WorldSaveService::retain_owned_directory(
+        source, destination, source_identity, parent_identity, nullptr));
+    EXPECT_TRUE(RetainedParentPinObserved());
+    EXPECT_FALSE(std::filesystem::exists(source));
+    EXPECT_EQ(ReadFileBytes(destination / "payload"), "owned bytes");
+    WorldSaveService::ArtifactIdentity moved_identity{};
+    ASSERT_TRUE(WorldSaveService::artifact_identity(destination, moved_identity, missing, true));
+    EXPECT_FALSE(missing);
+    EXPECT_EQ(moved_identity, source_identity);
+    const auto deletion = ::CreateFileW(save.path().c_str(),
+                                        DELETE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr,
+                                        OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS,
+                                        nullptr);
+    EXPECT_NE(deletion, INVALID_HANDLE_VALUE);
+    if (deletion != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(::CloseHandle(deletion));
+    }
+}
+#endif
 
 TEST(WorldSaveService, RemovalCompletionFailureRemainsRetryable) {
     using namespace Luminumbra::Persistence;
@@ -3248,23 +3434,39 @@ TEST(WorldSaveService, FreshPlantSaveCompletesAbsentRegionMembers) {
         if (directory_depth == 2) {
             ASSERT_TRUE(std::filesystem::create_directory(region));
         }
+        WorldSaveService::SaveFactsScope facts(save.path());
         SaveTransaction transaction(save.path(), 1, {}, &WorldSaveService::member_digest);
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.begin(&errors)) << ::testing::PrintToString(errors);
-        const Luminumbra::Ecs::EntityRegistrySnapshot empty_plants;
-        // No plant file has been installed. Saving and retrying its absence
-        // must complete without requiring payload directories to be created.
+        ASSERT_TRUE(transaction.protect({WorldSaveService::kRetiredPlantPath}, &errors))
+            << ::testing::PrintToString(errors);
+        // Removing a missing optional member must still leave absent parents alone.
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            ASSERT_TRUE(WorldSaveService::save_plant_entities(empty_plants, save.path(), &errors))
+            ASSERT_TRUE(WorldSaveService::remove_member(
+                save.path(), WorldSaveService::kRetiredPlantPath, &errors))
                 << ::testing::PrintToString(errors);
             EXPECT_EQ(std::filesystem::exists(chunks), directory_depth != 0);
             EXPECT_EQ(std::filesystem::exists(region), directory_depth == 2);
         }
+        // The mandatory empty roster does create its parents. Abort restores
+        // the file inventory, leaving only empty payload directories.
+        const Luminumbra::Ecs::EntityRegistrySnapshot empty_plants;
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            ASSERT_TRUE(WorldSaveService::save_plant_entities(empty_plants, save.path(), &errors))
+                << ::testing::PrintToString(errors);
+            EXPECT_TRUE(std::filesystem::is_regular_file(
+                WorldSaveService::plant_entities_path(save.path())));
+            EXPECT_TRUE(nlohmann::json::parse(
+                            ReadFileBytes(WorldSaveService::plant_entities_path(save.path())))
+                            .at("entities")
+                            .empty());
+        }
         transaction.abort(&errors);
         EXPECT_TRUE(errors.empty()) << ::testing::PrintToString(errors);
         EXPECT_FALSE(journal_pending(save.path()));
-        EXPECT_EQ(std::filesystem::exists(chunks), directory_depth != 0);
-        EXPECT_EQ(std::filesystem::exists(region), directory_depth == 2);
+        EXPECT_FALSE(std::filesystem::exists(WorldSaveService::plant_entities_path(save.path())));
+        EXPECT_FALSE(snapshot_index_exists(save.path()));
+        EXPECT_TRUE(std::filesystem::is_empty(region));
     }
 }
 
@@ -3462,7 +3664,10 @@ TEST(WorldSaveService, SnapshotMarkerRequiresTheSupportedIntegerWithoutNarrowing
         SCOPED_TRACE(marker.dump());
         {
             std::ofstream output(save.path() / "world_info.json", std::ios::binary);
-            output << nlohmann::json{{"container_version", 2}, {"snapshotFormat", marker}};
+            output << nlohmann::json{{"container_version", 2},
+                                     {"terrainGenerationRevision", 1},
+                                     {"authorityRulesRevision", 25},
+                                     {"snapshotFormat", marker}};
             output.close();
             ASSERT_TRUE(output.good());
         }
@@ -3480,7 +3685,9 @@ TEST(WorldSaveService, SnapshotMarkerRequiresTheSupportedIntegerWithoutNarrowing
     }
     for (const bool indexed_marker : {false, true}) {
         {
-            nlohmann::json metadata = {{"container_version", 2}};
+            nlohmann::json metadata = {{"container_version", 2},
+                                       {"terrainGenerationRevision", 1},
+                                       {"authorityRulesRevision", 25}};
             if (indexed_marker)
                 metadata["snapshotFormat"] = 1;
             std::ofstream output(save.path() / "world_info.json", std::ios::binary);
@@ -3671,7 +3878,8 @@ void ExpectGroundNotificationPayloadSave(const std::string& payload, bool reject
     std::uint64_t id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     ledger.mark_edited(GroundObjectStore::region_of(*store.find(id)), clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     std::vector<std::string> errors;
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
@@ -3750,7 +3958,8 @@ void ExpectGroundNotificationSerializationRefusal(bool joined) {
     std::vector<std::string> errors;
     const WorldClock clock;
     ActiveRegionLedger ledger;
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
         metadata.dump(), ledger, save_dir.path(), &errors))
@@ -3794,7 +4003,8 @@ void ExpectCombinedGroundSaveRefusal(std::uint64_t spawn_tick,
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     if (record_region)
         ledger.mark_edited(GroundObjectStore::region_of(*store.find(id)), clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     std::vector<std::string> errors;
     EXPECT_FALSE(WorldSaveService::save_metadata_active_regions_and_ground_objects(
@@ -3838,6 +4048,8 @@ TEST(WorldSaveService, NeverWrittenGroundObjectsStayUnlistedAcrossEmptySaves) {
     const Luminumbra::world::WorldClock clock;
     Luminumbra::world::ActiveRegionLedger ledger;
     nlohmann::json metadata = {{"container_version", WorldSaveService::kIndexedMetadataVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25},
                                {"snapshotFormat", 1}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
@@ -3924,7 +4136,8 @@ TEST(WorldSaveService, GroundObjectsSaveLoadRoundTripAndEmptyStoreRemovesFile) {
         (void)id;
         ledger.mark_edited(GroundObjectStore::region_of(object), clock);
     }
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     {
         WorldSaveService::SaveFactsScope facts(save_dir.path());
@@ -3937,6 +4150,8 @@ TEST(WorldSaveService, GroundObjectsSaveLoadRoundTripAndEmptyStoreRemovesFile) {
             metadata.dump(), ledger, save_dir.path(), &errors))
             << JoinErrors(errors);
         ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &errors))
+            << JoinErrors(errors);
+        ASSERT_TRUE(WorldSaveService::finalize_indexed_envelope(save_dir.path(), &errors))
             << JoinErrors(errors);
         ASSERT_TRUE(transaction.commit(&errors)) << JoinErrors(errors);
     }
@@ -3980,7 +4195,8 @@ TEST(WorldSaveService, GroundObjectsJoinedEmptySaveRemovesFileAndRetainsAbsentMe
     std::uint64_t id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     ledger.mark_edited(GroundObjectStore::region_of(*store.find(id)), clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
         metadata.dump(), ledger, save_dir.path(), &errors))
@@ -4067,11 +4283,32 @@ TEST(WorldSaveService, GroundObjectsJoinedEmptySaveRemovesFileAndRetainsAbsentMe
     EXPECT_FALSE(WorldSaveService::validate_save(save_dir.path(), &errors));
 }
 
+namespace {
+void SaveGroundOwner(const std::filesystem::path& path,
+                     const Luminumbra::world::GroundObject& object) {
+    using namespace Luminumbra::world;
+    const WorldClock clock(object.spawn_tick);
+    ActiveRegionLedger ledger({}, clock);
+    ledger.mark_edited(GroundObjectStore::region_of(object), clock);
+    ASSERT_TRUE(ledger.reserve_persistent_ids(object.id + 1));
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kIndexedMetadataVersion},
+                               {"snapshotFormat", 1},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25}};
+    clock.write_metadata(metadata);
+    std::vector<std::string> errors;
+    ASSERT_TRUE(
+        WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, path, &errors))
+        << JoinErrors(errors);
+}
+} // namespace
+
 TEST(WorldSaveService, GroundNotificationGrowthBudgetRefusesBeforePublishing) {
     using Luminumbra::world::GroundObjectStore;
     TempSaveDir save_dir("ground_notification_capacity");
     GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeGroundObject(1, 100, 0)));
+    ASSERT_NO_FATAL_FAILURE(SaveGroundOwner(save_dir.path(), *store.find(1)));
     std::vector<std::string> errors;
     ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &errors));
     const auto path = WorldSaveService::ground_objects_path(save_dir.path());
@@ -4091,6 +4328,7 @@ TEST(WorldSaveService, GroundObjectIdAtOrAboveNextIdIsRefused) {
     TempSaveDir save_dir("ground_next_id");
     GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeGroundObject(5, 100, 0)));
+    ASSERT_NO_FATAL_FAILURE(SaveGroundOwner(save_dir.path(), *store.find(5)));
     std::vector<std::string> errors;
     ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &errors));
 
@@ -4134,8 +4372,11 @@ TEST(WorldSaveService, GroundObjectWithoutLedgerIsRefusedByLoadWorld) {
 
     Luminumbra::world::GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeGroundObject(1, 100, 0)));
-    ASSERT_TRUE(WorldSaveService::save_ground_objects(store, save_dir.path(), &save_errors))
-        << JoinErrors(save_errors);
+    EXPECT_FALSE(WorldSaveService::save_ground_objects(store, save_dir.path(), &save_errors));
+    const auto path = WorldSaveService::ground_objects_path(save_dir.path());
+    EXPECT_FALSE(std::filesystem::exists(path));
+    // Produce the invalid input directly because the indexed writer now refuses it.
+    ASSERT_TRUE(WorldSaveService::write_file_durably(path, store.serialize()));
 
     WorldStreamingState restored;
     std::vector<std::string> load_errors;
@@ -4250,7 +4491,8 @@ void ExpectFieldRoundTrip() {
     Luminumbra::world::ActiveRegionLedger ledger;
     ledger.mark_edited({0, 0}, clock);
     ledger.mark_edited({1, 0}, clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     std::vector<std::string> errors;
     {
@@ -4611,7 +4853,9 @@ void CheckJointEnergyLedgerAdmission(bool present,
     if (legacy_without_ages) {
         ledger.reset_energy_ages();
     }
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     const std::string record =
         legacy_without_ages ? "EFS1 2 3\nP 0 0 0:60000\n" : "EFS1 2 0\nP 0 0 0:60000\n";
@@ -4672,7 +4916,9 @@ void CheckCanonicalLegacyEnergyAdmission(bool with_ledger) {
     using namespace Luminumbra::world;
     const TempSaveDir save("canonical_legacy_energy");
     const WorldClock clock(31);
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(
         WorldSaveService::write_file_durably(save.path() / "world_info.json", metadata.dump()));
@@ -4731,7 +4977,9 @@ void CheckLegacyEnergyReaderPageLimit(std::size_t pages) {
     const TempSaveDir save("legacy_energy_reader_limit");
     const WorldClock clock(31);
     const ActiveRegionLedger ledger({}, clock);
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     // Write an unindexed, previously readable envelope directly: the writer has
     // a deliberately smaller page budget than the reader.
@@ -4786,10 +5034,11 @@ enum class PlantAdmissionCase {
 };
 
 Luminumbra::Ecs::EntityRegistrySnapshot
-WorldPlantSnapshot(bool persistent, PlantAdmissionCase admission = PlantAdmissionCase::Valid) {
+WorldPlantSnapshot(bool owned, PlantAdmissionCase admission = PlantAdmissionCase::Valid) {
     namespace C = Luminumbra::Components;
     entt::registry plants;
     const auto plant = plants.create();
+    plants.emplace<C::SimulationIdentityComponent>(plant, 1u);
     plants.emplace<C::PlantTag>(plant);
     plants.emplace<C::TransformComponent>(plant).position = Vec3{1, 2, -1};
     plants.emplace<C::PlantGenomeComponent>(plant);
@@ -4798,19 +5047,43 @@ WorldPlantSnapshot(bool persistent, PlantAdmissionCase admission = PlantAdmissio
                 admission == PlantAdmissionCase::FutureGrowth
             ? 32
             : 31;
-    plants.emplace<C::PlantRegionComponent>(
-        plant,
-        C::PlantRegionComponent{
-            1, 0, -1, admission == PlantAdmissionCase::FutureStamp ? 32u : 31u});
+    if (owned)
+        plants.emplace<C::PlantRegionComponent>(
+            plant,
+            C::PlantRegionComponent{
+                1, 0, -1, admission == PlantAdmissionCase::FutureStamp ? 32u : 31u});
     plants.emplace<C::CombustibleComponent>(plant);
     plants.emplace<C::MortalComponent>(plant);
     plants.emplace<C::GrazeableComponent>(plant);
     plants.emplace<C::WaterSourceComponent>(plant);
     plants.emplace<C::IgnitionSourceComponent>(plant);
     plants.emplace<C::PollinationTag>(plant);
-    return luminumbra::foliage::BuildPlantEntitySnapshot(plants, persistent);
+    return luminumbra::foliage::BuildPlantEntitySnapshot(plants, 2);
 }
 
+TEST(WorldSaveService, TerrainGenerationRevisionProtectsFirstPlantOnlySnapshot) {
+    const TempSaveDir save("plant_only_terrain_revision");
+    const auto manifest = WorldSaveService::world_manifest_path(save.path());
+    const auto plants = WorldPlantSnapshot(false);
+    ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, save.path()));
+    ASSERT_TRUE(WorldSaveService::has_world_save(save.path()));
+    EXPECT_TRUE(std::filesystem::exists(manifest));
+    std::filesystem::remove(manifest);
+    std::vector<std::string> errors;
+    EXPECT_FALSE(WorldSaveService::validate_save(save.path(), &errors));
+    EXPECT_FALSE(WorldSaveService::save_plant_entities(plants, save.path()));
+    EXPECT_FALSE(std::filesystem::exists(manifest));
+    ASSERT_FALSE(errors.empty());
+    EXPECT_NE(errors.front().find("Create a new world"), std::string::npos);
+}
+
+// Keep the eviction control away from spawn weather and water owners.
+constexpr Luminumbra::world::RegionKey kIdlePlantControl{100, 100};
+
+bool RawPlantFixtureDigest(const std::filesystem::path&,
+                           std::string_view,
+                           Luminumbra::Persistence::MemberDigest&,
+                           std::string&);
 void WriteIndexedPlants(const std::filesystem::path& directory,
                         const Luminumbra::Ecs::EntityRegistrySnapshot& plants,
                         PlantAdmissionCase admission,
@@ -4823,7 +5096,7 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
     if (admission != PlantAdmissionCase::Orphan) {
         if (idle_regions) {
             ledger.activate_owned({0, -1}, clock);
-            ledger.activate_owned({1, 0}, clock);
+            ledger.activate_owned(kIdlePlantControl, clock);
         } else {
             ledger.mark_edited({0, -1}, clock);
         }
@@ -4835,10 +5108,19 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
             ASSERT_EQ(id, i + 1u);
         }
     }
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25}};
     clock.write_metadata(metadata);
     WorldSaveService::SaveFactsScope facts(directory);
-    P::SaveTransaction transaction(directory, tick, {}, &WorldSaveService::member_digest);
+    // Bypass the production cross-member guard only when constructing a corrupt fixture.
+    const bool invalid =
+        admission != PlantAdmissionCase::Valid &&
+        (admission != PlantAdmissionCase::MissingLedger ||
+         (!plants.entities.empty() &&
+          luminumbra::foliage::pp_detail::ComponentData(plants.entities.front(), "PlantRegion")));
+    P::SaveTransaction transaction(
+        directory, tick, {}, invalid ? &RawPlantFixtureDigest : &WorldSaveService::member_digest);
     std::vector<std::string> errors;
     ASSERT_TRUE(transaction.begin(&errors)) << JoinErrors(errors);
     if (admission == PlantAdmissionCase::MissingLedger) {
@@ -4859,7 +5141,10 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
         ASSERT_TRUE(WorldSaveService::save_ground_objects(ground, directory, &errors))
             << JoinErrors(errors);
     }
-    ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, directory, &errors))
+    auto roster = plants;
+    if (roster.entities.empty())
+        roster.next_id = ledger.next_persistent_id();
+    ASSERT_TRUE(WorldSaveService::save_plant_entities(roster, directory, &errors))
         << JoinErrors(errors);
     ASSERT_TRUE(WorldSaveService::finalize_indexed_envelope(directory, &errors))
         << JoinErrors(errors);
@@ -4872,25 +5157,18 @@ void CheckWorldPlantAdmission(PlantAdmissionCase admission, bool persistent = tr
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(save.path(), original, admission));
     const auto path = WorldSaveService::plant_entities_path(save.path());
     const auto before = ReadFileBytes(path);
-    std::string legacy_bytes;
-    ASSERT_TRUE(WorldSaveService::prepare_plant_entities(original, legacy_bytes));
-    EXPECT_EQ(before, legacy_bytes);
-    if (admission != PlantAdmissionCase::FutureStamp &&
-        admission != PlantAdmissionCase::FutureGrowth) {
-        EXPECT_EQ(before,
-                  Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(WorldPlantSnapshot(false)));
-    }
-    EXPECT_EQ(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())),
-              persistent);
+    std::string expected;
+    ASSERT_TRUE(WorldSaveService::prepare_plant_entities(original, expected));
+    EXPECT_EQ(before, expected);
+    EXPECT_FALSE(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())));
     Luminumbra::Persistence::SnapshotIndex index;
     ASSERT_TRUE(Luminumbra::Persistence::read_snapshot_index(save.path(), index, nullptr));
-    EXPECT_EQ(std::any_of(index.members.begin(),
-                          index.members.end(),
-                          [](const auto& member) {
-                              return member.path == "chunks/region/plant-identities.json" &&
-                                     member.present;
-                          }),
-              persistent);
+    EXPECT_TRUE(std::any_of(index.members.begin(), index.members.end(), [](const auto& member) {
+        return member.path == WorldSaveService::kPlantPath && member.present;
+    }));
+    EXPECT_FALSE(std::any_of(index.members.begin(), index.members.end(), [](const auto& member) {
+        return member.path == WorldSaveService::kRetiredPlantPath;
+    }));
     const bool valid = !persistent || admission == PlantAdmissionCase::Valid;
     std::vector<std::string> errors;
     WorldStreamingState chunks;
@@ -4907,7 +5185,8 @@ void CheckWorldPlantAdmission(PlantAdmissionCase admission, bool persistent = tr
         entt::registry registry;
         static_cast<void>(registry.create());
         ASSERT_TRUE(luminumbra::foliage::ApplyPlantEntitySnapshot(registry, restored));
-        const auto projected = luminumbra::foliage::BuildPlantEntitySnapshot(registry, persistent);
+        const auto projected =
+            luminumbra::foliage::BuildPlantEntitySnapshot(registry, restored.next_id);
         if (persistent) {
             EXPECT_EQ(Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(projected),
                       Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(original));
@@ -4934,7 +5213,7 @@ TEST(WorldSaveService, PersistentPlantsRequireAllocatedUniqueIdsAndLedgerOwners)
 TEST(WorldSaveService, PersistentPlantGrowthCannotBeAheadOfLedgerTick) {
     CheckWorldPlantAdmission(PlantAdmissionCase::FutureGrowth);
 }
-TEST(WorldSaveService, LegacyPlantsRemainByteIdenticalWithoutIdentityOrLedger) {
+TEST(WorldSaveService, UnownedPlantsRetainTheirIdentityWithoutRegionalScheduling) {
     CheckWorldPlantAdmission(PlantAdmissionCase::MissingLedger, false);
 }
 
@@ -4966,7 +5245,7 @@ protected:
 };
 } // namespace
 
-TEST_F(PersistentPlantSessionTest, LegacyAndMissingRostersReplacePersistentPlants) {
+TEST_F(PersistentPlantSessionTest, UnownedAndEmptyRostersReplaceOwnedPlants) {
     namespace C = Luminumbra::Components;
     for (const bool empty : {false, true}) {
         SCOPED_TRACE(empty);
@@ -4978,12 +5257,11 @@ TEST_F(PersistentPlantSessionTest, LegacyAndMissingRostersReplacePersistentPlant
                                                    empty ? Luminumbra::Ecs::EntityRegistrySnapshot{}
                                                          : WorldPlantSnapshot(false),
                                                    PlantAdmissionCase::Valid));
-        EXPECT_EQ(std::filesystem::exists(WorldSaveService::plant_entities_path(candidate)),
-                  !empty);
+        EXPECT_TRUE(std::filesystem::exists(WorldSaveService::plant_entities_path(candidate)));
         ASSERT_TRUE(session.LoadWorldStateFrom(candidate)) << session.GetWorldOpenError();
         EXPECT_FALSE(registry.valid(old));
         EXPECT_EQ(registry.view<C::PlantTag>().size(), empty ? 0u : 1u);
-        EXPECT_FALSE(luminumbra::foliage::HasPersistentPlantIdentity(registry));
+        EXPECT_TRUE(registry.view<C::PlantRegionComponent>().empty());
         EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), 2u);
         const auto output = root.path() / "replacement-save";
         ASSERT_TRUE(session.SaveWorldStateTo(output));
@@ -4991,33 +5269,29 @@ TEST_F(PersistentPlantSessionTest, LegacyAndMissingRostersReplacePersistentPlant
     }
 }
 
-TEST_F(PersistentPlantSessionTest, LegacyRostersStillAppendAndMissingRosterPreservesLegacyPlants) {
+TEST_F(PersistentPlantSessionTest, UnindexedLegacyOrMissingRosterCannotReplaceLivePlants) {
     namespace C = Luminumbra::Components;
-    for (const bool enabled : {false, true}) {
-        SCOPED_TRACE(enabled);
-        session.SetActiveRegionsEnabled(enabled);
-        ASSERT_TRUE(session.CreateWorld("Legacy plants", "1337", "default"));
-        auto& registry = session.GetRegistry();
-        ASSERT_TRUE(
-            luminumbra::foliage::ApplyPlantEntitySnapshot(registry, WorldPlantSnapshot(false)));
-        const auto old = *registry.view<C::PlantTag>().begin();
-        for (const bool empty : {false, true}) {
-            const auto candidate = root.path() / (empty ? "empty" : "legacy");
-            ASSERT_TRUE(WorldSaveService::save_plant_entities(
-                empty ? Luminumbra::Ecs::EntityRegistrySnapshot{} : WorldPlantSnapshot(false),
-                candidate));
-            ASSERT_TRUE(session.LoadWorldStateFrom(candidate)) << session.GetWorldOpenError();
-            EXPECT_TRUE(registry.valid(old));
-            EXPECT_EQ(registry.view<C::PlantTag>().size(), 2u);
-            EXPECT_FALSE(luminumbra::foliage::HasPersistentPlantIdentity(registry));
+    const auto& registry = session.GetRegistry();
+    const auto old = *registry.view<const C::PlantTag>().begin();
+    const auto before = session.ComputePlantSubHash();
+    for (const bool missing : {false, true}) {
+        const auto candidate = root.path() / (missing ? "missing" : "legacy");
+        ASSERT_TRUE(WorldSaveService::write_file_durably(candidate / "world_info.json", "{}"));
+        if (!missing) {
+            ASSERT_TRUE(WorldSaveService::write_file_durably(
+                WorldSaveService::plant_entities_path(candidate),
+                Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(WorldPlantSnapshot(false))));
         }
+        EXPECT_FALSE(session.LoadWorldStateFrom(candidate));
+        EXPECT_TRUE(registry.valid(old));
+        EXPECT_EQ(session.ComputePlantSubHash(), before);
     }
 }
 
 TEST_F(PersistentPlantSessionTest, IdlePlantOnlyOwnerSurvivesSchedulingAndRoundTrips) {
     namespace C = Luminumbra::Components;
     using namespace Luminumbra::world;
-    const RegionKey owner{0, -1}, unowned{1, 0};
+    const RegionKey owner{0, -1}, unowned = kIdlePlantControl;
     const auto input = root.path() / "idle";
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(input,
                                                WorldPlantSnapshot(true),
@@ -5049,7 +5323,7 @@ TEST_F(PersistentPlantSessionTest, IdlePlantOnlyOwnerSurvivesSchedulingAndRoundT
     EXPECT_EQ(session.ComputePlantSubHash(), plants);
     EXPECT_TRUE(session.GetActiveRegionLedger().records().contains(owner));
     EXPECT_EQ(session.GetRegistry().view<C::PlantTag>().size(), 1u);
-    EXPECT_TRUE(luminumbra::foliage::HasPersistentPlantIdentity(session.GetRegistry()));
+    EXPECT_EQ(session.GetRegistry().view<C::SimulationIdentityComponent>().size(), 1u);
 }
 
 TEST_F(PersistentPlantSessionTest, PlantSubHashOrdersIdentifiedPlantsByPersistentIdNotHandle) {
@@ -5058,8 +5332,16 @@ TEST_F(PersistentPlantSessionTest, PlantSubHashOrdersIdentifiedPlantsByPersisten
     const auto stale_view = registry.view<C::PlantTag>();
     const std::vector<entt::entity> stale(stale_view.begin(), stale_view.end());
     registry.destroy(stale.begin(), stale.end());
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto plant = registry.create();
+        registry.emplace<C::PlantTag>(plant);
+        registry.destroy(plant);
+    }
     const auto spawn = [&registry](std::uint64_t id, std::uint16_t species) {
         const auto plant = registry.create();
+        registry.emplace<C::SimulationIdentityComponent>(plant, id);
+        registry.emplace<C::PlantGenomeComponent>(plant);
+        registry.emplace<C::TransformComponent>(plant);
         registry.emplace<C::PlantTag>(plant);
         C::PlantGrowthComponent growth;
         growth.species_id = species;
@@ -5179,6 +5461,8 @@ void PublishPlantFixture(const std::filesystem::path& directory,
     ASSERT_TRUE(transaction.begin(&errors)) << JoinErrors(errors);
     for (const auto& member : {std::pair{"chunks/region/plant-entities.json", &payload},
                                std::pair{"chunks/region/plant-identities.json", &identity}}) {
+        if (member.second->empty() && !std::filesystem::exists(directory / member.first))
+            continue;
         ASSERT_TRUE(transaction.protect({member.first}, &errors)) << JoinErrors(errors);
         if (member.second->empty()) {
             ASSERT_TRUE(WorldSaveService::remove_member(directory, member.first, &errors))
@@ -5192,107 +5476,46 @@ void PublishPlantFixture(const std::filesystem::path& directory,
     ASSERT_TRUE(transaction.commit(&errors)) << JoinErrors(errors);
 }
 
-void CheckPlantMapRefusal(const std::string& kind) {
-    namespace E = Luminumbra::Ecs;
-    const TempSaveDir save("plant_map_refusal");
-    const auto original = WorldPlantSnapshot(true);
-    ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(save.path(), original, PlantAdmissionCase::Valid));
-    auto payload = ReadFileBytes(WorldSaveService::plant_entities_path(save.path()));
-    auto map =
-        nlohmann::json::parse(ReadFileBytes(WorldSaveService::plant_identities_path(save.path())));
-    if (kind == "digest") {
-        payload += " ";
-    }
-    if (kind == "same_length_digest") {
-        std::swap(payload[0], payload[1]);
-    }
-    if (kind == "unknown_metadata") {
-        map["unknown"] = 0u;
-    }
-    if (kind == "unknown_component") {
-        map["plants"][0]["components"][0]["type"] = "Future";
-    }
-    if (kind == "count") {
-        map["plants"] = nlohmann::json::array();
-    }
-    if (kind == "version") {
-        map["version"] = 2u;
-    }
-    if (kind == "orphan") {
-        payload.clear();
-    }
-    if (kind == "empty") {
-        payload = E::SerializeEntityRegistrySnapshotJson({});
-        map["plants"] = nlohmann::json::array();
-    }
-    if (kind == "duplicate" || kind == "duplicate_payload") {
-        auto parsed = nlohmann::json::parse(payload);
-        parsed["entities"].push_back(parsed["entities"][0]);
-        parsed["entities"][1]["entity_id"] = 2u;
-        parsed["entity_count"] = 2u;
-        parsed["component_count"] = 2u * parsed["component_count"].get<unsigned>();
-        payload = E::StableEntitySnapshotDump(parsed);
-        map["plants"].push_back(map["plants"][0]);
-        if (kind == "duplicate_payload") {
-            parsed["entities"][1]["entity_id"] = parsed["entities"][0]["entity_id"];
-            payload = E::StableEntitySnapshotDump(parsed);
-            map["plants"][1]["persistent_id"] = 2u;
-        }
-    }
-    if (kind == "unallocated") {
-        map["plants"][0]["persistent_id"] = 2u;
-    }
-    if (kind == "negative") {
-        map["plants"][0]["persistent_id"] = -1;
-    }
-    if (kind == "missing") {
-        map["plants"][0].erase("owner_x");
-    }
-    if (kind == "component") {
-        map["plants"][0]["components"][0]["data"] = nullptr;
-    }
-    if (kind != "digest" && kind != "same_length_digest" && kind != "orphan") {
-        map["payload_bytes"] = payload.size();
-        map["payload_fnv64"] =
-            Luminumbra::Persistence::fnv1a64_bytes(payload.data(), payload.size());
-    }
-    const auto identity = kind == "partial" ? std::string("{") : map.dump();
-    ASSERT_NO_FATAL_FAILURE(PublishPlantFixture(save.path(), payload, identity));
-    auto loaded = original;
-    std::vector<std::string> errors;
-    if (kind != "unallocated") {
-        EXPECT_FALSE(WorldSaveService::load_plant_entities(loaded, save.path(), &errors));
-        EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded),
-                  E::SerializeEntityRegistrySnapshotJson(original));
-    }
-    WorldStreamingState chunks;
-    errors.clear();
-    EXPECT_FALSE(WorldSaveService{}.load_world(chunks, save.path(), errors));
-    EXPECT_TRUE(chunks.empty());
-    EXPECT_NE(JoinErrors(errors).find("Corrupt plant authority:"), std::string::npos)
-        << JoinErrors(errors);
-    EXPECT_FALSE(WorldSaveService::validate_save(save.path()));
-}
 } // namespace
 
 TEST(WorldSaveService, MalformedPersistentPlantReadLeavesTheOutputUnchanged) {
-    for (const auto* kind : {"digest",
-                             "version",
-                             "orphan",
-                             "empty",
-                             "duplicate",
-                             "unallocated",
-                             "negative",
-                             "missing",
-                             "component",
-                             "partial",
-                             "same_length_digest",
-                             "unknown_metadata",
-                             "unknown_component",
-                             "count",
-                             "duplicate_payload"}) {
+    namespace E = Luminumbra::Ecs;
+    const auto original = WorldPlantSnapshot(true);
+    std::string bytes;
+    ASSERT_TRUE(WorldSaveService::prepare_plant_entities(original, bytes));
+    for (const auto& kind : {"legacy", "version", "missing", "sidecar", "duplicate", "truncated"}) {
         SCOPED_TRACE(kind);
-        ASSERT_NO_FATAL_FAILURE(CheckPlantMapRefusal(kind));
+        const TempSaveDir save("plant_member_refusal");
+        ASSERT_NO_FATAL_FAILURE(
+            WriteIndexedPlants(save.path(), original, PlantAdmissionCase::Valid));
+        auto document = nlohmann::json::parse(bytes);
+        std::string payload = bytes, identity;
+        const std::string_view problem = kind;
+        if (problem == "sidecar")
+            identity = "{}";
+        if (problem == "missing")
+            payload.clear();
+        if (problem == "legacy")
+            payload = E::SerializeEntityRegistrySnapshotJson(original);
+        if (problem == "truncated")
+            payload.resize(payload.size() / 2);
+        if (problem == "version") {
+            document["schema"] = "luminumbra.plants.v3";
+            payload = document.dump();
+        }
+        if (problem == "duplicate") {
+            auto record = document["entities"][0];
+            document["entities"].push_back(record);
+            document["entity_count"] = 2;
+            document["component_count"] = 2 * record["components"].size();
+            payload = document.dump();
+        }
+        ASSERT_NO_FATAL_FAILURE(PublishPlantFixture(save.path(), payload, identity));
+        auto loaded = WorldPlantSnapshot(false);
+        const auto before = E::SerializeEntityRegistrySnapshotJson(loaded);
+        EXPECT_FALSE(WorldSaveService::load_plant_entities(loaded, save.path()));
+        EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(loaded), before);
+        EXPECT_FALSE(WorldSaveService::validate_save(save.path()));
     }
 }
 
@@ -5303,7 +5526,7 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
     const TempSaveDir save("plant_growth_identity");
     auto original = WorldPlantSnapshot(true);
     auto second = original.entities.front();
-    second.legacy_entity_id = 1u;
+    original.next_id = 3;
     original.entities.front().entity_id = 2u;
     original.entities.push_back(second);
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(save.path(), original, PlantAdmissionCase::Valid));
@@ -5317,13 +5540,12 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
             registry.destroy(dummy);
         }
         ASSERT_TRUE(F::ApplyPlantEntitySnapshot(registry, loaded));
-        ASSERT_TRUE(F::HasPersistentPlantIdentity(registry));
+        ASSERT_EQ(registry.view<C::SimulationIdentityComponent>().size(), 2u);
         for (const auto entity : registry.view<C::PlantGrowthComponent>()) {
             ++registry.get<C::PlantGrowthComponent>(entity).last_tick;
         }
-        E::EntityRegistrySnapshot gameplay;
-        std::string error;
-        ASSERT_TRUE(F::BuildPlantEntitySnapshot(registry, gameplay, error)) << error;
+        const auto gameplay = F::BuildPlantEntitySnapshot(registry, loaded.next_id);
+        ASSERT_TRUE(F::ValidatePlantEntitySnapshot(gameplay));
         if (history == 0) {
             continuation = E::SerializeEntityRegistrySnapshotJson(gameplay);
         } else {
@@ -5331,7 +5553,7 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
         }
         ASSERT_NO_FATAL_FAILURE(
             WriteIndexedPlants(save.path(), gameplay, PlantAdmissionCase::Valid, 32));
-        ASSERT_TRUE(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())));
+        ASSERT_FALSE(std::filesystem::exists(WorldSaveService::plant_identities_path(save.path())));
         E::EntityRegistrySnapshot reopened;
         ASSERT_TRUE(WorldSaveService::load_plant_entities(reopened, save.path()));
         EXPECT_EQ(E::SerializeEntityRegistrySnapshotJson(reopened), continuation);
@@ -5339,7 +5561,7 @@ TEST(WorldSaveService, PersistentGameplayPlantsSurviveGrowthAndHandleHistory) {
     }
 }
 
-TEST(WorldSaveService, PlantMapRetiresForLegacyAndEmptyRosters) {
+TEST(WorldSaveService, UnownedAndEmptyRostersNeverCreateSidecars) {
     for (const bool empty : {false, true}) {
         const TempSaveDir save("plant_map_retirement");
         ASSERT_NO_FATAL_FAILURE(
@@ -5353,26 +5575,26 @@ TEST(WorldSaveService, PlantMapRetiresForLegacyAndEmptyRosters) {
     }
 }
 
-TEST(WorldSaveService, PlantIdentityMapMustBeListedInTheCommitIndex) {
+TEST(WorldSaveService, PlantRosterMustBeListedInTheCommitIndex) {
     namespace P = Luminumbra::Persistence;
     const TempSaveDir save("plant_map_index");
     ASSERT_NO_FATAL_FAILURE(
         WriteIndexedPlants(save.path(), WorldPlantSnapshot(true), PlantAdmissionCase::Valid));
     P::SnapshotIndex index;
     ASSERT_TRUE(P::read_snapshot_index(save.path(), index, nullptr));
-    std::erase_if(index.members, [](const auto& member) {
-        return member.path == "chunks/region/plant-identities.json";
-    });
+    std::erase_if(index.members,
+                  [](const auto& member) { return member.path == WorldSaveService::kPlantPath; });
     // Deliberately corrupt the commit index after publishing the indexed fixture.
     ASSERT_TRUE(WorldSaveService::write_file_durably(P::snapshot_index_path(save.path()),
                                                      P::encode_snapshot_index(index)));
     std::vector<std::string> errors;
     EXPECT_FALSE(WorldSaveService::validate_save(save.path(), &errors));
-    EXPECT_NE(JoinErrors(errors).find("inconsistent snapshot:"), std::string::npos)
+    EXPECT_NE(JoinErrors(errors).find("missing or inconsistent indexed plant member"),
+              std::string::npos)
         << JoinErrors(errors);
 }
 
-TEST(WorldSaveService, AbandonedPlantPublicationRestoresBothMembers) {
+TEST(WorldSaveService, AbandonedPlantPublicationRestoresRosterAndIndex) {
     namespace P = Luminumbra::Persistence;
     const TempSaveDir save("plant_map_rollback");
     auto plants = WorldPlantSnapshot(true);
@@ -5380,7 +5602,7 @@ TEST(WorldSaveService, AbandonedPlantPublicationRestoresBothMembers) {
     const auto payload_path = WorldSaveService::plant_entities_path(save.path());
     const auto map_path = WorldSaveService::plant_identities_path(save.path());
     const auto payload = ReadFileBytes(payload_path);
-    const auto identity = ReadFileBytes(map_path);
+    ASSERT_FALSE(std::filesystem::exists(map_path));
     const auto index = ReadFileBytes(P::snapshot_index_path(save.path()));
     for (auto& component : plants.entities.front().components) {
         if (component.type == "PlantGrowth") {
@@ -5395,10 +5617,10 @@ TEST(WorldSaveService, AbandonedPlantPublicationRestoresBothMembers) {
         ASSERT_TRUE(transaction.begin(nullptr));
         ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, save.path()));
         EXPECT_NE(ReadFileBytes(payload_path), payload);
-        EXPECT_NE(ReadFileBytes(map_path), identity);
+        EXPECT_FALSE(std::filesystem::exists(map_path));
     }
     EXPECT_EQ(ReadFileBytes(payload_path), payload);
-    EXPECT_EQ(ReadFileBytes(map_path), identity);
+    EXPECT_FALSE(std::filesystem::exists(map_path));
     EXPECT_EQ(ReadFileBytes(P::snapshot_index_path(save.path())), index);
     EXPECT_TRUE(WorldSaveService::validate_save(save.path()));
 }
@@ -5882,6 +6104,9 @@ TEST(WorldSaveService, IndexedUpgradeRefusesUnloadedMalformedWaterWithoutChangin
                     100 + variant + (warm ? 5 : 0);
                 ASSERT_NO_FATAL_FAILURE(WriteWaterRecord(save.path(), bad, malformed.dump()));
                 const auto region = WorldSaveService::region_file_path(save.path(), 1, 0);
+                const auto manifest = WorldSaveService::world_manifest_path(save.path());
+                const auto manifest_before = ReadFileBytes(manifest);
+                ASSERT_FALSE(manifest_before.empty());
                 const auto before = ReadFileBytes(region);
                 std::vector<std::string> errors;
                 const WorldSaveService::WorldReadScope reads;
@@ -5905,9 +6130,10 @@ TEST(WorldSaveService, IndexedUpgradeRefusesUnloadedMalformedWaterWithoutChangin
                 EXPECT_NE(JoinErrors(errors).find("Saved water"), std::string::npos)
                     << JoinErrors(errors);
                 EXPECT_EQ(ReadFileBytes(region), before);
+                EXPECT_EQ(ReadFileBytes(manifest), manifest_before);
                 for (const auto& entry :
                      std::filesystem::recursive_directory_iterator(save.path())) {
-                    if (entry.is_regular_file()) {
+                    if (entry.is_regular_file() && entry.path() != manifest) {
                         EXPECT_EQ(entry.path(), region);
                     }
                 }
@@ -7244,7 +7470,9 @@ TEST(WorldSaveService, LedgerClockMismatchRefusesEmptyAndPopulatedSavesBeforeWri
         ActiveRegionLedger ledger({}, WorldClock(1));
         if (populated)
             ledger.mark_edited({0, 0}, WorldClock(1));
-        nlohmann::json metadata = {{"container_version", 2}};
+        nlohmann::json metadata = {{"container_version", 2},
+                                   {"terrainGenerationRevision", 1},
+                                   {"authorityRulesRevision", 25}};
         WorldClock(1).write_metadata(metadata);
         const auto original_ledger = ledger.encode();
         // Exercise refusal before the no-file/empty-ledger shortcut as well.
@@ -7301,7 +7529,10 @@ TEST(WorldSaveService, WaterCursorValidationPrecedesMetadataAndLedgerReplacement
     using Luminumbra::world::ActiveRegionLedger;
     using Luminumbra::world::WorldClock;
     TempSaveDir destination("water_cursor_metadata");
-    nlohmann::json metadata = {{"container_version", 2}, {"waterSimCursor", 7u}};
+    nlohmann::json metadata = {{"container_version", 2},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25},
+                               {"waterSimCursor", 7u}};
     WorldClock(2).write_metadata(metadata);
     ActiveRegionLedger ledger({}, WorldClock(2));
     ledger.set_local_anchor({8, 0, 8});

@@ -28,6 +28,7 @@
     },
     {
       "name": "fern",
+      "season_ramp": [[1.1, 1.2, 0.9], [1, 1, 1], [2.5, 0.8, 0.4], [1.1, 0.55, 0.6]],
       "color": [
         0.15,
         0.31,
@@ -74,5 +75,95 @@
       "sways": false,
       "density_weight": 0.3
     }
-  ]
+  ],
+  "plant_visual": {
+    "schema": "luminumbra.plant_visual.v1",
+    "enabled": true,
+    "_source": "Synthetic annual and perennial examples. The cover keys match the engine biome and sound fixtures.",
+    "species": [
+      {"id": "annual", "cover": "grass_tuft", "grazed": 0.4, "recovering": 0.7, "healthy": 1.0},
+      {"id": "perennial", "cover": "fern", "grazed": 0.6, "recovering": 0.8, "healthy": 1.0}
+    ]
+  },
+  "cover": {
+    "schema": "luminumbra.cover.v1",
+    "biomes": {
+      "alpine": ["lichen"],
+      "desert": ["cactus", "scrub"],
+      "wetland": ["reed", "fern", "moss"],
+      "tundra": ["lichen", "heath"],
+      "badlands": ["scrub"],
+      "highlands": ["lichen", "heath"],
+      "woodland": ["fern", "moss", "flower"],
+      "strand": ["reed", "tuft"],
+      "plains": ["tuft", "flower"]
+    },
+    "profiles": {
+      "lichen": {
+        "part": "lichen", "sound_id": "sound_lichen", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.075, "height": 0.043, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.1, "height": 0.037, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0]}
+        ]
+      },
+      "cactus": {
+        "part": "cactus", "sound_id": "sound_cactus", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.09, "height": 0.54, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.085, "height": 0.65, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0]}
+        ]
+      },
+      "dry_shrub": {
+        "part": "scrub", "sound_id": "sound_scrub", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.14, "height": 0.31, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.5]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.124, "height": 0.27, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.5]}
+        ]
+      },
+      "reed": {
+        "part": "reed", "sound_id": "sound_reed", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.041, "height": 0.58, "max_slope": 0.7, "wetness": [0.35, 1], "wind": [0, 1]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.032, "height": 0.53, "max_slope": 0.7, "wetness": [0.35, 1], "wind": [0, 1]}
+        ]
+      },
+      "fern": {
+        "part": "fern", "sound_id": "sound_fern", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.07, "height": 0.28,
+           "season_ramp": [[1.1, 1.2, 0.9], [1, 1, 1], [2.5, 0.8, 0.4], [1.1, 0.55, 0.6]], "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.85]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.082, "height": 0.25,
+           "season_ramp": [[1.1, 1.2, 0.9], [1, 1, 1], [2.5, 0.8, 0.4], [1.1, 0.55, 0.6]], "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.85]}
+        ]
+      },
+      "moss": {
+        "part": "moss", "sound_id": "sound_moss", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.084, "height": 0.055, "max_slope": 0.7, "wetness": [0.35, 1], "wind": [0, 0]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.096, "height": 0.048, "max_slope": 0.7, "wetness": [0.35, 1], "wind": [0, 0]}
+        ]
+      },
+      "dwarf_shrub": {
+        "part": "heath", "sound_id": "sound_heath", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.12, "height": 0.23, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.6]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.11, "height": 0.26, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0.6]}
+        ]
+      },
+      "flower": {
+        "part": "flower", "sound_id": "sound_flower", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.044, "height": 0.22, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.04, "height": 0.19, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 0]}
+        ]
+      },
+      "grass_tuft": {
+        "part": "tuft", "sound_id": "sound_tuft", "rustle": "ambient_forest", "lod_count": 2, "weight": 1,
+        "variants": [
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.035, "height": 0.2, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 1]},
+          {"weight": 1, "color": [0.2, 0.35, 0.15], "half_width": 0.031, "height": 0.15, "max_slope": 0.7, "wetness": [0, 1], "wind": [0, 1]}
+        ]
+      }
+    }
+  }
 }

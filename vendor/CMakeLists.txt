@@ -83,12 +83,17 @@ set(GLAD_PROFILE    "core"   CACHE STRING "" FORCE)
 set(GLAD_API        "gl=4.6" CACHE STRING "" FORCE)
 set(GLAD_GENERATOR  "c"      CACHE STRING "" FORCE)
 set(GLAD_EXTENSIONS ""       CACHE STRING "" FORCE)
-set(GLAD_INSTALL    OFF      CACHE BOOL   "" FORCE)
+# Generate from the gl.xml packaged with the pinned glad release. Without this, every fresh
+# configure downloads the latest gl.xml from the Khronos registry; a cut-short download fails the
+# build, and the generated loader follows whatever the registry holds that day.
+set(GLAD_REPRODUCIBLE ON       CACHE BOOL   "" FORCE)
 
 FetchContent_Declare(EnTT          GIT_REPOSITORY https://github.com/skypjack/entt.git      GIT_TAG v3.15.0       GIT_SHALLOW TRUE)
 FetchContent_Declare(glm           GIT_REPOSITORY https://github.com/g-truc/glm.git         GIT_TAG 1.0.1         GIT_SHALLOW TRUE)
 FetchContent_Declare(glfw          GIT_REPOSITORY https://github.com/glfw/glfw.git          GIT_TAG 3.4           GIT_SHALLOW TRUE)
-FetchContent_Declare(glad          GIT_REPOSITORY https://github.com/Dav1dde/glad.git       GIT_TAG v0.1.36       GIT_SHALLOW TRUE)
+# Populate the Python package only. The upstream CMake project independently
+# discovers Python and gives its generator the build host's locale.
+FetchContent_Declare(glad          GIT_REPOSITORY https://github.com/Dav1dde/glad.git       GIT_TAG v0.1.36       GIT_SHALLOW TRUE SOURCE_SUBDIR glad)
 FetchContent_Declare(nlohmann_json GIT_REPOSITORY https://github.com/nlohmann/json.git      GIT_TAG v3.12.0       GIT_SHALLOW TRUE)
 FetchContent_Declare(JoltPhysics   GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git GIT_TAG v5.3.0        GIT_SHALLOW TRUE SOURCE_SUBDIR Build)
 FetchContent_Declare(freetype      GIT_REPOSITORY https://github.com/freetype/freetype.git  GIT_TAG 0a0221a1347e2f1e07c395263540026e9a0aa7c7)
@@ -112,11 +117,40 @@ endif()
 
 FetchContent_MakeAvailable(EnTT glm glfw glad nlohmann_json JoltPhysics)
 
+# glad 0.1.36 reads the bundled, BOM-prefixed gl.xml in text mode. Set UTF-8
+# on the generator itself so direct builds work without preset environment.
+if(NOT IS_ABSOLUTE "${Python3_EXECUTABLE}" OR NOT EXISTS "${Python3_EXECUTABLE}")
+  message(FATAL_ERROR "glad requires an absolute bootstrap Python3_EXECUTABLE (got '${Python3_EXECUTABLE}')")
+endif()
+file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" _glad_python)
+set(GLAD_INCLUDE_DIRS "${glad_BINARY_DIR}/include")
+set(_glad_outputs "${GLAD_INCLUDE_DIRS}/glad/glad.h" "${GLAD_INCLUDE_DIRS}/KHR/khrplatform.h"
+                  "${glad_BINARY_DIR}/src/glad.c")
+add_custom_command(OUTPUT ${_glad_outputs}
+  COMMAND "${_glad_python}" -B -X utf8 -m glad --profile=${GLAD_PROFILE}
+          "--out-path=${glad_BINARY_DIR}" --api=${GLAD_API} --generator=${GLAD_GENERATOR}
+          "--extensions=${GLAD_EXTENSIONS}" --spec=gl --reproducible
+  WORKING_DIRECTORY "${glad_SOURCE_DIR}"
+  DEPENDS "${glad_SOURCE_DIR}/glad/__main__.py" "${glad_SOURCE_DIR}/glad/files/gl.xml"
+          "${glad_SOURCE_DIR}/glad/files/khrplatform.h"
+  COMMENT "Generating GLAD" VERBATIM)
+add_custom_target(glad-generate-files DEPENDS ${_glad_outputs})
+add_library(glad ${_glad_outputs})
+add_dependencies(glad glad-generate-files)
+target_include_directories(glad PUBLIC "${GLAD_INCLUDE_DIRS}")
+get_target_property(_glad_type glad TYPE)
+if(_glad_type STREQUAL "SHARED_LIBRARY")
+  target_compile_definitions(glad PUBLIC GLAD_GLAPI_EXPORT PRIVATE GLAD_GLAPI_EXPORT_BUILD)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/rmlui_source.cmake")
 
 FetchContent_MakeAvailable(soil2 miniaudio meshoptimizer luau spdlog imgui_src stb googletest lz4_upstream)
 # Only the linked interpreter/compiler and their dependencies enter the build.
 set_property(DIRECTORY "${luau_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+
+# Offline host shader tools: build-only, hash-pinned inputs, off by default.
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/shader-tools.cmake")
 
 # RmlUi 6.1's bundled robin_hood header uses SIZE_MAX and fixed-width integer
 # types without including <cstdint>. Other standard-library implementations
@@ -249,3 +283,7 @@ foreach(_common_dependency IN ITEMS
       "$<TARGET_PROPERTY:${_common_dependency},INTERFACE_INCLUDE_DIRECTORIES>")
   endif()
 endforeach()
+
+# Keep the reviewed source identity in the CI source cache key.
+set(_basisu_identity "2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f")
+add_subdirectory(basisu)

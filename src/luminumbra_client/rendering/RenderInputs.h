@@ -8,10 +8,17 @@
 // sun, terrain arrays, gbuffer handles, frustum_planes, taau jitter, prev view-
 // proj, isolation) travels through RenderContext. These structs carry the rest.
 
-#include "../../include/luminumbra/core/Types.h" // u32
+#include "DrawHistory.h"
 #include "FarWorldSelection.h"
+#include "GBufferInstanceData.h"
+#include "HeldItemBudget.h"
+#include "InstanceSubmissionStats.h"
+#include "ModelDetail.h"
+#include "RenderResourceHandles.h"
 #include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
 #include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
+#include "luminumbra/core/Types.h" // u32
 
 #include <cstddef>     // std::size_t
 #include <cstdint>     // std::uint64_t
@@ -19,12 +26,15 @@
 #include <functional>  // std::function (static_model_tex lookup)
 #include <glm/glm.hpp> // glm::mat4 (WaterDrawItem model)
 #include <memory>
+#include <optional>
+#include <span>
 #include <string> // mesh-path lookup key
 #include <vector> // WaterDrawItem list
 
 namespace Luminumbra::Rendering {
 
 struct StaticDrawSnapshot;
+class GBufferPass;
 class RenderView;
 class FarLodSystem; // far-LOD region meshes drawn with the GBuffer pass's own shader
 class SubmittedLiveTerrain;
@@ -40,6 +50,7 @@ struct GBufferPassInput {
     std::shared_ptr<const StaticDrawSnapshot> authored_draws;
     const RenderView* authored_view = nullptr;
     bool authored_temporal_enabled = false;
+    TexturePoolConfig texture_pool{};
     // Live-terrain submit seam: wraps CullHierarchical + draw_chunks_mdi and
     // returns counts (NOT mutated inside the seam). The pass copies
     // ctx.frustum_planes into a local glm::vec4 fp[6] before calling this
@@ -55,6 +66,7 @@ struct GBufferPassInput {
     FarWorldSelection far_selection;
     FarLodSystem* legacy_far = nullptr; // effective Legacy compatibility only
     FarWorldSubmitFn submit_ladder;
+    bool session_visibility = false;
     // Render-thread owner storage, refreshed by submit_ladder before trees collect.
     const FarWorldTerrainCoverage* ladder_terrain_coverage = nullptr;
 
@@ -70,9 +82,14 @@ struct GBufferPassInput {
 
     //  far-field tree impostors (opt-in; all 0/false when disabled).
     bool tree_impostor_enabled = false;
-    u32 tree_impostor_albedo = 0; // raw GL texture name (bound directly)
-    u32 tree_impostor_normal = 0; // raw GL texture name (bound directly)
+    Rhi::ImpostorImages tree_impostor_images;
+    // The primary pair above is variant zero. Additional pairs follow manifest order.
+    std::span<const Rhi::ImpostorImages> tree_variant_images{};
     int tree_impostor_grid = 0;
+    bool shared_tree_impostors = false;
+    float tree_impostor_range = 3000.f;
+    bool gpu_instances = true;
+    bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};
 };
@@ -92,8 +109,13 @@ struct GBufferDrawStats {
     std::size_t skinned_draws = 0;          // call site: '+=' (skinned_draws)
     std::size_t skinned_indices = 0;        // call site: '+=' (skinned_indices_drawn)
     std::uint64_t far_water_indices = 0;    // actual combined G-buffer submission
+    std::size_t static_prop_draws = 0;
+    std::uint64_t static_prop_triangles = 0;
     std::size_t authored_draws = 0;
     std::size_t authored_indices = 0;
+    HeldItemStats held_items{};
+    InstanceSubmissionStats instances{};
+    ModelDetailStats model_detail;
 };
 
 // ----------------------------------------------------------------------------
@@ -104,6 +126,8 @@ struct GBufferDrawStats {
 // m_water_render_data; it iterates draw_items IN VECTOR ORDER, which reproduces
 // the current renderable_chunks iteration order (so draw order is byte-stable).
 struct WaterDrawItem {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
     glm::mat4 model = glm::mat4(1.0f); // translate(chunk.coords * CHUNK_SIZE_{X,Y,Z})
     u32 vao_id = 0;                    // WaterRenderData::vao_id
     u32 element_count = 0; // WaterRenderData::element_count (GL_UNSIGNED_INT count, > 0)
@@ -125,6 +149,12 @@ constexpr bool LadderWaterPassEligible(u32 snapshot_version,
 }
 struct WaterPassInput {
     std::vector<WaterDrawItem> draw_items;
+    bool emit_motion_vectors = true;
+    bool surface_servable = true;
+    float wave_scale = 1.0f;
+    float flow_scale = 0.35f;
+    glm::vec2 flow_velocity{0.0f};
+    Rhi::TextureHandle flow_map{};
 };
 
 // Returned by WaterPass::execute so the call site applies '+=' for both counters
@@ -144,9 +174,12 @@ struct WaterDrawStats {
 // one translucent occluder for the shadow TINT cascade —
 // a unit quad under `model` carrying the GlassTintModel unit-thickness tint.
 struct GlassPaneItem {
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
     glm::mat4 model{1.0f};
     glm::vec3 tint{1.0f};
     float thickness = 1.0f;
+    float opacity = 0.85f;
 };
 
 struct ShadowPassInput {
@@ -164,6 +197,13 @@ struct ShadowPassInput {
     glm::vec3 light_direction{0.0f, -1.0f, 0.0f};
     std::uint64_t resize_generation = 0;
     bool force_full_refresh = false;
+    // Callers without a complete caster revision cannot opt into reuse.
+    std::optional<std::uint64_t> terrain_revision;
+    // Prepared for this camera, shared with the following G-buffer submission.
+    GBufferPass* held_items = nullptr;
+    std::span<ModelDetailStats> cascade_detail{};
+    u32 static_model_texture_array = 0;
+    decltype(GBufferPassInput::static_model_tex) static_model_tex;
 };
 
 } // namespace Luminumbra::Rendering

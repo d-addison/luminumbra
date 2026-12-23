@@ -19,6 +19,9 @@ import types
 from unittest import mock
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import plan_qualification as planner  # noqa: E402
@@ -27,6 +30,7 @@ import perf  # noqa: E402
 import render_contract as contract  # noqa: E402
 import render_runner_process as runner  # noqa: E402
 import validate_render_capture as capture  # noqa: E402
+from test_perf import far_capture  # noqa: E402
 from test_render_contract import artifact as synthetic_artifact  # noqa: E402
 
 ROOT = planner.ROOT
@@ -35,12 +39,22 @@ PLANNER_SCRIPT = Path(__file__).resolve().parent / 'plan_qualification.py'
 RENDERER = 'NVIDIA GeForce RTX 5070 Ti'
 SURFACE_SCRIPT = 'tools/perf/fixtures/surface-flight.traversal'
 POSE = {'x': 100.5, 'y': -2.25, 'z': 30.0, 'yaw': 45.0, 'pitch': -10.5}
-CAVE_BLOCKED = 'traversal v2 events (fw #132); spec only'
-EDITED_BLOCKED = 'edited-world authority (fw #132); spec only'
+CAVE_BLOCKED = 'test producer unavailable'
 
 
 def committed():
     return qm.load_matrix(MATRIX_PATH)
+
+
+def pending_matrix():
+    """Keep negative controls independent of subsequent native recording."""
+    matrix = committed()
+    for view in matrix['workloads']:
+        if view['kind'] == 'fixed_view':
+            view['pose_provenance'] = 'needs native confirmation'
+            if 'pose_source' not in view:
+                view['pose'] = None
+    return matrix
 
 
 def find_cell(cells, cell_id):
@@ -112,6 +126,12 @@ class MatrixTestBase(unittest.TestCase):
 
 
 class CommittedMatrixTests(MatrixTestBase):
+    def test_overlay_versions_match_native_settings_contract(self):
+        core = ROOT / 'src/luminumbra_common/core'
+        for header, name, version in (('GraphicsPresets.h', 'kGraphicsPresetRevision', qm.PRESET_REVISION),
+                                      ('SystemConfig.h', 'kSettingsSchemaVersion', qm.SETTINGS_SCHEMA_VERSION)):
+            self.assertIn(f'{name} = {version};', (core / header).read_text(encoding='utf-8'))
+
     def test_committed_traversal_digests_match_fixture_bytes(self):
         matrix = committed()
         qm.validate_matrix(matrix)
@@ -151,6 +171,9 @@ class CommittedMatrixTests(MatrixTestBase):
             with self.subTest(cell=cell['id']):
                 if cell['workload'] in authored:
                     self.assertEqual(cell['pose'], authored[cell['workload']])
+                if cell['pose_provenance'].startswith('native-confirmed:'):
+                    self.assertEqual(qm.readiness(cell, ROOT), ('ready', None))
+                elif cell['workload'] in authored:
                     self.assertEqual(qm.readiness(cell, ROOT),
                                      ('unevaluated', 'pose-native-unconfirmed'))
                     self.assertIn('needs native confirmation', cell['pose_provenance'])
@@ -159,21 +182,16 @@ class CommittedMatrixTests(MatrixTestBase):
                     self.assertEqual(qm.readiness(cell, ROOT),
                                      ('unevaluated', 'pose-unrecorded'))
 
-    def test_surface_flight_ready_and_blocked_traversals(self):
-        cells = qm.cells(committed())
-        for cell in cells:
-            if cell['workload'] == 'surface-flight':
+    def test_all_traversals_ready(self):
+        for cell in qm.cells(committed()):
+            if cell['kind'] == 'traversal':
                 with self.subTest(cell=cell['id']):
                     self.assertEqual(qm.readiness(cell, ROOT), ('ready', None))
-            elif cell['workload'] == 'cave-walk':
-                self.assertEqual(qm.readiness(cell, ROOT),
-                                 ('unevaluated', f'blocked: {CAVE_BLOCKED}'))
-            elif cell['workload'] == 'edited-world-tour':
-                self.assertEqual(qm.readiness(cell, ROOT),
-                                 ('unevaluated', f'blocked: {EDITED_BLOCKED}'))
 
     def test_build_command_refuses_unready_cells(self):
-        cells = qm.cells(committed())
+        cells = qm.cells(pending_matrix())
+        find_cell(cells, 'cave-walk.quality.3840x1600').update(
+            script=None, script_sha256=None, blocked_by=CAVE_BLOCKED)
         with self.assertRaisesRegex(qm.MatrixError, 'pose-unrecorded|not ready'):
             qm.build_command(find_cell(cells, 'forest-settled.quality.3840x1600'),
                              client='client', artifact='a.json', root=ROOT)
@@ -193,7 +211,7 @@ class CommandGoldenTests(MatrixTestBase):
         for provenance in (None, 'unknown', 'native-confirmed:', 'native-confirmed: \t\n',
                            'Native-confirmed: evidence.json', 'native-confirmed: evidence.json'):
             with self.subTest(provenance=provenance):
-                matrix = committed()
+                matrix = pending_matrix()
                 for workload in matrix['workloads']:
                     if workload['id'] in bound_ids:
                         self.assertIsNotNone(workload['pose'])
@@ -205,8 +223,8 @@ class CommandGoldenTests(MatrixTestBase):
                                           root=ROOT, python=sys.executable)
                 confirmed = provenance == 'native-confirmed: evidence.json'
                 self.assertEqual(plan['cell_count'], 36)
-                self.assertEqual(plan['summary'], {'ready': 16, 'unevaluated': 20}
-                                 if confirmed else {'ready': 4, 'unevaluated': 32})
+                self.assertEqual(plan['summary'], {'ready': 24, 'unevaluated': 12}
+                                 if confirmed else {'ready': 12, 'unevaluated': 24})
                 bound = [entry for entry in plan['cells'] if entry['workload'] in bound_ids]
                 self.assertEqual(len(bound), 12)
                 for entry in bound:
@@ -245,7 +263,7 @@ class CommandGoldenTests(MatrixTestBase):
                                            python=sys.executable)
 
     def test_missing_pose_stays_unrecorded_even_with_confirmation(self):
-        matrix = committed()
+        matrix = pending_matrix()
         matrix['workloads'][0]['pose_provenance'] = 'native-confirmed: evidence.json'
         self.assertEqual(qm.readiness(qm.cells(matrix)[0], ROOT),
                          ('unevaluated', 'pose-unrecorded'))
@@ -311,7 +329,7 @@ class CommandGoldenTests(MatrixTestBase):
         self.assertEqual(fixed, [
             '/usr/bin/python3', str(ROOT / 'tools/perf/validate_render_capture.py'),
             '/out/a.json', '--qualified-renderer', RENDERER,
-            '--profile', 'quality', '--width=3840', '--height=1600',
+            '--graphics-preset', 'high', '--profile', 'quality', '--width=3840', '--height=1600',
             '--warmup-frames=400', '--workload-kind', 'fixed_view',
             '--position', '100.5', '-2.25', '30.0', '--yaw=45.0', '--pitch=-10.5',
             '--tod=0.04', '--frames=240', '--require-geometry', '--require-settled',
@@ -323,12 +341,12 @@ class CommandGoldenTests(MatrixTestBase):
         self.assertEqual(traversal, [
             '/usr/bin/python3', str(ROOT / 'tools/perf/validate_render_capture.py'),
             '/out/a.json', '--qualified-renderer', RENDERER,
-            '--profile', 'quality', '--width=3840', '--height=1600',
+            '--graphics-preset', 'high', '--profile', 'quality', '--width=3840', '--height=1600',
             '--warmup-frames=400', '--workload-kind', 'traversal',
             '--traversal', str(ROOT / SURFACE_SCRIPT),
             '--enforce-floor', '--verdict-out', '/out/v.json'])
 
-    def test_every_ready_checker_enforces_floor(self):
+    def test_only_timing_eligible_checkers_enforce_floor(self):
         for cell in qm.cells(with_pose(committed())):
             if qm.readiness(cell, ROOT)[0] != 'ready':
                 continue
@@ -337,7 +355,7 @@ class CommandGoldenTests(MatrixTestBase):
                                              verdict='verdict.json',
                                              qualified_renderer=RENDERER,
                                              root=ROOT, python=sys.executable)
-                self.assertEqual(command.count('--enforce-floor'), 1)
+                self.assertEqual(command.count('--enforce-floor'), int(not qm.scripted_kind(cell)))
 
     def test_every_fixed_view_requires_settled_geometry(self):
         matrix = committed()
@@ -389,8 +407,6 @@ class CheckerArgparseTests(MatrixTestBase):
             return {'verdict': 'PASS'}
 
         with mock.patch.object(capture, 'validate', fake_validate), \
-                mock.patch.object(capture.render_budget, 'evaluate',
-                                  return_value={'floor': {'verdict': 'pass'}}), \
                 mock.patch.object(sys, 'argv', argv[1:]), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(capture.main(), 0)
@@ -415,9 +431,17 @@ class CheckerArgparseTests(MatrixTestBase):
 
 
 class CheckerEvidenceTests(MatrixTestBase):
+    @staticmethod
+    def bind_preset(data, preset='high'):
+        data['settings'].update(graphics_preset=preset, graphics_preset_status='named')
+        data['settings']['effective_render']['graphics'] = dict(
+            base_preset=preset, preset_revision=5, saved_overrides={},
+            session_overrides={'render_scale': data['profile']['render_scale']})
+
     def fixed_capture(self):
         """Synthetic report-frame geometry with a small, valid measured window."""
         data = synthetic_artifact()
+        self.bind_preset(data)
         position = [0.0, 0.0, 0.0]
         data['camera'] = dict(position=position, yaw=0.0, pitch=0.0, fov=90.0)
         data['capture_context'] = dict(time_of_day_at_report=0.04,
@@ -464,6 +488,27 @@ class CheckerEvidenceTests(MatrixTestBase):
                 self.assertEqual(verdict['verdict'], 'FAIL')
                 self.assertIn(reason, verdict['reason'])
 
+    def test_qualification_checker_binds_preset_and_recomputes_frame_distribution(self):
+        cell = qm.cells(with_pose(committed()), 'low')[0]
+        cell.update(pose=dict.fromkeys(POSE, 0.0), width=1280, height=720,
+                    warmup_frames=2, measured_frames=4)
+        argv = qm.checker_command(cell, artifact=self.tmp / 'fixed.json',
+                                  verdict=self.tmp / 'verdict.json',
+                                  qualified_renderer=RENDERER, root=ROOT, python=sys.executable)
+        data = self.fixed_capture()
+        code, result = self.run_checker(data, argv=argv)
+        self.assertEqual(code, 1)
+        self.assertIn('graphics_preset', result['reason'])
+        self.bind_preset(data, 'low')
+        data['settings']['effective_render'].update(window_mode='headless', window_visible=False)
+        code, result = self.run_checker(data, argv=argv)
+        self.assertEqual(code, 0, result)
+        target = result['floor']['target']
+        self.assertEqual((target['limit_ms'], target['p99_met']), (16.67, True))
+        self.assertAlmostEqual(target['p99_ms'], 13.82)
+        data['frame_samples'][-1]['frame_wall_ms'] = 18.0
+        self.assertEqual(self.run_checker(data, argv=argv)[0], 1)
+
     def traversal_capture(self, *, profile='performance', width=3440, height=1440,
                           warmup=400):
         """Synthetic full-length traversal with internally consistent cell metadata."""
@@ -475,10 +520,11 @@ class CheckerEvidenceTests(MatrixTestBase):
         scale = 1.0 if profile == 'quality' else 0.67
         data.update(profile=dict(name=profile, render_scale=scale, width=width, height=height),
                     width=width, height=height, render_scale=scale, warmup_frames=warmup,
-                    frames=count,
+                    frames=count, far_world=far_capture(count, warmup)['far_world'],
                     internal_width=math.floor(contract.float32(width * contract.float32(scale)) + 0.5),
                     internal_height=math.floor(contract.float32(height * contract.float32(scale)) + 0.5))
         rows = data['frame_samples']
+        self.bind_preset(data)
         data['frame_samples'] = [dict(copy.deepcopy(rows[index % len(rows)]),
                                      frame=warmup + index, gpu_frame=warmup + index)
                                  for index in range(count)]
@@ -556,6 +602,53 @@ class CheckerEvidenceTests(MatrixTestBase):
 
 
 class MatrixValidationTests(MatrixTestBase):
+    def test_planner_refuses_missing_commands_and_blank_reasons(self):
+        def build():
+            return planner.build_plan(committed(), client='client', out_dir=self.tmp,
+                                      root=ROOT, python=sys.executable)
+        for builder in ('build_command', 'checker_command'):
+            with mock.patch.object(qm, builder, return_value=None), self.assertRaisesRegex(
+                    qm.MatrixError, 'surface-flight.*recipe'):
+                build()
+        with mock.patch.object(qm, 'readiness', return_value=('unevaluated', '  ')), \
+                self.assertRaisesRegex(qm.MatrixError, 'forest-settled.*reason'):
+            build()
+
+    def test_planner_does_not_advertise_unusable_traversals(self):
+        matrix = committed()
+        surface = next(w for w in matrix['workloads'] if w['id'] == 'surface-flight')
+        v2 = ROOT / 'tools/perf/fixtures/cave.traversal'
+        for script, digest, reason in ((SURFACE_SCRIPT, '0' * 64, 'SHA-256 mismatch'),
+                                       (str(v2), runner.file_sha256(v2), 'requires v4')):
+            with self.subTest(script=script):
+                surface.update(script=script, script_sha256=digest)
+                plan = planner.build_plan(matrix, client='client', out_dir=self.tmp,
+                                          root=ROOT, python=sys.executable,
+                                          only=['surface-flight.quality.3840x1600'])
+                entry = plan['cells'][0]
+                self.assertEqual(entry['state'], 'unevaluated')
+                self.assertIn(reason, entry['reason'])
+                self.assertIsNone(entry['command'])
+                self.assertIsNone(entry['checker_command'])
+
+    def test_blank_blocker_cannot_explain_an_unevaluated_traversal(self):
+        for value in ('', ' \t\n'):
+            with self.subTest(value=value):
+                matrix = committed()
+                cave = next(w for w in matrix['workloads'] if w['id'] == 'cave-walk')
+                cave['blocked_by'] = value
+                self.assert_refused(json.dumps(matrix), 'blocked_by')
+
+    def test_preset_scenarios_require_exact_targets_and_current_revision(self):
+        for change in (lambda s: s.pop('ultra'),
+                       lambda s: s.update(medium=s['high']),
+                       lambda s: s['low'].update(target_fps=120),
+                       lambda s: s['high'].update(target_fps=120.0),
+                       lambda s: s['ultra'].update(preset_revision=3)):
+            matrix = committed()
+            change(matrix['preset_scenarios'])
+            self.assert_refused(json.dumps(matrix), 'preset')
+
     def bound_workload(self, matrix):
         return next(workload for workload in matrix['workloads']
                     if workload['id'] == 'ground-settled')
@@ -604,8 +697,8 @@ class MatrixValidationTests(MatrixTestBase):
                 self.assertEqual(cell['pose_source'], workload['pose_source'])
                 self.assertIsNot(cell['pose_source'], workload['pose_source'])
 
-    def test_null_poses_and_blocked_producers_never_count_as_ready(self):
-        matrix = committed()
+    def test_null_poses_never_count_as_ready(self):
+        matrix = pending_matrix()
         for workload in matrix['workloads']:
             if workload['kind'] == 'fixed_view':
                 workload['pose_provenance'] = 'native-confirmed: synthetic evidence'
@@ -614,24 +707,22 @@ class MatrixValidationTests(MatrixTestBase):
                 self.assertEqual(qm.readiness(cell, ROOT), ('unevaluated', 'pose-unrecorded'))
         plan = planner.build_plan(matrix, client='client', out_dir=self.tmp,
                                   root=ROOT, python=sys.executable)
-        self.assertEqual(plan['summary'], {'ready': 16, 'unevaluated': 20})
+        self.assertEqual(plan['summary'], {'ready': 24, 'unevaluated': 12})
         for cell in plan['cells']:
             if cell['workload'] in ('forest-settled', 'shoreline-settled',
-                                    'mountain-vista-settled', 'cave-walk', 'edited-world-tour'):
+                                    'mountain-vista-settled'):
                 self.assertEqual(cell['state'], 'unevaluated')
                 self.assertIsNone(cell['command'])
                 self.assertIsNone(cell['checker_command'])
-                if cell['workload'] in ('cave-walk', 'edited-world-tour'):
-                    self.assertIn('#132', cell['reason'])
 
     def test_missing_traversal_producer_not_ready(self):
-        matrix = committed()
+        matrix = pending_matrix()
         workload = next(item for item in matrix['workloads'] if item['id'] == 'surface-flight')
         workload['script'] = 'missing.traversal'
         qm.validate_matrix(matrix)
         plan = planner.build_plan(matrix, client='client', out_dir=self.tmp,
                                   root=ROOT, python=sys.executable)
-        self.assertEqual(plan['summary'], {'ready': 0, 'unevaluated': 36})
+        self.assertEqual(plan['summary'], {'ready': 8, 'unevaluated': 28})
         for cell in plan['cells']:
             if cell['workload'] == 'surface-flight':
                 self.assertEqual(cell['reason'], 'traversal-script-missing')
@@ -778,7 +869,7 @@ class MatrixValidationTests(MatrixTestBase):
     def test_blocked_traversal_digest_must_be_null(self):
         matrix = copy.deepcopy(committed())
         entry = next(entry for entry in matrix['workloads'] if entry['id'] == 'cave-walk')
-        entry['script_sha256'] = 'a' * 64
+        entry.update(script=None, blocked_by=CAVE_BLOCKED, script_sha256='a' * 64)
         self.assert_refused(json.dumps(matrix), 'script_sha256 must be null')
 
     def test_null_renderer_refused(self):
@@ -1215,12 +1306,61 @@ class PlannerCliTests(MatrixTestBase):
         self.assertFalse(plan['partial'])
         self.assertEqual(plan['cell_count'], 36)
         self.assertEqual(len(plan['cells']), 36)
-        self.assertEqual(plan['summary'], {'ready': 4, 'unevaluated': 32})
+        count = sum(qm.readiness(c, ROOT)[0] == 'ready' for c in qm.cells(committed()))
+        self.assertEqual(plan['summary'], {'ready': count, 'unevaluated': 36 - count})
         ready = [cell for cell in plan['cells'] if cell['state'] == 'ready']
         self.assertTrue(all(cell['command'] and cell['checker_command'] for cell in ready))
         unevaluated = [cell for cell in plan['cells'] if cell['state'] != 'ready']
         self.assertTrue(all(cell['command'] is None and cell['checker_command'] is None
                             for cell in unevaluated))
+
+    def test_preset_fixture_plans_cover_every_cell_with_recipe_or_specific_blocker(self):
+        matrix = pending_matrix()
+        pending = self.write_text(json.dumps(matrix), 'pending.json')
+        for workload in matrix['workloads']:
+            if workload['kind'] == 'fixed_view':
+                workload.update(pose=workload['pose'] or POSE,
+                                pose_provenance='native-confirmed: synthetic fixture')
+        fixture = self.write_text(json.dumps(matrix))
+        expected_ids = {cell['id'] for cell in qm.cells(committed())}
+        for preset, fps, limit in (('high', 120, 8.33), ('ultra', 120, 8.33), ('low', 60, 16.67)):
+            for complete in (False, True):
+                with self.subTest(preset=preset, complete=complete):
+                    path = fixture if complete else pending
+                    result, output = self.run_planner('--matrix', str(path), '--preset', preset)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    plan = json.loads(output.read_text(encoding='utf-8'))
+                    self.assertEqual(plan['settings_overlay'], {
+                        'settings_schema_version': 2,
+                        'user': {'graphics': {'base_preset': preset, 'preset_revision': 5,
+                                              'overrides': {}}}})
+                    self.assertEqual(len(plan['cells']), 36)
+                    self.assertEqual({c['id'] for c in plan['cells']}, expected_ids)
+                    self.assertEqual(plan['summary'], {'ready': 36, 'unevaluated': 0}
+                                     if complete else {'ready': 12, 'unevaluated': 24})
+                    for cell in plan['cells']:
+                        self.assertEqual((cell['graphics_preset'], cell['preset_revision'],
+                                          cell['target_fps'], cell['target_ms']),
+                                         (preset, 5, fps, limit))
+                        self.assertEqual(cell['resolution_scale'],
+                                         1.0 if cell['profile'] == 'quality' else 0.67)
+                        command, checker = cell['command'], cell['checker_command']
+                        if cell['state'] == 'unevaluated':
+                            self.assertFalse(complete)
+                            self.assertIn(cell['reason'], ('pose-unrecorded', 'pose-native-unconfirmed'))
+                            self.assertIsNone(command)
+                            self.assertIsNone(checker)
+                            continue
+                        self.assertEqual((cell['state'], cell['reason']), ('ready', None))
+                        self.assertEqual(command[command.index('--perf-profile') + 1], cell['profile'])
+                        self.assertEqual(command[command.index('--capture-size') + 1], cell['display'])
+                        scripted = qm.scripted_kind(cell)
+                        self.assertEqual(command[command.index('--render-benchmark-schema') + 1],
+                                         'v4' if scripted else 'v3')
+                        self.assertEqual(checker[checker.index('--graphics-preset') + 1], preset)
+                        self.assertIn('--require-checkpoint' if scripted else '--enforce-floor', checker)
+                        self.assertIn(cell['artifact'], command)
+                        self.assertIn(cell['artifact'], checker)
 
     def test_only_filters_and_marks_partial(self):
         result, path = self.run_planner('--only', 'surface-flight.quality.3840x1600',
@@ -1370,7 +1510,7 @@ class ProcessRunnerTests(MatrixTestBase):
 
         def path_stat(path, *args, **kwargs):
             metadata = original_stat(path, *args, **kwargs)
-            if not isinstance(path, int) and Path(path) == executable:
+            if not isinstance(path, int) and same_path(path, executable):
                 # Path and descriptor stat can report different ctime values
                 # for the same unchanged executable on Windows.
                 values = {name: getattr(metadata, name) for name in (
@@ -1456,7 +1596,7 @@ class ProcessRunnerTests(MatrixTestBase):
         finalize = mock.Mock()
 
         def unlink(path, *args, **kwargs):
-            if path == self.artifact:
+            if same_path(path, self.artifact):
                 raise failure
             return original_unlink(path, *args, **kwargs)
 
@@ -1485,7 +1625,7 @@ class ProcessRunnerTests(MatrixTestBase):
             return identity(path)
 
         def publish(path, payload):
-            if path == self.receipt:
+            if same_path(path, self.receipt):
                 with self.assertRaises(FileExistsError):
                     with runner._output_locks((self.artifact,)):
                         self.fail('output lock released before receipt publication')
@@ -1711,7 +1851,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
         def interleave(path, payload):
             nonlocal interleaved
             original_write(path, payload)
-            if path == self.retained and not interleaved:
+            if same_path(path, self.retained) and not interleaved:
                 interleaved = True
                 # Inject the competing invocation exactly between capture and
                 # receipt publication, without scheduling or clock assumptions.
@@ -1945,7 +2085,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
                          stat.S_IFCHR, stat.S_IFBLK):
                 with self.subTest(output=output.name, kind=kind):
                     def metadata(path, *args, **kwargs):
-                        if path == sidecar:
+                        if same_path(path, sidecar):
                             return types.SimpleNamespace(st_mode=kind, st_nlink=1)
                         return lstat(path, *args, **kwargs)
 
@@ -2201,7 +2341,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
                 def resolve_alias(path, **kwargs):
                     # A short-name mapping exists only while its leaf exists;
                     # unlink/recreate would turn it into a different destination.
-                    if Path(path) == alias and alias.exists():
+                    if same_path(path, alias) and alias.exists():
                         return destination
                     return resolve(path, **kwargs)
 
@@ -2343,7 +2483,7 @@ Path(sys.argv[1]).write_text("{}", encoding="utf-8")
                 owners = []
 
                 def open_after_contender(path, flags, mode=0o777):
-                    if Path(path) == sidecar and flags & os.O_EXCL:
+                    if same_path(path, sidecar) and flags & os.O_EXCL:
                         owner = cleanup.enter_context(os.fdopen(native_open(path, flags, mode),
                                                                  'r+b'))
                         owners.append(owner)

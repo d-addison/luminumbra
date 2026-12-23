@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra kit variation sets",
+  "description": "The loaders also check kit, part and set joins, unique IDs, finite numbers, ordered ranges and a finite positive sum of weights.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kit_id", "sets", "bindings"],
+  "properties": {
+    "schema": {"const": "luminumbra.variation_set.v1"},
+    "kit_id": {"$ref": "#/$defs/id"},
+    "sets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/set"}
+    },
+    "bindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cover": {"$ref": "#/$defs/references"},
+        "canopy": {"$ref": "#/$defs/references"},
+        "vignette_slots": {"$ref": "#/$defs/references"},
+        "loot": {"$ref": "#/$defs/references"},
+        "soundscape": {"$ref": "#/$defs/references"}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "references": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/id"}
+    },
+    "unit": {"type": "number", "minimum": 0, "maximum": 1},
+    "color": {
+      "type": "array", "minItems": 3, "maxItems": 3,
+      "items": {"$ref": "#/$defs/unit"}
+    },
+    "member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["part", "weight"],
+      "properties": {
+        "part": {"$ref": "#/$defs/id"},
+        "weight": {"type": "number", "minimum": 0}
+      }
+    },
+    "set": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "pool", "tint_ramp", "wear_range", "scale_range", "season_ramp"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "pool": {
+          "type": "array", "minItems": 1,
+          "items": {"$ref": "#/$defs/member"},
+          "contains": {"properties": {"weight": {"exclusiveMinimum": 0}}}
+        },
+        "tint_ramp": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"$ref": "#/$defs/color"}
+        },
+        "wear_range": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"$ref": "#/$defs/unit"}
+        },
+        "scale_range": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "number", "minimum": 0.01, "maximum": 10}
+        },
+        "season_ramp": {
+          "type": "array", "minItems": 4, "maxItems": 4,
+          "items": {"$ref": "#/$defs/unit"}
+        }
+      }
+    }
+  }
+}

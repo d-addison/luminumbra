@@ -1,16 +1,22 @@
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <nlohmann/json.hpp>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -36,51 +42,48 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "KitGlassImport.h"
+#include "kit/KitFinish.h"
+#include "kit/KitLibrary.h"
+#include "kit/KitLod.h"
+#include "kit/KitMeshCodec.h"
+#include "kit/KitTextures.h"
+#include "kit/MorphImport.h"
+#include "luminumbra_client/rendering/TreeLod.h"
+#include "luminumbra_common/animation/BodyPalette.h"
+#include "luminumbra_common/animation/BodyRootPath.h"
+#include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
+#include "luminumbra_common/authoring/WearBake.h"
 
-bool process_morph_gltf_checked(const std::string& input_path, const std::string& output_path);
-
-struct Vertex {
-    float pos[3];
-    float norm[3];
-    float uv[2];
-};
-
-struct LMeshHeader {
-    uint32_t magic;
-    uint32_t vertexCount;
-    uint32_t indexCount;
-    float boundingSphere[4];
-};
+using Vertex = Luminumbra::Kit::LodVertex;
 
 namespace {
 
+namespace anim = luminumbra::animation;
 using luminumbra::animation::AnimTargetType;
 using luminumbra::animation::HashJointName;
 using luminumbra::animation::kMaxJointsPerSkeleton;
 using luminumbra::animation::Lms2Header;
 using luminumbra::animation::Lms2Joint;
 using luminumbra::animation::SkinnedVertexData;
+using Luminumbra::Authoring::LMeshAlphaMode;
+using Luminumbra::Authoring::LMeshHeader;
+using Luminumbra::Authoring::LMeshMaps;
+using Luminumbra::Authoring::LMeshMaterial;
+namespace GlassImport = Luminumbra::KitGlassImport;
 
-// Deterministic largest-remainder quantization of float weights to u8 so the
-// four quantized weights sum to exactly 255. Ties broken by lower lane index.
-void QuantizeWeights(const float weights[4], uint8_t out[4]) {
-    float total = weights[0] + weights[1] + weights[2] + weights[3];
-    if (total <= 0.0f) {
-        out[0] = 255;
-        out[1] = 0;
-        out[2] = 0;
-        out[3] = 0;
-        return;
-    }
-
+// Use a common denominator for all four remainders. Subtracting independently
+// rounded fractions would break ties (for example, weights 1, 1, 3, 4).
+void QuantizeWeights(const double weights[4], double total, uint8_t out[4]) {
     int quantized[4];
-    float remainders[4];
+    double remainders[4];
     int sum = 0;
     for (int i = 0; i < 4; ++i) {
-        const float scaled = (weights[i] / total) * 255.0f;
-        quantized[i] = static_cast<int>(scaled);
-        remainders[i] = scaled - static_cast<float>(quantized[i]);
+        const double numerator = weights[i] * 255;
+        quantized[i] = static_cast<int>(numerator / total);
+        remainders[i] = numerator - quantized[i] * total;
         sum += quantized[i];
     }
 
@@ -130,16 +133,46 @@ bool ImportError(const char* rule, const std::string& message) {
     return false;
 }
 
+// cgltf_validate reads index data. Check storage before it forms pointers or
+// computes an end offset from the supplied count and stride.
+bool ValidateMeshStorage(const cgltf_data& data) {
+    for (size_t i = 0; i < data.buffers_count; ++i) {
+        if (!data.buffers[i].data)
+            return ImportError("mesh.buffer", "Missing data for buffer " + std::to_string(i));
+    }
+    for (size_t i = 0; i < data.buffer_views_count; ++i) {
+        const auto& view = data.buffer_views[i];
+        if (!view.buffer || view.offset > view.buffer->size ||
+            view.size > view.buffer->size - view.offset)
+            return ImportError("mesh.buffer",
+                               "Buffer view " + std::to_string(i) + " exceeds its buffer.");
+    }
+    for (size_t i = 0; i < data.accessors_count; ++i) {
+        const auto& a = data.accessors[i];
+        const auto* view = a.buffer_view;
+        if (!view)
+            continue; // Required mesh attributes must also have explicit storage below.
+        const size_t component = cgltf_component_size(a.component_type);
+        const size_t width = cgltf_calc_size(a.type, a.component_type);
+        if (!component || !width || !a.count || a.stride < width || a.stride > 252 ||
+            view->stride % 4 || view->offset % component || a.offset % component ||
+            a.offset > view->size || width > view->size - a.offset ||
+            a.count - 1 > (view->size - a.offset - width) / a.stride)
+            return ImportError("mesh.accessor",
+                               "Accessor " + std::to_string(i) +
+                                   " has invalid buffer view bounds, alignment or stride.");
+    }
+    return true;
+}
+
 bool FiniteAffine(const ImportMatrix& matrix) {
     return std::all_of(matrix.begin(), matrix.end(), [](float v) { return std::isfinite(v); }) &&
            matrix[3] == 0 && matrix[7] == 0 && matrix[11] == 0 && matrix[15] == 1;
 }
 
+bool ValidateStaticLocal(const ImportMatrix& local, size_t index);
+
 bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>& instances) {
-    for (size_t i = 0; i < data->extensions_required_count; ++i) {
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
-            return ImportError("extension.unsupported", data->extensions_required[i]);
-    }
     if (data->animations_count != 0)
         return ImportError("static.animation",
                            "Bake a selected static pose before mesh conversion.");
@@ -198,9 +231,8 @@ bool CollectStaticInstances(const cgltf_data* data, std::vector<StaticInstance>&
         }
         ImportMatrix local;
         cgltf_node_transform_local(node, local.data());
-        if (!FiniteAffine(local))
-            return ImportError("scene.transform",
-                               "Expected finite affine transform on node " + std::to_string(index));
+        if (!ValidateStaticLocal(local, index))
+            return false;
         ImportMatrix world{};
         for (size_t col = 0; col < 4; ++col) {
             for (size_t row = 0; row < 4; ++row) {
@@ -286,11 +318,129 @@ public:
     }
 };
 
+bool ValidateStaticLocal(const ImportMatrix& local, size_t index) {
+    if (!FiniteAffine(local))
+        return ImportError("scene.transform",
+                           "Expected finite affine transform on node " + std::to_string(index));
+    // Rounding during composition can give a singular ancestor a nonzero
+    // world determinant, e.g. a zero scale between two rotations.
+    if (StaticTransform(local).IsSingular())
+        return ImportError("scene.singular_transform",
+                           "Remove singular transform on node " + std::to_string(index));
+    return true;
+}
+
+// Ordinary geometry still uses LMSH. For a kit part keep the authored factors
+// separate so a scalar above one never gets clamped into core glTF RGB.
+bool StaticMaterialFor(const cgltf_material* source, LMeshMaterial& result, bool kit) {
+    if (!source)
+        return true;
+    if (source->has_emissive_strength && !kit)
+        return ImportError("material.extension", "Use luminumbra_emission for kit intensity.");
+    if (source->alpha_mode == cgltf_alpha_mode_blend)
+        result.alpha_mode = LMeshAlphaMode::Blend;
+    else if (source->alpha_mode == cgltf_alpha_mode_mask)
+        result.alpha_mode = LMeshAlphaMode::Mask;
+
+    std::copy_n(source->emissive_factor, 3, result.emissive.begin());
+    const bool emits =
+        result.emissive != std::array<float, 3>{} || source->emissive_texture.texture;
+    result.emission_intensity = emits ? 1.f : 0.f;
+    if (source->has_emissive_strength) {
+        const float intensity = source->emissive_strength.emissive_strength;
+        if (!(intensity >= 0.f && intensity <= 8.f) || (intensity > 0.f && !emits))
+            return ImportError("material.emissive_strength",
+                               "Expected emissiveStrength in [0,8] and an emission source.");
+        result.emission_intensity = intensity;
+        if (intensity > 0.f && result.emissive == std::array<float, 3>{})
+            result.emissive.fill(1.f);
+    }
+    if (source->extras.data) {
+        const char* p = source->extras.data;
+        while (*p && std::isspace(static_cast<unsigned char>(*p)))
+            ++p;
+        if (*p == '{') {
+            const auto extras = nlohmann::json::parse(p, nullptr, false);
+            if (extras.is_discarded() || !extras.is_object())
+                return ImportError("material.extras", "Invalid material extras.");
+            if (extras.contains("luminumbra_emission")) {
+                const auto& emission = extras.at("luminumbra_emission");
+                if (!emission.is_object() || emission.size() != 1 ||
+                    !emission.contains("intensity") || !emission.at("intensity").is_number())
+                    return ImportError("material.emission", "Expected a single numeric intensity.");
+                const double intensity = emission.at("intensity").get<double>();
+                if (!(intensity >= 0 && intensity <= 8) || (intensity > 0 && !emits))
+                    return ImportError("material.emission",
+                                       "Expected intensity in [0,8] and an emission source.");
+                result.emission_intensity = static_cast<float>(intensity);
+                if (intensity > 0 && result.emissive == std::array<float, 3>{})
+                    result.emissive.fill(1.f); // Texture-only kit emission.
+            }
+        }
+    }
+    if (emits || result.alpha_mode != LMeshAlphaMode::Opaque) {
+        result.alpha_cutoff = source->alpha_cutoff;
+        if (source->has_pbr_metallic_roughness)
+            std::copy_n(
+                source->pbr_metallic_roughness.base_color_factor, 4, result.base_color.begin());
+    }
+    return result.valid() ||
+           ImportError("material.factor", "Expected finite material factors in [0,1].");
+}
+
+struct KitWind {
+    bool authored = false;
+    bool response = false;
+};
+
+bool IsWindTuple(const cgltf_accessor& accessor) {
+    return accessor.type == cgltf_type_vec4 &&
+           accessor.component_type == cgltf_component_type_r_8u && accessor.normalized &&
+           !accessor.is_sparse && accessor.buffer_view;
+}
+
+bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
+    bool missing = false;
+    for (size_t i = 0; i < data.meshes_count; ++i) {
+        const auto& mesh = data.meshes[i];
+        for (size_t j = 0; j < mesh.primitives_count; ++j) {
+            const auto& primitive = mesh.primitives[j];
+            const auto* position =
+                cgltf_find_accessor(&primitive, cgltf_attribute_type_position, 0);
+            bool present = false;
+            for (size_t k = 0; k < primitive.attributes_count; ++k) {
+                const auto& attr = primitive.attributes[k];
+                const std::string_view name(attr.name);
+                if (name == "COLOR_0" && IsWindTuple(*attr.data))
+                    wind.response = true;
+                if (!name.starts_with('_'))
+                    continue;
+                if (name != "_WIND")
+                    return ImportError("attribute.custom",
+                                       "Unknown kit attribute " + std::string(name));
+                if (present || !position || !IsWindTuple(*attr.data) ||
+                    attr.data->count != position->count)
+                    return ImportError("attribute.wind",
+                                       "Supply one normalized UBYTE VEC4 per vertex.");
+                present = true;
+            }
+            missing |= !present;
+            wind.authored |= present;
+        }
+    }
+    if (wind.authored && (missing || data.skins_count))
+        return ImportError("attribute.wind", "Supply _WIND on every primitive of a static part.");
+    return true;
+}
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
                            std::vector<Vertex>& vertices,
-                           std::vector<uint32_t>& indices) {
+                           std::vector<uint32_t>& indices,
+                           int glassUv = -1,
+                           KitWind wind = {},
+                           bool emissionOnly = false) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -307,14 +457,25 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("scene.singular_transform", "Remove zero-scale or singular transforms.");
     const cgltf_texture_view* color = nullptr;
     int wantedUv = 0;
-    if (primitive.material && primitive.material->has_pbr_metallic_roughness) {
+    if (primitive.material && primitive.material->has_pbr_metallic_roughness)
         color = &primitive.material->pbr_metallic_roughness.base_color_texture;
+    if (primitive.material && emissionOnly)
+        color = &primitive.material->emissive_texture;
+    if (color) {
         wantedUv = color->has_transform && color->transform.has_texcoord ? color->transform.texcoord
                                                                          : color->texcoord;
     }
+    if (glassUv >= 0)
+        wantedUv = glassUv;
+    const cgltf_accessor* weights = nullptr;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
+        if (wind.authored && std::string_view(attr.name) == "_WIND")
+            weights = attr.data;
+        if (!wind.authored && wind.response && std::string_view(attr.name) == "COLOR_0" &&
+            IsWindTuple(*attr.data))
+            weights = attr.data;
         if (attr.type == cgltf_attribute_type_position)
             position = attr.data;
         if (attr.type == cgltf_attribute_type_normal)
@@ -329,9 +490,11 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     if (position->is_sparse || normal->is_sparse || uv->is_sparse || index->is_sparse)
         return fail("mesh.sparse_accessor",
                     "Expand sparse attributes and indices before conversion.");
+    if (!position->buffer_view || !normal->buffer_view || !uv->buffer_view || !index->buffer_view)
+        return fail("mesh.accessor", "Supply buffer views for all mesh attributes and indices.");
     if (position->type != cgltf_type_vec3 || normal->type != cgltf_type_vec3 ||
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
-        uv->count != position->count)
+        uv->count != position->count || (weights && weights->count != position->count))
         return fail("mesh.attributes", "Attribute types and vertex counts must agree.");
     if (index->count == 0 || index->count % 3 != 0)
         return fail("mesh.indices", "Triangle index count must be a nonzero multiple of three.");
@@ -341,6 +504,13 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("mesh.limit", "Geometry exceeds the 32-bit mesh format.");
     for (size_t i = 0; i < position->count; ++i) {
         Vertex vertex{};
+        if (weights) {
+            const auto* bytes = cgltf_buffer_view_data(weights->buffer_view) + weights->offset +
+                                i * weights->stride;
+            // Rigid props use response R alone. Never interpret wetting, detail
+            // or transmission as branch motion or phase.
+            std::copy_n(bytes, wind.authored ? 4 : 1, vertex.wind.begin());
+        }
         if (!cgltf_accessor_read_float(position, i, vertex.pos, 3) ||
             !cgltf_accessor_read_float(normal, i, vertex.norm, 3) ||
             !cgltf_accessor_read_float(uv, i, vertex.uv, 2))
@@ -374,6 +544,205 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     return true;
 }
 
+// cgltf decodes an absent view as zeroes and permits overlapping strides.
+// Require real, aligned storage before allocating tracks or reading skin data.
+bool DenseSkinAccessor(const cgltf_accessor* accessor, bool vertex = false) {
+    if (!accessor || accessor->is_sparse || !accessor->buffer_view || !accessor->count)
+        return false;
+    const auto& view = *accessor->buffer_view;
+    const size_t width = cgltf_calc_size(accessor->type, accessor->component_type);
+    const size_t alignment = cgltf_component_size(accessor->component_type);
+    if (!view.buffer || !view.buffer->data || view.offset > view.buffer->size ||
+        view.size > view.buffer->size - view.offset || accessor->offset > view.size ||
+        width > view.size - accessor->offset || !alignment || !width ||
+        accessor->offset % alignment || view.offset % alignment || accessor->stride < width ||
+        (vertex ? accessor->stride % 4 != 0 || accessor->stride > 252 : view.stride != 0))
+        return false;
+    return accessor->count - 1 <= (view.size - accessor->offset - width) / accessor->stride;
+}
+
+struct SkinMorphImport {
+    const cgltf_node* node = nullptr;
+    std::vector<anim::SkinMorphTarget> targets;
+};
+
+// Read JSON metadata without cgltf's numeric coercions (e.g. boolean weights).
+bool ReadMorphMetadata(const cgltf_data& data,
+                       const nlohmann::json& source,
+                       SkinMorphImport& morph) {
+    const auto& mesh = *morph.node->mesh;
+    const size_t count = mesh.primitives[0].targets_count;
+    if (!count || count > anim::kMaxSkinMorphs) {
+        return ImportError("morph.target_count", "Supply one to four named morph targets.");
+    }
+    morph.targets.resize(count);
+    try {
+        const auto& geometry = source.at("meshes").at(static_cast<size_t>(&mesh - data.meshes));
+        const auto& names = geometry.at("extras").at("targetNames");
+        if (!names.is_array() || names.size() != count) {
+            return ImportError("morph.name", "Supply a name for every target.");
+        }
+        for (const auto& target : geometry.at("primitives").at(0).at("targets")) {
+            for (const auto& index : target) {
+                if (!index.is_number_unsigned()) {
+                    return ImportError("morph.delta", "Deltas must reference accessor indices.");
+                }
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& name = names.at(i).get_ref<const std::string&>();
+            if (!anim::ValidMorphName(name)) {
+                return ImportError("morph.name", "Use 1..63 printable ASCII bytes per name.");
+            }
+            std::copy(name.begin(), name.end(), morph.targets[i].name.begin());
+        }
+        const auto& node = source.at("nodes").at(static_cast<size_t>(morph.node - data.nodes));
+        if (!node.at("mesh").is_number_unsigned() || !node.at("skin").is_number_unsigned() ||
+            !source.at("skins").at(0).at("inverseBindMatrices").is_number_unsigned()) {
+            return ImportError("morph.instance", "Supply integer mesh, skin and bind indices.");
+        }
+        if (source.contains("animations")) {
+            for (const auto& animation : source.at("animations")) {
+                for (const auto& channel : animation.at("channels")) {
+                    const auto& target = channel.at("target");
+                    if (target.at("path") != "weights") {
+                        continue;
+                    }
+                    const auto& index = channel.at("sampler");
+                    if (!index.is_number_unsigned() || !target.at("node").is_number_unsigned()) {
+                        return ImportError("morph.channel",
+                                           "Supply integer node and sampler indices.");
+                    }
+                    const auto& sampler = animation.at("samplers").at(index.get<size_t>());
+                    const auto mode = sampler.value("interpolation", "LINEAR");
+                    if ((mode != "LINEAR" && mode != "STEP") ||
+                        !sampler.at("input").is_number_unsigned() ||
+                        !sampler.at("output").is_number_unsigned()) {
+                        return ImportError("morph.sampler",
+                                           "Use STEP or LINEAR with integer accessor indices.");
+                    }
+                }
+            }
+        }
+        for (const auto* owner : {&geometry, &node}) {
+            if (!owner->contains("weights")) {
+                continue;
+            }
+            const auto& weights = owner->at("weights");
+            if (!weights.is_array() || weights.size() != count) {
+                return ImportError("morph.weights", "Supply one weight per target.");
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const auto& weight = weights.at(i);
+                if (!weight.is_number() || weight < 0 || weight > 1) {
+                    return ImportError("morph.weights", "Supply numeric weights in [0,1].");
+                }
+                morph.targets[i].weight = weight.get<float>();
+            }
+        }
+    } catch (const nlohmann::json::exception&) {
+        return ImportError("morph.metadata", "Invalid target or animation metadata.");
+    }
+    return anim::ValidMorphTargets(morph.targets) ||
+           ImportError("morph.name", "Supply distinct target names.");
+}
+
+bool ReadMorphDeltas(const cgltf_primitive& primitive, bool budgeted, anim::SkinLod& lod) {
+    const auto* base = cgltf_find_accessor(&primitive, cgltf_attribute_type_position, 0);
+    if (!base || base->count > anim::kMorphMaxVertices || !primitive.indices ||
+        primitive.indices->count > anim::kMorphMaxIndices ||
+        (budgeted &&
+         (base->count > primitive.indices->count || primitive.indices->count > 150000))) {
+        return ImportError("morph.geometry", "Invalid or oversized indexed geometry.");
+    }
+    for (size_t i = 0; i < primitive.attributes_count; ++i) {
+        const auto& attribute = primitive.attributes[i];
+        const std::string_view name(attribute.name);
+        if (name == "JOINTS_0" || name == "WEIGHTS_0") {
+            continue;
+        }
+        if ((name != "POSITION" && name != "NORMAL" && name != "TEXCOORD_0") ||
+            attribute.data->component_type != cgltf_component_type_r_32f ||
+            attribute.data->normalized) {
+            return ImportError("morph.base_attribute", "Use float positions, normals and UVs.");
+        }
+    }
+    lod.morphDeltas.resize(base->count * primitive.targets_count);
+    for (size_t t = 0; t < primitive.targets_count; ++t) {
+        const auto& target = primitive.targets[t];
+        if (target.attributes_count == 0 || target.attributes_count > 2) {
+            return ImportError("morph.delta", "Supply POSITION and/or NORMAL deltas.");
+        }
+        for (size_t a = 0; a < target.attributes_count; ++a) {
+            const auto& attr = target.attributes[a];
+            const std::string_view name(attr.name);
+            const auto* stream = attr.data;
+            if ((name != "POSITION" && name != "NORMAL") ||
+                (a && name == target.attributes[0].name) || !DenseSkinAccessor(stream, true) ||
+                stream->normalized || stream->component_type != cgltf_component_type_r_32f ||
+                stream->type != cgltf_type_vec3 || stream->count != base->count) {
+                return ImportError("morph.delta", "Use dense float VEC3 deltas matching POSITION.");
+            }
+            for (size_t v = 0; v < base->count; ++v) {
+                auto& delta = lod.morphDeltas[t * base->count + v];
+                auto& values = name == "POSITION" ? delta.position : delta.normal;
+                if (!cgltf_accessor_read_float(stream, v, values.data(), 3) ||
+                    !anim::ValidMorphDelta(delta)) {
+                    return ImportError("morph.delta", "Supply finite deltas.");
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Each authored level owns its delta streams. The animation channel belongs to LOD0
+// and drives the same named targets and effective defaults at every distance.
+bool ReadMorphLevels(const cgltf_data& data,
+                     const std::vector<const cgltf_node*>& selected,
+                     const std::vector<size_t>& levels,
+                     std::vector<anim::SkinLod>& chain,
+                     SkinMorphImport& morph) {
+    const auto source =
+        nlohmann::json::parse(data.json, data.json + data.json_size, nullptr, false);
+    if (source.is_discarded()) {
+        return ImportError("morph.metadata", "Invalid GLB metadata.");
+    }
+    chain.resize(data.meshes_count);
+    for (size_t i = 0; i < data.nodes_count; ++i) {
+        const auto* node = &data.nodes[i];
+        if (!node->mesh && !node->skin && !node->weights) {
+            continue;
+        }
+        if (!node->mesh || !node->skin || node->mesh->primitives_count != 1 ||
+            std::ranges::find(selected, node) == selected.end()) {
+            return ImportError("morph.instance",
+                               "Supply one selected skinned primitive per level.");
+        }
+        const auto level = levels[static_cast<size_t>(node->mesh - data.meshes)];
+        if (level >= chain.size() || !chain[level].morphDeltas.empty()) {
+            return ImportError("morph.instance", "Supply one instance per level starting at LOD0.");
+        }
+        SkinMorphImport current;
+        current.node = node;
+        if (!ReadMorphMetadata(data, source, current)) {
+            return false;
+        }
+        if (!morph.targets.empty() && current.targets != morph.targets) {
+            return ImportError("morph.binding",
+                               "Match target names, order and defaults across levels.");
+        }
+        if (level == 0) {
+            morph.node = node;
+        }
+        morph.targets = std::move(current.targets);
+        if (!ReadMorphDeltas(node->mesh->primitives[0], chain.size() > 1, chain[level])) {
+            return false;
+        }
+    }
+    return morph.node || ImportError("morph.instance", "Supply a skinned LOD0 mesh.");
+}
+
 struct PreparedClip {
     std::string path;
     luminumbra::animation::AnimClipAsset asset;
@@ -382,12 +751,16 @@ struct PreparedClip {
 bool PrepareAnimationClips(const cgltf_data* data,
                            const std::string& outputPath,
                            const std::vector<Lms2Joint>& joints,
-                           std::vector<PreparedClip>& clips) {
+                           std::vector<PreparedClip>& clips,
+                           const SkinMorphImport& morph) {
     using luminumbra::animation::AnimInterpolation;
     using luminumbra::animation::AnimTrack;
     std::unordered_set<std::string> paths;
     for (size_t a = 0; a < data->animations_count; ++a) {
         const auto& source = data->animations[a];
+        if (morph.node && !source.channels_count) {
+            return ImportError("animation.empty", "Supply at least one animation channel.");
+        }
         PreparedClip clip;
         const std::string name =
             source.name && source.name[0] ? source.name : "anim" + std::to_string(a);
@@ -395,69 +768,97 @@ bool PrepareAnimationClips(const cgltf_data* data,
             !std::all_of(name.begin(), name.end(), [](unsigned char c) {
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                        c == '_' || c == '-' || c == '.' || c == ' ';
-            }))
+            })) {
             return ImportError(
                 "animation.name",
                 "Use portable ASCII clip names without path separators or trailing dots/spaces.");
+        }
         auto folded = name;
-        for (char& c : folded)
-            if (c >= 'A' && c <= 'Z')
+        for (char& c : folded) {
+            if (c >= 'A' && c <= 'Z') {
                 c += 'a' - 'A';
-        if (!paths.insert(folded).second)
+            }
+        }
+        if (!paths.insert(folded).second) {
             return ImportError("animation.name",
                                "Clip names must be distinct on case-insensitive filesystems.");
+        }
         clip.path = OutputStem(outputPath) + "." + name + ".lanim";
         std::unordered_set<uint64_t> targets;
         for (size_t c = 0; c < source.channels_count; ++c) {
             const auto& channel = source.channels[c];
-            if (!channel.target_node)
+            if (!channel.target_node) {
+                if (morph.node) {
+                    return ImportError("animation.target", "Supply an animation target node.");
+                }
                 continue; // Optional target node, per glTF.
-            if (!channel.sampler)
+            }
+            if (!channel.sampler) {
                 return ImportError("animation.sampler",
                                    "Supply a sampler for every animation channel.");
+            }
             AnimTrack track;
             auto& header = track.header;
-            header.jointNameHash = HashJointName(JointName(
-                channel.target_node, static_cast<size_t>(channel.target_node - data->nodes)));
-            // Resolve by node identity as well as the name hash: an unrelated
-            // same-named node must not acquire authority over this skeleton.
-            bool targetFound = false;
-            for (const auto& joint : joints) {
-                if (joint.nameHash != header.jointNameHash)
-                    continue;
-                for (size_t n = 0; n < data->nodes_count; ++n) {
-                    const auto* node = &data->nodes[n];
-                    if (node != channel.target_node &&
-                        HashJointName(JointName(node, n)) == header.jointNameHash)
-                        return ImportError(
-                            "animation.target",
-                            "Animation target names must resolve to one source node.");
-                }
-                targetFound = true;
-            }
-            if (!targetFound)
-                return ImportError("animation.target",
-                                   "Export clips targeting this skin's joints and ancestors only.");
-            switch (channel.target_path) {
-                case cgltf_animation_path_type_translation:
-                    header.targetType = static_cast<uint32_t>(AnimTargetType::Translation);
-                    header.componentCount = 3;
-                    break;
-                case cgltf_animation_path_type_rotation:
-                    header.targetType = static_cast<uint32_t>(AnimTargetType::Rotation);
-                    header.componentCount = 4;
-                    break;
-                case cgltf_animation_path_type_scale:
-                    header.targetType = static_cast<uint32_t>(AnimTargetType::Scale);
-                    header.componentCount = 3;
-                    break;
-                default:
+            const bool weights = channel.target_path == cgltf_animation_path_type_weights;
+            if (weights) {
+                if (channel.target_node != morph.node) {
                     return ImportError("animation.target",
-                                       "Morph weights need the separate morph asset profile.");
+                                       "Weights must target the skinned morph mesh.");
+                }
+                const auto binding = anim::BindMorphTargets(morph.targets);
+                header.jointNameHash = binding.signature;
+                header.targetType = static_cast<uint32_t>(AnimTargetType::Weights);
+                header.componentCount = binding.count;
+                clip.asset.header.version = anim::kLanimMorphVersion;
+            } else {
+                header.jointNameHash = HashJointName(JointName(
+                    channel.target_node, static_cast<size_t>(channel.target_node - data->nodes)));
+                // Resolve by node identity as well as the name hash: an unrelated
+                // same-named node must not acquire authority over this skeleton.
+                bool targetFound = false;
+                for (const auto& joint : joints) {
+                    if (joint.nameHash != header.jointNameHash) {
+                        continue;
+                    }
+                    for (size_t n = 0; n < data->nodes_count; ++n) {
+                        const auto* node = &data->nodes[n];
+                        if (node != channel.target_node &&
+                            HashJointName(JointName(node, n)) == header.jointNameHash) {
+                            return ImportError(
+                                "animation.target",
+                                "Animation target names must resolve to one source node.");
+                        }
+                    }
+                    targetFound = true;
+                }
+                if (!targetFound) {
+                    return ImportError(
+                        "animation.target",
+                        "Export clips targeting this skin's joints and ancestors only.");
+                }
+                switch (channel.target_path) {
+                    case cgltf_animation_path_type_translation:
+                        header.targetType = static_cast<uint32_t>(AnimTargetType::Translation);
+                        header.componentCount = 3;
+                        break;
+                    case cgltf_animation_path_type_rotation:
+                        header.targetType = static_cast<uint32_t>(AnimTargetType::Rotation);
+                        header.componentCount = 4;
+                        break;
+                    case cgltf_animation_path_type_scale:
+                        header.targetType = static_cast<uint32_t>(AnimTargetType::Scale);
+                        header.componentCount = 3;
+                        break;
+                    default:
+                        return ImportError("animation.target",
+                                           "Unsupported animation target path.");
+                }
             }
-            if (!targets.insert((uint64_t(header.jointNameHash) << 32) | header.targetType).second)
+            if (!targets.insert((uint64_t(header.jointNameHash) << 32) | header.targetType)
+                     .second) {
                 return ImportError("animation.duplicate_track",
                                    "Use one channel per joint property in a clip.");
+            }
             switch (channel.sampler->interpolation) {
                 case cgltf_interpolation_type_linear:
                     track.interpolation = AnimInterpolation::Linear;
@@ -472,43 +873,77 @@ bool PrepareAnimationClips(const cgltf_data* data,
                     return ImportError("animation.interpolation",
                                        "Use LINEAR, STEP or CUBICSPLINE interpolation.");
             }
+            if (weights && track.interpolation == AnimInterpolation::CubicSpline) {
+                return ImportError("morph.sampler", "Use STEP or LINEAR for weights.");
+            }
             const auto* input = channel.sampler->input;
             const auto* output = channel.sampler->output;
             const size_t factor = track.interpolation == AnimInterpolation::CubicSpline ? 3 : 1;
-            if (!input || !output || input->is_sparse || output->is_sparse || input->count == 0 ||
+            const auto shape = weights                      ? cgltf_type_scalar
+                               : header.componentCount == 4 ? cgltf_type_vec4
+                                                            : cgltf_type_vec3;
+            const size_t lanes = weights ? 1 : header.componentCount;
+            if (!DenseSkinAccessor(input) || !DenseSkinAccessor(output) ||
                 input->count > UINT32_MAX || input->type != cgltf_type_scalar ||
                 input->component_type != cgltf_component_type_r_32f || input->normalized ||
-                output->type != (header.componentCount == 4 ? cgltf_type_vec4 : cgltf_type_vec3) ||
-                output->component_type != cgltf_component_type_r_32f || output->normalized ||
-                output->count != input->count * factor)
+                output->type != shape || output->component_type != cgltf_component_type_r_32f ||
+                output->normalized ||
+                output->count != input->count * factor * (weights ? header.componentCount : 1u)) {
                 return ImportError("animation.accessor",
                                    "Supply dense float keys with matching time/value counts.");
+            }
             header.keyCount = static_cast<uint32_t>(input->count);
             track.times.resize(input->count);
-            track.values.resize(output->count * header.componentCount);
+            track.values.resize(output->count * lanes);
             for (size_t k = 0; k < input->count; ++k) {
-                if (!cgltf_accessor_read_float(input, k, &track.times[k], 1))
+                if (!cgltf_accessor_read_float(input, k, &track.times[k], 1)) {
                     return ImportError("animation.accessor", "Cannot read animation times.");
+                }
                 clip.asset.header.duration = std::max(clip.asset.header.duration, track.times[k]);
             }
-            for (size_t k = 0; k < output->count; ++k)
-                if (!cgltf_accessor_read_float(
-                        output, k, &track.values[k * header.componentCount], header.componentCount))
+            for (size_t k = 0; k < output->count; ++k) {
+                if (!cgltf_accessor_read_float(output, k, &track.values[k * lanes], lanes)) {
                     return ImportError("animation.accessor", "Cannot read animation values.");
-            if (!luminumbra::animation::ValidateAnimTrack(track, clip.asset.header.duration))
+                }
+            }
+            if (!anim::ValidateAnimTrack(track, clip.asset.header.duration)) {
+                if (weights) {
+                    return ImportError("morph.weights",
+                                       "Use weights in [0,1] and increasing times.");
+                }
                 return ImportError("animation.keys",
                                    "Use finite values, unit rotations and strictly increasing "
                                    "nonnegative key times.");
+            }
             clip.asset.tracks.push_back(std::move(track));
         }
-        if (clip.asset.tracks.empty())
+        if (clip.asset.tracks.empty()) {
             continue;
-        if (clip.asset.tracks.size() > UINT32_MAX)
+        }
+        if (clip.asset.tracks.size() > UINT32_MAX) {
             return ImportError("animation.limit", "Too many animation tracks.");
+        }
         clip.asset.header.trackCount = static_cast<uint32_t>(clip.asset.tracks.size());
         clips.push_back(std::move(clip));
     }
     return true;
+}
+
+// LANM v2/v3 bytes exactly as written beside the mesh.
+std::string EncodeAnimClip(const luminumbra::animation::AnimClipAsset& asset) {
+    std::string bytes;
+    const auto append = [&](const void* data, size_t size) {
+        bytes.append(static_cast<const char*>(data), size);
+    };
+    append(&asset.header, sizeof(asset.header));
+    for (const auto& track : asset.tracks) {
+        const luminumbra::animation::LanimTrackHeaderV2 header{
+            track.header, static_cast<uint32_t>(track.interpolation)};
+        append(&header, sizeof(header));
+        append(track.times.data(), track.times.size() * sizeof(float));
+        append(track.values.data(), track.values.size() * sizeof(float));
+    }
+    return bytes;
 }
 
 bool WriteAnimationClips(const std::vector<PreparedClip>& clips) {
@@ -516,16 +951,8 @@ bool WriteAnimationClips(const std::vector<PreparedClip>& clips) {
         std::ofstream output(clip.path, std::ios::binary);
         if (!output)
             return ImportError("animation.write", "Cannot open " + clip.path);
-        output.write(reinterpret_cast<const char*>(&clip.asset.header), sizeof(clip.asset.header));
-        for (const auto& track : clip.asset.tracks) {
-            const luminumbra::animation::LanimTrackHeaderV2 header{
-                track.header, static_cast<uint32_t>(track.interpolation)};
-            output.write(reinterpret_cast<const char*>(&header), sizeof(header));
-            output.write(reinterpret_cast<const char*>(track.times.data()),
-                         static_cast<std::streamsize>(track.times.size() * sizeof(float)));
-            output.write(reinterpret_cast<const char*>(track.values.data()),
-                         static_cast<std::streamsize>(track.values.size() * sizeof(float)));
-        }
+        const std::string bytes = EncodeAnimClip(clip.asset);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         output.close();
         if (!output)
             return ImportError("animation.write", "Cannot finish " + clip.path);
@@ -644,13 +1071,14 @@ bool ImportSkeleton(const cgltf_data* data,
                     const std::vector<const cgltf_node*>& selected,
                     std::vector<Lms2Joint>& joints,
                     std::vector<uint8_t>& remap,
-                    std::vector<ImportMatrix>& bindPalette) {
+                    std::vector<ImportMatrix>& bindPalette,
+                    std::vector<std::string>& jointNames) {
     if (skin->joints_count == 0 || skin->joints_count > kMaxJointsPerSkeleton)
         return ImportError("skin.limit", "Export between 1 and 256 joints per skin.");
     const auto* inverse = skin->inverse_bind_matrices;
-    if (inverse && (inverse->type != cgltf_type_mat4 ||
-                    inverse->component_type != cgltf_component_type_r_32f || inverse->normalized ||
-                    inverse->count < skin->joints_count || inverse->is_sparse))
+    if (!DenseSkinAccessor(inverse) || inverse->type != cgltf_type_mat4 ||
+        inverse->component_type != cgltf_component_type_r_32f || inverse->normalized ||
+        inverse->count != skin->joints_count)
         return ImportError(
             "skin.inverse_bind",
             "Supply a dense, non-normalized float MAT4 inverse bind for every joint.");
@@ -666,8 +1094,13 @@ bool ImportSkeleton(const cgltf_data* data,
     for (size_t j = 0; j < skin->joints_count; ++j) {
         std::vector<const cgltf_node*> chain;
         const auto* root = skin->joints[j];
-        while (root->parent)
+        bool includesSkeleton = !skin->skeleton;
+        while (root->parent) {
+            includesSkeleton |= root == skin->skeleton;
             root = root->parent;
+        }
+        if (!includesSkeleton && root != skin->skeleton)
+            return ImportError("skin.hierarchy", "The declared skeleton must contain every joint.");
         if (commonRoot && commonRoot != root)
             return ImportError("skin.hierarchy", "Skin joints must share a scene root.");
         commonRoot = root;
@@ -695,13 +1128,11 @@ bool ImportSkeleton(const cgltf_data* data,
             if (!JointLocalPose(node, joint))
                 return false;
             const auto source = original.find(node);
-            if (source != original.end() && inverse) {
-                ImportMatrix matrix;
-                if (!cgltf_accessor_read_float(inverse, source->second, matrix.data(), 16) ||
-                    !FiniteAffine(matrix) || StaticTransform(matrix).IsSingular())
+            if (source != original.end()) {
+                if (!cgltf_accessor_read_float(inverse, source->second, joint.inverseBind, 16) ||
+                    !luminumbra::animation::ValidInverseBind(joint.inverseBind))
                     return ImportError("skin.inverse_bind",
                                        "Inverse binds must be finite, affine and nonsingular.");
-                std::copy(matrix.begin(), matrix.end(), joint.inverseBind);
             }
             ImportMatrix global;
             cgltf_node_transform_world(node, global.data());
@@ -715,6 +1146,7 @@ bool ImportSkeleton(const cgltf_data* data,
                 return ImportError("skin.bounds", "The joint bind palette overflows.");
             index.emplace(node, static_cast<int32_t>(ordered.size()));
             ordered.push_back(node);
+            jointNames.push_back(JointName(node, static_cast<size_t>(node - data->nodes)));
             joints.push_back(joint);
             bindPalette.push_back(palette);
         }
@@ -725,129 +1157,444 @@ bool ImportSkeleton(const cgltf_data* data,
     return true;
 }
 
-// Skinned (.lmesh v2 / LMS2) path: preserves joints/weights through the
-// meshoptimizer remap and writes the skeleton block plus sibling.lanim clips.
-bool process_skinned_gltf(cgltf_data* data,
-                          const std::string& input_path,
-                          const std::string& output_path) {
-    for (size_t i = 0; i < data->extensions_required_count; ++i)
-        if (std::strcmp(data->extensions_required[i], "KHR_texture_transform") != 0)
-            return ImportError("extension.unsupported", data->extensions_required[i]);
-    std::vector<const cgltf_node*> selected;
-    if (!SelectedSceneNodes(data, selected))
-        return false;
-    const cgltf_skin* skin = nullptr;
-    for (const auto* node : selected) {
-        if (!node->mesh)
-            continue;
-        if (!node->skin)
-            return ImportError("skin.mixed_geometry",
-                               "Export unskinned attachments as separate assets.");
-        if (node->has_mesh_gpu_instancing)
-            return ImportError("skin.gpu_instances",
-                               "Realize GPU instances before skin conversion.");
-        if (skin && skin != node->skin)
-            return ImportError("skin.multiple",
-                               "Export each active skin as a separate LMS2 asset.");
-        skin = node->skin;
-    }
-    if (!skin)
-        return ImportError("skin.missing", "No skinned mesh belongs to the selected scene.");
-    std::vector<Lms2Joint> joints;
-    std::vector<uint8_t> jointRemap;
-    std::vector<ImportMatrix> bindPalette;
-    if (!ImportSkeleton(data, skin, selected, joints, jointRemap, bindPalette))
-        return false;
+// ----------------------------------------------------------------------------
+// Body rig generation (opt-in).
+//
+// A sibling "<input stem>.body_rig_source.json" binds semantic roles to joints by full source
+// path. The import then compiles the companion before anything is written, stages the mesh, the
+// clips, the companion and a manifest, verifies the staged generation as a runtime would load it,
+// and only then publishes it with the manifest last. Any failure leaves the previous complete
+// generation in place. Without the sibling file the import is unchanged.
+// ----------------------------------------------------------------------------
 
-    std::vector<SkinnedVertexData> master_raw_vertices;
-    std::vector<uint32_t> master_indices;
-    for (const auto* node : selected) {
-        if (!node->mesh)
-            continue;
-        for (size_t p = 0; p < node->mesh->primitives_count; ++p) {
-            const auto& primitive = node->mesh->primitives[p];
-            const cgltf_accessor *jointAccessor = nullptr, *weightAccessor = nullptr;
-            for (size_t a = 0; a < primitive.attributes_count; ++a) {
-                const auto& attribute = primitive.attributes[a];
-                if (attribute.type == cgltf_attribute_type_joints ||
-                    attribute.type == cgltf_attribute_type_weights) {
-                    if (attribute.index != 0)
-                        return ImportError(
-                            "skin.influences",
-                            "Use an explicit reduction to four influences per vertex.");
-                    if (attribute.type == cgltf_attribute_type_joints)
-                        jointAccessor = attribute.data;
-                    else
-                        weightAccessor = attribute.data;
-                }
+struct RigImport {
+    bool enabled = false;
+    std::string sourceSha256;
+    luminumbra::body::RigCompanion companion;
+    std::vector<luminumbra::body::RootPathSourceEntry> rootPaths;
+};
+
+constexpr uintmax_t kMaxRigSourceBytes = 4u << 20;
+
+bool ReadWholeFile(const std::filesystem::path& path, std::string& out) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > (512u << 20))
+        return false;
+    std::ifstream in(path, std::ios::binary);
+    out.assign(static_cast<size_t>(size), '\0');
+    in.read(out.data(), static_cast<std::streamsize>(size));
+    return in.good() || (size == 0 && in.eof());
+}
+
+bool PrepareRigImport(const std::string& input_path,
+                      const std::vector<std::string>& jointNames,
+                      const std::vector<Lms2Joint>& joints,
+                      RigImport& rig) {
+    const std::filesystem::path source = OutputStem(input_path) + ".body_rig_source.json";
+    std::error_code ec;
+    if (std::filesystem::exists(OutputStem(input_path) + ".body_root_source.json", ec) || ec)
+        return ImportError("root.source",
+                           "Move root_paths into the rig source and remove the old sidecar.");
+    if (!std::filesystem::exists(source, ec))
+        return !ec || ImportError("rig.source", "Cannot inspect the rig source.");
+    std::string text;
+    if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
+        return ImportError("rig.source", "The rig source cannot be read or exceeds 4 MiB.");
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < jointNames.size(); ++i) {
+        if (jointNames[i].find('/') != std::string::npos)
+            return ImportError("rig.path", "Rig joint names cannot contain '/'.");
+        paths.push_back(joints[i].parentIndex >= 0
+                            ? paths[static_cast<size_t>(joints[i].parentIndex)] + "/" +
+                                  jointNames[i]
+                            : jointNames[i]);
+    }
+    luminumbra::body::RigError error;
+    if (!luminumbra::body::CompileRigCompanion(
+            text, paths, joints, rig.companion, error, &rig.rootPaths))
+        return ImportError(error.rule.c_str(), error.message);
+    rig.sourceSha256 = luminumbra::body::Sha256Hex(text);
+    rig.enabled = true;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Root-led action paths
+//
+// The rig source names root-led actions in root_paths with reviewed integer knots and, when a
+// clip carries the motion, the clip name. The knots are the authority: a named clip must follow
+// them within one millimetre and one yaw unit at every tick, its root translation and yaw are then
+// removed from the visual track, and the stripped clip must show no residual root motion. Each path
+// is baked to "<output stem>.root_path_<id>.json" bound to the stripped clip and the companion
+// authority digest, and published inside the rig generation before its manifest.
+// ----------------------------------------------------------------------------
+
+struct StagedRootPath {
+    luminumbra::body::RootPathSourceEntry definition;
+    std::string name;
+    std::string bytes;
+};
+
+bool PrepareRootPaths(const std::string& output_path,
+                      const RigImport& rig,
+                      const std::vector<Lms2Joint>& joints,
+                      std::vector<PreparedClip>& clips,
+                      std::vector<StagedRootPath>& baked) {
+    namespace body = luminumbra::body;
+    if (rig.rootPaths.empty())
+        return true;
+    body::RootPathError error;
+    const auto& bindings = rig.companion.visual->bindings;
+    const auto root =
+        std::find_if(bindings.begin(), bindings.end(), [](const auto& b) { return b.role == 0; });
+    if (root == bindings.end())
+        return ImportError("root.joint", "The rig root role binds no joint.");
+    const std::string stem = std::filesystem::path(OutputStem(output_path)).filename().string();
+    for (const auto& entry : rig.rootPaths) {
+        body::BakedRootPath out;
+        out.authoritySha256 = rig.companion.authoritySha256;
+        if (!body::RootPathFromKnots(entry.actionPath, entry.loop, entry.knots, out.path, error))
+            return ImportError(error.rule.c_str(), error.message);
+        StagedRootPath staged;
+        staged.definition = entry;
+        staged.name = stem + ".root_path_" + std::to_string(entry.actionPath) + ".json";
+        if (!entry.clip.empty()) {
+            const std::string clipPath = OutputStem(output_path) + "." + entry.clip + ".lanim";
+            const auto clip = std::find_if(
+                clips.begin(), clips.end(), [&](const auto& c) { return c.path == clipPath; });
+            if (clip == clips.end())
+                return ImportError("root.clip",
+                                   "Root path " + std::to_string(entry.actionPath) +
+                                       " names clip '" + entry.clip + "', which is not imported.");
+            body::RootPath extracted;
+            if (!body::ExtractRootPath(
+                    clip->asset, joints, root->joint, entry.loop, extracted, error) ||
+                !body::CompareRootPaths(out.path, extracted, body::kRootParityTolerance, error) ||
+                !body::StripRootMotion(clip->asset, joints, root->joint, error))
+                return ImportError(error.rule.c_str(), entry.clip + ": " + error.message);
+            body::RootPath residual;
+            if (!body::ExtractRootPath(
+                    clip->asset, joints, root->joint, entry.loop, residual, error))
+                return ImportError(error.rule.c_str(), entry.clip + ": " + error.message);
+            if (std::any_of(residual.steps.begin(), residual.steps.end(), [](const auto& s) {
+                    return s != body::RootStep{};
+                }))
+                return ImportError("root.residual",
+                                   entry.clip +
+                                       ": root motion remains after stripping; key the root "
+                                       "rotation more densely.");
+            out.clip = entry.clip;
+            out.clipSha256 = body::Sha256Hex(EncodeAnimClip(clip->asset));
+        }
+        staged.bytes = body::EncodeBakedRootPath(out);
+        baked.push_back(std::move(staged));
+    }
+    return true;
+}
+
+template<typename WriteMesh>
+bool PublishRigGeneration(const std::string& input_path,
+                          const std::string& output_path,
+                          const RigImport& rig,
+                          const std::vector<PreparedClip>& clips,
+                          const std::vector<StagedRootPath>& rootPaths,
+                          const WriteMesh& writeMesh) {
+    namespace fs = std::filesystem;
+    using luminumbra::body::RigGenerationFile;
+    const fs::path outPath(output_path);
+    const fs::path dir = outPath.has_parent_path() ? outPath.parent_path() : fs::path(".");
+    const std::string stem = fs::path(OutputStem(output_path)).filename().string();
+    const fs::path stage = dir / (".rig_stage_" + stem);
+    std::error_code ec;
+    fs::remove_all(stage, ec);
+    fs::create_directories(stage, ec);
+    if (ec)
+        return ImportError("generation.stage", "Cannot create the staging directory.");
+    const auto fail = [&](const char* rule, const std::string& message) {
+        std::error_code ignore;
+        fs::remove_all(stage, ignore);
+        return ImportError(rule, message);
+    };
+
+    const auto describe = [&](const std::string& name, RigGenerationFile& file) {
+        std::string bytes;
+        if (!ReadWholeFile(stage / name, bytes))
+            return false;
+        file = {name, bytes.size(), luminumbra::body::Sha256Hex(bytes)};
+        return true;
+    };
+
+    std::vector<std::string> names;
+    const std::string meshName = outPath.filename().string();
+    if (!writeMesh((stage / meshName).string()))
+        return fail("generation.write", "Cannot stage the mesh.");
+    names.push_back(meshName);
+    std::vector<PreparedClip> staged = clips;
+    for (auto& clip : staged) {
+        const std::string name = fs::path(clip.path).filename().string();
+        clip.path = (stage / name).string();
+        names.push_back(name);
+    }
+    if (!WriteAnimationClips(staged))
+        return fail("generation.write", "Cannot stage the animation clips.");
+    const std::string companionName = stem + ".body_rig.json";
+    const std::string manifestName = stem + ".body_rig.manifest.json";
+    {
+        std::ofstream out(stage / companionName, std::ios::binary);
+        out.write(rig.companion.bytes.data(),
+                  static_cast<std::streamsize>(rig.companion.bytes.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage the companion.");
+    }
+    names.push_back(companionName);
+    std::vector<luminumbra::body::RigRootFile> rootFiles;
+    for (const auto& path : rootPaths) {
+        std::ofstream out(stage / path.name, std::ios::binary);
+        out.write(path.bytes.data(), static_cast<std::streamsize>(path.bytes.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage " + path.name);
+        rootFiles.push_back(
+            {path.definition,
+             {path.name, path.bytes.size(), luminumbra::body::Sha256Hex(path.bytes)}});
+        names.push_back(path.name);
+    }
+
+    RigGenerationFile meshFile;
+    RigGenerationFile companionFile;
+    std::vector<RigGenerationFile> clipFiles;
+    if (!describe(meshName, meshFile) || !describe(companionName, companionFile))
+        return fail("generation.write", "Cannot read back the staged files.");
+    for (size_t i = 0; i < staged.size(); ++i) {
+        RigGenerationFile file;
+        if (!describe(fs::path(staged[i].path).filename().string(), file))
+            return fail("generation.write", "Cannot read back the staged files.");
+        clipFiles.push_back(file);
+    }
+    std::string inputBytes;
+    if (!ReadWholeFile(input_path, inputBytes))
+        return fail("generation.write", "Cannot read the source asset.");
+    const std::string manifest =
+        luminumbra::body::BuildRigManifest(meshFile,
+                                           clipFiles,
+                                           companionFile,
+                                           rig.companion,
+                                           luminumbra::body::Sha256Hex(inputBytes),
+                                           rig.sourceSha256,
+                                           rootFiles);
+    {
+        std::ofstream out(stage / manifestName, std::ios::binary);
+        out.write(manifest.data(), static_cast<std::streamsize>(manifest.size()));
+        out.close();
+        if (!out)
+            return fail("generation.write", "Cannot stage the manifest.");
+    }
+    names.push_back(manifestName);
+
+    luminumbra::body::RigGeneration verified;
+    luminumbra::body::RigError error;
+    if (!luminumbra::body::VerifyRigGeneration(stage / manifestName, verified, error))
+        return fail(error.rule.c_str(), error.message);
+    struct Moved {
+        fs::path dest;
+        fs::path prev;
+        bool hadPrevious = false;
+    };
+    std::vector<Moved> moved;
+    const auto rollback = [&]() {
+        std::error_code ignore;
+        for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+            fs::remove(it->dest, ignore);
+            if (it->hadPrevious)
+                fs::rename(it->prev, it->dest, ignore);
+        }
+        fs::remove_all(stage, ignore);
+    };
+    for (const auto& name : names) {
+        Moved entry;
+        entry.dest = dir / name;
+        entry.prev = dir / (name + ".prev");
+        entry.hadPrevious = fs::exists(entry.dest, ec);
+        if (entry.hadPrevious) {
+            fs::remove(entry.prev, ec);
+            fs::rename(entry.dest, entry.prev, ec);
+            if (ec) {
+                rollback();
+                return ImportError("generation.publish", "Cannot back up " + name);
             }
-            if (!jointAccessor || !weightAccessor || jointAccessor->is_sparse ||
-                weightAccessor->is_sparse || jointAccessor->type != cgltf_type_vec4 ||
-                weightAccessor->type != cgltf_type_vec4 || jointAccessor->normalized ||
-                (jointAccessor->component_type != cgltf_component_type_r_8u &&
-                 jointAccessor->component_type != cgltf_component_type_r_16u) ||
-                !((weightAccessor->component_type == cgltf_component_type_r_32f &&
-                   !weightAccessor->normalized) ||
-                  ((weightAccessor->component_type == cgltf_component_type_r_8u ||
-                    weightAccessor->component_type == cgltf_component_type_r_16u) &&
-                   weightAccessor->normalized)))
-                return ImportError(
-                    "skin.attributes",
-                    "Supply dense VEC4 joint indices and float or normalized weights.");
-            std::vector<Vertex> geometry;
-            std::vector<uint32_t> indices;
-            // glTF skinning ignores the mesh node's transform; joint globals
-            // provide placement. Reuse static geometry/UV validation at identity.
-            const StaticInstance instance{
-                node->mesh, kImportIdentity, static_cast<size_t>(node - data->nodes)};
-            if (!AppendStaticPrimitive(primitive, instance, p, geometry, indices))
-                return false;
-            const size_t offset = master_raw_vertices.size();
-            if (geometry.size() > UINT32_MAX - offset ||
-                indices.size() > UINT32_MAX - master_indices.size())
-                return ImportError("skin.limit", "Geometry exceeds the 32-bit mesh format.");
-            for (size_t v = 0; v < geometry.size(); ++v) {
-                SkinnedVertexData vertex{};
-                std::copy_n(geometry[v].pos, 3, vertex.pos);
-                std::copy_n(geometry[v].norm, 3, vertex.norm);
-                std::copy_n(geometry[v].uv, 2, vertex.uv);
-                cgltf_uint indices4[4]{};
-                float weights[4]{};
-                if (!cgltf_accessor_read_uint(jointAccessor, v, indices4, 4) ||
-                    !cgltf_accessor_read_float(weightAccessor, v, weights, 4))
-                    return ImportError("skin.accessor",
-                                       "Cannot decode the skin's vertex attributes.");
-                double total = 0;
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    if (indices4[lane] >= jointRemap.size() || !std::isfinite(weights[lane]) ||
-                        weights[lane] < 0)
-                        return ImportError(
-                            "skin.weights",
-                            "Weights must be finite and nonnegative with valid joint indices.");
-                    for (size_t previous = 0; previous < lane; ++previous)
-                        if (indices4[lane] == indices4[previous] && weights[lane] > 0 &&
-                            weights[previous] > 0)
-                            return ImportError("skin.weights",
-                                               "Merge duplicate nonzero influences before export.");
-                    total += weights[lane];
-                    vertex.joints[lane] = jointRemap[indices4[lane]];
-                }
-                if (total == 0 || total > FLT_MAX)
-                    return ImportError("skin.weights",
-                                       "Provide a positive, representable weight sum.");
-                QuantizeWeights(weights, vertex.weights);
-                master_raw_vertices.push_back(vertex);
-            }
-            for (const uint32_t index : indices)
-                master_indices.push_back(static_cast<uint32_t>(offset + index));
+        }
+        moved.push_back(entry);
+        fs::rename(stage / name, entry.dest, ec);
+        if (ec) {
+            rollback();
+            return ImportError("generation.publish", "Cannot publish " + name);
         }
     }
+    for (const auto& entry : moved)
+        if (entry.hadPrevious)
+            fs::remove(entry.prev, ec);
+    fs::remove_all(stage, ec);
+    std::cout << "  - Rig companion -> '" << (dir / companionName).string() << "'\n";
+    std::cout << "  - Rig manifest -> '" << (dir / manifestName).string() << "'\n";
+    return true;
+}
 
-    if (master_raw_vertices.empty()) {
-        std::cerr << "Error: No valid skinned primitives found in " << input_path << std::endl;
-        return false;
+struct InfluenceSet {
+    const cgltf_accessor* joints = nullptr;
+    const cgltf_accessor* weights = nullptr;
+};
+
+bool CollectInfluences(const cgltf_primitive& primitive, std::vector<InfluenceSet>& sets) {
+    for (size_t a = 0; a < primitive.attributes_count; ++a) {
+        const auto& attribute = primitive.attributes[a];
+        const bool joints = attribute.type == cgltf_attribute_type_joints;
+        if (!joints && attribute.type != cgltf_attribute_type_weights)
+            continue;
+        // cgltf parses the suffix with atoi. Require a canonical semantic and
+        // bound storage by the number of attributes, never an unchecked suffix.
+        const auto index = static_cast<size_t>(attribute.index);
+        if (index >= primitive.attributes_count ||
+            (joints ? "JOINTS_" : "WEIGHTS_") + std::to_string(index) != attribute.name)
+            return ImportError("skin.influences", "Use consecutive skin sets starting at zero.");
+        if (sets.size() <= index)
+            sets.resize(index + 1);
+        auto& slot = joints ? sets[index].joints : sets[index].weights;
+        if (slot)
+            return ImportError("skin.influences", "Supply each skin attribute only once.");
+        slot = attribute.data;
     }
+    if (sets.empty())
+        return ImportError("skin.attributes", "Supply JOINTS_0 and WEIGHTS_0.");
+    const auto unsignedLanes = [](const cgltf_accessor* accessor) {
+        return accessor->component_type == cgltf_component_type_r_8u ||
+               accessor->component_type == cgltf_component_type_r_16u;
+    };
+    for (const auto& [joints, weights] : sets) {
+        if (!DenseSkinAccessor(joints, true) || !DenseSkinAccessor(weights, true) ||
+            joints->type != cgltf_type_vec4 || weights->type != cgltf_type_vec4 ||
+            joints->normalized || !unsignedLanes(joints) ||
+            !(weights->normalized ? unsignedLanes(weights)
+                                  : weights->component_type == cgltf_component_type_r_32f))
+            return ImportError(
+                "skin.attributes",
+                "Supply paired dense VEC4 joint indices and float or normalized weights.");
+    }
+    return true;
+}
 
+bool ReadInfluences(const std::vector<InfluenceSet>& sets,
+                    size_t vertexIndex,
+                    const std::vector<uint8_t>& remap,
+                    SkinnedVertexData& vertex,
+                    size_t limit) {
+    std::bitset<kMaxJointsPerSkeleton> seen;
+    size_t positive = 0;
+    double kept[4]{};
+    for (const auto& [joints, weights] : sets) {
+        cgltf_uint indices[4]{};
+        float values[4]{};
+        if (!cgltf_accessor_read_uint(joints, vertexIndex, indices, 4) ||
+            !cgltf_accessor_read_float(weights, vertexIndex, values, 4)) {
+            return ImportError("skin.accessor", "Cannot decode the skin's vertex attributes.");
+        }
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto index = indices[lane];
+            if (index >= remap.size() || !std::isfinite(values[lane]) || values[lane] < 0) {
+                return ImportError(
+                    "skin.weights",
+                    "Weights must be finite and nonnegative with valid joint indices.");
+            }
+            if (values[lane] > 0) {
+                if (seen.test(index)) {
+                    return ImportError(sets.size() == 1 ? "skin.weights" : "skin.influences",
+                                       "Merge duplicate nonzero influences before export.");
+                }
+                seen.set(index);
+                ++positive;
+                if (positive > limit) {
+                    return ImportError("skin.lod.influences",
+                                       "Too many positive weights for this detail level.");
+                }
+            }
+            // Recover exact integer ratios after cgltf's float conversion.
+            // Both UNORM8 and UNORM16 have an integral numerator over 65535.
+            const double scaled = double(values[lane]) * 65535;
+            const double weight = weights->normalized ? std::round(scaled) : scaled;
+            // Preserve the original lane layout for a single set. For multiple
+            // sets, a strict comparison keeps earlier set/lane pairs on ties.
+            size_t slot = lane;
+            if (sets.size() > 1) {
+                slot = 4;
+                while (slot > 0 && weight > kept[slot - 1]) {
+                    if (slot < 4) {
+                        kept[slot] = kept[slot - 1];
+                        vertex.joints[slot] = vertex.joints[slot - 1];
+                    }
+                    --slot;
+                }
+                if (slot == 4) {
+                    continue;
+                }
+            }
+            kept[slot] = weight;
+            vertex.joints[slot] = remap[index];
+        }
+    }
+    const double total = kept[0] + kept[1] + kept[2] + kept[3];
+    if (total == 0 || total > double(FLT_MAX) * 65535) {
+        return ImportError("skin.weights", "Provide a positive, representable weight sum.");
+    }
+    QuantizeWeights(kept, total, vertex.weights);
+    return true;
+}
+
+nlohmann::json SkinExtras(const cgltf_data& data, const cgltf_extras& extras) {
+    // cgltf decodes target names specially and only records offsets for mesh extras.
+    if (extras.start_offset >= extras.end_offset || extras.end_offset > data.json_size) {
+        return {};
+    }
+    return nlohmann::json::parse(
+        data.json + extras.start_offset, data.json + extras.end_offset, nullptr, false);
+}
+
+bool SkinProfile(const cgltf_data& data, uint32_t& role, std::vector<size_t>& levels) {
+    const auto asset = SkinExtras(data, data.asset.extras);
+    if (asset.contains("body_role")) {
+        const auto& name = asset.at("body_role");
+        if (!name.is_string()) {
+            return ImportError("skin.lod.role", "Supply a string body_role.");
+        }
+        const auto found = std::ranges::find(anim::kSkinRoles,
+                                             std::string_view(name.get_ref<const std::string&>()));
+        if (found == anim::kSkinRoles.end()) {
+            return ImportError("skin.lod.role", "Unknown skinned body_role.");
+        }
+        if (data.skins_count != 1) {
+            return ImportError("skin.lod.role", "A body asset requires exactly one skin.");
+        }
+        role = static_cast<uint32_t>(found - anim::kSkinRoles.begin());
+    }
+    for (size_t i = 0; i < data.meshes_count; ++i) {
+        const auto mesh = SkinExtras(data, data.meshes[i].extras);
+        if (role == UINT32_MAX && !mesh.contains("body_lod")) {
+            levels.push_back(0);
+            continue;
+        }
+        if (role == UINT32_MAX || !mesh.contains("body_lod") ||
+            !mesh.at("body_lod").is_number_unsigned() || mesh.at("body_lod").get<uint64_t>() > 4) {
+            return ImportError("skin.lod.level",
+                               "Declare asset body_role and body_lod 0 through 4 on each mesh.");
+        }
+        levels.push_back(mesh.at("body_lod").get<size_t>());
+    }
+    return true;
+}
+
+void OptimizeSkinGeometry(anim::SkinLod& lod) {
+    const auto& master_raw_vertices = lod.vertices;
+    const auto& master_indices = lod.indices;
     // meshoptimizer pipeline with the skinned stride so joints/weights survive
     // the remap untouched.
     std::vector<unsigned int> remap(master_raw_vertices.size());
@@ -887,32 +1634,153 @@ bool process_skinned_gltf(cgltf_data* data,
                                 unique_vertex_count,
                                 sizeof(SkinnedVertexData));
 
-    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (const auto& v : optimized_vertices) {
-        for (size_t row = 0; row < 3; ++row) {
-            float position = 0;
-            for (size_t lane = 0; lane < 4; ++lane) {
-                if (v.weights[lane] == 0)
-                    continue;
-                const auto& matrix = bindPalette[v.joints[lane]];
-                float component = matrix[12 + row];
-                for (size_t col = 0; col < 3; ++col)
-                    component += matrix[col * 4 + row] * v.pos[col];
-                position += component * (static_cast<float>(v.weights[lane]) / 255.0f);
-            }
-            if (!std::isfinite(position))
-                return ImportError("skin.bounds",
-                                   "Skinned bind positions overflow the mesh format.");
-            min_ext[row] = std::min(min_ext[row], position);
-            max_ext[row] = std::max(max_ext[row], position);
+    lod.vertices = std::move(optimized_vertices);
+    lod.indices = std::move(optimized_indices);
+}
+
+// Protect all bound frames and the complete joint paths to them. Reverse skeleton
+// order visits children before parents, so a removal always collapses a leaf.
+bool ReduceSkinLevels(std::vector<anim::SkinLod>& chain,
+                      const std::vector<Lms2Joint>& joints,
+                      const std::vector<std::string>& names,
+                      const RigImport& rig) {
+    namespace body = luminumbra::body;
+    std::vector<bool> required(joints.size(), false);
+    required.front() = true;
+    std::vector<body::PaletteAnchor> anchors;
+    if (rig.enabled) {
+        anchors = body::ProtectedPaletteAnchors(rig.companion);
+        for (const auto& binding : rig.companion.visual->bindings) {
+            required[binding.joint] = true;
         }
     }
+    std::vector<bool> detail(joints.size(), false);
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto name = names[i];
+        for (char& ch : name) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch + ('a' - 'A'));
+            }
+        }
+        for (const auto* token : {"finger",
+                                  "thumb",
+                                  "index",
+                                  "middle",
+                                  "ring",
+                                  "pinky",
+                                  "face",
+                                  "brow",
+                                  "lip",
+                                  "jaw",
+                                  "twist"}) {
+            if (name.find(token) != std::string::npos) {
+                detail[i] = true;
+            }
+        }
+    }
+    std::vector<bool> retained(joints.size(), true);
+    anim::SkinnedMeshAsset source;
+    source.joints = joints;
+    for (size_t level = 1; level < chain.size(); ++level) {
+        size_t count = static_cast<size_t>(std::ranges::count(retained, true));
+        // First collapse cosmetic leaves, even on small skeletons. Then prune
+        // remaining optional leaves only as far as this level requires.
+        for (const bool cosmetic : {true, false}) {
+            auto keep = required;
+            for (size_t j = joints.size(); j-- > 0;) {
+                if (!retained[j]) {
+                    continue;
+                }
+                const bool removeLeaf =
+                    cosmetic ? static_cast<bool>(detail[j]) : count > anim::kSkinBoneCaps[level];
+                if (!keep[j] && removeLeaf) {
+                    retained[j] = false;
+                    --count;
+                } else if (joints[j].parentIndex >= 0) {
+                    keep[static_cast<size_t>(joints[j].parentIndex)] = true;
+                }
+            }
+        }
+        if (count > anim::kSkinBoneCaps[level]) {
+            return ImportError("skin.lod.bones", "Gameplay frames exceed the LOD bone budget.");
+        }
+        auto& lod = chain[level];
+        source.vertices = std::move(lod.vertices);
+        body::BodyPalette reduced;
+        body::PaletteError error;
+        if (!body::ReducePalette(
+                source, retained, anchors, body::PaletteTier::Near, reduced, error)) {
+            return ImportError(error.rule.c_str(), error.message);
+        }
+        lod.slots = std::move(reduced.slots);
+        lod.vertices = std::move(reduced.vertices);
+    }
+    return true;
+}
 
-    Lms2Header header;
-    header.vertexCount = static_cast<uint32_t>(unique_vertex_count);
-    header.indexCount = static_cast<uint32_t>(optimized_indices.size());
-    header.jointCount = static_cast<uint32_t>(joints.size());
+void WriteSkinLods(std::ostream& out, uint32_t role, std::span<const anim::SkinLod> chain) {
+    const auto write = [&out](const auto& values) {
+        out.write(reinterpret_cast<const char*>(values.data()),
+                  static_cast<std::streamsize>(values.size() * sizeof(*values.data())));
+    };
+    write(std::to_array<uint32_t>({role, static_cast<uint32_t>(chain.size())}));
+    for (const auto& lod : chain.subspan(1)) {
+        write(std::to_array<uint32_t>({static_cast<uint32_t>(lod.slots.size()),
+                                       static_cast<uint32_t>(lod.vertices.size()),
+                                       static_cast<uint32_t>(lod.indices.size())}));
+        write(lod.slots);
+        write(lod.vertices);
+        write(lod.indices);
+    }
+}
+
+bool SkinBounds(const std::vector<anim::SkinLod>& chain,
+                const std::vector<ImportMatrix>& bindPalette,
+                Lms2Header& header) {
+    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const auto& lod : chain) {
+        const auto count = lod.vertices.size();
+        for (size_t i = 0; i < count; ++i) {
+            const auto& v = lod.vertices[i];
+            for (size_t row = 0; row < 3; ++row) {
+                const auto transform = [&](const auto& xyz, bool translate) {
+                    float result = 0;
+                    for (size_t lane = 0; lane < 4; ++lane) {
+                        if (!v.weights[lane]) {
+                            continue;
+                        }
+                        const auto slot = v.joints[lane];
+                        const auto& matrix =
+                            bindPalette[lod.slots.empty() ? slot : lod.slots[slot]];
+                        float component = translate ? matrix[12 + row] : 0.0f;
+                        for (size_t col = 0; col < 3; ++col) {
+                            component += matrix[col * 4 + row] * xyz[col];
+                        }
+                        result += component * (static_cast<float>(v.weights[lane]) / 255.0f);
+                    }
+                    return result;
+                };
+                float low = transform(v.pos, true);
+                float high = low;
+                // Independent weights can displace the same vertex simultaneously.
+                for (size_t d = i; d < lod.morphDeltas.size(); d += count) {
+                    const float offset = transform(lod.morphDeltas[d].position, false);
+                    if (!std::isfinite(offset)) {
+                        return ImportError("morph.bounds", "Morph bounds overflow.");
+                    }
+                    low += std::min(offset, 0.0f);
+                    high += std::max(offset, 0.0f);
+                }
+                if (!std::isfinite(low) || !std::isfinite(high)) {
+                    return ImportError("skin.bounds",
+                                       "Skinned bind positions overflow the mesh format.");
+                }
+                min_ext[row] = std::min(min_ext[row], low);
+                max_ext[row] = std::max(max_ext[row], high);
+            }
+        }
+    }
     header.boundingSphere[0] = (min_ext[0] + max_ext[0]) / 2.0f;
     header.boundingSphere[1] = (min_ext[1] + max_ext[1]) / 2.0f;
     header.boundingSphere[2] = (min_ext[2] + max_ext[2]) / 2.0f;
@@ -923,36 +1791,247 @@ bool process_skinned_gltf(cgltf_data* data,
 
     if (!std::all_of(std::begin(header.boundingSphere),
                      std::end(header.boundingSphere),
-                     [](float v) { return std::isfinite(v); }))
+                     [](float v) { return std::isfinite(v); })) {
         return ImportError("skin.bounds", "The bind-pose bounding sphere overflows.");
+    }
 
-    std::vector<PreparedClip> clips;
-    if (!PrepareAnimationClips(data, output_path, joints, clips))
+    return true;
+}
+
+bool process_skinned_gltf(cgltf_data* data,
+                          const std::string& input_path,
+                          const std::string& output_path,
+                          uint32_t role,
+                          const std::vector<size_t>& levels,
+                          bool skinnedMorph,
+                          bool emitLods) {
+    std::vector<const cgltf_node*> selected;
+    if (!SelectedSceneNodes(data, selected)) {
         return false;
-
-    std::ofstream outFile(output_path, std::ios::binary);
-    if (!outFile) {
-        std::cerr << "Error: Could not open output file " << output_path << std::endl;
+    }
+    const cgltf_skin* skin = nullptr;
+    for (const auto* node : selected) {
+        if (!node->mesh) {
+            continue;
+        }
+        if (!node->skin) {
+            return ImportError("skin.mixed_geometry",
+                               "Export unskinned attachments as separate assets.");
+        }
+        if (node->has_mesh_gpu_instancing) {
+            return ImportError("skin.gpu_instances",
+                               "Realize GPU instances before skin conversion.");
+        }
+        if (skin && skin != node->skin) {
+            return ImportError("skin.multiple",
+                               "Export each active skin as a separate LMS2 asset.");
+        }
+        skin = node->skin;
+    }
+    if (!skin) {
+        return ImportError("skin.missing", "No skinned mesh belongs to the selected scene.");
+    }
+    std::vector<Lms2Joint> joints;
+    std::vector<uint8_t> jointRemap;
+    std::vector<ImportMatrix> bindPalette;
+    std::vector<std::string> jointNames;
+    if (!ImportSkeleton(data, skin, selected, joints, jointRemap, bindPalette, jointNames)) {
         return false;
     }
 
-    outFile.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
-                  static_cast<std::streamsize>(unique_vertex_count * sizeof(SkinnedVertexData)));
-    outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
-                  static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    outFile.write(reinterpret_cast<const char*>(joints.data()),
-                  static_cast<std::streamsize>(joints.size() * sizeof(Lms2Joint)));
-    outFile.close();
+    // An authored rig source beside the input opts the import into a complete generation.
+    RigImport rig;
+    if (!PrepareRigImport(input_path, jointNames, joints, rig)) {
+        return false;
+    }
+
+    const bool budgeted = role != UINT32_MAX;
+    if (budgeted && joints.size() > anim::kSkinBoneCaps.front()) {
+        return ImportError("skin.lod.bones", "LOD0 exceeds the expanded skeleton budget.");
+    }
+    std::vector<anim::SkinLod> chain(1);
+    SkinMorphImport morph;
+    if (skinnedMorph && !ReadMorphLevels(*data, selected, levels, chain, morph)) {
+        return false;
+    }
+    for (const auto* node : selected) {
+        if (!node->mesh) {
+            continue;
+        }
+        const size_t level = levels[static_cast<size_t>(node->mesh - data->meshes)];
+        if (chain.size() <= level) {
+            chain.resize(level + 1);
+        }
+        auto& master_raw_vertices = chain[level].vertices;
+        auto& master_indices = chain[level].indices;
+        const size_t limit = budgeted ? anim::kSkinInfluences[level] : kMaxJointsPerSkeleton;
+        for (size_t p = 0; p < node->mesh->primitives_count; ++p) {
+            const auto& primitive = node->mesh->primitives[p];
+            std::vector<InfluenceSet> influences;
+            if (!CollectInfluences(primitive, influences)) {
+                return false;
+            }
+            std::vector<Vertex> geometry;
+            std::vector<uint32_t> indices;
+            // glTF skinning ignores the mesh node's transform; joint globals
+            // provide placement. Reuse static geometry/UV validation at identity.
+            const StaticInstance instance{
+                node->mesh, kImportIdentity, static_cast<size_t>(node - data->nodes)};
+            auto base = primitive;
+            if (skinnedMorph) {
+                // ReadMorphLevels already validated the deltas against this exact base.
+                base.targets_count = 0;
+                base.targets = nullptr;
+            }
+            if (!AppendStaticPrimitive(base, instance, p, geometry, indices)) {
+                return false;
+            }
+            const size_t offset = master_raw_vertices.size();
+            if (geometry.size() > UINT32_MAX - offset ||
+                indices.size() > UINT32_MAX - master_indices.size()) {
+                return ImportError("skin.limit", "Geometry exceeds the 32-bit mesh format.");
+            }
+            for (size_t v = 0; v < geometry.size(); ++v) {
+                SkinnedVertexData vertex{};
+                std::copy_n(geometry[v].pos, 3, vertex.pos);
+                std::copy_n(geometry[v].norm, 3, vertex.norm);
+                std::copy_n(geometry[v].uv, 2, vertex.uv);
+                if (!ReadInfluences(influences, v, jointRemap, vertex, limit)) {
+                    return false;
+                }
+                master_raw_vertices.push_back(vertex);
+            }
+            for (const uint32_t index : indices) {
+                master_indices.push_back(static_cast<uint32_t>(offset + index));
+            }
+        }
+    }
+
+    std::vector<uint32_t> triangles;
+    for (const auto& lod : chain) {
+        if (lod.vertices.empty() || lod.indices.empty()) {
+            return ImportError("skin.lod.missing", "Provide nonempty contiguous skin levels.");
+        }
+        if (skinnedMorph && lod.morphDeltas.size() != lod.vertices.size() * morph.targets.size()) {
+            return ImportError("morph.geometry",
+                               "Use indexed vertices with matching deltas at every level.");
+        }
+        triangles.push_back(static_cast<uint32_t>(lod.indices.size() / 3));
+    }
+    if (budgeted && !anim::ValidSkinChain(role, triangles)) {
+        return ImportError("skin.lod.chain", "Invalid triangle budget or final detail level.");
+    }
+    if (budgeted && !ReduceSkinLevels(chain, joints, jointNames, rig)) {
+        return false;
+    }
+    const auto rawCount = chain.front().vertices.size();
+    // Equal base vertices may have different deltas. Keep their source order.
+    if (!skinnedMorph) {
+        for (auto& lod : chain) {
+            OptimizeSkinGeometry(lod);
+        }
+    }
+    const auto& optimized_vertices = chain.front().vertices;
+    auto& optimized_indices = chain.front().indices;
+    const auto unique_vertex_count = optimized_vertices.size();
+    Lms2Header header;
+    if (skinnedMorph) {
+        header.version = anim::kLms2MorphVersion;
+    } else if (budgeted) {
+        header.version = anim::kLms2LodVersion;
+    }
+    header.vertexCount = static_cast<uint32_t>(unique_vertex_count);
+    header.indexCount = static_cast<uint32_t>(optimized_indices.size());
+    header.jointCount = static_cast<uint32_t>(joints.size());
+    if (!SkinBounds(chain, bindPalette, header)) {
+        return false;
+    }
+
+    std::vector<PreparedClip> clips;
+    if (!PrepareAnimationClips(data, output_path, joints, clips, morph)) {
+        return false;
+    }
+    std::vector<StagedRootPath> rootPaths;
+    if (!PrepareRootPaths(output_path, rig, joints, clips, rootPaths)) {
+        return false;
+    }
+
+    const auto writeMesh = [&](const std::string& path) {
+        std::ofstream outFile(path, std::ios::binary);
+        if (!outFile) {
+            std::cerr << "Error: Could not open output file " << path << std::endl;
+            return false;
+        }
+        outFile.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        outFile.write(
+            reinterpret_cast<const char*>(optimized_vertices.data()),
+            static_cast<std::streamsize>(unique_vertex_count * sizeof(SkinnedVertexData)));
+        outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
+                      static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
+        outFile.write(reinterpret_cast<const char*>(joints.data()),
+                      static_cast<std::streamsize>(joints.size() * sizeof(Lms2Joint)));
+        if (budgeted || skinnedMorph) {
+            WriteSkinLods(outFile, role, chain);
+        }
+        if (skinnedMorph) {
+            const auto targetCount = static_cast<uint32_t>(morph.targets.size());
+            outFile.write(reinterpret_cast<const char*>(&targetCount), sizeof(targetCount));
+            outFile.write(
+                reinterpret_cast<const char*>(morph.targets.data()),
+                static_cast<std::streamsize>(targetCount * sizeof(anim::SkinMorphTarget)));
+            for (const auto& lod : chain) {
+                outFile.write(reinterpret_cast<const char*>(lod.morphDeltas.data()),
+                              static_cast<std::streamsize>(lod.morphDeltas.size() *
+                                                           sizeof(anim::MorphDelta)));
+            }
+        }
+        outFile.close();
+        return static_cast<bool>(outFile);
+    };
+
+    if (rig.enabled) {
+        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh)) {
+            return false;
+        }
+    } else {
+        if (!writeMesh(output_path)) {
+            return false;
+        }
+    }
 
     std::cout << "Successfully processed skinned '" << input_path << "' -> '" << output_path
               << "' (LMS2)" << std::endl;
-    std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
-              << std::endl;
+    std::cout << "  - Vertices: " << rawCount << " -> " << unique_vertex_count << std::endl;
     std::cout << "  - Indices: " << optimized_indices.size() << std::endl;
     std::cout << "  - Joints: " << joints.size() << std::endl;
 
-    return static_cast<bool>(outFile) && WriteAnimationClips(clips);
+    if (skinnedMorph && emitLods) {
+        const auto original = optimized_indices;
+        for (int level = 1; level <= 2; ++level) {
+            const auto budget = 3 * std::max<size_t>(1, (original.size() / 3) >> level);
+            optimized_indices.resize(original.size());
+            const auto reduced = meshopt_simplify(optimized_indices.data(),
+                                                  original.data(),
+                                                  original.size(),
+                                                  optimized_vertices.front().pos,
+                                                  unique_vertex_count,
+                                                  sizeof(SkinnedVertexData),
+                                                  budget,
+                                                  0.10f,
+                                                  0,
+                                                  nullptr);
+            if (reduced == 0) {
+                optimized_indices = original;
+            } else {
+                optimized_indices.resize(reduced);
+            }
+            header.indexCount = static_cast<uint32_t>(optimized_indices.size());
+            if (!writeMesh(Luminumbra::Rendering::LodMeshPath(output_path, level))) {
+                return false;
+            }
+        }
+    }
+    return rig.enabled || WriteAnimationClips(clips);
 }
 
 // ----------------------------------------------------------------------------
@@ -972,8 +2051,8 @@ bool process_skinned_gltf(cgltf_data* data,
 //                     halve (floored, min 1) per level, box-filtered from the
 //                     previous level. Layout matches glTexSubImage3D upload.
 //
-// The engine's public texture ABI is .ltex; KTX2 is intentionally outside the
-// supported importer and runtime formats.
+// Ordinary textures retain the .ltex ABI. Kit KTX2 sidecars have an independent
+// encoder and runtime path.
 // ----------------------------------------------------------------------------
 
 constexpr uint32_t kLtexMagic = 0x5845544C; // 'LTEX' little-endian
@@ -984,6 +2063,46 @@ struct LtexMip {
     uint32_t height = 0;
     std::vector<uint8_t> pixels; // width * height * channels
 };
+
+// A byte a becomes covered at scale (threshold - 0.5) / a. Walk those
+// transitions exactly: a fixed-step search can jump several at low cutoffs.
+void PreserveInlineCoverage(LtexMip& mip,
+                            uint32_t threshold,
+                            uint64_t baseCovered,
+                            uint64_t baseTexels) {
+    std::array<uint32_t, 256> histogram{};
+    for (size_t p = 3; p < mip.pixels.size(); p += 4)
+        ++histogram[mip.pixels[p]];
+
+    // Compare counts by cross multiplication, preferring more coverage on a tie.
+    // If even all nonzero texels fall short, saturate them as before.
+    const uint64_t target = baseCovered * (mip.pixels.size() / 4);
+    constexpr uint32_t steps = 256;
+    uint32_t numerator = target == 0 ? 1u : steps * steps;
+    uint32_t denominator = steps;
+    uint64_t below = 0;
+    for (uint32_t a = 255; a > 0 && below < target; --a) {
+        const uint64_t above = below + histogram[a] * baseTexels;
+        if (above >= target) {
+            const bool include = above - target <= target - below;
+            // Retain the old 1/256 scale whenever it separates the two
+            // counts. Otherwise use the exact rational transition.
+            const uint32_t edge = (2 * threshold - 1) * (steps / 2);
+            numerator = (edge + a - 1) / a - (include ? 0u : 1u);
+            const uint32_t first = include ? a : a + 1;
+            if ((first - 1) * numerator >= edge || first * numerator < edge) {
+                numerator = 2 * threshold - 1;
+                denominator = 2 * first;
+            }
+            break;
+        }
+        below = above;
+    }
+    for (size_t p = 3; p < mip.pixels.size(); p += 4) {
+        const uint32_t scaled = (mip.pixels[p] * numerator + denominator / 2) / denominator;
+        mip.pixels[p] = static_cast<uint8_t>(std::min(scaled, 255u));
+    }
+}
 
 // Box-filter downsample by 2 (floored, min 1). Averages the up-to-4 source
 // texels covering each destination texel; deterministic integer rounding.
@@ -1194,21 +2313,22 @@ bool process_material_texture_with_cutoff(const std::string& input_path,
         // Preserve the existing native texture import ABI and its byte-level fixtures.
         mips = BuildMipChain(std::move(base), channels);
     } else {
-        auto coverage = [alpha_cutoff, inline_coverage](const LtexMip& mip, float scale) {
+        // Retain the existing external-mask path's exact arithmetic.
+        auto coverage = [](const LtexMip& mip, float scale) {
             size_t covered = 0;
-            for (size_t p = 3; p < mip.pixels.size(); p += 4) {
-                if (inline_coverage) {
-                    // Measure the quantized bytes that the shader will sample.
-                    const auto alpha = std::clamp(std::lround(mip.pixels[p] * scale), 0l, 255l);
-                    covered += static_cast<float>(alpha) >= alpha_cutoff * 255.0f;
-                } else {
-                    // Retain the existing external-mask path's exact arithmetic.
-                    covered += mip.pixels[p] * scale >= 127.5f;
-                }
-            }
+            for (size_t p = 3; p < mip.pixels.size(); p += 4)
+                covered += mip.pixels[p] * scale >= 127.5f;
             return static_cast<float>(covered) / static_cast<float>(mip.width * mip.height);
         };
-        const float base_coverage = coverage(base, 1.0f);
+        const float base_coverage =
+            !inline_coverage && !alpha_mask.empty() ? coverage(base, 1.0f) : 0;
+        const uint32_t threshold =
+            alpha_cutoff > 0 ? static_cast<uint32_t>(std::ceil(alpha_cutoff * 255.0f)) : 0;
+        uint64_t baseCovered = 0;
+        if (threshold > 0) {
+            for (size_t p = 3; p < base.pixels.size(); p += 4)
+                baseCovered += base.pixels[p] >= threshold;
+        }
         mips.push_back(std::move(base));
         while (mips.back().width > 1 || mips.back().height > 1) {
             const auto& source = mips.back();
@@ -1230,8 +2350,9 @@ bool process_material_texture_with_cutoff(const std::string& input_path,
                 return false;
             if (normal_map) {
                 normalize_normals(mip);
-            } else if ((!alpha_mask.empty() && !inline_coverage) || alpha_cutoff > 0) {
-                // Preserve cutout coverage at the declared shader threshold.
+            } else if (threshold > 0) {
+                PreserveInlineCoverage(mip, threshold, baseCovered, mips.front().pixels.size() / 4);
+            } else if (!alpha_mask.empty() && !inline_coverage) {
                 float lo = 0.0f, hi = 256.0f;
                 for (int iteration = 0; iteration < 16; ++iteration) {
                     const float mid = (lo + hi) * 0.5f;
@@ -1315,30 +2436,334 @@ static size_t g_max_tris = 0;
 // model UV lane. -1 = merge all (default, unchanged behaviour).
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static int g_only_primitive = -1;
+// --bake-wear: write LMS3 (LMSH plus four wear bytes per vertex). Off by default so
+// every existing output stays byte-identical.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static bool g_bake_wear = false;
 
-bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
+// --texture-mode bc|basis selects the kit texture payload. Direct BC is the
+// first-party default; Basis Universal stays available per part.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static Luminumbra::Kit::TextureMode g_texture_mode = Luminumbra::Kit::TextureMode::Bc;
+
+static bool ParseTextureMode(const std::string& value) {
+    if (value == "bc" || value == "basis") {
+        g_texture_mode =
+            value == "bc" ? Luminumbra::Kit::TextureMode::Bc : Luminumbra::Kit::TextureMode::Basis;
+        return true;
+    }
+    std::cerr << "Error: --texture-mode needs bc or basis" << std::endl;
+    return false;
+}
+
+static bool WriteStaticMeshFile(const std::string& output_path,
+                                std::span<const Vertex> optimized_vertices,
+                                std::span<const uint32_t> optimized_indices,
+                                const Luminumbra::Kit::LodSurface& surface,
+                                bool wrote_texture_index,
+                                bool windStream) {
+    if (!wrote_texture_index && Luminumbra::Kit::HasKitTextureCompanions(output_path))
+        return ImportError("textures.stale",
+                           "Choose an output without old kit texture companions.");
+    const size_t unique_vertex_count = optimized_vertices.size();
+    if (optimized_vertices.empty())
+        return ImportError("mesh.bounds", "Cannot bound an empty mesh.");
+    const auto sphere = Luminumbra::Kit::StaticMeshSphere(optimized_vertices);
+    if (!std::all_of(
+            std::begin(sphere), std::end(sphere), [](float v) { return std::isfinite(v); })) {
+        return ImportError("mesh.bounds",
+                           "Compiled bounding sphere exceeds the finite mesh format.");
+    }
+
+    const auto& [material, glass, maps] = surface;
+    const bool has_material = material != LMeshMaterial{} || glass.transmission > 0 || maps.roles;
+    if (windStream && (g_bake_wear || has_material))
+        return ImportError("mesh.wind", "Wind requires a standalone kit geometry stream.");
+    if (g_bake_wear && has_material) {
+        return ImportError(
+            "mesh.wear",
+            "Cannot combine --bake-wear (LMS3) with kit material or glass trailer (LMS4).");
+    }
+
+    std::vector<luminumbra::authoring::WearTexel> wear;
+    if (g_bake_wear) {
+        std::vector<std::array<float, 3>> wearPositions(unique_vertex_count);
+        std::vector<std::array<float, 3>> wearNormals(unique_vertex_count);
+        for (size_t i = 0; i < unique_vertex_count; ++i) {
+            for (size_t k = 0; k < 3; ++k) {
+                wearPositions[i][k] = optimized_vertices[i].pos[k];
+                wearNormals[i][k] = optimized_vertices[i].norm[k];
+            }
+        }
+        try {
+            wear = luminumbra::authoring::BakeWear(wearPositions, wearNormals, optimized_indices);
+        } catch (const std::exception& error) {
+            return ImportError("mesh.wear", error.what());
+        }
+    }
+
+    std::ofstream outFile(output_path, std::ios::binary);
+    if (!outFile) {
+        std::cerr << "Error: Could not open output file " << output_path << std::endl;
+        return false;
+    }
+
+    LMeshHeader header;
+    header.magic = windStream     ? Luminumbra::Authoring::kLMeshWindMagic
+                   : g_bake_wear  ? luminumbra::authoring::kWearMeshMagic
+                   : has_material ? Luminumbra::Authoring::kLMeshMagic
+                                  : Luminumbra::Authoring::kLMeshLegacyMagic;
+    header.vertexCount = (uint32_t)unique_vertex_count;
+    header.indexCount = (uint32_t)optimized_indices.size();
+    std::copy(sphere.begin(), sphere.end(), header.boundingSphere);
+
+    outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
+    static_assert(offsetof(Vertex, wind) == 32);
+    for (const auto& vertex : optimized_vertices)
+        outFile.write(reinterpret_cast<const char*>(&vertex), offsetof(Vertex, wind));
+    outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
+                  static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
+    if (windStream) {
+        for (const auto& vertex : optimized_vertices)
+            outFile.write(reinterpret_cast<const char*>(vertex.wind.data()), sizeof(vertex.wind));
+    } else if (g_bake_wear) {
+        outFile.write(reinterpret_cast<const char*>(wear.data()),
+                      static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
+    } else if (has_material) {
+        outFile.write(reinterpret_cast<const char*>(&material), sizeof(material));
+        if (maps.roles)
+            outFile.write(reinterpret_cast<const char*>(&maps), sizeof(maps));
+        if (glass.transmission > 0)
+            outFile.write(reinterpret_cast<const char*>(&glass), sizeof(glass));
+    }
+    outFile.close();
+    if (!outFile)
+        return ImportError("mesh.output", "Failed to write static mesh.");
+
+    return static_cast<bool>(outFile);
+}
+
+namespace {
+// A companion authenticates the exact mesh bytes. Finish all four pairs before
+// replacing any of them, keeping previous files available for rollback.
+class LibraryLodStage {
+    std::filesystem::path directory;
+    std::vector<std::filesystem::path> files;
+
+    std::filesystem::path Previous(const std::filesystem::path& path) const {
+        auto backup = directory / path.filename();
+        backup += ".prev";
+        return backup;
+    }
+
+public:
+    LibraryLodStage() = default;
+    LibraryLodStage(const LibraryLodStage&) = delete;
+    LibraryLodStage& operator=(const LibraryLodStage&) = delete;
+
+    bool Begin(std::string& mesh, const Luminumbra::Kit::LodBuild& build) {
+        namespace fs = std::filesystem;
+        files = {mesh, mesh + ".matlib.json"};
+        for (auto level = build.firstGenerated; level < build.levels.size(); ++level) {
+            const auto path = Luminumbra::Rendering::LodMeshPath(mesh, static_cast<int>(level));
+            files.emplace_back(path);
+            files.emplace_back(path + ".matlib.json");
+        }
+        std::error_code error;
+        for (const auto& path : files) {
+            const auto status = fs::symlink_status(path, error);
+            if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status))
+                return ImportError("mesh.output", "Cannot replace " + path.string());
+        }
+        const fs::path stage = mesh + ".lod-stage";
+        if (!fs::create_directory(stage, error))
+            return ImportError("mesh.output", "Cannot create " + stage.string());
+        directory = stage;
+        mesh = (directory / files.front().filename()).string();
+        return true;
+    }
+
+    bool Publish() {
+        namespace fs = std::filesystem;
+        std::error_code error;
+        for (auto it = files.begin(); it != files.end(); ++it) {
+            const auto staged = directory / it->filename();
+            if (fs::exists(*it, error))
+                fs::rename(*it, Previous(*it), error);
+            if (!error)
+                fs::rename(staged, *it, error);
+            if (!error)
+                continue;
+
+            // The failed rename may already have moved this level's previous file.
+            bool restored = true;
+            for (auto restore = files.begin(); restore <= it; ++restore) {
+                const auto previous = Previous(*restore);
+                if (fs::exists(previous, error))
+                    fs::rename(previous, *restore, error);
+                else if (!error && restore != it)
+                    fs::remove(*restore, error);
+                if (error)
+                    restored = false;
+            }
+            if (!restored) {
+                // Keep the only remaining copies if the filesystem also refuses rollback.
+                const auto recovery = directory.string();
+                directory.clear();
+                return ImportError("mesh.output", "Cannot restore all files. Check " + recovery);
+            }
+            return ImportError("mesh.output", "Cannot publish " + it->string());
+        }
+        return true;
+    }
+
+    ~LibraryLodStage() {
+        std::error_code error;
+        if (!directory.empty())
+            std::filesystem::remove_all(directory, error);
+    }
+};
+} // namespace
+
+static bool ProcessMesh(const std::string& input_path,
+                        const std::string& output_path,
+                        bool kit,
+                        Luminumbra::Kit::LodBuild* lods = nullptr,
+                        const Luminumbra::Kit::LibraryOptions& library = {},
+                        bool emit_lods = false,
+                        bool skinnedMorph = false) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
-    if (cgltf_parse_file(&options, input_path.c_str(), &data) != cgltf_result_success) {
+    const auto parsed = lods && !lods->source.empty()
+                            ? cgltf_parse(&options, lods->source.data(), lods->source.size(), &data)
+                            : cgltf_parse_file(&options, input_path.c_str(), &data);
+    if (parsed != cgltf_result_success) {
         std::cerr << "Error: Could not parse glTF file: " << input_path << std::endl;
         return false;
     }
 
+    if (skinnedMorph && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
+                         data->buffers[0].uri || data->skins_count != 1 || !data->meshes_count ||
+                         data->meshes_count > anim::kSkinBoneCaps.size() ||
+                         data->extensions_used_count || data->extensions_required_count)) {
+        cgltf_free(data);
+        return ImportError("morph.profile",
+                           "Use one embedded GLB buffer and one skin without extensions.");
+    }
+    std::vector<std::uint8_t> decoded;
+    if (kit && !Luminumbra::Kit::PrepareGeometry(data, decoded)) {
+        cgltf_free(data);
+        return false;
+    }
+    if (kit && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
+                data->buffers[0].uri)) {
+        cgltf_free(data);
+        return ImportError("kit.buffer", "Kit parts require one embedded GLB buffer.");
+    }
     if (cgltf_load_buffers(&options, data, input_path.c_str()) != cgltf_result_success) {
-        std::cerr << "Error: Could not load glTF buffers for: " << input_path << std::endl;
+        cgltf_free(data);
+        return ImportError("mesh.buffer", "Could not load glTF buffers for: " + input_path);
+    }
+
+    if (!ValidateMeshStorage(*data)) {
         cgltf_free(data);
         return false;
     }
 
+    if (skinnedMorph) {
+        for (size_t i = 0; i < data->accessors_count; ++i) {
+            if (data->accessors[i].is_sparse) {
+                cgltf_free(data);
+                return ImportError("morph.sparse", "Expand sparse accessors before conversion.");
+            }
+        }
+    }
     if (cgltf_validate(data) != cgltf_result_success) {
         std::cerr << "Error: Invalid glTF data: " << input_path << std::endl;
         cgltf_free(data);
         return false;
     }
 
+    KitWind wind;
+    if (kit && !ValidateKitWind(*data, wind)) {
+        cgltf_free(data);
+        return false;
+    }
+    // Explicit wear bakes retain their existing format for color-only inputs.
+    wind.response = wind.response && !data->skins_count && !g_bake_wear;
+    const bool windStream = wind.authored || wind.response;
+    if (lods) {
+        lods->authoredWind = wind.authored;
+        lods->windStream = windStream;
+    }
+    if (kit && output_path.ends_with(".finishes.json")) {
+        const bool ok = Luminumbra::Kit::CompileKitMaterials(*data, output_path);
+        cgltf_free(data);
+        return ok;
+    }
+    Luminumbra::Kit::LibraryImport bindings;
+    if (!bindings.Validate(*data, kit, library)) {
+        cgltf_free(data);
+        return false;
+    }
+    const bool linked = !bindings.references.empty();
+    if (linked && lods && g_bake_wear) {
+        cgltf_free(data);
+        return ImportError("matlib.wear", "Library LODs require LMSH. Omit --bake-wear.");
+    }
+    // Identical geometry can have the same digest across different profiles.
+    // Check every mesh we will replace before writing even the texture index.
+    if (!linked) {
+        const auto clean = [](const std::string& path) {
+            std::error_code error;
+            return !std::filesystem::exists(path + ".matlib.json", error) && !error;
+        };
+        bool ready = clean(output_path);
+        if (skinnedMorph && emit_lods) {
+            for (int level = 1; ready && level <= 2; ++level) {
+                ready = clean(Luminumbra::Rendering::LodMeshPath(output_path, level));
+            }
+        }
+        if (lods) {
+            for (auto level = lods->firstGenerated; ready && level < lods->levels.size(); ++level)
+                ready =
+                    clean(Luminumbra::Rendering::LodMeshPath(output_path, static_cast<int>(level)));
+        }
+        if (!ready) {
+            cgltf_free(data);
+            return ImportError("matlib.stale",
+                               "Choose an output without an old library companion.");
+        }
+    }
+    // Standalone kits publish an index even for zero maps. Library-bound parts
+    // sample shared tiles and carry no textures of their own.
+    const bool write_texture_index = kit && !linked;
+    if (write_texture_index &&
+        !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
+        cgltf_free(data);
+        return false;
+    }
+    if (!kit) {
+        for (size_t i = 0; i < data->extensions_required_count; ++i) {
+            const std::string_view name(data->extensions_required[i]);
+            if (name != "KHR_texture_transform" && name != GlassImport::kTransmission &&
+                name != GlassImport::kIor && name != GlassImport::kVolume) {
+                ImportError("extension.unsupported", data->extensions_required[i]);
+                cgltf_free(data);
+                return false;
+            }
+        }
+    }
+
     // Skinned assets take the LMS2 path; unskinned input continues through the
-    // LMSH writer below. Identity geometry retains its existing byte layout;
+    // static writer below. Identity geometry retains its existing byte layout;
     // scene instances and transforms are now baked into the static geometry.
+    uint32_t skinRole = UINT32_MAX;
+    std::vector<size_t> skinLevels;
+    if (!SkinProfile(*data, skinRole, skinLevels)) {
+        cgltf_free(data);
+        return false;
+    }
     if (data->skins_count > 0) {
         std::vector<const cgltf_node*> selected;
         if (!SelectedSceneNodes(data, selected)) {
@@ -1349,13 +2774,32 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
             std::any_of(selected.begin(), selected.end(), [](const cgltf_node* node) {
                 return node->mesh && node->skin;
             });
-        if (skinned) {
-            const bool ok = process_skinned_gltf(data, input_path, output_path);
+        if (skinned || skinnedMorph) {
+            if (lods) {
+                cgltf_free(data);
+                return ImportError("kit.lod.static", "Generation requires static geometry.");
+            }
+            if (skinRole != UINT32_MAX && emit_lods) {
+                cgltf_free(data);
+                return ImportError("skin.lod.chain", "Supply authored levels without --emit-lods.");
+            }
+            const bool ok = process_skinned_gltf(
+                data, input_path, output_path, skinRole, skinLevels, skinnedMorph, emit_lods);
             cgltf_free(data);
             return ok;
         }
     }
 
+    if (skinRole != UINT32_MAX) {
+        cgltf_free(data);
+        return ImportError("skin.lod.role", "A body_role requires skinned geometry.");
+    }
+    std::vector<GlassImport::Material> optics(data->materials_count);
+    if (!GlassImport::Read({data->json, data->json_size}, data->textures_count, optics, kit)) {
+        cgltf_free(data);
+        return ImportError("material.glass_volume",
+                           "Invalid static glass extensions, maps or factors.");
+    }
     std::vector<StaticInstance> instances;
     if (!CollectStaticInstances(data, instances)) {
         cgltf_free(data);
@@ -1363,6 +2807,10 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
     }
     std::vector<Vertex> master_raw_vertices;
     std::vector<uint32_t> master_indices;
+    std::vector<Luminumbra::Kit::LodPrimitive> primitives;
+    Luminumbra::Kit::LodSurface surface;
+    bool selected_material = false;
+    bool mixed = false;
     // --primitive keeps identifying a source mesh primitive, independently of
     // node traversal order. Every selected instance of that primitive is baked.
     std::vector<size_t> primitiveOffsets(data->meshes_count, 0);
@@ -1374,13 +2822,58 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
             const size_t primitiveIndex = primitiveOffsets[meshIndex] + i;
             if (g_only_primitive >= 0 && primitiveIndex != static_cast<size_t>(g_only_primitive))
                 continue;
+            LMeshMaterial part;
+            const auto* source = instance.mesh->primitives[i].material;
+            const auto properties =
+                source ? optics[cgltf_material_index(data, source)] : GlassImport::Material{};
+            if (!StaticMaterialFor(source, part, kit)) {
+                cgltf_free(data);
+                return false;
+            }
+            if (properties.optics.transmission > 0 && part.base_color[3] <= 0) {
+                cgltf_free(data);
+                return ImportError("material.glass_volume", "Expected positive glass coverage.");
+            }
+            LMeshMaps maps;
+            if (kit && source && (part != LMeshMaterial{} || source->emissive_texture.texture)) {
+                const auto& base = source->pbr_metallic_roughness.base_color_texture;
+                const auto& emission = source->emissive_texture;
+                if (base.texture && emission.texture && base.texcoord != emission.texcoord) {
+                    cgltf_free(data);
+                    return ImportError("material.uv", "Base and emission maps need one UV set.");
+                }
+                maps.roles = (base.texture ? LMeshMaps::kBase : 0u) |
+                             (emission.texture ? LMeshMaps::kEmissive : 0u);
+                if (maps.roles)
+                    maps.material = static_cast<std::uint32_t>(cgltf_material_index(data, source));
+            }
+            if (selected_material && (part != surface.material ||
+                                      properties.optics != surface.glass || maps != surface.maps)) {
+                mixed = true;
+                if (!kit && !emit_lods) {
+                    cgltf_free(data);
+                    return ImportError(
+                        "material.mixed",
+                        "Use --primitive to compile distinct kit materials separately.");
+                }
+            }
+            surface = {part, properties.optics, maps};
+            selected_material = true;
             if (!AppendStaticPrimitive(instance.mesh->primitives[i],
                                        instance,
                                        primitiveIndex,
                                        master_raw_vertices,
-                                       master_indices)) {
+                                       master_indices,
+                                       properties.uv,
+                                       wind,
+                                       maps.roles == LMeshMaps::kEmissive)) {
                 cgltf_free(data);
                 return false;
+            }
+            if (lods || linked) {
+                primitives.push_back({master_raw_vertices.size(),
+                                      master_indices.size(),
+                                      source ? static_cast<int>(source - data->materials) : -1});
             }
         }
     }
@@ -1390,6 +2883,21 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
         cgltf_free(data);
         return false;
     }
+
+    cgltf_free(data);
+    // One LMS4 record describes one surface. Multi-draw kits keep their
+    // separate prefab/range bindings. Never apply the last slot to every draw.
+    if (mixed || linked || emit_lods || (kit && (windStream || g_bake_wear)))
+        surface = {};
+    if (lods)
+        lods->surface = surface;
+    LibraryLodStage stage;
+    std::string mesh_path = output_path;
+    if (linked && lods && !stage.Begin(mesh_path, *lods))
+        return false;
+    if (lods && !Luminumbra::Kit::GenerateLods(
+                    mesh_path, master_raw_vertices, master_indices, primitives, *lods))
+        return false;
 
     // Now, run the optimization pipeline on the combined geometry
     std::vector<unsigned int> remap(master_raw_vertices.size());
@@ -1411,17 +2919,25 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
                               sizeof(Vertex),
                               remap.data());
 
-    meshopt_optimizeVertexCache(optimized_indices.data(),
-                                optimized_indices.data(),
-                                optimized_indices.size(),
-                                unique_vertex_count);
-    meshopt_optimizeOverdraw(optimized_indices.data(),
-                             optimized_indices.data(),
-                             optimized_indices.size(),
-                             &optimized_vertices[0].pos[0],
-                             unique_vertex_count,
-                             sizeof(Vertex),
-                             1.05f);
+    // Cache and overdraw passes reorder triangles. Never move a triangle
+    // through a library draw boundary. Vertex fetch preserves index order.
+    if (linked && primitives.size() > 1) {
+        if (g_max_tris && optimized_indices.size() / 3 > g_max_tris) {
+            return ImportError("matlib.lod", "Simplify separate material ranges with --primitive.");
+        }
+    } else {
+        meshopt_optimizeVertexCache(optimized_indices.data(),
+                                    optimized_indices.data(),
+                                    optimized_indices.size(),
+                                    unique_vertex_count);
+        meshopt_optimizeOverdraw(optimized_indices.data(),
+                                 optimized_indices.data(),
+                                 optimized_indices.size(),
+                                 &optimized_vertices[0].pos[0],
+                                 unique_vertex_count,
+                                 sizeof(Vertex),
+                                 1.05f);
+    }
     meshopt_optimizeVertexFetch(optimized_vertices.data(),
                                 optimized_indices.data(),
                                 optimized_indices.size(),
@@ -1453,6 +2969,8 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
                                                          &result_error);
         simplified.resize(simplified_count);
         optimized_indices.swap(simplified);
+        if (linked)
+            primitives.front().indexEnd = optimized_indices.size();
         meshopt_optimizeVertexCache(optimized_indices.data(),
                                     optimized_indices.data(),
                                     optimized_indices.size(),
@@ -1469,63 +2987,46 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
                   << g_max_tris << ", rel error " << result_error << ")" << std::endl;
     }
 
-    float min_ext[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-    float max_ext[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-
-    for (const auto& v : optimized_vertices) {
-        min_ext[0] = std::min(min_ext[0], v.pos[0]);
-        min_ext[1] = std::min(min_ext[1], v.pos[1]);
-        min_ext[2] = std::min(min_ext[2], v.pos[2]);
-        max_ext[0] = std::max(max_ext[0], v.pos[0]);
-        max_ext[1] = std::max(max_ext[1], v.pos[1]);
-        max_ext[2] = std::max(max_ext[2], v.pos[2]);
-    }
-
-    float sphere[4];
-    sphere[0] = (min_ext[0] + max_ext[0]) / 2.0f;
-    sphere[1] = (min_ext[1] + max_ext[1]) / 2.0f;
-    sphere[2] = (min_ext[2] + max_ext[2]) / 2.0f;
-
-    float dx = max_ext[0] - sphere[0];
-    float dy = max_ext[1] - sphere[1];
-    float dz = max_ext[2] - sphere[2];
-    sphere[3] = sqrtf(dx * dx + dy * dy + dz * dz);
-
-    if (!std::all_of(
-            std::begin(sphere), std::end(sphere), [](float v) { return std::isfinite(v); })) {
-        cgltf_free(data);
-        return ImportError("mesh.bounds",
-                           "Compiled bounding sphere exceeds the finite mesh format.");
-    }
-
-    std::ofstream outFile(output_path, std::ios::binary);
-    if (!outFile) {
-        std::cerr << "Error: Could not open output file " << output_path << std::endl;
-        cgltf_free(data);
+    if (!WriteStaticMeshFile(mesh_path,
+                             optimized_vertices,
+                             optimized_indices,
+                             surface,
+                             write_texture_index,
+                             windStream))
         return false;
+    if (!bindings.Write(mesh_path, library.pin, primitives, optimized_indices.size()))
+        return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
+    if (linked && lods) {
+        for (auto level = lods->firstGenerated; level < lods->levels.size(); ++level) {
+            const auto path =
+                Luminumbra::Rendering::LodMeshPath(mesh_path, static_cast<int>(level));
+            const auto& measured = lods->levels[level];
+            if (!bindings.Write(path, library.pin, measured.draws, measured.triangles * 3))
+                return ImportError("mesh.output", "Failed to write LOD material bindings.");
+        }
+        if (!stage.Publish())
+            return false;
     }
-
-    LMeshHeader header;
-    header.magic = *reinterpret_cast<const uint32_t*>("LMSH");
-    header.vertexCount = (uint32_t)unique_vertex_count;
-    header.indexCount = (uint32_t)optimized_indices.size();
-    memcpy(header.boundingSphere, sphere, sizeof(sphere));
-
-    outFile.write(reinterpret_cast<const char*>(&header), sizeof(LMeshHeader));
-    outFile.write(reinterpret_cast<const char*>(optimized_vertices.data()),
-                  static_cast<std::streamsize>(unique_vertex_count * sizeof(Vertex)));
-    outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
-                  static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    outFile.close();
-
     std::cout << "Successfully processed '" << input_path << "' -> '" << output_path << "'"
               << std::endl;
     std::cout << "  - Vertices: " << master_raw_vertices.size() << " -> " << unique_vertex_count
               << std::endl;
     std::cout << "  - Indices: " << optimized_indices.size() << std::endl;
 
-    cgltf_free(data);
-    return static_cast<bool>(outFile);
+    return true;
+}
+
+bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
+                                      std::span<const LodVertex> optimized_vertices,
+                                      std::span<const uint32_t> optimized_indices,
+                                      bool windStream,
+                                      const LodSurface& surface) {
+    return WriteStaticMeshFile(
+        output_path, optimized_vertices, optimized_indices, surface, false, windStream);
+}
+
+bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
+    return ProcessMesh(input_path, output_path, false);
 }
 
 void process_gltf(const std::string& input_path, const std::string& output_path) {
@@ -1533,13 +3034,39 @@ void process_gltf(const std::string& input_path, const std::string& output_path)
 }
 
 int main(int argc, char* argv[]) {
+    if (argc > 1 && (std::string_view(argv[1]) == "--decode-ktx2" ||
+                     std::string_view(argv[1]) == "--encode-ktx2"))
+        return Luminumbra::Kit::TextureCommand(argc, argv) ? 0 : 1;
     g_only_primitive = -1;
     g_max_tris = 0;
+    g_bake_wear = false;
+    if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest") {
+        const Luminumbra::Kit::MeshCompiler compile = [](const std::string& input,
+                                                         const std::string& output,
+                                                         bool kit,
+                                                         Luminumbra::Kit::LodBuild* lods) {
+            return ProcessMesh(input, output, kit, lods);
+        };
+        return Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], compile) ? 0 : 1;
+    }
     if (argc < 3) {
         std::cerr << "Usage: AssetProcessor.exe <input.glb|input.png> "
                      "<output.lmesh|output.ltex|output.lmorph> "
                      "[target_size] [--preview-png] [--max-tris N]"
                   << std::endl;
+        std::cerr << "  --matlib DIR SHA256 REGISTRY: resolve static kit materials and write "
+                     "a .matlib.json companion for each library mesh, including emitted LODs\n";
+        std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
+                     "<physical_materials.json>\n";
+        std::cerr
+            << "  --skinned-morph [--emit-lods]: compile named skinned GLB targets to .lmesh\n";
+        std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";
+        std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
+                     "material bindings to .finishes.json\n";
+        std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
+        std::cerr << "  --texture-mode bc|basis: with --kit, write direct BC (default) or Basis "
+                     "Universal KTX2 maps\n";
+        std::cerr << "  --decode-ktx2|--encode-ktx2 KIND INPUT OUTPUT: transcode one kit map\n";
         std::cerr << "  --max-tris N: for.lmesh output, simplify toward N triangles, bounded by "
                      "topology and error (LOD0)"
                   << std::endl;
@@ -1576,13 +3103,37 @@ int main(int argc, char* argv[]) {
         });
     };
 
+    if (argc >= 4 && std::string_view(argv[3]) == "--skinned-morph") {
+        const bool lods = argc == 5 && std::string_view(argv[4]) == "--emit-lods";
+        if (!output_path.ends_with(".lmesh") || (argc != 4 && !lods)) {
+            return 1;
+        }
+        return ProcessMesh(argv[1], output_path, false, nullptr, {}, lods, true) ? 0 : 1;
+    }
+
+    if (argc == 4 && ends_with(output_path, ".glb")) {
+        const std::string_view mode(argv[3]);
+        if (mode == "--encode-kit" || mode == "--decode-kit")
+            return Luminumbra::Kit::TranscodeGeometry(argv[1], argv[2], mode == "--encode-kit") ? 0
+                                                                                                : 1;
+    }
+
     if (ends_with(output_path, ".lmorph")) {
-        if (argc != 3) {
+        const bool kit = (argc == 4 || argc == 6) && std::string(argv[3]) == "--kit";
+        if (argc == 6 && (std::string(argv[4]) != "--texture-mode" || !ParseTextureMode(argv[5])))
+            return 1;
+        if (argc != 3 && !kit) {
             std::cerr
                 << "Error: The static morph profile accepts no LOD/texture/primitive switches\n";
             return 1;
         }
-        return process_morph_gltf_checked(argv[1], output_path) ? 0 : 1;
+        MorphMaterialCheck check;
+        if (kit)
+            check = [&](const cgltf_data& data) {
+                return Luminumbra::Kit::ValidateKitMaterials(data) &&
+                       Luminumbra::Kit::WriteKitTextures(data, output_path, g_texture_mode);
+            };
+        return process_morph_gltf_checked(argv[1], output_path, check) ? 0 : 1;
     }
 
     if (ends_with(output_path, ".ltex")) {
@@ -1654,6 +3205,9 @@ int main(int argc, char* argv[]) {
     // budgets. The renderer (Luminumbra::Rendering::LodMeshPath / SelectTreeLod)
     // picks these by camera distance; missing variants fall back to LOD0. This is
     // a render-only optimization and does not change the LOD0 output.
+    Luminumbra::Kit::LibraryOptions library;
+    bool kit = false;
+    bool texture_mode = false;
     bool emit_lods = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -1671,15 +3225,46 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: --primitive needs an integer" << std::endl;
                 return 1;
             }
+        } else if (arg == "--matlib" && a + 3 < argc && library.directory.empty()) {
+            library = {argv[a + 1], argv[a + 2], argv[a + 3]};
+            a += 3;
+        } else if (arg == "--kit") {
+            kit = true;
+        } else if (arg == "--texture-mode" && a + 1 < argc) {
+            if (!ParseTextureMode(argv[++a]))
+                return 1;
+            texture_mode = true;
         } else if (arg == "--emit-lods") {
             emit_lods = true;
+        } else if (arg == "--bake-wear") {
+            g_bake_wear = true;
         } else {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
         }
     }
+    if (output_path.ends_with(".finishes.json") && (!kit || argc != 4)) {
+        ImportError("kit.finish", "Finish readback requires only --kit.");
+        return 1;
+    }
+    if (texture_mode && !kit) {
+        std::cerr << "Error: --texture-mode needs --kit" << std::endl;
+        return 1;
+    }
+    if (kit && emit_lods) {
+        if (max_tris || !output_path.ends_with(".lmesh")) {
+            std::cerr << "kit.lod: use an unmodified LOD0 and a .lmesh output\n";
+            return 1;
+        }
+        Luminumbra::Kit::LodBuild build;
+        return ProcessMesh(argv[1], output_path, true, &build, library) ? 0 : 1;
+    }
     g_max_tris = max_tris;
-    if (!process_gltf_checked(argv[1], output_path))
+    if (!library.directory.empty() && !kit) {
+        std::cerr << "Error: --matlib requires --kit" << std::endl;
+        return 1;
+    }
+    if (!ProcessMesh(argv[1], output_path, kit, nullptr, library, emit_lods))
         return 1;
 
     if (emit_lods) {
@@ -1702,7 +3287,7 @@ int main(int argc, char* argv[]) {
             const std::string lod_path = stem + ".lod" + std::to_string(lod) + kExt;
             std::cout << "Emitting LOD" << lod << " (target " << g_max_tris << " tris) -> '"
                       << lod_path << "'" << std::endl;
-            if (!process_gltf_checked(argv[1], lod_path))
+            if (!ProcessMesh(argv[1], lod_path, kit, nullptr, library, emit_lods))
                 return 1;
         }
     }

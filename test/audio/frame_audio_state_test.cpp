@@ -1,4 +1,5 @@
 #include "app/FrameAudioState.h"
+#include "app/WorldContentKit.h"
 
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
@@ -13,6 +14,13 @@ using Luminumbra::Client::App::FrameAudioState;
 
 class RecordingAudio final : public Luminumbra::Client::IAudioManager {
 public:
+    std::vector<Luminumbra::Client::PropVoice> props;
+    void PlayPropVoices(std::span<const Luminumbra::Client::PropVoice> batch) override {
+        props.insert(props.end(), batch.begin(), batch.end());
+    }
+    void ClearPropVoices() override {
+        props.clear();
+    }
     std::vector<std::string> stopped;
     bool Init() override {
         return true;
@@ -47,7 +55,30 @@ public:
     void SetMusicVolume(float) override {}
     void SetSfxVolume(float) override {}
     void SetBusVolume(BusId, float) override {}
-    bool StopEvent(AudioEventHandle, bool) override {
+    std::vector<AudioEventHandle> retired;
+    std::vector<float> biomeGains;
+    AudioEventHandle UpdateBiomeLoop(const AudioEventID& id,
+                                     AudioEventHandle handle,
+                                     const glm::vec3&,
+                                     float gain) override {
+        biomeGains.push_back(gain);
+        const AudioEventHandle expected = id == "ambient_wind" ? 7 : 8;
+        EXPECT_EQ(handle, gain == .5f && id == "ambient_wind" ? expected : 0u);
+        return expected;
+    }
+    float lastWetness = 0;
+    AudioEventHandle PlayPart(const Luminumbra::Client::App::PartSound& sound,
+                              std::uint64_t site,
+                              std::size_t lod,
+                              const glm::vec3&,
+                              float wetness) override {
+        EXPECT_EQ(sound.soundId, "sound_tuft");
+        EXPECT_EQ(lod, 0u);
+        lastWetness = wetness;
+        return site + 1;
+    }
+    bool StopEvent(AudioEventHandle handle, bool) override {
+        retired.push_back(handle);
         return true;
     }
     bool SetEventPosition(AudioEventHandle, const glm::vec3&) override {
@@ -61,7 +92,83 @@ public:
     }
 };
 
+TEST(BiomeEnvironment, ListenerCrossfadesWithoutRestartingOrStoppingGlobalBeds) {
+    FrameAudioState frame;
+    RecordingAudio backend;
+    frame.UpdateBiomeBeds(backend, {}, {});
+    EXPECT_TRUE(backend.biomeGains.empty());
+    frame.UpdateBiomeBeds(backend, {}, {{"ambient_wind", 1.0f}});
+    const std::map<AudioEventID, float> border{{"ambient_wind", .5f}, {"frogs", .5f}};
+    frame.UpdateBiomeBeds(backend, {}, border);
+    frame.UpdateBiomeBeds(backend, {}, border);
+    EXPECT_EQ(backend.biomeGains, (std::vector<float>{1.0f, .5f, .5f}));
+    frame.UpdateBiomeBeds(backend, {}, {{"frogs", .5f}});
+    EXPECT_EQ(backend.retired, (std::vector<AudioEventHandle>{7}));
+    frame.Reset(&backend);
+    EXPECT_EQ(backend.retired, (std::vector<AudioEventHandle>{7, 8}));
+    EXPECT_TRUE(backend.stopped.empty());
+    EXPECT_TRUE(frame.biomeBeds.empty());
+}
+
+TEST(FrameAudioState, PropRecordingChoicePreservesFallbackAndWorldLifetime) {
+    using namespace Luminumbra::Client::PropAudio;
+    FrameAudioState frame;
+    RecordingAudio backend;
+    Cue cue{{{42, 1, "latch"}, 1, "contact"},
+            Layer::Contact,
+            8050,
+            {1, 2, 3},
+            {480, 120, 0.5f, 1, 0.1f, 400, "unavailable", false}};
+    auto invalid = cue;
+    invalid.phase = invalid.recipe.samples;
+    EXPECT_THROW(frame.props.Submit(invalid), std::invalid_argument);
+    ASSERT_TRUE(frame.props.Submit(cue));
+    cue.recipe.suppress_recording = true;
+    ++cue.event.ordinal;
+    cue.sample += kTick;
+    ASSERT_TRUE(frame.props.Submit(cue));
+    frame.props.Flush(&backend);
+    ASSERT_EQ(backend.props.size(), 2u);
+    const auto& first = backend.props[0];
+    const auto& second = backend.props[1];
+    EXPECT_EQ(first.recording, "unavailable");
+    EXPECT_TRUE(second.recording.empty());
+    EXPECT_EQ(second.sample - first.sample, kTick);
+    EXPECT_EQ(first.point, cue.point);
+    ASSERT_EQ(first.fallback.size(), cue.recipe.samples);
+    EXPECT_GT(first.fallback.front(), 0);
+    EXPECT_EQ(first.fallback.back(), 0);
+    EXPECT_EQ(first.fallback, second.fallback);
+    frame.props.Flush(&backend);
+    EXPECT_EQ(backend.props.size(), 2u);
+    frame.Reset(&backend);
+    EXPECT_TRUE(backend.props.empty());
+    EXPECT_TRUE(frame.props.Submit(cue));
+}
+
+TEST(FrameAudioState, RustleUpdatesOneSiteAndRetiresOnChangeLossAndReset) {
+    using namespace Luminumbra::Client::App;
+    const PartSound sound{"sound_tuft", "ambient_forest", AcousticClass::Rustle, 2};
+    FrameAudioState state;
+    RecordingAudio audio;
+    state.UpdateRustle(audio, &sound, 5, {}, 0);
+    state.UpdateRustle(audio, &sound, 5, {}, 0.8f);
+    EXPECT_TRUE(audio.retired.empty());
+    EXPECT_EQ(state.rustleHandle, 6u);
+    EXPECT_FLOAT_EQ(audio.lastWetness, 0.8f);
+    state.UpdateRustle(audio, &sound, 9, {}, 0);
+    state.UpdateRustle(audio, nullptr, 0, {}, 0);
+    EXPECT_EQ(state.rustleHandle, 0u);
+    state.UpdateRustle(audio, &sound, 12, {}, 0);
+    state.Reset(&audio);
+    EXPECT_EQ(audio.retired, (std::vector<AudioEventHandle>{6, 10, 13}));
+    EXPECT_EQ(state.rustleHandle, 0u);
+}
+
 void ExpectFresh(const FrameAudioState& audio) {
+    EXPECT_TRUE(audio.soundscape.recent.empty());
+    EXPECT_EQ(audio.soundscape.attempt, 0u);
+    EXPECT_DOUBLE_EQ(audio.soundscape.seconds, 0.);
     EXPECT_TRUE(audio.pendingThunder.empty());
     EXPECT_TRUE(audio.stride.empty());
     EXPECT_FALSE(audio.footInitialized);
@@ -92,10 +199,13 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
         EXPECT_FALSE(audio.PlayerFootstep({0.0f, 0.0f, 0.0f}, 0.5f));
         EXPECT_FALSE(audio.PlayerFootstep({1.5f, 0.0f, 0.0f}, 0.5f));
         audio.AdvanceTimers(0.49f);
+        audio.soundscape.seconds = 2.5;
+        audio.soundscape.attempt = 4;
+        audio.soundscape.recent["forest"] = {"owl"};
         audio.thunderTimer = 21.5f;
         audio.sunUp = 1;
         audio.pendingThunder.push_back(
-            {.strike_tick = 1, .fired_at_seconds = 0.0, .distance_m = 343.0f, .magnitude = 1.0f});
+            {.event = {.strike_tick = 1, .magnitude = 1.0f}, .distance_m = 343.0f});
     }
     audio.Reset();
     ExpectFresh(audio);

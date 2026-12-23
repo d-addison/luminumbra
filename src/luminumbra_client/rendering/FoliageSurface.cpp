@@ -1,11 +1,55 @@
 #include "rendering/FoliageSurface.h"
 
+#include "core/FoliageDirectory.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 
 #include <algorithm>
 #include <cmath>
 
 namespace Luminumbra::Rendering {
+
+bool LoadWorldFoliage(FoliagePass& pass,
+                      const std::filesystem::path& data_root,
+                      const Systems::SHIELD_WorldSystem& world,
+                      std::optional<glm::vec2> spawn) {
+    const auto directory = Client::ResolveFoliageDirectory(data_root.parent_path());
+    return pass.load_scatter_set(directory / "scatter_set.json",
+                                 world.biomes_enabled() ? &world.biome_table() : nullptr,
+                                 world.get_seed(),
+                                 spawn,
+                                 nullptr,
+                                 nullptr,
+                                 data_root / "common/atlas_content.json");
+}
+
+std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
+                                                        const glm::ivec3& coords) {
+    static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
+    FoliageScatterInput column;
+    column.chunk_xz = {coords.x, coords.z};
+    column.extent_m = static_cast<float>(CHUNK_SIZE_X);
+    column.origin = {static_cast<float>(coords.x * CHUNK_SIZE_X),
+                     0,
+                     static_cast<float>(coords.z * CHUNK_SIZE_Z)};
+    const float center_x = column.origin.x + .5f * column.extent_m;
+    const float center_z = column.origin.z + .5f * column.extent_m;
+    const float height = world.GetTerrainHeightAt(center_x, center_z);
+    const float bottom = static_cast<float>(coords.y * CHUNK_SIZE_Y);
+    if (height < bottom || height >= bottom + CHUNK_SIZE_Y)
+        return std::nullopt;
+    column.biome_id = world.BiomeIdAt(center_x, center_z);
+    if (world.biomes_enabled() && world.biome_table().blend_width_m() > 0) {
+        column.sample_climate(world.biome_table(),
+                              [&](float x, float z) { return world.BiomeClimateAt(x, z); });
+    } else if (world.biomes_enabled()) {
+        column.sample_density([&](float x, float z) {
+            return world.biome_table().vegetation_for(world.BiomeIdAt(x, z)).density;
+        });
+    } else {
+        column.density = .3f;
+    }
+    return column;
+}
 
 FoliagePass::SurfaceSample FoliageSurfaceQuery(void* ctx, float world_x, float world_z) {
     FoliagePass::SurfaceSample s;

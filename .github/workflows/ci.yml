@@ -1,10 +1,13 @@
 name: CI
 
 on:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main, devel]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+    # No job reads PR labels, so label changes never start or cancel a run.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main, devel]
   workflow_dispatch:
     inputs:
@@ -36,8 +39,27 @@ concurrency:
   # groups and never cancel. PR runs share workflow/ref and cancel older runs,
   # except edited events without changes.base: these use a unique, non-cancelling
   # group so title/body edits cannot interrupt validation on the same PR ref.
-  group: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && !github.event.changes.base) && format('{0}-metadata-{1}', github.workflow, github.run_id) || github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}', github.workflow, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) || github.event_name == 'push' && github.ref == 'refs/heads/devel' && format('{0}-{1}-push', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && !github.event.changes.base) && github.event_name != 'push' && github.event_name != 'workflow_dispatch' }}
+  # Queue revisions must finish independently even if GitHub reuses the ref.
+  group: >-
+    ${{ github.event_name == 'merge_group' &&
+    format('{0}-queue-{1}', github.workflow, github.sha) ||
+    (github.event_name == 'pull_request' && github.event.action == 'edited' &&
+    !github.event.changes.base) &&
+    format('{0}-metadata-{1}', github.workflow, github.run_id) ||
+    github.event_name == 'workflow_dispatch' &&
+    format('{0}-manual-{1}', github.workflow, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+    format('{0}-{1}-{2}-{3}', github.workflow, github.ref, github.sha, github.run_id) ||
+    github.event_name == 'push' && github.ref == 'refs/heads/devel' &&
+    format('{0}-{1}-push', github.workflow, github.ref) ||
+    format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: >-
+    ${{ github.event_name != 'merge_group' &&
+    !(github.event_name == 'pull_request' &&
+    github.event.action == 'edited' &&
+    !github.event.changes.base) &&
+    github.event_name != 'push' &&
+    github.event_name != 'workflow_dispatch' }}
 
 env:
   QUALIFICATION_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -58,20 +80,22 @@ jobs:
       needs_python: ${{ steps.paths.outputs.needs_python }}
       needs_heavy: ${{ steps.paths.outputs.needs_heavy }}
       heavy_reason: ${{ steps.paths.outputs.heavy_reason }}
+      # Static analysis and the GNS probe skip documentation and reviewed Python PRs.
+      needs_native: ${{ steps.native-paths.outputs.needs_native }}
     steps:
       - name: Check out repository and PR history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Classify merge-base diff (all lanes for non-PR events)
+      - name: Classify PR or merge group diff
         id: paths
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
-          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          CI_BASE_REF: ${{ github.base_ref }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           # Use already-fetched base history; never execute the PR's classifier.
           # The explicit guard also handles bases predating the fail-open rules.
@@ -79,7 +103,8 @@ jobs:
             echo 'Classification uncertain or CI inputs changed; running all lanes'
             printf 'needs_cpp=true\nneeds_python=true\nneeds_heavy=true\nheavy_reason=classification_uncertain\n' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
              [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
              [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_lanes
@@ -108,6 +133,43 @@ jobs:
           else
             all_lanes
           fi
+      - name: Classify native analysis paths
+        id: native-paths
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_HEAD_REPOSITORY: ${{ github.event_name == 'merge_group' && github.repository || github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.event.merge_group.base_ref == 'refs/heads/devel' && 'devel' || github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+        run: |
+          # Load policy from the base; old or invalid policy keeps native lanes on.
+          # Only documentation and reviewed Python PRs route these lanes to a skip.
+          all_native() {
+            echo 'needs_native=true' >> "$GITHUB_OUTPUT"
+          }
+          if { [ "$CI_EVENT" != pull_request ] && [ "$CI_EVENT" != merge_group ]; } ||
+             [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+             [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
+             [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
+            all_native
+          elif ! git diff --quiet "$CI_BASE_SHA" "$CI_HEAD_SHA" -- tools/ci/ .github/workflows/ scripts/; then
+            all_native
+          elif git show "$CI_BASE_SHA:tools/ci/ci_paths.py" > "$RUNNER_TEMP/trusted-native-paths.py"; then
+            rm -f "$RUNNER_TEMP/classified-native-paths.txt"
+            if GITHUB_OUTPUT="$RUNNER_TEMP/classified-native-paths.txt" python3 -I -B "$RUNNER_TEMP/trusted-native-paths.py" classify-native --root "$GITHUB_WORKSPACE" &&
+               python3 -I -B -c '
+          import pathlib, sys
+          rows = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert rows in (["needs_native=true"], ["needs_native=false"])
+          ' "$RUNNER_TEMP/classified-native-paths.txt"; then
+              cat "$RUNNER_TEMP/classified-native-paths.txt" >> "$GITHUB_OUTPUT"
+            else
+              all_native
+            fi
+          else
+            all_native
+          fi
 
 
   # Drafts cannot merge. ready_for_review reruns these jobs on the same head;
@@ -118,6 +180,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -131,19 +196,96 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install standalone Python test dependencies
-        if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil python3-jsonschema
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
+        uses: ./tools/ci/packages
+        with:
+          list: apt/python.txt
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: python3 -B tools/ci/ci_paths.py python-tests
+        run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2
+
+  # Advisory runtime qualification at the same minimum used by CMake.
+  python-floor:
+    name: Linux / Python floor
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py --python floor run {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Read the supported Python floor
+        id: floor
+        run: |
+          version=$(python3 -I -B tools/ci/check_python_floor.py --print-floor)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Select the floor interpreter
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.floor.outputs.version }}
+      - name: Install standalone Python test dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: pip/floor.txt
+          python: python3
+      - name: Run standalone Python contracts at the floor
+        run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2
+
+  linux-gcc-build-1:
+    name: Linux / GCC qualification build 1/4
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 1
+      expected-sha: ${{ inputs.expected_sha }}
+
+  linux-gcc-build-2:
+    name: Linux / GCC qualification build 2/4
+    needs: linux-gcc-build-1
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 2
+      expected-sha: ${{ inputs.expected_sha }}
+      previous-artifact: ${{ needs.linux-gcc-build-1.outputs.artifact }}
+
+  linux-gcc-build-3:
+    name: Linux / GCC qualification build 3/4
+    needs: linux-gcc-build-2
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 3
+      expected-sha: ${{ inputs.expected_sha }}
+      previous-artifact: ${{ needs.linux-gcc-build-2.outputs.artifact }}
+
+  linux-gcc-build-4:
+    name: Linux / GCC qualification build 4/4
+    needs: linux-gcc-build-3
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 4
+      expected-sha: ${{ inputs.expected_sha }}
+      previous-artifact: ${{ needs.linux-gcc-build-3.outputs.artifact }}
 
   linux:
-    name: ${{ matrix.shard == 0 && 'Linux / GCC full qualification' || format('Linux / GCC shard {0}/2', matrix.shard) }}
+    name: ${{ format('Linux / GCC shard {0}/3', matrix.shard) }}
     # The required-name aggregate and the producer guard both reject drafts.
-    needs: changes
+    needs: [changes, linux-gcc-build-4]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     # Promotion runs cannot restore devel-scoped caches. The cold build hit the
@@ -152,15 +294,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        # Routine and qualification runs use the same exact three-shard union.
+        shard: [1, 2, 3]
     env:
+      CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+      CI_JOB_TIMEOUT: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 400M
+      # Hold the restore and a cold build including Jolt and RmlUi PCHs.
+      # The cleanup step applies the smaller Actions cache budget.
+      CCACHE_MAXSIZE: 500M
+      CCACHE_SLOPPINESS: pch_defines,time_macros
     outputs:
       route: ${{ steps.route.outputs.route }}
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -174,9 +324,15 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record job start
+        shell: bash
+        run: date +%s > "$RUNNER_TEMP/job-start"
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Report validation route
         id: route
-        shell: bash
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         env:
           NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}
         run: |
@@ -192,7 +348,7 @@ jobs:
           echo "route=$route" >> "$GITHUB_OUTPUT"
       - name: Run registered local-check deadlines
         id: local-contracts
-        shell: bash
+        shell: python3 -I -B tools/ci/image/runner.py --pipefail run {0}
         env:
           LOCAL_CHECK_JUNIT: ${{ github.workspace }}/build/local-check-contracts/ctest.junit.xml
         run: |
@@ -216,14 +372,10 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         run: python tools/ci/qualification_capture.py preflight --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install build and test dependencies
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
-            xauth xorg-dev xvfb
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp != 'false') }}
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
       - name: Disable compiler cache for qualification captures
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -237,34 +389,88 @@ jobs:
           restore-keys: |
             linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             linux-x64-gcc-ccache-
-      - name: Prepare fresh RmlUi build root
+      - name: Download qualification build
+        if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.linux-gcc-build-4.outputs.artifact }}
+          path: ${{ runner.temp }}/gcc-checkpoint
+      - name: Restore qualification build tree and source timestamps
+        if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+        run: |
+          tar -xf "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+          rm "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+      - name: Stage pinned CMake dependencies
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Prepare fresh RmlUi build root
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}
         run: python3 -I -B tools/ci/rmlui_source.py init --root build/release
       - name: Configure
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: configure
-        run: >-
-          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
+        run: |
+          if [ "$CI_QUALIFICATION" = true ]; then
+            test -f build/release/CMakeCache.txt
+          else
+            cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
+              -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DINTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold
+          fi
       - name: Reset compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: build
-        run: cmake --build --preset release --parallel 4
+        env:
+          QUALIFICATION_BUILD_RESULT: ${{ needs.linux-gcc-build-4.result }}
+        run: |
+          if [ "$CI_QUALIFICATION" = true ]; then
+            test "$QUALIFICATION_BUILD_RESULT" = success
+            test -x build/release/bin/common_tests
+          else
+            cmake --build --preset release --parallel 4
+          fi
+      - name: Share the headless sweep with the seed shards
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Failed-only reruns can reuse this run's successful build.
+          name: world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}
+          path: build/release/bin/luminumbra_world_anomaly_sweep
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Linux / GCC shard ${{ matrix.shard }}/3" || true
       - name: Clean compiler cache before saving
-        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          CCACHE_MAXSIZE: 400M
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
-        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
-        # Cache writes are best-effort, including collisions on same-SHA reruns.
+        if: ${{ matrix.shard == 1 && needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true') }}
+        # Cache writes are best-effort, including collisions on same-SHA reruns. Only devel
+        # and main pushes save: pull requests restore the base branch's latest cache
+        # read-only, so the Actions cache budget holds one copy per branch, not one per PR.
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -280,14 +486,6 @@ jobs:
           ctest --preset release --show-only=json-v1 > build/release/ctest-discovery.json
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
             xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
-          # Inventory floor: checked on the full suite here and the shard union below.
-          # It exists to catch whole suites silently vanishing (a CMake guard flipping,
-          # discovery failing), not to be an exact inventory. Raise it when tests are
-          # added in bulk; lowering it needs a justification in the PR description.
-          # Require each developer target explicitly; total-count margin cannot hide one.
-          if [ '${{ matrix.shard }}' = 0 ]; then
-            python3 tools/ci/check_ctest_junit.py build/release/ctest.junit.xml --minimum-tests 2340 --require-test ConsoleFixture.CompleteInventoryDefaultsBindingsAndUnavailableRows --require-test UiFixture.DefaultPassiveHudRendersWithoutShellOrFocusAndCanBeDisabled --require-test DeveloperPersistence.DirectConstructionMatchesFactoryDefaultsAndInitializesRecords
-          fi
       - name: Qualify installed prefab runtime
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && steps.tests.outputs.prefab == 'true' }}
         timeout-minutes: 5
@@ -297,25 +495,15 @@ jobs:
             --ctest-report build/release/ctest.junit.xml \
             --output build/release/test-artifacts/prefab-runtime
       - name: Test over-the-wire networking
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard != 2 }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard == 1 }}
         run: |
           ctest --preset release --no-tests=error -R '^NetSoak$' \
             --parallel 1 --output-junit netsoak.junit.xml
-      - name: Bind manual qualification evidence
+      - name: Bind manual qualification shard evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)) }}
         env:
           QUALIFICATION_PRODUCERS: '{"identity":"${{ steps.identity.outcome }}","configure":"${{ steps.configure.outcome }}","build":"${{ steps.build.outcome }}","tests":"${{ steps.tests.outcome }}"}'
-        run: python tools/ci/qualification_capture.py write --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA" --binary build/release/bin/common_tests --junit build/release/ctest.junit.xml --output build/release/qualification-capture.json
-      - name: Upload manual qualification evidence
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)) }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qualification-linux-gcc-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/release/ctest.junit.xml
-            build/release/qualification-capture.json
-          if-no-files-found: error
-          retention-days: 30
+        run: python tools/ci/qualification_capture.py shard --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA" --shard ${{ matrix.shard }} --binary build/release/bin/common_tests --junit build/release/ctest.junit.xml --output build/release/qualification-shard.json
       - name: Upload test evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -339,17 +527,28 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+      - name: Acquire runtime assets for packaging
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') && ((github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) || matrix.shard == 1) }}
+        shell: bash
+        run: python3 -I -B tools/assets/acquire.py
       - name: Validate dormant and enabled Linux packaging
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') && ((github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) || matrix.shard == 1) }}
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-off
-          cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF
+          cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF -C scratch/offline-init.cmake
           test ! -e build/package-off/CPackConfig.cmake
-          python3 -I -B tools/assets/acquire.py
-          python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
-          cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
-          cmake --build build/package-linux --target package --parallel 4
+          if [ "$CI_QUALIFICATION" = true ]; then
+            # Reuse the completed target partitions; another cold package build
+            # would consume the test job's headroom. Match the packaging options.
+            cmake -S . -B build/release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -C scratch/offline-init.cmake \
+              -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=OFF
+            cmake --build build/release --target package --parallel 4
+          else
+            python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
+            cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -C scratch/offline-init.cmake \
+              -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
+            cmake --build build/package-linux --target package --parallel 4
+          fi
 
       - name: Upload shard JUnit
         if: always() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
@@ -360,35 +559,94 @@ jobs:
             build/release/ctest.junit.xml
             build/release/ctest.inventory.json
             build/release/ctest.partition.json
+            build/release/qualification-shard.json
             build/release/ctest-discovery.json
             build/release/netsoak.junit.xml
           if-no-files-found: error
           retention-days: 30
 
+      - name: Check job time headroom
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+        run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"
+
+  anomaly-sweep:
+    name: World anomaly sweep / seed ${{ matrix.seed }}
+    needs: [changes, linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [66, 145, 153]
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Download the headless sweep
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: world-anomaly-tool-${{ github.sha }}-${{ github.run_id }}
+          path: build/sweep
+      - name: Compare repeat bytes and require zero findings
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          tool=build/sweep/luminumbra_world_anomaly_sweep
+          chmod +x "$tool"
+          mkdir -p build/reports
+          report="build/reports/sweep-$SEED.json"
+          repeat="$RUNNER_TEMP/repeat-$SEED.json"
+          args=(--preset worlds/atlas/presets/flat_lands.json --seed "$SEED" --sampling-seed "$SEED" --samples-per-class 1)
+          "$tool" "${args[@]}" --out "$report"
+          "$tool" "${args[@]}" --out "$repeat"
+          cmp "$report" "$repeat"
+          python3 -B tools/world_anomaly_report.py "$report" --heatmap "build/reports/sweep-$SEED.png" --fail-on-findings
+      - name: Archive the original report and heatmap even on findings
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: world-anomaly-${{ github.sha }}-${{ github.run_id }}-seed-${{ matrix.seed }}-attempt-${{ github.run_attempt }}
+          path: build/reports/
+          if-no-files-found: error
+          retention-days: 14
+
   gns-compile-probe:
     name: GNS transport / compile probe
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
     # Building GameNetworkingSockets from source (FetchContent + protobuf
     # codegen) is several minutes on top of the project build, well past the
     # 15 minutes a syntax-only probe needed.
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install configure and GNS dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake extra-cmake-modules libabsl-dev \
-            libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libprotobuf-dev \
-            libssl-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config \
-            protobuf-compiler python3-numpy python3-pil wayland-protocols xorg-dev
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/gns.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: gns
       - name: Configure GNS and Tracy profile compile check
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/gns-probe
-          cmake --preset profile -B build/gns-probe "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" \
+          cmake --preset profile -B build/gns-probe "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -C scratch/offline-init.cmake \
             -DBUILD_TESTING=ON -DLUMINUMBRA_ENABLE_GNS=ON
       - name: Build production applications against GNS and pinned Tracy
         run: |
@@ -423,24 +681,23 @@ jobs:
     timeout-minutes: 60
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 250M
+      # As in Linux / GCC, trim to the Actions cache budget only after building.
+      CCACHE_MAXSIZE: 500M
+      CCACHE_SLOPPINESS: pch_defines,time_macros
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install build and test dependencies
-        run: |
-          sudo apt-get update
-          # mesa-vulkan-drivers supplies lavapipe, Mesa's software Vulkan driver.
-          # A hosted runner has no GPU and ships no Vulkan ICD at all, so without
-          # it vkCreateInstance fails outright and the Vulkan half of this lane
-          # can only ever report a null device. Discovery finds the ICD on its
-          # own; the file name carries an architecture suffix on some Mesa
-          # releases and not others, so do not pin a path to it.
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            mesa-vulkan-drivers ninja-build pkg-config python3-numpy \
-            python3-pil wayland-protocols xauth xorg-dev xvfb
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/diligent.txt
       - name: Disable compiler cache for qualification captures
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -454,16 +711,23 @@ jobs:
           restore-keys: |
             diligent-rhi-linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             diligent-rhi-linux-x64-gcc-ccache-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: diligent
       - name: Configure with Diligent RHI
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/release
-          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DLUMINUMBRA_ENABLE_DILIGENT=ON
+          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
+            -DLUMINUMBRA_ENABLE_DILIGENT=ON -DINTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold
       - name: Reset compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
-        run: ccache -z || true
+        run: |
+          ccache -z || true
+          date +%s > "$RUNNER_TEMP/ccache-build-start"
       - name: Build with Diligent RHI
+        id: build
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -481,11 +745,23 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
-        run: ccache -s || true
+        run: |
+          ccache -s || true
+          python3 -I -B tools/ci/ccache_report.py cleanups --label "Diligent RHI / software GL" || true
       - name: Clean compiler cache before saving
         if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        run: ccache --cleanup || true
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          CCACHE_MAXSIZE: 350M
+        run: |
+          # A finished build touched every entry it uses, so evict the rest: the saved
+          # cache then holds one full build and the next build has the rest of the cap
+          # for its misses without cleanups.
+          if [ "$BUILD_OUTCOME" = success ] && [ -s "$RUNNER_TEMP/ccache-build-start" ]; then
+            ccache --evict-older-than "$(( $(date +%s) - $(cat "$RUNNER_TEMP/ccache-build-start") + 60 ))s" || true
+          fi
+          ccache --cleanup || true
       - name: Save compiler cache
         if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
@@ -524,13 +800,15 @@ jobs:
 
   linux-result:
     name: Linux / GCC
-    needs: [changes, linux, python-contracts]
+    needs: [changes, linux, python-contracts, anomaly-sweep]
     # Keep invalid dependencies on the explicit failure path during cancellation.
     # Otherwise cancellation must stop the job even after its first guard.
-    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' }}
+    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' || (needs.anomaly-sweep.result != 'success' && (needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
+      CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+      CI_JOB_TIMEOUT: "5"
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
     steps:
@@ -546,8 +824,10 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record job start
+        run: date +%s > "$RUNNER_TEMP/job-start"
       - name: Reject invalid dependencies
-        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success') }}
+        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' || (needs.anomaly-sweep.result != 'success' && (needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false'))) }}
         run: |
           echo "Aggregate dependencies did not pass" >&2
           exit 1
@@ -572,16 +852,15 @@ jobs:
           pattern: gcc-junit-${{ github.sha }}-${{ github.run_id }}-shard-*-attempt-*
           path: build/gcc-shards
       - name: Merge shard JUnit and check inventory
+        id: tests
         if: needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false'
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          full=()
-          if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
-          python3 tools/ci/ctest_shards.py collect --directory build/gcc-shards \
-            --prefix gcc-junit-${{ github.sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
+          python3 tools/ci/ctest_shards.py collect --profile gcc --directory build/gcc-shards \
+            --prefix gcc-junit-${{ github.sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }}
           python3 tools/ci/ctest_shards.py merge --profile gcc --directory build/gcc-shards \
-            --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
+            --output build/release/ctest.junit.xml --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
           # The full discovery floor is enforced before the reviewed selection.
           minimum_tests=2340
           if [ "$CI_NEEDS_HEAVY" = false ]; then
@@ -594,9 +873,8 @@ jobs:
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          # The networking owner is shard 1, or shard 0 for full qualification.
+          # The networking owner is shard 1 on routine and qualification runs.
           owner=1
-          if [ "$CI_QUALIFICATION" = true ]; then owner=0; fi
           cp "build/gcc-shards/shard-$owner/ctest-discovery.json" build/release/ctest-discovery.json
           cp "build/gcc-shards/shard-$owner/netsoak.junit.xml" build/release/netsoak.junit.xml
           python3 tools/ci/check_acceptance_matrix.py \
@@ -604,6 +882,21 @@ jobs:
             --discovery build/release/ctest-discovery.json --ci-context \
             --execution-receipt build/release/test-artifacts/acceptance-execution.json \
             --preparation-receipt-file "$RUNNER_TEMP/acceptance-preparation-custody.json"
+      - name: Bind manual qualification evidence
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+        env:
+          QUALIFICATION_PRODUCERS: '{"tests":"${{ steps.tests.outcome }}"}'
+        run: python3 -B tools/ci/qualification_capture.py write --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA" --shards build/gcc-shards --junit build/release/ctest.junit.xml --output build/release/qualification-capture.json
+      - name: Upload manual qualification evidence
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-linux-gcc-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/release/ctest.junit.xml
+            build/release/qualification-capture.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload merged JUnit
         if: always() && needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -618,19 +911,30 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Check job time headroom
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+        run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"
+
   lint:
     name: Format changed files
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install formatting tool
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/format.txt
       - name: Check formatting
         run: scripts/lint.sh --format-only
 
@@ -639,25 +943,38 @@ jobs:
     name: Fast compile / GCC + clang-tidy
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      comparison_base: ${{ steps.compare-base.outputs.sha }}
+      sharded: ${{ steps.strict.outputs.sharded }}
+      matrix: ${{ steps.strict.outputs.matrix }}
+      scenes: ${{ steps.shader-scenes.outputs.needs_shader_scenes }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/scratch/fast-ccache
       CCACHE_MAXSIZE: 250M
       CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: pch_defines,time_macros
       CCACHE_REMOTE_STORAGE: ""
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Record the job start for the replay time budget
         # The replay budget is derived from the remaining job timeout, so setup
         # time (checkout, dependencies, configures) cannot push it past the limit.
+        shell: bash
         run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repository and comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Resolve the merged comparison base
         id: compare-base
         env:
           CI_EVENT: ${{ github.event_name }}
-          CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_PAYLOAD_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
           CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           # GitHub can build the pull-request merge commit against a newer base than
@@ -686,46 +1003,45 @@ jobs:
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
         run: python3 -I -B tools/ci/ci_paths.py classify-shader-scenes
       - name: Validate shader scene contracts
         run: python3 -I -B tools/gates/test_shader_scenes.py
       - name: Install offline shader compiler
-        # Slow Ubuntu mirrors stretch apt to 10-17 minutes; bound the index refresh
-        # and retry fetches. This refresh also serves the dependency step below.
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/shader.txt
       - name: Validate shader compiler contracts and all shader permutations
         run: |
           python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator
           python3 -I -B tools/ci/compile_shaders.py
       - name: Install fast validation dependencies
-        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
-        run: |
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            build-essential ccache clang-18 clang-tidy-18 cmake extra-cmake-modules \
-            libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
-            libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
-            wayland-protocols xorg-dev xvfb libgl1-mesa-dri
+        if: env.CI_TOOLCHAIN_IMAGE == '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
       - name: Restore fast dependency sources
         id: fast-deps
-        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        if: env.CI_TOOLCHAIN_IMAGE == '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: scratch/fast-deps
-          key: fast-deps-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vendor/CMakeLists.txt', 'tools/ci/deps-lock.json', 'tools/ci/offline_deps.py', 'tools/ci/path_safety.py', 'tools/ci/jolt_startup.py', 'cmake/jolt_startup.cmake', 'cmake/patches/jolt-startup.*') }}
+          key: sources-v1-${{ runner.os }}-core-${{ hashFiles('CMakeLists.txt', 'vendor/CMakeLists.txt', 'tools/ci/deps-lock.json', 'tools/ci/offline_deps.py', 'tools/ci/path_safety.py', 'tools/ci/jolt_startup.py', 'cmake/jolt_startup.cmake', 'cmake/patches/jolt-startup.*', 'vendor/rmlui/rmlui-6.1-source.json') }}
       - name: Populate missing fast dependency sources
-        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true') && steps.fast-deps.outputs.cache-hit != 'true'
+        if: env.CI_TOOLCHAIN_IMAGE == '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true') && steps.fast-deps.outputs.cache-hit != 'true'
         run: >-
-          python3 -I -B tools/ci/offline_deps.py snapshot
+          python3 -I -B tools/ci/offline_deps.py snapshot --profile core
           --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json
+      - name: Read fast dependency sources from the image
+        if: env.CI_TOOLCHAIN_IMAGE != '' && (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        run: python3 -I -B tools/ci/image/manifest.py seed
       - name: Verify and stage isolated fast dependency sources
         id: stage-deps
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         run: |
           for compiler in gcc clang; do
-            python3 -I -B tools/ci/offline_deps.py stage --build-local \
+            python3 -I -B tools/ci/offline_deps.py stage --build-local --profile core \
               --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json \
               --dest "scratch/fast-$compiler-deps" --init "scratch/fast-$compiler-init.cmake"
           done
@@ -737,7 +1053,7 @@ jobs:
             echo '::warning::FetchContent sources exceed the 500 MB save cap; using them only on this runner'
           fi
       - name: Save fast dependency sources
-        if: ${{ success() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.stage-deps.outputs.cacheable == 'true' && steps.fast-deps.outputs.cache-hit != 'true' }}
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (success() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.stage-deps.outputs.cacheable == 'true' && steps.fast-deps.outputs.cache-hit != 'true') }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -751,7 +1067,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
             -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
             -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
           cmake --build build/fast-gcc --target glad --parallel 2
           python3 -I -B tools/ci/rmlui_source.py init --root build/fast-clang
@@ -759,7 +1075,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
             -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
             -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
-            -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
+            -DLUMINUMBRA_ENABLE_STATIC_PREVIEW=ON -DLUMINUMBRA_RECOVERY_LAB=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
           cmake --build build/fast-clang --target glad --parallel 2
       - name: Render and compare software shader scenes
@@ -776,6 +1092,7 @@ jobs:
           path: build/fast-gcc/shader-scene-capture
           if-no-files-found: error
       - name: Replay selected compiles and both tidy configurations
+        id: fast-checks
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
@@ -789,13 +1106,14 @@ jobs:
             --build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY" \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" \
-            --evidence-file build/fast-checks-evidence.json "${full[@]}"
+            --scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT" \
+            --evidence-file "$RUNNER_TEMP/fast-checks-evidence.json" "${full[@]}"
       - name: Upload fast selection and replay evidence
         if: always() && steps.route.outputs.native != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fast-checks-evidence
-          path: build/fast-checks-evidence.json
+          path: ${{ runner.temp }}/fast-checks-evidence.json
           if-no-files-found: error
       - name: Report runner-local compiler cache statistics
         if: always() && steps.route.outputs.native != 'false'
@@ -804,52 +1122,130 @@ jobs:
             ccache --show-stats >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Ratchet strict diagnostics in the client libraries
-        # Changed client translation units, and every one that includes a changed
-        # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
-        # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. A selection too large for the step analyzes a
-        # bounded subset and then fails as deferred, unless a committed override
-        # accepts that exact selection. The step has its own time budget inside the
-        # job's.
+        # Validate the baseline and review records here. In both PR and push
+        # runs a wide selection is analyzed in full by the matrix below.
+        # Proven promotions still report "promotion: units already ratcheted on devel".
+        id: strict
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
+          CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}
         run: |
           python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
             --target "${CI_BASE_SHA:-HEAD}" --committed-only \
+            --deferral-override tools/ci/strict_ratchet_deferrals --shard-output "$GITHUB_OUTPUT" \
             --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
+            --scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256" \
             --jobs 2 --time-budget-seconds 600 \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
-  tidy-shard:
-    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/3
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+  strict-shard:
+    name: Strict diagnostics / ${{ matrix.compiler }} shard ${{ matrix.index }}
+    needs: fast-compile
+    if: needs.fast-compile.outputs.sharded == 'true'
+    permissions:
+      contents: read
+      issues: read
     runs-on: ubuntu-24.04
-    # The gate analyses 458 translation units across src/, test/ and tools/ plus
-    # their first-party headers. Three standard hosted runners partition that
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.fast-compile.outputs.matrix) }}
+    # Analyze with the same pinned compilers as the fast-compile plan.
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+    steps:
+      - name: Record the job start
+        shell: bash
+        run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Find the nightly tracking issue
+        id: tracker
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The summary can still link the label when the issue does not exist yet.
+          endpoint="repos/$GITHUB_REPOSITORY/issues?state=all&labels=strict-sweep&direction=asc"
+          query='[.[] | select(.pull_request == null and .user.login == "github-actions[bot]"
+            and .title == "Nightly strict diagnostics on devel")][0].number'
+          if number=$(timeout 15s gh api "$endpoint" --jq "$query") &&
+             [[ "$number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "number=$number" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install fast validation dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/fast.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Configure the selected compiler and generate headers
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          SCENES: ${{ needs.fast-compile.outputs.scenes }}
+        run: bash tools/ci/configure_strict.sh "$COMPILER" build/strict "$SCENES"
+      - name: Analyze every pair in the shard
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          SHARD: ${{ toJSON(matrix) }}
+          CI_BASE_SHA: ${{ needs.fast-compile.outputs.comparison_base }}
+          CI_STRICT_ISSUE: ${{ steps.tracker.outputs.number }}
+        run: |
+          python3 -I -B tools/ci/strict_ratchet.py --shard "$SHARD" --base-ref "$CI_BASE_SHA" \
+            "--$COMPILER-build-dir" build/strict --jobs 2 --time-budget-seconds 600 \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
+
+  tidy-shard:
+    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/8
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-24.04
+    # The gate analyses every first-party translation unit across src/, test/
+    # and tools/ plus their headers. Eight standard hosted runners partition that
     # full scope by path hash so every merged tip gets complete analysis within
     # the unchanged 60-minute timeout; pushes still never skip cached units.
+    # tools/ci/test_tidy_shard.py caps units per shard; add a shard, never time.
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
       - name: Install analysis dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang clang-tidy cmake extra-cmake-modules \
-            libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
-            libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
-            wayland-protocols xorg-dev
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/tidy.txt
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Configure compile database
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/tidy
-          cmake -S . -B build/tidy "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S . -B build/tidy "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -C scratch/offline-init.cmake \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLUMINUMBRA_ENABLE_DILIGENT=OFF \
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=OFF \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -867,19 +1263,19 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-${{ github.sha }}
-          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}
+          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-
       - name: Run blocking clang-tidy gate
         env:
           TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}
-        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/3 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
+        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/8 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
       - name: Save clang-tidy result cache
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.tidy-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-${{ github.sha }}
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}
 
   tidy:
     # Report the required result on uncancelled ready runs, including routed skips.
@@ -901,7 +1297,7 @@ jobs:
         env:
           TIDY_SHARD_RESULT: ${{ needs.tidy-shard.result }}
           CI_PATHS_RESULT: ${{ needs.changes.result }}
-          NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}
+          NEEDS_CPP: ${{ needs.changes.outputs.needs_native }}
         run: |
           if [[ "$CI_PATHS_RESULT" == 'success' && "$NEEDS_CPP" == 'false' && "$TIDY_SHARD_RESULT" == 'skipped' ]]; then
             message="route: skipped (clang-tidy not needed by Classify changed paths)"
@@ -922,9 +1318,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check naming baseline against PR base
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Trust the base checker so a PR cannot weaken its own ratchet. Bases
           # predating the checker use the PR copy to seed it; pushes skip this step.
@@ -936,9 +1332,9 @@ jobs:
             python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
           fi
       - name: Check Python text encoding baseline against PR base
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # The python-tests copy compares with HEAD, which already holds a raised
           # allowance; the trusted base checker refuses growth against the base.
@@ -950,14 +1346,14 @@ jobs:
             python3 -I -B tools/ci/check_python_text_encoding.py --root "$GITHUB_WORKSPACE" --target "$BASE"
           fi
       - name: Check workflow trusted checkout
-        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          # Use trusted policy on pull requests; bootstrap only if the base
+          # Load policy from the base for PRs and merge groups. Bootstrap if it
           # predates the checker. Pushes validate with their in-tree policy.
-          if [ "$EVENT_NAME" = 'pull_request' ]; then
+          if [ "$EVENT_NAME" = 'pull_request' ] || [ "$EVENT_NAME" = 'merge_group' ]; then
             checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)
             if [ -n "$checker_entry" ]; then
               git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"
@@ -968,13 +1364,32 @@ jobs:
           else
             python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
+      # Keep the trusted base checks above independent of the candidate image.
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Check quoted relative includes
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+        run: python3 -I -B tools/ci/check_relative_includes.py --root .
+      - name: Check literal array sizes against the integration base
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+        run: python3 -I -B tools/ci/check_literal_arrays.py --base-ref "$BASE"
+      - name: Compare public API and native ABI against the integration base
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+        run: python3 -I -B tools/ci/check_public_api.py --base-ref "$BASE"
       - name: Validate publishable tree
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
           python3 tools/ci/test_validate_public_tree.py
           python3 tools/ci/test_check_docs.py
           python3 tools/ci/test_check_ctest_junit.py
           python3 tools/ci/test_workflow_policy.py
+          python3 -I -B tools/ci/test_ci_image.py
           python3 tools/ci/test_asan_shards.py
           python3 -I -B tools/ci/test_ctest_shards.py
           python3 tools/ci/test_check_acceptance_matrix.py
@@ -992,6 +1407,7 @@ jobs:
           python3 tools/config_codegen.py --check
           python3 tools/config_codegen.py --check-constants
       - name: Generate acceptance matrix
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: |
           mkdir -p build
           python3 tools/ci/check_acceptance_matrix.py --write-doc build/acceptance-matrix.md --check-doc build/acceptance-matrix.md --preparation-receipt-file "$RUNNER_TEMP/acceptance-doc-custody.json"

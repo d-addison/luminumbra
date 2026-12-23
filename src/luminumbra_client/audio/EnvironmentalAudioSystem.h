@@ -1,10 +1,19 @@
 #pragma once
+#include "AcousticEnvironmentEstimator.h"
 #include "MiniaudioManager.h"
+#include "Soundscape.h"
 #include "glm/glm.hpp"
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
+
+namespace Luminumbra::Systems {
+class PhysicsSystem;
+class SHIELD_WorldSystem;
+} // namespace Luminumbra::Systems
 
 namespace Luminumbra::Client {
 
@@ -98,6 +107,29 @@ public:
     // PlayAmbientLoop them. Unconfigured, the system leaves ambient beds alone
     // (legacy behavior: whatever the client starts plays 24/7).
     void ConfigureDayNightBeds(const AudioEventID& dayBed, const AudioEventID& nightBed);
+    void LoadSoundscape(const std::filesystem::path& path);
+    void LoadPhysicalMaterials(const std::filesystem::path& path);
+    void SetPhysicsSystem(const Systems::PhysicsSystem* physicsSystem);
+    void SetMaterialRegistry(const Materials::PhysicalMaterialRegistry* registry);
+    void SetBiomeReverbOverride(const std::optional<Audio::AcousticReverbOverride>& biomeOverride);
+    void RegisterReverbOverrideZone(const Audio::AcousticOverrideZone& zone);
+    void UnregisterReverbOverrideZone(const std::string& zoneId);
+    void ResetAcousticEstimate();
+    Audio::AcousticReverbParameters UpdateAcousticEnvironment(const glm::vec3& listenerPosition,
+                                                              float deltaTime);
+    [[nodiscard]] const Audio::AcousticEnvironmentEstimate& CurrentAcousticEstimate() const {
+        return m_acousticEstimator.SmoothedEstimate();
+    }
+    [[nodiscard]] const Audio::AcousticReverbParameters& CurrentAcousticReverb() const {
+        return m_acousticReverb;
+    }
+    [[nodiscard]] const Audio::EstimatorTelemetry& AcousticTelemetry() const {
+        return m_acousticEstimator.Telemetry();
+    }
+    void UpdateSoundscape(AudioModel::SoundscapeState& state,
+                          const Systems::SHIELD_WorldSystem& world,
+                          const glm::vec3& listener,
+                          float dt);
 
     // Sun-elevation INPUT seam: sinSunElevation = sin(sun elevation angle) in
     // [-1, 1] — the vertical component of the normalized TOWARD-sun direction.
@@ -202,6 +234,8 @@ private:
     // seconds since the last throttled tick, so the crossfade speed is
     // frame-rate independent.
     void UpdateDayNightBeds(const glm::vec3& listenerPosition, float dt);
+    [[nodiscard]] const Materials::PhysicalMaterialRegistry* ActiveMaterialRegistry() const;
+    void ApplyReverbParameters(const Audio::AcousticReverbParameters& params);
     AudioEnvironment CreateEnvironmentProfile(AudioEnvironmentType type);
 
     MiniaudioManager* m_audioManager;
@@ -222,8 +256,15 @@ private:
 
     AtmosphereAudioState m_atmosphere; //  last applied atmosphere state
 
+    Audio::AcousticEnvironmentEstimator m_acousticEstimator;
+    const Systems::PhysicsSystem* m_physicsSystem = nullptr;
+    std::optional<Materials::PhysicalMaterialRegistry> m_loadedMaterialRegistry;
+    const Materials::PhysicalMaterialRegistry* m_externalMaterialRegistry = nullptr;
+    Audio::AcousticReverbParameters m_acousticReverb{};
+
     // day/night bed crossfade state + the two configured bed events.
     DayNightState m_dayNight;
+    AudioModel::Soundscape m_soundscape;
     AudioEventID m_dayBedEvent;
     AudioEventID m_nightBedEvent;
 };

@@ -10,7 +10,9 @@ and active rendering effects.
 ## Widgets and shortcuts
 
 The hub lists every module with a short description, resolved hotkeys and any
-unavailable-service reason. Search matches IDs, titles, categories and descriptions.
+unavailable-service reason. The palette matches IDs, titles, categories, descriptions, registered parameter
+names and command help without regard to case. Pick a command to fill the input,
+complete its arguments and press Enter. Pick a parameter to open its panel.
 Panel rows provide Toggle, Show and Hide. Each binding provides Rebind and Unbind;
 effect bindings also provide Run. Action-only modules explicitly have no panel.
 A window close button uses the same visibility operation as its row and commands. Interactive panels can remain open after the hub closes; passive
@@ -30,10 +32,17 @@ widgets draw independently and never take focus.
 | `runtime.time_indicator` | On, when scale differs from 1 | Unbound | Passive time indicator |
 | `player.state` | Off | Unbound | Current player diagnostics |
 | `farm.debug` | Off | Unbound | Farming diagnostics |
+| `world.regions` | Off | Unbound | Region ledger, field pages and water work |
 | `world.creature_labels` | Off | Unbound | Foreground creature labels |
 | `ui.data_stream` | Off | Unbound | UI stream diagnostics |
 | `ui.debugger` | Off | Unbound | RmlUi debugger adapter |
 | `console.help` | Off | Unbound | Generated help |
+| `system.config` | Off | Unbound | Stage system flags and parameters, export changes |
+| `assets.models` | Off | Unbound | Static and skinned mesh inspection, pinned prefab preview |
+| `assets.kits` | Off | Unbound | Pinned kit parts in the current world |
+| `assets.materials` | Off | Unbound | Material and texture references |
+| `assets.animations` | Off | Unbound | Clip player, rig and sampled pose |
+| `render.environment` | Off | Unbound | Local solar time and weather overrides |
 
 Effect bindings belong to their module rows: `shader.reload`, `render.debug-cycle`,
 `render.wireframe-toggle`, `time.slower`, `time.faster` and `time.reset`. Showing or
@@ -46,6 +55,24 @@ changes and conflicts. Help also includes gameplay bindings and loading, photo,
 objectives and farming presentation controls. Availability snapshots refresh on
 opening the hub and world/menu transitions; **Refresh services** updates them
 explicitly without polling hidden services every frame.
+
+Use **Dock** inside an interactive module to attach it to the left, right or
+bottom edge. Panels sharing an edge tile in registry order. Select **floating**
+to move and resize again. The pinned ImGui build uses the application layout
+store. No ImGui ini file is needed.
+
+In generated forms, **Default** resets one field and **Undo edit** walks the
+last 128 changes in that module. System changes are staged. **Export changed
+values** writes `exports/systems-changes.json` next to the profile. Review
+and merge it into an appropriate developer configuration explicitly. Staging
+does not alter installed content or the live simulation. The environment panel
+previews light and weather only while visible.
+
+F7 reads installed presets. Change the signed seed, inspect a slice and filter
+the parameter list by path. After editing, **Regenerate preview** runs loader
+validation. The export records the base, seed and a JSON Patch relative to
+the resolved generation parameters in `exports/preset-changes.json`. Selecting
+another preset discards the current draft.
 
 The generation preview is allocated lazily when its contents first draw. Changing
 preview parameters, showing or hiding it only affects the preview. **Apply &
@@ -74,9 +101,18 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `shader reload [all\|name]`, `shader watch <bool>` | Queue shader work or enable the independent watcher |
 | `render debug <mode>`, `render debug-cycle` | Select or cycle off/albedo/normal/depth/material/position |
 | `render wireframe <bool>`, `render wireframe-toggle` | Set or toggle the rendering effect |
+| `render lod-crossfade-all <bool>` | Extend temporal LOD fades to all mesh levels |
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
+
+With `render.taau` enabled, hero props and trees switching to or from impostors
+share pixel coverage between two levels for up to seven frames. Shadows use a
+single level throughout. Use `render lod-crossfade-all true` to compare that
+behavior on ordinary props, intermediate tree levels and skinned meshes too.
+Use `false` to restore the default. The preference is `user.video.lod_crossfade_all`
+and can be saved with `settings save`. With temporal resolve off, every change
+is immediate.
 
 For example, `widget hide perf.hud`, `bind perf.gpu Ctrl+F3` and `shader reload all`
 use the same operations as UI buttons and shortcuts. Shader reload executes on
@@ -115,7 +151,7 @@ developer defaults become unbound with a reported reason.
 
 Visibility, bindings and interactive panel layouts live in schema 1 of the existing
 `user.developer` overlay. `layouts` records store `x`, `y`, `width`, `height` and
-`open` by module ID; the hub uses `console.toggle`. Absent layout records use the
+`open` by module ID, plus optional `dock` for attached panels. The hub uses `console.toggle`. Absent layout records use the
 panel defaults. In otherwise valid JSON, malformed layout records, including numeric
 overflow at any depth, are logged and ignored without discarding valid sibling settings.
 A wrong-type `layouts` container (including an array or scalar with overflowing numbers)
@@ -136,6 +172,9 @@ parameters remain runtime-only. Developer preferences are excluded from the
 simulation configuration hash. Explicit time scaling and live regeneration are
 intentional runtime operations; simply displaying their controls performs neither.
 
+See [the container guide](engine-container.md) for screen and module recipes,
+the settings contract, ownership and the migration audit.
+
 ## Capture and widget registration
 
 `--no-ui` remains a temporary override. Automated timelapse, scene, frame-scan,
@@ -143,6 +182,102 @@ render-parity, render-benchmark, survey, impostor, scenario and UI screenshot/th
 runs suppress developer drawing and shortcuts without rewriting saved preferences.
 The ecology timelapse retains its explicit creature-label override. Essential
 loading and gameplay presentation keep their existing capture rules.
+
+### Kit browser {#developer-kit-browser}
+
+From the checkout used as the runtime root, build the `asset_processor` target
+and prepare the local cache. For example, with a build in `build/lane`, run
+
+```sh
+python3 -B tools/assets/parts_library.py fetch atlas-fixture-v1
+python3 -B tools/assets/prepare_kit_browser.py --processor build/lane/bin/asset_processor
+```
+
+Preparation verifies installed members against `parts-library/pins.json`, checks
+the GLBs and compiles each distinct LOD source into `build/kit-browser`.
+For [shared material kits](@ref parts-matlib), append `--matlib DIR SHA256`
+with the pack directory and reviewed manifest digest. Ordinary LODs use
+static prefabs. Linked LODs use the compiled mesh and its material ranges.
+Repeat after changing the pins, installed bundles or processor. The client
+checks the manifest, GLB and generated output digests again when loading the
+list and selecting a part.
+
+The preview uses the static prefab renderer's core PBR channels and
+alpha masks. Optional material extensions retain their class label.
+Skinned, morph and transparent glass LODs remain in the list with a reason
+when selected. Glass needs a transparent mesh draw to preserve its blending.
+
+In a loaded world, open F1 and enter `widget show assets.kits`. Choose a
+bundle and a part, for example **atlas-fixture-v1** and **fern**.
+**Reload pinned kits** rescans the cache. The [session limits](@ref parts-kit-residency)
+apply before selection. The panel lists refused keys and shows the selected
+bundle's GLB and texture bytes. Select an LOD to force it at any
+distance. Drag **Rotation** to turn the part in front of the camera under
+the current lighting. **Finish classes** colours material slots to match the
+legend. **Bounds and pivot** draws a cyan world-space box and an orange
+origin marker. Static previews use native resolution up to 4096 pixels per
+axis with TAAU temporarily disabled. **Clear preview** or hiding the panel
+removes the preview. Rendering settings return to their previous values
+when the last preview or placed kit draw leaves the scene.
+
+Preview state stays outside simulation, saves and world hashes. The browser
+never names game items. For a prop part, **Place** passes the bundle key, kit
+ID, part ID, manifest pin, displayed pivot and resolved draws to a placement
+handler supplied by the host, which joins kit parts to game items. The client
+handler reloads `data/common/items/items.json` and `parts-library`, admits the
+catalogue against the pins, and requires the browser's manifest pin to match.
+It spawns the one item whose `render.model_id` names the part, such as
+`salvage-v1:tin_cup`, as a ground object at the pivot. That spawn follows
+the normal ground object rules, so it needs active regions and a valid site.
+The selected LOD follows the spawned object as it settles and disappears
+when the object despawns. These visual bindings last for the current world
+session. Rotation and finish colours are for inspection only.
+A refused request leaves the preview active and logs the reason. Placement
+requires one matching item, a valid catalogue, matching pins and a successful
+world spawn. The engine's own catalogue renders no kit part, and the Atlas
+fixture has only surface and scatter parts.
+
+For a headless documentation shot, set `LUMIN_KIT_PREVIEW` in the environment
+of the scene capture process. A turntable can change `yaw` in degrees per shot.
+
+```sh
+export LUMIN_KIT_PREVIEW='{"bundle":"atlas-fixture-v1","part":"fern","lod":0,"yaw":20,"finish":false}'
+```
+
+Only scene capture reads this setting. It selects the same draw without
+opening the panel or placing anything. Invalid selections fail the capture.
+The `KitBrowserCapture` CTest uses Xvfb and Mesa llvmpipe on Linux to check
+lit pixels, depth coverage, the forced proxy and the cleared background.
+
+### Region ledger {#developer-region-ledger}
+
+In a loaded world, enter `widget show world.regions`. The read-only panel
+shows the last schedule, work pressure, rejected inputs, page counts and storms.
+Each page lists up to 16 owners in signed coordinate order. **Due** marks a
+region selected by that schedule. The foliage column shows the last completed
+plant tick. Water cursor and debt show how service carries over between ticks.
+Use **Next** and **Previous** to inspect more owners.
+
+For a populated capture, use a fresh save root and leave the UI enabled.
+The explicit timelapse flag draws the ledger without opening the hub or
+changing its settings. The detector requires three visible active rows with
+contrasting labels. Check the coordinates, headers and numeric columns in the
+second frame as well.
+
+```sh
+build/lane/bin/luminumbra_client_app --hidden-window --no-audio \
+  --auto-create-world --auto-enter-world --world-preset archipelago \
+  --timelapse-frames 2 --timelapse-ticks 8 --timelapse-settle 8 \
+  --timelapse-simgrow --timelapse-region-panel \
+  --timelapse-dir build/lane/region-panel --save-root "$PWD/build/lane/panel-saves"
+python3 -I -B tools/perf/region_panel_evidence.py build/lane/region-panel/frame_0001.ppm
+```
+
+On the server, regional smoke and heavy artifacts include `regions`, `creatures`,
+`items` and `pages` in `sub_hashes`. Smoke with `--sim-budget` also reports the
+final `region_ledger` in each run alongside the existing stage distributions.
+
+### Registering a widget
 
 Register definitions explicitly through `app/RegisterDeveloperWidgets.cpp` after
 configuration and services exist. `BuiltinDeveloperWidgets()` supplies stable

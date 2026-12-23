@@ -12,6 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/perf/compare_runtime_boot.py"
@@ -19,7 +22,8 @@ TOOL = ROOT / "tools/perf/compare_runtime_boot.py"
 
 def capture(state="enabled", hits=0, stores=0):
     return {
-        "schema": "luminumbra.runtime_boot.v2",
+        "schema": "luminumbra.runtime_boot.v3",
+        "gl_renderer": dict(vendor="Intel", renderer="Intel Xe", version="4.5", software=False),
         "shader_cache": {
             "state": state,
             "reason": "format_count_out_of_range" if state == "disabled" else "none",
@@ -47,8 +51,7 @@ class CompareRuntimeBootTests(unittest.TestCase):
     def run_tool(self, *arguments):
         return subprocess.run(
             [sys.executable, "-I", "-B", str(TOOL), *map(str, arguments)],
-            capture_output=True, text=True, check=False, timeout=10,
-        )
+            capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
     def assert_invalid(self, data, problem):
         directory = self.write_capture("warm", data)
@@ -74,6 +77,7 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertEqual(verdict["refusals"], [])
         self.assertEqual(verdict["comparison"], {"p50": 2, "p95": 1.25, "p99": 3.3333})
         self.assertEqual(verdict["captures"]["warm"], {
+            "gl_renderer": warm_data["gl_renderer"],
             "shader_cache": warm_data["shader_cache"],
             "frame_time_ms": warm_data["frame_time_ms"],
         })
@@ -160,6 +164,15 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertEqual(machine.returncode, 1, machine.stderr)
         self.assertEqual(json.loads(machine.stdout)["captures"]["warm"]["shader_cache"],
                          data["shader_cache"])
+
+    def test_renderer_evidence_is_required(self):
+        data = capture(hits=1)
+        data["gl_renderer"]["software"] = True
+        self.assert_invalid(data, "software")
+        del data["gl_renderer"]
+        self.assert_invalid(data, "missing gl_renderer")
+        data["schema"] = "luminumbra.runtime_boot.v2"
+        self.assert_invalid(data, "predates gl_renderer")
 
     def test_invalid_schema_and_objects(self):
         data = capture()
@@ -295,13 +308,51 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertIn('[string]$CacheRole = "none"', runner)
         self.assertIn("compare_runtime_boot.py", runner)
         self.assertIn('"--$CacheRole"', runner)
+        self.assertIn("gl_renderer = $metrics.gl_renderer", runner)
+        before_cache_check = runner[:runner.index("if ($CacheRole")]
+        self.assertIn("$metrics.gl_renderer.renderer.StartsWith('D3D12 (', [StringComparison]::Ordinal)",
+                      before_cache_check)
+        self.assertIn("if ($metrics.gl_renderer.software)", before_cache_check)
         self.assertIn("shader_cache = $metrics.shader_cache", runner)
         recorder = (ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp").read_text(encoding="utf-8")
-        self.assertIn("luminumbra.runtime_boot.v2", recorder)
+        self.assertIn("luminumbra.runtime_boot.v3", recorder)
         self.assertIn(r'\"shader_cache\"', recorder)
         self.assertIn("FormatSummaryJson(", recorder)
         workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         self.assertIn("python tools/perf/test_compare_runtime_boot.py", workflow)
+
+    def test_runner_normalizes_cache_role_before_building_argument(self):
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
+        runner = "\n".join(line for line in runner.splitlines() if not line.lstrip().startswith("#"))
+        normalization = "$CacheRole = $CacheRole.ToLowerInvariant()"
+        self.assertIn(normalization, runner)
+        self.assertLess(runner.index(normalization), runner.index('"--$CacheRole"'))
+
+    def test_runner_resolves_output_before_any_paths_or_child_arguments(self):
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
+        runner = "\n".join(line for line in runner.splitlines() if not line.lstrip().startswith("#"))
+        resolution = "$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)"
+        self.assertIn(resolution, runner)
+        for use in ("New-Item -ItemType Directory -Force -Path $OutputDir",
+                    "Split-Path -Parent $OutputDir", "Join-Path $OutputDir", "$arguments = @("):
+            with self.subTest(use=use):
+                self.assertLess(runner.index(resolution), runner.index(use))
+
+    def test_runner_resolves_executable_and_quotes_output_for_windows_child(self):
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
+        runner = "\n".join(line for line in runner.splitlines() if not line.lstrip().startswith("#"))
+        resolution = "$ExePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExePath)"
+        self.assertIn(resolution, runner)
+        for use in ("Test-Path -LiteralPath $ExePath", "-FilePath $ExePath",
+                    "-WorkingDirectory (Split-Path -Parent $ExePath)"):
+            self.assertLess(runner.index(resolution), runner.index(use))
+        # Start-Process joins ArgumentList with spaces. Quote the directory and
+        # double trailing backslashes so drive roots survive the closing quote.
+        quoting = r"""$quotedOutputDir = '"' + ($OutputDir -replace '(\\+)$', '$1$1') + '"'"""
+        self.assertIn(quoting, runner)
+        self.assertLess(runner.index(quoting), runner.index("$arguments = @("))
+        arguments = runner.split("$arguments = @(", 1)[1].split("\n)", 1)[0]
+        self.assertIn("\n    $quotedOutputDir\n", arguments + "\n")
 
     def test_schema_and_field_order_match_cpp_literal(self):
         module = runpy.run_path(str(TOOL))
@@ -313,7 +364,7 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertEqual(tuple(json.loads(literal)), module["CACHE_FIELDS"])
         self.assertEqual(module["CAPTURE_SCHEMA"], capture()["schema"])
         recorder_test = (ROOT / "test/rendering/RuntimeBootShaderCache_test.cpp").read_text(encoding="utf-8")
-        self.assertIn('"luminumbra.runtime_boot.v2"', recorder_test)
+        self.assertIn('"luminumbra.runtime_boot.v3"', recorder_test)
 
 
 if __name__ == "__main__":

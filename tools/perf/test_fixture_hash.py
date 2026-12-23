@@ -20,6 +20,9 @@ import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fixture_hash as module  # noqa: E402
@@ -123,6 +126,37 @@ class FixtureReferenceTests(unittest.TestCase):
                 with mock.patch.object(fixture_paths, "Path", PureWindowsPath):
                     self.assertEqual(reference_parts(reference),
                                      PureWindowsPath(ntpath.normpath(reference)).parts)
+
+    def test_selected_root_with_parent_components_preserves_its_authority(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp).resolve()
+            root = parent / "root"
+            (root / "branch").mkdir(parents=True)
+            for selected in (root / "branch" / "..", Path("root/branch/..")):
+                with self.subTest(root=selected), mock.patch.object(Path, "cwd", return_value=parent):
+                    self.assertEqual(fixture_paths.contain_path(selected, selected / "file"), root / "file")
+
+    def test_native_parent_traversal_is_refused_before_absolute_normalization(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp).resolve()
+            root, outside = parent / "root", parent / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / "file").write_text("in-root decoy", encoding="utf-8")
+            link = root / "link"
+            directory_link(link, outside)
+            try:
+                path = link / ".." / "file"
+                with self.assertRaisesRegex(ValueError, "escapes root"):
+                    fixture_paths.contain_path(root, path)
+                # Also exercise hosts whose absolute() collapses parent parts.
+                with mock.patch.object(Path, "absolute", autospec=True,
+                                       side_effect=lambda candidate: Path(os.path.abspath(candidate))) as absolute:
+                    with self.assertRaisesRegex(ValueError, "escapes root"):
+                        fixture_paths.contain_path(root, path)
+                self.assertNotIn(mock.call(path), absolute.call_args_list)
+            finally:
+                remove_directory_link(link)
 
     def test_native_prefixes_stream_in_order_without_collecting_ancestors(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -241,20 +275,30 @@ class FixtureReferenceTests(unittest.TestCase):
             try:
                 self.assertEqual(resolve_reference(root, "alias/table.json"), alias / "table.json")
                 original_lstat = Path.lstat
+                original_readlink = os.readlink
                 for reparse in (False, True):
                     def status(path, *args, **kwargs):
-                        if path == alias and reparse:
+                        if same_path(path, alias, follow_symlinks=False) and reparse:
                             return types.SimpleNamespace(st_mode=stat.S_IFDIR,
                                                          st_file_attributes=0x400,
                                                          st_reparse_tag=0xFFFF)
                         return original_lstat(path, *args, **kwargs)
 
                     for failure in (PermissionError("unreadable link"), OSError(errno.EIO, "partial link")):
+                        hits = []
+                        def fail_link(path, *args, **kwargs):
+                            # Leave realpath's string probes alone. Exercise the
+                            # explicit Path read after the reparse metadata check.
+                            if isinstance(path, Path) and same_path(path, alias, follow_symlinks=False):
+                                hits.append(path)
+                                raise failure
+                            return original_readlink(path, *args, **kwargs)
                         with self.subTest(reparse=reparse, failure=failure), \
                                 mock.patch.object(Path, "lstat", status), \
-                                mock.patch.object(os, "readlink", side_effect=failure), \
+                                mock.patch.object(os, "readlink", side_effect=fail_link), \
                                 self.assertRaisesRegex(ValueError, "cannot resolve fixture reference"):
                             resolve_reference(root, "alias/table.json")
+                        self.assertTrue(hits)
             finally:
                 remove_directory_link(alias)
             directory_link(alias, alias)
@@ -346,7 +390,7 @@ class FixtureReferenceTests(unittest.TestCase):
             original_readlink = os.readlink
 
             def readlink(path, *args, **kwargs):
-                if path == alias:
+                if same_path(path, alias, follow_symlinks=False):
                     return str(root / "chain/../chain")
                 return original_readlink(path, *args, **kwargs)
 
@@ -741,7 +785,7 @@ class FixtureHashTests(unittest.TestCase):
 
             def anchored_open(name, flags, *args, **kwargs):
                 self.assertTrue(flags & os.O_NOFOLLOW)
-                if name in (path.name, path):
+                if same_path(path.parent / name, path):
                     self.assertIn(kwargs["dir_fd"], descriptors)
                     raise PermissionError("fixture is unreadable")
                 self.assertTrue(flags & os.O_DIRECTORY)
@@ -846,7 +890,7 @@ class FixtureHashTests(unittest.TestCase):
                         os.stat_result((stat.S_IFIFO,) + (0,) * 9),
                         os.stat_result((stat.S_IFSOCK,) + (0,) * 9)):
             def status(path, *args, **kwargs):
-                if path == placement:
+                if same_path(path, placement):
                     if isinstance(failure, OSError):
                         raise failure
                     return failure
@@ -909,12 +953,12 @@ class FixtureHashTests(unittest.TestCase):
                     directory_link(self.root / "common", outside)
 
             def open_descriptor(path, flags, *args, **kwargs):
-                if path in (self.root / "common/table.json", "table.json"):
+                if same_path(self.root / "common" / path, self.root / "common/table.json"):
                     swap()
                 return original_open(path, flags, *args, **kwargs)
 
             def open_stream(path, *args, **kwargs):
-                if path == self.root / "common/table.json":
+                if same_path(path, self.root / "common/table.json"):
                     swap()
                 return original_read(path, *args, **kwargs)
 
@@ -941,7 +985,7 @@ class FixtureHashTests(unittest.TestCase):
         original_open = os.open
 
         def replace(path, flags, *args, **kwargs):
-            if path in (table, table.name):
+            if same_path(table.parent / path, table):
                 table.rename(self.root / "retained.json")
                 replacement.rename(table)
             return original_open(path, flags, *args, **kwargs)
@@ -972,7 +1016,7 @@ class FixtureHashTests(unittest.TestCase):
         try:
             for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
                 def status(name, *args, **kwargs):
-                    if name == path:
+                    if same_path(name, path):
                         return os.stat_result((mode,) + (0,) * 9)
                     return original_stat(name, *args, **kwargs)
 
@@ -1050,6 +1094,22 @@ class FixtureHashTests(unittest.TestCase):
         self.assertEqual(before, expected.hexdigest())
         write(self.root, "literal\\table.json", '{"literal":3}')
         self.assertNotEqual(before, module.fixture_hash(self.root))
+
+    def test_preset_referencing_sim_readme_hashes_marker_as_input(self):
+        presets = self.root / "worlds/atlas/presets"
+        data = self.root / "data"
+        name = "common/sim/README.md"
+        write(presets, "default.json", json.dumps({
+            "generation_params": {"biomes": {"table": name}},
+        }))
+        dependencies = {}
+        write(data, name, '{"biomes":["before"]}')
+        before = module.fixture_hash(presets, reference_root=data, dependencies=dependencies)
+        self.assertEqual(dependencies, {name: data / name})
+        write(data, name, '{"biomes":["after"]}')
+        self.assertNotEqual(before, module.fixture_hash(presets, reference_root=data))
+        (data / name).unlink()
+        self.assertNotEqual(before, module.fixture_hash(presets, reference_root=data))
 
     def test_dependencies_outside_tree_are_hashed_with_stable_framing(self):
         common = self.root / "common"
@@ -1152,7 +1212,7 @@ class FixtureHashTests(unittest.TestCase):
         opened_descriptors = []
 
         def swap_before_open(path, flags, *args, **kwargs):
-            if path in (table, table.name):
+            if same_path(table.parent / path, table):
                 table.unlink()
                 os.mkfifo(table)
                 self.assertTrue(flags & os.O_NONBLOCK)
@@ -1212,8 +1272,11 @@ class FixtureHashTests(unittest.TestCase):
                     # Presets reference common data outside their hashed tree.
                     # Their identity must now bind those bytes too.
                     expected.update(b"\0fixture-dependencies:v1\0")
-                    entries = [("common/biomes.json", module.canonical_file_digest(
-                        checkout / "data/common/biomes.json"))]
+                    table = "common/atlas_biomes.json"
+                    for preset in root.glob("*.json"):
+                        params = json.loads(preset.read_text(encoding="utf-8-sig"))["generation_params"]
+                        self.assertEqual(params["biomes"]["table"], table, preset.name)
+                    entries = [(table, module.canonical_file_digest(checkout / "data" / table))]
                     expected.update(json.dumps(entries, ensure_ascii=True,
                                                separators=(",", ":")).encode("ascii"))
                 self.assertEqual(module.fixture_hash(checkout / relative, scope=scope,

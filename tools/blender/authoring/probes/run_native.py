@@ -14,12 +14,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suite', choices=('prop', 'plant', 'character', 'extension', 'extension_ui', 'service'))
     parser.add_argument('--python', type=Path, required=True, help='Native Windows Python executable accessible from WSL')
-    parser.add_argument('--blender', help='Windows-native path to Blender 5.2.4 LTS; required except for service')
+    parser.add_argument('--blender', help='Windows-native path to Blender 5.2.5 LTS; required except for service')
     args = parser.parse_args()
     if args.suite != 'service' and not args.blender:
         parser.error('--blender is required for this suite')
     filename = {'extension': 'queue_extension.py', 'extension_ui': 'queue_extension.py', 'service': 'native_service_tests.py'}.get(args.suite, 'queue_blender.py')
-    launcher = subprocess.check_output(['wslpath', '-w', str(ROOT / 'probes' / filename)], text=True).strip()
+    launcher = subprocess.check_output(['wslpath', '-w', str(ROOT / 'probes' / filename)], text=True, encoding="utf-8", errors="strict").strip()
     command = [str(args.python), launcher]
     if args.suite != 'service':
         command.extend(['--blender', args.blender, '--execute-coordinated'])
@@ -35,7 +35,7 @@ def main():
     # Windows launcher owns and bounds Blender lifetime. Outer timeout is longer
     # so ordinary failure/timeout receipts can be flushed through native Python.
     try:
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=240)
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
         (evidence / 'stdout.log').write_text(result.stdout, encoding="utf-8")
         (evidence / 'stderr.log').write_text(result.stderr, encoding="utf-8")
         print(result.stdout)

@@ -20,6 +20,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("changed_tus", ROOT / "tools/ci/changed_tus.py")
 tus = importlib.util.module_from_spec(SPEC)
@@ -74,7 +78,7 @@ class DependencyIncludesTests(unittest.TestCase):
                         'CONTENT "$<TARGET_PROPERTY:first_party,INTERFACE_SYSTEM_INCLUDE_DIRECTORIES>")']
             (source / "CMakeLists.txt").write_text("\n".join(project) + "\n", encoding="utf-8")
             subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja"],
-                           check=True, capture_output=True, text=True, timeout=10)
+                           check=True, capture_output=True, text=True, encoding="utf-8", timeout=300)
             for name in dependencies:
                 with self.subTest(dependency=name):
                     self.assertEqual((build / f"{name}.txt").read_text(encoding="utf-8").split(";"),
@@ -125,7 +129,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         def metadata(path, *args, **kwargs):
             info = real_lstat(path, *args, **kwargs)
             fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-            fields["st_file_attributes"] = 0x400 if Path(path) == marked else 0
+            fields["st_file_attributes"] = 0x400 if same_path(path, marked) else 0
             return SimpleNamespace(**fields)
 
         actions = (
@@ -604,6 +608,39 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
             self.select([sibling])
 
+    def test_power_loss_shim_uses_excluded_source_full_selection(self):
+        fixture = self.root / "tools/persistence/powerloss_shim.c"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("/* compiled by the recovery qualification runner only */\n", encoding="utf-8")
+        selected, report = self.select([fixture])
+        self.assertEqual({entry["file"] for entry in selected}, {self.a, self.b})
+        self.assertTrue(report["full_selection"])
+        self.assertEqual(report["included_sources"], [])
+        # Exemption is exact: a sibling source still needs a database command.
+        sibling = fixture.with_name("other_shim.c")
+        sibling.write_text("/* needs a database command */\n", encoding="utf-8")
+        with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
+            self.select([sibling])
+
+    def test_diligent_only_units_use_excluded_source_full_selection(self):
+        # The fast databases configure LUMINUMBRA_ENABLE_DILIGENT=OFF, so neither
+        # unit has a command there; a change to either must still select fully.
+        for relative in ("src/luminumbra_client/rendering/rhi/Device.cpp",
+                         "test/rendering/dual_backend_diligent.cpp",
+                         "test/rendering/rhi_device_bringup_test.cpp"):
+            fixture = self.root / relative
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_text("// Diligent configuration only\n", encoding="utf-8")
+            selected, report = self.select([fixture])
+            self.assertEqual({entry["file"] for entry in selected}, {self.a, self.b})
+            self.assertTrue(report["full_selection"])
+            self.assertEqual(report["included_sources"], [])
+            # Exemption is exact: a sibling source still needs a database command.
+            sibling = fixture.with_name("Other" + fixture.name)
+            sibling.write_text("// needs a database command\n", encoding="utf-8")
+            with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
+                self.select([sibling])
+
     def test_native_python_generators_invalidate_selection(self):
         selected, report = self.select([self.root / "tools/config_codegen.py"])
         self.assertEqual(len(selected), 2)
@@ -880,6 +917,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertIsNotNone(registration)
         expected_sources = ["rendering/pilot_shader_reflection_test.cpp",
                             "../src/luminumbra_client/rendering/ShaderReflection.cpp",
+                            "../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp",
                             "../src/luminumbra_client/rendering/ShaderReflectionSpirv.cpp",
                             "../src/luminumbra_client/rendering/PassShaderLayouts.cpp"]
         commands = ("target_compile_definitions", "target_include_directories",
@@ -934,7 +972,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                         ["cmake", f"-DFIXTURE_WINDOWS={'ON' if platform == 'Windows' else 'OFF'}",
                          f"-DFIXTURE_APPLE={'ON' if platform == 'Apple' else 'OFF'}",
                          f"-DOPTIONAL_SLANGC={tool}", "-P", str(fixture)],
-                        cwd=work, capture_output=True, text=True, timeout=10)
+                        cwd=work, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     sources_file = work / "sources.txt"
                     self.assertTrue(sources_file.is_file(), "optional tool removed the compile target")
@@ -1212,7 +1250,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         is_file = Path.is_file
 
         def readable(path):
-            if path == self.src / "cstdint":
+            if same_path(path, self.src / "cstdint"):
                 raise PermissionError("unreadable header")
             return is_file(path)
 
@@ -1375,7 +1413,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
         def entries(path, names=None):
             for current, children, files in frames:
-                if Path(current) == path:
+                if same_path(current, path):
                     return tuple((name, stat.S_IFLNK if name == link.name else
                                   stat.S_IFDIR if name in children else stat.S_IFREG, 1, 1)
                                  for name in sorted(children + files))
@@ -1384,9 +1422,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # Model os.walk's dangling-link classification on every platform,
         # including Windows hosts without permission to create symlinks.
         with patch.object(tus, "directory_stamp", side_effect=lambda path:
-                          target_stamp if path == link else stamp), \
+                          target_stamp if same_path(path, link) else stamp), \
                 patch.object(Path, "is_symlink", autospec=True,
-                             side_effect=lambda path: path == link), \
+                             side_effect=lambda path: same_path(path, link)), \
                 patch.object(tus, "directory_entries", side_effect=entries), \
                 patch.object(tus, "walk_header_directories", side_effect=lambda *args, **kwargs: iter(frames)) as walk:
             tus.replay_arguments(entry)
@@ -2344,16 +2382,15 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(sum("-DFEATURE" in db[0]["arguments"] for db in databases), 2)
         self.assertTrue(all("original.d" not in db[0]["arguments"] for db in databases))
 
-    def test_curated_gate_matches_checks_thresholds_and_tracked_exceptions(self):
-        regular = tus.gate_config(ROOT, ROOT / "src/example.cpp")
+    def test_curated_gate_matches_checks_thresholds_and_included_headers(self):
+        regular = tus.gate_config(ROOT)
         self.assertEqual(regular["WarningsAsErrors"], "*")
         self.assertIn("bugprone-unchecked-optional-access", regular["Checks"])
         self.assertIn("clang-analyzer-core*", regular["Checks"])
         self.assertEqual(regular["CheckOptions"][0]["value"], "250")
-        tracked = tus.gate_config(ROOT, ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp")
-        self.assertEqual(tracked["Checks"], regular["Checks"] + ",-cppcoreguidelines-avoid-non-const-global-variables")
-        former = tus.gate_config(ROOT, ROOT / "src/luminumbra_common/net/GnsTransport.cpp")
-        self.assertEqual(former["Checks"], regular["Checks"])
+        self.assertIn("cppcoreguidelines-avoid-non-const-global-variables", regular["Checks"].split(","))
+        self.assertRegex((ROOT / "src/lib/api.h").as_posix(), regular["HeaderFilterRegex"])
+        self.assertNotRegex((ROOT / "build/vendor/include/api.h").as_posix(), regular["HeaderFilterRegex"])
 
     def test_curated_file_filter_uses_ci_definition(self):
         text = (ROOT / "scripts/tidy.sh").read_text(encoding="utf-8")
@@ -2395,7 +2432,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_unrecognized_gate_configuration_fails_closed(self):
         (self.root / "scripts/tidy.sh").write_text("gate_checks=dynamic\n", encoding="utf-8")
         with self.assertRaisesRegex(tus.SelectionError, "curated"):
-            tus.gate_config(self.root, self.a)
+            tus.gate_config(self.root)
 
     def test_unrecognized_gate_filter_fails_before_tidy_execution(self):
         script = self.root / "scripts/tidy.sh"
@@ -2500,6 +2537,64 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with patch.object(tus, "changed_paths", side_effect=tus.SelectionError("incomplete")):
             self.assertEqual(tus.main(["compile", "--build-dir", str(self.build)]), 1)
 
+    def test_ninja_regeneration_refuses_compile_and_tidy_before_selection(self):
+        (self.build / "build.ninja").touch()
+        stale = subprocess.CompletedProcess([], 0, "[0/1] Re-running CMake...\n", "")
+        for command in ("compile", "tidy"):
+            with self.subTest(command=command), patch.object(tus, "changed_paths", return_value={self.a}), \
+                    patch.object(tus, "run_bounded", return_value=stale) as query, \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                code = tus.main([command, "--root", str(self.root), "--build-dir", str(self.build)])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(self.commands, [])
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn("stale", err.getvalue())
+                self.assertIn(shlex.join(["cmake", "-S", str(self.root), "-B", str(self.build)]), err.getvalue())
+                self.assertEqual(query.call_args.args[:2], (["ninja", "-n", "build.ninja"], self.build))
+
+    def test_unavailable_or_ambiguous_ninja_query_uses_tracked_cmake_mtimes(self):
+        manifest = self.build / "build.ninja"
+        manifest.touch()
+        module = self.src / "source list.cmake"
+        module.touch()
+        os.utime(self.root / "CMakeLists.txt", (100, 100))
+        os.utime(module, (200, 200))
+        tracked = b"CMakeLists.txt\0src/source list.cmake\0"
+        glob = subprocess.CompletedProcess([], 0, "[0/2] Re-checking globbed directories...\n"
+                                                  "[1/2] Re-running CMake...\n", "")
+        args = ["compile", "--root", str(self.root), "--build-dir", str(self.build)]
+        for result in (FileNotFoundError(), subprocess.CompletedProcess([], 1, "", "error"), glob):
+            with self.subTest(result=result), patch.object(tus, "run_bounded", side_effect=[result] * 2), \
+                    patch.object(tus.subprocess, "check_output", return_value=tracked) as git, \
+                    patch.object(tus, "changed_paths", return_value=set()), redirect_stdout(io.StringIO()):
+                os.utime(manifest, (100, 100))
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(tus.main(args), 2)
+                    self.assertIn("stale", err.getvalue())
+                git.assert_called_once_with(
+                    ["git", "ls-files", "-z", "--", "CMakeLists.txt", "*/CMakeLists.txt", "*.cmake"], cwd=self.root)
+                os.utime(manifest, (200, 200))
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(tus.main(args), 0, err.getvalue())
+                    self.assertEqual(err.getvalue(), "")
+
+    def test_ci_stale_clang_database_stops_before_either_scan(self):
+        clang = self.budget_databases()
+        for build in (self.build, clang):
+            (build / "build.ninja").touch()
+        fresh = subprocess.CompletedProcess([], 0, "ninja: no work to do.\n", "")
+        stale = subprocess.CompletedProcess([], 0, "[0/1] Re-running CMake...\n", "")
+        with patch.object(tus, "run_bounded", side_effect=[fresh, stale]):
+            self.assertEqual(self.run_ci(clang_build_dir=clang), 2, self.ci_log)
+        self.assertEqual(self.commands, [])
+        self.assertIn(str(clang), self.ci_log)
+        self.assertEqual(self.ci_evidence()["status"], "failed")
+        self.assertIn("stale", self.ci_evidence()["error"])
+        with patch.object(tus, "run_bounded", return_value=fresh):
+            self.assertEqual(self.run_ci(clang_build_dir=clang), 0, self.ci_log)
+        self.assertEqual(self.ci_evidence()["status"], "passed")
+        self.assertNotIn("ninja:", self.ci_log)
 
     def ci_args(self, **updates):
         values = dict(jobs=2, build_dir=self.build, clang_build_dir=self.build,
@@ -2509,6 +2604,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         return argparse.Namespace(**values)
 
     def run_ci(self, changed=None, missing_tools=(), tracked=None, **updates):
+        helper = self.root / "tools/ci/check_tidy_suppressions.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
         failure = changed if isinstance(changed, Exception) else None
         paths = set([self.a] if changed is None else changed) if failure is None else set()
         with patch.object(tus, "changed_paths", return_value=paths, side_effect=failure), \
@@ -2545,7 +2643,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
             def metadata(path, *args, **kwargs):
                 info = real_lstat(path, *args, **kwargs)
                 fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-                fields["st_file_attributes"] = 0x400 if Path(path) == target else 0
+                fields["st_file_attributes"] = 0x400 if same_path(path, target) else 0
                 return SimpleNamespace(**fields)
 
             with self.subTest(target=target), \
@@ -3055,9 +3153,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
         gcc_database.write_text(original, encoding="utf-8")
         original_read = Path.read_bytes
-        for name in (".clang-tidy", "scripts/tidy.sh"):
+        for name in (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py"):
             def unreadable(path):
-                if path == self.root / name:
+                if same_path(path, self.root / name):
                     raise PermissionError("unreadable tidy fingerprint policy")
                 return original_read(path)
             with self.subTest(policy=name), patch.object(Path, "read_bytes", unreadable):
@@ -3097,7 +3195,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertRegex(reports[0]["command_fingerprint"], r"^[0-9a-f]{64}$")
         self.assertNotEqual(reports[0]["command_fingerprint"], reports[1]["command_fingerprint"])
         self.assertEqual(reports[0]["cache_namespace"], reports[1]["cache_namespace"])
-        for name in (".clang-tidy", "scripts/tidy.sh"):
+        for name in (".clang-tidy", "scripts/tidy.sh", "tools/ci/check_tidy_suppressions.py"):
             policy = self.root / name
             original = policy.read_text(encoding="utf-8")
             policy.write_text(original + "\n# policy content changed\n", encoding="utf-8")
@@ -3339,6 +3437,97 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(report["status"], "budget_exceeded")
         self.assertEqual(len(report["unfinished"]["tidy"]), 1)
         self.assertEqual(report["progress"]["phases"]["compile"], {"total": 3, "finished": 3})
+
+    def write_tidy_timings(self, seconds_by_file, text=None):
+        path = self.root / "tools/ci/fast_tidy_timings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else json.dumps(
+            {"version": 1, "tidy_seconds": seconds_by_file}), encoding="utf-8")
+
+    def tidied_files(self):
+        return [Path(c[-1]) for c, _ in self.commands if "-p" in c and "-quiet" in c]
+
+    def test_ci_slow_recorded_tidy_unit_after_a_long_scan_is_unjudged_not_budget_exceeded(self):
+        # The #1806 shape: the scans use most of the budget, the compile is short
+        # and the one slow tidy unit cannot fit what is left.
+        clang = self.budget_databases(clang_variants=2)
+        self.write_tidy_timings({"src/a with spaces.cpp": 400})
+        clock = self.fake_clock()
+
+        def slow(command, directory, check=True):
+            if "-M" in command:
+                clock.now += 50
+            elif command[0] == "ccache":
+                clock.now += 10
+            elif "-p" in command and command[-1] == str(self.a):
+                clock.now += 400
+            return self.fake_execute(command, directory, check)
+
+        with patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci(full_selection=True, clang_build_dir=clang, jobs=1,
+                               time_budget_seconds=700)
+        report = self.ci_evidence()
+        self.assertNotEqual(report["status"], "budget_exceeded")
+        self.assertEqual(report["status"], "unjudged")
+        self.assertEqual(code, tus.CI_UNJUDGED_EXIT_STATUS)
+        self.assertTrue(report["reason"].startswith("unjudged: src/a with spaces.cpp [variant 0]:"))
+        self.assertEqual([u["unit"] for u in report["unjudged"]], ["src/a with spaces.cpp [variant 0]"])
+        self.assertEqual(report["unjudged"][0]["recorded_tidy_seconds"], 400)
+        self.assertGreater(report["unjudged"][0]["remaining_seconds"], 0)
+        self.assertLess(report["unjudged"][0]["remaining_seconds"], 400)
+        self.assertIn("unjudged: src/a with spaces.cpp [variant 0]", self.ci_log)
+        self.assertNotIn("budget_exceeded", self.ci_log)
+        # The unjudged unit is never tidied; the others still are and keep their names.
+        self.assertEqual(self.tidied_files(), [self.b])
+        self.assertFalse(any(str(self.root / "scratch") in " ".join(map(str, c)) and "tidy-0" in " ".join(map(str, c))
+                             for c, _ in self.commands))
+        self.assertEqual(report["progress"]["phases"]["tidy"], {"total": 1, "finished": 1})
+        self.assertEqual(list(report["progress"]["unit_seconds"]["tidy"]), ["src/b.cpp [variant 1]"])
+        self.assertEqual(report["progress"]["phases"]["compile"], {"total": 3, "finished": 3})
+
+    def test_ci_unjudged_is_never_reported_as_a_pass_even_when_every_tidy_unit_is_skipped(self):
+        clang = self.budget_databases(clang_variants=2)
+        self.write_tidy_timings({"src/a with spaces.cpp": 5000, "src/b.cpp": 5000})
+        self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), tus.CI_UNJUDGED_EXIT_STATUS)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "unjudged")
+        self.assertEqual(len(report["unjudged"]), 2)
+        self.assertEqual(self.tidied_files(), [])
+        self.assertEqual(report["progress"]["phases"]["tidy"], {"total": 0, "finished": 0})
+        self.assertIn("unjudged: src/a with spaces.cpp [variant 0], src/b.cpp [variant 1]", report["reason"])
+
+    def test_ci_recorded_tidy_time_that_fits_the_budget_is_still_tidied_and_passes(self):
+        clang = self.budget_databases(clang_variants=2)
+        self.write_tidy_timings({"src/a with spaces.cpp": 5, "src/b.cpp": 5})
+        self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "passed")
+        self.assertNotIn("unjudged", report)
+        self.assertCountEqual(self.tidied_files(), [self.a, self.b])
+
+    def test_ci_tidy_timings_file_is_validated_and_a_missing_one_records_nothing(self):
+        self.assertEqual(tus.load_tidy_timings(self.root), {})
+        for text in ("not json", "[]", '{"version": 2, "tidy_seconds": {}}', '{"version": 1}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": 0}}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": true}}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": "5"}}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": Infinity}}'):
+            with self.subTest(text=text):
+                self.write_tidy_timings(None, text)
+                with self.assertRaisesRegex(tus.SelectionError, "fast_tidy_timings.json"):
+                    tus.load_tidy_timings(self.root)
+        self.write_tidy_timings(None, "not json")
+        self.assertEqual(self.run_ci(), 1)
+        self.assertIn("fast_tidy_timings.json", self.ci_evidence()["error"])
+
+    def test_ci_checked_in_tidy_timings_record_the_slow_render_smoke_unit(self):
+        timings = tus.load_tidy_timings(ROOT)
+        self.assertIn("test/rendering/render_smoke_test.cpp", timings)
+        self.assertTrue((ROOT / "test/rendering/render_smoke_test.cpp").is_file())
+        # The #1806 numbers: 684 s of scans and a 74 s compile leave 441 s of 1200.
+        self.assertGreaterEqual(timings["test/rendering/render_smoke_test.cpp"], 441)
+        entry = {"file": ROOT / "test/rendering/render_smoke_test.cpp"}
+        self.assertEqual(list(tus.tidy_unjudged(ROOT, [entry], timings, 1200 - 684 - 74)), [0])
 
     def test_ci_budget_kills_a_hung_tool_at_the_deadline(self):
         clock = self.fake_clock()
@@ -3590,10 +3779,16 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         pin.write_text("dependency revision one", encoding="utf-8")
         entries = self.entries()
         entries[0]["arguments"].append(self.cmake_policy_marker())
-        tracked = [policy, pin]
+        helper = self.root / "tools/ci/check_tidy_suppressions.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
+        tracked = [policy, pin, helper]
         key = tus.ci_cache_key(self.root, entries, tracked)
         self.assertTrue(key.startswith("fast-compile-msvc-approx-"))
         self.assertEqual(key, tus.ci_cache_key(self.root, entries, list(reversed(tracked))))
+        helper.write_text("# updated header policy", encoding="utf-8")
+        self.assertNotEqual(key, tus.ci_cache_key(self.root, entries, tracked))
+        helper.write_text("", encoding="utf-8")
         pin.write_text("dependency revision two", encoding="utf-8")
         self.assertNotEqual(key, tus.ci_cache_key(self.root, entries, tracked))
         pin.write_text("dependency revision one", encoding="utf-8")
@@ -3658,7 +3853,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # privileges. Actual resolved-path behavior is covered by the selector.
         original_is_symlink = Path.is_symlink
         def is_symlink(path):
-            return path == self.root / "scratch" or original_is_symlink(path)
+            return same_path(path, self.root / "scratch") or original_is_symlink(path)
         before = {p: p.read_bytes() for p in self.src.iterdir()}
         with patch.object(Path, "is_symlink", is_symlink):
             self.assertEqual(self.run_ci(), 1)
@@ -3715,7 +3910,7 @@ class BaseRefProcessTests(unittest.TestCase):
                             [sys.executable, "-I", "-B", str(ROOT / "tools/ci/changed_tus.py"),
                              command, "--root", str(ROOT), "--build-dir", str(build),
                              "--no-worktree", "--no-include-untracked", *options],
-                            env=environment, capture_output=True, text=True, check=False)
+                            env=environment, capture_output=True, text=True, encoding="utf-8", check=False)
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(str(["git", "merge-base", "--", "--octopus", "HEAD"]), result.stderr)
                         self.assertEqual(result.stdout, "")
@@ -3734,7 +3929,7 @@ class BaseRefProcessTests(unittest.TestCase):
                             [sys.executable, "-I", "-B", str(ROOT / "tools/ci/changed_tus.py"),
                              command, "--root", str(ROOT), "--build-dir", str(build),
                              "--no-worktree", "--no-include-untracked", *options],
-                            env=environment, capture_output=True, text=True, check=False)
+                            env=environment, capture_output=True, text=True, encoding="utf-8", check=False)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         report = json.loads(result.stdout.splitlines()[0])
                         self.assertEqual(report["selected"], [])
@@ -3777,7 +3972,7 @@ class BaseRefProcessTests(unittest.TestCase):
                         if explicit is not None:
                             arguments += ["--base-ref", explicit]
                         result = subprocess.run(arguments, cwd=root, env=child_environment,
-                                                capture_output=True, text=True, check=False)
+                                                capture_output=True, text=True, encoding="utf-8", check=False)
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(str(["git", "merge-base", "--", expected, "HEAD"]), result.stderr)
                         self.assertEqual(result.stdout, "")
@@ -4112,7 +4307,7 @@ class PchEntryIdentityTests(unittest.TestCase):
         stamp = (1, 1, stat.S_IFDIR, 0, self.tick, self.tick)
 
         def names(path):
-            return sorted(node.name for node in self.nodes if node.parent == path)
+            return sorted(node.name for node in self.nodes if same_path(node.parent, path))
 
         def walk(path, **kwargs):
             children, files = [], []

@@ -2093,6 +2093,77 @@ TEST(RegionalWaterPersistence, WaterObservationKeepsLegacyLoadsPermissiveAndStri
     }
 }
 
+TEST(RegionalWaterPersistence, MalformedEncodedWaterIsObservedAndRefusedBeforeSimulationUse) {
+    namespace P = Luminumbra::Persistence;
+    enum class Fault {
+        OversizedGrid,
+        BedSizeMismatch,
+        FluxLength,
+        NegativeDepth,
+        None
+    };
+    for (const Fault fault : {Fault::OversizedGrid,
+                              Fault::BedSizeMismatch,
+                              Fault::FluxLength,
+                              Fault::NegativeDepth,
+                              Fault::None}) {
+        SCOPED_TRACE(static_cast<int>(fault));
+        const bool malformed = fault != Fault::None;
+        Chunk chunk({0, 0, 0});
+        FillWater(chunk, 4);
+        // Complete live state: the gates below also require the flow and terrain mirrors.
+        chunk.water_flow_data.assign(16, Vec2(0.0f));
+        chunk.water_sim_terrain_height.assign(16, 1.0f);
+        if (fault == Fault::OversizedGrid) {
+            // One cell more than the 32 * 32 bound, with every integer grid mutually consistent.
+            chunk.water_depth_mm.assign(1025u, 1000);
+            chunk.water_bed_mm.assign(1025u, 1000);
+            chunk.water_edge_flux.assign(2050u, 0);
+        } else if (fault == Fault::BedSizeMismatch) {
+            chunk.water_bed_mm.pop_back();
+        } else if (fault == Fault::FluxLength) {
+            chunk.water_edge_flux.pop_back();
+        } else if (fault == Fault::NegativeDepth) {
+            chunk.water_depth_mm.front() = -1;
+        }
+        bool written_valid = !malformed;
+        const auto bytes = P::SerializeChunkRecordPayloadJson(chunk, &written_valid);
+        EXPECT_EQ(written_valid, !malformed);
+
+        // Legacy-compatible loads still decode an encoded record, but never report it as valid.
+        WorldStreamingState restored;
+        std::vector<std::string> errors;
+        bool observed = !malformed;
+        ASSERT_TRUE(P::LoadWorldStreamingStateSnapshotJson(
+            bytes, restored, errors, {.strict_water_valid = &observed}))
+            << (errors.empty() ? "" : errors.front());
+        EXPECT_EQ(observed, !malformed);
+        const auto decoded = restored.find_chunk({0, 0, 0});
+        ASSERT_NE(decoded, nullptr);
+        EXPECT_TRUE(decoded->same_water_state(chunk));
+        // Every consumer that admits water into the simulation asks one of these gates first.
+        EXPECT_EQ(P::HasValidWaterPersistenceState(*decoded), !malformed);
+        EXPECT_EQ(P::HasValidWaterColumnState(*decoded), !malformed);
+        EXPECT_EQ(decoded->has_complete_water_state(), !malformed);
+
+        // Indexed admission refuses the same record with a clear error and no partial state.
+        WorldStreamingState strict;
+        errors.clear();
+        EXPECT_EQ(
+            P::LoadWorldStreamingStateSnapshotJson(bytes, strict, errors, {.strict_water = true}),
+            !malformed);
+        if (malformed) {
+            EXPECT_TRUE(strict.empty());
+            ASSERT_FALSE(errors.empty());
+            EXPECT_NE(errors.front().find("Saved water"), std::string::npos);
+        } else {
+            EXPECT_TRUE(errors.empty());
+            ASSERT_NE(strict.find_chunk({0, 0, 0}), nullptr);
+            EXPECT_TRUE(strict.find_chunk({0, 0, 0})->same_water_state(chunk));
+        }
+    }
+}
+
 TEST(RegionalWaterPersistence, StrictWaterPreservesMissingJsonIntegerDefaults) {
     namespace P = Luminumbra::Persistence;
     for (const bool missing_pair : {false, true}) {
@@ -4657,7 +4728,9 @@ TEST(RegionalWaterCadence, ReopenPreservesCursorDebtAndSealedMass) {
         P::SaveTransaction transaction(save, 4, {}, &P::WorldSaveService::member_digest);
         ASSERT_TRUE(transaction.begin(&errors));
         ASSERT_TRUE(service.save_world(live, save, &errors));
-        nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1},
+                                   {"authorityRulesRevision", 25}};
         WorldClock(4).write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, save, &errors));
@@ -4766,6 +4839,138 @@ TEST(RegionalWaterExecution, LateOverflowPreservesPublishedSleepCompletionAndTel
     EXPECT_EQ(water.dbg_last_source_mm(), work.source_mm);
     EXPECT_EQ(water.debug_source_injected_mm(), 0);
     EXPECT_EQ(shield.far_lod_authority_revision(), authority);
+}
+
+TEST(RegionalWaterExecution, CombinedCompletionCapacityRefusesBeforeWaterPublication) {
+    ActiveRegionLedger probe;
+    for (std::uint32_t index = 0; index + 1 < ActiveRegionLedger::kMaxRegions; ++index) {
+        probe.mark_edited(
+            {static_cast<std::int32_t>(index % 1024u), static_cast<std::int32_t>(index / 1024u)},
+            WorldClock{});
+    }
+    ASSERT_EQ(probe.records().size(), ActiveRegionLedger::kMaxRegions - 1);
+    ASSERT_TRUE(probe.set_water_debts({{{0, 0}, 19}}));
+    probe.set_water_cursor({0, 0}, 7);
+    std::vector<world::RegionWork> calibrated;
+    // At most sixteen probes cover the extensions within one unused record slot.
+    for (std::int32_t owner = 1; owner <= 16; ++owner) {
+        calibrated.push_back({.key = {owner, 0}, .entity_updates = 7});
+        if (!probe.prepare_energy_work({}, calibrated)) {
+            calibrated.pop_back();
+            break;
+        }
+    }
+    ASSERT_EQ(calibrated.size(), 4u);
+    ASSERT_TRUE(probe.prepare_energy_work({}, calibrated));
+    auto combined = calibrated;
+    combined.push_back({.key = {0, 0}, .region_ticks = 1, .water_cells = 64});
+    ASSERT_FALSE(probe.prepare_energy_work({}, combined));
+    auto ledger = std::move(probe);
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    WaterSystem water(nullptr, &shield);
+    water.SetSimResolution(8);
+    water.SetRegionalScheduling(true);
+    water.SetHydrology(true, 2, 0);
+    const std::vector chunks{TransactionChunk(0)};
+    chunks.front()->water_mesh_generated.store(true);
+    chunks.front()->water_mesh_dirty_ticks = 14;
+    const auto water_bytes = TransactionBytes(*chunks.front());
+    const auto registers = ledger.encode();
+    ASSERT_LE(ActiveRegionLedger::kMaxFileBytes - registers.size(), 115u);
+    const auto work = water.regional_work();
+    const auto cells = water.cells_stepped_last_update();
+    const auto mesh = water.mesh_invalidations();
+    const auto telemetry = [&water] {
+        return std::make_tuple(water.dbg_last_source_mm(),
+                               water.dbg_last_sink_mm(),
+                               water.dbg_mass_ok(),
+                               water.dbg_seam_wet_pairs(),
+                               water.dbg_awake_water_chunks(),
+                               water.dbg_cells_simmed(),
+                               water.debug_sources_seen(),
+                               water.debug_source_injected_mm());
+    };
+    const auto telemetry_before = telemetry();
+    const auto completion = CompletionBytes(calibrated);
+    entt::registry registry;
+    const auto schedule = ExecutionSchedule(0, {{0, 0}});
+    EXPECT_THROW(
+        water.UpdateRegional(registry, chunks, ledger, schedule, calibrated, kPlanningCapacity),
+        std::invalid_argument);
+    EXPECT_EQ(TransactionBytes(*chunks.front()), water_bytes);
+    EXPECT_EQ(ledger.encode(), registers);
+    EXPECT_EQ(calibrated.size(), completion.size());
+    EXPECT_EQ(CompletionBytes(calibrated), completion);
+    EXPECT_EQ(water.mesh_invalidations(), mesh);
+    EXPECT_EQ(water.regional_work(), work);
+    EXPECT_EQ(water.cells_stepped_last_update(), cells);
+    EXPECT_EQ(telemetry(), telemetry_before);
+
+    // The same tick remains admissible after removing exactly one other owner.
+    calibrated.pop_back();
+    combined = calibrated;
+    combined.push_back({.key = {0, 0}, .region_ticks = 1, .water_cells = 64});
+    ASSERT_TRUE(ledger.prepare_energy_work({}, combined));
+    ASSERT_NO_THROW(
+        water.UpdateRegional(registry, chunks, ledger, schedule, calibrated, kPlanningCapacity));
+    ASSERT_EQ(calibrated.size(), 4u);
+    EXPECT_EQ(CompletionBytes(calibrated), CompletionBytes(combined));
+    EXPECT_EQ(water.regional_work().participants_visited, 1u);
+    EXPECT_EQ(water.regional_work().visits, std::vector<ChunkID>{chunks.front()->get_id()});
+    EXPECT_EQ(ledger.water_debts().at({0, 0}), 19u);
+    EXPECT_EQ(ledger.records().at({0, 0}).water_cursor, 0u);
+    EXPECT_NE(TransactionBytes(*chunks.front()), water_bytes);
+    EXPECT_EQ(Mass(*chunks.front()), 64 * 1002);
+    EXPECT_TRUE(water.mesh_invalidations().contains(chunks.front()->get_id()));
+    EXPECT_TRUE(ledger.prepare_energy_work({}, calibrated));
+}
+
+TEST(RegionalWaterExecution, IsolatedSpringAdvancesBothCadencesOncePerTick) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    entt::registry registry;
+    const auto spring = registry.create();
+    registry.emplace<Components::TransformComponent>(
+        spring, Components::TransformComponent{.position = Vec3(1.0f, 1.0f, 1.0f)});
+    registry.emplace<Components::FlowingWaterSourceComponent>(
+        spring, Components::FlowingWaterSourceComponent{.flow_rate = 1.0f});
+
+    for (bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        WaterSystem water(nullptr, &shield);
+        water.SetSimResolution(8);
+        water.SetRegionalScheduling(regional);
+        auto ledger = PlanningLedger({{0, 0}});
+        const auto chunk = TransactionChunk(0, 0);
+        chunk->water_mesh_generated.store(true);
+        chunk->ticks_below_threshold = 119;
+        chunk->is_water_sleeping.store(true);
+        chunk->water_bed_mm.front() = 500;
+        chunk->water_sim_terrain_height.front() = 0.5f;
+        const std::vector chunks{chunk};
+        const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> active{{chunk->get_id(), chunk}};
+        for (int tick = 0; tick < 15; ++tick) {
+            SCOPED_TRACE(tick);
+            if (regional) {
+                const auto now = static_cast<std::uint64_t>(tick);
+                if (tick != 0)
+                    static_cast<void>(ledger.schedule(WorldClock(now)));
+                std::vector<world::RegionWork> completed;
+                water.UpdateRegional(
+                    registry, chunks, ledger, ExecutionSchedule(now, {{0, 0}}), completed);
+            } else {
+                water.update(registry, active);
+            }
+            ASSERT_EQ(Mass(*chunk), 8 * (tick + 1));
+            ASSERT_EQ(chunk->water_depth_mm.front(), Mass(*chunk));
+            EXPECT_FLOAT_EQ(chunk->max_water_delta_last_tick, 0.008f);
+            EXPECT_EQ(chunk->ticks_below_threshold, 0);
+            EXPECT_FALSE(chunk->is_water_sleeping.load());
+            EXPECT_EQ(chunk->water_mesh_dirty_ticks, (tick + 1) % 15);
+            EXPECT_EQ(chunk->water_mesh_generated.load(), tick < 14);
+            EXPECT_EQ(chunk->water_mesh_invalidation_version, tick < 14 ? 0u : 1u);
+            EXPECT_EQ(water.mesh_invalidations().contains(chunk->get_id()), tick == 14);
+        }
+    }
 }
 
 TEST(RegionalWaterExecution, PhysicalSourcesPublishOnceAndOverflowDiscardsInjection) {
@@ -5477,6 +5682,234 @@ TEST(RegionalWaterExecution, NonfiniteAndOutOfRangeSeedHeightsDiscardPreparedArr
         EXPECT_EQ(shield.far_lod_authority_revision(), 0u);
     }
 }
+
+TEST(RegionalWaterTransaction, SourceActivityPublishesInjectionOnlyAndInteriorTargetsOnce) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    for (const bool interior : {false, true}) {
+        auto ledger = PlanningLedger({{0, 0}});
+        const std::vector chunks{TransactionChunk(0)};
+        chunks[0]->ticks_below_threshold = 119;
+        chunks[0]->is_water_sleeping.store(true);
+        chunks[0]->water_mesh_generated.store(true);
+        chunks[0]->water_mesh_dirty_ticks = 14;
+        const auto before = TransactionBytes(*chunks[0]);
+        Planning::Transaction stage;
+        stage.BeginSourceActivity(ledger, 0, chunks, {});
+        for (std::size_t cell = 0; cell < 64; ++cell) {
+            stage.Inject({chunks[0]->get_id(), cell, 3});
+            stage.Inject({chunks[0]->get_id(), cell, 5});
+        }
+        if (interior) {
+            const auto result = stage.StepInterior(chunks[0]->get_id(), shield, {});
+            ASSERT_TRUE(result.applied);
+            EXPECT_EQ(result.source_mm, 0);
+            EXPECT_EQ(result.depth_before, 64 * 1008);
+            stage.FinishInterior(chunks[0]->get_id());
+            stage.FinishInterior(chunks[0]->get_id());
+        }
+        EXPECT_EQ(stage.participants_visited(), 1u);
+        EXPECT_EQ(TransactionBytes(*chunks[0]), before);
+        std::unordered_set<ChunkID> invalidations;
+        stage.Publish(nullptr, &invalidations);
+        EXPECT_EQ(Mass(*chunks[0]), 64 * 1008);
+        EXPECT_FLOAT_EQ(chunks[0]->max_water_delta_last_tick, 0.008f);
+        EXPECT_EQ(chunks[0]->ticks_below_threshold, 0);
+        EXPECT_FALSE(chunks[0]->is_water_sleeping.load());
+        EXPECT_EQ(chunks[0]->water_mesh_dirty_ticks, 0);
+        EXPECT_EQ(invalidations, std::unordered_set<ChunkID>{chunks[0]->get_id()});
+        EXPECT_THROW(stage.Publish(), std::invalid_argument);
+        EXPECT_EQ(chunks[0]->water_mesh_dirty_ticks, 0);
+    }
+}
+
+TEST(RegionalWaterTransaction, SourceActivityCapturesAfterPreparationAtEveryResolution) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    for (const int resolution : {2, 4, 8, 16, 32}) {
+        auto ledger = PlanningLedger({{0, 0}});
+        const std::vector chunks{TransactionChunk(0, 1000, 4)};
+        chunks[0]->water_depth_mm.front() = 8000;
+        Planning::Transaction stage;
+        stage.BeginSourceActivity(ledger, 0, chunks, {});
+        if (resolution == 2) {
+            const auto before = TransactionBytes(*chunks[0]);
+            EXPECT_THROW(stage.PrepareGrid(chunks[0]->get_id(), shield, resolution),
+                         std::invalid_argument);
+            EXPECT_FALSE(stage.pending());
+            EXPECT_EQ(TransactionBytes(*chunks[0]), before);
+            continue;
+        }
+        stage.PrepareGrid(chunks[0]->get_id(), shield, resolution);
+        const auto* prepared = stage.staged(chunks[0]->get_id());
+        ASSERT_NE(prepared, nullptr);
+        const auto origin = prepared->water_depth_mm;
+        for (std::size_t cell = 0; cell < origin.size(); ++cell) {
+            stage.Inject({chunks[0]->get_id(), cell, 8});
+        }
+        // Idempotent preparation must not discard the pre-injection origin.
+        stage.PrepareGrid(chunks[0]->get_id(), shield, resolution);
+        stage.Publish();
+        EXPECT_FLOAT_EQ(chunks[0]->max_water_delta_last_tick, 0.008f);
+        EXPECT_EQ(chunks[0]->water_mesh_dirty_ticks, 1);
+        for (std::size_t cell = 0; cell < origin.size(); ++cell) {
+            EXPECT_EQ(chunks[0]->water_depth_mm[cell], origin[cell] + 8);
+        }
+    }
+}
+
+TEST(RegionalWaterTransaction, SourceActivityCoalescesBothAxesAndEveryInteriorSeamOrder) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    for (const bool is_x : {false, true}) {
+        for (const int order : {0, 1, 2}) {
+            auto ledger = PlanningLedger({{0, 0}});
+            const std::vector chunks{TransactionChunk(0, 2000),
+                                     TransactionChunkAt(is_x ? IVec3(1, 0, 0) : IVec3(0, 0, 1))};
+            for (const auto& chunk : chunks) {
+                chunk->water_mesh_generated.store(true);
+                chunk->water_mesh_dirty_ticks = 14;
+                chunk->ticks_below_threshold = 17;
+            }
+            Planning::Transaction stage;
+            stage.BeginSourceActivity(ledger, 0, chunks, {});
+            stage.Inject({chunks[0]->get_id(), 0, 8});
+            const auto interior = [&] {
+                ASSERT_TRUE(stage.StepInterior(chunks[0]->get_id(), shield, {}).applied);
+                stage.FinishInterior(chunks[0]->get_id());
+            };
+            if (order == 0) {
+                interior();
+            }
+            ASSERT_TRUE(stage.StepFace(chunks[0]->get_id(), chunks[1]->get_id(), is_x).applied);
+            if (order == 1) {
+                interior();
+            }
+            std::array<std::int64_t, 2> deltas{};
+            for (std::size_t index = 0; index < chunks.size(); ++index) {
+                const auto* grid = stage.staged(chunks[index]->get_id());
+                ASSERT_NE(grid, nullptr);
+                for (std::size_t cell = 0; cell < 64; ++cell) {
+                    const auto change = static_cast<std::int64_t>(grid->water_depth_mm[cell]) -
+                                        chunks[index]->water_depth_mm[cell];
+                    deltas[index] = std::max(deltas[index], change < 0 ? -change : change);
+                }
+                EXPECT_GT(deltas[index], 1);
+            }
+            std::unordered_set<ChunkID> invalidations;
+            stage.Publish(nullptr, &invalidations);
+            for (std::size_t index = 0; index < chunks.size(); ++index) {
+                EXPECT_FLOAT_EQ(chunks[index]->max_water_delta_last_tick,
+                                static_cast<float>(deltas[index]) / 1000.0f);
+                EXPECT_EQ(chunks[index]->water_mesh_dirty_ticks, 0);
+                EXPECT_EQ(chunks[index]->ticks_below_threshold, 0);
+                EXPECT_FALSE(chunks[index]->is_water_sleeping.load());
+                EXPECT_TRUE(invalidations.contains(chunks[index]->get_id()));
+            }
+        }
+    }
+}
+
+TEST(RegionalWaterTransaction, SourceActivityCancellationUsesNetDepthAndOneCalmAdvance) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    auto ledger = PlanningLedger({{0, 0}});
+    const std::vector chunks{TransactionChunk(0)};
+    chunks[0]->ticks_below_threshold = 118;
+    chunks[0]->water_mesh_generated.store(true);
+    chunks[0]->water_mesh_dirty_ticks = 14;
+    Planning::Transaction stage;
+    stage.BeginSourceActivity(ledger, 0, chunks, {});
+    for (std::size_t cell = 0; cell < 64; ++cell) {
+        stage.Inject({chunks[0]->get_id(), cell, 8});
+    }
+    const auto result = stage.StepInterior(chunks[0]->get_id(), shield, {.evap_mm = 8});
+    ASSERT_TRUE(result.applied);
+    EXPECT_EQ(result.sink_mm, 512);
+    stage.FinishInterior(chunks[0]->get_id());
+    stage.FinishInterior(chunks[0]->get_id());
+    std::unordered_set<ChunkID> invalidations;
+    stage.Publish(nullptr, &invalidations);
+    EXPECT_EQ(Mass(*chunks[0]), 64000);
+    EXPECT_FLOAT_EQ(chunks[0]->max_water_delta_last_tick, 0.0f);
+    EXPECT_EQ(chunks[0]->ticks_below_threshold, 119);
+    EXPECT_EQ(chunks[0]->water_mesh_dirty_ticks, 14);
+    EXPECT_TRUE(chunks[0]->water_mesh_generated.load());
+    EXPECT_EQ(chunks[0]->water_mesh_invalidation_version, 0u);
+    EXPECT_TRUE(invalidations.empty());
+}
+
+TEST(RegionalWaterTransaction, SourceActivityInjectionRefusalsPreservePublishedState) {
+    for (const int failure : {0, 1, 2, 3}) {
+        auto ledger = PlanningLedger({{0, 0}});
+        const std::vector chunks{TransactionChunk(0)};
+        chunks[0]->water_depth_mm.back() = std::numeric_limits<std::int32_t>::max();
+        const auto before = TransactionBytes(*chunks[0]);
+        const auto registers = ledger.encode();
+        Planning::Transaction stage;
+        stage.BeginSourceActivity(ledger, 0, chunks, {});
+        stage.Inject({chunks[0]->get_id(), 0, 8});
+        if (failure == 0) {
+            EXPECT_THROW(stage.Inject({chunks[0]->get_id(), 63, 1}), std::invalid_argument);
+        } else if (failure == 1) {
+            EXPECT_THROW(stage.Inject({chunks[0]->get_id(), 64, 1}), std::invalid_argument);
+        } else if (failure == 2) {
+            EXPECT_THROW(stage.Inject({chunks[0]->get_id(), 0, -1}), std::invalid_argument);
+        } else {
+            EXPECT_THROW(stage.Inject({Chunk::calculate_id({1, 0, 0}), 0, 1}),
+                         std::invalid_argument);
+        }
+        EXPECT_FALSE(stage.pending());
+        EXPECT_EQ(TransactionBytes(*chunks[0]), before);
+        EXPECT_EQ(ledger.encode(), registers);
+        EXPECT_THROW(stage.Publish(), std::invalid_argument);
+    }
+}
+
+TEST(RegionalWaterTransaction, SourceActivityLateRefusalsAndRollbackPreservePublishedState) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    for (const int failure : {0, 1, 2, 3}) {
+        auto ledger = PlanningLedger({{0, 0}});
+        const std::vector chunks{TransactionChunk(0)};
+        chunks[0]->water_depth_mm.back() = std::numeric_limits<std::int32_t>::max();
+        const auto before = TransactionBytes(*chunks[0]);
+        const auto registers = ledger.encode();
+        Planning::Transaction stage;
+        stage.BeginSourceActivity(ledger, 0, chunks, {});
+        stage.Inject({chunks[0]->get_id(), 0, 8});
+        if (failure == 0) {
+            EXPECT_THROW(stage.PrepareGrid(chunks[0]->get_id(), shield, 16), std::invalid_argument);
+        } else if (failure == 1) {
+            EXPECT_THROW(stage.StepInterior(chunks[0]->get_id(), shield, {.rain_mm = 1}),
+                         std::invalid_argument);
+        } else if (failure == 2) {
+            stage.Rollback();
+        } else {
+            // A concurrent authority revision must reject the entire staged publication.
+            chunks[0]->mark_water_data_dirty();
+            const auto revised = TransactionBytes(*chunks[0]);
+            EXPECT_THROW(stage.Publish(), std::invalid_argument);
+            EXPECT_EQ(TransactionBytes(*chunks[0]), revised);
+            continue;
+        }
+        EXPECT_FALSE(stage.pending());
+        EXPECT_EQ(TransactionBytes(*chunks[0]), before);
+        EXPECT_EQ(ledger.encode(), registers);
+        EXPECT_THROW(stage.Publish(), std::invalid_argument);
+    }
+}
+
+TEST(RegionalWaterTransaction, SourceActivityReuseDiscardsRolledBackOrigins) {
+    auto ledger = PlanningLedger({{0, 0}});
+    const std::vector chunks{TransactionChunk(0)};
+    Planning::Transaction reused;
+    reused.BeginSourceActivity(ledger, 0, chunks, {});
+    reused.Inject({chunks[0]->get_id(), 0, 8});
+    reused.Rollback();
+    static_cast<void>(ledger.schedule(WorldClock(1)));
+    reused.BeginSourceActivity(ledger, 1, chunks, {});
+    reused.Inject({chunks[0]->get_id(), 0, 3});
+    reused.Publish();
+    EXPECT_EQ(chunks[0]->water_depth_mm.front(), 1003);
+    EXPECT_FLOAT_EQ(chunks[0]->max_water_delta_last_tick, 0.003f);
+}
+
 } // namespace
 
 namespace {

@@ -42,12 +42,20 @@ def read_text(path):
         return stream.read()
 
 
-def gate_policy(script):
+def gate_checks(script):
     fragments = re.findall(r'^gate_checks\+?="([^"\n]*)"$', script, re.MULTILINE)
     checks = "".join(fragments).split(",")
     if not checks or checks.pop(0) != "-*" or not checks or any(not c for c in checks):
         raise ValueError("cannot read gate_checks from scripts/tidy.sh")
+    return checks
+
+
+def gate_policy(script):
+    checks = gate_checks(script)
     match = re.search(r'^tracked_global_tus=\(\s*\n(.*?)^\)', script, re.MULTILINE | re.DOTALL)
+    # No translation unit is currently exempt. Still inventory any reintroduction.
+    if "tracked_global_tus" not in script:
+        return sorted(set(checks)), []
     if match is None:
         raise ValueError("cannot read tracked_global_tus from scripts/tidy.sh")
     exemptions = shlex.split(match[1], comments=True)
@@ -198,28 +206,35 @@ def budget_errors(actual, baseline):
 def absolute_header_filter(root):
     # Exact checkout anchoring excludes dependency/build trees even when their
     # nested directories are called include/, src/ or tools/.
-    return ("^" + re.escape(root.resolve().as_posix()).replace("/", r"[/\\]")
-            + r"[/\\](src|include|test|tools)[/\\]")
+    checkout = re.escape(root.resolve().as_posix()).replace("/", r"[/\\]")
+    return rf"^({checkout}[/\\])?(src|include|test|tools)[/\\]"
+
+
+def gate_config(root):
+    """Reproduce the blocking script's literal config without evaluating shell code."""
+    script = read_text(root / "scripts/tidy.sh")
+    _, exemptions = gate_policy(script)
+    match = re.search(r"^gate_config='(.*?)'\n", script, re.MULTILINE | re.DOTALL)
+    checks = ",".join(["-*", *gate_checks(script)])
+    if match is None or exemptions:
+        raise ValueError("unsupported gate_config in scripts/tidy.sh")
+    config = match[1].replace("""'"$gate_checks"'""", checks)
+    pattern = absolute_header_filter(root)
+    result = json.loads(config.replace("""'"$header_filter"'""", json.dumps(pattern)))
+    if result.get("HeaderFilterRegex") != pattern or result.get("Checks") != checks:
+        raise ValueError("unsupported gate checks or header filter")
+    return result
 
 
 def header_smoke(root, database):
-    """Measure the shipped filter and an exact-checkout candidate without a build."""
-    checks, _ = gate_policy(read_text(root / "scripts/tidy.sh"))
+    """Require the shipped config to diagnose the included fixture exactly once."""
+    config = gate_config(root)
     commands = json.loads(read_text(database))
     if not isinstance(commands, list) or not commands:
         raise ValueError("smoke probe requires a nonempty compile database")
     entry = commands[0]
     if not isinstance(entry, dict) or not all(key in entry for key in ("directory", "file")):
         raise ValueError("invalid smoke compile command")
-    script = read_text(root / "scripts/tidy.sh")
-    match = re.search(r"^gate_config='(.*?)'\n", script, re.MULTILINE | re.DOTALL)
-    if match is None:
-        raise ValueError("cannot read gate_config from scripts/tidy.sh")
-    config = json.loads(match[1].replace("'\"$gate_checks\"'", ",".join(["-*"] + checks)))
-    filters = re.findall(r'"HeaderFilterRegex": "([^"]+)"', script)
-    if len(filters) != 2 or len(set(filters)) != 1:
-        raise ValueError("expected matching regular and tracked-global header filters")
-    candidate = absolute_header_filter(root)
     with tempfile.TemporaryDirectory(prefix="tidy-header-smoke-") as directory:
         temporary = Path(directory)
         unit = temporary / "probe.cpp"
@@ -237,30 +252,29 @@ def header_smoke(root, database):
         arguments += ["-x", "c++", "-std=c++20"]
         (temporary / "compile_commands.json").write_text(json.dumps([
             {"directory": entry["directory"], "file": str(unit), "arguments": arguments}]), encoding="utf-8")
-        counts = []
-        for label, pattern in (("current", filters[0]), ("candidate", candidate)):
-            config["HeaderFilterRegex"] = pattern
-            result = subprocess.run(["clang-tidy-18", "-p", str(temporary),
-                                     "--config=" + json.dumps(config), str(unit)],
-                                    capture_output=True, text=True, check=False)
-            output = result.stdout + result.stderr
-            count = output.count("[modernize-use-nullptr,")
-            print(f"header smoke {label}: exit={result.returncode}; modernize-use-nullptr={count}")
-            print(output, end="")
-            if "[clang-diagnostic-error]" in output or result.returncode != (1 if count else 0):
-                raise ValueError(f"{label} header probe failed to analyse")
-            counts.append(count)
-        if counts[1] != 1:
-            raise ValueError("candidate filter did not diagnose the included fixture exactly once")
+        result = subprocess.run(["clang-tidy-18", "-p", str(temporary),
+                                 "--config=" + json.dumps(config), str(unit)],
+                                capture_output=True, text=True, check=False)
+        output = result.stdout + result.stderr
+        count = output.count("[modernize-use-nullptr,")
+        print(f"header smoke: exit={result.returncode}; modernize-use-nullptr={count}")
+        print(output, end="")
+        if result.returncode != 1 or "[clang-diagnostic-error]" in output or count != 1:
+            raise ValueError("gate did not diagnose the included fixture exactly once")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--header-filter", action="store_true",
+                        help="emit the checkout header regex as a JSON string for scripts/tidy.sh")
     parser.add_argument("--header-smoke-db", type=Path,
                         help="measure header coverage using an existing compile database")
     args = parser.parse_args()
     try:
+        if args.header_filter:
+            print(json.dumps(absolute_header_filter(args.root)))
+            return 0
         if args.header_smoke_db is not None:
             header_smoke(args.root, args.header_smoke_db)
             return 0

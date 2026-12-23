@@ -1,9 +1,5 @@
-// the world-dressing placement loops, moved VERBATIM from
-// main_client.cpp's first-IN_GAME-frame bring-up (see WorldDressing.h for the
-// contract). Every constant, RNG draw, and rejection test below is the legacy
-// inline code with only the world queries swapped for the injected callbacks —
-// do not "clean up" the arithmetic or reorder draws: the seeded layout must stay
-// byte-identical to what shipped inline.
+// Scatter extracted from main_client.cpp. Keep the random draws in order so
+// rejecting an unsupported prop cannot move later candidates.
 
 #include "WorldDressing.h"
 
@@ -11,12 +7,67 @@
 #include "luminumbra_common/systems/CreatureProcgen.h"   // genome -> body-proportion build
 #include "luminumbra_common/systems/PlantGrowthSystem.h" //  phenotype/genome
 
+#include "rendering/LandmarkVolumes.h"
+
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <optional>
 
 namespace Luminumbra::Client {
 
 namespace {
+
+// Probe the two one-metre cells around the heightmap estimate. As in
+// SimulationTerrain::first_surface, interpolate the four SDF nodes in X then
+// Z on each plane before solving the vertical zero crossing. A shaft without
+// nearby support is an opening, not a site for a tree on the cave floor.
+std::optional<float> PropGround(const WorldDressingParams& params,
+                                const WorldDressingCallbacks& cbs,
+                                float x,
+                                float h,
+                                float z) {
+    const float dx = x - params.anchor_x, dz = z - params.anchor_z;
+    if (params.prop_radius_m > 0 && dx * dx + dz * dz > params.prop_radius_m * params.prop_radius_m)
+        return std::nullopt;
+    const float x0 = std::floor(x), z0 = std::floor(z);
+    if (cbs.structure_in_cell && cbs.structure_in_cell(static_cast<int>(x0), static_cast<int>(z0)))
+        return std::nullopt;
+    const auto plane = [&](float y) {
+        const auto row = [&](float wz) {
+            return std::lerp(cbs.density_at(x0, y, wz), cbs.density_at(x0 + 1, y, wz), x - x0);
+        };
+        return std::lerp(row(z0), row(z0 + 1), z - z0);
+    };
+    float y = std::floor(h) + 1;
+    float above = plane(y);
+    for (int cell = 0; cell < 2 && above >= 0; ++cell) {
+        y -= 1;
+        const float below = plane(y);
+        if (below <= 0 && above > below)
+            return y - below / (above - below);
+        above = below;
+    }
+    return std::nullopt;
+}
+
+// The stream state after the last draw is already unique to this candidate.
+// Reading it as a site key preserves every draw and cap, even for rejected sites.
+bool KeepScatter(const Rendering::LandmarkVolumes& volumes,
+                 glm::vec3 position,
+                 float top,
+                 float scale,
+                 float settle,
+                 std::uint64_t site) {
+    const float height = top > 0 && std::isfinite(top) ? std::max(0.f, top * scale - settle)
+                                                       : std::numeric_limits<float>::max();
+    return volumes.allows({position.x, position.z}, height, site);
+}
+
+float PaletteTop(const std::vector<float>& tops, int index) {
+    const auto slot = static_cast<std::size_t>(index);
+    return slot < tops.size() ? tops[slot] : 0.f;
+}
 
 // The legacy per-candidate frand: a SplitMix64 step over the SHARED scatter
 // stream (moved verbatim — including the double-precision mantissa division).
@@ -26,7 +77,7 @@ float ScatterFrand(std::uint64_t& rng) {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     z = z ^ (z >> 31);
-    return static_cast<float>((z >> 11) * (1.0 / 9007199254740992.0));
+    return static_cast<float>(static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0));
 }
 
 } // namespace
@@ -79,7 +130,8 @@ std::vector<TreePlacement> ComputeTreePlacements(const WorldDressingParams& para
             const float h = cbs.terrain_height(x, zc);
             // Keep trees out of water at ANY elevation (sea + perched
             // lakes), not just sea level; a shoreline margin is fine.
-            if (h < cbs.water_level(x, zc) + 1.0f)
+            const float min_ground = cbs.water_level(x, zc) + 1.0f;
+            if (h < min_ground)
                 continue;
             // ROOFED-CAVE REJECT (cave bug A): terrain_height is the analytic
             // heightmap surface and ignores the cave SDF, so a column whose
@@ -141,8 +193,20 @@ std::vector<TreePlacement> ComputeTreePlacements(const WorldDressingParams& para
                      static_cast<std::uint64_t>(static_cast<std::int64_t>(treePos.z) * 19349663)) %
                     static_cast<std::uint64_t>(params.tree_palette_count));
             }
-            out.push_back(t);
             ++placed;
+            const auto ground = PropGround(params, cbs, x, h, zc);
+            if (!ground || *ground < min_ground)
+                continue;
+            t.position.y = *ground;
+            if (params.landmarks &&
+                !KeepScatter(
+                    *params.landmarks, t.position, params.tree_height_m, t.eff_scale, 0, rng))
+                continue;
+            const float ax = x - params.anchor_x, az = zc - params.anchor_z;
+            const float clear = params.spawn_clear_radius_m;
+            if (ax * ax + az * az < clear * clear)
+                continue;
+            out.push_back(t);
         }
     }
     return out;
@@ -173,7 +237,8 @@ std::vector<RockPlacement> ComputeRockPlacements(const WorldDressingParams& para
             const float rx = params.anchor_x + gx + (frand() - 0.5f) * rCell;
             const float rz = params.anchor_z + gz + (frand() - 0.5f) * rCell;
             const float hC = cbs.terrain_height(rx, rz);
-            if (hC <= cbs.water_level(rx, rz) + 0.3f)
+            const float min_ground = cbs.water_level(rx, rz) + 0.3f;
+            if (hC <= min_ground)
                 continue; // not underwater (sea or lake)
             const float sx = cbs.terrain_height(rx + rHS, rz) - cbs.terrain_height(rx - rHS, rz);
             const float sz = cbs.terrain_height(rx, rz + rHS) - cbs.terrain_height(rx, rz - rHS);
@@ -190,12 +255,23 @@ std::vector<RockPlacement> ComputeRockPlacements(const WorldDressingParams& para
             if (frand() > 0.93f)
                 s *= 2.6f; // rare sentinel boulders
             RockPlacement r;
-            r.position = glm::vec3(rx, hC - 0.35f * s, rz); // settle into ground
             r.scale = glm::vec3(s, s * (0.7f + 0.5f * frand()), s);
             r.rotation = glm::angleAxis(frand() * 6.2831853f, glm::vec3(0.0f, 1.0f, 0.0f));
             r.palette_index = pidx;
-            out.push_back(r);
             ++rocksPlaced;
+            const auto ground = PropGround(params, cbs, rx, hC, rz);
+            if (!ground || *ground <= min_ground)
+                continue;
+            const float settle = 0.35f * s;
+            r.position = glm::vec3(rx, *ground - settle, rz);
+            if (params.landmarks && !KeepScatter(*params.landmarks,
+                                                 r.position,
+                                                 PaletteTop(params.rock_tops, pidx),
+                                                 r.scale.y,
+                                                 settle,
+                                                 rng))
+                continue;
+            out.push_back(r);
         }
     }
     return out;
@@ -227,7 +303,8 @@ std::vector<BushPlacement> ComputeBushPlacements(const WorldDressingParams& para
             const float bx = params.anchor_x + gx + (frand() - 0.5f) * bCell;
             const float bz = params.anchor_z + gz + (frand() - 0.5f) * bCell;
             const float hC = cbs.terrain_height(bx, bz);
-            if (hC <= cbs.water_level(bx, bz) + 0.5f)
+            const float min_ground = cbs.water_level(bx, bz) + 0.5f;
+            if (hC <= min_ground)
                 continue; // not in water
             const float sx = cbs.terrain_height(bx + bHS, bz) - cbs.terrain_height(bx - bHS, bz);
             const float sz = cbs.terrain_height(bx, bz + bHS) - cbs.terrain_height(bx, bz - bHS);
@@ -249,12 +326,23 @@ std::vector<BushPlacement> ComputeBushPlacements(const WorldDressingParams& para
             if (frand() > 0.95f)
                 s *= 1.9f; // rare large bush
             BushPlacement b;
-            b.position = glm::vec3(bx, hC - 0.12f * s, bz); // settle into ground
             b.scale = glm::vec3(s, s * (0.7f + 0.4f * frand()), s);
             b.rotation = glm::angleAxis(frand() * 6.2831853f, glm::vec3(0.0f, 1.0f, 0.0f));
             b.palette_index = pidx;
-            out.push_back(b);
             ++bushPlaced;
+            const auto ground = PropGround(params, cbs, bx, hC, bz);
+            if (!ground || *ground <= min_ground)
+                continue;
+            const float settle = 0.12f * s;
+            b.position = glm::vec3(bx, *ground - settle, bz);
+            if (params.landmarks && !KeepScatter(*params.landmarks,
+                                                 b.position,
+                                                 PaletteTop(params.bush_tops, pidx),
+                                                 b.scale.y,
+                                                 settle,
+                                                 rng))
+                continue;
+            out.push_back(b);
         }
     }
     return out;

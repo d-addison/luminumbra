@@ -32,7 +32,7 @@ class GameSession;
 
 namespace Luminumbra::Client {
 class IAudioManager;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 
 namespace Luminumbra::Client::App {
@@ -74,7 +74,7 @@ public:
     // pointees so teardown/reset is represented as unavailable, never a stale pointer.
     void bind_audio_acceptance(const std::unique_ptr<IAudioManager>& audio,
                                const luminumbra::core::SystemConfig& settings,
-                               const std::unique_ptr<Rml_UIManager>& ui,
+                               const std::unique_ptr<RmlUiManager>& ui,
                                bool enable_audio_requested);
 
     // O(1) on unchanged frames. Inspect the three controls only after document replacement.
@@ -83,25 +83,27 @@ public:
     const std::filesystem::path& artifact_dir() const;
     const std::filesystem::path& crash_dir() const;
 
-    void capture(const std::string& phase,
+    // The writers below return false when the artifact could not be written completely (they
+    // also log the failure), so callers can tell a truncated record from a written one.
+    bool capture(const std::string& phase,
                  const Luminumbra::JobSystem* job_system,
                  Luminumbra::world::GameSession* game_session,
                  const Luminumbra::Rendering::RenderPipeline* render_pipeline,
                  uint64_t frame_count,
                  const RuntimeReadinessReport& readiness);
 
-    void write_memory_watermark(const std::string& phase,
+    bool write_memory_watermark(const std::string& phase,
                                 const ProcessMemoryStats& memory,
                                 uint64_t measured_bytes);
 
-    void write_shutdown(const std::vector<std::string>& milestones,
+    bool write_shutdown(const std::vector<std::string>& milestones,
                         const Luminumbra::JobSystem::RuntimeStats& job_stats);
 
-    void mark_unhandled_exception(uint32_t exception_code);
+    bool mark_unhandled_exception(uint32_t exception_code);
 
     // Incremental shutdown record: rewrites shutdown.json after every milestone with
     // "complete": false so a hang during teardown localizes to the last stage reached.
-    void write_shutdown_progress(const std::vector<std::string>& milestones);
+    bool write_shutdown_progress(const std::vector<std::string>& milestones);
 
 private:
     static nlohmann::json MemoryToJson(const ProcessMemoryStats& memory);
@@ -126,11 +128,11 @@ private:
                                     const RuntimeReadinessReport& readiness) const;
 
     nlohmann::json audio_acceptance_json() const;
-    void write_last_known() const;
+    bool write_last_known() const;
 
     const std::unique_ptr<IAudioManager>* m_audio = nullptr;
     const luminumbra::core::SystemConfig* m_audio_settings = nullptr;
-    const std::unique_ptr<Rml_UIManager>* m_audio_ui = nullptr;
+    const std::unique_ptr<RmlUiManager>* m_audio_ui = nullptr;
     std::optional<AudioVolumes> m_loaded_audio_volumes;
     bool m_enable_audio_requested = false;
     std::uint64_t m_audio_document_generation = 0;
@@ -241,6 +243,9 @@ public:
 
     bool enabled() const;
     bool complete() const;
+    void set_gl_renderer(const nlohmann::json& renderer) {
+        m_gl_renderer = renderer;
+    }
 
     void record_frame(float delta_time,
                       const Luminumbra::Rendering::RenderPipeline& render_pipeline);
@@ -257,6 +262,7 @@ private:
 
     bool m_enabled = false;
     int m_target_frames = 300;
+    nlohmann::json m_gl_renderer;
     std::filesystem::path m_output_dir;
     std::chrono::steady_clock::time_point m_started_at{};
     std::vector<RuntimeBootFrameMetrics> m_frames;

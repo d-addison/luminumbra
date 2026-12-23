@@ -27,6 +27,24 @@ single texel cannot represent half coverage with a binary test. Coverage filteri
 does not prove silhouette or final renderer fidelity; inspect cutout edges and LOD
 transitions in the consuming renderer.
 
+The static prefab compiler extracts the embedded base-color image of a `MASK`
+material and passes the authored cutoff divided by the base-color alpha factor.
+The runtime retains both authored values. Materials sharing an image can require
+different LTEX files when their effective cutoffs differ.
+
+Coverage matching scales only the alpha bytes. Repeating a conversion with the
+same inputs and arguments gives identical bytes. Mip zero is the source (or its
+resized form) verbatim. Each generated level uses a histogram of its filtered
+alpha bytes to find the closest coverage that one scale factor can reach.
+Integer counts resolve ties toward more coverage. When two alpha values cross
+the threshold within a single 1/256 scale step, the importer can use the exact
+fraction needed to separate them.
+
+Deeper mips filter already scaled alpha. The importer tests bound the resulting
+drift from the base fraction on their fixtures. Because the resampler weights
+color by alpha, color below the first generated mip can differ from an unscaled
+conversion by rounding.
+
 The existing `--alpha-mask opacity.png` option replaces alpha from a separate,
 matching opacity image and preserves coverage at cutoff 0.5. Supplying
 `--alpha-cutoff` alongside that mask selects a different threshold. Existing calls

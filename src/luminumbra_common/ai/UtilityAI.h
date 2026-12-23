@@ -13,6 +13,7 @@
 //
 // Engine-generic: the curves + considerations are GAME DATA (per-species, per-action).
 
+#include "../core/Behavior.h"
 #include <cstdint>
 #include <vector>
 
@@ -84,16 +85,12 @@ struct UtilityAction {
 // Select the highest-scoring action's id (the IAUS arbiter). Ties resolve to the LOWEST id
 // (canonical) so run==replay holds. Returns -1 when there are no actions.
 [[nodiscard]] inline int SelectAction(const std::vector<UtilityAction>& actions) {
-    int bestId = -1;
-    float bestScore = -1.0f;
-    for (const UtilityAction& a : actions) {
-        const float s = a.Score();
-        if (bestId < 0 || s > bestScore || (s == bestScore && a.id < bestId)) {
-            bestScore = s;
-            bestId = a.id;
-        }
+    core::UtilityChoice choice(actions.size());
+    for (const auto& action : actions) {
+        if (!choice.register_action(action.id, action.Score()))
+            return -1;
     }
-    return bestId;
+    return choice.selected();
 }
 
 } // namespace luminumbra::ai

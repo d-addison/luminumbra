@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -102,6 +103,12 @@ def report_problems(job: str, label_prefix: str) -> list[str]:
     stats = code_only(step_text(job, "Report compiler cache statistics"))
     if "ccache -s -v" not in stats:
         problems.append("the report step lost ccache -s -v")
+    # A lane may run the report from its own single-command step (the workflow-trust
+    # checker only proves a setup-python interpreter call when it is the whole step).
+    try:
+        stats += "\n" + code_only(step_text(job, "Summarize compiler cache statistics"))
+    except AssertionError:
+        pass
     if not re.search(r"tools/ci/ccache_report\.py report --label \"" + re.escape(label_prefix), stats):
         problems.append("the report step does not run ccache_report.py with its lane label")
     return problems
@@ -207,6 +214,99 @@ class WindowsCacheContract(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_all_uncacheable_counters_contribute_to_the_share(self) -> None:
+        # ccache 4.9.1 --show-log-stats -vv, plus source encoding from 4.14.1
+        # (issue #2012). Storage/lookup counters are not compiler calls.
+        reasons = (
+            "autoconf_test", "bad_compiler_arguments", "called_for_link", "called_for_preprocessing",
+            "compile_failed", "compiler_produced_empty_output", "compiler_produced_no_output",
+            "compiler_produced_stdout", "could_not_use_modules", "could_not_use_precompiled_header",
+            "disabled", "multiple_source_files", "no_input_file", "output_to_stdout", "preprocessor_error",
+            "recache", "unsupported_code_directive", "unsupported_compiler_option",
+            "unsupported_environment_variable", "unsupported_source_encoding", "unsupported_source_language",
+        )
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                stats = f"cache_miss\t90\n{reason}\t10\nlocal_storage_hit\t1000\nremote_storage_error\t50\n"
+                status, output, markdown = self.run_report(stats, None, "--fail-above")
+                self.assertEqual(status, 1)
+                self.assertIn("10.00%", markdown)
+                self.assertIn(f"(`{reason}`) | 10", markdown)
+                self.assertIn("::warning::Lane", output)
+        self.assertEqual(set(report.UNCACHEABLE_REASONS), set(reasons))
+
+    def test_errors_have_separate_accounting_in_the_total(self) -> None:
+        errors = ("bad_input_file", "bad_output_file", "compiler_check_failed", "could_not_find_compiler",
+                  "error_hashing_extra_file", "internal_error", "missing_cache_file", "modified_input_file")
+        for error in errors:
+            with self.subTest(error=error):
+                summary = report.summarize({"cache_miss": 80, "called_for_link": 10, error: 10,
+                                            "direct_cache_miss": 200, "remote_storage_timeout": 100})
+                self.assertEqual((summary["errors"], summary["uncacheable"], summary["total"]), (10, 10, 100))
+                self.assertEqual(summary["uncacheable_percent"], 10.0)
+                markdown = report.render_markdown("lane", summary, None, 5.0)
+                self.assertIn(f"(`{error}`) | 10", markdown)
+                self.assertIn("errors: 10", markdown)
+                only_error = report.summarize({error: 1})
+                self.assertEqual((only_error["total"], only_error["uncacheable_percent"]), (1, 0.0))
+                self.assertNotIn("No cacheable", report.render_markdown("lane", only_error, None, 5.0))
+
+    def test_padded_process_ids_keep_options_and_pch_diagnostics(self) -> None:
+        for pid in (1, 1234, 12345, 123456):
+            with self.subTest(pid=pid):
+                parsed = report.parse_log([
+                    f"[t {pid:<5d}] Detected input file: src/a.cpp\r\n",
+                    f"[t {pid:<5d}] Compiler option /Zi is unsupported\r\n",
+                    f"[t {pid:<5d}] Result: could_not_use_precompiled_header\r\n",
+                ])
+                self.assertEqual(parsed, {"unsupported_options": {"/Zi": ["src/a.cpp"]},
+                                          "pch_inputs": ["src/a.cpp"]})
+
+    def test_early_events_resolve_within_their_invocation(self) -> None:
+        parsed = report.parse_log([
+            "[t 100] === CCACHE 4.14.1 STARTED =========================================",
+            "[t 100] Compiler option -fdump-tree-all is unsupported",
+            "[t 200] Compiler option /Zi is unsupported",
+            "[t 100] Detected input file: src/a.cpp",
+            "[t 100] Result: unsupported_compiler_option",
+            "[t 200] Detected input file: src/b.cpp",
+            "[t 100] === CCACHE 4.14.1 STARTED =========================================",
+            "[t 100] Result: could_not_use_precompiled_header",
+            "[t 100] Detected input file: src/c.cpp",
+            "[t 100] === CCACHE 4.14.1 STARTED =========================================",
+            "[t 100] Compiler option /Zi is unsupported",
+            "[t 100] === CCACHE 4.14.1 STARTED =========================================",
+            "[t 100] Detected input file: src/d.cpp",
+            "[t 100] Compiler option /Zi is unsupported",
+            "[t 300] Result: could_not_use_precompiled_header",
+            "[t 300] Detected input file: src/e.cpp",
+            "[t 400] Result: could_not_use_precompiled_header",
+        ])
+        self.assertEqual(parsed, {"unsupported_options": {
+            "-fdump-tree-all": ["src/a.cpp"], "/Zi": ["src/b.cpp", "?", "src/d.cpp"]},
+            "pch_inputs": ["src/c.cpp", "src/e.cpp", "?"]})
+        self.assertEqual(report.parse_log(["garbage", "[t nope] ignored"]),
+                         {"unsupported_options": {}, "pch_inputs": []})
+
+    def test_live_stats_pipe_uses_explicit_utf8(self) -> None:
+        result = mock.Mock(returncode=0, stdout="cache_miss\t1\n", stderr="")
+        with mock.patch.object(report.subprocess, "run", return_value=result) as run:
+            args = report.build_parser().parse_args(["report", "--label", "lane"])
+            self.assertEqual(report._read_stats(args), result.stdout)
+            self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+            result.returncode, result.stderr = 1, "\u00e9chec\r\n"
+            with self.assertRaisesRegex(SystemExit, "\u00e9chec"):
+                report._read_stats(args)
+
+    def test_report_suite_is_registered_in_ctest_and_python_lane(self) -> None:
+        import ci_paths
+
+        self.assertEqual(ci_paths.PYTHON_TESTS.count("tools/ci/test_ccache_report.py"), 1)
+        self.assertIn(("tools/ci/test_ccache_report.py",), ci_paths.python_test_commands(ROOT))
+        cmake = re.sub(r"\s+", " ", (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8"))
+        self.assertIn('add_test(NAME CcacheReportContract COMMAND "${Python3_EXECUTABLE}" -I -B '
+                      '${CMAKE_SOURCE_DIR}/tools/ci/test_ccache_report.py)', cmake)
+
     def test_share_matches_the_ccache_definition(self) -> None:
         summary = report.summarize(report.parse_print_stats(STATS_FIXTURE))
         self.assertEqual((summary["hits"], summary["misses"], summary["uncacheable"], summary["total"]),
@@ -260,6 +360,31 @@ class ReportTests(unittest.TestCase):
         self.assertIn("`/Zi`: 1 calls, e.g. `x.cpp`", summary)
         self.assertIn("::warning::Lane", output)
         self.assertEqual(self.run_report(stats, log, "--fail-above")[0], 1)
+
+    def run_cleanups(self, stats: str) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.tsv"
+            path.write_text(stats, encoding="utf-8")
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                status = report.main(["cleanups", "--label", "Linux / GCC shard 2/3", "--stats-file", str(path)])
+            return status, captured.getvalue()
+
+    def test_cleanups_during_the_build_warn_without_failing(self) -> None:
+        # Devel shard 2/3 of run 49911303286 at the 400M cap: 85 cleanups, cache full.
+        stats = ("cache_miss\t440\ndirect_cache_hit\t615\npreprocessed_cache_hit\t24\n"
+                 "cleanups_performed\t85\ncache_size_kibibyte\t390300\nmax_cache_size_kibibyte\t390625\n")
+        status, output = self.run_cleanups(stats)
+        self.assertEqual(status, 0)
+        self.assertEqual(output.count("\n"), 1)
+        self.assertTrue(output.startswith("::warning::Linux / GCC shard 2/3: ccache ran 85 cleanups"), output)
+        self.assertIn("(400 MB of the 400 MB cap)", output)
+        self.assertIn("raise CCACHE_MAXSIZE", output)
+
+    def test_cleanups_are_quiet_when_the_cache_never_evicted(self) -> None:
+        for stats in ("cache_miss\t440\ncleanups_performed\t0\n", "cache_miss\t440\n", "", "cleanups_performed\tx\n"):
+            with self.subTest(stats=stats):
+                self.assertEqual(self.run_cleanups(stats), (0, ""))
 
     def test_report_is_quiet_below_the_limit(self) -> None:
         status, output, summary = self.run_report("cache_miss\t99\ncalled_for_link\t1\n", None, "--fail-above")

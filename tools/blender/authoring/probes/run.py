@@ -23,7 +23,7 @@ import test_probes
 
 
 def command(args, cwd=None):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=60, check=False)
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False)
     return {"argv": [str(x) for x in args], "cwd": str(cwd) if cwd else None,
             "returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
 
@@ -58,7 +58,7 @@ def main():
     parser.add_argument("--suite", choices=("all", "prop", "plant", "character", "service", "viewport"), default="all")
     parser.add_argument("--require-baseline", action="store_true", help="Require a clean source checkout at the recorded baseline")
     parser.add_argument("--require-schemas", action="store_true", help="Fail if jsonschema is unavailable")
-    parser.add_argument("--blender-root", type=Path, help="Optional Blender 5.2.4 LTS installation to identify and validate packaging; never launched")
+    parser.add_argument("--blender-root", type=Path, help="Optional Blender 5.2.5 LTS installation to identify and validate packaging; never launched")
     args = parser.parse_args()
     if args.require_baseline:
         pin = command(["git", "rev-parse", "HEAD"], SOURCE)

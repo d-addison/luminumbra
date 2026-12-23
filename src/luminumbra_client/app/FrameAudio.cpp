@@ -15,10 +15,15 @@
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
+#include "rendering/Canopy.h"
+#include "rendering/LiquidBody.h"
 #include "rendering/RenderPipeline.h"
+#include "rendering/WeatherRenderBridge.h"
+#include "rendering/passes/FoliagePass.h"
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -43,18 +48,26 @@ void UpdateListenerEnvironment(GameState currentState,
         // geometry between a sound and the listener muffles it (real raycasts, not the
         // distance-only fallback). Re-set each frame -> correct across world (re)load/unload;
         // nullptr when there is no physics -> occlusion falls back to distance-only.
+        auto* physics = gameSession ? gameSession->GetPhysicsSystem() : nullptr;
         if (auto* mam = dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager)) {
-            mam->SetPhysicsSystem(gameSession ? gameSession->GetPhysicsSystem() : nullptr);
+            mam->SetPhysicsSystem(physics);
         }
         // feed the sun elevation (sin; the sun vector points AWAY from
         // the sun — same convention as the dawn/dusk cues below) + tick the
-        // day/night bed crossfade (internally throttled to 10 Hz).
-        envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
-        envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+        // day/night bed crossfade (internally throttled to 10 Hz) and the
+        // amortised acoustic environment estimator.
+        if (envAudio) {
+            envAudio->SetPhysicsSystem(physics);
+            envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
+            envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+        }
     } else if (audioManager) {
         // Outside IN_GAME nothing rebinds the physics world, and GameSession may destroy it
         // (load/reset). Never leave the cluster holding a dangling PhysicsSystem*.
         audioManager->DetachPhysicsSystem();
+        if (envAudio) {
+            envAudio->SetPhysicsSystem(nullptr);
+        }
     }
 }
 
@@ -78,31 +91,15 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
         if (audio.PlayerFootstep(fp, deltaTime)) {
             auto* fws = gameSession->GetWorldSystem();
             const float fth = fws->GetTerrainHeightAt(fp.x, fp.z);
-            // Material-based footstep: the surface under the player picks the sound.
-            const char* fev = "footstep_grass";
-            switch (fws->SurfaceVertexMaterial(fp.x, fp.z, fth)) {
-                case Luminumbra::MaterialType::Stone:
-                case Luminumbra::MaterialType::Deepslate:
-                    fev = "footstep_stone";
-                    break;
-                case Luminumbra::MaterialType::Soil:
-                    fev = "footstep_soil";
-                    break;
-                case Luminumbra::MaterialType::Sand:
-                    fev = "footstep_sand";
-                    break;
-                case Luminumbra::MaterialType::Water:
-                    fev = "footstep_water";
-                    break;
-                case Luminumbra::MaterialType::LuminCrystal:
-                    fev = "footstep_crystal";
-                    break;
-                case Luminumbra::MaterialType::Grass:
-                default:
-                    fev = "footstep_grass";
-                    break;
-            }
-            audioManager->PlayOneShot(fev, glm::vec3(fp.x, fth, fp.z));
+            const auto support = fws->SurfaceVertexMaterial(fp.x, fp.z, fth);
+            // Shallow films wet the support even inside the camera's surface margin.
+            const auto live = fws->ResidentWaterAt(fp.x, fp.z);
+            const float bed = live ? static_cast<float>(live->bed_mm) / 1000.0f : fth;
+            const glm::vec3 contact(fp.x, bed, fp.z);
+            const bool wet = fp.y >= bed && (live ? live->wet() : fws->IsUnderwater(contact));
+            const char* fev = FrameAudioState::FootstepEvent(support, wet);
+            audioManager->PlayOneShot(fev, contact);
+            audio.traversalCue = .35f;
         }
     }
 }
@@ -125,15 +122,74 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
     // untouched).
     if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
         !scenario_config.active() && gameSession) {
+        audio.hum.update(
+            *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);
+        audio.traversalCue = std::max(0.f, audio.traversalCue - deltaTime);
         audio.AdvanceTimers(deltaTime);
         const glm::vec3 pc = camera->Position;
+        const auto* world = gameSession->GetWorldSystem();
+        World::BiomeAtmosphere biome;
+        if (world) {
+            envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
+            const auto& table = world->biome_table();
+            if (table.has_environment()) {
+                const auto blend = world->BiomeBlendAt(pc.x, pc.z);
+                audio.UpdateBiomeBeds(*audioManager, pc, table.ambient_mix(blend));
+                biome = table.atmosphere(blend);
+            }
+        }
+        // The nearest live baked sheet drives the roar, using the last
+        // prepared frame's water/support factors without another survey.
+        {
+            auto& roarOn = audio.waterfallRoarOn;
+            auto& roarPosition = audio.waterfallRoarPosition;
+            const auto source = renderPipeline.waterfall_roar_source(pc);
+            const auto* best = source.site;
+            if (best != nullptr) {
+                const auto roar = Luminumbra::Client::AudioPropagationSystem::ComputeWaterfallRoar(
+                    best->crest, best->drop_height, pc);
+                if (roar.audible) {
+                    if (!roarOn || roarPosition != best->crest) {
+                        if (roarOn) {
+                            audioManager->StopAmbientLoop("waterfall_roar");
+                        }
+                        audioManager->PlayAmbientLoop("waterfall_roar", best->crest, 400.0f);
+                        roarOn = true;
+                        roarPosition = best->crest;
+                    }
+                    audioManager->SetAmbientVolume("waterfall_roar", source.gain(roar.volume));
+                } else if (roarOn) {
+                    audioManager->StopAmbientLoop("waterfall_roar");
+                    roarOn = false;
+                }
+            } else if (roarOn) {
+                audioManager->StopAmbientLoop("waterfall_roar");
+                roarOn = false;
+            }
+        }
         if (audio.envTimer >= 0.5f) {
             audio.envTimer = 0.0f;
+            const auto* foliage = renderPipeline.foliage();
+            const auto rustle =
+                foliage ? foliage->rustle_source() : Rendering::FoliagePass::RustleSource{};
+            const auto* rain = gameSession->GetWeatherSystem();
+            const float wetness =
+                rain && rustle.sound ? rain->PrecipitationAt(Luminumbra::Vec3(
+                                           rustle.position.x, rustle.position.y, rustle.position.z))
+                                     : 0.0f;
+            audio.UpdateRustle(*audioManager, rustle.sound, rustle.site, rustle.position, wetness);
+            const auto tree = renderPipeline.canopy_source(pc);
+            const float treeWetness =
+                rain && tree.sound ? rain->PrecipitationAt(tree.position) : 0.f;
+            audio.UpdateCanopy(
+                *audioManager, tree.sound, tree.site, tree.level, tree.position, treeWetness);
             // Rain: tie ambient_rain to the live weather precipitation at the player
             // (hysteresis so it doesn't flutter at a storm-cell edge). Same field the foliage
             // growth reads.
-            if (auto* weather = gameSession->GetWeatherSystem()) {
-                const float precip = weather->PrecipitationAt(Luminumbra::Vec3(pc.x, pc.y, pc.z));
+            const auto smp = rain ? Rendering::WeatherBridge::LocalSample(rain->SampleAt(pc), biome)
+                                  : Systems::WeatherSample{};
+            if (rain) {
+                const float precip = smp.precip_intensity;
                 if (!audio.rainOn && precip > 0.18f) {
                     audioManager->PlayAmbientLoop("ambient_rain", pc, 1.0e6f);
                     audio.rainOn = true;
@@ -150,12 +206,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     const double now_s = glfwGetTime();
                     for (auto it = audio.pendingThunder.begin();
                          it != audio.pendingThunder.end();) {
-                        const double delay_s = it->distance_m / 343.0; // speed of sound
-                        if (now_s - it->fired_at_seconds >= delay_s) {
-                            audioManager->PlayOneShot2D(
-                                "thunder",
-                                Luminumbra::Client::BusId::Events,
-                                Luminumbra::Client::ThunderCueGain(it->magnitude, it->distance_m));
+                        if (it->due(now_s)) {
+                            audioManager->PlayOneShot2D("thunder", BusId::Events, it->gain());
                             it = audio.pendingThunder.erase(it);
                         } else {
                             ++it;
@@ -174,76 +226,47 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     }
                 }
             }
-            // Water: a gentle stream bed when standing water is within ~14 m (a ring probe of
-            // the water surface vs terrain). Fades in/out as you approach / leave a river or
-            // lake.
+            // Follow the closest shoreline of the current wet volume.
             if (auto* ws2 = gameSession->GetWorldSystem()) {
-                static const float off[5][2] = {{0, 0}, {14, 0}, {-14, 0}, {0, 14}, {0, -14}};
-                bool nearWater = false;
-                for (const auto& o : off) {
-                    const float wx = pc.x + o[0], wz = pc.z + o[1];
-                    if (ws2->WaterLevelAt(wx, wz) > ws2->GetTerrainHeightAt(wx, wz) + 0.4f) {
-                        nearWater = true;
-                        break;
+                const auto bank = Rendering::Liquid::Listen(*ws2, pc, audio.streamTile);
+                if (bank.has_value()) {
+                    if (!audio.waterOn || glm::distance(audio.streamPosition, *bank) > 8.f) {
+                        audioManager->PlayAmbientLoop("ambient_stream", *bank, 28.f);
+                        audio.streamPosition = *bank;
+                        audio.waterOn = true;
                     }
-                }
-                if (nearWater && !audio.waterOn) {
-                    audioManager->PlayAmbientLoop("ambient_stream", pc, 1.0e6f);
-                    audio.waterOn = true;
-                } else if (!nearWater && audio.waterOn) {
+                } else if (audio.waterOn) {
                     audioManager->StopAmbientLoop("ambient_stream");
                     audio.waterOn = false;
                 }
-                // The nearest live baked sheet drives the roar, using the last
-                // prepared frame's water/support factors without another survey.
-                {
-                    auto& roarOn = audio.waterfallRoarOn;
-                    auto& roarPosition = audio.waterfallRoarPosition;
-                    const auto source = renderPipeline.waterfall_roar_source(pc);
-                    const auto* best = source.site;
-                    if (best != nullptr) {
-                        const auto roar =
-                            Luminumbra::Client::AudioPropagationSystem::ComputeWaterfallRoar(
-                                best->crest, best->drop_height, pc);
-                        if (roar.audible) {
-                            if (!roarOn || roarPosition != best->crest) {
-                                if (roarOn) {
-                                    audioManager->StopAmbientLoop("waterfall_roar");
-                                }
-                                audioManager->PlayAmbientLoop(
-                                    "waterfall_roar", best->crest, 400.0f);
-                                roarOn = true;
-                                roarPosition = best->crest;
-                            }
-                            audioManager->SetAmbientVolume("waterfall_roar",
-                                                           source.gain(roar.volume));
-                        } else if (roarOn) {
-                            audioManager->StopAmbientLoop("waterfall_roar");
-                            roarOn = false;
-                        }
-                    } else if (roarOn) {
-                        audioManager->StopAmbientLoop("waterfall_roar");
-                        roarOn = false;
-                    }
-                }
             }
-            // Wind GUSTS: the wind bed never stops, but its volume breathes with the live
-            // wind-field magnitude so a gust is actually felt (calm still whispers).
-            if (auto* weather2 = gameSession->GetWeatherSystem()) {
-                const auto wsmp = weather2->SampleAt(Luminumbra::Vec3(pc.x, pc.y, pc.z));
-                const float windMag =
-                    std::sqrt(wsmp.wind.x * wsmp.wind.x + wsmp.wind.y * wsmp.wind.y);
-                const float swell = 0.5f + std::min(windMag / 6.0f, 1.0f) * 1.1f; // [0.5.. 1.6]
+            if (rain) {
+                const float windMag = std::sqrt(smp.wind.x * smp.wind.x + smp.wind.y * smp.wind.y);
+                const float swell = 0.5f + std::min(windMag / 6.0f, 1.0f) * 1.1f;
                 audioManager->SetAmbientVolume("ambient_wind", swell);
             }
-            // biome reverb base (idempotent), then the weather reverb
-            // shift — order matters: UpdateAtmosphere layers on the last base.
-            if (auto* wsr = gameSession->GetWorldSystem()) {
-                const auto& br = wsr->BiomeReverbAt(pc.x, pc.z);
-                envAudio->ApplyBiomeReverb(br.preset, br.wet, br.dry, br.decay);
+            // Authored biome reverb overrides win over the acoustic environment
+            // estimator; non-override biomes let the live probe estimator drive
+            // reverb when physics is bound (falling back to biome defaults when
+            // no physics world exists). Weather reverb shift layers on top.
+            if (world) {
+                const auto& br = world->BiomeReverbAt(pc.x, pc.z);
+                if (br.override_estimate) {
+                    envAudio->SetBiomeReverbOverride(
+                        Luminumbra::Client::Audio::AcousticReverbOverride{
+                            .label = br.preset,
+                            .wet = br.wet,
+                            .dry = br.dry,
+                            .decay = br.decay,
+                        });
+                } else {
+                    envAudio->SetBiomeReverbOverride(std::nullopt);
+                }
+                if (!gameSession->GetPhysicsSystem()) {
+                    envAudio->ApplyBiomeReverb(br.preset, br.wet, br.dry, br.decay);
+                }
             }
-            if (auto* weather3 = gameSession->GetWeatherSystem()) {
-                const auto smp = weather3->SampleAt(Luminumbra::Vec3(pc.x, pc.y, pc.z));
+            if (rain) {
                 // WeatherSample.wind is a Vec2 in the world XZ plane:.y -> z.
                 envAudio->UpdateAtmosphere(glm::vec3(smp.wind.x, 0.0f, smp.wind.y),
                                            smp.precip_intensity,
@@ -464,6 +487,11 @@ void UpdateFrameAudio(ClientAppContext& app,
                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
     UpdateListenerEnvironment(
         currentState, deltaTime, audioManager, envAudio, camera, gameSession, renderPipeline);
+    // Drain even when muted. Re-enabling playback must not replay a stale hit.
+    audio.props.Flush(currentState == GameState::IN_GAME && !app.hud.paused &&
+                              scenario_config.audio_playback_enabled()
+                          ? audioManager
+                          : nullptr);
     UpdatePlayerFootsteps(
         app, audio, currentState, deltaTime, audioManager, camera, gameSession, scenario_config);
     UpdateLivingWorldAudio(app,

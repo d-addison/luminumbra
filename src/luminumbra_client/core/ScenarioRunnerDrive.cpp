@@ -11,6 +11,8 @@
 #include "core/Log.h"
 #include "core/PresentationClock.h"
 #include "core/scenarios/ScenarioCommon.h"
+#include "core/scenarios/StormCapture.h"
+#include "core/scenarios/StormReloadEvidence.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -27,6 +29,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -91,7 +95,7 @@ ScenarioRunner::InGameDrive ScenarioRunnerImpl::onGameStateInGame(float deltaTim
     // picked the first matching scenario driver. Each drive* method carries
     // its original guard and body; the first that fires wins, exactly like
     // the else-if chain did.
-    if (drivePersistenceRoundtrip()) {
+    if (drivePersistenceRoundtrip() || driveStormReload()) {
         return InGameDrive::kBreakCase;
     }
     if (driveTemporalAudit() || driveLodGround() || driveWaterVisual() || driveMaterialVisual() ||
@@ -136,6 +140,75 @@ bool ScenarioRunnerImpl::drivePersistenceRoundtrip() {
         return true;
     }
     return false;
+}
+
+bool ScenarioRunnerImpl::driveStormReload() {
+    // Storm quit/reload phases run once on the first ready frame and exit
+    // cleanly. The runner owns every tick here (main_client advances none of
+    // its own before this frame's driver), so the captures see exactly the
+    // restored or entered world plus the ticks the phase asks for.
+    if (!scenario_config.storm_reload_smoke() || !scenario_ready || storm_reload_phase_attempted) {
+        return false;
+    }
+    storm_reload_phase_attempted = true;
+    namespace StormReload = Luminumbra::Client::ScenarioHarness::StormReload;
+    auto& session = *gameSession;
+    StormReload::PhaseResult phase_result;
+    if (!session.GetWorldSystem() || !session.GetPhysicsSystem()) {
+        phase_result.failure_reason = "world_system_missing";
+    } else {
+        const Luminumbra::Vec3 spawn = session.GetMetadata().spawnPoint;
+        const glm::vec3 anchor(spawn.x, spawn.y + 1.8f, spawn.z);
+        // Same ordering as the temporal sweep: collisions, player anchor,
+        // physics, simulation, then streaming and water authority.
+        const StormReload::TickFn tick = [&session, anchor]() {
+            const auto next = session.GetSimulationTickCount() + 1;
+            if (session.GetRegionSchedulerFault() ||
+                !session.GetPhysicsSystem()->prepare_simulation_collisions({}, next)) {
+                return false;
+            }
+            const auto delta = session.GetSimulationClock().fixed_dt();
+            session.SetLocalPlayerSimulationPosition(anchor, false);
+            session.GetPhysicsSystem()->update(static_cast<float>(delta));
+            if (session.TickSimulation(delta, true) != 1 || session.GetRegionSchedulerFault()) {
+                return false;
+            }
+            session.GetWorldSystem()->update(
+                session.GetRegistry(), anchor, session.GetPhysicsSystem());
+            session.GetWorldSystem()->sync_water_authority();
+            return true;
+        };
+        const std::string timestamp = TimestampUtc();
+        if (scenario_config.persistence_phase == "load") {
+            phase_result = StormReload::RunLoadPhase(
+                session, scenario_config.persistence_session_dir, tick, timestamp);
+        } else {
+            renderPipeline.prepare_world_swap();
+            phase_result = StormReload::RunSavePhase(
+                session, scenario_config.persistence_session_dir, tick, timestamp);
+        }
+        const char* artifact_name = scenario_config.persistence_phase == "load"
+                                        ? StormReload::kLoadArtifactName
+                                        : StormReload::kSaveArtifactName;
+        if (!StormReload::WriteArtifact(
+                scenario_config.artifact_dir, artifact_name, phase_result.artifact) &&
+            phase_result.passed) {
+            phase_result.passed = false;
+            phase_result.failure_reason = "artifact_write_failed";
+        }
+    }
+    if (!phase_result.passed) {
+        scenario_failed = true;
+        scenario_failure_reason = "storm_reload_phase_" + phase_result.failure_reason;
+        runtime_state_recorder.capture(scenario_failure_reason,
+                                       &jobSystem,
+                                       gameSession.get(),
+                                       &renderPipeline,
+                                       scenario_frame_count,
+                                       last_readiness_report);
+    }
+    glfwSetWindowShouldClose(window, true);
+    return true;
 }
 
 bool ScenarioRunnerImpl::driveLodGround() {
@@ -277,8 +350,7 @@ bool ScenarioRunnerImpl::driveWeatherVisual() {
             const auto* world = gameSession->GetWorldSystem();
             const float ground_y =
                 world ? world->GetTerrainHeightAt(strike_xz.x, strike_xz.z) : spawn.y;
-            const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                strike_xz.x, ground_y, strike_xz.z, 0.9f, 0x5A5A1357ull);
+            const auto bolt = BuildCaptureBolt(strike_xz, ground_y);
             int width = 0, height = 0;
             glfwGetFramebufferSize(window, &width, &height);
             const glm::mat4 viewproj =
@@ -289,7 +361,7 @@ bool ScenarioRunnerImpl::driveWeatherVisual() {
             const auto margin = Luminumbra::Rendering::LiveBoltViewMargin(
                 lstate.bolt_width_ndc,
                 lstate.bolt_glow_ndc,
-                static_cast<float>(std::max(1, width)) / std::max(1, height));
+                static_cast<float>(std::max(1, width)) / static_cast<float>(std::max(1, height)));
             auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
                 std::span(&projected, 1), Luminumbra::Rendering::kMaxBoltSegmentPoints, margin);
             lstate.bolt_points_ndc = std::move(composed.points);
@@ -405,7 +477,11 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
     if (foliage != nullptr && foliage_camera_initialized) {
         if (!foliage_scatter_loaded) {
             foliage_scatter_loaded =
-                foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json");
+                Rendering::LoadWorldFoliage(*foliage,
+                                            root_dir / "data",
+                                            *world_system,
+                                            glm::vec2(gameSession->GetMetadata().spawnPoint.x,
+                                                      gameSession->GetMetadata().spawnPoint.z));
         }
         foliage->set_fade_distances(FoliageVisualProfile::fade_start_m,
                                     FoliageVisualProfile::fade_end_m);
@@ -427,30 +503,10 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
             if (chunk == nullptr) {
                 continue;
             }
-            const Luminumbra::IVec3 c = chunk->get_coords();
-            // Only ground-level chunks (the column the surface sits in)
-            // contribute scatter; skip clearly sub-surface / sky chunks.
-            const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-            const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-            const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-            const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-            const float surf_h = world_system->GetTerrainHeightAt(center_x, center_z);
-            // The chunk that straddles the surface column.
-            const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
-            if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-                continue;
+            if (const auto column = Luminumbra::Rendering::FoliageScatterColumn(
+                    *world_system, chunk->get_coords())) {
+                chunk_scatter.push_back(*column);
             }
-            const Luminumbra::u8 biome_id = world_system->BiomeIdAt(center_x, center_z);
-            const float density = world_system->biomes_enabled()
-                                      ? world_system->biome_table().vegetation_for(biome_id).density
-                                      : 0.3f; // default temperate density when biomes are off
-            Luminumbra::Rendering::FoliagePass::ChunkScatter cs;
-            cs.chunk_xz = glm::ivec2(c.x, c.z);
-            cs.origin = glm::vec3(origin_x, 0.0f, origin_z);
-            cs.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-            cs.biome_id = biome_id;
-            cs.density = density;
-            chunk_scatter.push_back(cs);
         }
         foliage->rebuild_instances(chunk_scatter,
                                    &Luminumbra::Client::ScenarioHarness::FoliageSurfaceQuery,
@@ -641,12 +697,7 @@ bool ScenarioRunnerImpl::drivePrecipitation() {
                 const float ground_y =
                     gameSession->GetWorldSystem()->GetTerrainHeightAt(strike_xz.x, strike_xz.z);
                 const uint64_t cycle_index = static_cast<uint64_t>(elapsed_play_seconds / 1.6);
-                const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                    strike_xz.x,
-                    ground_y,
-                    strike_xz.z,
-                    0.9f,
-                    0x5A5A1357ull + cycle_index * 0x9E3779B1ull);
+                const auto bolt = BuildCaptureBolt(strike_xz, ground_y, cycle_index);
                 int width = 0, height = 0;
                 glfwGetFramebufferSize(window, &width, &height);
                 const glm::mat4 viewproj =
@@ -657,7 +708,8 @@ bool ScenarioRunnerImpl::drivePrecipitation() {
                 const auto margin = Luminumbra::Rendering::LiveBoltViewMargin(
                     lstate.bolt_width_ndc,
                     lstate.bolt_glow_ndc,
-                    static_cast<float>(std::max(1, width)) / std::max(1, height));
+                    static_cast<float>(std::max(1, width)) /
+                        static_cast<float>(std::max(1, height)));
                 auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
                     std::span(&projected, 1), Luminumbra::Rendering::kMaxBoltSegmentPoints, margin);
                 lstate.bolt_points_ndc = std::move(composed.points);
@@ -794,7 +846,20 @@ bool ScenarioRunnerImpl::driveFarLodHorizon() {
         // streaks are pixel-aligned and the far-attributable analysis
         // cancels them per-pixel (3x3 neighborhood mask) cleanly.
         if (farlod_horizon_stations.empty()) {
-            farlod_horizon_stations = BuildFarLodHorizonStations();
+            try {
+                if (scenario_config.station_manifest.empty()) {
+                    farlod_horizon_stations = BuildFarLodHorizonStations();
+                } else {
+                    std::ifstream manifest(scenario_config.station_manifest, std::ios::binary);
+                    const auto& world = gameSession->GetMetadata();
+                    farlod_horizon_stations =
+                        BuildFarLodHorizonStations(&manifest, world.worldType, world.resolvedSeed);
+                }
+            } catch (const std::exception& error) {
+                LUMINUMBRA_CORE_ERROR("Far horizon station manifest refused: {}", error.what());
+                (void)refuseScenarioCapture("station_manifest");
+                return true;
+            }
             farlod_horizon_expected_tiles.reserve(Luminumbra::Rendering::kFarWorldDiagnosticTiles);
             farlod_horizon_captures_written.assign(farlod_horizon_stations.size(), false);
             farlod_horizon_far_off_sliver_px.assign(farlod_horizon_stations.size(), -1);
@@ -806,38 +871,21 @@ bool ScenarioRunnerImpl::driveFarLodHorizon() {
                 .count();
         const double duration = static_cast<double>(std::max(1, scenario_config.timed_run_seconds));
         const double progress = std::clamp(elapsed_play_seconds / duration, 0.0, 0.999);
-        renderPipeline.set_far_world_submission(progress >= kFarLodHorizonPhaseSplit);
-        const std::size_t station_count = farlod_horizon_stations.size();
+        renderPipeline.set_far_world_submission(progress >= kFarLodHorizonPhaseSplit,
+                                                /*require_full_manifest=*/true);
         std::size_t station_index = 0;
         if (progress >= kFarLodHorizonPhaseSplit) {
             const double sweep =
                 (progress - kFarLodHorizonPhaseSplit) / (1.0 - kFarLodHorizonPhaseSplit);
-            const std::size_t time_based_index =
-                std::min(station_count - 1u,
-                         static_cast<std::size_t>(sweep * static_cast<double>(station_count)));
-            // on slow debug runs the
-            // time-based sweep outruns the expensive captures (each
-            // capture renders a paired far-OFF frame and analyzes two
-            // back buffers, ~1 fps), so wall-clock stations get skipped.
-            // Hold the camera on the first un-captured station so the
-            // sweep cannot advance past it - mirrors the player_view
-            // catch-up clamp above.
-            std::size_t first_unwritten = 0;
-            while (first_unwritten < farlod_horizon_captures_written.size() &&
-                   farlod_horizon_captures_written[first_unwritten]) {
-                ++first_unwritten;
-            }
-            station_index = first_unwritten >= station_count
-                                ? time_based_index
-                                : std::min(time_based_index, first_unwritten);
+            station_index = FarHorizonSweepIndex(sweep, farlod_horizon_captures_written);
         }
+        ApplyFarLodHorizonCamera(
+            gameSession.get(), g_camera.get(), farlod_horizon_stations[station_index]);
+        farlod_horizon_applied_station = station_index;
         if (progress >= kFarLodHorizonPhaseSplit && farlod_horizon_timed_station != station_index) {
             farlod_horizon_timed_station = station_index;
             farlod_horizon_station_started_at = std::chrono::steady_clock::now();
         }
-        farlod_horizon_applied_station = station_index;
-        ApplyFarLodHorizonCamera(
-            gameSession.get(), g_camera.get(), farlod_horizon_stations[station_index]);
         return true;
     }
     return false;
@@ -1088,7 +1136,6 @@ bool ScenarioRunnerImpl::driveNetworkedSession() {
             net_cfg.budget_ticks = 90;
             net_cfg.hash_cadence_ticks = 30;
             net_cfg.root_path = root_path_str;
-            net_cfg.systems_config_override = scenario_config.systems_config_override;
             net_cfg.preset_json_override = scenario_config.preset_json_override;
             net_cfg.surface_radius = scenario_config.horizon_radius;
             net_cfg.collision_radius = scenario_config.collision_radius;

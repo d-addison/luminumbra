@@ -8,16 +8,20 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra {
+class IoExecutor;
+}
 namespace Luminumbra::World {
 
 // Inactive owner-thread source service. Copies require the world's publication
-// boundary; no worker receives the index, mutable chunks, or the saved reader.
+// boundary. Only the admitted, read-only saved reader can cross to I/O.
 class FarWorldAuthorityProducer final {
 public:
     static constexpr std::size_t kSlots = 512;
@@ -54,10 +58,21 @@ public:
         std::vector<std::int32_t, FarVolumePoolAllocator<std::int32_t>> bed, depth;
     };
     using Images = std::vector<Image, FarVolumePoolAllocator<Image>>;
+    enum class CaptureReason {
+        None,
+        Request,
+        SavedSource,
+        Terrain,
+        Water,
+        Membership,
+        AllDirty,
+        Overflow
+    };
     struct DirtyTiles {
         std::bitset<kSlots> tiles;
         std::uint64_t visited = 0, terrain = 0, water = 0;
         bool overflow = false;
+        CaptureReason reason = CaptureReason::None;
     };
     struct Counters {
         std::uint64_t tick_items = 0, query_items = 0;
@@ -125,10 +140,17 @@ public:
     // halo. Invalid/excessive coordinates preserve output.
     static bool source_window(const FarVolumeTileKey& key,
                               Persistence::WorldSaveService::AuthorityWindow& output);
+    // Optional, owner-held scratch for one plan/admit pair. Only completed
+    // columns for the same world generation and immutable source can be reused.
+    // Dropping the handle releases all unused tiles, including on refusal.
+    struct CoverageColumns;
+    std::shared_ptr<CoverageColumns>
+    retain_coverage_columns(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world);
     // Shares the frozen cursor: callers serialize discovery and capture. Reads
     // only the accepted immutable source, retaining the world until completion.
     // Discovery visits record/scalar validation, authoritative extents, every
     // selected water cell, 131x131 water columns and 129x129 surface columns.
+    // Retained columns also sample the surface halo for the next frozen image.
     FrozenResult start_coverage(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
                                 const FarVolumeCoverageIntent& intent,
                                 const FrozenPolicy& policy,
@@ -179,12 +201,24 @@ public:
     // stops admissions, while an already started capture still ages to refusal.
     bool configure_capture(const CaptureLimits& limits);
     bool request_capture(std::span<const Persistence::WorldSaveService::AuthorityWindow> windows);
-    bool needs_capture_boundary() const;
+    // First pending publication, without draining notifications or advancing a cursor.
+    CaptureReason capture_boundary_reason() const;
+    bool needs_capture_boundary() const {
+        return capture_boundary_reason() != CaptureReason::None;
+    }
     void pump_capture();
     // One frame, at most budget assembly units. A unit copies the bounded
-    // published snapshot, performs one synchronous bounded read, inserts one
+    // published snapshot, performs one bounded read, inserts one
     // evidence/record, or publishes one entry. Zero performs no work or aging.
-    std::uint64_t pump_capture(std::uint64_t budget);
+    // In play, use nonblocking I/O for one window at a time. A poll never
+    // spends a read unit twice. A frame slice yields without expiring capture.
+    // before_copy runs only right before the published-image copy and is not
+    // kept across assembly slices.
+    using BeforeCopy = std::function<void()>;
+    std::uint64_t pump_capture(std::uint64_t budget,
+                               IoExecutor* io = nullptr,
+                               const FarFrozenCaptureDeadline& frame_slice = {},
+                               const BeforeCopy& before_copy = {});
     // Cancel partial assembly, preserving the accepted source and successor.
     void cancel_capture();
     // Constant-size receipt for the current/last transaction; no source aliases.
@@ -212,7 +246,11 @@ public:
                                 std::shared_ptr<const FarFrozenObservation>& output) const;
 
 private:
-    std::uint64_t pump_capture(std::uint64_t budget, bool defer_reads);
+    std::uint64_t pump_capture(std::uint64_t budget,
+                               bool defer_reads,
+                               IoExecutor* io,
+                               const FarFrozenCaptureDeadline& frame_slice,
+                               const BeforeCopy& before_copy);
     Error copy_published(std::span<const Persistence::WorldSaveService::AuthorityWindow> windows,
                          Images& output);
     struct Impl;

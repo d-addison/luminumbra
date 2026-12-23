@@ -20,6 +20,7 @@ namespace Luminumbra::Client::Measurement {
 // Streaming, meshing, uploads and presentation do not depend on this decision.
 inline bool frame_simulation_enabled(bool workload_capture,
                                      bool traversal_capture,
+                                     bool fixed_view_capture,
                                      bool measuring,
                                      bool paused,
                                      float time_scale) noexcept {
@@ -27,7 +28,9 @@ inline bool frame_simulation_enabled(bool workload_capture,
         return measuring && !paused;
     if (traversal_capture)
         return measuring;
-    return time_scale > 0.0f;
+    // Hold the post-entry simulation throughout a fixed view. Even a warmup
+    // tick can publish water and queue a successor behind the initial build.
+    return !fixed_view_capture && time_scale > 0.0f;
 }
 
 // Initial saved authority is outside the v4 identity. Only reloads of the world
@@ -122,7 +125,7 @@ struct WorkloadObservation {
     bool paused = false;
     std::array<int, 2> region{};
     std::size_t transitions_begin = 0, transitions_end = 0;
-    std::string_view far_requested, far_effective;
+    std::string_view far_requested, far_effective, far_refusal = "None";
     std::optional<int> cave_requested, cave_effective;
     bool underground = false, camera_in_air = false;
     std::uint64_t foliage_build_generation = 0, terrain_uploads = 0, stream_queue_depth = 0;

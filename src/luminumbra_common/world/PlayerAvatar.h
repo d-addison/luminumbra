@@ -29,6 +29,16 @@
 #include <span>
 #include <vector>
 
+namespace luminumbra::body {
+class BodyRegistry;
+struct BodyState;
+struct BodyContinuation;
+struct BodyStepResult;
+} // namespace luminumbra::body
+namespace Luminumbra::Replay {
+struct BodyReplayBoot;
+}
+
 namespace Luminumbra::World {
 
 struct PlayerAvatar {
@@ -40,10 +50,14 @@ struct PlayerAvatar {
 
 // Internal continuation values, independent of the quantized diagnostic and wire
 // projections. The payload uses little-endian scalar fields, never struct padding.
-// Version 1 is precision-specific (bit 16 denotes double-precision Jolt).
+// Controller v1 (legacy Jolt) and v3 (isolated biped) both tag precision at bit 16.
 // The physics payload is bounded to 64 KiB per owner (including contact caches).
 struct PhysicsOwnerState {
     static constexpr std::size_t kMaxBytes = 65536;
+    static constexpr std::uint32_t kLegacyControllerVersion = 1;
+    static constexpr std::uint32_t kControllerVersion = 3;
+    // Resolved in the physics translation unit with the Jolt build flags.
+    static std::uint32_t ControllerVersion(bool biped);
     std::array<std::uint8_t, kMaxBytes> bytes{};
     std::uint32_t size = 0;
 };
@@ -56,6 +70,15 @@ struct PlayerAvatarOwnerState {
 inline constexpr std::size_t kMaxAvatarOwnerBytes = PhysicsOwnerState::kMaxBytes + 40;
 // Validates all three payload kinds without creating owners.
 bool ValidatePhysicsOwner(const PhysicsOwnerState& state);
+struct ControllerDescriptor {
+    std::uint32_t kind = 0;
+    std::uint32_t frozen_body = UINT32_MAX;
+    bool biped = false;
+};
+bool DescribeController(const PhysicsOwnerState& state,
+                        ControllerDescriptor& descriptor,
+                        luminumbra::body::BodyContinuation* boundary = nullptr);
+PlayerAvatar ProjectBodyAvatar(std::uint32_t player_id, const luminumbra::body::BodyState& state);
 bool ValidateAvatarOwner(const PlayerAvatarOwnerState& state);
 // Encoding and decoding leave every output unchanged on refusal. The outer
 // version-1 header is 40 bytes, followed by exactly physics.size payload bytes.
@@ -77,6 +100,13 @@ Vec3 DeterministicAvatarSpawnOffset(std::uint32_t player_id);
 // the zero-avatar headless lane, so the default world_hash/entities sub-hash is
 // unchanged when no players are connected.
 Ecs::EntityRegistrySnapshot BuildAvatarEntitySnapshot(const std::vector<PlayerAvatar>& avatars);
+
+// The entity checksum consumes this byte string directly. Empty body rosters
+// preserve the exact legacy avatar JSON, including the empty projection.
+std::string BuildSessionEntityProjection(const std::vector<PlayerAvatar>& avatars,
+                                         const luminumbra::body::BodyRegistry& roster,
+                                         const luminumbra::body::BodyStepResult& step,
+                                         const Replay::BodyReplayBoot* boot);
 
 // Project avatars into the network replication entity set the
 // authoritative server broadcasts (ReplicationServer::BroadcastSnapshot). Each

@@ -3,19 +3,26 @@
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
-#include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureBrainSystem.h" // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureCoarse.h"
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
 #include "../ai/ForagingSystem.h"             // ai::ForagingParams
 #include "../ai/ScavengingSystem.h"           // ai::ScavengingTuning
 #include "../ai/ScentFieldGates.h"
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
+#include "../body/BodyContinuation.h"
+#include "../body/BodyStep.h"
+#include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
+#include "../fields/SimulatedTraceField.h"
+#include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
+#include "../systems/DestructionSystem.h"
 #include "../systems/PollinationSystem.h"
 #include "ActiveRegionLedger.h"
 #include "GroundObjectStore.h"
@@ -23,6 +30,7 @@
 #include "WorldClock.h"
 #include "WorldMetadata.h"
 #include "entt/entity/registry.hpp"
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -34,7 +42,12 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
+
+namespace Luminumbra::Containers {
+struct ContainerTables;
+}
 
 namespace Luminumbra::World {
 class FarWorldAuthorityProducer;
@@ -43,6 +56,10 @@ struct PlayerAvatarOwnerState;
 struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
 } // namespace Luminumbra::World
+
+namespace Luminumbra::Ecs {
+struct EntityRegistrySnapshot;
+} // namespace Luminumbra::Ecs
 
 namespace Luminumbra::Persistence {
 class CreatedWorldArtifacts;
@@ -62,6 +79,7 @@ class LuaState;
 
 namespace luminumbra::ai {
 class ScentField;
+class DistantPolicy;
 class CreatureSpeciesRegistry; // per-world species definition table
 } // namespace luminumbra::ai
 
@@ -76,6 +94,7 @@ class JobSystem;
 
 namespace Systems {
 class SHIELD_WorldSystem;
+struct TerrainGenParams;
 class PhysicsSystem;
 class WaterSystem;
 enum class WindLayer : int;
@@ -95,6 +114,8 @@ namespace Luminumbra::world {
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
+    // Explicit isolated biped selection. A null plan keeps the legacy driver.
+    std::shared_ptr<const luminumbra::body::ContinuationPlan> body_plan{};
 };
 
 struct WorldConfigValidationResult {
@@ -114,6 +135,14 @@ struct WorldStateSaveReport {
     Persistence::SaveWorkCounts work{};
 };
 
+// Caller-owned, additive observations inside TickSimulation. No clock data
+// survives in the session or participates in simulation decisions.
+struct SimulationTickTiming {
+    double physics_ms = 0.0;
+    double body_step_ms = 0.0;
+    double water_ms = 0.0;
+};
+
 struct PersistenceStatus {
     std::size_t parked_count = 0;
     std::size_t parked_bytes = 0;
@@ -124,13 +153,13 @@ struct PersistenceStatus {
     bool save_requested = false;
 };
 
+namespace body = ::luminumbra::body;
+
 class GameSession {
 public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
     struct AuthorityProfileOptions {
-        // Residency eviction remains separate from regional cadence activation.
-        bool residency_free_eviction = false;
         bool regional_water = false;
         bool simulation_host_integration = false;
         bool elapsed_consumers = false;
@@ -232,16 +261,23 @@ public:
         std::uint64_t simulation_tick = 0;
         std::uint64_t world_revision = 0;
         bool active_regions = true;
-        bool regional_water = false;
+        bool regional_water = true;
         bool aether_state = false;
         bool job_system_available = false;
         bool transient_creation = false;
         bool owner_continuation = false;
+        std::shared_ptr<const body::ContinuationPlan> body_plan{};
+        std::string body_identity{};
+        std::string saved_preset_checksum{};
         std::uint32_t owner_world_seed = 0;
+        std::shared_ptr<const Systems::TerrainGenParams> owner_terrain;
         std::string owner_preset_identity;
         std::optional<std::uint32_t> owner_roster_count;
         bool owner_moving_anchor = false;
         bool owner_water_smoke = false;
+        // Definition and item tables the container member is validated against.
+        std::shared_ptr<const Containers::ContainerTables> container_tables;
+        Destruction::FractureLibrary fractures{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -295,7 +331,10 @@ public:
     // Boundary-only mode refreshes saved authority and fences worker publication;
     // an attached render controller then exclusively owns incremental capture.
     // False means reads remain fenced by an enclosing save or paused owner.
-    bool PumpFarWorldAuthorityCapture(bool prepare_only = false);
+    // A delegated controller can take responsibility for the streaming wait.
+    // It must drain before starting a source copy, including queued successors.
+    bool PumpFarWorldAuthorityCapture(bool prepare_only = false,
+                                      bool* stream_wait_requested = nullptr);
     void FenceFarWorldAuthorityReads(bool paused);
 
     // Save current persistent state and metadata, including captured spawn changes.
@@ -320,6 +359,13 @@ public:
     bool SaveWorldStateTo(const std::filesystem::path& save_dir,
                           WorldStateSaveReport* report = nullptr,
                           bool full_snapshot = false);
+
+    // Single-flight, owner-thread API. Poll returns no value while the writer is busy
+    // or idle. Explicit saves drain before observing the destination.
+    bool StartAutosave();
+    [[nodiscard]] bool AutosavePending() const;
+    [[nodiscard]] bool AutosaveReady() const;
+    std::optional<bool> CollectAutosave(WorldStateSaveReport& report, bool wait = false);
 
     // Durable residency (sim.active_regions only). All zero/false when the flag is off.
     [[nodiscard]] PersistenceStatus GetPersistenceStatus() const;
@@ -390,6 +436,10 @@ public:
         std::size_t uninited = 0;
         int iterations = 0;
         bool water_settle_skipped = false; // Loaded water was preserved throughout boot.
+        // Runtime telemetry only, never hashed or saved. Counts legacy interior cells in
+        // executed init/post-init passes; excludes surface preparation and residency warmup.
+        // Regional boots report zero here and retain their separate regional work telemetry.
+        std::uint64_t legacy_water_cells_stepped = 0;
         bool contract_ok() const {
             return uninited == 0;
         }
@@ -513,10 +563,18 @@ public:
     [[nodiscard]] float ScentCellToWorldX(int cell_x) const;
     [[nodiscard]] float ScentCellToWorldZ(int cell_z) const;
 
-    // True if any entity carries a PlantTag. The plant sub-hash folds the id-ordered
-    // integer growth state for run==replay verification; empty when no plants.
+    // Stable-ID ordered v2 plant state and the shared allocator cursor.
     [[nodiscard]] std::string ComputePlantSubHash() const;
 
+    Systems::DestructionSystem& GetDestructionSystem() {
+        return m_destruction;
+    }
+    const Systems::DestructionSystem& GetDestructionSystem() const {
+        return m_destruction;
+    }
+    const entt::registry& GetRegistry() const {
+        return m_registry;
+    }
     entt::registry& GetRegistry() {
         return m_registry;
     }
@@ -525,13 +583,18 @@ public:
     // catch). Defaults to the compiled constants -> byte-identical until a caller overrides it from
     // SystemConfig sim.ecology (ai::ResolveEcologyTuning). Set once after construction.
     void ApplySystemConfig(const luminumbra::core::SystemConfig& config);
+    // The configuration most recently given to ApplySystemConfig (Defaults before any call).
+    // Peers that must agree on the effective simulation configuration forward this value.
+    [[nodiscard]] const luminumbra::core::SystemConfig& AppliedSystemConfig() const {
+        return m_appliedSystemConfig;
+    }
     // Computed on demand from effective simulation gates, tuning and resolved calendar.
     [[nodiscard]] std::string SystemConfigIdentity() const;
     // Explicit historical inspection only; never a fallback for live admission.
     [[nodiscard]] std::string LegacyRevision3SystemConfigIdentity() const;
     // Pre-world admission can supply the calendar selected for the intended world.
     [[nodiscard]] std::string SystemConfigIdentity(const WorldCalendar& calendar) const;
-    // Resolved preset, biome/structure dependencies and captured species bytes.
+    // Resolved preset and dependencies plus the captured distant content binding.
     // Shared by TCP Hello, lockstep and replay; never re-reads content.
     [[nodiscard]] const std::string& PresetContentHash() const {
         return m_presetContentHash;
@@ -662,8 +725,24 @@ public:
         return m_speciesTable.get();
     }
 
+    // Container definition and item tables. A save that carries container state refuses to load
+    // without them, and a save validates its containers against them when set. Install before
+    // opening a world; the tables are immutable once shared.
+    void SetContainerTables(std::shared_ptr<const Containers::ContainerTables> tables) {
+        m_containerTables = std::move(tables);
+    }
+    [[nodiscard]] const Containers::ContainerTables* GetContainerTables() const {
+        return m_containerTables.get();
+    }
+
+    // Immutable admission, rates and limits for all regional creature consumers.
+    [[nodiscard]] const luminumbra::ai::DistantPolicy* GetDistantPolicy() const {
+        return m_distantPolicy.get();
+    }
+
     // Set before creating/opening a world, like the other sim feature keys.
     void SetActiveRegionsEnabled(bool enabled) {
+        m_simulationEventBus.set_durable(enabled);
         m_activeRegionsEnabled = enabled;
     }
     [[nodiscard]] bool ActiveRegionsEnabled() const {
@@ -688,8 +767,28 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
-    // Scenario/test-only clock priming; authority changes only when explicitly called.
-    bool PrimeRegionalStormEpochForScenario(RegionKey owner, std::uint64_t epoch);
+    // Authoritative simulated ground trace field (trample/paths, burn scorch, spills/blood).
+    // Empty by default: worlds without traces write no member and add no hash bytes.
+    [[nodiscard]] SimulatedTraceField& GetTraceField() {
+        return m_traceField;
+    }
+    [[nodiscard]] const SimulatedTraceField& GetTraceField() const {
+        return m_traceField;
+    }
+    void SetSimulatedTracesEnabled(bool enabled) {
+        m_simulatedTracesEnabled = enabled;
+    }
+    [[nodiscard]] bool SimulatedTracesEnabled() const {
+        return m_simulatedTracesEnabled;
+    }
+    // Convenience server-side trace recording bound to the session simulation tick.
+    bool RecordTraceStep(Vec3 at, Vec3 travel_dir, TraceActorKind actor = TraceActorKind::Player);
+    bool RecordTraceBurn(Vec3 at, std::uint64_t duration_ticks = 0);
+    bool RecordTraceSpill(Vec3 at,
+                          Vec3 travel_dir = Vec3{0.0f},
+                          TraceActorKind actor = TraceActorKind::Blood);
+    // Observes active registry fire/creature events and supplied mover positions into m_traceField.
+    void ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t, Vec3>> movers = {});
     // Const diagnostic of the persisted ambient sampling position.
     [[nodiscard]] const Vec3& GetAmbientFieldAnchor() const {
         return m_ambientFieldAnchor;
@@ -769,7 +868,7 @@ public:
     // Noclip and invalid inputs preserve the last valid input and committed anchor.
     void SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking);
     void SetReplicatedSimulationAnchors(std::vector<Vec3> anchors);
-    // Dormant host wiring shares the ownership profile until negotiated activation.
+    // Production uses the same active-region gate for host physics and fixed-tick water.
     [[nodiscard]] bool SimulationHostIntegrationEnabled() const {
         return m_activeRegionsEnabled && m_authorityProfile.simulation_host_integration;
     }
@@ -778,11 +877,105 @@ public:
     // Called before host physics and again before session consumers; R2 reuses a
     // successful publication for the same tick. Never accepts render anchors.
     bool PrepareSimulationCollisions(std::uint64_t tick);
+    // Body collision and field views. Reserving builds one bounded
+    // collision view from the requested owners plus the host anchors that no
+    // owner already covers (appended last, in host order, with tokens carrying
+    // kHostAnchorTokenBit). It never touches the simulation clock, the RNG or any
+    // hash, and works in regional and nonregional hosts alike: the legacy
+    // PrepareSimulationCollisions success, which is a no-op when active regions or
+    // durable residency are off, supplies no view. A refusal is global, invalidates
+    // the previous view and spends nothing; an owner without local coverage waits.
+    [[nodiscard]] body::PrepareOutcome
+    ReserveBodyView(std::uint64_t tick,
+                    std::span<const body::OwnerRequest> owners,
+                    std::span<const body::OwnerGroupSpan> groups = {});
+    // The read-point freeze, after the rigid step: freezes the explicit solids and
+    // samples water and wind once per generation through `provider` (the session's
+    // own grid-backed provider when null). A repeat call changes nothing.
+    body::Refusal FreezeBodyView(const body::MediumProvider* provider = nullptr);
+    // Null unless a reservation is live. The collision view additionally requires
+    // the freeze for geometry queries; both go stale on any edit or newer tick.
+    [[nodiscard]] const body::PreparedCollisionView* BodyCollisionView() const;
+    [[nodiscard]] const body::MediumView* BodyMediumView() const;
+
+    // ---- Body participation: one owner per tick ----------------------------
+    // A participant is a body the shared step pipeline owns end to end: it is
+    // frozen out of the legacy avatar and creature writers, its ECS transform and
+    // animation pose are written once per settled tick from the published record,
+    // and its collision view is reserved with the host's other work. With an
+    // empty roster every path below is skipped, so hashes and replays are the
+    // ones the legacy hosts produce. Bodies and legacy avatars may be mixed.
+    struct BodyParticipant {
+        body::BodyKey key;
+        entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
+        std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
+        body::BodyLoad load{};
+    };
+    // Counters for the one-writer rules; they never feed a hash or a save.
+    struct BodyHostTrace {
+        std::uint64_t dispatches = 0;
+        std::uint64_t published_steps = 0;
+        std::uint64_t refused_steps = 0;
+        std::uint64_t idle_steps = 0;
+        std::uint64_t view_unavailable = 0;
+        std::uint64_t rigid_updates = 0;           // PhysicsSystem::update by this session
+        std::uint64_t avatar_updates = 0;          // update_avatars by StepHostPhysics
+        std::uint64_t creature_avatar_updates = 0; // update_avatars by the creature bridge
+        std::uint64_t pose_samples = 0;            // body-owned pose writes
+        std::uint64_t publication_hash = 0;        // rolling hash of the published records
+    };
+    struct BodyMotionSample {
+        Vec3 position{};
+        Vec3 velocity{};
+    };
+    // Adds a body at its ledger's state. The slot comes from the entry's host slot
+    // or the entity's creature motor; it is frozen out of the legacy writers for
+    // as long as the body participates. Refused (nothing changes) for a duplicate
+    // key, a duplicate entity or slot, a dead entity or a slot without a character.
+    bool AddBodyParticipant(body::BodyEntry entry,
+                            entt::entity entity = entt::null,
+                            body::BodyLoad load = {});
+    bool RemoveBodyParticipant(const body::BodyKey& key);
+    // Queues a rigid-update impulse produced during `produced_tick`; it applies at
+    // the next step, once.
+    bool QueueBodyImpulse(const body::BodyKey& key,
+                          const std::array<std::int32_t, 3>& delta_mm_s,
+                          std::uint64_t produced_tick);
+    [[nodiscard]] std::string BodyContinuationIdentity() const;
+    [[nodiscard]] std::vector<body::HeldContinuation>& BodyCustody() {
+        return m_bodyCustody;
+    }
+    [[nodiscard]] const std::vector<body::HeldContinuation>& BodyCustody() const {
+        return m_bodyCustody;
+    }
+    [[nodiscard]] body::BodyRegistry& BodyRoster() {
+        return m_bodyRoster;
+    }
+    [[nodiscard]] const body::BodyRegistry& BodyRoster() const {
+        return m_bodyRoster;
+    }
+    [[nodiscard]] std::span<const BodyParticipant> BodyParticipants() const {
+        return m_bodyParticipants;
+    }
+    [[nodiscard]] bool BodyParticipationActive() const {
+        return !m_bodyRoster.empty();
+    }
+    [[nodiscard]] const body::BodyStepResult& LastBodyStep() const {
+        return m_lastBodyStep;
+    }
+    [[nodiscard]] const BodyHostTrace& BodyTrace() const {
+        return m_bodyTrace;
+    }
+    // The settled position and velocity of a participant, in metres and m/s.
+    [[nodiscard]] std::optional<BodyMotionSample>
+    BodyParticipantMotion(const body::BodyKey& key) const;
     // Select once at host boot from fixed world-space seam candidates.
     // Pure preset samplers only; absence refuses a dry workload.
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
     // Const diagnostic: count wet cell pairs at the selected X region seam.
     [[nodiscard]] int SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const;
+    // Opt a creature into durable simulation. Physics intent requires locomotion state.
+    bool AdmitCreature(entt::entity entity);
     void NotifyGroundObjectEdit(const Vec3& position);
     void PinActiveRegion(RegionKey key, bool pinned);
     void RecordActiveRegionWork(RegionWork work);
@@ -827,7 +1020,9 @@ public:
     // bus drains every event published for that tick. Returns the number of
     // fixed ticks executed this frame. A host that updates water afterwards defers authority
     // promotion and calls sync_water_authority() once after its final water/streaming update.
-    std::uint32_t TickSimulation(double frame_dt, bool defer_water_authority = false);
+    std::uint32_t TickSimulation(double frame_dt,
+                                 bool defer_water_authority = false,
+                                 SimulationTickTiming* timing = nullptr);
 
     // Opt-in observation; never part of persistent or hashed session state.
     void SetSimBudgetTelemetryEnabled(bool enabled) {
@@ -845,6 +1040,9 @@ public:
     }
     [[nodiscard]] const luminumbra::core::SimulationClock& GetSimulationClock() const noexcept {
         return m_simulationClock;
+    }
+    const luminumbra::simulation::OrderedEventBus& GetSimulationEventBus() const noexcept {
+        return m_simulationEventBus;
     }
     luminumbra::simulation::OrderedEventBus& GetSimulationEventBus() noexcept {
         return m_simulationEventBus;
@@ -865,6 +1063,9 @@ public:
     std::filesystem::path GetSaveRootPath() const;
 
 private:
+    [[nodiscard]] bool RegionalWaterEnabled() const {
+        return m_activeRegionsEnabled && m_authorityProfile.regional_water;
+    }
     // Advances regional water for one fixed tick; a no-op with active regions off.
     void UpdateRegionalWaterFromSimulation();
     struct AuthorityProfileTag {};
@@ -891,6 +1092,7 @@ private:
     std::uint64_t m_farWorldBindingEpoch = 0;
     bool m_farWorldSourceNeedsRefresh = false;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
+    Systems::DestructionSystem m_destruction;
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
@@ -914,6 +1116,16 @@ private:
     bool SaveWorldMetadataTo(const std::filesystem::path& save_dir,
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
                              const std::string* owner_bytes = nullptr) const;
+    struct SaveMetadata;
+    struct SaveSnapshot;
+    struct PendingAutosave;
+    std::unique_ptr<PendingAutosave> m_autosave;
+    void DrainAutosave();
+    struct SaveCompletion;
+    bool CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion, bool detached);
+    static bool SavedPresetCompatible(const std::filesystem::path& save_dir,
+                                      const std::string& canonical);
+    static bool ClockConfigurationCompatible(const std::filesystem::path& save_dir, bool regions);
     bool SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                               WorldStateSaveReport* report,
                               bool full_snapshot,
@@ -941,12 +1153,11 @@ private:
                            Persistence::CreatedWorldArtifacts* artifacts);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
-    bool ClockConfigurationCompatible(const std::filesystem::path& save_dir) const;
     WorldClock m_worldClock;
     // Presentation persistence bookkeeping; excluded from disabled simulation hashes.
     std::optional<WorldCalendar> m_renderCalendar;
     void AttachRegionEditObserver();
-    void RecordPersistenceSaveOutcome(bool ok, double elapsed_ms);
+    void RecordPersistenceSaveOutcome(bool ok, double elapsed_ms, std::uint64_t saved_tick = 0);
     std::size_t m_parkedBytesLimit = World::kDefaultParkedBytesLimit;
     std::int64_t m_lastSaveTick = -1;
     double m_lastSaveMs = 0.0;
@@ -956,6 +1167,62 @@ private:
     std::optional<RegionSchedulerConfig> m_regionSchedulerOverride;
     ActiveRegionLedger m_activeRegionLedger;
     void ReplaceActiveRegionLedger(ActiveRegionLedger ledger);
+    std::vector<RegionKey> m_creatureOwners, m_nextCreatureOwners;
+    void SyncCreatureRegions();
+    void SyncCreatureRegionsWhen(bool enabled) {
+        if (enabled)
+            SyncCreatureRegions();
+    }
+    void AdvanceCreatureRegions();
+    std::vector<Vec3> CreatureCollisionCandidates() const;
+    std::vector<entt::entity>
+    PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmission& admission);
+    using CreatureCounts = std::map<RegionKey, std::size_t>;
+    bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
+    void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
+    // Death test shared with the decomposition stage; defined where the game-owned header lives.
+    bool CreatureIsDead(entt::entity entity);
+    // Advances persistent creature regions when any are owned; returns whether they are.
+    bool AdvancePersistentCreatureRegions() {
+        const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();
+        if (persistent)
+            AdvanceCreatureRegions();
+        return persistent;
+    }
+    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
+        luminumbra::ai::StepCoarseCreatures(m_registry,
+                                            admission,
+                                            *m_distantPolicy,
+                                            *m_speciesTable,
+                                            m_reproductionTuning,
+                                            m_activeRegionLedger,
+                                            m_numericSeed,
+                                            m_jobSystem,
+                                            m_regionCompletedWork);
+    }
+    // Collects controller continuations only while persistent regions are owned.
+    std::vector<entt::entity>
+    PrepareCreatureControllersWhen(bool persistent,
+                                   const luminumbra::ai::CreatureTickAdmission* admission) {
+        return persistent ? PrepareCreatureControllers(*admission) : std::vector<entt::entity>{};
+    }
+    // Steps coarse creatures only while persistent regions are owned; a no-op otherwise.
+    void AdvanceCoarseCreaturesWhen(bool persistent,
+                                    luminumbra::ai::CreatureTickAdmission* admission) {
+        if (persistent)
+            AdvanceCoarseCreatures(*admission);
+    }
+    const luminumbra::ai::DistantPolicy* CreatureDistantPolicy(bool persistent) const {
+        return persistent ? m_distantPolicy.get() : nullptr;
+    }
+    ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
+        return persistent ? &m_activeRegionLedger : nullptr;
+    }
+    bool PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
+    bool PrepareTraceFieldSave(std::string& bytes) const;
+    void ClearTraceObserverState();
+    void AdvanceSimulatedTraces(std::uint64_t tick);
+    bool PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
     RegionSchedule m_regionSchedule;
     // Reused by the per-tick consumer gate so steady-state ticks allocate nothing.
     std::vector<std::uint64_t> m_consumerGateScratch;
@@ -967,13 +1234,43 @@ private:
     GroundObjectStore m_groundObjects;
     // Authoritative field state, staged with the other saved-world members.
     FieldPageState m_fieldPages;
+    SimulatedTraceField m_traceField;
+    bool m_simulatedTracesEnabled = false;
+    std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
+    std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
+    std::set<std::uint64_t> m_traceCaughtEntities;
     std::uint64_t m_groundObjectAdvanceCount = 0;
     std::optional<RegionSchedulerFault> m_regionFault;
+    struct BodyViewSession;
+    std::unique_ptr<BodyViewSession> m_bodyView;
+    body::BodyRegistry m_bodyRoster;
+    std::vector<body::HeldContinuation> m_bodyCustody;
+    static bool StageBodyOwners(Systems::PhysicsSystem& physics,
+                                const Persistence::OwnerContinuation& record,
+                                const body::ContinuationPlan& plan,
+                                const std::string& identity,
+                                const GroundObjectStore& ground,
+                                body::RestoredBodies& scratch,
+                                std::string& error,
+                                bool joining);
+    void ResetBodyRoster();
+    std::vector<BodyParticipant> m_bodyParticipants;
+    std::vector<body::BodyKey> m_bodyViewOwners; // key order of the live reservation
+    body::BodyStepResult m_lastBodyStep;
+    BodyHostTrace m_bodyTrace;
+    bool PrepareLegacySimulationCollisions(std::uint64_t tick);
+    bool PrepareBodyRosterView(std::uint64_t tick);
+    // Steps every creature avatar that no shared body owns. A session without
+    // physics has none.
+    void StepCreaturePhysicsAvatars(const luminumbra::ai::CreatureTickAdmission* admission);
+    void StepBodyRoster(std::uint64_t tick, const luminumbra::ai::CreatureTickAdmission* admission);
+    [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);
     // Publishes the water ownership a completed tick established, unless the host defers it.
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
+    std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
     void AdvanceGroundObjects(std::uint64_t tick);
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);
@@ -1059,6 +1356,8 @@ private:
     // Immutable species definitions shared with the captured dependency snapshot.
     // Only the forward declaration is needed for the header-only parsing registry.
     std::shared_ptr<const luminumbra::ai::CreatureSpeciesRegistry> m_speciesTable;
+    std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
+    std::shared_ptr<const Containers::ContainerTables> m_containerTables;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;
@@ -1104,7 +1403,8 @@ private:
     bool AdvanceNearScent(FieldPageState*& fields);
     bool HasScentBorderWork() const;
     bool HasScentParticipants(bool require_due = true) const;
-    bool HasPlantParticipants() const; //  opt-in gate
+    void AssignPlantIdentity(entt::registry& registry, entt::entity plant);
+    bool AdmitRosterReplacement(LoadedWorldState& saved);
     std::string m_rootPath;
     std::filesystem::path m_saveRootPath;
 };

@@ -6,32 +6,19 @@
         <link type="text/css" href="pages.rcss" />
     </head>
     <body id="hud">
-        <!-- Faint corner watermark — warm-white only, no glow, never boxed.
-             Diegetic + mostly transparent so it never competes with the world. -->
         <div class="hud-corner">
-            <div class="hud-time">
-                <span class="hud-time-value">lumin v0.3.0</span>
-            </div>
-            <div class="hud-watermark-sub">24 exposures</div>
+            <img class="icon" src="glyph-camera"/>24 exposures
+            <span class="hud-version">v<span id="version_label"></span></span>
         </div>
-
-        <!-- First-boot onboarding hint. Auto-hidden by the client once the first
-             capture records a species. -->
         <div class="hud-tutorial" id="tutorial_hint">
-            <div class="hud-tutorial-line">Find a creature, then <strong>P</strong> to raise your camera</div>
-            <div class="hud-tutorial-line">Frame it &middot; <strong>Enter</strong> to capture &middot; <strong>[ ]</strong> aperture &middot; <strong>- =</strong> focus</div>
-            <div class="hud-tutorial-line"><strong>C</strong> opens your codex</div>
+            <p>Find a creature, then press <strong>P</strong> to raise your camera</p>
+            <p class="hints"><strong>Enter</strong> Capture · <strong>[ ]</strong> Aperture · <strong>– =</strong> Focus · <strong>C</strong> Codex</p>
         </div>
-
-        <!-- Objective tracker — the current progression goal + its progress. Updated
-             from the live PhotoCodex while the HUD (not the viewfinder) is shown. -->
         <div class="hud-objective">
-            <div class="hud-objective-row">
-                <span class="hud-objective-label">objective</span>
-                <span class="hud-objective-progress" id="obj_progress">0%</span>
-            </div>
-            <div class="hud-objective-title" id="obj_title">Photograph your first creature</div>
-            <div class="hud-objective-count" id="obj_count">0 / 5 goals</div>
+            <div class="eyebrow">Objective <span id="obj_progress">0%</span></div>
+            <div id="obj_title">Photograph your first creature</div>
+            <div class="text-secondary" id="obj_count">0 / 5 goals</div>
+            <div id="texture_pool_meter" class="texture-overlay hidden"></div>
         </div>
 
         <!-- Farming HUD — top-right. Seed/harvest inventory + the crop you're facing
@@ -43,7 +30,7 @@
                 <span class="hud-farming-inv" id="farm_inv">5 seeds - 0 harvested</span>
             </div>
             <div class="hud-farming-crop" id="farm_crop">no crop in reach</div>
-            <div class="hud-farming-hint"><strong>F</strong> plant &middot; <strong>V</strong> species &middot; <strong>G</strong> water &middot; <strong>H</strong> fertilize &middot; <strong>J</strong> harvest</div>
+            <div class="hud-farming-hint"><strong>F</strong> plant · <strong>V</strong> species · <strong>G</strong> water · <strong>H</strong> fertilize · <strong>J</strong> harvest</div>
         </div>
     </body>
 </rml>

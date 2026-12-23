@@ -14,7 +14,9 @@ tools/release/spdx/spdx-2.3.schema.json -text
 tools/perf/fixtures/*.traversal -text
 # Devel persistence oracle: preserve exact fixture bytes on every platform.
 test/fixtures/active-regions/devel-off/* -text
+test/fixtures/active-regions/devel-off/v2/* -text
 test/fixtures/active-regions/devel-off-plant-edit/* -text
+test/fixtures/active-regions/devel-off-plant-edit/v2/* -text
 
 # Fixed serializer baseline bytes; the test handles native Windows stream newlines.
 test/fixtures/smoke_artifact/devel-*.json -text
@@ -33,6 +35,9 @@ docs/assets/visual-baselines/20260908/*.json text eol=lf
 cmake/patches/rmlui-* text eol=lf
 vendor/rmlui/rmlui-6.1-source.json text eol=lf
 tools/ci/rmlui_source.py text eol=lf
+tools/ci/dependency_source.py text eol=lf
+cmake/patches/basisu-* text eol=lf
+vendor/basisu/basisu-v1_60-source.json text eol=lf
 # Jolt overlay identities hash materialized bytes on every checkout.
 cmake/patches/jolt-startup.json text eol=lf
 cmake/patches/jolt-startup.patch text eol=lf
@@ -43,3 +48,12 @@ vendor/CMakeLists.txt text eol=lf
 
 # Linear image reference bytes are identical on every checkout.
 test/rendering/shader_scenes/references/*.ppm -text
+
+# Authoritative game data, active terrain presets and fixture manifests are
+# byte-hashed or LF-validated across platforms.
+data/common/**/*.json text eol=lf
+worlds/atlas/presets/*.json text eol=lf
+
+# The fixture ZIP and release manifests pin exact member bytes.
+test/fixtures/world_content/*.json text eol=lf
+parts-library/manifests/*.json text eol=lf

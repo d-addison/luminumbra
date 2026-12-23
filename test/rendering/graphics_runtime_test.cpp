@@ -8,8 +8,10 @@
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
 #include "luminumbra_client/rendering/SceneRenderScale.h"
+#include "luminumbra_client/rendering/TexturePool.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_client/ui/BackdropBlurQuality.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -39,6 +41,69 @@ using namespace luminumbra::core;
 
 namespace GlRuntime = Luminumbra::Client::ScenarioHarness;
 
+TEST(TexturePool, ReducesMipsBeforeBiasAndRecoversWithoutOscillation) {
+    TextureDemand map{.bytes = {256, 64, 16, 4}, .levels = 4, .edge = 8, .visible = true};
+    std::array requests{&map};
+    const TexturePoolConfig tight{.budget = 100, .pinned = 10};
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        const auto trimmed = PlanTexturePool(tight, requests, false);
+        EXPECT_TRUE(trimmed.loading_stopped);
+        EXPECT_EQ(trimmed.bytes, 20u);
+        EXPECT_EQ(trimmed.dropped, 2u);
+        EXPECT_EQ(trimmed.bias, 0u);
+        const auto sustained = PlanTexturePool(tight, requests, true);
+        EXPECT_EQ(sustained.bytes, trimmed.bytes);
+        EXPECT_EQ(sustained.bias, 1u);
+        EXPECT_EQ(map.first, 2u);
+        const auto restored = PlanTexturePool({.budget = 1024}, requests, true);
+        EXPECT_EQ(restored.bytes, 340u);
+        EXPECT_EQ(restored.dropped, 0u);
+        EXPECT_EQ(restored.bias, 0u);
+        EXPECT_FALSE(restored.loading_stopped);
+    }
+}
+
+TEST(TexturePool, HalfBudgetDropsUnusedDetailAndHighWaterProtectsHeldMaps) {
+    TextureDemand idle{.bytes = {16, 4}, .levels = 2, .edge = 512};
+    TextureDemand visible = idle;
+    visible.visible = true;
+    TextureDemand held = visible;
+    held.hero_held = true;
+    std::array requests{&held, &visible, &idle};
+    EXPECT_EQ(PlanTexturePool({.budget = 124}, requests, false).bytes, 60u);
+    const auto half = PlanTexturePool({.budget = 120}, requests, false);
+    EXPECT_EQ(half.bytes, 44u);
+    EXPECT_EQ(idle.first, 1u);
+    EXPECT_EQ(visible.first, 0u);
+    EXPECT_EQ(held.first, 0u);
+    const auto high = PlanTexturePool({.budget = 40}, requests, false);
+    EXPECT_TRUE(high.loading_stopped);
+    EXPECT_EQ(visible.first, 1u);
+    EXPECT_EQ(held.first, 0u);
+    EXPECT_EQ(high.bytes, 28u);
+}
+
+TEST(TexturePool, HardwareTierAndMeterUseTheSameResidentBytes) {
+    auto pool = TexturePoolFor(6144 * kTextureMiB, 4096 * kTextureMiB, 0);
+    EXPECT_EQ(pool.budget, 2048 * kTextureMiB);
+    EXPECT_EQ(TexturePoolFor(0, 0, 0).budget, 512 * kTextureMiB);
+    pool.pinned = 32 * kTextureMiB;
+    TextureDemand hero{.bytes = {64 * kTextureMiB, 16 * kTextureMiB},
+                       .levels = 2,
+                       .edge = 4096,
+                       .visible = true,
+                       .hero_held = true};
+    std::array requests{&hero};
+    const auto result = PlanTexturePool(pool, requests, false);
+    EXPECT_EQ(hero.edge >> hero.first, 2048u);
+    const TexturePoolMeter meter{pool, result};
+    EXPECT_EQ(meter.used(), pool.pinned + result.bytes);
+    EXPECT_EQ(meter.text(), "Texture VRAM 48.0 / 2048.0 MiB | Mip +1");
+    pool = TexturePoolFor(8192 * kTextureMiB, 4096 * kTextureMiB, 1024);
+    EXPECT_EQ(pool.budget, 1024 * kTextureMiB);
+    EXPECT_EQ(PlanTexturePool(pool, requests, false).dropped, 0u);
+}
+
 class GLDebugRuntime : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -60,7 +125,7 @@ protected:
         EXPECT_EQ(runtime.errors, expected.errors);
         EXPECT_EQ(runtime.warnings, expected.warnings);
         EXPECT_EQ(runtime.notifications, expected.notifications);
-        const auto rendering = GlDebug::GetGlDebugCounters();
+        const auto rendering = Rhi::debug_counters();
         EXPECT_EQ(rendering.total, runtime.messages);
         EXPECT_EQ(rendering.errors, runtime.errors);
         EXPECT_EQ(rendering.warnings, runtime.warnings);
@@ -393,6 +458,7 @@ TEST_F(GraphicsRuntime, UltraRendererSnapshotMatchesShippingConstants) {
                                      .far_outer_clip_m = 3050.0f,
                                      .shadow_resolution = 2048,
                                      .volumetric_quality = 1,
+                                     .bloom_quality = 2,
                                      .grass_enabled = true,
                                      .ui_blur = UiBlurQuality::Full}));
     EXPECT_FLOAT_EQ(v.far_radius_m, FarLodSystem::kF2OuterRangeMeters);
@@ -428,6 +494,9 @@ TEST_F(GraphicsRuntime, PreviewExitRestoresEveryPresetIncludingUltraWithUnchange
         EXPECT_FLOAT_EQ(foliage->density_scale(), densities[i]);
         EXPECT_FLOAT_EQ(foliage->fade_start_m(), starts[i]);
         EXPECT_FLOAT_EQ(foliage->fade_end_m(), ends[i]);
+        const std::array biases{1.3f, 1.f, 1.f, .8f};
+        EXPECT_FLOAT_EQ(foliage->effective_fade_start_m(), starts[i] / biases[i]);
+        EXPECT_FLOAT_EQ(foliage->effective_fade_end_m(), ends[i] / biases[i]);
         EXPECT_EQ(state().allocations, allocations);
     }
 }
@@ -503,6 +572,7 @@ TEST_F(GraphicsRuntime, EveryPresetReachesPassesAndUnchangedApplicationDoesNotAl
                                                     .far_outer_clip_m = 2300,
                                                     .shadow_resolution = 1536,
                                                     .volumetric_quality = 0,
+                                                    .bloom_quality = 1,
                                                     .grass_enabled = true,
                                                     .ui_blur = UiBlurQuality::Half},
                               GraphicsRuntimeConfig{.render_scale = 1,
@@ -513,9 +583,10 @@ TEST_F(GraphicsRuntime, EveryPresetReachesPassesAndUnchangedApplicationDoesNotAl
                                                     .far_outer_clip_m = 3050,
                                                     .shadow_resolution = 2048,
                                                     .volumetric_quality = 1,
+                                                    .bloom_quality = 2,
                                                     .grass_enabled = true,
                                                     .ui_blur = UiBlurQuality::Full},
-                              GraphicsRuntimeConfig{}};
+                              GraphicsRuntimeConfig{.bloom_quality = 2}};
     RenderPipeline pipeline;
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto resolved = Resolve(static_cast<GraphicsPreset>(i));
@@ -542,6 +613,9 @@ TEST_F(GraphicsRuntime, NewSelectionsApplyApprovedPassValues) {
         settings.preset_revision = 1;
         ResolvedGraphics expected;
         ASSERT_TRUE(ResolveGraphics(settings, {}, expected, resolution_error));
+        expected.values.bloom_quality = preset == GraphicsPreset::Low      ? 0
+                                        : preset == GraphicsPreset::Medium ? 1
+                                                                           : 2;
         EXPECT_EQ(pipeline.graphics_runtime_config(), GraphicsRuntimeValues(expected));
     }
     EXPECT_EQ(state().allocations, 0);
@@ -571,6 +645,34 @@ TEST_F(GraphicsRuntime, SessionOverridesWinAcrossLivePresetChangesWithoutMutatin
     ASSERT_TRUE(pipeline.apply_graphics(Resolve(
         GraphicsPreset::Ultra, Luminumbra::Client::GraphicsSessionOverrides("", std::nullopt, 0))));
     EXPECT_EQ(pipeline.volumetric_quality(), 0);
+}
+
+TEST_F(GraphicsRuntime, ScenarioCapturePinKeepsNativeScaleAgainstEverySubUnitScaleSource) {
+    auto config = SystemConfig::Defaults();
+    config.user().graphics.overrides["render_scale"] = .67;
+    // Without the pin each source would select a sub-1.0 internal extent, which the scenario
+    // sky mask refuses because its depth no longer lines up with the output pixels.
+    for (const bool pinned : {false, true}) {
+        const auto session =
+            Luminumbra::Client::GraphicsSessionOverrides("performance", .5f, std::nullopt, pinned);
+        ResolvedGraphics resolved;
+        std::string error_text;
+        ASSERT_TRUE(ResolveGraphics(config.user().graphics, session, resolved, error_text));
+        RenderPipeline pipeline;
+        ASSERT_TRUE(pipeline.apply_graphics(resolved));
+        EXPECT_FLOAT_EQ(pipeline.render_scale(), pinned ? 1.0f : .5f);
+    }
+    config.user().graphics.overrides["render_scale"] = .5;
+    ResolvedGraphics saved_only;
+    std::string error_text;
+    ASSERT_TRUE(ResolveGraphics(
+        config.user().graphics,
+        Luminumbra::Client::GraphicsSessionOverrides("", std::nullopt, std::nullopt, true),
+        saved_only,
+        error_text));
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.apply_graphics(saved_only));
+    EXPECT_FLOAT_EQ(pipeline.render_scale(), 1.0f);
 }
 
 TEST_F(GraphicsRuntime, RuntimeApplicationCannotChangeSimulationOrSessionIdentity) {
@@ -666,14 +768,17 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     scene_color.internal_format = GL_RGBA16F;
     scene_color.format = GL_RGBA;
     scene_color.type = GL_FLOAT;
-    const auto scene = registry.create_texture("scene", scene_color).id;
+    const auto scene =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("scene", scene_color));
     auto depth = scene_color;
     depth.internal_format = GL_DEPTH_COMPONENT32F;
     depth.format = GL_DEPTH_COMPONENT;
-    const auto scene_depth = registry.create_texture("scene_depth", depth).id;
+    const auto scene_depth =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("scene_depth", depth));
     FboDesc fbo;
     fbo.attachments = {{GL_COLOR_ATTACHMENT0, "scene"}, {GL_DEPTH_ATTACHMENT, "scene_depth"}};
-    const auto scene_fbo = registry.create_fbo("scene_fbo", fbo).id;
+    const auto scene_fbo =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("scene_fbo", fbo));
     ASSERT_NE(scene_fbo, 0u);
     const auto shadow_depth = shadow.shadow_map().depth_texture_array;
     const auto shadow_tint = shadow.tint_texture_array();
@@ -684,11 +789,11 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
         RenderResourceRegistry::TargetExtent{"shadow_tint_cascades", 1024, 1024}};
     state().fail_check = state().checks + 3; // Fail the last of the three new FBOs.
     EXPECT_FALSE(registry.replace_targets(extents));
-    EXPECT_EQ(registry.texture("scene").id, scene);
-    EXPECT_EQ(registry.texture("scene_depth").id, scene_depth);
-    EXPECT_EQ(registry.fbo("scene_fbo").id, scene_fbo);
-    EXPECT_EQ(registry.texture("shadow_depth_cascades").id, shadow_depth);
-    EXPECT_EQ(registry.texture("shadow_tint_cascades").id, shadow_tint);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "scene"), scene);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "scene_depth"), scene_depth);
+    EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, "scene_fbo"), scene_fbo);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"), shadow_depth);
+    EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "shadow_tint_cascades"), shadow_tint);
     EXPECT_EQ(state().textures.size(), 4u);
     EXPECT_EQ(state().framebuffers.size(), 3u);
     state().fail_check = 0;
@@ -697,7 +802,7 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     ASSERT_TRUE(shadow.set_resolution(registry, 1024)); // Refresh, without another allocation.
     EXPECT_EQ(state().allocations, allocations);
     EXPECT_EQ(shadow.shadow_map().depth_texture_array,
-              registry.texture("shadow_depth_cascades").id);
+              Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"));
     EXPECT_FALSE(state().textures.contains(scene));
     EXPECT_FALSE(state().textures.contains(scene_depth));
     EXPECT_FALSE(state().textures.contains(shadow_depth));
@@ -714,10 +819,11 @@ TEST_F(GraphicsRuntime, LiveScaleResetsHistoryOnceAfterCompleteTargetsAndRetains
     desc.internal_format = GL_RGBA16F;
     desc.format = GL_RGBA;
     desc.type = GL_FLOAT;
-    const auto original = owner.registry().create_texture("scene", desc).id;
+    const auto original =
+        Rhi::Gl::Resources::name(owner.registry(), owner.registry().create_texture("scene", desc));
     FboDesc fbo;
     fbo.attachments = {{GL_COLOR_ATTACHMENT0, "scene"}};
-    ASSERT_NE(owner.registry().create_fbo("scene_fbo", fbo).id, 0u);
+    ASSERT_TRUE(owner.registry().create_fbo("scene_fbo", fbo));
     float scale = 1.0f;
     bool history_valid = true;
     int resets = 0;

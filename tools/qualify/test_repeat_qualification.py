@@ -27,6 +27,10 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+from hang_guard import HANG_GUARD_SECONDS
+
 SCRIPT = Path(__file__).resolve().with_name("repeat_qualification.py")
 FIXTURE_DIAGNOSTIC_ENV = "LUMINUMBRA_RQ_CONTRACT_DIAGNOSTIC_DIR"
 FIXTURE_MAX_WAIT_SECONDS = 120.0
@@ -130,7 +134,7 @@ write_gtest_json(1, 0, "COMPLETED")
 sys.exit(0)
 """
 
-POSIX_LAUNCHER = "#!{python}\n"
+POSIX_LAUNCHER = "#!/usr/bin/env python3\n"
 WINDOWS_LAUNCHER = '@"{python}" -I "{child}" %*\r\n'
 
 # The wrapper cannot launch an iteration until its owner has assigned the job.
@@ -248,12 +252,12 @@ def posix_crash_capture_ready(cwd: Path) -> bool:
     )
 
 
-def pid_alive(pid: int, timeout: float = 30) -> bool:
+def pid_alive(pid: int, timeout: float = HANG_GUARD_SECONDS) -> bool:
     if os.name == "nt":
         listing = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
             check=False,
             timeout=timeout,
         ).stdout
@@ -392,7 +396,7 @@ class HarnessTestCase(unittest.TestCase):
         else:
             launcher = bin_dir / "fake_child"
             with launcher.open("w", encoding="utf-8", newline="\n") as handle:
-                handle.write(POSIX_LAUNCHER.format(python=sys.executable) + FAKE_CHILD_SOURCE)
+                handle.write(POSIX_LAUNCHER + FAKE_CHILD_SOURCE)
             launcher.chmod(0o755)
         return launcher
 
@@ -473,7 +477,7 @@ class HarnessTestCase(unittest.TestCase):
                         process.stdin.write(b"!")
                         process.stdin.close()
                     if ready_file is not None:
-                        startup_deadline = time.monotonic() + 30
+                        startup_deadline = time.monotonic() + HANG_GUARD_SECONDS
                         while not ready_file.is_file():
                             if process.poll() is not None:
                                 startup_failure = "fixture exited before readiness"
@@ -621,7 +625,7 @@ class RepeatQualificationTest(HarnessTestCase):
         self.assertEqual(first["log_path"], str(self.run_dir() / "iter-2.log"))
 
     def test_timeout_kills_the_whole_process_tree(self) -> None:
-        result = self.run_script(count=1, mode="hang@1", timeout=5)
+        result = self.run_script(count=1, mode="hang@1", timeout=5)  # short-wait: the 5 s fixture timeout expiring is the property under test
         self.assertEqual(result.returncode, 1)
 
         receipt = self.load_receipt()
@@ -634,7 +638,7 @@ class RepeatQualificationTest(HarnessTestCase):
         grandchild_file = Path(iteration["crash_dir"]) / "grandchild.pid"
         self.assertTrue(grandchild_file.is_file())
         grandchild_pid = int(grandchild_file.read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while pid_alive(grandchild_pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(pid_alive(grandchild_pid), "grandchild survived the timeout kill")
@@ -827,7 +831,7 @@ class WindowsFixtureJobTest(unittest.TestCase):
             command = [sys.executable, "-I", "-B", "-c", FIXTURE_BOOTSTRAP, str(script), str(marker)]
             for gate in (b"", b"?", b"!"):
                 with self.subTest(gate=gate):
-                    result = subprocess.run(command, input=gate, capture_output=True, timeout=5)
+                    result = subprocess.run(command, input=gate, capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(marker.exists(), gate == b"!")
 
@@ -1073,7 +1077,7 @@ class FixtureWatchdogTest(HarnessTestCase):
         child = subprocess.Popen([sys.executable, "-I", "-B", "-c", source, str(log), str(ready)],
                                  stdin=subprocess.PIPE)
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while not ready.exists():
                 self.assertIsNone(child.poll(), "handle owner exited before readiness")
                 self.assertLess(time.monotonic(), deadline, "handle owner never became ready")
@@ -1124,7 +1128,7 @@ class FixtureWatchdogTest(HarnessTestCase):
             args = [*self.base_args(), "--count", "2", "--timeout-seconds", "600",
                     "--", "--fake=hang"]
             with self.assertRaisesRegex(AssertionError, "fixture watchdog expired"):
-                self.run_raw(args, timeout=1, ready_file=self.root / "ready",
+                self.run_raw(args, timeout=1, ready_file=self.root / "ready",  # short-wait: the 1 s outer watchdog expiring is the property under test
                              extra_env={"LUMINUMBRA_FIXTURE_READY_FILE": str(self.root / "ready")},
                              diagnostic_dir=Path(destination))
             retained = list(Path(destination).glob("fixture-watchdog-*/fixture"))
@@ -1177,7 +1181,7 @@ class InterruptCleanupTest(HarnessTestCase):
                     nonlocal grandchild_pid, injected
                     if injected:
                         return original_wait(timeout=timeout)
-                    deadline = time.monotonic() + 30
+                    deadline = time.monotonic() + HANG_GUARD_SECONDS
                     while not ready.exists():
                         if process.poll() is not None:
                             self.fail("interrupt fixture exited before readiness")
@@ -1200,7 +1204,7 @@ class InterruptCleanupTest(HarnessTestCase):
             self.assertTrue(injected)
             process = owned[0][0]
             self.assertIsNotNone(process.poll(), "direct child was not reaped")
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while pid_alive(grandchild_pid, timeout=max(0.01, deadline - time.monotonic())):
                 if time.monotonic() >= deadline:
                     self.fail("fixture grandchild survived interruption cleanup")
@@ -1215,7 +1219,7 @@ class InterruptCleanupTest(HarnessTestCase):
             for process, original_wait in owned:
                 process.wait = original_wait
                 rq.terminate_process_tree(process)
-            if grandchild_pid is not None and pid_alive(grandchild_pid, timeout=5):
+            if grandchild_pid is not None and pid_alive(grandchild_pid, timeout=HANG_GUARD_SECONDS):
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/T", "/F", "/PID", str(grandchild_pid)],
                                    capture_output=True, check=False, timeout=rq.CLEANUP_TIMEOUT_SECONDS)
@@ -1501,7 +1505,7 @@ class RunDirectoryAndSnapshotTest(unittest.TestCase):
         real_stat = Path.stat
 
         def selective_stat(path, *args, **kwargs):
-            if path == denied:
+            if same_path(path, denied):
                 raise PermissionError("inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -1518,7 +1522,7 @@ class RunDirectoryAndSnapshotTest(unittest.TestCase):
         real_scandir = os.scandir
 
         def selective_scandir(path):
-            if Path(path) == denied:
+            if same_path(path, denied):
                 raise PermissionError(13, "traversal denied", str(denied))
             return real_scandir(path)
 
@@ -1555,7 +1559,7 @@ class RunDirectoryAndSnapshotTest(unittest.TestCase):
         real_stat = Path.stat
 
         def selective_stat(path, *args, **kwargs):
-            if path == denied:
+            if same_path(path, denied):
                 raise PermissionError("settle inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -1689,7 +1693,7 @@ class DumpSettleTest(unittest.TestCase):
         errors = []
         with self.windows_handles({path: (0x40000000, 0)}) as (kernel, reads):
             with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-                self.settle(probe=rq.windows_dump_writer_closed, timeout=1.5, errors=errors)
+                self.settle(probe=rq.windows_dump_writer_closed, timeout=1.5, errors=errors)  # short-wait: settle runs on a patched clock; nothing really waits
         self.assertEqual(self.now, 1.5)
         self.assertEqual(reads, [])
         self.assertEqual(errors, [])
@@ -1701,7 +1705,7 @@ class DumpSettleTest(unittest.TestCase):
         before = rq.snapshot_files(self.folder, False)
         with self.windows_handles({old: (0x80000000, 1)}) as (kernel, reads):
             with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-                self.settle(before=before, probe=rq.windows_dump_writer_closed, timeout=2.0)
+                self.settle(before=before, probe=rq.windows_dump_writer_closed, timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
         # A baseline alone supplies no new evidence, but its reader never makes
         # a probe busy or prevents its fingerprint from being checked.
         self.assertEqual(reads, [(old, 0.0), (old, 1.0)])
@@ -1822,7 +1826,7 @@ class DumpSettleTest(unittest.TestCase):
                 copy.assert_not_called()
                 # Old dumps alone cannot satisfy the requirement for a new dump.
                 with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-                    self.settle(before=before, timeout=2.0)
+                    self.settle(before=before, timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
 
                 new = self.dump("a-new.dmp", size=128)
                 with self.track_reads() as reads:
@@ -1890,7 +1894,7 @@ class DumpSettleTest(unittest.TestCase):
         # Model Windows deferring all file times until its writer closes. The
         # sampled ends and metadata deliberately remain identical throughout.
         with mock.patch.object(Path, "stat", lambda candidate, *a, **kw:
-                               original_stat if candidate == path else real_stat(candidate, *a, **kw)):
+                               original_stat if same_path(candidate, path) else real_stat(candidate, *a, **kw)):
             settled = self.settle(probe=probe, pause=rewrite)
         self.assertEqual(observed, [False, False, False, True, True])
         self.assertEqual(self.now, 4.0)
@@ -1979,7 +1983,7 @@ class DumpSettleTest(unittest.TestCase):
 
         with self.track_reads(on_read=expire_during_full_read) as reads:
             with self.assertRaisesRegex(TimeoutError, "hash deadline"):
-                self.settle(timeout=2.0)
+                self.settle(timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
         self.assertEqual(self.now, 1.0 + rq.DUMP_COPY_MIN_SECONDS)
         self.assertEqual(len([read for read in reads if read[2] == rq.COPY_CHUNK_BYTES]), 1)
 
@@ -2150,7 +2154,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def temporarily_denied(candidate, *args, **kwargs):
-            if candidate == path and self.now < rq.DUMP_EMPTY_GRACE_SECONDS + 1.0:
+            if same_path(candidate, path) and self.now < rq.DUMP_EMPTY_GRACE_SECONDS + 1.0:
                 raise PermissionError("dump inspection temporarily denied")
             return real_stat(candidate, *args, **kwargs)
 
@@ -2180,7 +2184,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def denied(candidate, *args, **kwargs):
-            if candidate == path:
+            if same_path(candidate, path):
                 raise PermissionError("dump inspection denied")
             return real_stat(candidate, *args, **kwargs)
 
@@ -2247,7 +2251,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def denied_stat(path, *args, **kwargs):
-            if path == old:
+            if same_path(path, old):
                 raise PermissionError("baseline inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -2288,7 +2292,7 @@ class DumpSettleTest(unittest.TestCase):
         real_stat = Path.stat
 
         def denied_stat(path, *args, **kwargs):
-            if path == old:
+            if same_path(path, old):
                 raise PermissionError("baseline inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -2331,18 +2335,18 @@ class DumpSettleTest(unittest.TestCase):
                     child_ran = False
 
                     def selective_stat(path, *args, **kwargs):
-                        if not child_ran and failure == "stat" and path == folder:
+                        if not child_ran and failure == "stat" and same_path(path, folder):
                             raise PermissionError("baseline inspection denied")
                         return real_stat(path, *args, **kwargs)
 
                     def selective_iterdir(path):
-                        if not child_ran and failure == "enumeration" and path == folder:
+                        if not child_ran and failure == "enumeration" and same_path(path, folder):
                             raise PermissionError("baseline enumeration denied")
                         return real_iterdir(path)
 
                     def selective_scandir(path):
                         blocked = denied if failure == "partial" else folder
-                        if not child_ran and failure != "stat" and Path(path) == blocked:
+                        if not child_ran and failure != "stat" and same_path(path, blocked):
                             raise PermissionError(13, "baseline traversal denied", str(blocked))
                         return real_scandir(path)
 
@@ -2423,7 +2427,7 @@ class DumpSettleTest(unittest.TestCase):
         with path.open("r+b") as handle:
             handle.write(b"rewritten")
         with mock.patch.object(Path, "stat", lambda candidate, *a, **kw:
-                               original_stat if candidate == path else real_stat(candidate, *a, **kw)):
+                               original_stat if same_path(candidate, path) else real_stat(candidate, *a, **kw)):
             after = rq.snapshot_files(self.folder, False)
         self.assertEqual(rq.changed_files(before, after), [str(path)])
 
@@ -2486,7 +2490,7 @@ class DumpSettleTest(unittest.TestCase):
                             os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
                             # Model deferred change times as well as a restored mtime.
                             with mock.patch.object(Path, "stat", lambda candidate, *a, **kw:
-                                                   original_stat if candidate == path else
+                                                   original_stat if same_path(candidate, path) else
                                                    real_stat(candidate, *a, **kw)):
                                 with self.track_reads() as reads:
                                     after = self.ordered_snapshot(list(reversed(first)), recursive, before)
@@ -2626,7 +2630,7 @@ class DumpSettleTest(unittest.TestCase):
         real_open = Path.open
 
         def denied(candidate, *args, **kwargs):
-            if candidate == path:
+            if same_path(candidate, path):
                 raise PermissionError("baseline read denied")
             return real_open(candidate, *args, **kwargs)
 
@@ -2763,7 +2767,7 @@ class DumpSettleTest(unittest.TestCase):
             return True
 
         with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-            self.settle(probe=probe, timeout=2.0)
+            self.settle(probe=probe, timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
 
     def test_open_writer_times_out_with_bounded_pause(self) -> None:
         self.dump("open.dmp")
@@ -2774,7 +2778,7 @@ class DumpSettleTest(unittest.TestCase):
             self.pause(seconds)
 
         with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-            self.settle(probe=lambda path: False, pause=pause, timeout=1.5)
+            self.settle(probe=lambda path: False, pause=pause, timeout=1.5)  # short-wait: settle runs on a patched clock; nothing really waits
         self.assertEqual(pauses, [1.0, 0.5])
         self.assertEqual(self.now, 1.5)
 
@@ -3062,7 +3066,7 @@ class DumpCopyTest(unittest.TestCase):
 
                 with mock.patch.object(rq, "SNAPSHOT_FILE_READ_BYTES", 8), \
                         mock.patch.object(Path, "stat", lambda candidate, *args, **kwargs:
-                                          original_stat if candidate == path else
+                                          original_stat if same_path(candidate, path) else
                                           real_stat(candidate, *args, **kwargs)), \
                         mock.patch.object(rq.os, "fstat", side_effect=lambda descriptor:
                                           original_stat if descriptor in descriptors else real_fstat(descriptor)), \
@@ -3105,7 +3109,7 @@ class DumpCopyTest(unittest.TestCase):
 
             errors = []
             with mock.patch.object(Path, "stat", lambda candidate, *args, **kwargs:
-                                   concealed if candidate == path else real_stat(candidate, *args, **kwargs)):
+                                   concealed if same_path(candidate, path) else real_stat(candidate, *args, **kwargs)):
                 self.assertEqual(self.collect(after, opener=open_source, errors=errors, deadline=1.5), [])
         self.assertEqual(self.now, 1.5)
         self.assertEqual(len(errors), 1)
@@ -3157,7 +3161,7 @@ class DumpCopyTest(unittest.TestCase):
         with mock.patch.object(rq, "SNAPSHOT_FILE_READ_BYTES", 8), \
                 mock.patch.object(rq, "COPY_CHUNK_BYTES", 8), \
                 mock.patch.object(Path, "stat", lambda candidate, *args, **kwargs:
-                                  original_stat if candidate == path else
+                                  original_stat if same_path(candidate, path) else
                                   real_stat(candidate, *args, **kwargs)), \
                 mock.patch.object(rq.os, "fstat", side_effect=lambda descriptor:
                                   original_stat if descriptor in source_descriptors else
@@ -3625,7 +3629,7 @@ class WindowsDumpLockTest(unittest.TestCase):
                     raise PermissionError(errno.EACCES, "transient initialization denial")
                 if pause:
                     test.initializing.set()
-                    if not test.finish_initialization.wait(5):
+                    if not test.finish_initialization.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("initialization hook was not released")
                 with test.guard:
                     if test.owner is not None and test.owner != fd:
@@ -3659,30 +3663,30 @@ class WindowsDumpLockTest(unittest.TestCase):
             with rq.shared_dump_directory_locks(self.folder):
                 if first:
                     first_in_body.set()
-                    if not release_first.wait(5):
+                    if not release_first.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("first lock owner was not released")
                 else:
                     second_in_body.set()
-                    if not release_second.wait(5):
+                    if not release_second.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("second lock owner was not released")
 
         with self.patches(), ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(contender, True)
             try:
-                self.assertTrue(self.initializing.wait(5), "first initializer never reached its hook")
+                self.assertTrue(self.initializing.wait(HANG_GUARD_SECONDS), "first initializer never reached its hook")
                 second = workers.submit(contender, False)
-                self.assertTrue(self.second_lock_attempted.wait(5), "second contender never tried byte zero")
+                self.assertTrue(self.second_lock_attempted.wait(HANG_GUARD_SECONDS), "second contender never tried byte zero")
                 self.assertEqual((self.folder / rq.DUMP_LOCK_NAME).read_bytes(), b"")
                 self.assertFalse(second_in_body.is_set())
                 self.finish_initialization.set()
-                self.assertTrue(first_in_body.wait(5))
+                self.assertTrue(first_in_body.wait(HANG_GUARD_SECONDS))
                 self.assertFalse(second_in_body.is_set())
             finally:
                 self.finish_initialization.set()
                 release_first.set()
                 release_second.set()
-            first.result(timeout=5)
-            second.result(timeout=5)
+            first.result(timeout=HANG_GUARD_SECONDS)
+            second.result(timeout=HANG_GUARD_SECONDS)
         self.assertTrue(second_in_body.is_set())
         self.assertEqual(self.initialization_writes, 1)
         self.assertEqual(self.verified_reads, 2)
@@ -4116,7 +4120,7 @@ class QualificationSafetyTest(HarnessTestCase):
             (folder / names[owner]).write_bytes(owner.encode("ascii"))
             if owner == "first":
                 first_in_child.set()
-                if not release_first.wait(10):
+                if not release_first.wait(HANG_GUARD_SECONDS):
                     raise RuntimeError("first synthetic child was not released")
             else:
                 second_in_child.set()
@@ -4139,14 +4143,14 @@ class QualificationSafetyTest(HarnessTestCase):
                 ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(qualify, "first")
             try:
-                self.assertTrue(first_in_child.wait(10), "first invocation never launched")
+                self.assertTrue(first_in_child.wait(HANG_GUARD_SECONDS), "first invocation never launched")
                 second = workers.submit(qualify, "second")
-                self.assertTrue(second_at_lock.wait(10), "second invocation never attempted its lock")
-                self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")
+                self.assertTrue(second_at_lock.wait(HANG_GUARD_SECONDS), "second invocation never attempted its lock")
+                self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")  # short-wait: negative check; the writers must not overlap within the window
             finally:
                 release_first.set()
-            self.assertEqual(first.result(timeout=10), 0)
-            self.assertEqual(second.result(timeout=10), 0)
+            self.assertEqual(first.result(timeout=HANG_GUARD_SECONDS), 0)
+            self.assertEqual(second.result(timeout=HANG_GUARD_SECONDS), 0)
 
         self.assertTrue(second_in_child.is_set())
         for owner, name in names.items():
@@ -4189,7 +4193,7 @@ class QualificationSafetyTest(HarnessTestCase):
         real_stat = Path.stat
 
         def selective_stat(path, *args, **kwargs):
-            if path == denied:
+            if same_path(path, denied):
                 raise PermissionError("inspection denied")
             return real_stat(path, *args, **kwargs)
 
@@ -4218,7 +4222,7 @@ class QualificationSafetyTest(HarnessTestCase):
         real_mkdir = Path.mkdir
 
         def selective_mkdir(path, *args, **kwargs):
-            if path == folder:
+            if same_path(path, folder):
                 raise PermissionError("dump mkdir denied")
             return real_mkdir(path, *args, **kwargs)
 

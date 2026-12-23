@@ -7,6 +7,15 @@ on:
         description: 'Runner labels as a JSON array'
         required: true
         type: string
+      python_runner:
+        description: 'Optional runner labels JSON array for standalone Python contracts'
+        required: false
+        type: string
+        default: ''
+      determinism_capture:
+        description: 'Produce Release server evidence for the release records workflow'
+        type: boolean
+        default: false
       qualification_capture:
         type: boolean
         default: false
@@ -57,8 +66,8 @@ jobs:
         shell: bash
         # Reused workspaces can retain CRLF from before the -text attribute.
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Resolve exact tested revision
         id: source
         shell: pwsh
@@ -92,7 +101,9 @@ jobs:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 4G
+      # About nine full builds. At 4G the directory held under two, so each
+      # build evicted entries it still needed (up to 211 cleanups per build).
+      CCACHE_MAXSIZE: 20G
       # Only the main configure opts in via command-line launchers. Captures
       # and packaging must not inherit a launcher from the environment.
       CMAKE_C_COMPILER_LAUNCHER: ""
@@ -109,8 +120,8 @@ jobs:
         shell: bash
         # Reused workspaces can retain CRLF from before the -text attribute.
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -157,10 +168,10 @@ jobs:
           echo "route=$route" >> "$GITHUB_OUTPUT"
       - name: Install standalone Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        env:
-          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
-        run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow jsonschema
+        uses: ./tools/ci/packages
+        with:
+          list: pip/contracts.txt
+          python: ${{ steps.python.outputs.python-path }}
       - name: Run registered local-check deadlines
         id: local-contracts
         shell: bash
@@ -195,17 +206,12 @@ jobs:
           $jqRoot = Join-Path $env:RUNNER_TEMP 'jq-bin'
           New-Item -ItemType Directory -Force -Path $jqRoot | Out-Null
           $pending = Join-Path $jqRoot 'jq.pending'
-          $checksums = Join-Path $jqRoot 'sha256sum.txt'
           Invoke-WebRequest -Uri "$release/$asset" -OutFile $pending
-          Invoke-WebRequest -Uri "$release/sha256sum.txt" -OutFile $checksums
-          # Match exactly one entry from this pinned release's published manifest.
-          $entries = @(Get-Content -Encoding utf8 $checksums | Where-Object { $_ -match '^[0-9a-f]{64}  jq-windows-amd64\.exe$' })
-          if ($entries.Count -ne 1) { throw 'jq checksum manifest has no unique Windows asset' }
-          $expected = $entries[0].Substring(0, 64)
+          $expected = '23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334'
           $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
-          & (Join-Path $jqRoot 'jq.exe') --version
+          & "$jqRoot\jq.exe" --version
           $jqRoot >> $env:GITHUB_PATH
       # Standalone Python contracts run in the required companion job.
       - name: Verify manual qualification identity and dependencies
@@ -217,10 +223,10 @@ jobs:
           & "$env:CI_PYTHON_EXECUTABLE" tools/ci/qualification_capture.py preflight --lane windows-msvc --expected-sha "$env:QUALIFICATION_EXPECTED_SHA"
       - name: Install Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
-        env:
-          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
-        run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
       - name: Disable compiler cache for qualification captures
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         shell: pwsh
@@ -298,6 +304,12 @@ jobs:
           # precompiled-header failure; the report step reads it back.
           "CCACHE_LOGFILE=$(Join-Path $env:RUNNER_TEMP 'ccache.log')" >> $env:GITHUB_ENV
           ccache -z
+      - name: Stage pinned CMake dependencies
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Configure, build, and test
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: native
@@ -325,11 +337,16 @@ jobs:
           }
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
             -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers
           cmake --build --preset release --parallel 4
+          # Print hits, size and evictions now: a job cancelled in its tests
+          # still shows what its compile cost. Statistics never fail the job.
+          if ($compilerLaunchers.Count -ne 0) {
+            try { ccache -s -v } catch { Write-Host "ccache statistics unavailable: $_" }
+          }
           # Require the file-only production writer/oracle integration even
           # when optional PowerShell discovery would omit it from the suite.
           ctest --preset release --no-tests=error `
@@ -383,13 +400,27 @@ jobs:
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -I -B tools/ci/ctest_headroom.py --profile msvc --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log
+          & "$env:CI_PYTHON_EXECUTABLE" -I -B tools/ci/ctest_headroom.py --profile msvc --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log --timings-json build/release/ctest-timings.json
+      - name: Upload CTest timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-msvc-ctest-timings-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: build/release/ctest-timings.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
         continue-on-error: true
         shell: pwsh
+        run: ccache -s -v
+      # Its own single-command step, so the workflow-trust checker can prove the
+      # executable is setup-python's interpreter.
+      - name: Summarize compiler cache statistics
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
+        continue-on-error: true
+        shell: pwsh
         run: |
-          ccache -s -v
           & "${{ steps.python.outputs.python-path }}" -I -B tools/ci/ccache_report.py report --label "Windows / MSVC shard ${{ matrix.shard }}"
       - name: Clean compiler cache on disk
         if: ${{ matrix.shard == 1 && always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
@@ -411,8 +442,13 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/qualification-capture.json
+            build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
+      - name: Validate retained render crash bundles
+        if: ${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/perf/render_crash_bundle.py --artifacts build/release/test-artifacts'
       - name: Upload test evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always()) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -437,6 +473,8 @@ jobs:
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          # GLAD reads its packaged gl.xml with the locale encoding; force UTF-8.
+          PYTHONUTF8: "1"
         run: |
           $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
           $ErrorActionPreference = 'Stop'
@@ -450,15 +488,31 @@ jobs:
           python -I -B tools/ci/windows_runner_preflight.py --lane native
           python -I -B tools/ci/rmlui_source.py init --root build/package-off
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake -S . -B build/package-off -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"
+          cmake -S . -B build/package-off -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake
           if (Test-Path build/package-off/CPackConfig.cmake) { throw 'binary packaging enabled while disabled' }
           python -I -B tools/assets/acquire.py
           if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package-windows
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake -S . -B build/package-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+          cmake -S . -B build/package-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
             -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
           cmake --build build/package-windows --target package --parallel 4
+
+      - name: Capture windows-msvc determinism
+        if: ${{ inputs.determinism_capture && matrix.shard == 1 }}
+        shell: pwsh
+        run: |
+          & "${{ steps.python.outputs.python-path }}" -I -B tools/release/cross_platform_determinism.py capture `
+            --toolchain windows-msvc --server build/release/bin/luminumbra_server_app.exe `
+            --output build/release/windows-msvc.json
+      - name: Upload windows-msvc determinism
+        if: ${{ inputs.determinism_capture && matrix.shard == 1 }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-windows-msvc
+          path: build/release/windows-msvc.json
+          if-no-files-found: error
+          overwrite: true
 
       - name: Upload shard JUnit
         if: always() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
@@ -476,7 +530,7 @@ jobs:
     name: ${{ inputs.qualification_capture && 'Windows / MSVC Python contracts qualification' || 'Windows / MSVC Python contracts' }}
     needs: changes
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: ${{ fromJSON(inputs.python_runner != '' && inputs.python_runner || inputs.runner) }}
     timeout-minutes: 90
     steps:
       - name: Check out repository
@@ -488,8 +542,8 @@ jobs:
         shell: bash
         # Reused workspaces can retain CRLF from before the -text attribute.
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -515,10 +569,10 @@ jobs:
         shell: pwsh
         run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/ci/windows_runner_preflight.py --lane host-msvc'
       - name: Install standalone Python test dependencies
-        env:
-          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
-        run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow jsonschema
+        uses: ./tools/ci/packages
+        with:
+          list: pip/contracts.txt
+          python: ${{ steps.python.outputs.python-path }}
       - name: Stage jq
         shell: pwsh
         run: |
@@ -530,17 +584,12 @@ jobs:
           $jqRoot = Join-Path $env:RUNNER_TEMP 'jq-bin'
           New-Item -ItemType Directory -Force -Path $jqRoot | Out-Null
           $pending = Join-Path $jqRoot 'jq.pending'
-          $checksums = Join-Path $jqRoot 'sha256sum.txt'
           Invoke-WebRequest -Uri "$release/$asset" -OutFile $pending
-          Invoke-WebRequest -Uri "$release/sha256sum.txt" -OutFile $checksums
-          # Match exactly one entry from this pinned release's published manifest.
-          $entries = @(Get-Content -Encoding utf8 $checksums | Where-Object { $_ -match '^[0-9a-f]{64}  jq-windows-amd64\.exe$' })
-          if ($entries.Count -ne 1) { throw 'jq checksum manifest has no unique Windows asset' }
-          $expected = $entries[0].Substring(0, 64)
+          $expected = '23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334'
           $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
-          & (Join-Path $jqRoot 'jq.exe') --version
+          & "$jqRoot\jq.exe" --version
           $jqRoot >> $env:GITHUB_PATH
       - name: Run standalone Python contracts (including CTest-registered suites)
         id: python-contracts
@@ -581,7 +630,7 @@ jobs:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 1200M
+      CCACHE_MAXSIZE: 4G
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -592,8 +641,8 @@ jobs:
         shell: bash
         # Reused workspaces can retain CRLF from before the -text attribute.
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -627,21 +676,18 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: python tools/ci/qualification_capture.py preflight --lane windows-ucrt64 --expected-sha "$env:QUALIFICATION_EXPECTED_SHA"
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        id: msys
         with:
           cache: false
           msystem: UCRT64
-          update: true
-          install: >-
-            git
-            jq
-            mingw-w64-ucrt-x86_64-ccache
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-python-numpy
-            mingw-w64-ucrt-x86_64-python-pillow
+          update: false
+      - name: Install MSYS2 packages
+        uses: ./tools/ci/packages
+        with:
+          list: pacman/ucrt64.txt
+          msys-root: ${{ steps.msys.outputs.msys2-location }}
+          python: ${{ steps.python.outputs.python-path }}
       - name: Verify MSYS2 compiler tools
         shell: msys2 {0}
         run: python -I -B tools/ci/windows_runner_preflight.py --lane ucrt64
@@ -685,6 +731,11 @@ jobs:
               throw "Mesa3D archive is missing x64/$dll"
             }
           }
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Prepare fresh RmlUi build root
         shell: msys2 {0}
         env:
@@ -698,7 +749,7 @@ jobs:
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: >-
-          cmake --preset release -DCMAKE_C_COMPILER_LAUNCHER=ccache "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"
+          cmake --preset release -DCMAKE_C_COMPILER_LAUNCHER=ccache "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_C_FLAGS=-g1 -DCMAKE_CXX_FLAGS=-g1
           -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
@@ -780,7 +831,15 @@ jobs:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: |
           CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"
-          "$CI_PYTHON_BASH" -I -B tools/ci/ctest_headroom.py --profile ucrt64 --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log
+          "$CI_PYTHON_BASH" -I -B tools/ci/ctest_headroom.py --profile ucrt64 --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log --timings-json build/release/ctest-timings.json
+      - name: Upload CTest timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ucrt64-ctest-timings-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: build/release/ctest-timings.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Bind manual qualification evidence
         if: always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)
         shell: msys2 {0}
@@ -795,8 +854,13 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/qualification-capture.json
+            build/release/qualification-git-status.trace
           if-no-files-found: error
           retention-days: 30
+      - name: Validate retained render crash bundles
+        if: ${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/perf/render_crash_bundle.py --artifacts build/release/test-artifacts'
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -844,6 +908,25 @@ jobs:
         shell: msys2 {0}
         run: python tools/ci/slowest_tests.py build/release/ctest.junit.xml --summary-file "$GITHUB_STEP_SUMMARY"
 
+      - name: Capture windows-ucrt64 determinism
+        if: ${{ inputs.determinism_capture && matrix.shard == 1 }}
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        shell: msys2 {0}
+        run: |
+          CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"
+          "$CI_PYTHON_BASH" -I -B tools/release/cross_platform_determinism.py capture \
+            --toolchain windows-ucrt64 --server build/release/bin/luminumbra_server_app.exe \
+            --output build/release/windows-ucrt64.json
+      - name: Upload windows-ucrt64 determinism
+        if: ${{ inputs.determinism_capture && matrix.shard == 1 }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-windows-ucrt64
+          path: build/release/windows-ucrt64.json
+          if-no-files-found: error
+          overwrite: true
+
       - name: Upload shard JUnit
         if: always() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -890,8 +973,8 @@ jobs:
         shell: bash
         # Reused workspaces can retain CRLF from before the -text attribute.
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -962,7 +1045,7 @@ jobs:
         run: |
           full=()
           if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
-          python3 tools/ci/ctest_shards.py collect --directory build/msvc-shards \
+          python3 tools/ci/ctest_shards.py collect --profile msvc --directory build/msvc-shards \
             --prefix msvc-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
           python3 tools/ci/ctest_shards.py merge --profile msvc --directory build/msvc-shards \
             --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
@@ -1018,8 +1101,8 @@ jobs:
         shell: bash
         # Reused workspaces can retain CRLF from before the -text attribute.
         run: |
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
-          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1076,7 +1159,7 @@ jobs:
         run: |
           full=()
           if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
-          python3 tools/ci/ctest_shards.py collect --directory build/ucrt64-shards \
+          python3 tools/ci/ctest_shards.py collect --profile ucrt64 --directory build/ucrt64-shards \
             --prefix ucrt64-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
           python3 tools/ci/ctest_shards.py merge --profile ucrt64 --directory build/ucrt64-shards \
             --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"

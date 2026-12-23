@@ -51,7 +51,7 @@
           "tools/ci/jolt_startup.py": "1d528911f75e4731e31a0219785798c46be9abc30f4303cdad7d782c6368b628",
           "tools/ci/path_safety.py": "49e30553bee8495838e69adf41802f3a881df60a38987a776ce7c47f30696146",
           "cmake/jolt_startup.cmake": "3e5f5a062709b857d19e9ca633d10a3cd965838db5497b09af51e7dcf9ccfd98",
-          "vendor/CMakeLists.txt": "8223399a9f2a5210ccd4d56b06c9756c16570993083e55e850271e66e67f12ca"
+          "vendor/CMakeLists.txt": "7774e47c0caeaff980c9d1ddff44c8721359442afcd170ec43b98cda6d53f71a"
         }
       }
     },
@@ -121,6 +121,27 @@
     "lz4_upstream": {
       "repository": "https://github.com/lz4/lz4.git",
       "revision": "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
+      "commit": null,
+      "sha256": null,
+      "submodules": null
+    },
+    "diligentcore": {
+      "repository": "https://github.com/DiligentGraphics/DiligentCore.git",
+      "revision": "b036337d68be2353c9950a85929acf796b9a6d50",
+      "commit": null,
+      "sha256": null,
+      "submodules": null
+    },
+    "tracy": {
+      "repository": "https://github.com/wolfpld/tracy.git",
+      "revision": "05cceee0df3b8d7c6fa87e9638af311dbabc63cb",
+      "commit": null,
+      "sha256": null,
+      "submodules": null
+    },
+    "gamenetworkingsockets": {
+      "repository": "https://github.com/ValveSoftware/GameNetworkingSockets.git",
+      "revision": "2cb93a06350bb065db53abdb0d87cf297e0bfd34",
       "commit": null,
       "sha256": null,
       "submodules": null

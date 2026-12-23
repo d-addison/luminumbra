@@ -4,8 +4,13 @@
 two CTest shards per toolchain and their inventory aggregates on the user's
 Windows machine. Its one daily cron is 10:17 UTC (05:17 US Eastern standard time,
 06:17 daylight time). GitHub schedules load the workflow file from the default branch, where this
-workflow must also be present. Each scheduled run resolves `devel` once and tests
-that immutable SHA in every job, regardless of the repository default branch.
+workflow must also be present. Each scheduled self-hosted build resolves `devel`
+once and tests that immutable SHA throughout its jobs. An independent hosted
+`windows-2025` MSVC lane also resolves `devel`, configures and compiles the full
+Release build, including test targets, without running CTest. Its job summary
+records the MSVC tools version, compiler file version and tested commit. Manual
+and labeled pull request runs use the same candidate selection as the self-hosted
+lanes; all actions remain pinned to full commit SHAs.
 Normal CI retains its cheap hosted Windows runner, asset and Python checks.
 
 The repository runner needs labels `[self-hosted, windows, x64, lum-windows]`.
@@ -20,8 +25,12 @@ Mesa3D llvmpipe **26.1.7**, and installs/updates the original MSYS2 UCRT64 packa
 remain rolling, as before. Network access for actions, packages and dependencies
 is needed on the runner. `tools/ci/windows_runner_preflight.py` verifies tools
 and names missing prerequisites before configuration; it never builds anything.
-Checkouts clean the persistent worktree. Separate 1200M ccache directories live
-under the service account's LocalAppData, outside the worktree and job temp.
+Checkouts clean the persistent worktree. Separate ccache directories live under
+the service account's LocalAppData, outside the worktree and job temp: 20G for
+MSVC (one full `/Z7` build is estimated at 2-2.5 GB) and 4G for UCRT64. Native
+smoke shares the MSVC directory, so both workflows must use the same cap. MSVC
+jobs print hits, size and cleanups right after compiling; a rising cleanup count
+means the cap is too small again.
 The aggregate jobs expose the selected CPython interpreter to Bash as `python3`;
 MSVC standalone contracts enter the same x64 developer environment as the build.
 Existing 90/85-minute build and five-minute aggregate limits remain unchanged.
@@ -38,8 +47,11 @@ are stored in this repository.
 
 Trigger on demand with `gh workflow run windows-daily.yml` (optionally `--ref`
 with a branch or tag). For a same-repository pull request, add the `windows-proof`
-label. Labeled, synchronize, reopened and ready-for-review events run only while that
-label is present, so marking a labeled draft ready starts its proof run. Fork PRs
+label. Synchronize, reopened and ready-for-review events run only while that
+label is present, and a labeled event runs only when the added label is
+`windows-proof`, so marking a labeled draft ready starts its proof run. Every other
+pull-request event (no proof label, a fork, or another label being added) is a
+no-op run in a unique concurrency group, so it never cancels a running proof. Fork PRs
 cannot reach any self-hosted job through this workflow, and a fork could edit its
 own copy of the workflow, so the repository's server-side setting **Settings >
 Actions > General > Fork pull request workflows > Require approval for all external
@@ -55,5 +67,12 @@ jobs. A later passing run comments and closes it. The report uses only the
 workflow token through `gh`, and only for runs of `devel` or `main`: a manual
 dispatch from any other branch builds and reports in its own run but never writes
 the issue. PR proof runs do not update the issue. Red Windows
-proof gates the **v0.3.1 tag**, not landings, and never freezes `devel`. This change
-uses the user's runner and adds no paid or larger GitHub runner.
+proof does not freeze `devel` landings. Release-cut promotion requires successful
+self-hosted MSVC and UCRT64 builds of the candidate or a devel ancestor within
+three days, tolerating two missed daily runs. It also requires a successful hosted
+compile at the exact candidate commit. Main release cuts require that exact hosted
+proof too; dispatch the daily workflow at the main candidate when collecting its
+release qualification. Evidence uses the actual tested SHA in artifact names,
+current run attempts and green jobs on the expected runners. Missing, failed,
+stale, partial or unreadable evidence refuses promotion or cutting. Only the
+existing self-hosted lanes run native tests; the hosted lane only compiles.

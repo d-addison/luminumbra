@@ -1,5 +1,6 @@
 #include "EnergyFieldState.h"
 
+#include "../core/FieldService.h"
 #include "../world/ActiveRegionLedger.h"
 #include "../world/WorldClock.h"
 
@@ -48,9 +49,11 @@ SaturatingAdd16(std::uint16_t v, std::uint32_t add, std::uint32_t& clipped) noex
 // One pinned decay step: v' = (v * (2^shift - d)) >> shift. Floor division
 // guarantees strict decrease of >= 1 once v < 2^shift / d, so the value
 // reaches EXACTLY 0 ( -2).
+constexpr core::FieldKernel kKernel{
+    kEnergyDecayShift, kEnergyDecayD, kEnergyDiffuseShift, kEnergyDiffuseIterations};
+static_assert(kKernel.valid());
 constexpr std::uint16_t DecayOnce(std::uint16_t v) noexcept {
-    constexpr std::uint32_t kMul = (1u << kEnergyDecayShift) - kEnergyDecayD;
-    return static_cast<std::uint16_t>((static_cast<std::uint32_t>(v) * kMul) >> kEnergyDecayShift);
+    return kKernel.decay(v);
 }
 
 } // namespace
@@ -225,8 +228,9 @@ void EnergyFieldState::DecayAndDiffuseWindow() {
     const int px0 = FloorDiv(m_window_ox, kEnergyPageCells);
     const int pz0 = FloorDiv(m_window_oz, kEnergyPageCells);
 
-    std::vector<std::uint16_t> win(static_cast<std::size_t>(n) * n, 0);
-    std::vector<std::uint32_t> next(static_cast<std::size_t>(n) * n, 0);
+    // Reuse a single dense channel across the sparse page projections.
+    core::FieldChannel channel(n, n, kKernel);
+    const auto win = channel.cells();
 
     for (int ch = 0; ch < m_channels; ++ch) {
         // Load the dense window for this channel (missing page == zeros).
@@ -254,53 +258,7 @@ void EnergyFieldState::DecayAndDiffuseWindow() {
             }
         }
         if (any) {
-            // Decay (one cadence step), then the pinned diffusion sweeps.
-            // SEALED window edge: an out-of-window neighbour contributes and
-            // receives nothing; the truncating outflow keeps the residue in
-            // the source, so the window total is conserved exactly (proving
-            // signal d: WindowEdgeConservation).
-            for (std::uint16_t& v : win)
-                v = DecayOnce(v);
-
-            for (int sweep = 0; sweep < kEnergyDiffuseIterations; ++sweep) {
-                std::fill(next.begin(), next.end(), 0u);
-                for (int z = 0; z < n; ++z) {
-                    for (int x = 0; x < n; ++x) {
-                        const std::size_t i =
-                            static_cast<std::size_t>(z) * n + static_cast<std::size_t>(x);
-                        const std::uint32_t v = win[i];
-                        if (v == 0)
-                            continue;
-                        const std::uint32_t out = v >> kEnergyDiffuseShift;
-                        std::uint32_t sent = 0;
-                        if (out > 0) {
-                            if (x > 0) {
-                                next[i - 1] += out;
-                                sent += out;
-                            }
-                            if (x + 1 < n) {
-                                next[i + 1] += out;
-                                sent += out;
-                            }
-                            if (z > 0) {
-                                next[i - static_cast<std::size_t>(n)] += out;
-                                sent += out;
-                            }
-                            if (z + 1 < n) {
-                                next[i + static_cast<std::size_t>(n)] += out;
-                                sent += out;
-                            }
-                        }
-                        next[i] += v - sent; // residue stays in the source
-                    }
-                }
-                // Post-sweep values provably fit uint16 (header proof:
-                // keep >= 12/16 v, inflow <= 4 * (65535 >> 4)), so this
-                // narrowing is exact — never a hidden saturation.
-                for (std::size_t i = 0; i < win.size(); ++i) {
-                    win[i] = static_cast<std::uint16_t>(next[i]);
-                }
-            }
+            channel.step();
 
             // Write back, creating pages only where nonzero values need
             // storage (diffusion spreading into a page-less area).
@@ -719,9 +677,15 @@ std::pair<int, int> RegionalCellRange(std::int32_t region) noexcept {
             static_cast<int>(-RegionalFloorDiv(-(start + 512), 24))};
 }
 template<typename Integer>
-bool ParseRegionalInteger(const std::string& token, Integer& value) {
+bool ParseRegionalInteger(std::string_view token, Integer& value) {
     const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
     return result.ec == std::errc{} && result.ptr == token.data() + token.size();
+}
+template<typename Integer>
+void AppendRegionalInteger(std::string& out, Integer value) {
+    std::array<char, 32> buffer{};
+    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    out.append(buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data()));
 }
 } // namespace
 
@@ -731,10 +695,15 @@ EnergyFieldState::RegionKey EnergyFieldState::OwnerOfCell(int cx, int cz) noexce
             static_cast<std::int32_t>(RegionalFloorDiv(std::int64_t{cz} * 24 + 12, 512))};
 }
 
+bool EnergyFieldState::ValidRegionalTarget(int cx, int cz, int channel, int channels) noexcept {
+    return channels >= 1 && channels <= 64 && channel >= 0 && channel < channels &&
+           ValidEnergyOwner(OwnerOfCell(cx, cz));
+}
+
 bool EnergyFieldState::QueueRegionalDeposit(
     std::uint64_t emitter_id, int cx, int cz, int channel, std::uint32_t amount_raw) {
-    if (m_channels < 1 || m_channels > 64 || channel < 0 || channel >= m_channels ||
-        !ValidEnergyOwner(OwnerOfCell(cx, cz)) || m_pending.size() >= kMaxRegionalDeposits)
+    if (!ValidRegionalTarget(cx, cz, channel, m_channels) ||
+        m_pending.size() >= kMaxRegionalDeposits)
         return false;
     if (amount_raw != 0) {
         if (m_regional_validation)
@@ -976,52 +945,79 @@ std::string EnergyFieldState::RegionBytes(const RegionKey& owner) const {
 }
 
 std::string EnergyFieldState::CanonicalRegionalBytes() const {
-    std::ostringstream bytes;
-    bytes.imbue(std::locale::classic());
+    std::string bytes;
     bool any = false;
     for (const auto& [key, page] : m_pages) {
         if (page.all_zero())
             continue;
         if (!any) {
-            bytes << "aether_state:v1:" << m_channels << ':';
+            bytes += "aether_state:v1:";
+            AppendRegionalInteger(bytes, m_channels);
+            bytes.push_back(':');
             any = true;
         }
         int px = 0, pz = 0;
         UnpackCellKey(key, px, pz);
-        bytes << 'P' << px << ',' << pz << ",0:";
+        bytes.push_back('P');
+        AppendRegionalInteger(bytes, px);
+        bytes.push_back(',');
+        AppendRegionalInteger(bytes, pz);
+        bytes += ",0:";
         for (std::size_t i = 0; i < page.values.size(); ++i)
-            if (page.values[i] != 0)
-                bytes << i << '=' << page.values[i] << ';';
+            if (page.values[i] != 0) {
+                AppendRegionalInteger(bytes, i);
+                bytes.push_back('=');
+                AppendRegionalInteger(bytes, page.values[i]);
+                bytes.push_back(';');
+            }
     }
     // A nondefault channel count changes future deposits and is saved as EFS2, so
     // an empty layer must not hash like an absent one.
-    if (!any && m_channels != 2)
-        bytes << "aether_state:v1:" << m_channels << ':';
-    return bytes.str();
+    if (!any && m_channels != 2) {
+        bytes += "aether_state:v1:";
+        AppendRegionalInteger(bytes, m_channels);
+        bytes.push_back(':');
+    }
+    return bytes;
 }
 
 std::string EnergyFieldState::SerializeRegionalRecord() const {
     if (!RegionalRecordFits())
         throw std::length_error("Regional energy record exceeds its capacity.");
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
+    std::size_t expected_bytes = 0;
     bool any = false;
     for (const auto& [key, page] : m_pages) {
         if (page.all_zero())
             continue;
-        if (!any) {
-            out << "EFS1 " << m_channels << " 0\n";
-            any = true;
-        }
+        any = true;
+        expected_bytes += page.regional_facts(key, m_channels).record_bytes;
+    }
+    if (!any)
+        return {};
+    std::string out;
+    out.reserve(expected_bytes + 16);
+    out += "EFS1 ";
+    AppendRegionalInteger(out, m_channels);
+    out += " 0\n";
+    for (const auto& [key, page] : m_pages) {
+        if (page.all_zero())
+            continue;
         int px = 0, pz = 0;
         UnpackCellKey(key, px, pz);
-        out << "P " << px << ' ' << pz;
+        out += "P ";
+        AppendRegionalInteger(out, px);
+        out.push_back(' ');
+        AppendRegionalInteger(out, pz);
         for (std::size_t i = 0; i < page.values.size(); ++i)
-            if (page.values[i] != 0)
-                out << ' ' << i << ':' << page.values[i];
-        out << '\n';
+            if (page.values[i] != 0) {
+                out.push_back(' ');
+                AppendRegionalInteger(out, i);
+                out.push_back(':');
+                AppendRegionalInteger(out, page.values[i]);
+            }
+        out.push_back('\n');
     }
-    return out.str();
+    return out;
 }
 
 bool EnergyFieldState::RegionalRecordFits(const EnergyFieldState* replacements) const {
@@ -1082,17 +1078,45 @@ bool EnergyFieldState::RegionalRecordFits(const EnergyFieldState* replacements) 
 bool EnergyFieldState::DeserializeRegionalRecord(const std::string& record) {
     if (record.empty() || record.size() > kMaxRegionalRecordBytes)
         return false;
-    std::istringstream in(record);
-    in.imbue(std::locale::classic());
-    std::string line;
-    if (!std::getline(in, line))
+    const auto next_token = [](std::string_view& line, std::string_view& token) -> bool {
+        while (!line.empty() &&
+               (line.front() == ' ' || line.front() == '\t' || line.front() == '\r' ||
+                line.front() == '\v' || line.front() == '\f')) {
+            line.remove_prefix(1);
+        }
+        if (line.empty())
+            return false;
+        std::size_t end = 0;
+        while (end < line.size() && line[end] != ' ' && line[end] != '\t' && line[end] != '\r' &&
+               line[end] != '\v' && line[end] != '\f') {
+            ++end;
+        }
+        token = line.substr(0, end);
+        line.remove_prefix(end);
+        return true;
+    };
+    std::string_view remaining(record);
+    const auto next_line = [&](std::string_view& line) -> bool {
+        if (remaining.empty())
+            return false;
+        const auto newline = remaining.find('\n');
+        if (newline == std::string_view::npos) {
+            line = remaining;
+            remaining = {};
+        } else {
+            line = remaining.substr(0, newline);
+            remaining.remove_prefix(newline + 1);
+        }
+        return true;
+    };
+    std::string_view header;
+    if (!next_line(header))
         return false;
-    std::istringstream header(line);
-    header.imbue(std::locale::classic());
-    std::string magic, count_token, phase_token, extra;
+    std::string_view magic, count_token, phase_token, extra;
     int channels = 0;
     std::uint64_t phase = 0;
-    if (!(header >> magic >> count_token >> phase_token) || (header >> extra) ||
+    if (!next_token(header, magic) || !next_token(header, count_token) ||
+        !next_token(header, phase_token) || next_token(header, extra) ||
         (magic != "EFS1" && magic != "EFS2") || !ParseRegionalInteger(count_token, channels) ||
         channels < 1 || channels > 64 || !ParseRegionalInteger(phase_token, phase) || phase != 0)
         return false;
@@ -1106,15 +1130,14 @@ bool EnergyFieldState::DeserializeRegionalRecord(const std::string& record) {
         std::size_t{kEnergyPageCells} * kEnergyPageCells * static_cast<std::size_t>(channels);
     const auto max_pages = kMaxRegionalValueBytes / (values_per_page * sizeof(std::uint16_t));
     std::optional<std::int64_t> previous;
-    while (std::getline(in, line)) {
+    std::string_view row;
+    while (next_line(row)) {
         if (empty_channels || staged.m_pages.size() == max_pages)
             return false;
-        std::istringstream row(line);
-        row.imbue(std::locale::classic());
-        std::string tag, x_token, z_token;
+        std::string_view tag, x_token, z_token;
         int px = 0, pz = 0;
-        if (!(row >> tag >> x_token >> z_token) || tag != "P" ||
-            !ParseRegionalInteger(x_token, px) || !ParseRegionalInteger(z_token, pz))
+        if (!next_token(row, tag) || !next_token(row, x_token) || !next_token(row, z_token) ||
+            tag != "P" || !ParseRegionalInteger(x_token, px) || !ParseRegionalInteger(z_token, pz))
             return false;
         // All physical pages containing legal cell centres lie in this bound.
         // Check before page-to-cell multiplication/allocation.
@@ -1126,12 +1149,12 @@ bool EnergyFieldState::DeserializeRegionalRecord(const std::string& record) {
         Page page;
         page.values.assign(values_per_page, 0);
         std::optional<std::size_t> prior_cell;
-        std::string token;
-        while (row >> token) {
+        std::string_view token;
+        while (next_token(row, token)) {
             const auto colon = token.find(':');
             std::size_t index = 0;
             unsigned value = 0;
-            if (colon == std::string::npos ||
+            if (colon == std::string_view::npos ||
                 !ParseRegionalInteger(token.substr(0, colon), index) ||
                 !ParseRegionalInteger(token.substr(colon + 1), value) || index >= values_per_page ||
                 value == 0 || value > 65535 || (prior_cell && index <= *prior_cell))

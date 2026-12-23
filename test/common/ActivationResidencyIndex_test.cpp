@@ -678,12 +678,15 @@ TEST(ActivationResidencyIndex, CollisionBodyIdsDoNotDependOnResidentInsertionOrd
             ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
         }
         std::vector<std::pair<ChunkID, JPH::BodyID>> actual;
+        const auto census_visits = world.activation_index_counters().lifecycle_chunk_visits;
         world.update(registry, std::vector<Vec3>{}, &physics, false);
         ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
         ASSERT_EQ(actual.size(), 16u);
+        EXPECT_EQ(world.activation_index_counters().lifecycle_chunk_visits, census_visits);
         world.update(registry, std::vector<Vec3>{}, &physics, false);
         ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
         ASSERT_EQ(actual.size(), 18u);
+        EXPECT_EQ(world.activation_index_counters().lifecycle_chunk_visits, census_visits);
         if (reverse)
             EXPECT_EQ(actual, expected);
         else
@@ -713,6 +716,38 @@ TEST(ActivationResidencyIndex, CollisionBodyIdsDoNotDependOnResidentInsertionOrd
         else
             expected_reused = actual;
     }
+}
+
+TEST(ActivationResidencyIndex, CollisionRefreshPreservesPendingLifecycleCensus) {
+    Index index;
+    auto chunk = std::make_shared<Chunk>(IVec3(0));
+    chunk->set_state(ChunkState::Ready);
+    chunk->current_lod.store(0);
+    chunk->mesh_vertices.resize(1);
+    chunk->mesh_indices.resize(1);
+    index.insert(chunk);
+    const auto visits = index.counters().lifecycle_chunk_visits;
+    for (const bool installed : {true, false, false}) {
+        chunk->has_collision.store(installed);
+        index.observe_collision(*chunk);
+        EXPECT_EQ(index.collision_candidates().contains(chunk->get_id()), !installed);
+        EXPECT_EQ(index.counters().lifecycle_chunk_visits, visits);
+    }
+    // A collision refresh must leave an already queued state change for the census.
+    chunk->set_state(ChunkState::Idle);
+    index.observe_collision(*chunk);
+    EXPECT_TRUE(index.collision_candidates().empty());
+    EXPECT_EQ(index.counters().lifecycle_chunk_visits, visits);
+    EXPECT_EQ(index.lifecycle_counts().idle_chunks, 1u);
+    EXPECT_EQ(index.counters().lifecycle_chunk_visits, visits + 1u);
+    auto replacement = std::make_shared<Chunk>(chunk->get_coords());
+    index.insert(replacement);
+    chunk->set_state(ChunkState::Ready);
+    index.observe_collision(*chunk); // A stale producer cannot enqueue the replacement.
+    EXPECT_TRUE(index.collision_candidates().empty());
+    index.clear();
+    index.observe_collision(*chunk); // An absent resident cannot enqueue work either.
+    EXPECT_TRUE(index.collision_candidates().empty());
 }
 
 TEST(ActivationResidencyIndex, EveryContentVersionInvalidatesItsSpan) {
@@ -1170,6 +1205,38 @@ TEST(ActivationResidencyIndex, GeneratedCliffHeightmapsPreserveFullScanActivatio
             EXPECT_EQ(actual[index], expected[index].coords);
         world.wait_for_streaming_jobs();
     }
+}
+
+TEST(ActivationResidencyIndex, StackedAnchorsScanOneSurfaceDiscAndKeepCavePriority) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.base_amplitude = 0.0f;
+    params.height_offset = 5.0f;
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, params, 12345);
+    world.debug_set_streaming_radius_cap(2);
+    entt::registry registry;
+    const std::vector<Vec3> anchors{{0.25f, 7, -1}, {1, 9, -2}, {2, -80, -3}, {3, 11, -4}};
+    const auto expected = FullScan(world, anchors, 2);
+    for (int frame = 0; frame < 4; ++frame) {
+        world.begin_tick(0);
+        world.update(registry, anchors, nullptr, false);
+        world.quiesce_streaming_jobs_for_save();
+    }
+    // A radius-two disc has 13 columns. Eviction can also visit each
+    // resident column in the five-by-five cave footprint once.
+    EXPECT_LE(world.activation_index_counters().columns_scanned, 13u + 25u);
+    const auto& stats = world.get_last_streaming_budget_stats();
+    EXPECT_EQ(stats.target_surface_columns, 13u * anchors.size());
+    EXPECT_EQ(stats.generation_candidates, expected.size());
+    const auto actual = world.generation_queue_prefix(1024);
+    ASSERT_FALSE(actual.empty());
+    ASSERT_EQ(actual.size(), stats.scheduled_generation);
+    ASSERT_LE(actual.size(), expected.size());
+    for (std::size_t index = 0; index < actual.size(); ++index)
+        EXPECT_EQ(actual[index], expected[index].coords);
+    world.wait_for_streaming_jobs();
 }
 
 TEST(ActivationResidencyIndex, UnchangedWorldScansStayBoundedWhileBacklogDrains) {

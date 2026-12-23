@@ -93,6 +93,11 @@ bool KnownDeveloperWidget(const std::string& id) {
                                    "render.wireframe",
                                    "world.generation",
                                    "client.settings",
+                                   "assets.models",
+                                   "assets.materials",
+                                   "assets.animations",
+                                   "render.environment",
+                                   "system.config",
                                    "runtime.time",
                                    "runtime.time_indicator",
                                    "player.state",
@@ -322,11 +327,16 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
                         LUMINUMBRA_CORE_WARN("Ignoring malformed developer layout entry: {}", id);
                         continue;
                     }
-                    const DeveloperPanelLayout layout{static_cast<float>(x),
-                                                      static_cast<float>(y),
-                                                      static_cast<float>(width),
-                                                      static_cast<float>(height),
-                                                      record["open"].get<bool>()};
+                    DeveloperPanelLayout layout{static_cast<float>(x),
+                                                static_cast<float>(y),
+                                                static_cast<float>(width),
+                                                static_cast<float>(height),
+                                                record["open"].get<bool>()};
+                    if (record.contains("dock") && record["dock"].is_string()) {
+                        const auto side = record["dock"].get<std::string>();
+                        if (side == "left" || side == "right" || side == "bottom")
+                            layout.dock = side;
+                    }
                     if (!ValidDeveloperPanelLayout(layout)) {
                         LUMINUMBRA_CORE_WARN("Ignoring malformed developer layout entry: {}", id);
                         continue;
@@ -369,6 +379,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
             user.window_mode = v["window_mode"].get<std::string>();
         if (v.contains("vsync") && v["vsync"].is_boolean())
             user.vsync = v["vsync"].get<bool>();
+        if (v.contains("lod_crossfade_all") && v["lod_crossfade_all"].is_boolean())
+            user.lod_crossfade_all = v["lod_crossfade_all"].get<bool>();
         if (v.contains("frame_cap") && v["frame_cap"].is_number_integer()) {
             // Compare before conversion: oversized JSON integers must not wrap to
             // an accepted cap. Invalid fields keep the current/default value.
@@ -381,6 +393,11 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
         }
         if (v.contains("fov") && v["fov"].is_number())
             user.fov = v["fov"].get<float>();
+        if (v.contains("text_scale") && v["text_scale"].is_number())
+            user.text_scale =
+                static_cast<float>(std::clamp(v["text_scale"].get<double>(), 0.85, 1.5));
+        if (v.contains("high_contrast") && v["high_contrast"].is_boolean())
+            user.high_contrast = v["high_contrast"].get<bool>();
         if (v.contains("ui_scale") && v["ui_scale"].is_number())
             user.ui_scale = v["ui_scale"].get<float>();
         if (v.contains("mouse_sensitivity") && v["mouse_sensitivity"].is_number())
@@ -438,7 +455,7 @@ bool ParseGraphicsSection(const nlohmann::json& data,
             !graphics.contains("preset_revision") ||
             !graphics["preset_revision"].is_number_integer() ||
             (graphics["preset_revision"] != 1 && graphics["preset_revision"] != 2 &&
-             graphics["preset_revision"] != 3 &&
+             graphics["preset_revision"] != 3 && graphics["preset_revision"] != 4 &&
              graphics["preset_revision"] != kGraphicsPresetRevision) ||
             !graphics.contains("overrides") || !graphics["overrides"].is_object()) {
             error = "invalid graphics preset, revision or overrides";
@@ -709,6 +726,8 @@ SimulationIdentityValues::SimulationIdentityValues() {
 }
 
 std::uint32_t SimulationIdentityValues::EffectiveAuthorityRulesRevision() const {
+    if (!enabled[static_cast<std::size_t>(SysKey::SimActiveRegions)])
+        return kNonRegionalAuthorityRulesRevision;
     return kAuthorityRulesRevision;
 }
 
@@ -720,7 +739,12 @@ std::string SimulationIdentityValues::ComputeLegacyRevision3Identity() const {
     return ComputeIdentityForRevision(kLegacyAuthorityRulesRevision);
 }
 
-std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t revision) const {
+std::string SimulationIdentityValues::ComputeBodyIdentity(const BodyPins& pins) const {
+    return ComputeIdentityForRevision(EffectiveAuthorityRulesRevision(), &pins);
+}
+
+std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t revision,
+                                                                 const BodyPins* pins) const {
     static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559);
     static_assert(sizeof(double) == sizeof(std::uint64_t) &&
                   std::numeric_limits<double>::is_iec559);
@@ -799,6 +823,19 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
                 byte(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
         }
     }
+    if (pins) {
+        for (const char ch : std::string_view("body-controller:"))
+            byte(static_cast<std::uint8_t>(ch));
+        integer(pins->controller_version, 32);
+        integer(pins->policy_epoch, 32);
+        for (auto digest : {pins->profile, pins->rig, pins->items, pins->modules}) {
+            if (digest.size() != 64 ||
+                digest.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+                return {};
+            for (char ch : digest)
+                byte(static_cast<std::uint8_t>(ch));
+        }
+    }
     // Hex digits are emitted explicitly so even the result is independent of locale.
     constexpr char digits[] = "0123456789abcdef";
     std::string result(16, '0');
@@ -832,20 +869,36 @@ void SystemConfig::OverlayUserFromJsonString(const std::string& json_text) {
             return;
         }
         const bool legacy = !data.contains("settings_schema_version");
-        if (!legacy && (!data["settings_schema_version"].is_number_integer() ||
-                        data["settings_schema_version"] != kSettingsSchemaVersion)) {
+        const bool version_one = !legacy && data["settings_schema_version"] == 1;
+        if (!legacy &&
+            (!data["settings_schema_version"].is_number_integer() ||
+             (!version_one && data["settings_schema_version"] != kSettingsSchemaVersion))) {
             recover("unsupported settings schema version");
             return;
         }
         auto candidate = m_user;
         ParseUserSection(data, candidate);
+        // Both older formats predate theme selection. Only unversioned profiles
+        // need the legacy graphics conversion below.
+        if (!legacy && !version_one) {
+            const auto& section = data.at("user");
+            if (section.contains("video") && section.at("video").is_object()) {
+                const auto& video = section.at("video");
+                if (video.contains("theme_id")) {
+                    const auto& id = video.at("theme_id");
+                    candidate.theme_id = id == "A" || id == "B" ? id.get<std::string>() : "C";
+                }
+                if (video.contains("reduced_motion") && video.at("reduced_motion").is_boolean())
+                    candidate.reduced_motion = video.at("reduced_motion").get<bool>();
+            }
+        }
         if (!ParseGraphicsSection(data, candidate, legacy, error)) {
             recover(std::move(error));
             return;
         }
         m_user = std::move(candidate);
-        m_settings_load_report = {.state = legacy ? SettingsLoadState::MigratedLegacy
-                                                  : SettingsLoadState::Loaded,
+        m_settings_load_report = {.state = legacy || version_one ? SettingsLoadState::MigratedLegacy
+                                                                 : SettingsLoadState::Loaded,
                                   .needs_first_launch_detection = false,
                                   .recovery_reason = {}};
     } catch (const nlohmann::json::out_of_range&) {
@@ -909,8 +962,13 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         {"resolution", m_user.resolution},
         {"window_mode", m_user.window_mode},
         {"vsync", resolved.frame_pacing.vsync},
+        {"lod_crossfade_all", m_user.lod_crossfade_all},
         {"frame_cap", resolved.frame_pacing.frame_cap},
         {"fov", m_user.fov},
+        {"text_scale", m_user.text_scale},
+        {"high_contrast", m_user.high_contrast},
+        {"theme_id", m_user.theme_id},
+        {"reduced_motion", m_user.reduced_motion},
         {"ui_scale", m_user.ui_scale},
         {"mouse_sensitivity", m_user.mouse_sensitivity},
     };
@@ -949,6 +1007,8 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
                                         {"width", layout.width},
                                         {"height", layout.height},
                                         {"open", layout.open}};
+            if (!layout.dock.empty())
+                developer["layouts"][id]["dock"] = layout.dock;
             ++layout_count;
         }
         for (const auto& [id, binding] : m_user.developer.bindings) {
@@ -1001,29 +1061,63 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
     return Luminumbra::Persistence::WorldSaveService::write_file_durably(path, serialized);
 }
 
-std::filesystem::path SystemConfig::DefaultUserOverlayPath() {
+namespace {
 #if defined(_WIN32)
+std::filesystem::path UserDirectory(const wchar_t* name) {
     // The environment path is native UTF-16, independent of the active code page.
-    const DWORD required = ::GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
-    if (required != 0) {
-        // Allocate exactly the reported capacity, including its terminator. A
-        // changed value must still fit that bound in the second call below.
-        std::wstring appdata(required, L'\0');
-        const DWORD length = ::GetEnvironmentVariableW(L"APPDATA", appdata.data(), required);
-        if (length != 0 && length < required) {
-            appdata.resize(length);
-            return std::filesystem::path(appdata) / "Luminumbra" / "settings.json";
-        }
+    const DWORD required = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (required == 0)
+        return {};
+    std::wstring value(required, L'\0');
+    const DWORD length = ::GetEnvironmentVariableW(name, value.data(), required);
+    if (length == 0 || length >= required)
+        return {};
+    value.resize(length);
+    const std::filesystem::path path(value);
+    return Luminumbra::Filesystem::IsAbsolutePath(path) ? path : std::filesystem::path{};
+}
+#else
+std::filesystem::path UserDirectory(const char* name) {
+    if (const auto value = Luminumbra::Core::ReadEnvironment(name)) {
+        const std::filesystem::path path(*value);
+        if (path.is_absolute())
+            return path;
+    }
+    return {};
+}
+#endif
+} // namespace
+
+std::filesystem::path SystemConfig::DefaultUserSaveRoot() {
+#if defined(_WIN32)
+    if (const auto local = UserDirectory(L"LOCALAPPDATA"); !local.empty()) {
+        return local / "Luminumbra";
     }
 #else
-    if (const auto xdg = Luminumbra::Core::ReadEnvironment("XDG_CONFIG_HOME")) {
-        return (std::filesystem::path(*xdg) / "luminumbra" / "settings.json");
+    if (const auto xdg = UserDirectory("XDG_DATA_HOME"); !xdg.empty()) {
+        return xdg / "luminumbra";
     }
-    if (const auto home = Luminumbra::Core::ReadEnvironment("HOME")) {
-        return (std::filesystem::path(*home) / ".config" / "luminumbra" / "settings.json");
+    if (const auto home = UserDirectory("HOME"); !home.empty()) {
+        return home / ".local" / "share" / "luminumbra";
     }
 #endif
-    return "settings.json"; // last-resort: cwd
+    return {};
+}
+
+std::filesystem::path SystemConfig::DefaultUserOverlayPath() {
+#if defined(_WIN32)
+    if (const auto appdata = UserDirectory(L"APPDATA"); !appdata.empty()) {
+        return appdata / "Luminumbra" / "settings.json";
+    }
+#else
+    if (const auto xdg = UserDirectory("XDG_CONFIG_HOME"); !xdg.empty()) {
+        return xdg / "luminumbra" / "settings.json";
+    }
+    if (const auto home = UserDirectory("HOME"); !home.empty()) {
+        return home / ".config" / "luminumbra" / "settings.json";
+    }
+#endif
+    return "settings.json"; // Source builds only. Packaged startup requires an absolute path.
 }
 
 } // namespace luminumbra::core

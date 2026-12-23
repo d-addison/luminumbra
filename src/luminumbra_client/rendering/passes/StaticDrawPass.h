@@ -1,8 +1,12 @@
 #pragma once
 
+#include "../ModelDetail.h"
+#include "../TexturePool.h"
+#include "../rhi/StaticDraw.h"
 #include "PassDepthState.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 
@@ -15,17 +19,38 @@ struct StaticDrawStats {
     std::size_t draws = 0, indices = 0;
     std::size_t uploaded_meshes = 0, uploaded_textures = 0;
     std::size_t updated_instances = 0;
+    TextureResidency residency{};
+    ModelDetailStats model_detail;
+    ModelDetailStats glass_detail;
+    Rhi::StaticGlass glass; // Prepared here, submitted after lighting by GlassOitPass.
+};
+
+struct SurfaceWeatherFrame;
+// Specular antialiasing graphics settings for specular_aa.glsl. The defaults are
+// Filament's and match the shader's own uniform defaults.
+struct SpecularAntialiasing {
+    float variance = 0.15f; // Screen-space variance; the normal kernel weight is twice this.
+    float threshold = 0.2f; // Cap on the added variance, which also bounds glossy widening.
+};
+
+struct StaticCallerState {
+    PassDepthState depth{};
+    std::uint32_t draw_framebuffer = 0;
+    const SurfaceWeatherFrame* surface_weather = nullptr;
+    // Only a caller with resolved graphics settings supplies these; without a
+    // caller the static preview host keeps the defaults.
+    SpecularAntialiasing specular_aa{};
+    std::uint64_t world_tick = 0;
+    TexturePoolConfig texture_pool{};
+    bool replay = false;
 };
 
 // Production material-aware static geometry stage. Draws into the existing
 // deferred targets; both game composition and the installed capture host call
-// this same implementation. All owned GL objects require a live owning context.
+// this same implementation. Retire the adapter resources on the owning context.
 class StaticDrawPass {
 public:
-    struct CallerState {
-        PassDepthState depth{};
-        GLuint draw_framebuffer = 0;
-    };
+    using CallerState = StaticCallerState;
     explicit StaticDrawPass(const std::filesystem::path& resource_root);
     ~StaticDrawPass();
     StaticDrawPass(const StaticDrawPass&) = delete;

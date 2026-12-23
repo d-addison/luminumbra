@@ -1,6 +1,7 @@
 #include "AnimationRuntime.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -153,9 +154,10 @@ void SampleTrack(const ClipTrack& track, float time, float* out) {
     const bool cubic = track.interpolation == AnimInterpolation::CubicSpline;
     const size_t stride = size_t(comps) * (cubic ? 3u : 1u);
     const size_t offset = cubic ? comps : 0;
-    if (keyCount == 0 || comps != (track.targetType == AnimTargetType::Rotation ? 4u : 3u) ||
-        track.values.size() != uint64_t(keyCount) * stride)
+    if (keyCount == 0 || !ValidTrackShape(static_cast<uint32_t>(track.targetType), comps) ||
+        track.values.size() != uint64_t(keyCount) * stride) {
         return;
+    }
 
     if (time <= track.times.front() || keyCount == 1) {
         for (uint32_t c = 0; c < comps; ++c)
@@ -194,10 +196,15 @@ void SampleTrack(const ClipTrack& track, float time, float* out) {
         if (track.targetType == AnimTargetType::Rotation)
             NormalizeQuat(out);
     } else if (track.targetType == AnimTargetType::Rotation) {
-        if (track.interpolation == AnimInterpolation::Linear)
+        if (track.interpolation == AnimInterpolation::Linear) {
             SlerpQuat(a, b, u, out);
-        else
+        } else {
             NlerpQuat(a, b, u, out);
+        }
+    } else if (track.targetType == AnimTargetType::Weights) {
+        for (uint32_t c = 0; c < comps; ++c) {
+            out[c] = Lerp(a[c], b[c], u);
+        }
     } else {
         LerpVec3(a, b, u, out);
     }
@@ -215,6 +222,7 @@ int32_t FindJointIndex(const Skeleton& skeleton, uint32_t nameHash) {
 
 Skeleton BuildSkeleton(const SkinnedMeshAsset& asset) {
     Skeleton skeleton;
+    skeleton.morph = BindMorphTargets(asset.morphTargets);
     skeleton.joints.resize(asset.joints.size());
     for (size_t j = 0; j < asset.joints.size(); ++j) {
         const Lms2Joint& src = asset.joints[j];
@@ -249,6 +257,7 @@ AnimationClip BuildClip(const AnimClipAsset& asset) {
 
 Pose MakeBindPose(const Skeleton& skeleton) {
     Pose pose;
+    pose.morphWeights = skeleton.morph.defaults;
     pose.joints.resize(skeleton.joints.size());
     for (size_t j = 0; j < skeleton.joints.size(); ++j) {
         pose.joints[j] = skeleton.joints[j].bindPose;
@@ -260,18 +269,32 @@ Pose SamplePose(const Skeleton& skeleton, const AnimationClip& clip, float time)
     Pose pose = MakeBindPose(skeleton);
 
     float clamped = std::isnan(time) ? 0.0f : time;
-    if (clamped < 0.0f)
+    if (clamped < 0.0f) {
         clamped = 0.0f;
-    if (clamped > clip.duration)
+    }
+    if (clamped > clip.duration) {
         clamped = clip.duration;
+    }
 
     for (const ClipTrack& track : clip.tracks) {
-        const int32_t jointIndex = FindJointIndex(skeleton, track.jointNameHash);
-        if (jointIndex < 0)
+        if (track.targetType == AnimTargetType::Weights) {
+            if (track.jointNameHash == skeleton.morph.signature &&
+                track.componentCount == skeleton.morph.count && skeleton.morph.count > 0) {
+                std::array<float, kMaxSkinMorphs> values{};
+                SampleTrack(track, clamped, values.data());
+                std::ranges::transform(values, pose.morphWeights.begin(), QuantizeMorphWeight);
+            }
             continue;
+        }
+        const int32_t jointIndex = FindJointIndex(skeleton, track.jointNameHash);
+        if (jointIndex < 0) {
+            continue;
+        }
 
         JointPose& joint = pose.joints[static_cast<size_t>(jointIndex)];
         switch (track.targetType) {
+            case AnimTargetType::Weights:
+                break; // Sampled independently of the joint palette above.
             case AnimTargetType::Translation:
                 SampleTrack(track, clamped, joint.translation);
                 break;
@@ -290,6 +313,11 @@ Pose BlendPoses(const Pose& a, const Pose& b, float alpha) {
     Pose out;
     const size_t count = (a.joints.size() < b.joints.size()) ? a.joints.size() : b.joints.size();
     out.joints.resize(count);
+    for (size_t i = 0; i < out.morphWeights.size(); ++i) {
+        const float start = a.morphWeights[i];
+        const float end = b.morphWeights[i];
+        out.morphWeights[i] = QuantizeMorphWeight((start + (end - start) * alpha) / 255.0f);
+    }
     for (size_t j = 0; j < count; ++j) {
         LerpVec3(
             a.joints[j].translation, b.joints[j].translation, alpha, out.joints[j].translation);
@@ -299,26 +327,39 @@ Pose BlendPoses(const Pose& a, const Pose& b, float alpha) {
     return out;
 }
 
-void ComputeJointPalette(const Skeleton& skeleton,
-                         const Pose& pose,
-                         std::vector<float>& outPalette) {
-    const size_t jointCount = skeleton.joints.size();
-    outPalette.assign(jointCount * 16, 0.0f);
+void NlerpRotation(const float a[4], const float b[4], float u, float out[4]) {
+    NlerpQuat(a, b, u, out);
+}
 
-    std::vector<float> globals(jointCount * 16);
+void ComputeGlobalMatrices(const Skeleton& skeleton,
+                           const Pose& pose,
+                           std::vector<float>& outGlobals) {
+    const size_t jointCount = skeleton.joints.size();
+    outGlobals.assign(jointCount * 16, 0.0f);
     for (size_t j = 0; j < jointCount; ++j) {
         float local[16];
         MatrixFromJointPose(pose.joints[j], local);
 
         const int32_t parent = skeleton.joints[j].parentIndex;
         if (parent >= 0 && static_cast<size_t>(parent) < j) {
-            MatrixMultiply(&globals[static_cast<size_t>(parent) * 16], local, &globals[j * 16]);
+            MatrixMultiply(
+                &outGlobals[static_cast<size_t>(parent) * 16], local, &outGlobals[j * 16]);
         } else {
-            std::memcpy(&globals[j * 16], local, sizeof(local));
+            std::memcpy(&outGlobals[j * 16], local, sizeof(local));
         }
-
-        MatrixMultiply(&globals[j * 16], skeleton.joints[j].inverseBind, &outPalette[j * 16]);
     }
+}
+
+void ComputeJointPalette(const Skeleton& skeleton,
+                         const Pose& pose,
+                         std::vector<float>& outPalette) {
+    const size_t jointCount = skeleton.joints.size();
+    outPalette.assign(jointCount * 16, 0.0f);
+
+    std::vector<float> globals;
+    ComputeGlobalMatrices(skeleton, pose, globals);
+    for (size_t j = 0; j < jointCount; ++j)
+        MatrixMultiply(&globals[j * 16], skeleton.joints[j].inverseBind, &outPalette[j * 16]);
 }
 
 uint64_t FloatSpanChecksum(const float* data, size_t count, uint64_t seed) {
@@ -341,8 +382,34 @@ uint64_t PoseChecksum(const Pose& pose, uint64_t seed) {
         hash = FloatSpanChecksum(joint.rotation, 4, hash);
         hash = FloatSpanChecksum(joint.scale, 3, hash);
     }
+    // Retain the established checksum for ordinary and zero-weight poses.
+    if (pose.morphWeights != MorphWeights{}) {
+        for (const auto weight : pose.morphWeights) {
+            hash = (hash ^ weight) * 1099511628211ull;
+        }
+    }
     return hash;
 }
+
+namespace {
+
+double AdvancedTime(const AnimationPlayerComponent& player, double fixed_dt) {
+    double time = player.time + fixed_dt;
+    if (player.looping && player.clip->duration > 0.0f) {
+        while (time >= static_cast<double>(player.clip->duration)) {
+            time -= static_cast<double>(player.clip->duration);
+        }
+    }
+    return time;
+}
+
+void AdvanceAndSample(AnimationPlayerComponent& player, double fixed_dt) {
+    player.time = AdvancedTime(player, fixed_dt);
+    player.pose = SamplePose(*player.skeleton, *player.clip, static_cast<float>(player.time));
+    ComputeJointPalette(*player.skeleton, player.pose, player.palette);
+}
+
+} // namespace
 
 void SamplePosesOnTick(entt::registry& registry,
                        double fixed_dt,
@@ -352,6 +419,9 @@ void SamplePosesOnTick(entt::registry& registry,
         AnimationPlayerComponent& player = view.get<AnimationPlayerComponent>(entity);
         if (!player.skeleton || !player.clip)
             continue;
+        if (registry.all_of<BodyOwnedPoseTag>(entity)) {
+            continue; // the body step is this player's one writer
+        }
         if (admission && !admission->Allows(entity)) {
             // A frozen clock does not advance, but a rig attached while frozen
             // still needs its pose at that time: the renderer skips empty palettes.
@@ -363,16 +433,36 @@ void SamplePosesOnTick(entt::registry& registry,
             continue;
         }
 
-        player.time += fixed_dt;
-        if (player.looping && player.clip->duration > 0.0f) {
-            while (player.time >= static_cast<double>(player.clip->duration)) {
-                player.time -= static_cast<double>(player.clip->duration);
-            }
-        }
-
-        player.pose = SamplePose(*player.skeleton, *player.clip, static_cast<float>(player.time));
-        ComputeJointPalette(*player.skeleton, player.pose, player.palette);
+        AdvanceAndSample(player, fixed_dt);
     }
+}
+
+uint64_t SampleBodyOwnedPose(entt::registry& registry, entt::entity entity, double fixed_dt) {
+    auto* player = registry.try_get<AnimationPlayerComponent>(entity);
+    if (player == nullptr || !player->skeleton || !player->clip) {
+        return 0;
+    }
+    AdvanceAndSample(*player, fixed_dt);
+    return PoseChecksum(player->pose);
+}
+
+uint64_t
+BodyOwnedPosePreview(const entt::registry& registry, entt::entity entity, double fixed_dt) {
+    const auto* player = registry.try_get<AnimationPlayerComponent>(entity);
+    if (player == nullptr || !player->skeleton || !player->clip) {
+        return 0;
+    }
+    const Pose pose = SamplePose(
+        *player->skeleton, *player->clip, static_cast<float>(AdvancedTime(*player, fixed_dt)));
+    return PoseChecksum(pose);
+}
+
+uint64_t BodyOwnedPoseChecksum(const entt::registry& registry, entt::entity entity) {
+    const auto* player = registry.try_get<AnimationPlayerComponent>(entity);
+    if (player == nullptr || !player->skeleton || !player->clip) {
+        return 0;
+    }
+    return PoseChecksum(player->pose);
 }
 
 } // namespace luminumbra::animation

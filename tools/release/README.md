@@ -46,8 +46,12 @@ are refused. The root check uses Git's worktree status and relative prefix, so
 MSYS Git and native Windows Python need not share an absolute path spelling.
 This is not the source-release path: Git text normalization and export attributes
 can make checkout files differ from the archive. The binary package jobs retain
-their staged-directory inventory; exact binary archive membership is outside
-the source validation gate.
+their staged-directory inventory and pass `--package-file` with the released archive.
+This adds the archive basename and SHA-256 to the SPDX package. Binary validation uses
+`validate_sbom.py SBOM --package PACKAGE --package-name NAME --package-version VERSION`:
+it checks canonical JSON, the pinned schema, inventory semantics, a non-empty inventory,
+the caller's expected name and version, and exactly one package SHA-256 matching the
+downloaded archive. Exact binary archive membership is outside this validation gate.
 
 The validator combines the [pinned official schema](spdx/README.md) with checks
 for this tool's single-package profile: timestamps, SHA-1/SHA-256, unique IDs and
@@ -100,7 +104,9 @@ The requirements follow SPDX 2.3
 
 ## Publication gate record
 
-The release sequence is: six pre-publication gates in order, draft release
+The release sequence starts with six pre-publication gates plus the
+[server determinism gate](../../docs/v1-release-candidate-process.md) for
+`1.x` candidates and finals. The remaining steps are draft release
 creation and any enabled uploads, publication, then independent download
 verification after publication. Manual tag pushes require owner review of the
 gate record's referenced evidence and manual publication. Automatic cuts use
@@ -128,13 +134,18 @@ publication**; replace each status and evidence only after that gate succeeds:
 }
 ```
 
-These IDs follow the pre-publication requirements in the
+For `1.x`, append `cross-platform-determinism` after the six entries above.
+Use the same pending shape in templates. A completed entry carries the
+four checked bundles in its `evidence` array. The records workflow captures
+and compares them before assembly and attests them with the record.
+
+The six common IDs follow the pre-publication requirements in the
 [acceptance tag gate](../../docs/v0.3-acceptance.md#remaining-release-gates-and-limits).
 Evidence must identify the results and coverage for the qualified revision, including
 the applicable native/manual results, the unchanged 120-second UCRT64 guard,
 server-load qualification, both performance gates,
 and the automated native Windows client/save/reload smoke. Set each
-status to exactly `passed`. Every gate, including each native gate, requires an
+status to exactly `passed`. Each of these six gates requires an
 evidence string of exactly two whitespace-separated fields: the full
 `qualified_commit` SHA and a concrete record URL. The SHA comparison ignores
 hex case. Supported URLs are:
@@ -149,6 +160,20 @@ replacing the SHA and location with the actual result. Bare issue references,
 generic issue URLs, placeholder text, abbreviated or different SHAs, local paths
 and extra fields refuse draft creation. These offline evidence-syntax checks are
 a fail-closed precondition; they do not fetch URLs or inspect record contents.
+Before CUT-RC or CUT-FINAL, the gate validator requires the exact regular file
+`docs/release-notes-<tag>.md` (including the tag's `v` prefix) in the candidate
+commit. Add it to the qualified source commit before producing release records:
+the record-only commit cannot change qualified source content. An untracked file,
+a symlink, empty notes, invalid UTF-8, or more than 125,000 Unicode characters
+refuses qualification. Missing-file diagnostics name the exact path to add.
+
+`release_notes.py` also checks the exact body immediately before release creation.
+The fallback for generated notes captures the body through the generate-notes API,
+validates it, then uses `--notes-file`; it never passes `--generate-notes` directly
+to release creation. Oversized bodies fail with the actual count and the limit,
+before a draft is created. Shorten curated notes before retrying; changing main
+cannot repair the contents of an already-cut tag.
+
 The workflow creates a **draft** GitHub release with `gh release create --draft`
 on both the notes-file and generated-notes paths. For manual tag pushes, the repository
 owner must review every gate record's referenced evidence, verify that it exists
@@ -360,7 +385,12 @@ a checksum mismatch, an entry that is not a
 release asset, a package that `validate_package.py` refuses, or a missing or foreign
 provenance attestation is a FAIL, never a skip. Each package also needs a verified SPDX
 SBOM attestation, and its attested predicate must equal the downloaded SPDX sidecar, so a
-replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
+replaced sidecar with a rewritten checksum file fails. The per-platform
+`binary-linux-sbom-validation` and `binary-windows-sbom-validation` checks validate
+each sidecar's schema and semantics, require the corresponding `luminumbra-linux` or
+`luminumbra-windows` package name and the tag version, and bind its package filename
+and SHA-256 to the downloaded package. Missing package or SPDX assets fail these checks.
+Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
 Before a package is attested or uploaded, each binary job in `release.yml` runs
@@ -565,6 +595,22 @@ Integers, booleans, strings and nulls match exactly by type. Statuses are derive
 from the exact recomputed values: every check must recompute to `pass`. A report
 whose values differ beyond that tolerance or whose statuses differ is refused.
 
+**Moonlit ground and sky.** Keep the 35-luma floor on the darkest eligible
+whole frame. In the clear-moon capture with 1.5× uniform sky gain, the
+minimum sky-band luma was 39.4, the minimum frame mean was 27.5 and the
+ground band fell to 25.4. A sky-only floor of 35 would accept that exposure.
+The original underexposed capture in
+`test/rendering/fixtures/underexposed_moon.json` must still fail at 23.09.
+
+The complementary check for overlighting is
+`FarWorldFogGl.ProductionMoonlitGroundIsDimAndKeepsMaterialChroma`.
+Under a full moon, lit soil, grass and the 12% and 30% diffuse cards must
+stay at or below half their own daylight luma at +24° sun. The directional
+key controls the brightest surfaces while ambient fill keeps shadows readable.
+Diffuse sky light fades out at the horizon to preserve the seam. In the
+97-frame clear `timelapse`, inspect frames 30–66 for this balance, including
+the high moon at frame 48.
+
 `docs/release-gates/v0.3.2.json` starts as a pending template, not a qualified record: every gate
 is `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
 Release records replace it with the completed record described above. The tag may change nothing
@@ -578,6 +624,16 @@ always cut when eligible. GitHub runs the schedule and dispatch from the default
 branch (`main`); the trusted decision scripts are checked out from `devel`.
 
 ### One-time rollout
+
+Each decide branch prints its action and reason to the run log, along with the
+last 30 lines of the main gate validator output; the full output remains in the
+step summary. If all other prerequisites pass and required CI is queued,
+in progress, pending, or absent on the candidate head, the decision is NOOP with
+`waiting for CI on <sha>`. Completed failures, malformed API data and failed
+non-CI gates remain failures, even alongside pending checks. The validator's
+`--waiting-exit-code 3` distinguishes this state for the cut workflow; other
+callers retain exit 1 for every refusal. There is no polling or timeout increase;
+rerun the dispatch after CI finishes, or let the next scheduled cut retry.
 
 After the release-cut change lands on `devel`, land a separate pull request against
 `main` that adds a byte-identical copy of `.github/workflows/release-cut.yml` from
@@ -609,18 +665,23 @@ idempotent:
    setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
    `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
-   is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
+   uses `release_cut.py devel-ready`: a required check that was skipped,
    neutral, missing or still running is not ready, while a skipped check the ruleset does
    not require does not block. Ruleset `integration_id` and classic `checks[].app_id`
    bindings require a successful check run from that exact App; commit statuses have no
    App identity and cannot satisfy a binding. Unbound contexts retain name matching and
-   successful commit-status fallback. The one exception for an unbound context is a workflow
-   that runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`,
-   never listed by hand): it has no check run on a push commit, so it may be absent, but when it
-   is present it must succeed. The gate record and the native verdicts name the RC version
-   and are committed on `main` afterwards.
+   successful commit-status fallback. Workflows triggered only by pull requests or merge
+   groups produce no check run on a push commit. The gate derives these contexts from the
+   checked-out `.github/workflows/*.yml` and allows them to be absent even when bound to an
+   App. Any present result still has to succeed. The gate record and the native verdicts name the
+   RC version and are committed on `main` afterwards.
+   Promotion also requires self-hosted MSVC and UCRT64 proof for the head or a devel
+   ancestor within three days, plus hosted `windows-2025` MSVC compilation at the
+   exact head. See [Daily Windows](../../docs/windows-daily-runner.md) for evidence
+   binding and candidate selection. Missing or unreadable API evidence fails closed.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
-   exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
+   exist, the milestone is empty, and `release-gates`, `native-evidence` and
+   `windows-hosted` pass for
    the `main` head. The validator runs for the candidate version in `main`'s `VERSION`
    (`X.Y.Z-rc.N`) in a checkout of exactly the `main` head: the committed record
    `docs/release-gates/vX.Y.Z-rc.N.json` and the verdicts in
@@ -632,7 +693,7 @@ idempotent:
    publishes it as a prerelease.
 3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
    exactly the `main` head, that release is published (not a draft), the milestone is still
-   empty and both gates still pass at the head. Devel's VERSION must be readable and
+   empty and all three gates still pass at the head. Devel's VERSION must be readable and
    valid, and whether its head is already in `main` must be known. If that head is
    absent from `main` and its VERSION core equals `X.Y.Z`, finalization returns NOOP
    and waits for re-promotion as `rc.N+1`. A later devel core does not block finalization.
@@ -641,7 +702,7 @@ idempotent:
    record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
    pull request lands, as in step 2.
 4. `CUT-FINAL` (decided on `main`): `main` is at `X.Y.Z`, `vX.Y.Z` does not exist, the
-   milestone is empty and both gates pass at the head. The tag is cut at the `main` head
+   milestone is empty and all three gates pass at the head. The tag is cut at the `main` head
    and published as the latest release.
 5. `BUMP-DEVEL` (decided on `devel`): once `vX.Y.Z` exists, the job pushes
    `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to the next
@@ -734,6 +795,8 @@ exact qualified commit, using the real GPU driver. All capture commands include
 timelapse covers a full solar day with 97 frames, daystep 1/96, initial time 0,
 60 ticks per frame, clear weather and full moon through `LUMIN_MOON=1`. Survey
 measures frame health. Both create and enter a default world with isolated saves.
+Each client starts with an empty per-user settings folder, so a saved field of
+view or graphics choice on the capture account cannot change the judged frames.
 The frame count, sampling, world choice, 120-second readiness timeout and
 1800-second capture deadlines remain unverified until a native dry run.
 
@@ -745,8 +808,9 @@ The frame count, sampling, world choice, 120-second readiness timeout and
 | `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
 | `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
 | `owner-native-windows-smoke` | This run's successful called `native-smoke.yml` job, with output `result=pass` and a validated `luminumbra.smoke.v2` record committed as `smoke.json`. |
+| `cross-platform-determinism` | For `1.x`, matching records from the Windows MSVC and UCRT64 builds and Linux GCC and Clang builds at the qualified commit. |
 
-The workflow reports all six gates in its summary. A missing or failing smoke
+Assembly reports the required gates in its summary. A missing or failing smoke
 record, failed reusable job or output other than `pass` prevents gate 6 evidence
 and record creation. Gate evidence names the qualified commit and this Actions
 run, which contains the called native-smoke job. The 120-second UCRT64
@@ -919,3 +983,21 @@ verdicts, and commits it as `docs/release-gates/verdicts/v<version>/smoke.json`.
 It accepts gate 6 evidence only after job success, output `result=pass` and local
 record validation against that version and commit. No secrets are required.
 Manual dispatch accepts `commit` and requires the workflow ref to be `main`.
+
+### Promotion ratchet preflight
+
+Release-cut's decision job passes `--promotion-repo-root` to `decide`. Before
+emitting `PROMOTE` (or resuming a devel-to-main promotion), it runs the same
+content proof as the strict ratchet: the candidate must match a reachable devel
+commit, except VERSION and release-gate metadata. Changes on previous main since
+its common ancestor with the candidate must also be limited to that metadata,
+so merging main cannot introduce unratcheted code. This proves a zero-pair
+selection without configuring or compiling the release.
+
+The preflight refuses missing history or any unproven selection conservatively:
+without compile databases, header fanout cannot be bounded. Fetch complete main
+and devel history, move code/conflict fixes through devel, and rebuild the release
+candidate. Do not increase the 40-pair limit or add a release-specific deferral.
+For a standalone check, run `python3 -B tools/release/release_cut.py
+promotion-preflight --branch release/vX.Y.Z-rc.N --base main --candidate HEAD`.
+The decision/preflight only reads git state and runs before the signing job.

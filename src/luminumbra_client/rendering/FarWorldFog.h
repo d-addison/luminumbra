@@ -23,11 +23,14 @@ inline float ValleyMistDensity(float distance,
 
 // CPU mirrors of the aerial shader's illumination contract. The same mapped
 // sky luminance bounds the mist; analytic extinction vanishes with unlit media.
+// Mirrors MIST_RADIANCE in volumetric_lighting.frag.
+inline constexpr float kMistRadiance = 0.35f;
+
 inline glm::vec3 LitValleyMist(const glm::vec3& inscatter, const glm::vec3& hue) {
     const glm::vec3 weights(0.2126f, 0.7152f, 0.0722f);
     const glm::vec3 pale = glm::mix(glm::vec3(0.82f, 0.84f, 0.90f), hue, 0.35f);
     const float illumination = std::max(glm::dot(inscatter, weights), 0.0f);
-    return pale * std::min(1.0f, illumination / std::max(glm::dot(pale, weights), 1e-4f));
+    return pale * std::min(kMistRadiance, illumination / std::max(glm::dot(pale, weights), 1e-4f));
 }
 
 inline float AerialLitOpacity(float sky_luminance) {
@@ -43,7 +46,7 @@ AerialOuterFade(float ray_distance,
     return 1.0f - t * t * (3.0f - 2.0f * t);
 }
 
-// Inputs are the analytic fog and its display-space in-scatter. Froxel RGB
+// Inputs are the analytic fog and its scene-linear in-scatter. Froxel RGB
 // is HDR radiance and A is transmittance, as in volumetric_lighting.frag.
 // Gate analytic extinction before composition, retaining froxel opacity and the
 // final Ladder fade. The default sky luminance preserves fully lit callers.
@@ -58,9 +61,7 @@ inline glm::vec4 ComposeFinalFog(float analytic_fog,
     analytic_fog *= AerialLitOpacity(sky_luminance);
     float fog = std::min(analytic_fog, cap);
     if (froxel_on) {
-        glm::vec3 fx_l(froxel);
-        fx_l = fx_l * (2.51f * fx_l + 0.03f) / (fx_l * (2.43f * fx_l + 0.59f) + 0.14f);
-        fx_l = glm::pow(glm::max(fx_l, glm::vec3(0)), glm::vec3(1.0f / 2.2f));
+        const glm::vec3 fx_l(froxel);
         const float fx_fog = std::clamp(1.0f - froxel.a, 0.0f, 1.0f);
         const glm::vec3 blended_num = inscatter * fog * froxel.a + fx_l * fx_fog;
         const float out_fog = std::clamp(fog * froxel.a + fx_fog, 0.0f, cap);

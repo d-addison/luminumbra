@@ -982,7 +982,8 @@ TEST_F(WorldEntryFilesystem, CreatesWorldWithActiveRegionsAndFullArtifactJournal
             << session.GetWorldOpenError();
         save = root / "worlds/saves" / session.GetMetadata().worldId;
         const auto bytes = DiskBytes(save);
-        EXPECT_EQ(bytes.size(), 7u);
+        EXPECT_EQ(bytes.size(), 8u);
+        EXPECT_TRUE(bytes.contains("chunks/region/plant-entities.json"));
         EXPECT_TRUE(bytes.contains("preset.json"));
         EXPECT_TRUE(bytes.contains("world_info.json"));
         EXPECT_TRUE(bytes.contains("chunks"));
@@ -1014,7 +1015,8 @@ TEST_F(WorldEntryFilesystem, UnicodeSaveRootCreatesAndReloadsTheExactPresetAndSa
         const auto preset = session.PresetContentHash();
         const auto save = save_root / "worlds/saves" / id;
         const auto before = DiskBytes(save);
-        ASSERT_EQ(before.size(), 7u);
+        ASSERT_EQ(before.size(), 8u);
+        ASSERT_TRUE(before.contains("chunks/region/plant-entities.json"));
         ASSERT_TRUE(before.contains("chunks/region/snapshot.json"));
         ASSERT_TRUE(before.contains("chunks/region/world-manifest.json"));
         ASSERT_FALSE(preset.empty());
@@ -1297,6 +1299,8 @@ TEST_F(WorldEntryFilesystem, CancelRollsBackRealMetadataAndActiveRegionWriters) 
             EXPECT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
             nlohmann::json metadata = {
                 {"container_version", Luminumbra::Persistence::WorldSaveService::kContainerVersion},
+                {"terrainGenerationRevision", 1},
+                {"authorityRulesRevision", 25},
                 {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
             clock.write_metadata(metadata);
             std::vector<std::string> errors;
@@ -1488,6 +1492,10 @@ TEST_F(WorldEntryFilesystem, ManifestAllowancePreservesOriginalArtifactExhaustio
     EXPECT_FALSE(std::filesystem::exists(save / "overflow"));
     ASSERT_TRUE(WorldSaveService::write_file_durably(
         WorldSaveService::world_manifest_path(save), "manifest", nullptr, &artifacts));
+    ASSERT_TRUE(WorldSaveService::write_file_durably(
+        WorldSaveService::plant_entities_path(save), "roster", nullptr, &artifacts));
+    EXPECT_THROW(artifacts.reserve_file(save / "plant-entities.json.tmp.extra"),
+                 std::runtime_error);
     EXPECT_THROW(artifacts.reserve_file(save / "world-manifest.json.tmp.extra"),
                  std::runtime_error);
     EXPECT_TRUE(artifacts.rollback().empty());
@@ -1511,6 +1519,8 @@ TEST_F(WorldEntryFilesystem, FailedFinalLedgerReservationRollsBackEveryOwnedArti
     Luminumbra::world::ActiveRegionLedger ledger;
     ASSERT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
+                               {"authorityRulesRevision", 25},
                                {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
     clock.write_metadata(metadata);
     EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
@@ -1737,9 +1747,23 @@ TEST(WorldEntryWiring, CreateAndLoadCallbacksOnlyRecordRequests) {
     EXPECT_NE(source.find("RequestLoadDocument(\"main_menu.rml\");",
                           source.find("auto return_entry_to_menu")),
               std::string::npos);
+    // Continue opens the picker through the shared screen links. Only the
+    // picker's confirmation dispatches the selected ID to the host.
+    const auto menu = ReadSource("data/ui/main_menu.rml");
+    EXPECT_NE(menu.find(R"(<button id="load_world_btn" data-screen="world_selection.rml")"),
+              std::string::npos);
     const auto ui_source = ReadSource("src/luminumbra_client/ui/Rml_UIManager.cpp");
-    EXPECT_NE(ui_source.find("m_loadWorldCallback(m_selectedWorldId)"), std::string::npos);
-    EXPECT_NE(ui_source.find("GetElementById(\"load_world_btn\")"), std::string::npos);
+    const auto links = ui_source.find("document->GetElementsByTagName(links, \"button\")");
+    const auto target = ui_source.find("element->GetAttribute<Rml::String>(\"data-screen\"", links);
+    const auto click = ui_source.find("AddClickSoundListener(element,", target);
+    ASSERT_NE(ui_source.find("PushScreen(target, id);", click), std::string::npos);
+    const auto confirm = ui_source.find("GetElementById(\"load_selected_btn\")");
+    const auto listener = ui_source.find("AddClickSoundListener(load_button,", confirm);
+    const auto guard =
+        ui_source.find("m_loadWorldCallback && !m_selectedWorldId.empty()", listener);
+    const auto dispatch = ui_source.find("m_loadWorldCallback(m_selectedWorldId)");
+    ASSERT_NE(dispatch, std::string::npos);
+    EXPECT_LT(guard, dispatch);
 }
 TEST(WorldEntryWiring, CleanupDrainsReadersBeforeReleasingWorldAndSuppressesIncompleteSave) {
     const auto source = ReadSource("src/luminumbra_client/main_client.cpp");

@@ -93,8 +93,14 @@ injection skips shadow evaluation where the sun in-scatter is below 1e-5 per met
 otherwise it averages five depth comparisons over neighbouring froxels and floors
 sun visibility at 25%, with centre-tap tint. The fetch budget is pinned structurally;
 its appearance still requires attribution with volumetrics active.
-Orange-brown canopy hue remains unattributed;
-no palette or art change is justified by the code evidence alone.
+
+Low internal resolution can put the first upward sky-visibility sample back
+on the receiver's own G-buffer texel. Above the horizon its apparent depth gap
+can pass the ceiling test. Refining a crossing with foreground foliage can
+hit the same texel too. Both paths now treat an exact repeat of the decoded
+receiver as open. The smoke probe checks both position backends and a distinct
+overhead surface that must still occlude. This isolates a source of false
+ambient shade. The orange-brown hue in the audit still needs native attribution.
 A native review must locate the wedge in paired final/depth first, then compare
 fog opacity/color, cascade layers and matrices, sky LUT, SSAO and canopy controls.
 A clear-depth edge implicates coverage; a continuous fog term over discontinuous
@@ -102,6 +108,22 @@ lit terrain implicates lighting; a froxel edge requires volumetrics to be active
 A sky/terrain seam needs comparison with the sky source at the same sightline.
 Retain both yaws, both weather states and the exact pose receipts before assigning
 a producer or approving a correction.
+
+The high-view live-to-distant material seam is classified as aerial haze and
+detail continuity, not a material defect. In matched native captures the
+central and outer soil means went from 138/111/107 and 150/126/123 to 123/91/87
+and 123/91/88 with aerial perspective disabled, and raw albedo matched. Live and
+distant terrain share the `g_buffer.frag` material path: the same material LUT,
+triplanar albedo, detail layer and macro variation. Distant-only code covers
+ownership discards, the depth ray bias and the signed AO tag. Lighting skips sun
+and moon cascade shadows on tagged distant surfaces, so a shadowed slope can step
+at the ownership radius. That is a residency and view-range property for the
+longer-view work, not a palette or BRDF error. Fine normal detail still falls off
+outside the live ring. Surface and cave residency are finite. Distant terrain
+omits caves and live edits. Haze tuning and detail continuity remain authored work, and
+`RenderSmokeTest.AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear`
+keeps the haze term continuous across distant terrain. Individual cool pixels do
+not establish a defect.
 
 The GL-free bundle writer can publish supplied immutable completed-frame planes.
 Runtime scenario capture does not yet supply those planes or enable diagnostics.
@@ -457,7 +479,11 @@ invalid-coordinate and frozen-replay paths perform no inspector readback.
 **Freeze frame** retains one deferred albedo image, normal/material and depth
 textures together with that frame's IDs, camera and draw table. Frozen inspection
 uses only these retained attachments and metadata, even as the live camera and
-scene change. The panel previews the retained albedo image. Unfrozen inspection
+scene change, including while a contribution overlay is displayed. The panel previews
+the retained albedo image. Closing the inspector clears the frozen state and the
+preview, and the pass releases the retained attachments on the next frame. A failed
+zoom-target allocation keeps the sample buffer, so the next frozen inspection can
+recover. Unfrozen inspection
 captures a new frame only on request; **Refresh snapshot / inspect selected pixel**
 releases freeze and requests a new capture. Output resizing or render-scale changes
 clear the selected pixel, pending request and frozen frame, with a visible status.
@@ -577,7 +603,9 @@ means zero participating fragments, blue-to-yellow bands mean 1..15, and cyan me
 >=16 (saturation, never an exact count). Authored/impostor coverage refuses the view;
 forward and sky remain explicitly unavailable. The live inspector reads one selected
 top-left render texel on request through its fixed 48-byte record; it does not freeze
-counts or infer coverage from final colour. The last requested count stays visible
+counts or infer coverage from final colour. An explicitly selected `overdraw` view takes
+precedence over the global wireframe toggle, so the toggle never swaps the count replay
+for a wireframe mask; a pending request is dropped when the inspector closes. The last requested count stays visible
 until the next inspection or invalidation. Registered source and hidden-GL fixtures
 cover 0..17 overlapping quads, saturation, unavailable producers, state restoration
 and unchanged production colour/depth; native execution remains pending.
@@ -586,10 +614,11 @@ No forward, atmosphere, sky or shadow producer coverage is inferred here.
 ## C: Linux shader lane
 
 Add steps to the fast Linux lane on GitHub-hosted public-repository runners with
-zero extra billing. Install `glslang-tools` from apt. Compile on **every PR**,
-including documentation-only changes; this step must sit outside the native path
-gate. Do not add a required check, change rulesets, compiler/linker flags, build
-types or cache keys. Missing compiler or unclassified shader files fail the lane.
+zero extra billing. After checkout, run `tools/ci/apt_install.sh glslang-tools`.
+Compile on **every PR**, including documentation-only changes. Keep this step
+outside the native path gate. Do not add a required check or change rulesets,
+compiler/linker flags, build types or cache keys. Missing compiler or unclassified
+shader files fail the lane.
 
 Inventory every `res/shaders` file: `.vert`→vert, `.frag`→frag, `.geom`→geom,
 `.comp`→comp, `.tesc`→tesc, `.tese`→tese; `.glsl` fragments must be covered by
@@ -763,6 +792,10 @@ changing the offset binding from 6 to 5 failed the exact check and was restored
 byte-exactly. These replays verified renderer `llvmpipe (LLVM 20.1.2, 256 bits)`,
 GL 4.5 core, Mesa 25.2.8; they do not claim native target execution or qualify
 the D-lane runtime bundle metric.
+
+The scene harness expands quoted `#include` lines the way `Shader.cpp` does, reading each
+included file through the same recorded `Source()` path, so `static_wear.glsl` is a
+hashed scene input beside `static_asset.frag`.
 
 To compare or regenerate, first configure the existing opt-in scene target with
 `LUMINUMBRA_SHADER_SCENES=ON` and build `shader_scene_render_test`. Capture to a
@@ -1335,6 +1368,274 @@ palettes/encoder buffers count against this budget. Per-frame work is bounded by
 pixels and participating items, never a fresh whole-world scan; run analysis is
 O(frames × pixels × fixed metric count). Preflight bounds include readiness and
 all simulation/presentation substeps, not just saved frames.
+
+### Pixel defect detectors for captured frames
+
+`tools/frame_defects.py` holds deterministic, numpy-only detectors that run on a
+single RGB frame plus scene labels (weather, sun elevation). They are wired into
+`tools/visual_critique.py` (sweep cells and a `scene` subcommand for one
+`--scene-config` capture) and `tools/timelapse_critique.py` (per-frame flags and
+the frame JSON). Every flag blocks under `--strict`.
+
+| Flag | Defect | Runs when | Threshold state |
+| --- | --- | --- | --- |
+| `EDGE_BLACK_WEDGE` | near-black region touching the frame edge | always | native constants copied from the frame-health check |
+| `BRIGHT_SPECKS` | isolated bright dots | dry weather only | native constants, one flagged and one clean native sky crop |
+| `SNOW_RAIN_STREAKS` | thin falling streaks under snow | snow without rain or storm | provisional |
+| `DUSK_FOG_WEDGE` | large hard-edged triangular dark region in lit ground or fog | sun elevation -6 to 12 degrees | provisional |
+| `CANOPY_SHADOW_ORANGE` | shadows markedly warmer than the lit ground | sun elevation at least 20 degrees, not storm | provisional |
+
+The detectors use display luma in [0, 1]. Box averaging reduces the image by
+`max(1, floor((height + 400) / 800))` along each axis. Densities use megapixels
+at that scale. The two shadow checks halve both dimensions again if the
+result is at least 600 pixels tall. Boxes use inclusive source pixel coordinates.
+
+- **Floating dots** require at least 8 isolated components per megapixel.
+  Each contains at most 36 eight-connected pixels with luma at least 0.60
+  and contrast at least 0.25 above the surrounding 3–5 pixel square ring.
+  Ring standard deviation must be at most 0.05. Time-lapses require zero
+  weather, rain and storm intensities and zero live precipitation particles.
+  Older manifests lack the particle count and use intensities alone.
+- **Snow streaks** require at least 60 falling streaks per megapixel. Each
+  has 4–600 eight-connected pixels at least 0.06 above the ring mean,
+  ring standard deviation at most 0.08, principal length at least 8 pixels,
+  aspect ratio at least 3.5 and tilt within 35 degrees of vertical.
+- **Dusk fog wedges** are connected shadows in the lower 60% of the frame.
+  Luma must be below 55% of a lit row median of at least 0.08. The shadow
+  must cover 1.2% of the frame and span at least 12% of its height and
+  6% of its width. The fitted width must change by at least half the widest
+  row with R² at least 0.90. The median luma step across visible edges
+  must reach 0.12 using three pixels on each side.
+- **Canopy shadows** require luma at least 0.04 and below 60% of the local
+  mean within 18% of frame height. Shade must fill a square of radius 1.1%
+  of frame height. Orange-brown pixels have red above green above blue and
+  a warmth score `(R-B)/(R+B)` at least 0.10 above the nearby lit average.
+  They must cover at least 0.5% of the frame and half the qualifying shade.
+
+`tools/test_frame_defects.py` generates the synthetic fixtures and checks both
+native crops in `tools/testdata/frame_defects/`. Retune provisional thresholds
+with native recaptures and a matching fixture. Dark soil can mimic orange
+shade. A capture must show lit fog or canopy shade to test those defects.
+Unknown sun elevation skips both shadow checks. Solar time 0 is noon,
+0.25 is dusk and 0.5 is midnight. The client accepts `--timelapse-tod dusk`
+and the scene critique accepts `--time-of-day dusk`. Use numeric
+`"time_of_day": 0.25` in client scene JSON.
+
+`frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
+overlap per frame between two time-lapse analyses, so a wedge that keeps the same
+shape in a depth or normal debug view can be told apart from a shading-only one.
+`visual_critique.py scene <image> --config scene.json --strict` checks one
+scene capture with the weather and solar time from its config.
+
+#### World repetition
+
+Run the placement check without a renderer.
+
+```sh
+python3 -B tools/placement_repetition.py test/fixtures/world_content/placements.json --strict
+```
+
+The fixture covers a square kilometre. Each placement specifies a part, horizontal
+coordinates `x` and `z` in metres in [0, 1000), and `yaw_deg`. Give members of
+each vignette a shared `cluster` name, unique to that instance. The JSON report
+on stdout includes the following measurements. Any flag fails `--strict`.
+
+* `TIGHT_IDENTICAL_PLACEMENT` means the closest pair in a part and 30-degree
+  yaw bucket is less than 5 m apart. Buckets start at zero and wrap at 360.
+  A singleton has a null distance.
+* `DUPLICATE_CLUSTER` means two clusters within 500 m share the same parts,
+  facing buckets and relative offsets rounded to centimetres. Translation and
+  member order do not affect the match.
+* `UNIFORM_DENSITY` means the population standard deviation of placement counts
+  divided by their mean is below 0.15. Counts cover all 25 cells of side 200 m,
+  including empty cells, in rows of increasing z with x increasing within each row.
+
+For one run of the [forest route](@ref atlas-world-content-routes), put the
+ground, elevated and return captures in directories `0`, `1` and `2`
+respectively. Keep each endpoint's `scene.json` and `original.ppm` together.
+
+```sh
+python3 -B tools/visual_critique.py route "$FOREST_RUN" --strict
+```
+
+The command checks the requested poses, weather and solar time against the pinned
+recipe. Follow the route guide to verify the actual capture manifests. The command
+writes the usual `objective-critique.json` and Markdown reports. It scores each
+frame independently so the planned return to ground can reproduce the first view.
+Sweep and single-scene reports include the same `metrics.repetition` measurements.
+
+* `LUMA_TILE_REPEAT` blocks at 0.90 horizontal or vertical luma autocorrelation.
+  The detector subtracts row and column means in a window of up to 512 by 256
+  pixels in the bottom half.
+* `SKY_SILHOUETTE_REPEAT` blocks at 0.92 autocorrelation of the strongest
+  downward luma edge heights across the sky band. The report also gives an
+  eight-bin histogram of those heights.
+* `PATCH_REPEAT` blocks at 0.995 zero-mean normalized cross-correlation between
+  disjoint, detailed 16 by 16 patches sampled on a grid and around contrast edges.
+
+Both periodicity checks require a peak at least 0.3 above a preceding trough,
+a lag of at least four pixels and room for three periods. Patch sampling is
+bounded to 512 windows, so small copies between samples can escape detection.
+The provisional thresholds use synthetic controls in `tools/test_capture_repetition.py`.
+Confirm margins with native captures before retuning.
+
+#### Software GL controls for pixel defects
+
+These readbacks use controlled geometry and the production shaders. In the
+canopy test, the unmodified march at `130f365286` returned 0.062 visibility
+on open sky in both position modes. The corrected march returns 1.0 and
+reduces the read count on the repeated coarse sample from sixteen to eight.
+A distinct roof still gives less than 0.4 visibility.
+
+The following fault injections failed under llvmpipe. Restoring the current
+inputs passed the same probes. The controls isolate specific mechanisms.
+They cannot identify a pixel in a private capture.
+
+| Probe | Changed input | Observed failure |
+| --- | --- | --- |
+| `CoolSkyPreservesBrownSoilInGrazingShade` | Use pointwise Fresnel with the full sky irradiance | Blue exceeds green and green exceeds red at grazing incidence |
+| `DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround` | Restore additive caustics and broad shoreline foam from before `9fa0e11` | Peak channel 1.303, zero colored shallows against a minimum of 16 |
+| `AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear` | Treat reversed depth up to 0.0001 as clear | Distant haze drops to zero |
+| `FroxelSunVisibilityIsFilteredAndFlooredAcrossAShadowEdge` | Replace the visibility floor with a binary threshold at 0.5 | The fractional shadow transition disappears |
+| `AmbientDustNeverFormsBrightSpecksOverGround` | Use the particle fragment shader preceding `44f83bc7ba` | The ground probe counts nine bright specks |
+| `ReversedDepthSoftParticlesFadeAgainstGeometry` | Force snow to use the rain aspect of seven | The two orthogonal profiles cover 2 and 32 pixels |
+| `SnowSwitchRetiresStaleRainParticles` | Omit retirement on a precipitation switch | Old particles survive the switch |
+
+For the right edge, a separate 60-frame camera probe advanced yaw by 0.12
+degrees per frame from -159.15 degrees at pitch -3.4 degrees, vertical FOV 45
+and aspect 16/9. It unprojected points at normalized device X 0.995, Y in
+{-0.5, 0, 0.5} and reversed depth in {0.02, 0.005}. The frustum cache from
+before `5ac9691c3e` rejected 324 of 360 in-view points. Per-frame planes
+rejected zero. Both frame-health triangle and border tests passed. This
+measures plane errors independently of chunk bounds and the private camera.
+
+#### Midnight showcase
+
+Capture the grove, sunset vista and moon as three clear midnight stills on the
+default preset. The command creates a fresh directory for each camera's frames
+and saves, writes a critique JSON per view and assembles the GIF only if all
+three views pass their strict pixel checks.
+
+```bash
+out=$(mktemp -d)
+python3 -I -B tools/timelapse.py "$out/views" --midnight-showcase build/release/bin/luminumbra_client_app \
+  --fps 1 -o "$out/midnight.gif"
+```
+
+Use `--timelapse-moon` for the moon alone. It defaults to solar time 0.5,
+clear weather with zero cloud cover and full illumination. Set `LUMIN_MOON=1`
+to override any local phase setting. The camera follows the seasonal moon
+direction with the disc centred horizontally one third down the image.
+`--timelapse-tod` and a positive `--timelapse-daystep` can track it across
+midnight. Each tagged frame must show the disc.
+
+`tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
+with `render_settings.timelapse_camera` set to `moon` using the recorded camera
+and sun direction. The frame report includes `moon_disc_pixels`. An absent
+or offscreen disc raises `MOON_DISC_MISSING`. Grove and vista frames have
+no disc requirement. Use the offline critique for a single still because the
+native sequence verdict also requires a twilight passage.
+
+#### Native recapture for pixel defects
+
+From the checkout on a native graphics host, use the version-stamped client,
+matching QA client and the content pack actually loaded by both binaries.
+Set `CLIENT`, `QA_CLIENT` and `CONTENT_PACK` to those files. Choose a fresh
+private directory for `OUT`. The existing offline critiques require their
+usual image dependencies. The soil comparison uses only the Python standard library.
+
+```bash
+bash tools/rendering/acceptance/recapture_visual_defects.sh "$CLIENT" "$QA_CLIENT" "$CONTENT_PACK" "$OUT"
+```
+
+Keep the package version, hashes, configuration, reports and captures together.
+The script records input file hashes before and after the run. Verify the pack
+mount separately. Preserve earlier isolation, rejected-fit, quadrature, LUT
+lifecycle and water readbacks. The new captures use the current matrix poses.
+
+- Inspect settled Default/424242 ground at FOV 110 for cool shaded soil and
+  retained sand detail in quiet shallows. Compare against the water-off view.
+  For canopy shade compare both half-scale frames with the native-scale view.
+  The pair check verifies the actual G-buffer sizes and lighting uniforms.
+  Confirm shade is visible in the frames. Review the sweep's dusk
+  fog planes at both audited yaws and its down35 clear detail scores.
+- Compare snow with particles off and with the rain control. Check that
+  flakes are visible. A direct weather pin overrides the simulated weather
+  in the live manifest and terrain receipt, as it does in the overlay.
+  In schema 1, `live_menu_preview` mirrors `live_menu_preview_preference`.
+  Neither key indicates a menu draw. Check dry frames for bright specks and
+  review the culling pair at indices 40, 60, 95 and 133. This full-day pan
+  exercises the edge case independently of the private recording's camera.
+  The pair check requires all 145 camera poses and ticks to match, checks
+  the saved preference alias and verifies opposite culling settings.
+- Recheck the high pair with
+  `python3 -B tools/rendering/acceptance/visual_defect_pairs.py soil "$OUT/high" "$OUT/high-no-aerial"`.
+  The central third and outer thirds of the lower half are screen regions.
+  They only approximate residency. The comparison requires identical depth,
+  soil ID, albedo and normal at each retained pixel, at least 64 matches and
+  a majority of covered soil in each region. It reports mean linear albedo,
+  adjacent normal differences, opacity and display RGB. Aerial haze is the
+  leading explanation when the outer region is hazier and brighter in all
+  channels and disabling aerial removes over half the summed absolute RGB
+  difference. Exit 1 calls for inspection of the residual. Exit 2 means the
+  comparison lacks valid evidence. Neither result justifies a palette change.
+
+For a shorter fixed-camera check and an additional fog pair, use the following runs.
+
+Use a fresh output directory on a native graphics host. The paired runs
+change only live terrain frustum culling for camera and shadow submissions.
+`--no-terrain-culling` preserves mesh residency, far terrain selection and
+GPU face culling. Verify `render_settings.terrain_culling` in each manifest.
+The time-lapse records the native verdict separately from the offline checks.
+Run the critique for both captures even if a verdict flags a defect.
+
+```bash
+client=build/release/bin/luminumbra_client_app
+out=$(mktemp -d)
+common=(--no-audio --no-ui --auto-create-world --auto-enter-world --world-preset default)
+for mode in normal uncull; do
+  extra=()
+  if [ "$mode" = uncull ]; then extra=(--no-terrain-culling); fi
+  "$client" --hidden-window "${common[@]}" "${extra[@]}" --save-root "$out/$mode-saves" \
+    --timelapse-frames 97 --timelapse-tod dusk --timelapse-daystep 0.0104166667 \
+    --timelapse-ticks 60 --timelapse-weather clear --timelapse-dir "$out/$mode" \
+    --verdict-out "$out/$mode-verdict.json"
+  python3 -B tools/timelapse_critique.py analyze "$out/$mode" --strict \
+    --verdict "$out/$mode-verdict.json" --json "$out/$mode.json"
+done
+python3 -B tools/frame_defects.py compare "$out/normal.json" "$out/uncull.json"
+```
+
+The comparison reports the separate black screen-edge wedge. Inspect
+`dusk_fog_wedge` and `canopy_shadow` in the per-frame JSON for fog and shade.
+The `--timelapse-weather` option accepts only `clear`. For stills, use the
+matrix's dry and snow scenes and derive two identical fog views at dusk.
+Check that the ground view includes canopy shade and the elevated view
+shows lit fog. Adjust the camera in both fog recipes together if needed.
+
+```bash
+python3 -B tools/rendering/acceptance/scene_matrix.py --out "$out/scenes"
+python3 -B - "$out/scenes" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+config = json.loads((root / "elevated.clear.scene.json").read_text(encoding="utf-8"))
+config.update(time_of_day=0.25, weather={"type": "fog", "intensity": 0.8})
+for mode in ("normal", "uncull"):
+    config["screenshot"] = str(root / f"fog.{mode}.ppm")
+    (root / f"fog.{mode}.scene.json").write_text(json.dumps(config), encoding="utf-8")
+PY
+for scene in fog.normal fog.uncull ground.clear elevated.clear ground.snow; do
+  base="$out/scenes/$scene"
+  extra=()
+  if [ "$scene" = fog.uncull ]; then extra=(--no-terrain-culling); fi
+  "$client" --hidden-window "${common[@]}" "${extra[@]}" --save-root "$out/$scene-saves" --scene-config "$base.scene.json"
+  python3 -B tools/visual_critique.py scene "$base.ppm" --config "$base.scene.json" \
+    --strict --json "$base.critique.json"
+done
+```
 
 ### E2: temporal metrics and qualification
 

@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "ad71e65b71fad80a017001bb4d6fdfe200141631565389b1f41da3eb266ea06d",
+  "reason": "The shared input headers select 66 compiler and translation unit pairs, above the 40-pair CI limit. GCC and Clang checked the changed translation units directly. Run the bounded sample for transitive consumers."
+}

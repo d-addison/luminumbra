@@ -1,18 +1,16 @@
 #include "RenderPipeline.h"
-#include "../../include/luminumbra/core/Types.h"
+#include "Canopy.h"
 #include "CelestialBodyModel.h" //  Tier 1: the celestial-body seam
 #include "DiagnosticDrawTable.h"
 #include "DiagnosticReadback.h"
 #include "ExposureModel.h" //  rendering: SelectRenderExposure (manual EV precedence)
 #include "FarLodSystem.h"
-#include "FarVolumeGlBackend.h"
 #include "FarWorldReplay.h"
-#include "FarWorldReplayGl.h"
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
 #include "GraphicsRuntimeConfig.h"
-#include "ImpostorBake.h"  //  far-field tree impostor atlas (opt-in)
+#include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
 #include "Mesh.h"
 #include "PassShaderLayouts.h"
@@ -22,14 +20,18 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
-#include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
+#include "TreeAtlasBake.h"
 #include "UploadBudget.h"
 #include "WeatherOverlayModel.h"
 #include "core/EngineVersion.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
+#include "luminumbra/core/Types.h"
+#include "luminumbra_client/app/TraversalSoak.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"
@@ -37,13 +39,14 @@
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "passes/AerialPass.h"
 #include "passes/DebugViewPass.h" // render-only G-buffer debug visualizer (default-OFF)
-#include "passes/FinalBlitPass.h" // -T01: FinalBlit on the RenderContext seam
+#include "passes/DecalBoxPass.h"  // instanced oriented-box deferred decals (default-OFF)
 #include "passes/FoliagePass.h"
 #include "passes/FroxelPass.h"
 #include "passes/GBufferPass.h"
@@ -55,6 +58,7 @@
 #include "passes/ParticlePass.h"
 #include "passes/PassGlHelpers.h"    // Push and pop debug-group markers.
 #include "passes/PlantProcgenPass.h" //  render-only procedural plants (flag-gated)
+#include "passes/PostPass.h"
 #include "passes/ShadowPass.h"
 #include "passes/SkyboxPass.h"
 #include "passes/SsaoPass.h"
@@ -63,8 +67,15 @@
 #include "passes/WaterfallPass.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/Camera.h"
+#include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
+#include "rendering/rhi/gl/LegacyResources.h"
+#include "rendering/rhi/gl/Resources.h"
+#include "rhi/DrawResources.h"
+#include "rhi/FarDraw.h"
+#include "rhi/ParityTargets.h"
+#include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
@@ -86,6 +97,7 @@
 #include <random>
 #include <stb_image.h>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -97,6 +109,7 @@
 #include "SkyAtmosphereLut.ipp"
 
 namespace Luminumbra::Rendering {
+using GlResources = Rhi::Gl::Resources;
 
 namespace {
 
@@ -151,40 +164,7 @@ void delete_water_slot(WaterRenderData& data, RenderResourceRegistry& registry) 
     data = {};
 }
 
-bool is_valid_gl_object_name(GLenum identifier, GLuint name) {
-    switch (identifier) {
-        case GL_BUFFER:
-            return glIsBuffer(name) == GL_TRUE;
-        case GL_FRAMEBUFFER:
-            return glIsFramebuffer(name) == GL_TRUE;
-        case GL_PROGRAM:
-            return glIsProgram(name) == GL_TRUE;
-        case GL_QUERY:
-            return glIsQuery(name) == GL_TRUE;
-        case GL_RENDERBUFFER:
-            return glIsRenderbuffer(name) == GL_TRUE;
-        case GL_TEXTURE:
-            return glIsTexture(name) == GL_TRUE;
-        case GL_VERTEX_ARRAY:
-            return glIsVertexArray(name) == GL_TRUE;
-        default:
-            return true;
-    }
-}
-
-void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
-    if (name == 0) {
-        return;
-    }
-#ifdef GL_VERSION_4_3
-    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
-        glObjectLabel(identifier, name, -1, label.c_str());
-    }
-#else
-    (void)identifier;
-    (void)label;
-#endif
-}
+using PassGl::label_gl_object;
 
 std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, int layer) {
     std::vector<unsigned char> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) *
@@ -205,24 +185,6 @@ std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, 
     return pixels;
 }
 
-bool gl_extension_present(const char* extension_name) {
-    if (glGetStringi != nullptr) {
-        GLint extension_count = 0;
-        glGetIntegerv(GL_NUM_EXTENSIONS, &extension_count);
-        for (GLint i = 0; i < extension_count; ++i) {
-            const char* name =
-                reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
-            if (name != nullptr && std::strcmp(name, extension_name) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-    // Legacy (pre-3.0) contexts expose the extension list as a single string.
-    const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-    return extensions != nullptr && std::strstr(extensions, extension_name) != nullptr;
-}
-
 constexpr const char* kGpuTimerPassNames[] = {
     "shadow",          "gbuffer",       "ssao",
     "ssao_blur",       "lighting",      "water",
@@ -235,111 +197,11 @@ constexpr const char* kGpuTimerPassNames[] = {
 
 } // namespace
 
-// Owns the final colour step. The disabled branch delegates to the original
-// blit verbatim; the shared screen quad is supplied by the pipeline.
-class PostPass {
-public:
-    void init(const std::filesystem::path& root, RenderResourceRegistry& registry) {
-        m_shader = std::make_unique<Shader>((root / "res/shaders/ssao.vert").string().c_str(),
-                                            (root / "res/shaders/post.frag").string().c_str());
-        const auto* layout = FindPassExpectedLayout("post");
-        if (!m_shader->IsValid() || !layout || !m_shader->ValidateLayout(*layout))
-            throw std::runtime_error("Post shader initialization failed");
-
-        // Fixed bound: 32^3 RGBA texels (512 KiB of CPU float upload data).
-        constexpr u32 size = 32;
-        std::vector<float> texels(size * size * size * 4u);
-        for (u32 blue = 0; blue < size; ++blue)
-            for (u32 green = 0; green < size; ++green)
-                for (u32 red = 0; red < size; ++red) {
-                    const auto offset = ((blue * size + green) * size + red) * 4u;
-                    texels[offset] = static_cast<float>(red) / (size - 1u);
-                    texels[offset + 1u] = static_cast<float>(green) / (size - 1u);
-                    texels[offset + 2u] = static_cast<float>(blue) / (size - 1u);
-                    texels[offset + 3u] = 1.0f;
-                }
-        TextureDesc desc;
-        desc.width = desc.height = desc.depth = size;
-        desc.internal_format = GL_RGBA16F;
-        desc.format = GL_RGBA;
-        desc.type = GL_FLOAT;
-        desc.min_filter = desc.mag_filter = GL_LINEAR;
-        desc.wrap_s = desc.wrap_t = desc.wrap_r = GL_CLAMP_TO_EDGE;
-        desc.expected_layout = "sampled";
-        desc.debug_label = "post_look_lut";
-        m_lut = registry.create_texture("post_look_lut", desc).id;
-        if (!m_lut)
-            throw std::runtime_error("Post LUT allocation failed");
-        glTextureSubImage3D(m_lut, 0, 0, 0, 0, size, size, size, GL_RGBA, GL_FLOAT, texels.data());
-        if (glGetError() != GL_NO_ERROR)
-            throw std::runtime_error("Post LUT upload failed");
-    }
-
-    void destroy(RenderResourceRegistry& registry) {
-        registry.destroy_owned("post_look_lut");
-        m_lut = 0;
-        m_shader.reset();
-    }
-
-    Shader* shader() const {
-        return m_shader.get();
-    }
-    u32 lut() const {
-        return m_lut;
-    }
-
-    void execute(const RenderContext& ctx, u32 scene_color, bool enabled) const {
-        if (!enabled) {
-            FinalBlitPass{}.execute(ctx);
-            return;
-        }
-        LUMIN_PROFILE_ZONE_N("GL PostPass.execute");
-        const GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
-        const GLboolean blend_enabled = glIsEnabled(GL_BLEND);
-        const GLboolean cull_enabled = glIsEnabled(GL_CULL_FACE);
-        GLint viewport[4]{};
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ctx.dest_fbo().id);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glViewport(
-            0, 0, static_cast<GLsizei>(ctx.dest_width()), static_cast<GLsizei>(ctx.dest_height()));
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_BLEND);
-        glDisable(GL_CULL_FACE);
-        m_shader->use();
-        m_shader->setInt("u_scene", 0);
-        m_shader->setInt("u_lookLut", 1);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, scene_color);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_3D, m_lut);
-        glBindVertexArray(ctx.screen_quad_vao);
-        AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
-        glBindVertexArray(0);
-        glBindTexture(GL_TEXTURE_3D, 0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        if (depth_enabled)
-            glEnable(GL_DEPTH_TEST);
-        if (blend_enabled)
-            glEnable(GL_BLEND);
-        if (cull_enabled)
-            glEnable(GL_CULL_FACE);
-        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    }
-
-private:
-    std::unique_ptr<Shader> m_shader;
-    u32 m_lut = 0;
-};
-
 // --- CONSTRUCTOR / DESTRUCTOR ---
 
-// Exists only under the command-line diagnostics opt-in. Fixed renderer limits
-// bound wanted sets to 512 keys; the two scratch vectors reserve that bound once.
-struct RenderPipeline::FarSessionDiagnostics {
-    FarSessionDiagnostics(JobSystem& workers, const FarSessionHost& callbacks)
+// A Ladder session reserves both bounded wanted sets once.
+struct RenderPipeline::FarSessionState {
+    FarSessionState(JobSystem& workers, const FarSessionHost& callbacks)
         : jobs(workers)
         , host(callbacks) {
         wanted.reserve(512);
@@ -350,6 +212,21 @@ struct RenderPipeline::FarSessionDiagnostics {
     std::unique_ptr<FarWorldSessionController> controller;
     std::vector<World::FarTileKey> wanted, previous;
     bool attempted = false, paused = false;
+    bool pumped_while_settling = false;
+    FarStreamWait stream_wait;
+    double wait_ms = 0, pump_ms = 0;
+
+    bool awaiting_authority() const {
+        if (!controller)
+            return !attempted;
+        using Phase = FarWorldSessionController::Phase;
+        const auto phase = controller->phase();
+        return phase == Phase::Source || phase == Phase::Planning || phase == Phase::Admission;
+    }
+
+    bool defer_loading_warmup() const {
+        return host.defer_loading_warmup || (host.benchmark_warmup && host.benchmark_warmup());
+    }
 };
 
 RenderPipeline::RenderPipeline()
@@ -365,6 +242,7 @@ RenderPipeline::RenderPipeline()
     , m_foliage_pass(std::make_unique<FoliagePass>())
     , m_plant_procgen_pass(std::make_unique<PlantProcgenPass>())
     , m_ground_decal_pass(std::make_unique<GroundDecalPass>())
+    , m_decal_box_pass(std::make_unique<DecalBoxPass>())
     , m_debug_view_pass(std::make_unique<DebugViewPass>())
     , m_post_pass(std::make_unique<PostPass>())
     , m_aerial_pass(std::make_unique<AerialPass>())
@@ -385,12 +263,16 @@ RenderPipeline::RenderPipeline()
                  .time_seconds = m_shadow_pass->tree_caster_time(),
                  .cascade = cascade,
                  .static_model_texture_array = static_model_texture_array(),
-                 .static_model_tex = lookup});
+                 .static_model_tex = lookup,
+                 .detail = &m_last_render_pass_stats.model_detail.shadow_cascades.at(
+                     static_cast<std::size_t>(cascade))});
         });
     m_foliage_pass->begin_ground_frame();
     m_render_registry.track_backing_allocation("terrain_pool",
                                                m_chunk_geometry_pool.storage_bytes());
     m_render_registry.track_backing_allocation("legacy_far", m_legacy_far_resident_bytes);
+    m_render_registry.track_backing_allocation("authored_textures",
+                                               m_gbuffer_pass->texture_residency().bytes);
     const auto track_texture = [this](const char* name,
                                       const u32& id,
                                       u32 width,
@@ -405,27 +287,6 @@ RenderPipeline::RenderPipeline()
         desc.internal_format = format;
         m_render_registry.track_texture_allocation(name, id, desc, levels);
     };
-    track_texture("terrain_albedo",
-                  m_terrainTextureArray,
-                  kTerrainTextureResolution,
-                  kTerrainTextureResolution,
-                  5,
-                  GL_SRGB8_ALPHA8,
-                  11);
-    track_texture("terrain_normal",
-                  m_terrainNormalArray,
-                  kTerrainTextureResolution,
-                  kTerrainTextureResolution,
-                  5,
-                  GL_RGBA8,
-                  11);
-    track_texture("terrain_roughness",
-                  m_terrainRoughnessArray,
-                  kTerrainTextureResolution,
-                  kTerrainTextureResolution,
-                  5,
-                  GL_RGBA8,
-                  11);
     track_texture("skinned_array",
                   m_skinnedTextureArray,
                   kSkinnedTextureResolution,
@@ -455,7 +316,6 @@ RenderPipeline::RenderPipeline()
                   GL_RGBA8,
                   10);
     track_texture("material_lut", m_materialLUT, 256, 4, 1, GL_RGBA8, 1);
-    track_texture("ssao_noise", m_ssao_pass->ssao().noiseTexture, 4, 4, 1, GL_RGB16F, 1);
     m_render_registry.track_buffer_allocation(
         "screen_quad", m_screen_quad_vbo, 20u * sizeof(float));
     // Unregistered: foliage, froxels, glass, readback, cached meshes, sky and
@@ -467,6 +327,22 @@ RenderPipeline::RenderPipeline()
 void RenderPipeline::UpdateScentDecals(const ScentFieldRenderMirror& mirror) {
     if (m_ground_decal_pass)
         m_ground_decal_pass->update_scent(mirror);
+}
+
+void RenderPipeline::UpdateGroundTraces(const TraceFieldRenderMirror& mirror) {
+    if (m_ground_decal_pass && m_foliage_pass)
+        m_foliage_pass->set_traces(m_ground_decal_pass->update_traces(mirror));
+}
+
+// Box decals: render-only, derived from retained part state each frame (docs/decals.md).
+void RenderPipeline::SetDecalInstances(std::vector<DecalWorldInstance> instances) {
+    if (m_decal_box_pass)
+        m_decal_box_pass->set_instances(std::move(instances));
+}
+
+void RenderPipeline::SetDecalQuality(Materials::DecalQuality quality) {
+    if (m_decal_box_pass)
+        m_decal_box_pass->set_quality(quality);
 }
 
 // Render-only debug-view override (0 = off). Never feeds world_hash.
@@ -488,10 +364,120 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
     m_taau_frame = 0;
     m_taau_jitter_ndc = glm::vec2(0.0f);
     m_taau_pass->invalidate_history();
+    m_prev_motion_valid = false;
 }
 
 bool RenderPipeline::taau_history_valid() const {
     return m_taau_pass->history_valid();
+}
+
+void RenderPipeline::set_canopy(Canopy tree) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    m_canopies = {std::make_shared<const Canopy>(std::move(tree))};
+}
+
+void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit,
+                                         const std::string& anchor,
+                                         std::vector<Canopy> trees) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    const auto& parts = kit.speciesVariants.at(anchor);
+    if (parts.size() != trees.size() || parts.empty() || parts.size() > 5)
+        throw std::invalid_argument("missing canopy variants for " + anchor);
+    decltype(m_canopies) ordered;
+    for (const auto& part : parts) {
+        const auto match = std::find_if(
+            trees.begin(), trees.end(), [&](const auto& tree) { return tree.part == part; });
+        if (match == trees.end())
+            throw std::invalid_argument("missing canopy part " + part);
+        if (!ordered.empty() && ordered.front()->impostorRange != match->impostorRange)
+            throw std::invalid_argument("inconsistent species impostor range " + anchor);
+        ordered.push_back(std::make_shared<const Canopy>(std::move(*match)));
+    }
+    m_canopies = std::move(ordered);
+}
+
+float RenderPipeline::tree_height_bound() const {
+    float bound = 0.0f;
+    for (const auto& canopy : m_canopies) {
+        if (canopy)
+            bound = std::max(bound, canopy->center.y + canopy->radius);
+    }
+    if (bound > 0.0f)
+        return bound;
+    return m_treeImpostorRadius > 0 ? m_treeImpostorCenter.y + m_treeImpostorRadius : 0;
+}
+
+CanopySource RenderPipeline::canopy_source(const glm::vec3& camera) const {
+    return m_gbuffer_pass->canopy_source(camera, tree_impostor_enabled());
+}
+
+void RenderPipeline::refresh_tree_atlases(TexturePoolConfig pool, bool shared) {
+    const auto tier = TreeAtlasFor(pool);
+    const auto count = std::max(std::size_t{1}, m_canopies.size());
+    const auto plan = PlanTreeAtlases(pool, count, shared);
+    if (m_treeImpostorsEnabled && plan.sets == m_treeAtlasPlan.sets &&
+        plan.side == m_treeAtlasPlan.side && tier.grid.gridResolution == m_treeImpostorGrid) {
+        m_treeAtlasPlan = plan;
+        return;
+    }
+
+    // Stage a complete replacement before retiring the old generations. Pool
+    // changes reuse the packed chain, and sharing releases the unused copies.
+    auto bakes = m_treeBakes;
+    if (!bakes.empty() && bakes.front()->grid != tier.grid.gridResolution)
+        bakes.clear();
+    bakes.resize(plan.sets);
+    std::vector<Rhi::ImpostorImages> extra(plan.sets ? plan.sets - 1 : 0);
+    Rhi::ImpostorImages primary;
+    try {
+        for (std::size_t i = 0; i < plan.sets; ++i) {
+            const auto* tree = m_canopies.empty() ? nullptr : m_canopies[i].get();
+            if (!bakes[i]) {
+                bakes[i] = std::make_shared<TreeAtlasBake>(
+                    BakeRuntimeTreeAtlas(m_root_path.string(), TreeMaterials(*this), tier, tree));
+            }
+            auto part = i ? tree->part : std::string{};
+            if (m_treeAtlasAlternate)
+                part = "alternate." + part;
+            auto ia = bakes[i]->upload(plan.first);
+            if (ia.drawable()) {
+                auto& images = i ? extra[i - 1] : primary;
+                images = ia.adopt(m_render_registry, plan.side, part);
+            } else {
+                if (tree || m_treeImpostorsEnabled)
+                    throw std::runtime_error("tree atlas refused " + part + ": " + ia.error);
+                m_treeImpostorCoverage = ia.alpha_coverage;
+                LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
+                return;
+            }
+        }
+    } catch (...) {
+        primary.retire(m_render_registry);
+        for (auto& images : extra)
+            images.retire(m_render_registry);
+        throw;
+    }
+    m_treeImpostorImages.retire(m_render_registry);
+    for (auto& images : m_treeVariantImages)
+        images.retire(m_render_registry);
+    m_treeImpostorImages = primary;
+    m_treeVariantImages = std::move(extra);
+    m_treeBakes = std::move(bakes);
+    m_treeAtlasAlternate = !m_treeAtlasAlternate;
+    m_treeAtlasPlan = plan;
+    m_treeImpostorsEnabled = !m_treeBakes.empty();
+    if (m_treeImpostorsEnabled) {
+        const auto& first = *m_treeBakes.front();
+        m_treeImpostorCoverage = first.coverage;
+        m_treeImpostorGrid = first.grid;
+        m_treeImpostorRadius = first.radius;
+        m_treeImpostorCenter = glm::vec3(first.center.x, first.center.y, first.center.z);
+        m_treeImpostorRange = m_canopies.empty()
+                                  ? tier.range
+                                  : std::min(tier.range, m_canopies.front()->impostorRange);
+    }
 }
 
 bool RenderPipeline::startup(u32 screen_width,
@@ -501,6 +487,7 @@ bool RenderPipeline::startup(u32 screen_width,
     glClearDepth(0.0);
     glDepthFunc(GL_GREATER);
     m_started = false;
+    m_mid_frame_program_creations = 0;
     m_screen_width = screen_width;
     m_screen_height = screen_height;
     // render-scale knob. m_render_scale is seeded from resolved graphics before
@@ -515,9 +502,8 @@ bool RenderPipeline::startup(u32 screen_width,
         if (Core::ParseNumber(*value, scale) && scale > 0.0f)
             m_render_scale = std::clamp(scale, 0.5f, 1.0f);
     }
-    // Internal (scaled) render extent = round(output * scale); at 1.0, lround(N*1.0f)==N.
-    m_internal_width = static_cast<u32>(std::lround(m_screen_width * m_render_scale));
-    m_internal_height = static_cast<u32>(std::lround(m_screen_height * m_render_scale));
+    m_internal_width = HistoryRenderExtent(m_screen_width, m_render_scale);
+    m_internal_height = HistoryRenderExtent(m_screen_height, m_render_scale);
     // log the resolved scale so the active render resolution is observable (which of
     // resolved graphics / LUMIN_RENDER_SCALE won, and the internal extent the scene renders at).
     LUMINUMBRA_CORE_INFO(" render_scale {} -> internal {}x{} (output {}x{})",
@@ -531,7 +517,7 @@ bool RenderPipeline::startup(u32 screen_width,
     try {
         // startup runs after successful GL loading, with the client context
         // current. Never capture a GL context in the independent constructor.
-        m_far_world->InstallBackend(std::make_unique<FarVolumeGlDriver>());
+        m_far_world->InstallBackend(Rhi::make_far_volume_driver());
         set_default_shadow_cascade_splits(m_shadow_pass->shadow_map());
 
         init_shaders();
@@ -550,63 +536,68 @@ bool RenderPipeline::startup(u32 screen_width,
                           screen_width,
                           screen_height); // OUTPUT res: TAAU history/backbuffer stay at output
         init_halfres_cloud();             // no-op unless cloud quality was set > 0 before startup
-        m_skybox_pass->init_geometry();
+        m_skybox_pass->init_geometry(&m_render_registry);
         m_particle_pass->init_buffers(); //  persistent-mapped instance pool
         m_foliage_pass->init_buffers();  //  persistent-mapped scatter pool
         m_foliage_pass->use_rendered_ground();
         m_plant_procgen_pass->init_buffers(); //  dedicated procgen plant VAO/VBO/EBO
         m_ground_decal_pass->init_buffers();  // decal VAO + lazy scent texture
-        m_debug_view_pass->init_buffers();    // render-only debug-view VAO (default-OFF)
+        m_decal_box_pass->init_buffers();     // box-decal VAO, instance UBO, atlas
+        if (!m_decal_manifest) {
+            // Optional data: a missing or invalid manifest leaves the pass inactive, which
+            // issues no GL call (the scene stays byte-identical).
+            try {
+                m_decal_manifest =
+                    std::make_unique<Materials::DecalManifest>(Materials::DecalManifest::LoadFile(
+                        (m_root_path / "data/common/decal_stamps.json").string()));
+            } catch (const std::invalid_argument&) {
+                m_decal_manifest.reset();
+            }
+        }
+        if (m_decal_manifest)
+            m_decal_box_pass->configure(*m_decal_manifest);
+        m_debug_view_pass->init_buffers(); // render-only debug-view VAO (default-OFF)
         load_material_texture_lut();
+        load_surface_profiles();
         init_terrain_textures();
         init_skinned_texture_array();
         if (m_staticModelContentEnabled)
             register_static_model_textures(); // Tree-part bark and leaf textures.
-        //  far-field tree impostors: DEFAULT ON (set LUMIN_TREE_IMPOSTORS=0 to disable for
-        // an A/B). Perf-validated win (render-benchmark forest_dense), scales with far tree count.
-        // Bake the atlas now that the tree textures are loaded; the GBuffer LOD3 path samples it.
-        if (m_staticModelContentEnabled &&
-            TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"))) {
-            OctaImpostorGrid g;
-            g.gridResolution = 12;
-            g.tileResolution = 384;
-            const ImpostorAtlasTextures ia =
-                BakeTreeImpostorAtlasToTextures(m_root_path.string(), *this, g);
-            m_treeImpostorCoverage = ia.alpha_coverage;
-            if (ia.drawable()) {
-                m_treeImpostorAlbedo = ia.albedoTex;
-                m_treeImpostorNormal = ia.normalTex;
-                m_treeImpostorGrid = ia.grid;
-                m_treeImpostorAtlasSize = g.gridResolution * g.tileResolution;
-                TextureDesc atlas;
-                atlas.width = static_cast<u32>(m_treeImpostorAtlasSize);
-                atlas.height = atlas.width;
-                atlas.internal_format = GL_RGBA8;
-                m_render_registry.track_texture_allocation(
-                    "tree_impostor_albedo", m_treeImpostorAlbedo, atlas);
-                m_render_registry.track_texture_allocation(
-                    "tree_impostor_normal", m_treeImpostorNormal, atlas);
-                m_treeImpostorRadius = ia.radius;
-                m_treeImpostorCenter = glm::vec3(ia.center.x, ia.center.y, ia.center.z);
-                m_treeImpostorsEnabled = true;
-                LUMINUMBRA_CORE_INFO(
-                    "Tree impostors ON: atlas baked ({}x{} grid, {}px tiles, radius {:.1f})",
-                    ia.grid,
-                    ia.grid,
-                    g.tileResolution,
-                    ia.radius);
-            } else if (!ia.alpha_coverage.refused()) {
-                LUMINUMBRA_CORE_WARN("Tree impostor bake failed: {}", ia.error);
-            }
-        }
         init_material_lut();
+        const bool requested =
+            TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
+        if (m_staticModelContentEnabled) {
+            // Qualify every authored mesh chain against its pinned cameras,
+            // even when only one representative will be resident.
+            for (const auto& tree : m_canopies) {
+                auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
+                const bool valid = ia.drawable();
+                ia.discard();
+                if (!valid)
+                    throw std::runtime_error("canopy refused " + tree->part + ": " + ia.error);
+            }
+            if (requested) {
+                auto pool = m_texture_pool;
+                pool.pinned = m_render_registry.tracked_texture_bytes();
+                refresh_tree_atlases(pool, m_sharedTreeImpostors);
+            }
+            if (!m_canopies.empty())
+                m_gbuffer_pass->bind_canopies(m_canopies);
+        }
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
-        init_mdi_buffers(); // terrain command/origin stream
-        init_sky_lut();     //  Hillaire 2020 scattering LUT precompute
+        // Menu/preview and direct world entry can render without PrepareHorizon.
+        // Compile the sky kernels outside the timed LUT precompute as well.
+        prewarm_lazy_programs();
+        init_sky_lut();
 
         m_gbuffer_pass->init_instanced_static_mesh(m_root_path);
         m_gbuffer_pass->init_skinned_mesh(m_root_path);
+        if (!m_render_registry.reserve_palette_history(m_palette_history_cap)) {
+            LUMINUMBRA_CORE_ERROR("Could not reserve skinned palette history");
+            cleanup_gpu_resources();
+            return false;
+        }
 
         refresh_render_pass_metadata();
         m_started = true;
@@ -623,6 +614,10 @@ bool RenderPipeline::startup(u32 screen_width,
 }
 
 void RenderPipeline::shutdown() {
+    if (m_started) {
+        LUMINUMBRA_CORE_INFO("[shader-programs] summary mid_frame_creations={}",
+                             m_mid_frame_program_creations);
+    }
     end_diagnostic_capture();
     cleanup_gpu_resources();
 }
@@ -638,8 +633,8 @@ void RenderPipeline::end_diagnostic_capture() {
 }
 
 bool RenderPipeline::diagnostic_capture_destination_available(
-    const std::filesystem::path& capture) const {
-    return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics);
+    const std::filesystem::path& capture, std::span<const std::filesystem::path> sidecars) const {
+    return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics, false, sidecars);
 }
 
 struct RenderPipeline::CaptureDestinationReservation::State {
@@ -650,7 +645,9 @@ struct RenderPipeline::CaptureDestinationReservation::State {
 };
 
 RenderPipeline::CaptureDestinationReservation::CaptureDestinationReservation(
-    const RenderPipeline& pipeline, const std::filesystem::path& capture)
+    const RenderPipeline& pipeline,
+    const std::filesystem::path& capture,
+    std::span<const std::filesystem::path> sidecars)
     : disabled_(!pipeline.capture_diagnostics_enabled()) {
     if (disabled_ || capture.empty() || capture.filename().empty()) {
         return;
@@ -673,7 +670,8 @@ RenderPipeline::CaptureDestinationReservation::CaptureDestinationReservation(
         // CREATE_NEW on Windows and exclusive fopen on POSIX; no payload write
         // can precede this reservation. Rollback removes only its bound identity.
         pending->journal.write_file(marker, "");
-        if (DiagnosticCaptureDestinationAvailable(capture, pipeline.m_capture_diagnostics, true)) {
+        if (DiagnosticCaptureDestinationAvailable(
+                capture, pipeline.m_capture_diagnostics, true, sidecars)) {
             state_ = std::move(pending);
         }
     } catch (const std::exception&) {
@@ -747,6 +745,16 @@ private:
     }
     Persistence::CreatedWorldArtifacts journal_;
 };
+
+// Removes the manifest this capture published under its destination reservation.
+// An absent manifest needs no cleanup; a failed removal has nothing further to
+// report beyond the refusal the caller already returns.
+void RetractPublishedCaptureManifest(const std::filesystem::path& capture) noexcept {
+    try {
+        std::error_code error;
+        (void)std::filesystem::remove(CaptureManifestPath(capture), error);
+    } catch (...) {}
+}
 } // namespace
 
 CaptureManifestInput RenderPipeline::diagnostic_capture_manifest() const {
@@ -796,8 +804,19 @@ bool RenderPipeline::capture_diagnostics(const std::filesystem::path& capture) {
     if (capture.empty() || capture.filename().empty()) {
         return false;
     }
+    // The caller published this capture's manifest before reaching here, and the
+    // rollback can only take ownership of an already published file. If taking
+    // it fails (descriptor exhaustion, an unreadable manifest), the destructor
+    // below never exists to retract it, so retract directly instead of leaving a
+    // complete manifest that has no diagnostics behind it.
+    std::optional<DiagnosticManifestRollback> manifest_rollback;
     try {
-        DiagnosticManifestRollback manifest_rollback(capture);
+        manifest_rollback.emplace(capture);
+    } catch (const std::exception&) {
+        RetractPublishedCaptureManifest(capture);
+        return false;
+    }
+    try {
         if (!diagnostic_capture_ready()) {
             return false;
         }
@@ -812,7 +831,7 @@ bool RenderPipeline::capture_diagnostics(const std::filesystem::path& capture) {
         const bool captured =
             m_diagnostic_capture->finish(capture, m_capture_diagnostics, frame, gbuffer());
         if (captured) {
-            manifest_rollback.preserve();
+            manifest_rollback->preserve();
             cleanup.retain();
         }
         return captured;
@@ -840,6 +859,50 @@ const FrameBufferObject& RenderPipeline::lighting_fbo() const {
     return m_lighting_pass->lighting_fbo();
 }
 
+// Only the dispatch legs retarget. Preparation depends on the original
+// offscreen state, and the frame already owns its timer queries.
+class RenderPipeline::ParityDispatch {
+public:
+    explicit ParityDispatch(RenderPipeline& pipeline)
+        : pipeline_(pipeline)
+        , active_(pipeline.m_offscreen_target_active)
+        , fbo_(pipeline.m_offscreen_target_fbo)
+        , width_(pipeline.m_offscreen_target_w)
+        , height_(pipeline.m_offscreen_target_h)
+        , suppressed_(pipeline.m_gpu_timers_suppressed) {
+        pipeline_.m_gpu_timers_suppressed = true;
+    }
+    ParityDispatch(const ParityDispatch&) = delete;
+    ParityDispatch& operator=(const ParityDispatch&) = delete;
+    ~ParityDispatch() {
+        restore_target();
+        pipeline_.m_gpu_timers_suppressed = suppressed_;
+    }
+
+    bool
+    render_to(const Camera& camera, const Rhi::ParityTargets& targets, Rhi::TargetHandle target) {
+        const auto fbo = targets.framebuffer(target);
+        if (!fbo)
+            return false;
+        pipeline_.set_offscreen_target(fbo, pipeline_.m_screen_width, pipeline_.m_screen_height);
+        pipeline_.dispatch_stages(camera);
+        return Rhi::ParityTargets::clean();
+    }
+
+    void restore_target() {
+        pipeline_.m_offscreen_target_active = active_;
+        pipeline_.m_offscreen_target_fbo = fbo_;
+        pipeline_.m_offscreen_target_w = width_;
+        pipeline_.m_offscreen_target_h = height_;
+    }
+
+private:
+    RenderPipeline& pipeline_;
+    bool active_;
+    u32 fbo_, width_, height_;
+    bool suppressed_;
+};
+
 bool RenderPipeline::capture_frame_parity(const Camera& camera,
                                           const std::filesystem::path& out_dir) {
     // see the header contract. The normal render loop prepared (and
@@ -866,64 +929,26 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
     if (!CapturePixelBytes(w, h, 4, capture_bytes))
         return false;
 
-    // Resource allocation during redispatch can consume GL error state.
-    // Refuse a faulty prepared frame before any capture work can clear it.
-    if (glGetError() != GL_NO_ERROR) {
+    if (!Rhi::ParityTargets::clean()) {
         return false;
     }
 
-    auto make_target = [&](GLuint& fbo, GLuint& tex) {
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        label_gl_object(GL_TEXTURE, tex, "render_pipeline.tex");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        label_gl_object(GL_FRAMEBUFFER, fbo, "render_pipeline.fbo");
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    };
-    GLuint fboA = 0, texA = 0, fboB = 0, texB = 0;
-    make_target(fboA, texA);
-    bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-    make_target(fboB, texB);
-    ok = ok && (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-
-    // The prepared frame was built under the NORMAL target state: prepare behavior
-    // keys off m_offscreen_target_active, e.g. the far-LOD skip. Only the DISPATCH
-    // legs retarget. Save + restore exactly.
-    const bool prev_active = m_offscreen_target_active;
-    const u32 prev_fbo = m_offscreen_target_fbo;
-    const u32 prev_w = m_offscreen_target_w;
-    const u32 prev_h = m_offscreen_target_h;
-    // The frame's real dispatch already recorded this frame's GPU timer ring slot;
-    // the two parity legs must not double-issue timestamp queries.
-    m_gpu_timers_suppressed = true;
-
-    set_offscreen_target(fboA, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-    set_offscreen_target(fboB, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-
-    m_gpu_timers_suppressed = false;
-    m_offscreen_target_active = prev_active;
-    m_offscreen_target_fbo = prev_fbo;
-    m_offscreen_target_w = prev_w;
-    m_offscreen_target_h = prev_h;
-
-    auto read_rgba = [&](GLuint fbo, std::vector<std::uint8_t>& px) {
-        px.assign(capture_bytes, 0u);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    };
-    std::vector<std::uint8_t> pxA, pxB;
-    read_rgba(fboA, pxA);
-    read_rgba(fboB, pxB);
-
-    ok = ok && glGetError() == GL_NO_ERROR;
+    const Rhi::Extent output{m_screen_width, m_screen_height};
+    std::vector<std::uint8_t> pxA(capture_bytes), pxB(capture_bytes);
+    {
+        Rhi::ParityTargets targets(m_render_registry);
+        const auto a = targets.create_rgba(output);
+        if (!a)
+            return false;
+        const auto b = targets.create_rgba(output);
+        if (!b)
+            return false;
+        ParityDispatch dispatch(*this);
+        if (!dispatch.render_to(camera, targets, a) || !dispatch.render_to(camera, targets, b) ||
+            !targets.read_rgba(a, output, pxA) || !targets.read_rgba(b, output, pxB))
+            return false;
+    }
+    bool ok = Rhi::ParityTargets::clean();
     const auto flip = InProcessFlip::ComputeLumaFlip(pxA.data(), pxB.data(), w, h);
 
     std::error_code ec;
@@ -959,12 +984,6 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
         const bool report_written = CloseCaptureFile(j);
         ok = report_written && ok;
     }
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fboA);
-    glDeleteFramebuffers(1, &fboB);
-    glDeleteTextures(1, &texA);
-    glDeleteTextures(1, &texB);
 
     if (flip.score != 0.0) {
         LUMINUMBRA_CORE_ERROR(
@@ -1009,31 +1028,10 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
     if (!CapturePixelBytes(w, h, 4, capture_bytes))
         return false;
 
-    // Resource allocation during redispatch can consume GL error state.
-    // Refuse a faulty prepared frame before any capture work can clear it.
-    if (glGetError() != GL_NO_ERROR) {
+    if (!Rhi::ParityTargets::clean()) {
         return false;
     }
 
-    auto make_target = [&](GLuint& fbo, GLuint& tex) {
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        label_gl_object(GL_TEXTURE, tex, "render_pipeline.tex");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        label_gl_object(GL_FRAMEBUFFER, fbo, "render_pipeline.fbo");
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    };
-    auto read_rgba = [&](GLuint fbo, std::vector<std::uint8_t>& px) {
-        px.assign(capture_bytes, 0u);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    };
     auto write_ppm = [&](const std::vector<std::uint8_t>& px,
                          const std::filesystem::path& path) -> bool {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -1046,56 +1044,51 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
         return CloseCaptureFile(f);
     };
 
-    GLuint fbo_reference = 0, tex_reference = 0;
-    GLuint fbo_scale1 = 0, tex_scale1 = 0;
-    GLuint fbo_scale067 = 0, tex_scale067 = 0;
-    make_target(fbo_reference, tex_reference);
-    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    make_target(fbo_scale1, tex_scale1);
-    ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    make_target(fbo_scale067, tex_scale067);
-    ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-
+    const Rhi::Extent output{m_screen_width, m_screen_height};
     const float previous_scale = m_render_scale;
-    const bool previous_target_active = m_offscreen_target_active;
-    const u32 previous_target_fbo = m_offscreen_target_fbo;
-    const u32 previous_target_w = m_offscreen_target_w;
-    const u32 previous_target_h = m_offscreen_target_h;
-    const bool previous_timer_suppression = m_gpu_timers_suppressed;
+    std::vector<std::uint8_t> px_reference(capture_bytes), px_scale1(capture_bytes),
+        px_scale067(capture_bytes);
+    u32 native_internal_w = 0, native_internal_h = 0;
+    u32 reduced_internal_w = 0, reduced_internal_h = 0;
+    {
+        Rhi::ParityTargets targets(m_render_registry);
+        const auto reference = targets.create_rgba(output);
+        if (!reference)
+            return false;
+        const auto scale1 = targets.create_rgba(output);
+        if (!scale1)
+            return false;
+        const auto scale067 = targets.create_rgba(output);
+        if (!scale067)
+            return false;
 
-    m_gpu_timers_suppressed = true;
-    set_render_scale(1.0f);
-    const u32 native_internal_w = m_internal_width;
-    const u32 native_internal_h = m_internal_height;
-    set_offscreen_target(fbo_reference, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-    set_offscreen_target(fbo_scale1, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
+        ParityDispatch dispatch(*this);
+        const auto scale = [&](float value) {
+            return resize_graphics_targets(value, m_shadow_pass->shadow_map().resolution) &&
+                   Rhi::ParityTargets::clean();
+        };
+        const bool native = scale(1.0f);
+        native_internal_w = m_internal_width;
+        native_internal_h = m_internal_height;
+        const bool reduced = native && dispatch.render_to(camera, targets, reference) &&
+                             dispatch.render_to(camera, targets, scale1) && scale(kReducedScale);
+        reduced_internal_w = m_internal_width;
+        reduced_internal_h = m_internal_height;
+        const bool captured = reduced && dispatch.render_to(camera, targets, scale067) &&
+                              targets.read_rgba(reference, output, px_reference) &&
+                              targets.read_rgba(scale1, output, px_scale1) &&
+                              targets.read_rgba(scale067, output, px_scale067);
 
-    set_render_scale(kReducedScale);
-    const u32 reduced_internal_w = m_internal_width;
-    const u32 reduced_internal_h = m_internal_height;
-    set_offscreen_target(fbo_scale067, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-
-    std::vector<std::uint8_t> px_reference, px_scale1, px_scale067;
-    read_rgba(fbo_reference, px_reference);
-    read_rgba(fbo_scale1, px_scale1);
-    read_rgba(fbo_scale067, px_scale067);
-
-    // Restore production state even though the headless harness exits after capture.
-    set_render_scale(previous_scale);
-    m_offscreen_target_active = previous_target_active;
-    m_offscreen_target_fbo = previous_target_fbo;
-    m_offscreen_target_w = previous_target_w;
-    m_offscreen_target_h = previous_target_h;
-    // set_render_scale rebuilt the scaled G-buffer/lighting/SSAO targets. Re-dispatch
-    // once at the restored production scale so the frame-scan that follows this capture
-    // observes populated attachments rather than the freshly allocated empty targets.
-    dispatch_stages(camera);
-    m_gpu_timers_suppressed = previous_timer_suppression;
-
-    ok = ok && glGetError() == GL_NO_ERROR;
+        // Even a failed read must restore and repopulate the production attachments
+        // for the following frame scan. Keep timer queries suppressed until then.
+        dispatch.restore_target();
+        if (!scale(previous_scale))
+            return false;
+        dispatch_stages(camera);
+        if (!Rhi::ParityTargets::clean() || !captured)
+            return false;
+    }
+    bool ok = Rhi::ParityTargets::clean();
     const auto leg1 = InProcessFlip::ComputeLumaFlip(px_reference.data(), px_scale1.data(), w, h);
     const auto leg2 = InProcessFlip::ComputeLumaFlip(px_reference.data(), px_scale067.data(), w, h);
     const bool leg1_passed = leg1.score == 0.0;
@@ -1140,14 +1133,6 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
         ok = report_written && ok;
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fbo_reference);
-    glDeleteFramebuffers(1, &fbo_scale1);
-    glDeleteFramebuffers(1, &fbo_scale067);
-    glDeleteTextures(1, &tex_reference);
-    glDeleteTextures(1, &tex_scale1);
-    glDeleteTextures(1, &tex_scale067);
-
     if (!leg1_passed) {
         LUMINUMBRA_CORE_ERROR(
             "capture_upscale_seam_parity: scale-1 seam NOT exact — score {} (max {})",
@@ -1188,14 +1173,15 @@ RenderContext RenderPipeline::make_ssao_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.ssao_quality = m_ssao_quality;
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_normal =
-        m_render_registry.adopt_texture("gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_normal = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -1216,10 +1202,14 @@ RenderContext RenderPipeline::make_debug_view_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     const GBuffer& gb = m_gbuffer_pass->gbuffer();
-    ctx.gbuffer_position = m_render_registry.adopt_texture("gbuffer_position", gb.position_texture);
-    ctx.gbuffer_normal = m_render_registry.adopt_texture("gbuffer_normal", gb.normal_texture);
-    ctx.gbuffer_albedo = m_render_registry.adopt_texture("gbuffer_albedo", gb.albedo_texture);
-    ctx.gbuffer_depth = m_render_registry.adopt_texture("gbuffer_depth", gb.depth_texture);
+    ctx.gbuffer_position =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_position", gb.position_texture);
+    ctx.gbuffer_normal =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_normal", gb.normal_texture);
+    ctx.gbuffer_albedo =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_albedo", gb.albedo_texture);
+    ctx.gbuffer_depth =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_depth", gb.depth_texture);
     return ctx;
 }
 
@@ -1238,10 +1228,10 @@ RenderContext RenderPipeline::make_ground_decal_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -1249,6 +1239,7 @@ RenderContext RenderPipeline::make_ground_decal_context(const Camera& camera) {
 // per-frame wall-clock snapshot that feeds u_time leaf sway). Render-only.
 RenderContext RenderPipeline::make_plant_context() {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -1277,10 +1268,21 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.time_seconds = m_wall_clock_time; // Per-frame snapshot used for shader sway.
     ctx.point_lights = &m_point_lights_this_frame;
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    // Dust tests the mote and its receiver against this frame's lighting inputs.
+    ctx.shadow_depth_array = m_frame_lighting_ctx.shadow_depth_array;
+    ctx.cascade_splits = m_frame_lighting_ctx.cascade_splits;
+    ctx.light_space_matrices = m_frame_lighting_ctx.light_space_matrices;
+    ctx.gbuffer_inverse_projection = m_frame_lighting_ctx.gbuffer_inverse_projection;
+    ctx.gbuffer_normal = m_frame_lighting_ctx.gbuffer_normal;
+    ctx.gbuffer_albedo = m_frame_lighting_ctx.gbuffer_albedo;
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_view_proj_valid = m_prev_view_proj_valid;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
 }
 
@@ -1288,7 +1290,12 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
 // sun/ambient/moon/cloud light state, screen, per-frame time for shader sway).
 RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.season_phase = m_seasonPhase;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
+    ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
+                                   m_frame_prepared.projection,
+                                   m_taau_jitter_ndc);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -1296,19 +1303,18 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_time = m_prev_time;
     ctx.sun = m_sun;
-    ctx.sky_ambient_color = m_skyAmbientColor;
+    ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     ctx.moon_illumination = m_moonIllumination;
-    const float automatic =
-        (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
-    ctx.exposure = SelectRenderExposure(
-        m_exposureOverride,
-        MoonScaledAutoExposure(automatic, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.cloud_state = m_cloud_state;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     return ctx;
 }
 
@@ -1327,45 +1333,48 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
                                    m_taau_jitter_ndc);
     ctx.render_view = m_authored_view.get();
     if (m_gbuffer_pass->gbuffer().authored_texture)
-        ctx.authored_surface = m_render_registry.adopt_texture(
-            "gbuffer_authored", m_gbuffer_pass->gbuffer().authored_texture);
+        ctx.authored_surface = GlResources::legacy_texture(
+            m_render_registry, "gbuffer_authored", m_gbuffer_pass->gbuffer().authored_texture);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
 
     // Group B — G-buffer attachment handles (adopt-by-name; wrap-existing GL names).
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_normal =
-        m_render_registry.adopt_texture("gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
-    ctx.gbuffer_albedo =
-        m_render_registry.adopt_texture("gbuffer_albedo", m_gbuffer_pass->gbuffer().albedo_texture);
-    ctx.gbuffer_material = m_render_registry.adopt_texture(
-        "gbuffer_material", m_gbuffer_pass->gbuffer().material_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_normal = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
+    ctx.gbuffer_albedo = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_albedo", m_gbuffer_pass->gbuffer().albedo_texture);
+    ctx.gbuffer_material = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_material", m_gbuffer_pass->gbuffer().material_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
 
     // Group E — shadow / SSAO reads.
-    ctx.shadow_depth_array = m_render_registry.adopt_texture(
-        "shadow_depth_array", m_shadow_pass->shadow_map().depth_texture_array);
+    ctx.shadow_depth_array = GlResources::legacy_texture(
+        m_render_registry, "shadow_depth_array", m_shadow_pass->shadow_map().depth_texture_array);
     // the tinted-transmission cascade (registry-owned by
     // ShadowPass; init-cleared white so empty-glass frames multiply by exactly 1.0).
-    ctx.shadow_tint_array = m_render_registry.adopt_texture("shadow_tint_cascades",
-                                                            m_shadow_pass->tint_texture_array());
-    ctx.ssao_blur =
-        m_render_registry.adopt_texture("ssao_blur", m_ssao_pass->ssao().ssaoColorBufferBlur);
+    ctx.shadow_tint_array = GlResources::legacy_texture(
+        m_render_registry, "shadow_tint_cascades", m_shadow_pass->tint_texture_array());
+    ctx.ssao_blur = GlResources::legacy_texture(
+        m_render_registry, "ssao_blur", m_ssao_pass->ssao().ssaoColorBufferBlur);
 
     // Group F — terrain / material arrays.
     ctx.terrain_textures =
-        m_render_registry.adopt_texture("terrain_textures", m_terrainTextureArray);
-    ctx.material_lut = m_render_registry.adopt_texture("material_lut", m_materialLUT);
+        GlResources::legacy_texture(m_render_registry, "terrain_textures", m_terrainTextureArray);
+    ctx.material_lut =
+        GlResources::legacy_texture(m_render_registry, "material_lut", m_materialLUT);
 
     // Group G — aether field.
-    ctx.aether_field = m_render_registry.adopt_texture("aether_field", m_aetherFieldTexture);
+    ctx.aether_field =
+        GlResources::legacy_texture(m_render_registry, "aether_field", m_aetherFieldTexture);
     ctx.aether_active = m_aetherFieldActive;
     ctx.aether_polarity_active = m_aetherPolarityActive; //
     ctx.aether_extent = m_aetherFieldExtent;
@@ -1374,11 +1383,12 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.aether_glow_color = m_aetherGlowColor;                   // the glow grade
     ctx.aether_glow_intensity = m_aetherGlowIntensity;           // (defaults == GLSL consts)
     ctx.aether_material_modulation = m_aetherMaterialModulation; //  (0 = identical)
-    ctx.snow_cover = m_snowCover;                                // snow ground cover
+    ctx.surface_weather = &m_surfaceWeather;
+    ctx.snow_cover = m_snowCover; // snow ground cover
 
     // Group H — light/atmosphere scalars & vectors.
     ctx.sun = m_sun;
-    ctx.sky_ambient_color = m_skyAmbientColor;
+    ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
@@ -1394,6 +1404,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
             auto_exposure, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.emissive_lut_scale = kEmissiveLutScale;
     ctx.point_lights = &m_point_lights_this_frame;
+    ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
     ctx.cloud_state = m_cloud_state;
     ctx.lightning_state = &m_lightning_state;
 
@@ -1429,6 +1440,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
 // skybox_draws bump rides ctx.skybox_draw_counter (Group M out-pointer).
 RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     RenderContext ctx;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
@@ -1439,11 +1451,14 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
     ctx.moon_direction = m_moonDirection;
+    ctx.moon_illumination = m_moonIllumination;
     ctx.sky_day_factor = m_skyDayFactor;
+    ctx.biome_tint = biome_tint();
     ctx.sky_lut_ready = m_sky_lut.ready();
     ctx.cloud_state = m_cloud_state;
     ctx.weather_state = &m_weather_state;
@@ -1454,22 +1469,23 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     // Adopt the scattering LUTs only when ready -- exactly when the dome binds
     // them (the dome guards on ctx.sky_lut_ready; left as default {0} otherwise).
     if (m_sky_lut.ready()) {
-        ctx.sky_view_lut =
-            m_render_registry.adopt_texture("sky_view_lut", m_sky_lut.sky_view_texture());
-        ctx.transmittance_lut =
-            m_render_registry.adopt_texture("transmittance_lut", m_sky_lut.transmittance_texture());
+        ctx.sky_view_lut = GlResources::legacy_texture(
+            m_render_registry, "sky_view_lut", m_sky_lut.sky_view_texture());
+        ctx.transmittance_lut = GlResources::legacy_texture(
+            m_render_registry, "transmittance_lut", m_sky_lut.transmittance_texture());
+        ctx.sky_view = m_render_registry.texture("sky_view_lut");
+        ctx.transmittance = m_render_registry.texture("transmittance_lut");
     }
     // Weather-overlay reaches (also harmless for the dome path, which ignores them).
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
-    ctx.opaque_scene = m_render_registry.adopt_texture(
-        "opaque_scene", m_lighting_pass->lighting_fbo().opaque_color_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_normal =
-        m_render_registry.adopt_texture("gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.opaque_scene =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_normal = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
     return ctx;
 }
 
@@ -1489,6 +1505,8 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
     ctx.camera = &camera;
+    ctx.view = m_frame_prepared.view;
+    ctx.projection = m_frame_prepared.projection;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
@@ -1496,14 +1514,20 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_time = m_prev_time;
+    ctx.motion_history_valid = m_prev_motion_valid;
     ctx.sun = m_sun;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
-    ctx.lit_scene_depth = RenderbufferHandle{m_lighting_pass->lighting_fbo().depth_texture};
-    ctx.opaque_scene = m_render_registry.adopt_texture(
-        "opaque_scene", m_lighting_pass->lighting_fbo().opaque_color_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.lit_scene_depth =
+        RenderbufferHandle{GlResources::depth_name(m_render_registry, "lighting_depth")};
+    ctx.opaque_scene =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     return ctx;
 }
 
@@ -1523,13 +1547,21 @@ RenderContext RenderPipeline::make_glass_oit_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.screen_quad_vao = m_screen_quad_vao;
-    const FrameBufferObject& lighting_fbo = m_lighting_pass->lighting_fbo();
-    ctx.lit_scene = m_render_registry.adopt_fbo("lit_scene", lighting_fbo.fbo_id);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     ctx.opaque_scene =
-        m_render_registry.adopt_texture("opaque_scene", lighting_fbo.opaque_color_texture);
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
     // Registry-owned renderbuffer handle; the extracted body deliberately keeps
     // the existing attachment call byte-for-byte rather than changing GL behavior.
-    ctx.lit_scene_depth = RenderbufferHandle{lighting_fbo.depth_texture};
+    ctx.lit_scene_depth =
+        RenderbufferHandle{GlResources::depth_name(m_render_registry, "lighting_depth")};
+    ctx.transparency = m_transparency;
+    ctx.prev_view_proj = m_prev_view_proj;
+    if (ctx.transparency) {
+        ctx.motion_vectors = GlResources::legacy_texture(
+            m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
+        ctx.gbuffer_depth = GlResources::legacy_texture(
+            m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    }
     return ctx;
 }
 
@@ -1547,10 +1579,6 @@ RenderContext RenderPipeline::make_froxel_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     const ShadowMap& shadow_map = m_shadow_pass->shadow_map();
-    ctx.shadow_depth_array =
-        m_render_registry.adopt_texture("shadow_depth_array", shadow_map.depth_texture_array);
-    ctx.shadow_tint_array = m_render_registry.adopt_texture("shadow_tint_cascades",
-                                                            m_shadow_pass->tint_texture_array());
     if (shadow_map.cascade_splits.size() >= 5) {
         ctx.cascade_splits = glm::vec4(shadow_map.cascade_splits[1],
                                        shadow_map.cascade_splits[2],
@@ -1578,8 +1606,7 @@ RenderContext RenderPipeline::make_waterfall_context(const Camera& camera) {
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
     ctx.world_system = m_frame_prepared.world_system;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
 }
 
@@ -1589,8 +1616,7 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
     RenderContext ctx;
     ctx.frozen_replay = m_far_world_paired;
     ctx.registry = &m_render_registry;
-    ctx.lit_scene_color = m_render_registry.adopt_texture(
-        "lit_scene_color", m_lighting_pass->lighting_fbo().color_texture);
+    ctx.fullscreen.scene = m_render_registry.lit_scene();
     return ctx;
 }
 
@@ -1600,10 +1626,19 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
 RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
                                                    const glm::vec4 frustum_planes[6]) {
     RenderContext ctx;
+    ctx.season_phase = m_seasonPhase;
+    ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
+    ctx.temporal_resolve = m_taau_enabled;
+    ctx.lod_crossfade_all = m_lod_crossfade_all;
+    ctx.frame_index = m_far_world_frame;
+    ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
+                                           m_frame_prepared.projection[1][1],
+                                           m_lod_policy,
+                                           m_gbuffer_pass->aiming_down_sights());
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -1611,6 +1646,7 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.world_tick = m_celestialTick;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
@@ -1619,15 +1655,16 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.skinned_normal_layer = m_skinnedNormalLayer;
     ctx.frustum_planes = frustum_planes;
     ctx.isolation = &m_isolation_config;
-    ctx.material_lut = m_render_registry.adopt_texture("material_lut", m_materialLUT);
-    ctx.terrain_textures =
-        m_render_registry.adopt_texture("terrain_texture_array", m_terrainTextureArray);
-    ctx.terrain_normals =
-        m_render_registry.adopt_texture("terrain_normal_array", m_terrainNormalArray);
-    ctx.terrain_roughness =
-        m_render_registry.adopt_texture("terrain_roughness_array", m_terrainRoughnessArray);
-    ctx.skinned_textures =
-        m_render_registry.adopt_texture("skinned_texture_array", m_skinnedTextureArray);
+    ctx.material_lut =
+        GlResources::legacy_texture(m_render_registry, "material_lut", m_materialLUT);
+    ctx.terrain_textures = GlResources::legacy_texture(
+        m_render_registry, "terrain_texture_array", m_terrainTextureArray);
+    ctx.terrain_normals = GlResources::legacy_texture(
+        m_render_registry, "terrain_normal_array", m_terrainNormalArray);
+    ctx.terrain_roughness = GlResources::legacy_texture(
+        m_render_registry, "terrain_roughness_array", m_terrainRoughnessArray);
+    ctx.skinned_textures = GlResources::legacy_texture(
+        m_render_registry, "skinned_texture_array", m_skinnedTextureArray);
     return ctx;
 }
 
@@ -1666,12 +1703,19 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
     if (!CapturePixelBytes(w, h, 4, capture_bytes))
         return false;
 
-    // Resource allocation during redispatch can consume GL error state.
-    // Refuse a faulty prepared frame before any capture work can clear it.
-    if (glGetError() != GL_NO_ERROR) {
+    if (!Rhi::ParityTargets::clean()) {
         return false;
     }
 
+    // The report retains the output dimensions. The blur attachment follows
+    // the internal G-buffer extent, even at reduced render scale.
+    const Rhi::Extent internal{m_internal_width, m_internal_height};
+    if (internal.width > m_screen_width || internal.height > m_screen_height ||
+        !CapturePixelBytes(static_cast<int>(internal.width),
+                           static_cast<int>(internal.height),
+                           sizeof(float),
+                           capture_bytes))
+        return false;
     RenderContext ctx = make_ssao_context(camera);
     // (1) Mapping check: ctx fields must equal the raw pipeline sources.
     bool mapping_ok = ctx.screen_width == m_screen_width && ctx.screen_height == m_screen_height &&
@@ -1680,33 +1724,40 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
                       ctx.gbuffer_position.id == m_gbuffer_pass->gbuffer().position_texture &&
                       ctx.gbuffer_normal.id == m_gbuffer_pass->gbuffer().normal_texture;
 
-    auto readback_blur = [&](std::vector<float>& buf) {
-        buf.assign(capture_bytes / sizeof(float), 0.0f);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_ssao_pass->ssao().blurFBO);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
+    const auto render_ssao = [&]() {
+        {
+            PassGl::ScopedDebugMarker group("ssao");
+            m_ssao_pass->execute_ssao(ctx);
+        }
+        {
+            PassGl::ScopedDebugMarker group("ssao_blur");
+            m_ssao_pass->execute_blur(ctx);
+        }
     };
-
     bool determinism_ok = true;
-    std::vector<float> b1, b2;
-    for (int q = 0; q <= 3; ++q) {
-        ctx.ssao_quality = q;
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
-        readback_blur(b1);
-        m_ssao_pass->execute_ssao(ctx);
-        m_ssao_pass->execute_blur(ctx);
-        readback_blur(b2);
-        if (b1 != b2) {
-            determinism_ok = false;
+    std::vector<float> b1(capture_bytes / sizeof(float)), b2(b1.size());
+    {
+        Rhi::ParityTargets targets(m_render_registry);
+        const auto blur = m_render_registry.fbo("ssao_blur_fbo");
+        if (!blur)
+            return false;
+        for (int q = 0; q <= 3; ++q) {
+            ctx.ssao_quality = q;
+            render_ssao();
+            if (!targets.read_ao(blur, internal, b1))
+                return false;
+            render_ssao();
+            if (!targets.read_ao(blur, internal, b2))
+                return false;
+            if (b1 != b2) {
+                determinism_ok = false;
+            }
         }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
-    const bool ok = mapping_ok && determinism_ok && !ec && glGetError() == GL_NO_ERROR;
+    const bool ok = mapping_ok && determinism_ok && !ec && Rhi::ParityTargets::clean();
     std::ofstream f(out_dir / "ssao_parity.txt", std::ios::trunc);
     if (f) {
         f << "ssao_parity: " << (ok ? "PASS" : "FAIL") << " mapping_ok=" << mapping_ok
@@ -1716,29 +1767,29 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
     return report_written && ok;
 }
 
-void RenderPipeline::enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host) {
-    if (!m_far_session_diagnostics && host.context && host.ready && host.attach && host.prepare &&
-        host.fence) {
-        m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>(jobs, host);
+void RenderPipeline::enable_far_world_session(JobSystem& jobs, const FarSessionHost& host) {
+    if (!m_far_session && host.context && host.ready && host.attach && host.prepare && host.fence) {
+        m_far_session = std::make_unique<FarSessionState>(jobs, host);
         m_far_ladder_binding.enabled = true;
     }
 }
 
 void RenderPipeline::resume_far_world_readers() {
-    if (m_far_session_diagnostics && m_far_session_diagnostics->controller) {
-        const auto& host = m_far_session_diagnostics->host;
+    if (m_far_session && m_far_session->controller) {
+        const auto& host = m_far_session->host;
         host.fence(host.context, false);
-        m_far_session_diagnostics->paused = false;
+        m_far_session->paused = false;
     }
 }
 
-void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem& world_system,
-                                                     const Camera& camera) {
-    if (!m_far_session_diagnostics || m_far_world_preview || m_offscreen_target_active ||
-        m_far_world_paired || !m_far_world_submission ||
+void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
+                                               const Camera& camera,
+                                               UploadPresentation presentation) {
+    if (!m_far_session || m_far_world_preview || m_offscreen_target_active || m_far_world_paired ||
+        !m_far_world_submission ||
         m_far_world->Selection(FarWorldPurpose::World).requested != FarWorldMode::Ladder)
         return;
-    auto& state = *m_far_session_diagnostics;
+    auto& state = *m_far_session;
     if (state.paused || !state.host.ready(state.host.context, world_system))
         return;
     if (!state.controller) {
@@ -1762,7 +1813,7 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
             *caves,
             World::FarVolumeNumericProfile::RawFloat,
             world_system.debug_water_sim_resolution()};
-        const auto limits = FarWorldDiagnosticsSessionLimits([](const void*) noexcept {
+        const auto limits = FarWorldSessionLimits([](const void*) noexcept {
             return static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -1782,35 +1833,68 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
             if (refusal == FarWorldRefusal::HostAttachFailed && error.empty())
                 error = "Host could not provide the authority source.";
             m_far_ladder_binding.Refuse(refusal, error);
-            LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {} {}",
-                                 FarWorldRefusalName(refusal),
-                                 error);
+            LUMINUMBRA_CORE_WARN(
+                "Far ladder binding refused: {} {}", FarWorldRefusalName(refusal), error);
             return;
         }
         const auto attached = controller->Attach(producer, world);
         if (attached != FarWorldRefusal::None) {
             m_far_ladder_binding.Refuse(attached, "Configured source attachment refused.");
-            LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {}",
-                                 FarWorldRefusalName(attached));
+            LUMINUMBRA_CORE_WARN("Far ladder binding refused: {}", FarWorldRefusalName(attached));
             return;
         }
         state.controller = std::move(controller);
         m_far_ladder_binding.attached = true;
     }
+    // Upload retries share the held frame's pump. Normal entry already has
+    // the spawn camera and waits for the horizon. Benchmarks select their
+    // starting pose later, including after reload actions, so defer only
+    // their capture until that point.
+    if (presentation == UploadPresentation::Settled && state.pumped_while_settling)
+        return;
+    const bool benchmark_warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
+    if (presentation == UploadPresentation::Loading && state.defer_loading_warmup())
+        return;
+
     // Preparation runs even while effective selection is still Legacy. Refresh
     // saved authority through the session, but delegate every capture pump to the
     // controller. Workers finish before any new source image copies live data.
-    if (!state.host.prepare(state.host.context))
+    bool stream_wait_requested = false;
+    if (!state.host.prepare(state.host.context, stream_wait_requested))
         return;
     if (World::ComputeFarWantedSet(camera.Position.x, camera.Position.z, state.wanted) !=
         World::FarWantedError::None)
         return;
-    if (state.wanted != state.previous) {
+    const bool wanted_changed = state.wanted != state.previous;
+    // The controller can queue a successor in any phase. Fence only when the
+    // producer actually starts copying published data. Keep the older eager
+    // boundary as a comparison, including its coalesced readiness requests.
+    const bool copy_only = PerformanceLevers().Enabled(PerfLever::FarCopyWait);
+    const auto drain = [&] {
+        const auto begin = std::chrono::steady_clock::now();
         world_system.quiesce_streaming_jobs_for_save();
-        if (state.controller->Request(state.wanted))
-            state.previous = state.wanted;
-    }
-    state.controller->Pump(m_far_world_frame + 1);
+        state.wait_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                .count();
+    };
+    if (!copy_only && state.stream_wait.Take(state.controller->phase(),
+                                             stream_wait_requested || wanted_changed,
+                                             PerformanceLevers().Enabled(PerfLever::FarWaitPrune)))
+        drain();
+    if (wanted_changed && state.controller->Request(state.wanted))
+        state.previous = state.wanted;
+    const bool warmup = presentation == UploadPresentation::Loading || benchmark_warmup;
+    const auto pump_begin = std::chrono::steady_clock::now();
+    state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
+        if (copy_only)
+            drain();
+    });
+    // Keep the benchmark's wait and pump intervals disjoint.
+    state.pump_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
+            .count() -
+        (copy_only ? state.wait_ms : 0.0);
+    state.pumped_while_settling = presentation == UploadPresentation::Settled;
 }
 
 void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
@@ -1827,6 +1911,8 @@ void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
     m_taau_pass->invalidate_history();
     m_prev_view_proj = glm::mat4(1.0f);
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
 }
 
 FarWorldCavePolicy
@@ -1844,9 +1930,9 @@ void RenderPipeline::wait_for_accepted_far_tile_writes() {
 
 void RenderPipeline::wait_for_world_readers() {
     // Pause only; a failed open resumes the same retained capture and target.
-    if (m_far_session_diagnostics && m_far_session_diagnostics->controller) {
-        m_far_session_diagnostics->paused = true;
-        const auto& host = m_far_session_diagnostics->host;
+    if (m_far_session && m_far_session->controller) {
+        m_far_session->paused = true;
+        const auto& host = m_far_session->host;
         host.fence(host.context, true);
     }
     // Volume renderers own immutable authority; legacy builds/writers borrow the live world.
@@ -1856,15 +1942,20 @@ void RenderPipeline::wait_for_world_readers() {
 }
 
 void RenderPipeline::prepare_world_swap() {
-    if (m_far_session_diagnostics) {
-        m_far_session_diagnostics->controller.reset();
-        m_far_session_diagnostics->previous.clear();
-        m_far_session_diagnostics->attempted = false;
+    if (m_far_session) {
+        m_far_session->controller.reset();
+        m_far_session->previous.clear();
+        m_far_session->stream_wait = {};
+        m_far_session->attempted = false;
+        m_far_session->pumped_while_settling = false;
         m_far_ladder_binding = {};
         m_far_ladder_binding.enabled = true;
-        m_far_session_diagnostics->paused = false;
+        m_far_session->paused = false;
     }
     m_far_world->PrepareWorldSwap();
+    if (m_farlod) {
+        m_farlod->prepare_world_swap();
+    }
     m_waterfall_pass->destroy_geometry();
     m_capture_waterfall_geometry = false;
     m_particle_pass->clear_waterfall_spray();
@@ -1872,9 +1963,8 @@ void RenderPipeline::prepare_world_swap() {
     m_frame_prepared.valid = false;
     m_taau_pass->invalidate_history();
     m_prev_view_proj = glm::mat4(1.0f);
-    if (m_farlod) {
-        m_farlod->prepare_world_swap();
-    }
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
 
@@ -1936,17 +2026,9 @@ RenderPipeline::RuntimeRenderStats RenderPipeline::get_runtime_render_stats() co
                 RenderResourceRegistry::texture_allocation_bytes(model_array, 10);
         }
     }
-    TextureDesc atlas;
-    atlas.width = static_cast<u32>(m_treeImpostorAtlasSize);
-    atlas.height = atlas.width;
-    atlas.internal_format = GL_RGBA8;
-    for (const GLuint texture : {m_treeImpostorAlbedo, m_treeImpostorNormal}) {
-        if (texture) {
-            stats.tree_impostor_texture_bytes +=
-                RenderResourceRegistry::texture_allocation_bytes(atlas);
-        }
-    }
+    stats.tree_impostor_texture_bytes = m_treeAtlasPlan.bytes();
     stats.estimated_vram_bytes = m_render_registry.allocated_bytes();
+    stats.texture_pool = texture_pool_meter();
 
     stats.geometry_shader_ok =
         m_gbuffer_pass->geometry_shader() && m_gbuffer_pass->geometry_shader()->IsValid();
@@ -1980,7 +2062,7 @@ void RenderPipeline::enumerate_shaders(
     visit("lighting", m_lighting_pass->shader().get());
     visit("skybox", m_skybox_pass->shader().get());
     visit("shadow", m_shadow_pass->shader().get());
-    if (m_shadow_pass->tree_casters_enabled()) {
+    if (m_shadow_pass->tree_casters_enabled() || m_gbuffer_pass->has_held_items()) {
         visit("shadow_caster", m_shadow_pass->caster_shader().get());
     }
     visit("ssao", m_ssao_pass->ssao().ssaoShader.get());
@@ -2138,14 +2220,20 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_ssao_pass->ssao().noiseTexture);
     stats.textures += count(m_terrainTextureArray);
     stats.textures += count(m_terrainNormalArray);
+    stats.textures += count(m_terrainRoughnessArray);
+    stats.textures += m_gbuffer_pass->texture_residency().textures;
     stats.textures += count(m_skinnedTextureArray);
     stats.textures += count(m_staticModelTextureArray);
     stats.textures += count(m_staticModelNormalArray);
     stats.textures += count(m_staticModelSurfaceArray);
-    stats.textures += count(m_treeImpostorAlbedo);
-    stats.textures += count(m_treeImpostorNormal);
+    stats.textures += m_render_registry.valid(m_treeImpostorImages.albedo) ? 1u : 0u;
+    stats.textures += m_render_registry.valid(m_treeImpostorImages.normal) ? 1u : 0u;
+    for (const auto& images : m_treeVariantImages) {
+        stats.textures += m_render_registry.valid(images.albedo) ? 1u : 0u;
+        stats.textures += m_render_registry.valid(images.normal) ? 1u : 0u;
+    }
     stats.textures += count(m_materialLUT);
-    stats.textures += count(m_post_pass->lut());
+    stats.textures += count(GlResources::name(m_render_registry, m_post_pass->lut()));
     stats.textures += count(m_lighting_pass->environment_brdf_texture());
     stats.textures += count(m_water_pass->flat_normal_texture());
     stats.textures += count(m_water_pass->neutral_flow_texture());
@@ -2162,11 +2250,14 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
 
     stats.renderbuffers += count(m_lighting_pass->lighting_fbo().depth_texture);
     stats.buffers += count(m_screen_quad_vbo);
-    stats.buffers += count(m_skybox_pass->vbo());
+    stats.buffers += m_skybox_pass->mesh().vertices ? 1u : 0u;
     stats.buffers += count(m_gbuffer_pass->instance_matrix_vbo());
     stats.buffers += count(m_gbuffer_pass->joint_palette_ssbo());
+    const auto history = history_storage();
+    stats.buffers += history.palette_bytes != 0 ? 1u : 0u;
+    stats.textures += static_cast<std::size_t>(history.targets);
     stats.vertex_arrays += count(m_screen_quad_vao);
-    stats.vertex_arrays += count(m_skybox_pass->vao());
+    stats.vertex_arrays += m_skybox_pass->mesh().geometry ? 1u : 0u;
     //  particle pass VAO + persistent-mapped instance ring buffers.
     // Released in cleanup_gpu_resources -> ParticlePass::destroy_buffers, so
     // they count 0 after shutdown (empty-after-shutdown invariant holds).
@@ -2174,6 +2265,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
         stats.vertex_arrays += count(m_particle_pass->vao());
         for (std::size_t ring = 0; ring < ParticlePass::kRingFrames; ++ring) {
             stats.buffers += count(m_particle_pass->instance_buffer(ring));
+            stats.buffers += count(m_particle_pass->history_buffer(ring));
         }
     }
     //  foliage pass VAO + persistent-mapped scatter ring buffers (same
@@ -2213,14 +2305,12 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     // accurate (debug-labelled, and empty after shutdown -- the pool/MDI buffers
     // are released in cleanup_gpu_resources).
     for (const ChunkGeometryPool::Block& block : m_chunk_geometry_pool.blocks()) {
-        stats.vertex_arrays += block.vao != 0 ? 1u : 0u;
-        stats.buffers += block.vbo != 0 ? 1u : 0u;
-        stats.buffers += block.ebo != 0 ? 1u : 0u;
+        if (block.geometry) {
+            ++stats.vertex_arrays;
+            stats.buffers += 2;
+        }
     }
-    for (const MdiFrameBuffers& frame : m_mdi_frames) {
-        stats.buffers += frame.indirect_buffer != 0 ? 1u : 0u;
-        stats.buffers += frame.origin_buffer != 0 ? 1u : 0u;
-    }
+    stats.buffers += m_mdi_stream.buffer_count();
     for (const auto& [id, data] : m_water_render_data) {
         (void)id;
         count_water_slot(data);
@@ -2385,6 +2475,8 @@ void RenderPipeline::refresh_render_pass_metadata() {
         m_gbuffer_pass->gbuffer().authored_texture != 0,
         {m_last_render_pass_stats.shadow_draws,
          m_last_render_pass_stats.terrain_draws + m_last_render_pass_stats.far_region_draws +
+             m_last_render_pass_stats.static_prop_draws -
+             m_last_render_pass_stats.static_prop_glass_draws +
              m_last_render_pass_stats.skinned_draws + m_last_render_pass_stats.authored_draws,
          m_last_render_pass_stats.ssao_draws,
          m_last_render_pass_stats.ssao_blur_draws,
@@ -2395,188 +2487,50 @@ void RenderPipeline::refresh_render_pass_metadata() {
          m_last_render_pass_stats.final_blits});
 }
 
-// --- PER-PASS GPU TIMERS ---
-
-// ===========================================================================
-// glMultiDrawElementsIndirect submission for live terrain chunks.
-//
-// The G-buffer and shadow passes share this path. Each visible pool-resident
-// chunk becomes one DrawElementsIndirectCommand (firstIndex/baseVertex into the
-// chunk's pool block) plus a chunk world origin written to the origin buffer at
-// the same draw index. Commands are grouped by pool block so each block's VAO
-// is bound once and submitted with a single glMultiDrawElementsIndirect (the
-// "per-bucket MDI" form from the dispatch). The vertex shaders read the origin
-// through an instanced attribute indexed by baseInstance.
-//
-// Independent command/origin pairs cover five submissions over three frames.
-// Fences prove completion; a pending/missing/failed fence causes storage orphaning.
-// The origin is an instanced vertex attribute, and commands retain their original bytes.
-// ===========================================================================
-void RenderPipeline::init_mdi_buffers() {
-    for (MdiFrameBuffers& frame : m_mdi_frames) {
-        frame.indirect_buffer = 0;
-        frame.origin_buffer = 0;
-        frame.command_capacity = 0;
-        frame.completion = nullptr;
-    }
-    m_mdi_stream = {};
-}
-
-void RenderPipeline::destroy_mdi_buffers() {
-    for (MdiFrameBuffers& frame : m_mdi_frames) {
-        if (frame.completion) {
-            glDeleteSync(frame.completion);
-            frame.completion = nullptr;
-        }
-        if (frame.indirect_buffer) {
-            glDeleteBuffers(1, &frame.indirect_buffer);
-            frame.indirect_buffer = 0;
-        }
-        if (frame.origin_buffer) {
-            glDeleteBuffers(1, &frame.origin_buffer);
-            frame.origin_buffer = 0;
-        }
-        frame.command_capacity = 0;
-    }
-    m_mdi_stream = {};
-    m_mdi_command_scratch.clear();
-    m_mdi_command_scratch.shrink_to_fit();
-    m_mdi_origin_scratch.clear();
-    m_mdi_origin_scratch.shrink_to_fit();
-}
-
-void RenderPipeline::ensure_mdi_capacity(MdiFrameBuffers& frame,
-                                         std::size_t commands,
-                                         bool orphan) {
-    const bool grow =
-        commands > frame.command_capacity || frame.indirect_buffer == 0 || frame.origin_buffer == 0;
-    if (!grow && !orphan)
+// Diagnostic metadata stays with the pass. The adapter consumes the writer
+// only when an attached deferred capture requests individual commands.
+void WriteTerrainIdentity(GBufferDiagnosticCapture*& capture,
+                          const DiagnosticTerrainDraw& resident,
+                          bool ladder) {
+    if (resident.lod < 0 || resident.lod > 255) {
+        // Coverage ends (the capture is marked failed); the remaining
+        // draws of this and later buckets render without identities.
+        capture->unsupported("terrain_resident_lod_unavailable");
+        capture->clear_current_identity();
+        capture = nullptr;
         return;
-    const std::size_t new_capacity =
-        grow ? TerrainStreamRing::capacity(commands) : frame.command_capacity;
-    // Check both exact sizes before any GL storage mutation. At most 65,536
-    // commands per pair, 15 current stores: 33.75 MiB for commands + origins.
-    // The driver retains orphaned stores until their previous consumers retire.
-    static_assert(TerrainStreamRing::kMaxCommands == ChunkGeometryPool::kMaxAllocations);
-    static_assert(TerrainStreamRing::kSubmissionsPerFrame == ShadowMap::CASCADE_COUNT + 1);
-    static_assert(sizeof(DrawElementsIndirectCommand) == 20 && sizeof(glm::vec4) == 16);
-    const auto byte_limit = static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
-    const auto command_bytes = TerrainStreamRing::storage_bytes(
-        new_capacity, sizeof(DrawElementsIndirectCommand), byte_limit);
-    const auto origin_bytes =
-        TerrainStreamRing::storage_bytes(new_capacity, sizeof(glm::vec4), byte_limit);
-
-    // Keep names stable for VAOs and replay state restoration. glBufferData with
-    // null data replaces the store; previous draws retain the old backing store.
-    if (!frame.indirect_buffer)
-        glGenBuffers(1, &frame.indirect_buffer);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
-    glBufferData(
-        GL_DRAW_INDIRECT_BUFFER, static_cast<GLsizeiptr>(command_bytes), nullptr, GL_STREAM_DRAW);
-    if (!frame.origin_buffer)
-        glGenBuffers(1, &frame.origin_buffer);
-    glBindBuffer(GL_ARRAY_BUFFER, frame.origin_buffer);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(origin_bytes), nullptr, GL_STREAM_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
-
-    if (grow) {
-        const std::size_t slot = static_cast<std::size_t>(&frame - m_mdi_frames.data());
-        const std::string base = "terrain.mdi." + std::to_string(slot);
-        label_gl_object(GL_BUFFER, frame.indirect_buffer, base + ".indirect");
-        label_gl_object(GL_BUFFER, frame.origin_buffer, base + ".origins");
     }
-    frame.command_capacity = new_capacity;
-}
-
-void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
-                                   std::span<const DiagnosticTerrainDraw> draws,
-                                   std::size_t first,
-                                   std::size_t command_stride,
-                                   bool ladder,
-                                   ChunkGeometryPool& pool,
-                                   u32 bucket) {
-    const std::size_t count = draws.size();
-    std::size_t mdi_first = first;
-    // One retirement per bucket covers its individual and batched draws, and
-    // still covers consumed draws if an identity write throws.
-    struct BucketRetirement {
-        ChunkGeometryPool& pool;
-        u32 bucket;
-        bool submitted = false;
-        ~BucketRetirement() {
-            if (submitted) {
-                pool.mark_submitted(bucket);
-            }
-        }
-    } retirement{pool, bucket};
-    if (capture) {
-        // Submit each original indirect command once, preserving its index,
-        // base vertex and base instance, in the same pool-bucket order.
-        for (std::size_t draw = first; draw < first + count; ++draw, mdi_first = draw) {
-            const auto& resident = draws[draw - first];
-            if (resident.lod < 0 || resident.lod > 255) {
-                // Coverage ends (the capture is marked failed); the remaining
-                // draws of this and later buckets render without identities.
-                capture->unsupported("terrain_resident_lod_unavailable");
-                capture->clear_current_identity();
-                capture = nullptr;
-                break;
-            }
-            // At most 94 bytes: three signed int32 coordinates, uint32 version,
-            // uint64 generation and fixed separators. Reserve once;
-            // format the generation on the stack to avoid another draw allocation.
-            std::string mesh_key;
-            mesh_key.reserve(94);
-            mesh_key += "terrain/";
-            mesh_key += std::to_string(resident.chunk[0]);
-            mesh_key += '/';
-            mesh_key += std::to_string(resident.chunk[1]);
-            mesh_key += '/';
-            mesh_key += std::to_string(resident.chunk[2]);
-            mesh_key += "/version/";
-            mesh_key += std::to_string(resident.mesh_version);
-            mesh_key += "/generation/";
-            std::array<char, 20> generation{}; // uint64 has at most 20 decimal digits.
-            const auto* generation_end = std::to_chars(generation.data(),
-                                                       generation.data() + generation.size(),
-                                                       resident.geometry_generation)
-                                             .ptr;
-            mesh_key.append(generation.data(),
-                            static_cast<std::size_t>(generation_end - generation.data()));
-            capture->write_current(
-                {.mesh_path = {},
-                 .shader_variant = ladder ? "terrain_mdi_ladder" : "terrain_mdi",
-                 .chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]},
-                 .lod = static_cast<std::uint32_t>(resident.lod),
-                 .ownership = DiagnosticOwnership::Live,
-                 .pass = DiagnosticPass::GBuffer,
-                 .provenance = DiagnosticProvenance::Unknown,
-                 .generated_mesh = mesh_key});
-            if (capture->refused()) {
-                // A full identity table ends coverage: this command and every later
-                // terrain command return to batched multi-draws without identities.
-                capture->clear_current_identity();
-                capture = nullptr;
-                break;
-            }
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawElementsIndirect,
-                GLenum{GL_TRIANGLES},
-                GLenum{GL_UNSIGNED_INT},
-                reinterpret_cast<const void*>(draw * command_stride));
-            retirement.submitted = true;
-        }
-    }
-    if (mdi_first < first + count) {
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glMultiDrawElementsIndirect,
-            GLenum{GL_TRIANGLES},
-            GLenum{GL_UNSIGNED_INT},
-            reinterpret_cast<const void*>(mdi_first * command_stride),
-            static_cast<GLsizei>(first + count - mdi_first),
-            static_cast<GLsizei>(command_stride));
-        retirement.submitted = true;
+    // Three signed coordinates, version, generation and separators fit in
+    // 94 bytes. The table consumes the key synchronously.
+    std::array<char, 94> key{};
+    auto* end = key.data();
+    const auto number = [&](auto value) {
+        end = std::to_chars(end, key.data() + key.size(), value).ptr;
+    };
+    end = std::ranges::copy(std::string_view("terrain/"), end).out;
+    number(resident.chunk[0]);
+    *end++ = '/';
+    number(resident.chunk[1]);
+    *end++ = '/';
+    number(resident.chunk[2]);
+    end = std::ranges::copy(std::string_view("/version/"), end).out;
+    number(resident.mesh_version);
+    end = std::ranges::copy(std::string_view("/generation/"), end).out;
+    number(resident.geometry_generation);
+    const std::string_view mesh_key(key.data(), static_cast<std::size_t>(end - key.data()));
+    capture->write_current({.mesh_path = {},
+                            .shader_variant = ladder ? "terrain_mdi_ladder" : "terrain_mdi",
+                            .chunk = {resident.chunk[0], resident.chunk[1], resident.chunk[2]},
+                            .lod = static_cast<std::uint32_t>(resident.lod),
+                            .ownership = DiagnosticOwnership::Live,
+                            .pass = DiagnosticPass::GBuffer,
+                            .provenance = DiagnosticProvenance::Unknown,
+                            .generated_mesh = mesh_key});
+    if (capture->refused()) {
+        // A full identity table ends coverage: this command and every later
+        // terrain command return to batched multi-draws without identities.
+        capture->clear_current_identity();
+        capture = nullptr;
     }
 }
 
@@ -2646,6 +2600,7 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     }
     m_mdi_command_scratch.resize(running);
     m_mdi_origin_scratch.resize(running);
+    m_mdi_resident_scratch.resize(running);
 
     auto write_cursor = block_offset;
     for (const ChunkCullEntry* chunk : visible_chunks) {
@@ -2658,12 +2613,13 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
         const ChunkGeometryPool::Allocation& a = m_chunk_geometry_pool.allocation(rd.pool_handle);
 
         const std::size_t dst = write_cursor[a.block_index]++;
+        m_mdi_resident_scratch[dst] = m_chunk_geometry_pool.allocation_handle(rd.pool_handle);
         DrawElementsIndirectCommand& cmd = m_mdi_command_scratch[dst];
         cmd.count = a.index_count;
         cmd.instanceCount = 1u;
         cmd.firstIndex = a.index_offset;
         cmd.baseVertex = a.vertex_offset;
-        cmd.baseInstance = static_cast<GLuint>(dst); // origins[baseInstance]
+        cmd.baseInstance = static_cast<u32>(dst); // origins[baseInstance]
         if (diagnostic_capture) {
             diagnostic_chunks[dst] = {.chunk = {chunk->coords.x, chunk->coords.y, chunk->coords.z},
                                       .lod = rd.diagnostic_lod,
@@ -2681,91 +2637,21 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     }
     out_draws = running;
 
-    MdiFrameBuffers& frame = m_mdi_frames[m_mdi_stream.cursor()];
-    if (m_far_world_paired && (frame.command_capacity < running || frame.indirect_buffer == 0 ||
-                               frame.origin_buffer == 0))
-        throw std::logic_error("Replay cannot allocate submission buffers");
-    {
-        // Native captures attribute CPU driver work in uploads separately from draws.
-        const bool marker = glPushDebugGroup && glPopDebugGroup && !m_far_world_paired;
-        if (marker)
-            glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, "Terrain upload");
-        ReplayRollback end_upload_marker([marker]() noexcept {
-            if (marker)
-                glPopDebugGroup();
-        });
-        bool completed = false;
-        if (frame.completion) {
-            // Exactly one poll, zero timeout/flags: never block the render thread.
-            const GLenum status = glClientWaitSync(frame.completion, 0, 0);
-            completed = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
-            glDeleteSync(frame.completion);
-            frame.completion = nullptr;
-        }
-        // Parity/scale captures suppress timers while redispatching prepared
-        // frames. Like debug/far replays, they do not count as production submits.
-        const auto allocation = m_mdi_stream.acquire(
-            completed, diagnostic_replay || m_gpu_timers_suppressed || m_far_world_paired);
-        ensure_mdi_capacity(frame, running, allocation.orphan);
-
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
-        glBufferSubData(GL_DRAW_INDIRECT_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(running * sizeof(DrawElementsIndirectCommand)),
-                        m_mdi_command_scratch.data());
-        // Same bytes, including baseInstance: each pair has its own offset-zero range.
-        glBindBuffer(GL_ARRAY_BUFFER, frame.origin_buffer);
-        glBufferSubData(GL_ARRAY_BUFFER,
-                        0,
-                        static_cast<GLsizeiptr>(running * sizeof(glm::vec4)),
-                        m_mdi_origin_scratch.data());
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-    }
-    // Also retire partial submissions if diagnostic identity staging throws.
-    // A failed fence leaves null, so the next acquire must orphan this pair.
-    ReplayRollback retire_stream(
-        [&frame]() noexcept { frame.completion = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); });
-
-    const auto& blocks = m_chunk_geometry_pool.blocks();
-    for (std::size_t b = 0; b < block_count; ++b) {
-        const std::size_t count = per_block_count[b];
-        if (count == 0)
-            continue;
-        const std::size_t first = block_offset[b];
-
-        glBindVertexArray(blocks[b].vao);
-        // Bind this frame's origin buffer to the VAO's instanced binding (1).
-        // baseInstance is absolute into this buffer, so offset 0 is correct.
-        PreserveReplayObject(ReplayObjectKind::VertexArray, blocks[b].vao);
-        glBindVertexBuffer(1, frame.origin_buffer, 0, sizeof(glm::vec4));
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, frame.indirect_buffer);
-        if (diagnostic_chunks) {
-            SubmitDiagnosticTerrainBucket(diagnostic_capture,
-                                          {diagnostic_chunks.get() + first, count},
-                                          first,
-                                          sizeof(DrawElementsIndirectCommand),
-                                          m_frame_far_selection.effective == FarWorldMode::Ladder,
-                                          m_chunk_geometry_pool,
-                                          static_cast<u32>(b));
-            continue;
-        }
-        // Draws from mdi_first onward go through one ordinary multi-draw.
-        std::size_t mdi_first = first;
-        if (mdi_first < first + count) {
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glMultiDrawElementsIndirect,
-                GLenum{GL_TRIANGLES},
-                GLenum{GL_UNSIGNED_INT},
-                reinterpret_cast<const void*>(mdi_first * sizeof(DrawElementsIndirectCommand)),
-                static_cast<GLsizei>(first + count - mdi_first),
-                static_cast<GLsizei>(sizeof(DrawElementsIndirectCommand)));
-            m_chunk_geometry_pool.mark_submitted(static_cast<u32>(b));
-        }
-    }
-
-    glBindVertexArray(0);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    static_assert(TerrainStreamRing::kSubmissionsPerFrame == ShadowMap::CASCADE_COUNT + 1);
+    m_mdi_stream.submit(m_chunk_geometry_pool,
+                        {.commands = m_mdi_command_scratch,
+                         .origins = m_mdi_origin_scratch,
+                         .residents = m_mdi_resident_scratch,
+                         .per_block_count = std::span(per_block_count).first(block_count),
+                         .replay = diagnostic_replay || m_gpu_timers_suppressed,
+                         .frozen = m_far_world_paired,
+                         .diagnostics = {diagnostic_chunks.get(), diagnostic_chunks ? running : 0},
+                         .capture = diagnostic_capture,
+                         .write_identity = WriteTerrainIdentity,
+                         .ladder = m_frame_far_selection.effective == FarWorldMode::Ladder});
 }
+
+// --- PER-PASS GPU TIMERS ---
 
 void RenderPipeline::init_gpu_pass_timers() {
     static_assert(sizeof(kGpuTimerPassNames) / sizeof(kGpuTimerPassNames[0]) == kGpuTimerPassCount,
@@ -2774,42 +2660,24 @@ void RenderPipeline::init_gpu_pass_timers() {
     m_gpu_timers = {};
     m_gpu_stage_queries_created = false;
 
-    // Capability gate: GL_TIMESTAMP queries require GL 3.3+ or
-    // GL_ARB_timer_query, non-null entry points and a positive timestamp counter width.
-    const bool loader_ok = glGenQueries != nullptr && glDeleteQueries != nullptr &&
-                           glQueryCounter != nullptr && glGetQueryObjectiv != nullptr &&
-                           glGetQueryObjectui64v != nullptr;
-    const bool capability_ok =
-        GLAD_GL_VERSION_3_3 != 0 || gl_extension_present("GL_ARB_timer_query");
-    if (!capability_ok || !loader_ok || !GlBenchmarkTimestamps::supported()) {
-        LUMINUMBRA_CORE_WARN(
-            "Per-pass GPU timers disabled: GL_TIMESTAMP queries are unsupported on this context.");
+    if (!Rhi::Timestamps::supported()) {
+        LUMINUMBRA_CORE_WARN("Per-pass GPU timers unavailable on this device.");
         return;
     }
 
     static_assert(kGpuTimerPassCount == Client::Measurement::kPassCount);
     for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
-        glGenQueries(static_cast<GLsizei>(Client::Measurement::kLegacyPassCount),
-                     slot.begin_queries.data());
-        glGenQueries(static_cast<GLsizei>(Client::Measurement::kLegacyPassCount),
-                     slot.end_queries.data());
+        Rhi::Timestamps::create(slot.begin_queries.data(), Client::Measurement::kLegacyPassCount);
+        Rhi::Timestamps::create(slot.end_queries.data(), Client::Measurement::kLegacyPassCount);
     }
     m_gpu_timers.supported = true;
-    m_gpu_timers.counter_bits = GlBenchmarkTimestamps::counter_bits();
+    m_gpu_timers.counter_bits = Rhi::Timestamps::counter_bits();
 }
 
 void RenderPipeline::destroy_gpu_pass_timers() {
-    if (glDeleteQueries != nullptr) {
-        for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
-            for (size_t pass = 0; pass < kGpuTimerPassCount; ++pass) {
-                if (slot.begin_queries[pass] != 0u) {
-                    glDeleteQueries(1, &slot.begin_queries[pass]);
-                }
-                if (slot.end_queries[pass] != 0u) {
-                    glDeleteQueries(1, &slot.end_queries[pass]);
-                }
-            }
-        }
+    for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
+        Rhi::Timestamps::destroy(slot.begin_queries.data(), kGpuTimerPassCount);
+        Rhi::Timestamps::destroy(slot.end_queries.data(), kGpuTimerPassCount);
     }
     finish_gpu_pass_timing();
     if (m_pass_timing) {
@@ -2829,17 +2697,17 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
     m_gpu_stage_attribution = enabled;
     if (enabled && m_gpu_timers.supported && !m_gpu_stage_queries_created) {
         constexpr auto first = Client::Measurement::kLegacyPassCount;
-        constexpr auto count = static_cast<GLsizei>(kGpuTimerPassCount - first);
+        constexpr auto count = kGpuTimerPassCount - first;
         for (GpuTimerFrameSlot& slot : m_gpu_timers.slots) {
-            glGenQueries(count, slot.begin_queries.data() + first);
-            glGenQueries(count, slot.end_queries.data() + first);
+            Rhi::Timestamps::create(slot.begin_queries.data() + first, count);
+            Rhi::Timestamps::create(slot.end_queries.data() + first, count);
         }
         m_gpu_stage_queries_created = true;
     }
     refresh_scatter_gpu_timers();
 }
 
-void RenderPipeline::set_gpu_pass_timing(bool enabled) {
+void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer_report) {
     if (!enabled) {
         finish_gpu_pass_timing();
         m_pass_timing_recorder.reset();
@@ -2851,33 +2719,53 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
     }
     if (m_pass_timing)
         return;
-    m_pass_timing =
-        std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
-    m_pass_timing->initialize(true);
+    m_pass_timing = std::make_unique<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>>();
+    // Software drivers may expose functioning timestamps for CPU rasterization.
+    const bool software = Rhi::Timestamps::software_renderer();
+    m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
-        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
     m_pass_timing_csv_failed = false;
     if (!m_pass_timing_recorder->active())
-        LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
+        LUMINUMBRA_CORE_ERROR(
+            "Cannot open GPU pass timing or paired attribution artifacts in logs/");
     if (!m_pass_timing->supported())
-        LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
-                             "unsupported on this context");
+        LUMINUMBRA_CORE_WARN(
+            "Per-pass GPU timing unavailable on this software or unsupported GL context");
 }
 
 void RenderPipeline::begin_gpu_pass_timing_presentation() {
-    if (m_pass_timing)
-        m_pass_timing->begin_presentation();
+    if (!m_pass_timing)
+        return;
+    m_pass_timing->begin_presentation();
+    PassGl::group_timing() = {.owner = this,
+                              .begin =
+                                  [](void* owner, std::string_view label) {
+                                      auto& pipeline = *static_cast<RenderPipeline*>(owner);
+                                      return pipeline.m_gpu_timers_suppressed
+                                                 ? Client::Measurement::kAttributedPassCount
+                                                 : pipeline.m_pass_timing->begin_group(label);
+                                  },
+                              .end =
+                                  [](void* owner, std::size_t pass) {
+                                      static_cast<RenderPipeline*>(owner)->m_pass_timing->end_pass(
+                                          pass);
+                                  }};
 }
 
 void RenderPipeline::discard_gpu_pass_timing_presentation() {
-    if (m_pass_timing)
+    if (m_pass_timing) {
+        PassGl::group_timing() = {};
         m_pass_timing->discard_presentation();
+    }
 }
 
 void RenderPipeline::end_gpu_pass_timing_presentation() {
     if (!m_pass_timing)
         return;
-    m_pass_timing->end_presentation();
+    const auto attribution_frame = PassGl::group_timing().attribution_frame;
+    PassGl::group_timing() = {};
+    m_pass_timing->end_presentation(attribution_frame);
     drain_gpu_pass_timing();
 }
 
@@ -2898,6 +2786,8 @@ void RenderPipeline::drain_gpu_pass_timing() {
 bool RenderPipeline::finish_gpu_pass_timing() {
     if (!m_pass_timing_recorder)
         return true;
+    if (PassGl::group_timing().owner == this)
+        PassGl::group_timing() = {};
     m_pass_timing->finish_presentations();
     drain_gpu_pass_timing();
     return m_pass_timing_recorder->finish();
@@ -2945,7 +2835,8 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
-    glQueryCounter(slot.begin_queries[static_cast<size_t>(pass)], GL_TIMESTAMP);
+    slot.issued[index] = false;
+    Rhi::Timestamps::stamp(slot.begin_queries[index]);
 }
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
@@ -2964,7 +2855,7 @@ void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
-    glQueryCounter(slot.end_queries[static_cast<size_t>(pass)], GL_TIMESTAMP);
+    Rhi::Timestamps::stamp(slot.end_queries[index]);
     slot.issued[static_cast<size_t>(pass)] = true;
 }
 
@@ -2972,6 +2863,7 @@ void RenderPipeline::collect_gpu_pass_timers() {
     m_last_render_pass_stats.gpu_timers_supported = m_gpu_timers.supported;
     bool resolved_sample_this_frame = false;
     if (m_gpu_timers.supported) {
+        const bool single_poll = PerformanceLevers().Enabled(PerfLever::GpuTimerPoll);
         // Read the slot written two frames ago. The slot is not reused until
         // the next frame, so polling here never has to block the CPU.
         GpuTimerFrameSlot& read_slot =
@@ -2985,20 +2877,21 @@ void RenderPipeline::collect_gpu_pass_timers() {
                 }
                 continue;
             }
-            GLint begin_available = GL_FALSE;
-            GLint end_available = GL_FALSE;
-            glGetQueryObjectiv(
-                read_slot.begin_queries[pass], GL_QUERY_RESULT_AVAILABLE, &begin_available);
-            glGetQueryObjectiv(
-                read_slot.end_queries[pass], GL_QUERY_RESULT_AVAILABLE, &end_available);
-            if (begin_available != GL_TRUE || end_available != GL_TRUE) {
-                // Not resolved yet: keep the previous sample instead of stalling.
+            // GL 4.5 query objects guarantee that earlier queries of the same
+            // type are available once the later timestamp is available, so the
+            // single-poll lever polls only the end stamp.
+            if (!single_poll) {
+                if (!Rhi::Timestamps::available(read_slot.begin_queries[pass]) ||
+                    !Rhi::Timestamps::available(read_slot.end_queries[pass])) {
+                    // Not resolved yet: keep the previous sample instead of stalling.
+                    continue;
+                }
+            } else if (!Rhi::Timestamps::pair_available(read_slot.begin_queries[pass],
+                                                        read_slot.end_queries[pass])) {
                 continue;
             }
-            GLuint64 begin_ns = 0;
-            GLuint64 end_ns = 0;
-            glGetQueryObjectui64v(read_slot.begin_queries[pass], GL_QUERY_RESULT, &begin_ns);
-            glGetQueryObjectui64v(read_slot.end_queries[pass], GL_QUERY_RESULT, &end_ns);
+            const auto begin_ns = Rhi::Timestamps::result(read_slot.begin_queries[pass]);
+            const auto end_ns = Rhi::Timestamps::result(read_slot.end_queries[pass]);
             read_slot.issued[pass] = false;
             const auto duration = Client::Measurement::gpu_timestamp_pair_ms(
                 begin_ns, end_ns, m_gpu_timers.counter_bits);
@@ -3101,17 +2994,15 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     if (!m_gpu_timers.supported) {
         return;
     }
-    // GL query objects only become valid label targets after first use
-    // (glGenQueries reserves names without creating the objects), so debug
-    // labels are applied once every ring slot has issued its timestamps.
+    // Preserve the capture labels and the point at which they are applied.
     if (!m_gpu_timers.labeled && m_gpu_timers.frame_index + 1u >= kGpuTimerFrameRing) {
         for (size_t slot_index = 0; slot_index < kGpuTimerFrameRing; ++slot_index) {
             const GpuTimerFrameSlot& slot = m_gpu_timers.slots[slot_index];
             for (size_t pass = 0; pass < Client::Measurement::kLegacyPassCount; ++pass) {
                 const std::string base = "gpu_timer." + std::string(kGpuTimerPassNames[pass]) +
                                          "." + std::to_string(slot_index);
-                label_gl_object(GL_QUERY, slot.begin_queries[pass], base + ".begin");
-                label_gl_object(GL_QUERY, slot.end_queries[pass], base + ".end");
+                Rhi::Timestamps::label(slot.begin_queries[pass], base + ".begin");
+                Rhi::Timestamps::label(slot.end_queries[pass], base + ".end");
             }
         }
         m_gpu_timers.labeled = true;
@@ -3122,16 +3013,14 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     }
 }
 
-void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
-    m_point_lights_this_frame.clear();
+std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
+    m_landmarks.clear();
+    if (m_authored_draws)
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
 
-    // Gather ALL candidate lights with squared distance to the camera, then keep the
-    // NEAREST MAX_POINT_LIGHTS. Fixes the gap where the old code took the first 32 in
-    // arbitrary ECS order — so a cave full of crystals lights the ones AROUND the player,
-    // not random distant ones. Render-only (never touches world_hash).
     auto& cands = m_light_candidate_scratch;
     cands.clear();
     for (auto entity : view) {
@@ -3142,24 +3031,27 @@ void RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& ca
         light.color = light_data.color;
         light.radius = light_data.radius;
         light.intensity = light_data.intensity;
+        if (const auto* cave = registry.try_get<CaveLightSite>(entity)) {
+            OfferLandmark(m_landmarks, {cave->site, light, {}}, camera_pos);
+            continue;
+        }
         const glm::vec3 d =
             glm::vec3(light.position.x, light.position.y, light.position.z) - camera_pos;
         cands.push_back({light, glm::dot(d, d)});
     }
-    if (static_cast<int>(cands.size()) > MAX_POINT_LIGHTS) {
-        std::nth_element(
-            cands.begin(),
-            cands.begin() + MAX_POINT_LIGHTS,
-            cands.end(),
-            [](const LightCandidate& a, const LightCandidate& b) { return a.d2 < b.d2; });
-        cands.resize(static_cast<std::size_t>(MAX_POINT_LIGHTS));
+    for (const auto& landmark : m_landmarks) {
+        const auto delta = landmark.light.position - camera_pos;
+        cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
-    if (m_point_lights_this_frame.capacity() < cands.size()) {
-        m_point_lights_this_frame.reserve(cands.size());
+    if (m_point_lights_this_frame.capacity() < kLegacyUniformLightLimit) {
+        m_point_lights_this_frame.reserve(kLegacyUniformLightLimit);
         ++m_preparation_scratch_allocations;
     }
-    for (const auto& c : cands)
-        m_point_lights_this_frame.push_back(c.light);
+    const bool enabled =
+        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Lightning);
+    const LightningRenderState quiet;
+    return GatherFramePointLights(
+        cands, enabled ? m_lightning_state : quiet, m_point_lights_this_frame);
 }
 
 void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks) {
@@ -3224,6 +3116,7 @@ void RenderPipeline::ensure_terrain_culling_hierarchy(
     }
 
     m_hierarchicalCuller.BuildHierarchy(renderable_chunks);
+    ++m_shadow_terrain_revision;
     m_terrainCullingCache.residency_revision = m_terrain_residency.revision();
     m_terrainCullingCache.chunk_count = m_terrain_residency.size();
     m_terrainCullingCache.valid = true;
@@ -3244,6 +3137,16 @@ void RenderPipeline::render_frame(entt::registry& registry,
     if (!m_started) {
         return;
     }
+    // Include preparation (sky refresh) and dispatch, even on early return.
+    // Count at glCreateProgram so a binary hit cannot hide a first-frame load.
+    struct CountFramePrograms {
+        std::uint64_t& total;
+        const std::uint64_t before = AttributedGl::programs().creations();
+        ~CountFramePrograms() {
+            total += AttributedGl::programs().creations() - before;
+        }
+    } count_frame_programs{m_mid_frame_program_creations};
+
     //   (the  unlock): prepare once (ALL per-frame CPU mutation),
     // dispatch once (the pure GPU stage sequence over the prepared state), then the
     // per-frame epilogue. Byte-identical to the pre-split monolith by construction —
@@ -3257,8 +3160,12 @@ void RenderPipeline::render_frame(entt::registry& registry,
     const auto purpose = m_offscreen_target_active ? FarWorldPurpose::OffscreenPreview
                          : m_far_world_preview     ? FarWorldPurpose::Preview
                                                    : FarWorldPurpose::World;
-    if (m_far_session_diagnostics && purpose == FarWorldPurpose::World)
-        prepare_far_session_diagnostics(world_system, camera);
+    const auto far_session_begin = std::chrono::steady_clock::now();
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        m_far_session->wait_ms = m_far_session->pump_ms = 0;
+        prepare_far_world_session(world_system, camera, presentation);
+    }
+    const auto far_session_end = std::chrono::steady_clock::now();
     select_frame_far_world(
         FarWorldSubmissionOverride(
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
@@ -3268,11 +3175,22 @@ void RenderPipeline::render_frame(entt::registry& registry,
     ++m_far_world_frame;
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
+    // prepare_frame resets the counters, including on a held upload frame.
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        m_last_render_pass_stats.cpu_far_session_ms =
+            std::chrono::duration<double, std::milli>(far_session_end - far_session_begin).count();
+        m_last_render_pass_stats.cpu_far_wait_ms = m_far_session->wait_ms;
+        m_last_render_pass_stats.cpu_far_pump_ms = m_far_session->pump_ms;
+    }
     if (!m_frame_prepared.valid)
         return;
+    if (m_far_session && purpose == FarWorldPurpose::World)
+        m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
+    m_far_world_pair_prev_view_proj_valid = m_prev_view_proj_valid;
     m_far_world_pair_prev_time = m_prev_time;
+    m_far_world_pair_prev_motion_valid = m_prev_motion_valid;
     m_far_world_pair_taau = m_taau_pass->history_state();
     m_far_world_pair_taau_enabled = m_taau_enabled;
     m_far_world_pair_jitter_frame = m_taau_frame;
@@ -3298,14 +3216,15 @@ void RenderPipeline::render_frame(entt::registry& registry,
         diagnostic_frame && scope && !deferred_only_capture) {
         if ((m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
              m_plant_procgen_pass->index_count() > 0) ||
-            (m_ground_decal_pass && m_ground_decal_pass->active())) {
+            (m_ground_decal_pass && m_ground_decal_pass->active()) ||
+            (m_decal_box_pass && m_decal_box_pass->active())) {
             scope->unsupported("later_deferred_contributors");
         }
         // Forward contributors are not represented by the deferred surface plane.
         // Until separate planes exist, their presence prevents complete publication.
         if (m_last_render_pass_stats.water_draws || m_last_render_pass_stats.foliage_draws ||
             m_last_render_pass_stats.particle_draws || !m_glass_pane_items.empty() ||
-            m_capture_waterfall_geometry) {
+            m_gbuffer_pass->static_glass() || m_capture_waterfall_geometry) {
             scope->unsupported("forward_contributors");
         }
     }
@@ -3338,14 +3257,21 @@ void RenderPipeline::render_frame(entt::registry& registry,
     //  TAAU: remember this frame's UNJITTERED view-proj so next frame's G-buffer can write
     // screen-space motion vectors (reproject each surface point's world position to where it was).
     m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
+    m_prev_view_proj_valid = true;
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
     m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    m_prev_motion_valid = true;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
     m_diagnostic_capture = std::move(diagnostic_frame);
     m_diagnostic_deferred_only = deferred_only_capture;
+    if (auto* sample = Client::Measurement::TraversalResourceScope::current()) {
+        sample->gpu_bytes = m_render_registry.allocated_bytes();
+        sample->retired = m_chunk_geometry_pool.retired_count();
+    }
+    m_plant_procgen_pass->begin_plant_frame();
     m_foliage_pass->begin_ground_frame();
 }
 
@@ -3375,11 +3301,13 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         return false;
     // Frozen dispatch cannot initialize glass resources omitted by an earlier frame.
     // Refuse before detaching attribution or mutating the prepared frame and GL state.
-    if (!m_glass_pane_items.empty() &&
+    if (!m_glass_pane_items.empty() && !m_glass_quad_vao) {
+        return false;
+    }
+    if ((!m_glass_pane_items.empty() || m_gbuffer_pass->static_glass()) &&
         (!m_glass_oit_pass->has_targets() || !m_glass_oit_pass->accum_shader() ||
          !m_glass_oit_pass->accum_shader()->IsValid() || !m_glass_oit_pass->resolve_shader() ||
-         !m_glass_oit_pass->resolve_shader()->IsValid() || !m_glass_quad_vao ||
-         !m_screen_quad_vao)) {
+         !m_glass_oit_pass->resolve_shader()->IsValid() || !m_screen_quad_vao)) {
         return false;
     }
     const bool history_matches = m_taau_enabled == m_far_world_pair_taau_enabled &&
@@ -3394,13 +3322,22 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                        history_matches) != FarReplayRefusal::None)
         return false;
     static_assert(std::is_nothrow_swappable_v<RenderContext>);
-    auto gl = MakeFarWorldReplayGlAccess();
+    auto state = Rhi::make_replay_state();
     std::unique_ptr<RenderView> authored_view;
     bool replay_ready = false;
     const ReplayRollback release_replay(
         [this]() noexcept { m_taau_pass->release_replay(m_render_registry); });
+    // The redispatch rewrites the live G-buffer planes, and rollback restores GL state but not
+    // pixels. A retained distant-ON diagnostic frame would then pair its IDs with distant-OFF
+    // planes, so retire it on every exit once the redispatch has started. Publish before replaying.
+    bool gbuffer_rewritten = false;
+    const ReplayRollback retire_diagnostics([this, &gbuffer_rewritten]() noexcept {
+        if (gbuffer_rewritten) {
+            end_diagnostic_capture();
+        }
+    });
     RunFarWorldReplay(
-        *gl,
+        *state,
         [this, &authored_view] {
             // Allocate/copy before begin. Rollback uses swaps and scalar assignments only.
             return [this,
@@ -3409,13 +3346,16 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                     stats = m_last_render_pass_stats,
                     timers = m_gpu_timers_suppressed,
                     previous_view_projection = m_prev_view_proj,
+                    previous_view_projection_valid = m_prev_view_proj_valid,
                     previous_time = m_prev_time,
+                    previous_motion_valid = m_prev_motion_valid,
                     jitter_frame = m_taau_frame,
                     jitter = m_taau_jitter_ndc,
                     cursor = m_mdi_stream.cursor(),
                     trace = m_frame_stage_trace,
                     commands = m_mdi_command_scratch,
                     origins = m_mdi_origin_scratch,
+                    residents = m_mdi_resident_scratch,
                     lighting = m_frame_lighting_ctx,
                     quality = m_volumetric_quality,
                     adopted = m_render_registry.adopted_state(),
@@ -3428,13 +3368,16 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                 m_last_render_pass_stats = stats;
                 m_gpu_timers_suppressed = timers;
                 m_prev_view_proj = previous_view_projection;
+                m_prev_view_proj_valid = previous_view_projection_valid;
                 m_prev_time = previous_time;
+                m_prev_motion_valid = previous_motion_valid;
                 m_taau_frame = jitter_frame;
                 m_taau_jitter_ndc = jitter;
                 m_mdi_stream.restore_cursor(cursor);
                 m_frame_stage_trace.swap(trace);
                 m_mdi_command_scratch.swap(commands);
                 m_mdi_origin_scratch.swap(origins);
+                m_mdi_resident_scratch.swap(residents);
                 // Context contains vectors: swap to keep exception rollback nonthrowing.
                 std::swap(m_frame_lighting_ctx, lighting);
                 m_render_registry.restore_adopted_state(adopted);
@@ -3451,7 +3394,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         [this, &authored_view] {
             authored_view = std::move(m_authored_view);
             m_prev_view_proj = m_far_world_pair_prev_view_proj;
+            m_prev_view_proj_valid = m_far_world_pair_prev_view_proj_valid;
             m_prev_time = m_far_world_pair_prev_time;
+            m_prev_motion_valid = m_far_world_pair_prev_motion_valid;
             m_taau_frame = m_far_world_pair_jitter_frame;
             m_taau_jitter_ndc = m_far_world_pair_jitter;
             m_mdi_stream.restore_cursor(m_far_world_pair_mdi_cursor);
@@ -3459,20 +3404,25 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
             m_gpu_timers_suppressed = !FarReplayEffects{true}.Timers();
             m_frame_far_selection = FarWorldSubmissionOverride(m_frame_far_selection, false);
         },
-        [this, &camera, &replay_ready] {
+        [this, &camera, &replay_ready, &gbuffer_rewritten] {
             replay_ready = !m_taau_enabled || m_taau_pass->prepare_replay(m_render_registry);
-            if (replay_ready)
+            if (replay_ready) {
+                gbuffer_rewritten = true;
                 dispatch_stages(camera);
+            }
         });
     return replay_ready;
 }
 
 void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const Camera& camera) {
-    m_frame_far_selection = m_gbuffer_pass->SelectFarWorldRenderer(selection);
+    m_frame_far_selection =
+        m_gbuffer_pass->SelectFarWorldRenderer(m_far_ladder_binding.Resolve(selection));
     const auto plane = FarWorldPlane(m_frame_far_selection.effective);
     if (camera.GetFarPlane() != plane) {
         m_taau_pass->invalidate_history();
         m_prev_view_proj = glm::mat4(1.0f);
+        m_prev_view_proj_valid = false;
+        m_prev_motion_valid = false;
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -3492,7 +3442,11 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     // One presentation snapshot per frame, shared by every pass
     // via RenderContext.time_seconds so converted passes are deterministic w.r.t.
     // each other (no per-pass glfwGetTime drift). Render-only (u_time sway etc.).
-    m_wall_clock_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    // Keep animated material inputs fixed during the timing-only replay. The
+    // pixel capture clock deliberately selects synchronous sky publication.
+    m_wall_clock_time = PerfLeverProbe::current
+                            ? 0.0f
+                            : static_cast<float>(Client::presentation_clock().now(glfwGetTime));
 
     update_time_of_day(deltaTime, sky_publication);
 
@@ -3515,7 +3469,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             m_metered_valid = true;
         }
     }
-    gather_lights(registry, camera.Position);
+    const auto strike_lights = gather_lights(registry, camera.Position);
     // Underwater is a water-volume membership query, not a global height cutoff.
     // Dry caves below sea/lake level retain their air lighting.
     m_underwater_factor = world_system.IsUnderwater(camera.Position) ? 1.0f : 0.0f;
@@ -3529,6 +3483,8 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     m_last_mesh_upload_stats.snapshot_count = renderable_chunk_snapshots.size();
     m_last_render_pass_stats = {};
+    m_last_render_pass_stats.point_lights = m_point_lights_this_frame.size();
+    m_last_render_pass_stats.strike_lights = strike_lights;
     m_last_render_pass_stats.snapshot_count = renderable_chunk_snapshots.size();
     //  carry the sky-LUT precompute (startup one-shot) + this frame's
     // sky-view refresh cost (set by update_time_of_day above, before this reset).
@@ -3544,7 +3500,15 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             .count();
     manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
     manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
-    if (!draw_upload_frame(presentation, render_uploads_settled())) {
+    // Keep draining near uploads while the first immutable source is being
+    // prepared. A terminal refusal or deferred benchmark entry still advances
+    // and draws the fallback.
+    const bool waiting_for_authority =
+        presentation == UploadPresentation::Loading && m_far_session &&
+        !m_far_session->defer_loading_warmup() && m_far_world_submission &&
+        m_frame_far_selection.refusal == FarWorldRefusal::ImmutableAuthorityUnavailable &&
+        m_far_session->awaiting_authority();
+    if (!draw_upload_frame(presentation, render_uploads_settled()) || waiting_for_authority) {
         // No consumer is submitted while a hidden entry or capture wait drains.
         // Do not advance temporal history, far-world scheduling, particles or
         // the legacy render-call GPU query ring.
@@ -3645,7 +3609,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
         m_taau_jitter_ndc = glm::vec2(0.0f);
     }
 
-    m_waterfall_pass->update_liveness(world_system, m_particle_pass.get());
+    m_waterfall_pass->update_liveness(world_system, m_particle_pass.get(), camera.Position);
 
     // particle MOTION advances in prepare (once per frame), so the
     // dispatch below only draws — running dispatch twice must not double-advance
@@ -3701,6 +3665,13 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
     // IDEMPOTENT per prepared frame (bit-identical pixels when run twice) — no
     // wall-clock reads, no motion/history advances, no per-frame counters in any
     // stage; those live in prepare_frame. Gated by -Mode RenderParityFrame == 0.0.
+
+    // Clear before stage selection. Deferred captures may omit the glass stages.
+    m_transparency = m_taau_enabled
+                         ? Rhi::prepare_transparency_masks(m_render_registry,
+                                                           {m_internal_width, m_internal_height},
+                                                           m_far_world_paired)
+                         : Rhi::TransparencyMasks{};
 
     // Ensure no VAO is bound at start to prevent artifacts
     glBindVertexArray(0);
@@ -3820,17 +3791,35 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         RenderContext shadow_ctx;
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
-        m_shadow_pass->set_tree_caster_frame(camera.Position, m_wall_clock_time);
-        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
-            RenderContext caster_ctx;
-            caster_ctx.camera = &camera;
-            caster_ctx.world_system = m_frame_prepared.world_system;
+        shadow_ctx.camera = &camera;
+        shadow_ctx.time_seconds = m_wall_clock_time;
+        shadow_ctx.frustum_planes = m_frame_prepared.frustum_planes;
+        shadow_ctx.lod_view = LodView::FromProjection(static_cast<float>(m_screen_height),
+                                                      m_frame_prepared.projection[1][1],
+                                                      m_lod_policy,
+                                                      m_gbuffer_pass->aiming_down_sights());
+        shadow_ctx.world_system = m_frame_prepared.world_system;
+        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
+            m_frame_prepared.registry) {
             m_gbuffer_pass->prepare_shadow_casters(
-                caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
+                shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
         }
+        m_shadow_pass->set_tree_caster_frame(
+            camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
         ShadowPassInput shadow_input;
+        if (!m_far_world_paired && m_frame_prepared.registry &&
+            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
+            m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
+            shadow_input.held_items = m_gbuffer_pass.get();
+            shadow_input.cascade_detail = m_last_render_pass_stats.model_detail.shadow_cascades;
+            shadow_input.static_model_texture_array = static_model_texture_array();
+            shadow_input.static_model_tex = [this](const std::string& path) {
+                return static_model_tex(path);
+            };
+        }
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
+        shadow_input.terrain_revision = m_shadow_terrain_revision;
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
         shadow_input.glass_vao = m_glass_quad_vao;
@@ -3848,13 +3837,14 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_input.force_full_refresh = m_offscreen_target_active;
         // Startup establishes reversed Z; scene stages retain that convention.
         // dispatch_stages establishes depth writes/testing and back-face culling.
-        const ShadowPass::CallerState caller{
-            .depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-            .clip_origin = GL_LOWER_LEFT,
-            .clip_depth = GL_ZERO_TO_ONE,
-            .clear_depth = 0.0,
-            .cull_face = GL_BACK,
-            .cull_enabled = GL_TRUE};
+        const ShadowPass::CallerState caller{.depth = {.function = Rhi::DepthCompare::Greater,
+                                                       .write_mask = true,
+                                                       .test_enabled = true},
+                                             .clip_origin = Rhi::ClipOrigin::LowerLeft,
+                                             .clip_depth = Rhi::ClipDepth::ZeroToOne,
+                                             .clear_depth = 0.0,
+                                             .cull_face = Rhi::CullFace::Back,
+                                             .cull_enabled = true};
         const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
         for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
@@ -3872,7 +3862,72 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                static_cast<GLsizei>(m_internal_height)); // scene renders at internal res
 }
 
+void RenderPipeline::load_surface_profiles() {
+    auto& frame = m_surfaceWeather;
+    frame.profiles.clear();
+    const auto finish = [&](const char* name, double retention) {
+        frame.profiles[name] = glm::vec4(static_cast<float>(retention), 0.32f, -0.20f, 0.004f);
+    };
+    finish("matte_dielectric", LUMINUMBRA_RETENTION_matte_dielectric);
+    finish("painted_worn_metal", LUMINUMBRA_RETENTION_painted_worn_metal);
+    finish("glass", LUMINUMBRA_RETENTION_glass);
+    Filesystem::ContentInput input(m_root_path / "data/common/physical_materials.json");
+    if (input) {
+        const std::string bytes(std::istreambuf_iterator<char>(input), {});
+        const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        for (const auto& material : registry.Materials()) {
+            const auto& wet = material.wetness;
+            frame.profiles[material.id] = {
+                wet.retention, wet.darkening, wet.roughnessDelta, wet.dryingRatePerS};
+        }
+    }
+    frame.ground = glm::mat4(frame.Profile("stone"),
+                             frame.Profile("soil"),
+                             frame.Profile("fibre"),
+                             frame.Profile("soil"));
+}
+
+void RenderPipeline::prepare_surface_weather(const Camera& camera) {
+    const auto weather =
+        ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
+    auto& frame = m_surfaceWeather;
+    frame.Prepare(weather.surface, weather.wetness);
+    auto& local = frame.local;
+    local.roof = glm::vec4(0);
+    if (!weather.surface.tick && weather.wetness <= 0.0f && m_snowCover <= .001f)
+        return;
+
+    local.Terrain({camera.Position.x, camera.Position.z}, [&](float x, float z) {
+        return m_frame_prepared.world_system->GetTerrainHeightAt(x, z);
+    });
+    m_gbuffer_pass->prepare_static_props(*m_frame_prepared.registry, m_far_world_paired);
+    m_gbuffer_pass->shelter_ground(local, glm::vec4(m_treeImpostorCenter, m_treeImpostorRadius));
+
+    constexpr float step = LocalPrecipitation::step;
+    const float left = local.roof.x;
+    const float top = local.roof.y;
+    if (m_authored_draws) {
+        for (const auto& draw : m_authored_draws->draws) {
+            const auto& box = draw.world_bounds;
+            if (box.maximum[0] < left || box.maximum[2] < top || box.minimum[0] > left + 3 * step ||
+                box.minimum[2] > top + 3 * step)
+                continue;
+            for (int row = 0; row < 4; ++row) {
+                for (int col = 0; col < 4; ++col) {
+                    const float x = left + step * static_cast<float>(col);
+                    const float z = top + step * static_cast<float>(row);
+                    if (box.minimum[0] <= x && x <= box.maximum[0] && box.minimum[2] <= z &&
+                        z <= box.maximum[2])
+                        local.heights[row][col] =
+                            std::max(local.heights[row][col], static_cast<float>(box.maximum[1]));
+                }
+            }
+        }
+    }
+}
+
 void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
+    prepare_surface_weather(camera);
     entt::registry& registry = *m_frame_prepared.registry;
     glm::vec4 frustum_planes[6];
     std::memcpy(frustum_planes, m_frame_prepared.frustum_planes, sizeof(frustum_planes));
@@ -3880,10 +3935,12 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
     // 2. GEOMETRY / G-BUFFER PASS (-T11: routed through the RenderContext seam).
     record_frame_stage("gbuffer");
     begin_gpu_pass_timer(GpuTimerPass::GBuffer);
+    const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::GBuffer);
     {
         RenderContext gbuffer_ctx = make_gbuffer_context(camera, frustum_planes);
         gbuffer_ctx.frozen_replay = m_far_world_paired;
         GBufferPassInput gbuffer_input;
+        gbuffer_input.texture_pool = texture_pool_meter().config;
         if (m_farlod) {
             auto& live = m_farlod->submitted_live_terrain();
             live.clear();
@@ -3941,6 +3998,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             return TerrainSubmitStats{visible_chunks.size(), draws, indices};
         };
         gbuffer_input.far_selection = m_frame_far_selection;
+        // Full-manifest qualification and paired replay require every draw.
+        gbuffer_input.session_visibility =
+            m_far_session && m_far_session->controller && !m_far_world_full_manifest &&
+            !m_far_world_paired && !m_offscreen_target_active && !m_terrain_coverage_enabled;
         gbuffer_input.legacy_far = legacy_far_compatibility();
         if (m_frame_far_selection.effective == FarWorldMode::Ladder)
             gbuffer_input.ladder_terrain_coverage = &m_far_world->TerrainCoverage();
@@ -3948,9 +4009,18 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             gbuffer_input.submit_ladder = [this, &camera](const FarWorldPrepareDraw& prepare) {
                 // The renderer is GL-free, so its debug group lives at the call site.
                 PassGl::ScopedDebugGroup group("far_world");
-                return m_far_world->Submit(
+                const auto begin = std::chrono::steady_clock::now();
+                const auto result = m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
+                m_last_render_pass_stats.cpu_far_submit_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              begin)
+                        .count();
+                m_last_render_pass_stats.far_mdi_commands = result.mdi_commands;
+                m_last_render_pass_stats.far_mdi_indices = result.mdi_indices;
+                return result;
             };
+        gbuffer_input.gpu_instances = !m_far_world_paired;
         gbuffer_input.root_path = m_root_path;
         gbuffer_input.static_model_texture_array = static_model_texture_array();
         gbuffer_input.static_model_normal_array = static_model_normal_array();
@@ -3959,8 +4029,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             return static_model_tex(mesh_path);
         };
         gbuffer_input.tree_impostor_enabled = tree_impostor_enabled();
-        gbuffer_input.tree_impostor_albedo = tree_impostor_albedo();
-        gbuffer_input.tree_impostor_normal = tree_impostor_normal();
+        gbuffer_input.tree_impostor_images = m_treeImpostorImages;
+        gbuffer_input.tree_variant_images = m_treeVariantImages;
+        gbuffer_input.shared_tree_impostors = m_sharedTreeImpostors;
+        gbuffer_input.tree_impostor_range = m_treeImpostorRange;
         gbuffer_input.tree_impostor_grid = tree_impostor_grid();
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
@@ -3969,7 +4041,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             m_gbuffer_pass->execute(gbuffer_ctx, registry, gbuffer_input, caller);
         if (gstats.refusal != FarWorldRefusal::None)
             m_frame_far_selection.refusal = gstats.refusal;
-        // Fold with the EXACT current policy: terrain_visible_chunks '=', rest '+='.
+        // Held totals already include every scheduled depth layer.
+        m_last_render_pass_stats.instances = gstats.instances;
+        m_last_render_pass_stats.held_items = gstats.held_items;
+        m_last_render_pass_stats.model_detail.gbuffer.merge(gstats.model_detail);
         m_last_render_pass_stats.terrain_visible_chunks = gstats.terrain_visible_chunks;
         m_last_render_pass_stats.terrain_draws += gstats.terrain_draws;
         m_last_render_pass_stats.terrain_indices_drawn += gstats.terrain_indices;
@@ -3977,6 +4052,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         m_last_render_pass_stats.far_indices_drawn += gstats.far_indices;
         m_last_render_pass_stats.skinned_draws += gstats.skinned_draws;
         m_last_render_pass_stats.skinned_indices_drawn += gstats.skinned_indices;
+        m_last_render_pass_stats.static_prop_draws += gstats.static_prop_draws;
+        m_last_render_pass_stats.static_prop_triangles += gstats.static_prop_triangles;
         m_last_render_pass_stats.authored_draws += gstats.authored_draws;
         m_last_render_pass_stats.authored_indices_drawn += gstats.authored_indices;
     }
@@ -3999,7 +4076,7 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         // SAME G-buffer the static meshes just wrote. The combined world-space mesh
         // is baked + pushed by the client (set_plants); OFF by default, so this is a
         // no-op (zero GL work) and the render is byte-identical. Bind the G-buffer
-        // FBO + its 4 draw buffers and depth-test (GL_GREATER) so the plants occlude /
+        // FBO + its surface outputs and depth-test (GL_GREATER) so the plants occlude /
         // are occluded correctly, mirroring the far-field injection below.
         // NOTE : the GBuffer GPU-timer bracket spans gbuffer -> plant_procgen (it
         // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
@@ -4007,12 +4084,15 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
             m_plant_procgen_pass->index_count() > 0) {
             glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-            const GLenum pp_bufs[4] = {GL_COLOR_ATTACHMENT0,
-                                       GL_COLOR_ATTACHMENT1,
-                                       GL_COLOR_ATTACHMENT2,
-                                       GL_COLOR_ATTACHMENT3};
+            const GLenum pp_bufs[] = {GL_COLOR_ATTACHMENT0,
+                                      GL_COLOR_ATTACHMENT1,
+                                      GL_COLOR_ATTACHMENT2,
+                                      GL_COLOR_ATTACHMENT3,
+                                      GL_NONE,
+                                      GL_COLOR_ATTACHMENT5};
             PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
-            glDrawBuffers(4, pp_bufs);
+            // A nearer plant must also occlude any emission behind it.
+            glDrawBuffers(m_gbuffer_pass->gbuffer().authored_texture ? 6 : 4, pp_bufs);
             glViewport(0,
                        0,
                        static_cast<GLsizei>(m_internal_width),
@@ -4037,12 +4117,8 @@ void RenderPipeline::finish_gbuffer_stage() {
 
 void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
     PassGl::ScopedDebugGroup group("ground_decals");
-    // 2c. PHEROMONE GROUND DECALS (, render-only sim->render mirror).
-    // Additively tint the ALBEDO attachment where forager food/home scent trails
-    // exist, AFTER the G-buffer is fully populated but BEFORE SSAO + lighting, so the
-    // trails are AO-darkened and lit as ground detail. Determinism-neutral: reads the
-    // one-way ScentFieldRenderMirror, never the sim. No-op (zero draws) until a valid,
-    // non-empty mirror is uploaded (default-OFF), so the render stays byte-identical.
+    // Blend ground traces into albedo before the additive pheromone trails.
+    // Both mirrors are client-only and share the G-buffer projection.
     record_frame_stage("ground_decals");
     if (m_ground_decal_pass && m_ground_decal_pass->active()) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
@@ -4057,9 +4133,16 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
         glDepthMask(GL_FALSE);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE); // additive trail tint
         RenderContext decal_ctx = make_ground_decal_context(camera);
-        m_ground_decal_pass->execute(decal_ctx);
+        for (const bool trace : {true, false}) {
+            if (trace && !m_ground_decal_pass->traces_active())
+                continue;
+            glBlendFuncSeparate(GL_SRC_ALPHA,
+                                trace ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE,
+                                trace ? GL_ZERO : GL_SRC_ALPHA,
+                                GL_ONE);
+            m_ground_decal_pass->execute(decal_ctx, trace);
+        }
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
@@ -4067,6 +4150,13 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
             GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
         glDrawBuffers(4, gd_restore);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    // Box decals: albedo + reoriented normal + roughness delta (docs/decals.md, {#decals}).
+    // active() is false for an empty set or quality Off, so such scenes issue no GL call here.
+    if (m_decal_box_pass && m_decal_box_pass->active()) {
+        PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
+        m_decal_box_pass->execute(
+            make_ground_decal_context(camera), m_gbuffer_pass->gbuffer(), camera.GetViewMatrix());
     }
 }
 
@@ -4111,7 +4201,7 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
-    const LightingPass::CallerState caller{.depth_test_enabled = GL_TRUE};
+    const LightingPass::CallerState caller{.depth_test_enabled = true};
     const bool sky_replaces_color = m_cloud_quality > 0 && m_halfres_cloud.fbo &&
                                     m_cloud_composite_shader && m_cloud_composite_shader->IsValid();
     m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);
@@ -4125,25 +4215,15 @@ void RenderPipeline::execute_stage_depth_blit_to_lighting(const Camera& camera) 
     // 5. COPY DEPTH TO LIGHTING FBO SO SKYBOX AND WATER SHARE THE G-BUFFER OCCLUSION
     record_frame_stage("depth_blit_to_lighting");
     begin_gpu_pass_timer(GpuTimerPass::DepthBlitToLighting);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
-    // Lighting already copied the depth when the sky depth test rejected sky pixels.
-    if (!m_lighting_pass->depth_copied_from_gbuffer()) {
-        // both G-buffer and lighting are internal-sized; copy the internal depth rect
-        // (a screen-sized rect would leave the internal depth garbage at scale<1.0 -> the skybox
-        // depth-mask fails and the sky goes dark). At scale 1.0 internal==screen
-        // (byte-identical).
-        glBlitFramebuffer(0,
-                          0,
-                          static_cast<GLint>(m_internal_width),
-                          static_cast<GLint>(m_internal_height),
-                          0,
-                          0,
-                          static_cast<GLint>(m_internal_width),
-                          static_cast<GLint>(m_internal_height),
-                          GL_DEPTH_BUFFER_BIT,
-                          GL_NEAREST);
-    }
+    // Both attachments are internal-sized. Keep the read/draw bindings even
+    // when the deferred draw already populated the depth attachment.
+    const Rhi::Extent extent{m_internal_width, m_internal_height};
+    (void)Rhi::current_device().graphics().copy_depth({m_render_registry,
+                                                       m_render_registry.fbo("gbuffer_fbo"),
+                                                       m_render_registry.lit_scene().target,
+                                                       extent,
+                                                       extent},
+                                                      m_lighting_pass->depth_copied_from_gbuffer());
     end_gpu_pass_timer(GpuTimerPass::DepthBlitToLighting);
 }
 
@@ -4156,7 +4236,6 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
     RenderContext skybox_ctx = make_skybox_context(camera);
     // Lighting explicitly enables culling; neither lighting nor the depth blit changes it.
     // Both cloud-resolution paths therefore enter the dome with culling enabled.
-    const SkyboxPass::CallerState caller{.cull_enabled = GL_TRUE};
     if (m_cloud_quality > 0 && m_halfres_cloud.fbo && m_cloud_composite_shader &&
         m_cloud_composite_shader->IsValid()) {
         // Render-optimization (cloud-raymarch-optimization, ): raymarch the
@@ -4169,60 +4248,36 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
         // (a) Dome -> reduced-res FBO. No depth attachment / depth test off: the
         //     dome fills every texel (the sky mask is reapplied at composite time).
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
-        const GLboolean blend_was = glIsEnabled(GL_BLEND);
-        if (blend_was)
-            glDisable(GL_BLEND);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_halfres_cloud.fbo);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_halfres_cloud.width),
-                   static_cast<GLsizei>(m_halfres_cloud.height));
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        m_skybox_pass->execute(skybox_ctx, camera, false, caller);
+        const auto target =
+            GlResources::import_target(m_render_registry, "cloud_halfres", m_halfres_cloud.fbo);
+        const bool reused =
+            m_skybox_pass->execute_dome(skybox_ctx,
+                                        camera,
+                                        {.cull_enabled = true,
+                                         .target = target,
+                                         .extent = {m_halfres_cloud.width, m_halfres_cloud.height},
+                                         .reduced = true},
+                                        m_halfres_cloud.color_texture);
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
         begin_gpu_pass_timer(GpuTimerPass::CloudComposite);
-        // (b) Depth-masked upsample composite -> lighting FBO (full res). Writes the
-        //     bilinear-upsampled sky only where the scene depth is the far plane.
-        glBindFramebuffer(GL_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_internal_width),
-                   static_cast<GLsizei>(m_internal_height)); // into internal lighting FBO
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        m_cloud_composite_shader->use();
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, m_halfres_cloud.color_texture);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, m_gbuffer_pass->gbuffer().depth_texture);
-        m_cloud_composite_shader->setInt("u_cloudColor", 0);
-        m_cloud_composite_shader->setInt("u_sceneDepth", 1);
-        glBindVertexArray(m_screen_quad_vao);
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
-        glBindVertexArray(0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
-        if (blend_was)
-            glEnable(GL_BLEND);
+        const auto clouds = GlResources::import_texture(
+            m_render_registry, "cloud_halfres", m_halfres_cloud.color_texture);
+        SkyboxPass::composite(skybox_ctx, *m_cloud_composite_shader, clouds);
+        // A reused dome still contributes one sky draw through the composite.
+        if (reused)
+            ++m_last_render_pass_stats.skybox_draws;
         end_gpu_pass_timer(GpuTimerPass::CloudComposite);
     } else {
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_internal_width),
-                   static_cast<GLsizei>(
-                       m_internal_height)); // skybox must not inherit a stale (screen) viewport
-        m_skybox_pass->execute(skybox_ctx, camera, false, caller);
+        m_skybox_pass->execute(skybox_ctx,
+                               camera,
+                               false,
+                               {.cull_enabled = true,
+                                .target = skybox_ctx.fullscreen.scene.target,
+                                .extent = {m_internal_width, m_internal_height}});
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
     }
     end_gpu_pass_timer(GpuTimerPass::Skybox);
-    glBindVertexArray(0); // Unbind after skybox pass
 }
 
 Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
@@ -4230,7 +4285,8 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     static const std::vector<std::string> kOrder = kGraph.schedule();
     Rendering::FrameGraphFacts facts;
     facts.water_has_draws = !m_frame_water_input.draw_items.empty();
-    facts.glass_has_work = !m_glass_pane_items.empty() && m_glass_quad_vao != 0;
+    facts.glass_has_work =
+        (!m_glass_pane_items.empty() && m_glass_quad_vao != 0) || m_gbuffer_pass->static_glass();
     // The resolve stage needs the fullscreen quad and a usable shader. A resolve shader that
     // exists but failed to build can never run; a missing one is still created lazily by the
     // accumulation stage, so it does not count as unavailable.
@@ -4249,8 +4305,11 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     (void)camera;
     // Prepare once in the original chunk order, before deciding whether to copy.
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
+    // The timing fixture needs a dry input even if a distant streamed chunk
+    // contains water. Keep the graph, water pass and both skip decisions live.
     m_frame_water_input.draw_items.clear();
-    if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
+    if (!PerfLeverProbe::current &&
+        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
         for (const auto& chunk : renderable_chunk_snapshots) {
             auto it = m_water_render_data.find(chunk.id);
             if (it != m_water_render_data.end() &&
@@ -4277,8 +4336,10 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
     m_frame_pruned_passes = frame_plan.pruned;
     // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
-    const bool snapshot_pruned =
-        frame_plan.unknown_inputs.empty() && frame_plan.prunes("opaque_snapshot");
+    const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::OpaqueSnapshot);
+    const bool snapshot_pruned = PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune) &&
+                                 frame_plan.unknown_inputs.empty() &&
+                                 frame_plan.prunes("opaque_snapshot");
     if (!snapshot_pruned) {
         begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);
         m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_lighting_ctx);
@@ -4407,13 +4468,26 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
+    input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
     // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
     // do not overlap. Offered every frame because a resize recreates the texture.
     const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
     m_glass_oit_pass->set_borrowed_reveal_target(
-        reveal_reuses_ssao ? m_render_registry.texture("ssao_raw").id : 0u);
+        reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
+    if (m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.static_prop_draws += m_gbuffer_pass->prop_glass_draws();
+        m_last_render_pass_stats.static_prop_glass_draws += m_gbuffer_pass->prop_glass_draws();
+        m_last_render_pass_stats.static_prop_triangles += m_gbuffer_pass->prop_glass_triangles();
+        m_last_render_pass_stats.model_detail.glass.merge(m_gbuffer_pass->glass_detail());
+        m_last_render_pass_stats.held_items.main_triangles +=
+            m_gbuffer_pass->held_glass_triangles();
+    }
+    if (input.meshes.authored && m_glass_oit_pass->accumulated()) {
+        m_last_render_pass_stats.authored_draws += input.meshes.authored.draws;
+        m_last_render_pass_stats.authored_indices_drawn += input.meshes.authored.indices;
+    }
 }
 
 void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
@@ -4427,6 +4501,7 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
+    input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
     m_glass_oit_pass->execute_resolve(ctx, input);
 }
@@ -4461,9 +4536,9 @@ void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera& camera
     // Reuse the existing color snapshot without framebuffer feedback or an additional
     // allocation. Keep resolved water/glass color available as before on weather frames.
     // The source mask remains G-buffer depth: transparent depth is an approximation.
+    const auto& [scene, depth, quad] = ctx.fullscreen;
     if (ctx.sun_visible > 0.002f && m_god_rays_pass->shader() &&
-        m_god_rays_pass->shader()->IsValid() && ctx.screen_quad_vao && ctx.lit_scene.id &&
-        ctx.opaque_scene.id && ctx.gbuffer_depth.id) {
+        m_god_rays_pass->shader()->IsValid() && quad && scene.target && scene.opaque && depth) {
         m_lighting_pass->copy_lighting_color_to_opaque_texture(ctx);
     }
 }
@@ -4474,6 +4549,7 @@ void RenderPipeline::execute_stage_weather_overlay(const Camera& camera) {
     // screen-space rain/fog remains a full-scene composite while sky/cloud/aurora
     // still render before water.
     RenderContext weather_ctx = make_skybox_context(camera);
+    weather_ctx.transparency = m_transparency;
     record_frame_stage("weather_overlay");
     m_skybox_pass->execute_weather_overlay(weather_ctx, camera);
     glBindVertexArray(0);
@@ -4490,27 +4566,54 @@ void RenderPipeline::execute_stage_froxel_inject(const Camera& camera) {
 }
 
 void RenderPipeline::prewarm_lazy_programs() {
-    // Froxel: the volumes are fixed-grid, so nothing here depends on per-frame data.
-    // A failed prewarm latches inside the pass; the first frame's execute_inject then
-    // reports the same failure and disables volumetrics exactly as before.
-    RenderContext froxel_ctx;
-    froxel_ctx.frozen_replay = m_far_world_paired;
-    froxel_ctx.volumetric_quality = m_volumetric_quality;
-    m_froxel_pass->prewarm(froxel_ctx, m_root_path);
+    RenderContext ctx;
+    ctx.frozen_replay = m_far_world_paired;
+    ctx.volumetric_quality = m_volumetric_quality;
+    if (ctx.frozen_replay)
+        return;
 
-    // Glass OIT and lightning overlay: shaders only. The OIT targets borrow the lighting
-    // depth and follow the internal size, so the first glass frame still creates them. A
-    // build that fails here leaves the same state the first use would, so the lazy path in
-    // each pass reports it exactly as before.
-    RenderContext program_ctx;
-    program_ctx.frozen_replay = m_far_world_paired;
-    m_glass_oit_pass->prewarm(program_ctx, m_root_path);
-    m_lighting_pass->prewarm_lightning_overlay(program_ctx);
-    // Build the meter program and SSBO regardless of m_auto_exposure_metered: the
-    // runtime overlay toggle would otherwise compile on a later switch-on. Failure
-    // leaves the first metered frame's lazy path to report it as before; the readback
-    // ring stays lazy.
-    m_luminance_meter_pass->prewarm(program_ctx, m_root_path);
+    // Group variants by the pass that owns their lifetime. Use the same builders
+    // as first use so defines, validation, feature gates and failure latches agree.
+    // Glass targets and the meter readback ring still wait for actual work.
+    struct VariantGroup {
+        const char* programs;
+        void (*prewarm)(RenderPipeline&, const RenderContext&);
+    };
+    static constexpr VariantGroup kShaderVariantManifest[] = {
+        {"sky_view,transmittance,multiscatter",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             pipeline.m_sky_lut.prewarm_gpu_compute();
+         }},
+        {"froxel_inject,froxel_integrate",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_froxel_pass->prewarm(context, pipeline.m_root_path);
+         }},
+        {"glass_oit,glass_oit_resolve",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_glass_oit_pass->prewarm(context, pipeline.m_root_path);
+         }},
+        {"lightning_overlay",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_lighting_pass->prewarm_lightning_overlay(context);
+         }},
+        {"instance_cull,hiz_pyramid",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
+         }},
+        {"luminance_reduce",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_luminance_meter_pass->prewarm(context, pipeline.m_root_path);
+         }},
+    };
+
+    for (const auto& group : kShaderVariantManifest) {
+        const auto before = AttributedGl::programs().creations();
+        group.prewarm(*this, ctx);
+        const auto created = AttributedGl::programs().creations() - before;
+        if (created != 0)
+            LUMINUMBRA_CORE_TRACE(
+                "[shader-programs] prewarm variants={} created={}", group.programs, created);
+    }
 }
 
 void RenderPipeline::execute_stage_froxel_integrate(const Camera& camera) {
@@ -4529,6 +4632,7 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     record_frame_stage("aerial");
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
         RenderContext aerial_ctx = make_aerial_context(camera);
+        aerial_ctx.transparency = m_transparency;
         if (!m_far_world_paired)
             m_aerial_pass->set_froxel_input(m_volumetric_quality,
                                             m_froxel_pass->integrated_texture());
@@ -4547,6 +4651,7 @@ void RenderPipeline::execute_stage_god_rays(const Camera& camera) {
     {
         record_frame_stage("god_rays");
         RenderContext godray_ctx = make_god_rays_context(camera);
+        godray_ctx.transparency = m_transparency;
         m_god_rays_pass->execute(godray_ctx);
     }
 }
@@ -4664,8 +4769,7 @@ void RenderPipeline::execute_stage_lightning_overlay(const Camera& camera) {
 
 void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
     const float deltaTime = m_frame_prepared.delta_time;
-    // Final stage: PostPass owns the resolve/upscale. With the look LUT disabled
-    // (default) it runs the original FinalBlitPass, byte-identical to the prior blit.
+    // The resolved HDR image and history stay linear until this presentation draw.
     record_frame_stage("final_blit");
     begin_gpu_pass_timer(GpuTimerPass::FinalBlit);
     {
@@ -4682,11 +4786,13 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.offscreen_w = m_offscreen_target_w;
         ctx.offscreen_h = m_offscreen_target_h;
         ctx.registry = &m_render_registry;
-        ctx.lit_scene =
-            m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+        ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
+        ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
         ctx.screen_quad_vao = m_screen_quad_vao;
-        m_post_pass->execute(
-            ctx, m_lighting_pass->lighting_fbo().color_texture, m_post_lut_enabled);
+        const auto destination =
+            GlResources::import_target(m_render_registry, "presentation", ctx.dest_fbo().id);
+        ctx.exposure = m_frame_lighting_ctx.exposure;
+        m_post_pass->execute(ctx, destination, m_post_lut_enabled, m_bloom_quality);
     }
     m_last_render_pass_stats.final_blits++;
     end_gpu_pass_timer(GpuTimerPass::FinalBlit);
@@ -4805,11 +4911,21 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     if (m_debug_view_pass && DebugViewPass::controls().enabled) {
         m_debug_view_pass->invalidate();
     }
+    const auto width = HistoryRenderExtent(new_width, m_render_scale);
+    const auto height = HistoryRenderExtent(new_height, m_render_scale);
+    auto& gbuffer = m_gbuffer_pass->gbuffer();
+    if (auto* capture = GBufferDiagnosticCapture::Current())
+        capture->before_destroy(gbuffer);
+    if (!Rhi::resize_gbuffer(gbuffer, m_render_registry, {width, height})) {
+        LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
+        return;
+    }
+    m_render_registry.clear_palette_history();
+    m_prev_view_proj_valid = false;
     m_screen_width = new_width;
     m_screen_height = new_height;
-    // recompute the internal (scaled) extent from the new output size.
-    m_internal_width = static_cast<u32>(std::lround(m_screen_width * m_render_scale));
-    m_internal_height = static_cast<u32>(std::lround(m_screen_height * m_render_scale));
+    m_internal_width = width;
+    m_internal_height = height;
     // Reallocate the screen-sized targets, preserving formats (each init_*
     // rebuilds with the same internal formats it used at startup). The shadow
     // map is a fixed-resolution cascade array and the water caustics texture is
@@ -4822,15 +4938,11 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     m_glass_oit_pass->destroy_targets();
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_lighting_pass->init_lighting_fbo(m_render_registry, m_internal_width, m_internal_height);
-    m_gbuffer_pass->destroy_gbuffer(m_render_registry);
-    m_gbuffer_pass->init_gbuffer(m_render_registry, m_internal_width, m_internal_height);
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_ssao_pass->init_ssao(m_render_registry, m_internal_width, m_internal_height);
-    m_taau_pass->destroy(m_render_registry);
-    m_taau_pass->init(m_render_registry,
-                      new_width,
-                      new_height); // OUTPUT res: TAAU history invalidated on resize, stays output
-    init_halfres_cloud();          // re-size the reduced-res sky-dome target (no-op at quality 0)
+    m_taau_pass->resize(m_render_registry, new_width, new_height);
+    m_prev_motion_valid = false;
+    init_halfres_cloud();
     ++m_resize_generation;
     LUMINUMBRA_CORE_INFO("RenderPipeline resized targets to {}x{} (resize generation {})",
                          new_width,
@@ -4869,10 +4981,8 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_screen_width == 0 || m_screen_height == 0 || m_screen_width > max_extent ||
                 m_screen_height > max_extent)
                 return false;
-            const auto width =
-                static_cast<u32>(std::lround(static_cast<double>(m_screen_width) * clamped));
-            const auto height =
-                static_cast<u32>(std::lround(static_cast<double>(m_screen_height) * clamped));
+            const auto width = HistoryRenderExtent(m_screen_width, clamped);
+            const auto height = HistoryRenderExtent(m_screen_height, clamped);
             const u32 half_width = std::max(1u, width / 2u);
             const u32 half_height = std::max(1u, height / 2u);
             using Extent = RenderResourceRegistry::TargetExtent;
@@ -4915,27 +5025,20 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             // Publish cached handles before any pass can run. Noise/kernel and shaders
             // are independent of the extent and retain their exact previous contents.
-            gbuffer.fbo_id = m_render_registry.fbo("gbuffer_fbo").id;
-            gbuffer.position_texture = m_render_registry.texture("gbuffer_position").id;
-            gbuffer.normal_texture = m_render_registry.texture("gbuffer_normal").id;
-            gbuffer.albedo_texture = m_render_registry.texture("gbuffer_albedo").id;
-            gbuffer.material_texture = m_render_registry.texture("gbuffer_material").id;
-            gbuffer.motion_vector_texture = m_render_registry.texture("gbuffer_motion").id;
-            gbuffer.depth_texture = m_render_registry.texture("gbuffer_depth").id;
-            if (gbuffer.authored_texture)
-                gbuffer.authored_texture = m_render_registry.texture("gbuffer_authored").id;
+            Rhi::refresh_gbuffer(gbuffer, m_render_registry);
             auto& lighting = m_lighting_pass->lighting_fbo();
-            lighting.fbo_id = m_render_registry.fbo("lighting_fbo").id;
-            lighting.color_texture = m_render_registry.texture("lighting_color").id;
-            lighting.opaque_color_texture = m_render_registry.texture("lighting_opaque_color").id;
-            lighting.depth_texture = m_render_registry.renderbuffer("lighting_depth").id;
+            lighting.fbo_id = GlResources::target_name(m_render_registry, "lighting_fbo");
+            lighting.color_texture = GlResources::texture_name(m_render_registry, "lighting_color");
+            lighting.opaque_color_texture =
+                GlResources::texture_name(m_render_registry, "lighting_opaque_color");
+            lighting.depth_texture = GlResources::depth_name(m_render_registry, "lighting_depth");
             auto& ao = m_ssao_pass->ssao();
-            ao.fbo = m_render_registry.fbo("ssao_fbo").id;
-            ao.blurFBO = m_render_registry.fbo("ssao_blur_fbo").id;
-            ao.halfFBO = m_render_registry.fbo("ssao_half_fbo").id;
-            ao.ssaoColorBuffer = m_render_registry.texture("ssao_raw").id;
-            ao.ssaoColorBufferBlur = m_render_registry.texture("ssao_blur").id;
-            ao.halfTex = m_render_registry.texture("ssao_half").id;
+            ao.fbo = GlResources::target_name(m_render_registry, "ssao_fbo");
+            ao.blurFBO = GlResources::target_name(m_render_registry, "ssao_blur_fbo");
+            ao.halfFBO = GlResources::target_name(m_render_registry, "ssao_half_fbo");
+            ao.ssaoColorBuffer = GlResources::texture_name(m_render_registry, "ssao_raw");
+            ao.ssaoColorBufferBlur = GlResources::texture_name(m_render_registry, "ssao_blur");
+            ao.halfTex = GlResources::texture_name(m_render_registry, "ssao_half");
             ao.halfW = half_width;
             ao.halfH = half_height;
             if (shadow_changed)
@@ -4952,13 +5055,56 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
-            m_taau_pass->invalidate_history();
+            m_render_registry.clear_palette_history();
+            m_taau_pass->invalidate_history(HistoryReset::RenderScaleChange);
+            m_prev_view_proj_valid = false;
+            m_prev_motion_valid = false;
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
                                  m_render_scale,
                                  m_internal_width,
                                  m_internal_height);
         });
+}
+
+void RenderPipeline::select_body_view(entt::entity owner,
+                                      std::shared_ptr<const BodyViewFrame> frame,
+                                      BodyPass pass) {
+    m_gbuffer_pass->select_body_view(owner, std::move(frame), pass);
+}
+
+LodView RenderPipeline::lod_view(const Camera& camera) const {
+    const auto projection = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
+                                                       static_cast<int>(m_screen_height));
+    return LodView::FromProjection(static_cast<float>(m_screen_height),
+                                   projection[1][1],
+                                   m_lod_policy,
+                                   m_gbuffer_pass->aiming_down_sights());
+}
+
+void RenderPipeline::set_texture_memory(std::uint64_t capacity, bool nvx, bool low_model) {
+    m_texture_capacity = capacity;
+    m_texture_available = nvx ? 1024ull * Rhi::Gl::available_video_memory_kib() : 0;
+    m_texture_pool =
+        TexturePoolFor(capacity, m_texture_available, m_texture_pool_mib, m_texture_pool.debug);
+    // A known low-tier model can lack the capacity query. Preserve the
+    // automatic pool fallback without inventing a dedicated memory size.
+    if (!capacity && low_model)
+        m_texture_pool.small_gpu = true;
+}
+
+TexturePoolMeter RenderPipeline::texture_pool_meter() const {
+    TexturePoolMeter meter{m_texture_pool, m_gbuffer_pass->texture_residency()};
+    meter.config.pinned = m_render_registry.tracked_texture_bytes() + m_treeAtlasPlan.bytes();
+    if (m_treeAtlasPlan.first) {
+        meter.resident.dropped = std::max(meter.resident.dropped, m_treeAtlasPlan.first);
+        meter.resident.loading_stopped = true;
+    }
+    if (m_terrainTextureArray && m_terrain_first_mip) {
+        meter.resident.dropped = std::max(meter.resident.dropped, m_terrain_first_mip);
+        meter.resident.loading_stopped = true;
+    }
+    return meter;
 }
 
 bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& resolved) {
@@ -4972,17 +5118,68 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
     m_foliage_pass->set_density_scale(config.grass_density);
-    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m);
+    // Unselected legacy settings use the neutral bias. Explicit presets
+    // follow the same tier selection as the shadow and grass passes.
+    const bool legacy = resolved.preset_revision == 2 &&
+                        resolved.base_preset == luminumbra::core::GraphicsPreset::Ultra;
+    const auto policy = legacy ? LodPolicy{} : LodPolicy::ForPreset(resolved.base_preset);
+    const bool lodChanged = m_lod_policy.bias != policy.bias;
+    m_lod_policy = policy;
+    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m, policy);
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
+    m_bloom_quality = config.bloom_quality;
+    m_gbuffer_pass->set_specular_antialiasing(
+        {.variance = config.specular_aa_variance, .threshold = config.specular_aa_threshold});
     m_ui_blur = config.ui_blur;
+    auto pool = TexturePoolFor(
+        m_texture_capacity, m_texture_available, config.texture_pool_mib, config.mip_debug);
+    pool.small_gpu = m_texture_pool.small_gpu;
+    // Reserve space for the three model arrays and skins alongside terrain.
+    // Only reload on crossing the threshold, never during per-frame sampling.
+    const auto array_bytes = [](u32 side, u32 layers) {
+        TextureDesc desc;
+        desc.width = desc.height = side;
+        desc.layers = layers;
+        desc.internal_format = GL_RGBA8;
+        return RenderResourceRegistry::texture_allocation_bytes(desc, 32);
+    };
+    const auto model_bytes =
+        m_staticModelContentEnabled
+            ? 3 * array_bytes(kStaticModelTextureResolution, kStaticModelTextureLayers)
+            : 0;
+    constexpr auto layers = static_cast<u32>(kTerrainLayers.size());
+    const auto full = 3 * array_bytes(static_cast<u32>(kTerrainTextureResolution), layers) +
+                      model_bytes + array_bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
+    const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
+    if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
+        const auto terrain = static_cast<u32>(kTerrainTextureResolution);
+        pool.pinned =
+            full - 3 * array_bytes(terrain, layers) + 3 * array_bytes(terrain >> first, layers);
+        try {
+            refresh_tree_atlases(pool, config.shared_tree_impostors);
+        } catch (const std::exception& e) {
+            LUMINUMBRA_CORE_ERROR("Tree atlas resize failed: {}", e.what());
+            return false;
+        }
+    }
+    m_texture_pool_mib = config.texture_pool_mib;
+    m_texture_pool = pool;
+    m_sharedTreeImpostors = config.shared_tree_impostors;
+    if (first != m_terrain_first_mip) {
+        m_terrain_first_mip = first;
+        if (m_started)
+            init_terrain_textures();
+    }
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
+        m_prev_motion_valid = false;
     }
     // Scale changes already reset history during target publication. Other presentation
     // changes also invalidate the accumulated image, even with unchanged target extents.
-    if (config != previous && config.render_scale == previous.render_scale) {
+    if ((config != previous || lodChanged) && config.render_scale == previous.render_scale) {
         m_taau_pass->invalidate_history();
+        m_prev_motion_valid = false;
     }
     return true;
 }
@@ -4996,6 +5193,12 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .far_outer_clip_m = m_farlod->outer_clip_m(),
             .shadow_resolution = static_cast<int>(m_shadow_pass->shadow_map().resolution),
             .volumetric_quality = m_volumetric_quality,
+            .bloom_quality = m_bloom_quality,
+            .specular_aa_variance = m_gbuffer_pass->specular_antialiasing().variance,
+            .specular_aa_threshold = m_gbuffer_pass->specular_antialiasing().threshold,
+            .texture_pool_mib = m_texture_pool_mib,
+            .mip_debug = m_texture_pool.debug,
+            .shared_tree_impostors = m_sharedTreeImpostors,
             .grass_enabled = m_foliage_pass->enabled(),
             .ui_blur = m_ui_blur};
 }
@@ -5042,6 +5245,7 @@ void RenderPipeline::clear_all_chunk_data() {
     }
     m_free_chunk_render_slots.clear();
     m_chunk_geometry_pool.clear();
+    ++m_shadow_terrain_revision;
 
     for (auto& [id, data] : m_water_render_data) {
         (void)id;
@@ -5067,6 +5271,7 @@ void RenderPipeline::init_shaders() {
     m_foliage_pass->init_compute(m_root_path); //  #4: GPU grass scatter (graceful CPU fallback)
     m_plant_procgen_pass->init_shader(m_root_path); //  procedural plant G-buffer shader
     m_ground_decal_pass->init_shader(m_root_path);  // pheromone decal shader
+    m_decal_box_pass->init_shader(m_root_path);     // box decal shader
     m_debug_view_pass->init_shader(m_root_path);    // render-only G-buffer debug shader
     m_shadow_pass->init_shader(m_root_path);
     m_ssao_pass->init_shaders(m_root_path);
@@ -5079,6 +5284,9 @@ void RenderPipeline::init_shaders() {
     m_cloud_composite_shader = std::make_unique<Shader>(
         (m_root_path / "res/shaders/ssao.vert").string().c_str(),
         (m_root_path / "res/shaders/cloud_composite.frag").string().c_str());
+    if (m_cloud_composite_shader->IsValid() &&
+        !m_cloud_composite_shader->ValidateLayout(*FindPassExpectedLayout("cloud_composite")))
+        m_cloud_composite_shader.reset();
     m_god_rays_pass->init_shader(m_root_path);
     m_taau_pass->init_shader(m_root_path);
 }
@@ -5089,11 +5297,10 @@ void RenderPipeline::init_sky_lut() {
     // cost in render telemetry (budget ≤ 8.0 ms on release). Render-only.
     update_time_of_day(0.0f); // seed m_sun.direction for the initial sky-view
     const glm::vec3 toward_sun = -glm::normalize(m_sun.direction);
-    // compile the GPU compute programs OUTSIDE the timed precompute so the
-    // one-time driver shader-compile cost isn't charged to the budget (no-op when the knob is off).
-    m_sky_lut.prewarm_gpu_compute();
     double precompute_ms = 0.0;
     if (m_sky_lut.initialize(toward_sun, &precompute_ms)) {
+        if (m_skybox_pass)
+            m_skybox_pass->invalidate_dome();
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
         LUMINUMBRA_CORE_INFO("Sky scattering LUTs precomputed in {:.3f} ms", precompute_ms);
     } else {
@@ -5117,19 +5324,18 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.sun = m_sun;
     ctx.sky_day_factor = m_skyDayFactor;
+    ctx.weather_state = &m_weather_state;
+    ctx.weather_type = m_weather_type;
+    ctx.weather_intensity = m_weather_intensity;
     ctx.underwater_factor = m_underwater_factor;
     ctx.sky_lut_ready = m_sky_lut.ready();
-    ctx.sky_view_lut =
-        m_render_registry.adopt_texture("sky_view_lut", m_sky_lut.sky_view_texture());
-    ctx.transmittance_lut =
-        m_render_registry.adopt_texture("transmittance_lut", m_sky_lut.transmittance_texture());
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.sky_view = GlResources::import_texture(
+        m_render_registry, "sky_view_lut", m_sky_lut.sky_view_texture());
+    ctx.transmittance = GlResources::import_texture(
+        m_render_registry, "transmittance_lut", m_sky_lut.transmittance_texture());
     //  controllable atmosphere: the data-driven aerial params, with the optional
     // LUMIN_ATMOS="density,maxDistance,inscatterStrength,warmth" tuning override parsed
     // ONCE (not per frame). Resolved at the call site per the Group I contract.
@@ -5166,19 +5372,13 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
 RenderContext RenderPipeline::make_god_rays_context(const Camera& camera) {
     RenderContext ctx;
     ctx.frozen_replay = m_far_world_paired;
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.screen_quad_vao = m_screen_quad_vao;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
-    ctx.opaque_scene = m_render_registry.adopt_texture(
-        "opaque_scene", m_lighting_pass->lighting_fbo().opaque_color_texture);
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     // Group J: sun visibility + on-screen UV (crepuscular-ray origin). Zero when the
     // sun is below the horizon or off-screen -> execute_god_rays becomes a no-op.
     const glm::vec3 toSun = -m_sun.direction;
@@ -5230,6 +5430,10 @@ void RenderPipeline::set_cloud_quality(int quality) {
 }
 
 void RenderPipeline::destroy_halfres_cloud() {
+    if (m_skybox_pass)
+        m_skybox_pass->invalidate_dome();
+    GlResources::import_target(m_render_registry, "cloud_halfres", 0);
+    GlResources::import_texture(m_render_registry, "cloud_halfres", 0);
     if (m_halfres_cloud.color_texture) {
         glDeleteTextures(1, &m_halfres_cloud.color_texture);
         m_halfres_cloud.color_texture = 0;
@@ -5300,6 +5504,7 @@ void RenderPipeline::init_screen_quad() {
         1.0f,  1.0f, 0.0f, 1.0f, 1.0f, 1.0f,  -1.0f, 0.0f, 1.0f, 0.0f,
     };
     glGenVertexArrays(1, &m_screen_quad_vao);
+    GlResources::import_geometry(m_render_registry, "screen_quad", m_screen_quad_vao);
     glGenBuffers(1, &m_screen_quad_vbo);
 
     glBindVertexArray(m_screen_quad_vao);
@@ -5357,20 +5562,23 @@ void RenderPipeline::init_screen_quad() {
 // stay members (pass-owned resolve state, like a pass owns its shader). Render-only.
 RenderContext RenderPipeline::make_taau_context() {
     RenderContext ctx;
+    ctx.temporal_resolve = true;
+    ctx.transparency = m_transparency;
     ctx.frozen_replay = m_far_world_paired;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.screen_quad_vao = m_screen_quad_vao;
-    const FrameBufferObject& lfbo = m_lighting_pass->lighting_fbo();
-    ctx.lit_scene_color = m_render_registry.adopt_texture("lit_scene_color", lfbo.color_texture);
-    ctx.lit_scene = m_render_registry.adopt_fbo("lit_scene", lfbo.fbo_id);
-    ctx.motion_vectors = m_render_registry.adopt_texture(
-        "motion_vectors", m_gbuffer_pass->gbuffer().motion_vector_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.lit_scene_color =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -5380,7 +5588,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_post_pass->destroy(m_render_registry);
     // Release allocations while the captured context is current, including
     // startup failure. Repeated shutdown/destruction sees an empty owner.
-    m_far_session_diagnostics.reset();
+    m_far_session.reset();
     m_far_ladder_binding = {};
     m_far_world->Shutdown();
     if (m_farlod) {
@@ -5404,7 +5612,13 @@ void RenderPipeline::cleanup_gpu_resources() {
     // buffers without rewriting pending storage, so the resource registry is
     // empty after shutdown (RenderHealth empty_after_shutdown invariant).
     m_chunk_geometry_pool.destroy();
-    destroy_mdi_buffers();
+    m_mdi_stream.destroy_mdi_buffers();
+    m_mdi_command_scratch.clear();
+    m_mdi_command_scratch.shrink_to_fit();
+    m_mdi_origin_scratch.clear();
+    m_mdi_origin_scratch.shrink_to_fit();
+    m_mdi_resident_scratch.clear();
+    m_mdi_resident_scratch.shrink_to_fit();
 
     for (auto& [id, d] : m_water_render_data) {
         (void)id;
@@ -5459,6 +5673,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_ground_decal_pass) {
         m_ground_decal_pass->destroy_buffers();
     } //
+    if (m_decal_box_pass) {
+        m_decal_box_pass->destroy_buffers();
+    }
     if (m_debug_view_pass) {
         m_debug_view_pass->destroy_buffers();
     } // render-only debug view
@@ -5477,11 +5694,8 @@ void RenderPipeline::cleanup_gpu_resources() {
         glDeleteTextures(1, &m_terrainRoughnessArray);
         m_terrainRoughnessArray = 0;
     }
-    for (auto* texture : {&m_staticModelTextureArray,
-                          &m_staticModelNormalArray,
-                          &m_staticModelSurfaceArray,
-                          &m_treeImpostorAlbedo,
-                          &m_treeImpostorNormal}) {
+    for (auto* texture :
+         {&m_staticModelTextureArray, &m_staticModelNormalArray, &m_staticModelSurfaceArray}) {
         if (*texture) {
             glDeleteTextures(1, texture);
             *texture = 0;
@@ -5489,10 +5703,17 @@ void RenderPipeline::cleanup_gpu_resources() {
     }
     m_staticModelTextures.clear();
     m_staticModelNextLayer = 0;
+    m_treeImpostorImages.retire(m_render_registry);
+    for (auto& images : m_treeVariantImages)
+        images.retire(m_render_registry);
+    m_treeVariantImages.clear();
     m_treeImpostorsEnabled = false;
     m_treeImpostorCoverage = {};
     m_treeImpostorGrid = 0;
-    m_treeImpostorAtlasSize = 0;
+    m_treeBakes.clear();
+    m_treeAtlasPlan = {};
+    m_treeAtlasAlternate = false;
+    m_treeImpostorRange = 0;
     m_treeImpostorRadius = 0.0f;
     if (m_skinnedTextureArray) {
         glDeleteTextures(1, &m_skinnedTextureArray);
@@ -5507,6 +5728,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_gbuffer_pass->reset_shaders();
     m_lighting_pass->reset_shader();
     m_lighting_pass->destroy_environment_brdf(m_render_registry);
+    m_render_registry.reset();
     m_skybox_pass->reset_shader();
     if (m_particle_pass) {
         m_particle_pass->reset_shader();
@@ -5520,6 +5742,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_ground_decal_pass) {
         m_ground_decal_pass->reset_shader();
     } //
+    if (m_decal_box_pass) {
+        m_decal_box_pass->reset_shader();
+    }
     if (m_debug_view_pass) {
         m_debug_view_pass->reset_shader();
     } // render-only debug view
@@ -5610,44 +5835,26 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
     constexpr u32 inactive_ttl = Water ? 30 : 15;
     auto& resource_frame = Water ? m_water_resource_frame : m_terrain_resource_frame;
     resource_frame = NextRenderFrameStamp(resource_frame, records);
-    for (const auto& chunk : chunks) {
-        // Water-only owners keep their water record alive, but terrain activity
-        // ends with its geometry. Retain the independent inactivity grace periods.
-        if (Water || chunk.has_terrain_mesh()) {
-            const auto found = records.find(chunk.id);
-            if (found != records.end()) {
-                found->second.last_seen_frame = resource_frame;
-            }
-        }
-    }
-    auto& expired = m_expired_scratch;
-    expired.clear();
-    for (auto& [id, data] : records) {
-        if (data.last_seen_frame == resource_frame)
-            data.frames_since_inactive = 0;
-        else {
-            if constexpr (!Water) {
-                m_near_terrain_refinement.forget(id);
-            }
-            if (++data.frames_since_inactive > inactive_ttl) {
-                expired.push_back(id);
-            }
-        }
-    }
-    for (const auto id : expired) {
-        if constexpr (Water)
-            unload_water_resources(id);
-        else
-            unload_chunk_resources(id);
-    }
-
     auto& candidates = m_upload_candidate_scratch;
     candidates.clear();
     // Metadata only: each visible chunk enters at most one of these queues.
     auto& refinement_candidates = m_refinement_candidate_scratch;
     refinement_candidates.clear();
     std::size_t invalid_payloads = 0;
+    // Stamp activity during candidate discovery. Each lane visits a snapshot
+    // once and shares its record lookup, including invalid water metadata.
     for (const auto& chunk : chunks) {
+        const auto found = records.find(chunk.id);
+        const bool active = Water || chunk.has_terrain_mesh();
+        if (found != records.end()) {
+            if (active) {
+                found->second.last_seen_frame = resource_frame;
+            } else if (found->second.frames_since_inactive >= inactive_ttl) {
+                // A water-only owner can outlive its terrain. The retirement
+                // below already owns this record, including any refinement.
+                continue;
+            }
+        }
         if constexpr (Water) {
             if (!chunk.water_metadata_valid ||
                 ((chunk.water_vertex_count == 0) != (chunk.water_index_count == 0))) {
@@ -5656,12 +5863,12 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                 continue;
             }
         }
-        const glm::vec3 center(chunk.coords.x * CHUNK_SIZE_X + CHUNK_SIZE_X * 0.5f,
-                               chunk.coords.y * CHUNK_SIZE_Y + CHUNK_SIZE_Y * 0.5f,
-                               chunk.coords.z * CHUNK_SIZE_Z + CHUNK_SIZE_Z * 0.5f);
+        const glm::vec3 center(
+            static_cast<float>(chunk.coords.x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f,
+            static_cast<float>(chunk.coords.y * CHUNK_SIZE_Y) + CHUNK_SIZE_Y * 0.5f,
+            static_cast<float>(chunk.coords.z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f);
         const auto delta = center - camera.Position;
         const float distance = glm::dot(delta, delta);
-        const auto found = records.find(chunk.id);
         bool refinement_requested = false;
         bool refinement_changed = false;
         if constexpr (!Water) {
@@ -5728,6 +5935,28 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
              bytes,
              refinement_only});
     }
+
+    auto& expired = m_expired_scratch;
+    expired.clear();
+    for (auto& [id, data] : records) {
+        if (data.last_seen_frame == resource_frame)
+            data.frames_since_inactive = 0;
+        else {
+            if constexpr (!Water) {
+                m_near_terrain_refinement.forget(id);
+            }
+            if (++data.frames_since_inactive > inactive_ttl) {
+                expired.push_back(id);
+            }
+        }
+    }
+    for (const auto id : expired) {
+        if constexpr (Water)
+            unload_water_resources(id);
+        else
+            unload_chunk_resources(id);
+    }
+
     (Water ? stats.water_upload_candidates : stats.terrain_upload_candidates) =
         candidates.size() + refinement_candidates.size() + invalid_payloads;
     if (!candidates.empty() || !refinement_candidates.empty()) {
@@ -6188,6 +6417,7 @@ void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
     render_data.index_capacity = alloc.index_slot;
     render_data.element_count = index_count;
     render_data.mesh_version = payload.mesh_version;
+    ++m_shadow_terrain_revision;
     render_data.refinement = payload.refinement;
     render_data.diagnostic_lod = payload.diagnostic_lod;
     render_data.frames_since_inactive = 0;
@@ -6245,6 +6475,7 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
         // recycled record must NOT carry a stale handle into the free list.
         if (data.pool_handle != ChunkRenderData::kInvalidPoolHandle) {
             m_chunk_geometry_pool.free(data.pool_handle);
+            ++m_shadow_terrain_revision;
             data.pool_handle = ChunkRenderData::kInvalidPoolHandle;
         }
         data.element_count = 0;
@@ -6263,66 +6494,45 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
 
 // --- HELPERS ---
 void RenderPipeline::init_terrain_textures() {
-    // triplanar terrain fidelity. Two GL_TEXTURE_2D_ARRAY objects keyed
-    // by the material-LUT layer indices (documented design/): an sRGB albedo array
-    // and a linear tangent-space (OpenGL convention) normal-map array. The
-    // committed 256x256.ltex plates carry their own box-filtered mip chains, so
-    // the whole terrain set stays far inside the 96 MB residency budget. Texture
-    // arrays (not bindless) per documented design.
-    //
-    // Layer order matches the material LUT texture_layer/normal_layer columns:
-    //   layer 0 Stone, 1 Soil, 2 Grass, 3 Sand, 4 Deepslate.
-    struct TerrainLayerAssets {
-        const char* albedo;
-        const char* normal;
-    };
-    const std::array<TerrainLayerAssets, 5> assets = {{
-        {"data/textures/terrain/rock/rock_albedo_1024.ltex",
-         "data/textures/terrain/rock/rock_normal_1024.ltex"},
-        {"data/textures/terrain/soil/soil_albedo_1024.ltex",
-         "data/textures/terrain/soil/soil_normal_1024.ltex"},
-        {"data/textures/terrain/grass/grass_albedo_1024.ltex",
-         "data/textures/terrain/grass/grass_normal_1024.ltex"},
-        {"data/textures/terrain/sand/sand_albedo_1024.ltex",
-         "data/textures/terrain/sand/sand_normal_1024.ltex"},
-        {"data/textures/terrain/deepslate/deepslate_albedo_1024.ltex",
-         "data/textures/terrain/deepslate/deepslate_normal_1024.ltex"},
-    }};
-
-    const int res = kTerrainTextureResolution;
+    const auto& assets = kTerrainLayers;
+    const int res =
+        static_cast<int>(static_cast<unsigned>(kTerrainTextureResolution) >> m_terrain_first_mip);
+    const bool shrink = m_terrainTextureArray && m_terrain_first_mip;
     const int layer_count = static_cast<int>(assets.size());
     m_terrain_texture_fallback_layers = 0;
     m_material_texture_lut.terrain_layer_count = layer_count;
 
-    // Uploads a.ltex (or a checker fallback) into one layer of a bound array,
-    // mip level by mip level. Returns true if the.ltex loaded cleanly.
+    // The authored plates carry the complete box-filtered chain. Upload
+    // only the selected base, then generate its tail in the array as usual.
+    const auto load_plate = [&](const std::filesystem::path& rel, LtexCpuImage& img) {
+        return load_ltex_cpu_image(m_root_path / rel, img) &&
+               img.width == static_cast<uint32_t>(kTerrainTextureResolution) &&
+               img.height == static_cast<uint32_t>(kTerrainTextureResolution) &&
+               img.channels == 4 && static_cast<unsigned>(img.mip_count) > m_terrain_first_mip;
+    };
+    constexpr int top_bytes = kTerrainTextureResolution * kTerrainTextureResolution * 4;
+    const auto offset = m_terrain_first_mip ? top_bytes : 0;
     auto upload_layer = [&](const std::filesystem::path& rel, int layer, bool is_normal) -> bool {
         LtexCpuImage img;
-        if (load_ltex_cpu_image(m_root_path / rel, img) &&
-            img.width == static_cast<uint32_t>(res) && img.height == static_cast<uint32_t>(res) &&
-            img.channels == 4u) {
-            // Upload mip 0 only; the array is allocated with glTexImage3D (which
-            // reserves level 0) and glGenerateMipmap below rebuilds the chain.
-            // (The.ltex carries pre-built mips, but uploading them to an array
-            // that only has level 0 storage is a GL error, and generated mips
-            // are equivalent here.)
+        if (load_plate(rel, img)) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             0,
                             0,
                             0,
                             layer,
-                            static_cast<GLsizei>(img.width),
-                            static_cast<GLsizei>(img.height),
+                            res,
+                            res,
                             1,
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
-                            img.bytes.data());
+                            img.bytes.data() + offset);
             return true;
         }
         // Fallback: magenta checker (albedo) or flat up-normal (normal map).
         if (is_normal) {
-            std::vector<unsigned char> flat(static_cast<size_t>(res) * res * 4u);
-            for (size_t p = 0; p < static_cast<size_t>(res) * res; ++p) {
+            std::vector<unsigned char> flat(static_cast<size_t>(res) * static_cast<size_t>(res) *
+                                            4u);
+            for (size_t p = 0; p < static_cast<size_t>(res) * static_cast<size_t>(res); ++p) {
                 flat[p * 4 + 0] = 128;
                 flat[p * 4 + 1] = 128;
                 flat[p * 4 + 2] = 255;
@@ -6372,9 +6582,12 @@ void RenderPipeline::init_terrain_textures() {
     }
 
     // --- Albedo array (sRGB) ---
-    glGenTextures(1, &m_terrainTextureArray);
+    if (!m_terrainTextureArray)
+        glGenTextures(1, &m_terrainTextureArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainTextureArray);
+    if (shrink)
+        Rhi::Gl::clear_array_level(10, GL_SRGB8_ALPHA8);
     label_gl_object(GL_TEXTURE, m_terrainTextureArray, "terrain.texture_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
@@ -6400,9 +6613,12 @@ void RenderPipeline::init_terrain_textures() {
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY); // build full mip chain from level 0
 
     // --- Normal-map array (linear RGBA8, tangent space) ---
-    glGenTextures(1, &m_terrainNormalArray);
+    if (!m_terrainNormalArray)
+        glGenTextures(1, &m_terrainNormalArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainNormalArray);
+    if (shrink)
+        Rhi::Gl::clear_array_level(10, GL_RGBA8);
     label_gl_object(GL_TEXTURE, m_terrainNormalArray, "terrain.normal_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
@@ -6433,16 +6649,12 @@ void RenderPipeline::init_terrain_textures() {
     // order matches albedo/normal. A missing layer falls back to flat 0.85
     // (the design roughness default) and clears m_terrainRoughnessValid so the
     // shader keeps the per-material scalar rather than a wrong constant.
-    const std::array<const char*, 5> roughness_assets = {{
-        "data/textures/terrain/rock/rock_roughness_1024.ltex",
-        "data/textures/terrain/soil/soil_roughness_1024.ltex",
-        "data/textures/terrain/grass/grass_roughness_1024.ltex",
-        "data/textures/terrain/sand/sand_roughness_1024.ltex",
-        "data/textures/terrain/deepslate/deepslate_roughness_1024.ltex",
-    }};
-    glGenTextures(1, &m_terrainRoughnessArray);
+    if (!m_terrainRoughnessArray)
+        glGenTextures(1, &m_terrainRoughnessArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainRoughnessArray);
+    if (shrink)
+        Rhi::Gl::clear_array_level(10, GL_RGBA8);
     label_gl_object(GL_TEXTURE, m_terrainRoughnessArray, "terrain.roughness_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
@@ -6457,22 +6669,21 @@ void RenderPipeline::init_terrain_textures() {
     int roughness_fallbacks = 0;
     for (int i = 0; i < layer_count; ++i) {
         LtexCpuImage img;
-        if (load_ltex_cpu_image(m_root_path / roughness_assets[static_cast<size_t>(i)], img) &&
-            img.width == static_cast<uint32_t>(res) && img.height == static_cast<uint32_t>(res) &&
-            img.channels == 4u) {
+        if (load_plate(assets[static_cast<size_t>(i)].roughness, img)) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             0,
                             0,
                             0,
                             i,
-                            static_cast<GLsizei>(img.width),
-                            static_cast<GLsizei>(img.height),
+                            res,
+                            res,
                             1,
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
-                            img.bytes.data());
+                            img.bytes.data() + offset);
         } else {
-            std::vector<unsigned char> flat(static_cast<size_t>(res) * res * 4u, 217u); // ~0.85
+            std::vector<unsigned char> flat(
+                static_cast<size_t>(res) * static_cast<size_t>(res) * 4u, 217u); // ~0.85
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             0,
                             0,
@@ -6486,7 +6697,7 @@ void RenderPipeline::init_terrain_textures() {
                             flat.data());
             ++roughness_fallbacks;
             LUMINUMBRA_CORE_ERROR("Terrain roughness: failed to load.ltex layer '{}'",
-                                  roughness_assets[static_cast<size_t>(i)]);
+                                  assets[static_cast<size_t>(i)].roughness);
         }
     }
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -6501,6 +6712,15 @@ void RenderPipeline::init_terrain_textures() {
     m_terrainRoughnessValid = (roughness_fallbacks == 0) ? 1 : 0;
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    TextureDesc desc;
+    desc.width = desc.height = static_cast<u32>(res);
+    desc.layers = static_cast<u32>(layer_count);
+    desc.internal_format = GL_SRGB8_ALPHA8;
+    m_render_registry.track_texture_allocation("terrain_albedo", m_terrainTextureArray, desc, 11);
+    desc.internal_format = GL_RGBA8;
+    m_render_registry.track_texture_allocation("terrain_normal", m_terrainNormalArray, desc, 11);
+    m_render_registry.track_texture_allocation(
+        "terrain_roughness", m_terrainRoughnessArray, desc, 11);
 
     LUMINUMBRA_CORE_INFO("Terrain texture arrays loaded ({} albedo + {} normal + {} roughness "
                          "layers, {}x{}; roughness_valid={}).",
@@ -6636,6 +6856,15 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
 void RenderPipeline::init_static_model_texture_array() {
     const int res = kStaticModelTextureResolution;
     const int layers = kStaticModelTextureLayers;
+    // At grazing angles an isotropic mip averages across the gaps between
+    // leaves even when they span several pixels along the row. Keep opacity,
+    // normals and surface properties on the same bounded footprint.
+    float anisotropy = 1.0f;
+    if (GLAD_GL_VERSION_4_6 ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE) {
+        anisotropy = Rhi::Gl::query_max_texture_anisotropy(8.0f);
+    }
     for (int kind = 0; kind < 3; ++kind) {
         auto& texture = kind == 0
                             ? m_staticModelTextureArray
@@ -6673,6 +6902,7 @@ void RenderPipeline::init_static_model_texture_array() {
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        Rhi::Gl::set_bound_texture_array_anisotropy(anisotropy);
         glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     }
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
@@ -6773,6 +7003,10 @@ void RenderPipeline::register_static_model_textures() {
             tex.alphaTest = m.value("alpha_test", false);
             tex.doubleSided = m.value("double_sided", tex.alphaTest);
             tex.metallicFactor = std::clamp(m.value("metallic_factor", 1.0f), 0.0f, 1.0f);
+            tex.physicalMaterial = m.value("physical_material",
+                                           m.value("finish", tex.alphaTest ? "fibre" : "wood_dry"));
+            tex.retentionMask = m.value("retention_mask", false);
+            tex.seasonRamp = SeasonRamp::Parse(m);
             m_staticModelTextures[mesh] = tex;
         }
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",
@@ -6974,11 +7208,7 @@ void RenderPipeline::init_material_lut() {
         const int tl = m_material_texture_lut.texture_layer[static_cast<size_t>(id)];
         const int nl = m_material_texture_lut.normal_layer[static_cast<size_t>(id)];
         const float tiling = m_material_texture_lut.tiling[static_cast<size_t>(id)];
-        const bool has_tex = tl >= 0;
-        row1(id) = glm::vec4(has_tex ? static_cast<float>(tl) / 255.0f : 0.0f,
-                             (nl >= 0) ? static_cast<float>(nl) / 255.0f : 0.0f,
-                             glm::clamp(tiling / 64.0f, 0.0f, 1.0f),
-                             has_tex ? 1.0f : 0.0f);
+        row1(id) = TerrainTextureRow(tl, nl, tiling);
         const float ei = m_material_texture_lut.emissive_intensity[static_cast<size_t>(id)];
         //  row2.G carries the per-material albedo multiplier
         // (default 1.0). The G-buffer samples it and scales the baked textured
@@ -7202,9 +7432,25 @@ void RenderPipeline::update_time_of_day(float deltaTime,
          .benchmark = m_benchmark_gpu_queries != nullptr,
          .headless = false,
          .test_harness = false});
-    const bool refreshed =
-        m_sky_lut.ready() && m_sky_lut.refresh_sky_view(toward_sun, &refresh_ms, publication);
+    auto* probe = PerfLeverProbe::current;
+    const bool pending = probe && m_sky_lut.readback_pending();
+    const auto previous_tag = probe ? m_sky_lut.completed_synchronous_tag() : 0;
+    bool refreshed = false;
+    {
+        const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::SkyView);
+        refreshed =
+            m_sky_lut.ready() && m_sky_lut.refresh_sky_view(toward_sun, &refresh_ms, publication);
+    }
+    if (probe) {
+        const auto tag = m_sky_lut.completed_synchronous_tag();
+        probe->sky_submitted = !pending && m_sky_lut.readback_pending();
+        probe->sky_adopted = pending && refreshed && !m_sky_lut.readback_pending() &&
+                             m_sky_lut.deferred_mapping_retained();
+        probe->sky_synchronous = refreshed && tag != 0 && tag != previous_tag;
+    }
     if (refreshed) {
+        if (m_skybox_pass)
+            m_skybox_pass->invalidate_dome();
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
     }
     if (publication == SkyAtmosphereLut::Publication::Deferred && m_sky_lut.ready() &&
@@ -7264,66 +7510,16 @@ void RenderPipeline::update_time_of_day(float deltaTime,
     m_moonIllumination = celestial.moon.illumination;
     (void)season_tilt_z; // consumed inside the seam's moon evaluation now
 
-    // Ambient scales by the same PI as SUN_IRRADIANCE_SCALE (lighting_pass
-    // exposure audit): these values were tuned against the pre-audit sun, so
-    // without the matching scale the sun:ambient balance collapses from ~30%
-    // shadow luminance to ~4% (shadowed slopes read near-black, LodGround/
-    // LodSeamRisk near_black_ratio regressions on DEM-realistic terrain).
-    constexpr float kAmbientIrradianceScale = 3.14159265f;
-    //  rendering ( /  MAGNITUDE): the DAYTIME ambient magnitude is now
-    // coupled to the sky-view hemisphere-irradiance LUT (sky_ambient) instead of a fixed
-    // authored constant, so shadowed surfaces dim + warm PHYSICALLY as the sun lowers, not
-    // just in hue. kSkyAmbientRenderScale is CALIBRATED (measured noon sky_ambient luminance
-    // 0.05291 -> the prior authored noon ambient luminance 0.449) so NOON ambient is
-    // preserved (the LodGround/RenderHealth baseline holds) while lower-sun frames get a
-    // genuinely lower ambient. Falls back to the authored constant if the LUT isn't ready.
-    constexpr float kSkyAmbientRenderScale = 8.49f;
-    glm::vec3 dayAmbient = m_sky_lut.ready()
-                               ? m_sky_lut.sky_ambient() * kSkyAmbientRenderScale
-                               : glm::vec3(0.1f, 0.15f, 0.2f) * kAmbientIrradianceScale;
-    const glm::vec3 nightAmbient = NightAmbientColor(m_moonIllumination, m_moonUpFactor);
-    m_skyAmbientColor = glm::mix(nightAmbient, dayAmbient, m_sun.intensity);
-    //  tint the daytime ambient HUE toward the sky-view scattering
-    // ambient (the same LUT integral) while preserving the calibrated ambient
-    // LUMINANCE, so shadowed surfaces pick up the coherent sky color without
-    // moving the noon ambient level that LodGround/LodSeamRisk depend on.
-    if (m_sky_lut.ready()) {
-        const float scatter_lum = m_skyScatterAmbient.r * 0.2126f +
-                                  m_skyScatterAmbient.g * 0.7152f + m_skyScatterAmbient.b * 0.0722f;
-        if (scatter_lum > 1e-6f) {
-            const glm::vec3 scatter_hue =
-                m_skyScatterAmbient / scatter_lum; // luminance-normalized hue
-            const float amb_lum = m_skyAmbientColor.r * 0.2126f + m_skyAmbientColor.g * 0.7152f +
-                                  m_skyAmbientColor.b * 0.0722f;
-            const glm::vec3 tinted = scatter_hue * amb_lum;
-            //  rendering ( / ): couple the ambient HUE more fully to
-            // the sky-view scattering LUT (was 0.5) so shadowed surfaces physically pick
-            // up the atmosphere's color across the day (cool noon, warm golden hour). The
-            // calibrated ambient LUMINANCE is preserved (tinted = scatter_hue * amb_lum),
-            // so the LodGround/RenderHealth noon-ambient baselines do not move — only the
-            // ambient hue tracks the LUT. (Magnitude coupling stays in m_scene_exposure.)
-            m_skyAmbientColor = glm::mix(m_skyAmbientColor, tinted, 0.9f * m_sun.intensity);
-        }
-    }
-    // carry the seasonal palette tint into the DAYTIME ambient too
-    // (luminance-preserving, scaled by sun intensity) so shadowed foliage/terrain
-    // picks up the season cast, not just sunlit surfaces. Night ambient is left
-    // untouched (tint folds out as m_sun.intensity -> 0).
-    {
-        const float amb_lum = m_skyAmbientColor.r * 0.2126f + m_skyAmbientColor.g * 0.7152f +
-                              m_skyAmbientColor.b * 0.0722f;
-        const glm::vec3 season_tinted = m_skyAmbientColor * m_seasonPaletteTint;
-        m_skyAmbientColor = glm::mix(m_skyAmbientColor, season_tinted, m_sun.intensity);
-        // Restore the calibrated ambient luminance after the hue rotation.
-        const float new_lum = m_skyAmbientColor.r * 0.2126f + m_skyAmbientColor.g * 0.7152f +
-                              m_skyAmbientColor.b * 0.0722f;
-        if (new_lum > 1e-6f) {
-            m_skyAmbientColor *= (amb_lum / new_lum);
-        }
-    }
-
-    // Retain cool scene illumination through twilight after all ambient hue tints.
-    m_skyAmbientColor = glm::max(m_skyAmbientColor, Rendering::TwilightAmbientFloor(sun_up_factor));
+    const auto skyIrradiance =
+        m_sky_lut.ready() ? std::optional{m_skyScatterAmbient} : std::nullopt;
+    const auto tint = biome_tint();
+    m_sun.color *= tint;
+    m_skyAmbientColor = ComputeSkyAmbient(skyIrradiance,
+                                          NightAmbientColor(m_moonIllumination, m_moonUpFactor),
+                                          m_seasonPaletteTint,
+                                          m_sun.intensity,
+                                          sun_up_factor) *
+                        tint;
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling
@@ -7347,6 +7543,11 @@ void RenderPipeline::set_season_tick(std::uint64_t tick) {
 
 u32 RenderPipeline::water_caustics_texture() const {
     return m_water_pass ? m_water_pass->caustics_texture() : 0u;
+}
+
+Rhi::TextureSlice RenderPipeline::water_caustics_slice() const {
+    return {m_render_registry,
+            m_water_pass ? m_water_pass->caustics_handle() : Rhi::TextureHandle{}};
 }
 
 void RenderPipeline::set_time_of_day(float normalized_time) {

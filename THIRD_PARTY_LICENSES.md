@@ -3,10 +3,13 @@
 Luminumbra is distributed under the MIT License (see `LICENSE`). It builds on the
 third-party projects below, each under its own license.
 
-Dependencies are obtained in one of two ways, noted per entry:
+Each entry identifies how the build obtains the dependency:
 
+- **external** — supplied by the developer outside the repository
 - **vendored** — source is committed in this repository, usually under `vendor/`
-- **fetched** — downloaded at configure time by CMake `FetchContent`
+- **fetched** — provisioned at configure time from upstream or a local cache
+- **staged offline** — build-only host tools built from hash-pinned source archives
+  supplied in a local directory (see [Host shader tools](#host-shader-tools-build-only))
 
 ---
 
@@ -15,6 +18,7 @@ Dependencies are obtained in one of two ways, noted per entry:
 | Project | Use | License |
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
+| [cgltf](https://github.com/jkuhlmann/cgltf) | Single-header glTF 2.0 / GLB parser | MIT |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
 
@@ -53,6 +57,8 @@ is preserved.
 | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) | Rigid-body physics and collision | MIT |
 | [FreeType](https://github.com/freetype/freetype) | Font rasterization for RmlUi | FreeType License or GPL-2.0-or-later |
 | [RmlUi](https://github.com/mikke89/RmlUi) | Runtime user interface | MIT |
+| [Basis Universal v1_60](https://github.com/BinomialLLC/basis_universal/tree/v1_60) | Kit KTX2 encoder and transcoder | Apache-2.0. See `vendor/basisu/LICENSE` and bundled component notices in `vendor/basisu/LICENSES/` and the sources. |
+| [Zstandard](https://github.com/facebook/zstd) | UASTC supercompression in Basis Universal | BSD-3-Clause, reproduced in `vendor/basisu/LICENSES/Zstandard.txt` |
 | [SOIL2](https://github.com/SpartanJ/SOIL2) | Image loading and OpenGL textures | Public domain |
 | [miniaudio](https://github.com/mackron/miniaudio) | Audio playback and mixing | MIT or public domain |
 | [meshoptimizer](https://github.com/zeux/meshoptimizer) | Mesh optimization | MIT |
@@ -64,6 +70,11 @@ is preserved.
 | [GoogleTest](https://github.com/google/googletest) | Unit and integration test framework | BSD-3-Clause |
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
 | [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
+| [DiligentCore](https://github.com/DiligentGraphics/DiligentCore) | Optional RHI device bring-up pilot (`LUMINUMBRA_ENABLE_DILIGENT`, test-only) | Apache-2.0 |
+
+The [Basis Universal manifest](vendor/basisu/basisu-v1_60-source.json) records
+the Git pin and file hashes. The [local patch](cmake/patches/basisu-v1_60.patch)
+forwards BC5 channel selectors and uses `uint64_t` for two LP64 debug assertions.
 
 The stb resize header receives a local coefficient-copy correction in a private
 generated build header. `cmake/stb_resize.cmake` checks the pinned upstream header
@@ -108,6 +119,63 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## External Windows gamepad dependency
+
+[Microsoft.GameInput 4.1.327](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327)
+provides the optional GameInput v4 header and static loader. Both use the MIT
+license. Keep the following notice with GameInput-enabled binaries.
+
+```text
+Copyright (c) Microsoft Corporation.
+
+This file is licensed under the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The [Microsoft GameInput Redistributable terms](https://www.nuget.org/packages/Microsoft.GameInput/4.1.327/License)
+apply separately to the runtime. Luminumbra neither vendors the package nor
+bundles the installer, runtime DLL or proxy. See `docs/dependency-source.md`
+for the deployment conditions and installation instructions.
+
+## Host shader tools (build-only)
+
+The optional `luminumbra_shader_tools` build target (`LUMINUMBRA_SHADER_TOOLS=ON`) builds shader
+validation and reflection tools for development hosts. Their sources are the four archives pinned
+by commit and SHA-256 in `vendor/shader-tools.lock.json`; `tools/ci/stage_shader_tools.py` verifies
+them from an explicit local directory and never fetches. The tools run on the build host only. They
+are not linked into the client or the server, and neither the tools nor their sources are installed
+or packaged in engine exports.
+
+| Project | Pinned version | Use | License |
+| --- | --- | --- | --- |
+| [glslang](https://github.com/KhronosGroup/glslang) | 15.1.0 | GLSL front end and `glslangValidator` | BSD-3-Clause, with BSD-2-Clause, MIT and Apache-2.0 parts (`LICENSE.txt`) |
+| [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | commit pinned in the lock | SPIR-V validator (`spirv-val`) and optimizer | Apache-2.0 |
+| [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) | commit pinned in the lock | SPIR-V machine-readable headers for the tools above | MIT-style Khronos license |
+| [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | vulkan-sdk-1.4.304.0 | SPIR-V reflection and cross-compilation CLI | Apache-2.0 (with MIT and CC-BY-4.0 parts under `LICENSES/`) |
+
+The staging step copies each project's retained license files (`LICENSE.txt` for glslang, `LICENSE`
+for the others, and the `LICENSES/` directory for SPIRV-Cross) into
+`<build>/shader-tools/licenses/<project>/`. Retain those files with any redistribution of a built
+tool. The glslang license file also reproduces GPL-3.0 with the special bison exception, for
+bison-generated files that upstream no longer ships; the pinned build does not use them.
 
 ---
 

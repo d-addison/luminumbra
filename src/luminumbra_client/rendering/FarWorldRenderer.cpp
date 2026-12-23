@@ -2,6 +2,7 @@
 #include "FarWorldHandoffRenderer.h"
 #include "core/JobSystem.h"
 #include "core/Log.h"
+#include "luminumbra_client/rendering/FarTileVertex.h"
 #include "luminumbra_client/rendering/FarVolumeBuildQueue.h"
 #include "luminumbra_client/rendering/FarVolumeGpuBackend.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
@@ -13,6 +14,7 @@
 #include "world/FarTierTable.h"
 #include "world/FarVolume.h"
 #include "world/FarVolumeMemory.h"
+#include "world/FarVolumeMesher.h"
 #include "world/FarVolumeRuntime.h"
 #include "world/FarVolumeTierMemory.h"
 #include "world/FarVolumeTile.h"
@@ -36,6 +38,21 @@
 namespace Luminumbra::Rendering {
 using namespace World;
 
+namespace {
+// Round the camera once on a common binary grid. Rounding each (origin - eye)
+// independently can give neighbouring tiles different low bits at the same
+// border after the shader adds the local position. Binary32 holds 24 bits:
+// X/Z reach 32768 m (outer radius plus a tile fits), Y reaches 131072 m
+// (including the largest encodable vertical span). All decoded steps are
+// multiples of these units. Only rasterisation and its CPU coverage mirror
+// use this camera, with errors <= 1/1024 m horizontally and 1/256 m vertically.
+std::array<double, 3> FarDrawCamera(const std::array<double, 3>& eye) noexcept {
+    return {std::round(eye[0] * 512) / 512,
+            std::round(eye[1] * 128) / 128,
+            std::round(eye[2] * 512) / 512};
+}
+} // namespace
+
 void FarWorldTerrainCoverage::Clear() noexcept {
     for (auto& tier : entries_)
         for (auto& entry : tier)
@@ -44,7 +61,7 @@ void FarWorldTerrainCoverage::Clear() noexcept {
 
 void FarWorldTerrainCoverage::Begin(const std::array<double, 3>& camera) noexcept {
     Clear();
-    camera_ = camera;
+    camera_ = FarDrawCamera(camera);
 }
 
 void FarWorldTerrainCoverage::RecordSubmitted(const FarVolumeDrawRecord& record) noexcept {
@@ -178,17 +195,34 @@ bool FarWorldExperimentalLimits::Complete() const noexcept {
 }
 
 FarWorldExperimentalLimits FarWorldDevelopmentLimits() noexcept {
+    // Combined terrain and water peaks at (0, 0) in the four budget worlds.
+    // Keep the existing floors and the count budget's 10% margin per tier.
+    // See docs/far-volume-meshing.md and the FarMeshCapacity detector.
+    constexpr auto mesh_limits = [](std::size_t vertices, std::size_t indices) {
+        return FarVolumeMeshLimits{1'048'576,
+                                   3'000'000,
+                                   std::max<std::size_t>(300'000, vertices + vertices / 10),
+                                   std::max<std::size_t>(1'000'000, indices + indices / 10)};
+    };
+    constexpr std::array meshes{mesh_limits(369'912, 2'161'590),
+                                mesh_limits(319'139, 1'834'884),
+                                mesh_limits(199'997, 1'048'278),
+                                mesh_limits(36'291, 139'098),
+                                mesh_limits(40'899, 148'254)};
+    constexpr std::uint64_t upload_bytes = 16ULL * 1024 * 1024;
+    static_assert(meshes.size() == kFarTierCount);
+    static_assert(std::all_of(meshes.begin(), meshes.end(), [](const auto& mesh) {
+        return mesh.max_vertices * sizeof(FarTileVertex) +
+                   mesh.max_indices * sizeof(std::uint32_t) <=
+               upload_bytes;
+    }));
     FarWorldExperimentalLimits limits;
     limits.budgets.bytes.fill(256ull * 1024 * 1024);
     limits.residency.entry_slots.fill(64);
-    for (auto& queue : limits.residency.queues)
-        queue = {64,
-                 2,
-                 {{131ULL * 131, 20'000'000},
-                  {131'072, 16'384},
-                  {1'048'576, 3'000'000, 300'000, 1'000'000}},
-                 16ULL * 1024 * 1024};
-    limits.frame = {2, 2, 16ULL * 1024 * 1024};
+    for (std::size_t i = 0; i < meshes.size(); ++i)
+        limits.residency.queues[i] = {
+            64, 2, {{131ULL * 131, 20'000'000}, {131'072, 16'384}, meshes[i]}, upload_bytes};
+    limits.frame = {2, 2, upload_bytes};
     limits.spans = {-8192, 8192, 2048};
     limits.max_fixture_bytes = 8ULL * 1024 * 1024;
     limits.build_headroom_bytes = 64ULL * 1024 * 1024;
@@ -805,12 +839,13 @@ bool MakeFarWorldDrawCommand(const FarVolumeDrawRecord& record,
     candidate.diagnostic_identity = record.identity;
     candidate.diagnostic_span = {record.request.span.min_y, record.request.span.max_y};
     candidate.diagnostic_water_indices = record.water_indices;
+    const auto draw_camera = FarDrawCamera(camera);
     for (std::size_t i = 0; i < origin.size(); ++i) {
         if (!std::isfinite(camera[i]) ||
             std::abs(origin[i]) > kFarVolumeExactCoordinateLimitMeters ||
             std::abs(camera[i]) > kFarWantedCameraLimitMeters)
             return false;
-        candidate.relative_origin[i] = static_cast<float>(origin[i] - camera[i]);
+        candidate.relative_origin[i] = static_cast<float>(origin[i] - draw_camera[i]);
         candidate.world_origin[i] = static_cast<float>(origin[i]);
     }
     FarWorldCellOrigin cell_origin;
@@ -898,6 +933,7 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         stats.draws = 0;
         stats.indices = 0;
         stats.water_indices = 0;
+        stats.mdi_commands = stats.mdi_indices = 0;
         terrain_coverage_.Clear();
         submission_refusal_ = FarWorldSubmissionRefusal::DrawRejected;
         for (auto& tier : diagnostic_tiers_) {
@@ -920,9 +956,9 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
     struct Visit {
         FarWorldRenderer& owner;
         const std::array<double, 3>& camera;
-        const FarWorldPrepareDraw& prepare;
+        FarVolumeDrawBatch batch;
         FarWorldSubmitStats& stats;
-    } context{*this, camera, prepare, stats};
+    } context{*this, camera, {*driver_, prepare}, stats};
     struct ResetSubmission {
         bool& submitting;
         ~ResetSubmission() {
@@ -947,7 +983,9 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
                 }
                 command.live_cell_count =
                     static_cast<std::int32_t>(v.owner.ownership_.cells().size());
-                if (!v.prepare(command) || !DrawFarVolumeGpu(*record.resource, *v.owner.driver_)) {
+                if (!v.batch.Prepare(*allocation, command) ||
+                    (!command.use_draw_record &&
+                     !DrawFarVolumeGpu(*allocation, *v.owner.driver_))) {
                     ++v.stats.refused;
                     ++tier_stats.draw_refusals;
                     v.owner.submission_refusal_ = FarWorldSubmissionRefusal::DrawRejected;
@@ -955,6 +993,10 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
                 }
                 tier_stats.resident.submitted_water_indices += record.water_indices;
                 v.owner.terrain_coverage_.RecordSubmitted(record);
+                if (command.use_draw_record) {
+                    ++v.stats.mdi_commands;
+                    v.stats.mdi_indices += static_cast<std::size_t>(command.index_count);
+                }
                 ++v.stats.draws;
                 ++tier_stats.draws;
                 tier_stats.indices += static_cast<std::size_t>(command.index_count);
@@ -966,7 +1008,7 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         finish_submission(true);
         throw;
     }
-    finish_submission(false);
+    finish_submission(!context.batch.Finish());
     return stats;
 }
 
@@ -998,8 +1040,6 @@ void FarWorldRenderer::CaptureDiagnostic(FarWorldSelection selection,
     diagnostic_.draws = draws;
     diagnostic_.indices = indices;
     diagnostic_.submission_occurred = draws != 0;
-    if (advanced && selection.effective == FarWorldMode::Ladder)
-        diagnostic_.upload = last_frame_;
     if (session_) {
         ProjectFarWorldSessionDiagnostic(session_->Diagnostic(), session_numeric_, diagnostic_);
         diagnostic_.source_failure = refresh_work_ && !refresh_failure_.ok()
@@ -1008,6 +1048,8 @@ void FarWorldRenderer::CaptureDiagnostic(FarWorldSelection selection,
         diagnostic_.refresh_work = refresh_work_;
         return;
     }
+    if (advanced && selection.effective == FarWorldMode::Ladder)
+        diagnostic_.upload = last_frame_;
     if (fixture_) {
         if (selection.effective == FarWorldMode::Ladder) {
             diagnostic_.water_capability = fixture_->WaterCapability();

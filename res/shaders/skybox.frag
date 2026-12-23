@@ -16,10 +16,12 @@ uniform float u_skyDayFactor = 1.0;
 // Eye adaptation of diffuse night/twilight radiance, independent of the solar
 // LUT exposure and the star/disc emitters. Bound by the CPU lunar/twilight model.
 uniform float u_nightSkyGain = 1.0;
+uniform float u_moonSkyLight = 0.0;
 uniform float u_time;
 uniform float u_atmosDensity = 1.0;
 uniform float u_cloudCoverage = 0.5;
 uniform vec3 u_skyTint = vec3(1.0, 0.95, 0.8);
+uniform vec3 u_biomeTint = vec3(1.0);
 
 // wind-advected 2.5D cloud coverage field. The coverage is a pure
 // function of world XZ position, a wind-driven scroll offset, the weather-derived
@@ -53,6 +55,12 @@ uniform sampler2D u_transmittanceLut;
 uniform float u_sunCosZenith = 1.0;   // dot(toward-sun, up)
 uniform float u_skyExposure = 38.0;   // LUT radiance -> HDR display scale
 uniform int u_useSkyLut = 1;          // 0 falls back to the legacy gradient
+// Sky light does not consume surface exposure (ExposureModel.h). post.frag
+// multiplies every texel by this value, so the dome divides it out here.
+uniform float u_displayExposure = 1.0;
+// 1 for the reduced-resolution dome. It keeps the display colour so the
+// bilinear upsample filters it as before; cloud_composite.frag then converts.
+uniform int u_displayEncoded = 0;
 
 // Twilight glow from the CPU twilight model (SkyTwilightModel.h): u_skyTwilight is 0 while the
 // sun is below -18 degrees, so deep night has no horizon glow. u_skyTwilightWarmth runs from
@@ -319,6 +327,9 @@ float cloudDensity(vec3 p, float structureWeight, out float coverageOut) {
 vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     if (viewDir.y <= 0.0) return baseColor;
 
+    // Zero coverage means clear sky. Even at its highest threshold, the
+    // shared noise field has isolated peaks that would still enter the march.
+    if (u_cloudCoverageAmount <= 0.0) return baseColor;
     float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount);
 
     // Eye at the origin of the (translation-stripped) sky cube. The slab spans
@@ -339,6 +350,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     // Horizon fade: fair weather thins to clear haze at the horizon (clear-sky
     // gate intact); a storm keeps near-full cover right down to the horizon band.
     float horizonFade = cloudHorizonFade(viewDir.y, structureWeight);
+    horizonFade *= smoothstep(0.0, 0.10, u_cloudCoverageAmount);
 
     // --- Raymarch the slab front-to-back. ---
     const int   kSteps      = 28;
@@ -352,6 +364,13 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     float sunlight = smoothstep(0.0, 0.06, u_sunCosZenith);
     vec3 sunLight = sunTransmittance(u_sunCosZenith) * (2.4 * sunlight);
     vec3 ambient = mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor);
+    // Approximate diffuse multiple scattering under sunlit cumulus. Use
+    // local sky luminance in the same HDR units as the march, capped so a
+    // solar disc behind the cloud cannot light up the entire column.
+    float fairDay = smoothstep(0.0, 0.20, u_sunCosZenith)
+                    * (1.0 - smoothstep(0.45, 0.70, u_cloudCoverageAmount));
+    float skyFill = min(dot(baseColor, vec3(0.2126, 0.7152, 0.0722)), 2.5);
+    ambient = mix(ambient, max(ambient, vec3(skyFill * 1.12)), fairDay);
     // Scattered twilight can illuminate the underside without direct sunlight.
     float twilightLightWeight = mix(0.6, 1.0, smoothstep(0.10, 0.80, u_cloudCoverageAmount));
     ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * twilightLightWeight;
@@ -471,6 +490,12 @@ float starRandom(uint seed) {
     return float(seed >> 8u) * (1.0 / 16777216.0);
 }
 
+// Keep the twilight sky through -18 degrees. As the sun sinks to -20,
+// spread the moonlit column and compensate stars seen through it.
+float deepNightWeight() {
+    return smoothstep(0.31, 0.333, -u_sunCosZenith);
+}
+
 // A 3D field avoids projection seams and axis-aligned noise peaks. Intersecting
 // each spherical spot with the view sphere gives a round, soft stellar disc.
 vec3 renderStars(vec3 viewDir, float nightIntensity) {
@@ -487,7 +512,13 @@ vec3 renderStars(vec3 viewDir, float nightIntensity) {
     vec3 starColor = vec3(0.9, 0.9, 1.0);
     float totalStars = radial * smoothstep(0.94, 1.0, brightness) * twinkle
                        * nightIntensity * horizonFade;
-    return starColor * totalStars;
+    // Recover contrast lost against diffuse moonlight in the half-resolution
+    // dome. Taper the boost to zero at half radiance so already bright cores
+    // stay below the speck budget. Keep the same radial support and zenith.
+    float column = 1.0 - smoothstep(0.10, 0.45, viewDir.y);
+    float faint = max(0.0, 1.0 - 2.0 * totalStars);
+    float contrast = 1.0 + 2.0 * faint * faint * u_moonSkyLight * deepNightWeight() * column;
+    return starColor * totalStars * contrast;
 }
 
 // Aurora effect for magical atmosphere. : aurora is a
@@ -540,7 +571,11 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // exactly seven sheets. This keeps the wrap continuous (issue 1536) with one
     // evaluation per noise term instead of cross-fading duplicate evaluations.
     float meander = fbmPeriodicX(vec2(azu * 6.0, t * 1.3), 4, 6.0) - 0.5;
-    float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35;    // sheets per dome
+    // Bend each sheet with altitude. Three complete azimuth cycles keep the
+    // bend and its slope continuous where the dome wraps.
+    float bend = 0.12 * sin(az * 3.0 + height * 11.0 + t * 0.8);
+    float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35
+                       + bend * smoothstep(0.5, 1.0, nightEnvelope);
 
     // RIDGE function: fract->triangular gives evenly-ish spaced sheets; sharpen
     // into narrow bright filaments (the curtain seen near edge-on). The width is
@@ -631,7 +666,32 @@ vec3 nightSkyFloor(vec3 viewDir) {
     const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
     const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
     vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
-    return base * u_nightSkyGain;
+    // Diffuse moonlight through the lower atmosphere. Extinction at grazing
+    // angles leaves the horizon floor intact, then the scattering column thins
+    // toward the zenith. Keep this azimuth-independent so a low moon cannot
+    // light up one side of the horizon. Twilight replaces it as the sun rises.
+    float twilightColumn = smoothstep(0.012, 0.065, viewDir.y)
+                         * (1.0 - smoothstep(0.12, 0.45, viewDir.y));
+    // A wider rise meeting the falloff directly removes the flat shelf. Keep
+    // the mean radiance over the low grove view and the last sky row stable.
+    float nightColumn = smoothstep(0.005, 0.085, viewDir.y)
+                      * (1.0 - smoothstep(0.085, 0.45, viewDir.y));
+    float scattering = mix(twilightColumn, nightColumn, deepNightWeight());
+    vec3 moonlight = vec3(0.048, 0.0624, 0.1104) * u_moonSkyLight;
+    return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
+}
+
+// Inverse of post.frag's neutral presentation (fitted ACES curve, then gamma):
+// the HDR radiance that post.frag maps to this display colour. The curve reaches
+// one near 7.2, so display white stays finite and still feeds the bloom.
+// Each root uses the cancellation-free form for the sign of its linear term.
+vec3 radianceForDisplay(vec3 display) {
+    vec3 y = pow(clamp(display, 0.0, 1.0), vec3(2.2));
+    vec3 a = 2.43 * y - 2.51;
+    vec3 b = 0.59 * y - 0.03;
+    vec3 c = 0.14 * y;
+    vec3 root = sqrt(max(b * b - 4.0 * a * c, 0.0));
+    return mix((-b - root) / (2.0 * a), 2.0 * c / max(root - b, 1e-12), lessThan(b, vec3(0.0)));
 }
 
 // Preserve the input luminance, then reduce chroma along its constant-luminance
@@ -686,44 +746,33 @@ void main()
     // Hand that interval to the explicitly coloured twilight model in both paths.
     float solarVisibility = smoothstep(-0.035, 0.0, u_sunCosZenith);
 
-    // aerial warm-grade factors, computed once and applied POST-tonemap
-    // (section 7). The dome is bright (~0.8-1.0 after exposure), which is exactly
-    // the ACES saturating region where R,G,B all crush toward white -- a
-    // pre-tonemap chroma tint is flattened back to neutral (the root-cause "the
-    // tonemap eats the warmth" failure that left the dome too-blue at noon and
-    // paradoxically BLUER at dusk). So the warm shift is applied to the FINAL
-    // tonemapped color where it survives. The hue is the physical sun-path
-    // transmittance (blue scattered OUT along the long aerial path), shared with
-    // the sun disc / aerial fog -> one coherent warm palette, no authored color.
+    // Use the sun path's transmission hue only at low sun. Applying its
+    // blue attenuation to the whole daytime dome cancels Rayleigh scattering.
+    // Grade after the filmic curve so the dusk hue survives bright highlights.
     vec3 aerialTrans = sunTransmittance(u_sunCosZenith);
     float aerialNorm = max(aerialTrans.r, max(aerialTrans.g, aerialTrans.b));
     vec3 aerialHue = aerialTrans / max(aerialNorm, 1e-4);   // pure hue, peak = 1
-    // Deepen the hue so the bright midday sky still resolves a clearly warm
-    // (pale-amber) band rather than the too-blue Rayleigh dome. R stays ~1
-    // (peak), G/B pushed DOWN (exponent > 1 on a sub-unit value shrinks it). At
-    // low sun the hue is already deeply red, so its weight must stay bounded.
     aerialHue = pow(clamp(aerialHue, vec3(0.0), vec3(1.0)), vec3(1.0, 1.45, 2.6));
     float aerialHorizonF = 1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
     float aerialTowardSun = 0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0);
-    // Sun-elevation ramp: enough at noon to lift the SkyboxVisual horizon band
-    // over the warm threshold, rising to a STRONGER warm at low sun so dusk warms
-    // MORE than noon (the required dusk-over-noon warm SHIFT). The luminance-
-    // preserving post grade means raising noon warmth does NOT brighten the dome.
-    float aerialLowSun = mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith));
-    // Night fade: hold the warm grade through dusk (dayFactor ~0.43); only fade
-    // it out at deep night. A plain `* dayFactor` halved the warmth at dusk.
+    float aerialLowSun = 1.0 - smoothstep(0.20, 0.55, u_sunCosZenith);
     float aerialNightFade = smoothstep(0.0, 0.22, dayFactor);
-    // A broad low-sun lobe warms the sun-side horizon without a floor on the
-    // opposite side. Retain only 20% of the band overhead and cap its weight at
-    // 0.65: at full low-sun blend, even a pure-red hue retains 35% of the blue.
-    // Blend back to the original weight as the sun climbs, leaving noon unchanged.
-    float duskLobe = clamp(dot(viewDir, u_sunDirection) * 2.0, 0.0, 1.0);
-    float duskBand = 1.0 - 0.80 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
-    float duskWarm = clamp(duskLobe * duskBand * 2.0, 0.0, 0.65);
+
+    // Ease over about 42 degrees across the terminator, with zero slope
+    // at both ends. Scale the lobe rather than clipping its middle. Leave
+    // at least 35% blue even at the reddest point of the low-sun lobe.
+    float duskLobe = smoothstep(-0.28, 0.43, dot(viewDir, u_sunDirection));
+    float duskBand = 1.0 - 0.80 * smoothstep(0.65, 1.0, max(viewDir.y, 0.0));
+    float duskWarm = 0.65 * duskLobe * duskBand;
     float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);
     float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0),
                            duskWarm, lowSunAmount)
                        * aerialNightFade;
+
+    // Above 20 degrees, confine any remaining warmth to the solar halo.
+    // Broad daytime haze takes its colour from the scattering LUT.
+    float halo = smoothstep(0.70, 1.0, dot(viewDir, u_sunDirection));
+    aerialWarm *= mix(1.0, 0.20 * halo, smoothstep(0.20, 0.34, u_sunCosZenith));
 
     // --- 1. SCATTERING COLOR FROM THE SKY-VIEW LUT ---
     // The LUT supplies the COLOR (coherent low-sun pinks/oranges); u_skyDayFactor
@@ -733,34 +782,6 @@ void main()
     vec3 daylightSky;
     if (u_useSkyLut != 0) {
         daylightSky = sampleSkyView(viewDir) * u_skyExposure;
-        //  FIX: the night envelope must DARKEN the warm scattering, not
-        // CROSS-FADE it to a fixed blue base. The old `mix(nightBase, lut,
-        // dayFactor)` blended ~57% deep-blue base into the dusk dome (dayFactor
-        // ~0.43 at the t=0.22 dusk), pulling the sun-side r/b DOWN below noon --
-        // the "dusk got bluer" regression. Instead we (1) scale the LUT radiance
-        // by dayFactor so the dome darkens through dusk into night while KEEPING
-        // its warm scattering hue, and (2) add a wide smooth deep-night ADDITIVE floor
-        // that only matters once dayFactor ~ 0 (true night), so stars/moon still
-        // read against a dark dome. The warm low-sun palette now survives dusk.
-        //  FIX (aerial reddening of the dome): the sky-view LUT in-scatter
-        // is Rayleigh/multi-scatter blue-dominant at ALL sun angles, and at a low
-        // sun the (faint, reddened) single-scatter is overpowered by the
-        // ISOTROPIC multi-scatter blue floor, so the dome paradoxically read
-        // BLUER at dusk than noon. The terrain already warms (m_sun.color carries
-        // the sun-path transmittance); the DOME must redden the same way. The
-        // in-scattered sunlight reaching the eye along a near-horizon / toward-sun
-        // ray traversed a long atmospheric path, so it is the sun-path
-        // transmittance (blue scattered OUT) that survives. We tint the dome
-        // toward the chromatic sun transmittance, normalized to a pure HUE shift
-        // (so luminance/exposure are preserved and noon-overhead -- neutral
-        // transmittance -- is untouched), weighted by a horizon factor, a
-        // toward-sun factor, and a LOW-SUN factor so the effect vanishes at high
-        // noon and rises as the sun drops. This is the same transmittance the sun
-        // disc + aerial fog use -> one coherent warm palette, no authored color.
-        // The aerial warm grade is applied POST-tonemap (section 7) only, so it
-        // does NOT darken the HDR scattering here (a pre-tonemap multiply by the
-        // sub-unit warm hue dimmed the dome and broke the noon>dusk luminance
-        // ordering). The LUT radiance feeds the tonemap at full brightness.
     } else {
         daylightSky = legacyGradient(viewDir);
     }
@@ -827,10 +848,14 @@ void main()
 
     // --- 4. CLOUDS WITH ATMOSPHERIC LIGHTING ---
     skyColor = renderClouds(viewDir, skyColor, dayFactor);
+    skyColor *= u_biomeTint;
 
-    // --- 7. HDR TONEMAPPING AND COLOR GRADE ---
-    // The filmic fit asymptotes above one. Bound its result before grading and
-    // fractional powers, including very bright LUT radiance and cloud highlights.
+    // --- 7. FILMIC CURVE AND COLOR GRADE ---
+    // The dome authors its display appearance on the same fitted curve that
+    // post.frag applies, then encodes it below as the radiance that curve maps
+    // back to that appearance. The filmic fit asymptotes above one. Bound its
+    // result before grading and fractional powers, including very bright LUT
+    // radiance and cloud highlights.
     skyColor = clamp(skyColor * (2.51 * skyColor + 0.03)
                      / (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);
     vec3 graded = skyColor;
@@ -869,5 +894,9 @@ void main()
         skyColor = mix(skyColor, vec3(1.0), clamp(discCore, 0.0, 1.0));
     }
 
-    FragColor = vec4(skyColor, 1.0);
+    if (u_displayEncoded != 0) {
+        FragColor = vec4(skyColor, 1.0);
+        return;
+    }
+    FragColor = vec4(radianceForDisplay(skyColor) / max(u_displayExposure, 1e-4), 1.0);
 }

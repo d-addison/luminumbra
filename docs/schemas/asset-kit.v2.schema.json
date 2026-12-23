@@ -1,0 +1,524 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra asset kit (v2)",
+  "description": "Superset of luminumbra.asset_kit.v1: adds species variants, the placeable prop kind and an optional bundle record. Version 1 manifests remain valid under asset-kit.v1.schema.json and are unchanged. Cross-field rules (orthonormal frames, simple footprint polygon, centroid inside the footprint hull, non-degenerate hulls, material and GLB resolution, bundle merging) are enforced by the engine loader and tools/assets/asset_kit.py, not by this structural schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "kit_id",
+    "material_version",
+    "acoustic_version",
+    "glbs",
+    "parts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "luminumbra.asset_kit.v2"
+    },
+    "kit_id": {
+      "$ref": "#/$defs/id"
+    },
+    "material_version": {
+      "const": 1
+    },
+    "acoustic_version": {
+      "const": 1
+    },
+    "bundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "count"
+      ],
+      "description": "Present when one kit is split across several manifests. Every index in [0, count) must appear exactly once; merged part IDs, sound IDs and GLB digests must not conflict.",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        }
+      }
+    },
+    "tree_species": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    },
+    "species_variants": {
+      "description": "Each vegetation species is keyed by its first scatter part. Every scatter part belongs to exactly one ordered list in its bundle.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 5,
+        "uniqueItems": true,
+        "items": {"$ref": "#/$defs/id"}
+      }
+    },
+    "fracture_sidecars": {
+      "type": "object",
+      "propertyNames": {
+        "maxLength": 255,
+        "pattern": "^(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\\.fracture\\.json$"
+      },
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
+    "glbs": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/glb"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/biomePart"
+          },
+          {
+            "$ref": "#/$defs/propPart"
+          }
+        ]
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "parts": {
+        "contains": {"properties": {"kind": {"const": "scatter"}}}
+      }
+    }
+  },
+  "then": {"required": ["species_variants"]},
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "glb": {
+      "type": "string",
+      "maxLength": 255,
+      "pattern": "^(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\\.glb$"
+    },
+    "point3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number",
+        "minimum": -100,
+        "maximum": 100
+      },
+      "description": "Metres in the bench frame."
+    },
+    "point2": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "number",
+        "minimum": -100,
+        "maximum": 100
+      }
+    },
+    "lods": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "level",
+          "glb"
+        ],
+        "properties": {
+          "level": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+          },
+          "glb": {
+            "$ref": "#/$defs/glb"
+          },
+          "max_deviation_m": {
+            "description": "Maximum deviation from LOD0 in metres. Declared values must be finite and non-decreasing by level.",
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      }
+    },
+    "shortLods": {
+      "$ref": "#/$defs/lods",
+      "maxItems": 4,
+      "items": {
+        "properties": {
+          "level": { "maximum": 3 }
+        }
+      }
+    },
+    "biomePart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "sound_id",
+        "lods"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "enum": [
+            "surface",
+            "scatter"
+          ]
+        },
+        "sound_id": {
+          "$ref": "#/$defs/id"
+        },
+        "lods": {
+          "$ref": "#/$defs/shortLods"
+        }
+      }
+    },
+    "propPart": {
+      "type": "object",
+      "if": {
+        "properties": {
+          "prop": {
+            "required": ["morph"],
+            "properties": { "morph": { "const": true } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "lods": { "$ref": "#/$defs/shortLods" } }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "lods",
+        "prop"
+      ],
+      "description": "Props are placed by content, never bound to a biome. Audio comes from the physical material, so there is no sound_id.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "const": "prop"
+        },
+        "lods": {
+          "$ref": "#/$defs/lods"
+        },
+        "detail_role": {
+          "enum": ["placed", "held"],
+          "default": "placed"
+        },
+        "detail_tier": {
+          "enum": ["default", "hero"],
+          "default": "default"
+        },
+        "prop": {
+          "$ref": "#/$defs/prop"
+        }
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "axes"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/point3"
+        },
+        "axes": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            }
+          },
+          "description": "Orthonormal x, y, z axes (unit length and mutually orthogonal within 1e-4) with x cross y equal to z. Checked by the loaders, not expressible in JSON Schema."
+        }
+      }
+    },
+    "socket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "origin",
+        "axes"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "origin": {
+          "$ref": "#/$defs/point3"
+        },
+        "axes": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            }
+          },
+          "description": "Orthonormal x, y, z axes (unit length and mutually orthogonal within 1e-4) with x cross y equal to z. Checked by the loaders, not expressible in JSON Schema."
+        }
+      }
+    },
+    "proxy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "shape",
+            "center",
+            "half_extents"
+          ],
+          "description": "Axis-aligned in the bench frame.",
+          "properties": {
+            "shape": {
+              "const": "box"
+            },
+            "center": {
+              "$ref": "#/$defs/point3"
+            },
+            "half_extents": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 50
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "shape",
+            "center",
+            "radius"
+          ],
+          "properties": {
+            "shape": {
+              "const": "sphere"
+            },
+            "center": {
+              "$ref": "#/$defs/point3"
+            },
+            "radius": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 50
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "shape",
+            "center",
+            "radius",
+            "half_height"
+          ],
+          "description": "Axis along bench +Y; use a hull for any other orientation.",
+          "properties": {
+            "shape": {
+              "const": "capsule"
+            },
+            "center": {
+              "$ref": "#/$defs/point3"
+            },
+            "radius": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 50
+            },
+            "half_height": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 50
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "shape",
+            "points"
+          ],
+          "properties": {
+            "shape": {
+              "const": "hull"
+            },
+            "points": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 32,
+              "items": {
+                "$ref": "#/$defs/point3"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "prop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bench_frame",
+        "item_origin",
+        "footprint",
+        "contact_centroid",
+        "support_normal",
+        "mass_g",
+        "material_id",
+        "proxies",
+        "sockets"
+      ],
+      "properties": {
+        "bench_frame": {
+          "$ref": "#/$defs/frame",
+          "description": "Right-handed, metres, +Z is the working direction and +Y is up in the authoring bench."
+        },
+        "item_origin": {
+          "$ref": "#/$defs/point3",
+          "description": "The entity origin, expressed in the bench frame."
+        },
+        "footprint": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/point2"
+          },
+          "description": "(x, z) vertices in the bench frame, simple polygon with positive shoelace area, edges of at least 1 mm."
+        },
+        "contact_centroid": {
+          "$ref": "#/$defs/point2",
+          "description": "(x, z) area centroid of the contact hull; must lie inside the footprint's convex hull."
+        },
+        "support_normal": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "minimum": -1,
+            "maximum": 1
+          },
+          "description": "Unit vector in the bench frame."
+        },
+        "mass_g": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000,
+          "description": "Whole grams; integer so the simulation never sees a float mass."
+        },
+        "material_id": {
+          "$ref": "#/$defs/id",
+          "description": "Default physical material, resolved against luminumbra.physical_materials.v1."
+        },
+        "variation": {
+          "type": "object",
+          "description": "Per-instance presentation amplitudes. Omitted channels are zero.",
+          "additionalProperties": false,
+          "properties": {
+            "tint": {"type": "number", "minimum": 0, "maximum": 0.25, "default": 0},
+            "dirt": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
+            "edge_wear": {"type": "number", "minimum": 0, "maximum": 1, "default": 0}
+          }
+        },
+        "material_slots": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/id"
+          },
+          "description": "GLB material name to physical material ID, overriding material_id for that slot."
+        },
+        "proxies": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/proxy"
+          },
+          "description": "At most 8 collision shapes, the body controller's structural-shape budget; with 16 held-volume casts that is the 128 candidate pairs per held item."
+        },
+        "sockets": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/socket"
+          },
+          "description": "Named frames, unique names. 16 of the 48 gameplay frames a held body may carry."
+        },
+        "fracture": {
+          "$ref": "#/$defs/glb",
+          "description": "Fragment GLB key in this kit's glbs. Owned by the fracture contract; here it must resolve, be used by one part only and not be a LOD."
+        },
+        "container": {
+          "type": "object",
+          "description": "Reserved free object, at most 16 KiB canonical JSON. The container contract defines its content."
+        },
+        "morph": {
+          "type": "boolean",
+          "description": "True when the part's GLBs are validated with the morph profile (validate_glb.py --profile morph) and may carry static morph targets. Default false: the kit profile, which refuses targets."
+        }
+      }
+    }
+  }
+}

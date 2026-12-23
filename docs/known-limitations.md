@@ -6,6 +6,11 @@ and content formats may still change.
 
 ## Simulation and world
 
+- Profiled server residency covers streamed SDF, heightmap and mesh payloads
+  at completed ticks. It excludes allocator overhead, scratch space, parked
+  chunks and GPU resources. Production far-tier limits and native visual
+  qualification remain pending.
+
 > This world predates the v0.3.0 format and cannot be opened. Create a new world; migration is not supported.
 
 - **v0.3.0 breaks saved-world compatibility.** Create a new world. Current saves
@@ -213,19 +218,15 @@ rosters should not be confused with missing simulation wiring.
 
 ## Packaging
 
-- **Header-contract SDK only.** The versioned `Luminumbra::ABI` and
-  `Luminumbra::ModuleContracts` targets install the C ABI and C++ module/scheduling
-  declarations. Module and scheduler runtime implementations are not linked by
-  these targets; a stable engine runtime SDK remains undelivered. Configure
-  `cmake -S tools/sdk -B build/sdk` and install with
-  `cmake --install build/sdk --prefix /your/install --component SDK` without
-  configuring game or content dependencies. Consumers use
-  `find_package(Luminumbra CONFIG REQUIRED COMPONENTS ABI ModuleContracts)`.
-  The [engine guide](engine-guide.md) documents the other extension paths.
+- **Limited runtime SDK.** The [installed SDK](@ref installed-runtime-sdk)
+  provides module lifecycle, phase scheduling, a simulation clock and local
+  commands. The C++ archives require compatible compilers and standard libraries.
+  The plugin boundary uses the C ABI. The graphical sample owns its X11 window.
+  The installed package does not provide the game renderer, world simulation,
+  game modules or authored content.
   Binary releases are dormant by policy — releases are source-only.
 
-Regional water continuation remains behind the test-only authority profile; the
-active-region switch alone does not select it. Its current planning, publication
-and compatibility boundaries are documented in
-[Regional water continuation](regional-water-continuation.md). Native qualification
-and production activation remain pending.
+The shipped active-region setting selects [regional water continuation](regional-water-continuation.md)
+and idle eviction independent of streamed chunks. Saves predating
+[authority rules revision 24](@ref simulation-authority-compatibility) require
+a new world. Representative-world profiling is deferred to v0.8.0 (issue #610).

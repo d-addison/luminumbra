@@ -53,6 +53,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shader_cache_evidence as evidence
+from gl_renderer import is_mesa_d3d12_renderer
 
 SCHEMA = 'luminumbra.shader_cache_identity.v1'
 CAPTURE_SCHEMA = 'luminumbra.shader_cache_identity_capture.v2'
@@ -225,6 +226,7 @@ def load_manifest(root):
                 or not isinstance(entry.get('sha256_corrupted'), str)
                 or not SHA256.fullmatch(entry['sha256_corrupted'])
                 or type(entry.get('valid_after_run')) is not bool
+                or 'sha256_after_run' not in entry
                 or entry.get('sha256_after_run') is not None
                 and (not isinstance(entry['sha256_after_run'], str)
                      or not SHA256.fullmatch(entry['sha256_after_run']))):
@@ -244,9 +246,12 @@ def load_benchmark(root, name):
 
 
 def software_renderer(renderer):
-    """Known software GL/Vulkan adapters cannot qualify native rendering."""
-    return any(name in renderer.casefold() for name in
-               ('llvmpipe', 'softpipe', 'swiftshader', 'microsoft basic render', 'lavapipe'))
+    """Exclude software adapters and Mesa D3D12 from native qualification."""
+    folded = renderer.casefold()
+    return is_mesa_d3d12_renderer(renderer) or any(
+        name in folded for name in
+        ('llvmpipe', 'softpipe', 'swiftshader', 'microsoft basic render', 'lavapipe',
+         'gdi generic'))
 
 
 def judge_workload(root, manifest, qualified_renderer):

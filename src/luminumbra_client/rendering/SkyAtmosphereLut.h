@@ -24,14 +24,12 @@
 //
 // This is render-only: it touches nothing in world_hash (documented design).
 
-#include <glad/glad.h>
 #include <glm/glm.hpp>
 
 #include <cstdint>
 #include <vector>
 
-#include "AsyncReadbackRing.h"
-#include "AttributedGl.h"
+#include "rhi/Atmosphere.h"
 
 namespace Luminumbra::Rendering {
 
@@ -99,12 +97,21 @@ public:
     // Owner-thread cancellation: keep published pixels/ambient/sun, retire only
     // the unpublished readback. GL retains storage still referenced by commands.
     void discard_pending_readback() {
-        release_deferred_readback();
+        m_atmosphere.release_deferred_readback();
     }
     // Owner-thread publication state; consumers can retain their last sun while
     // a new LUT is in flight without changing their normal no-refresh cadence.
     bool readback_pending() const {
-        return m_deferred_fence != nullptr;
+        return m_atmosphere.readback_pending();
+    }
+
+    // Read-only timing evidence. Failed deferred adoption releases the mapping,
+    // whereas successful adoption retires only the fence.
+    bool deferred_mapping_retained() const {
+        return m_atmosphere.deferred_mapping_retained();
+    }
+    std::uint64_t completed_synchronous_tag() const {
+        return m_atmosphere.completed_synchronous_tag();
     }
 
     // Recomputes ONLY the sky-view LUT for a new sun direction when it has moved
@@ -121,7 +128,7 @@ public:
 
     void destroy();
     bool ready() const {
-        return m_transmittance_tex != 0 && m_multiscatter_tex != 0 && m_skyview_tex != 0;
+        return m_atmosphere.ready();
     }
 
     // Route refresh_sky_view through a GPU compute shader instead of the CPU
@@ -143,14 +150,14 @@ public:
     // the GPU path is off or already warmed. Call once before initialize.
     void prewarm_gpu_compute();
 
-    GLuint transmittance_texture() const {
-        return m_transmittance_tex;
+    unsigned int transmittance_texture() const {
+        return m_atmosphere.transmittance_texture();
     }
-    GLuint multiscatter_texture() const {
-        return m_multiscatter_tex;
+    unsigned int multiscatter_texture() const {
+        return m_atmosphere.multiscatter_texture();
     }
-    GLuint sky_view_texture() const {
-        return m_skyview_tex;
+    unsigned int sky_view_texture() const {
+        return m_atmosphere.sky_view_texture();
     }
 
     // Sun direction of the currently published sky-view LUT (toward-sun).
@@ -200,61 +207,22 @@ private:
     std::vector<glm::vec3> m_multiscatter_cpu;
     std::vector<glm::vec3> m_skyview_cpu;
 
-    GLuint m_transmittance_tex = 0;
-    GLuint m_multiscatter_tex = 0;
-    GLuint m_skyview_tex = 0;
-
+    Rhi::Atmosphere m_atmosphere;
     glm::vec3 m_skyview_sun_dir{0.0f, 1.0f, 0.0f};
     glm::vec3 m_sky_ambient{0.0f};
     bool m_base_built = false;
 
-    //  GPU-compute sky-view path (default OFF). Lazily-compiled compute program +
-    // an SSBO (3 floats/texel) that doubles as the PBO upload source and the ambient readback.
     bool m_use_gpu_skyview = false;
-    AttributedGl::Program m_skyview_compute_prog{};
-    AttributedGl::Program m_transmittance_compute_prog{}; // Initializes LUTs once on the GPU.
-    AttributedGl::Program m_multiscatter_compute_prog{};
-    GLuint m_skyview_ssbo = 0;
-    // Same-frame publication retains the bounded synchronous ring consumer.
-    Luminumbra::Rendering::AsyncReadbackRing m_skyview_readback;
-    // Identity of the newest same-frame submission; a result with another tag is stale.
-    std::uint64_t m_skyview_request_tag = 0;
-    // Deferred publication has exactly one persistent read-mapped PBO, bounded
-    // to 192 * 108 * 3 floats (248,832 bytes), and one in-flight fence.
-    GLuint m_deferred_pbo = 0;
-    void* m_deferred_mapped = nullptr;
-    GLsync m_deferred_fence = nullptr;
     glm::vec3 m_deferred_sun{0.0f, 1.0f, 0.0f};
 
     void build_transmittance_cpu();
     void build_multiscatter_cpu();
     void build_sky_view_cpu(const glm::vec3& sun_dir_world);
-    // Returns true and fills the sky-view texture via compute; false if GPU resources
-    // could not be created (caller falls back to build_sky_view_cpu).
-    bool build_sky_view_gpu(const glm::vec3& sun_dir_world);
-    bool dispatch_sky_view_gpu(const glm::vec3& sun_dir_world);
-    bool submit_deferred_sky_view(const glm::vec3& sun_dir_world);
-    enum class DeferredResult {
-        Pending,
-        Adopted,
-        Failed
-    };
-    DeferredResult adopt_deferred_sky_view();
-    void release_deferred_readback();
     void reduce_sky_view_ambient(const glm::vec3& sun_dir_world);
-    bool ensure_skyview_compute_resources();
-    // build ALL three LUTs (transmittance + multiscatter + sky-view) on the GPU
-    // at startup so the one-shot precompute drops under the 8 ms budget. Returns false on any GPU
-    // resource failure (caller falls back to the full CPU build).
-    bool build_sky_lut_gpu_init(const glm::vec3& sun_dir_world);
 
     // Sampling helpers over the CPU buffers (used during the multi-scatter and
     // sky-view builds so all three LUTs share one transmittance source).
     glm::vec3 sample_transmittance(float altitude_m, float cos_zenith) const;
-
-    void upload_texture(
-        GLuint& tex, int width, int height, const std::vector<glm::vec3>& cpu, const char* label);
-    void update_texture(GLuint tex, int width, int height, const std::vector<glm::vec3>& cpu);
 };
 
 } // namespace Luminumbra::Rendering

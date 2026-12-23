@@ -58,4 +58,21 @@ bool ParseNumber(std::string_view text, Number& output) {
     return true;
 }
 
+// Parses "WxH" (e.g. "1600x900") into width/height. Returns false (leaving the
+// outputs untouched) on any malformed/non-positive value.
+inline bool ParseResolution(std::string_view dimensions, int& out_width, int& out_height) {
+    const auto x_pos = dimensions.find_first_of("xX");
+    if (x_pos == std::string_view::npos) {
+        return false;
+    }
+    int width = 0;
+    int height = 0;
+    if (!ParseNumber(dimensions.substr(0, x_pos), width) ||
+        !ParseNumber(dimensions.substr(x_pos + 1), height) || width <= 0 || height <= 0)
+        return false;
+    out_width = width;
+    out_height = height;
+    return true;
+}
+
 } // namespace Luminumbra::Core

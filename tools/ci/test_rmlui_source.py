@@ -5,7 +5,8 @@ An offline author may supply a pristine archive extraction directly under TMPDIR
 with LUMINUMBRA_RMLUI_TEST_SOURCE. It is temporarily moved, never copied or used
 as a production source override. The caller must give each direct CLI process
 exclusive ownership of this input until it returns; the CTest resource lock only
-coordinates the registered CTest consumers. Otherwise the fixture downloads
+coordinates the registered CTest consumers. CTest can also provide its verified
+build root for a private copy. Standalone runs without either input download
 the exact pin.
 """
 from __future__ import annotations
@@ -35,8 +36,18 @@ import unittest
 from unittest import mock
 import zlib
 
-MODULE_PATH = Path(__file__).with_name("rmlui_source.py")
-LOADER = importlib.util.spec_from_file_location("rmlui_source", MODULE_PATH)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
+from hang_guard import HANG_GUARD_SECONDS
+
+MODULE_PATH = Path(__file__).with_name("dependency_source.py")
+WRAPPER = MODULE_PATH.with_name("rmlui_source.py")
+SOURCE_INPUTS = (
+    "tools/ci/rmlui_source.py", "tools/ci/dependency_source.py",
+    "vendor/rmlui/rmlui-6.1-source.json", "cmake/patches/rmlui-6.1-shadow.patch",
+    "vendor/basisu/basisu-v1_60-source.json", "cmake/patches/basisu-v1_60.patch",
+)
+LOADER = importlib.util.spec_from_file_location("dependency_source", MODULE_PATH)
 assert LOADER and LOADER.loader
 M = importlib.util.module_from_spec(LOADER)
 LOADER.loader.exec_module(M)
@@ -46,7 +57,7 @@ ROOT = MODULE_PATH.resolve().parents[2]
 # depend on host load (#1721). Ordering uses readiness signals (events, pipes,
 # marker files); the limits below cost time only when the code under test is
 # broken. tools/ci/test_wallclock_waits.py refuses short literal waits.
-HANG_GUARD = 60
+HANG_GUARD = HANG_GUARD_SECONDS
 # These two stay distinct from HANG_GUARD so fault-injection tests can tell
 # which wait a mocked join or event belongs to.
 LAUNCH_READY_GUARD = 75
@@ -62,6 +73,44 @@ def fixture_script(text):
     """Dedent a child-process fixture and fill in its self-destruct lifetime."""
     return textwrap.dedent(text).replace("FIXTURE_GUARD", str(CHILD_LIFETIME))
 
+
+
+# A signalled process is runnable until the scheduler lets it die, so a single
+# /proc read can see 'R' or 'S' on a loaded host (#1902). Poll with a bound.
+# Gone from /proc means it was reaped, which is also dead.
+PROCESS_DEAD_STATES = (None, "Z", "X")
+# Built once at import. Tests that mock os.name to "posix" must not construct a
+# Path while patched: on Windows that selects PosixPath, which cannot exist there.
+PROC_ROOT = Path("/proc")
+# How long the fixture descendant outlives the start of the stopped-state check.
+SLOW_EXIT_DELAY = 0.5
+
+
+def read_process_state(pid):
+    """State letter from /proc/<pid>/stat, or None when the process is gone."""
+    try:
+        text = (PROC_ROOT / str(pid) / "stat").read_text(encoding="ascii")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    fields = text.rsplit(") ", 1)
+    if len(fields) != 2 or not fields[1]:
+        raise AssertionError("invalid process status")
+    return fields[1][0]
+
+
+def wait_for_process_death(pid, guard=HANG_GUARD, *, read_state=read_process_state,
+                           sleep=time.sleep, clock=time.monotonic):
+    """Poll until the process is a zombie or gone; return the last observed state.
+
+    Returns as soon as a dead state appears. After `guard` seconds it returns the
+    last live state, so the caller can fail with what it saw.
+    """
+    deadline = clock() + guard
+    while True:
+        state = read_state(pid)
+        if state in PROCESS_DEAD_STATES or clock() >= deadline:
+            return state
+        sleep(0.005)
 
 
 def specification():
@@ -106,11 +155,11 @@ def install_exact_git(source, spec):
 
     if write_tree(directory) != spec.data["tree"]:
         raise AssertionError("tree identity")
-    if object_file(source, "commit", spec.data["commit"].encode()) != M.REVISION:
+    if object_file(source, "commit", spec.data["commit"].encode()) != spec.pin.revision:
         raise AssertionError("commit identity")
-    (source / ".git/HEAD").write_bytes((M.REVISION + "\n").encode())
-    (source / ".git/shallow").write_bytes((M.REVISION + "\n").encode())
-    M.git(source, "read-tree", M.REVISION)
+    (source / ".git/HEAD").write_bytes((spec.pin.revision + "\n").encode())
+    (source / ".git/shallow").write_bytes((spec.pin.revision + "\n").encode())
+    M.git(source, "read-tree", spec.pin.revision)
     M.verify_git(source, spec)
 
 
@@ -303,6 +352,18 @@ def remove_source_fixture(directory, expected_directory, sources):
     shutil.rmtree(directory, onerror=retry)
 
 
+def remove_teardown_fixture(directory, expected_directory, sources, *, retries=8, delay=0.1):
+    """Retry transient Windows sharing violations (WinError 32) during fixture teardown."""
+    for attempt in range(retries + 1):
+        try:
+            remove_source_fixture(directory, expected_directory, sources)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32 or attempt == retries:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
 class BorrowedSource:
     """Return only the enrolled tree; failed recovery forbids ancestor cleanup."""
 
@@ -424,10 +485,17 @@ class SourceFiles(unittest.TestCase):
                 os.rename(cls.input, cls.workspace.stage)
                 cls.borrowed.prepare_git(cls.workspace.stage)
             else:
-                cls.workspace.download()
-                M.git(cls.workspace.source, "apply", "--reverse", "--unidiff-zero", "-p1", "--", str(cls.spec.patch))
-                cls.workspace.receipt.unlink()
-                os.rename(cls.workspace.source, cls.workspace.stage)
+                if build_root := os.environ.get("LUMINUMBRA_RMLUI_TEST_BUILD_ROOT"):
+                    # Never patch or move the build input. A bad receipt or pin is
+                    # a hard failure, even when the upstream network is available.
+                    configured = M.Workspace(Path(build_root).absolute(), cls.spec)
+                    configured.verify()
+                    shutil.copytree(configured.source, cls.workspace.stage)
+                else:
+                    cls.workspace.download()
+                    cls.workspace.receipt.unlink()
+                    os.rename(cls.workspace.source, cls.workspace.stage)
+                M.git(cls.workspace.stage, "apply", "--reverse", "--unidiff-zero", "-p1", "--", str(cls.spec.patch))
             M.verify_git(cls.workspace.stage, cls.spec)
             cls.spec.verify_files(cls.workspace.stage, False)
         except BaseException:
@@ -447,8 +515,8 @@ class SourceFiles(unittest.TestCase):
             current = cls.workspace.stage if cls.workspace.stage.exists() else cls.workspace.source
             M.verify_git(current, cls.spec)
             cls.spec.verify_files(current, False)
-        remove_source_fixture(cls.directory, cls.directory_identity,
-                              (cls.workspace.stage, cls.workspace.source))
+        remove_teardown_fixture(cls.directory, cls.directory_identity,
+                                (cls.workspace.stage, cls.workspace.source))
 
     def test_full_pin_publication_and_readonly_repeat(self):
         w = self.workspace
@@ -553,7 +621,7 @@ class SourceFiles(unittest.TestCase):
                 raise KeyboardInterrupt(boundary)
             real_write(path, data)
         def unlink(path, *args, **kwargs):
-            if boundary == "admission" and path == w.admission:
+            if boundary == "admission" and same_path(path, w.admission):
                 raise KeyboardInterrupt(boundary)
             return real_unlink(path, *args, **kwargs)
         try:
@@ -1067,8 +1135,22 @@ class DeliveryRefusals(unittest.TestCase):
             spec = mock.Mock(data={"tree": tree}, files={
                 name: {"mode": "100644", "blob": blob} for name in ("root.txt", "nested/file.txt")})
             M.git(source, "read-tree", commit)
-            with mock.patch.object(M, "REVISION", commit), mock.patch.object(M, "FILE_COUNT", 2):
-                yield source, spec, nested
+            spec.pin = M.RMLUI._replace(revision=commit, file_count=2)
+            yield source, spec, nested
+
+    def test_local_pack_supplies_a_fresh_checkout_without_fetch(self):
+        with self.small_git_source() as (source, spec, _), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            M.git(source, "pack-objects", "--all", str(root / "fixture"))
+            pack, = root.glob("*.pack")
+            spec.delivery = {}
+            workspace = M.Workspace(root / "build", spec)
+            workspace.initialize()
+            with mock.patch.object(workspace, "publish") as publish, mock.patch.object(M, "git", wraps=M.git) as git:
+                workspace.download(pack)
+            publish.assert_called_once()
+            self.assertNotIn("fetch", [call.args[1] for call in git.call_args_list])
+            M.verify_git(workspace.stage, spec)
 
     def test_verification_combines_revision_and_index_queries(self):
         with self.small_git_source() as (source, spec, nested):
@@ -1077,7 +1159,7 @@ class DeliveryRefusals(unittest.TestCase):
             self.assertEqual(git.call_count, 3)
             self.assertEqual([call.args[1:] for call in git.call_args_list], [
                 ("rev-parse", "HEAD", "HEAD:"), ("ls-files", "--stage", "-v", "-z"),
-                ("ls-tree", "-rz", M.REVISION)])
+                ("ls-tree", "-rz", spec.pin.revision)])
             original = (source / ".git/index").read_bytes()
             for flag in ("--assume-unchanged", "--skip-worktree", "--chmod=+x"):
                 try:
@@ -1089,9 +1171,9 @@ class DeliveryRefusals(unittest.TestCase):
 
     def test_combined_revision_query_refuses_partial_or_extra_results(self):
         with self.small_git_source() as (source, spec, nested):
-            for result in (b"", M.REVISION.encode() + b"\n", b"partial\n" + spec.data["tree"].encode(),
-                           M.REVISION.encode() + b"\nwrong-tree\n",
-                           (M.REVISION + "\n" + spec.data["tree"] + "\nextra\n").encode()):
+            for result in (b"", spec.pin.revision.encode() + b"\n", b"partial\n" + spec.data["tree"].encode(),
+                           spec.pin.revision.encode() + b"\nwrong-tree\n",
+                           (spec.pin.revision + "\n" + spec.data["tree"] + "\nextra\n").encode()):
                 with self.subTest(result=result), mock.patch.object(M, "git", return_value=result):
                     with self.assertRaises(M.Refusal):
                         M.verify_git(source, spec)
@@ -1106,14 +1188,14 @@ class DeliveryRefusals(unittest.TestCase):
         with mock.patch.object(Path, "open", autospec=True, side_effect=crlf_text_open):
             with self.small_git_source() as (source, spec, nested):
                 self.assertIn(b"\r\n", (source / ".git/config").read_bytes())
-                self.assertEqual((source / ".git/HEAD").read_bytes(), (M.REVISION + "\n").encode("ascii"))
+                self.assertEqual((source / ".git/HEAD").read_bytes(), (spec.pin.revision + "\n").encode("ascii"))
                 for name in ("root.txt", "nested/file.txt"):
                     self.assertEqual((source / name).read_bytes(), b"fixture\n")
                 M.verify_git(source, spec)
 
     def test_root_tree_verification_refuses_noncanonical_head_bytes(self):
         with self.small_git_source() as (source, spec, nested):
-            for content in (b"", M.REVISION.encode("ascii"), (M.REVISION + "\r\n").encode("ascii")):
+            for content in (b"", spec.pin.revision.encode("ascii"), (spec.pin.revision + "\r\n").encode("ascii")):
                 with self.subTest(content=content):
                     (source / ".git/HEAD").write_bytes(content)
                     with self.assertRaisesRegex(M.Refusal, "HEAD is not the detached pin"):
@@ -1134,12 +1216,12 @@ class DeliveryRefusals(unittest.TestCase):
     def test_root_tree_equivalence_oracle_survives_singleton_brace_expansion(self):
         original = M.run_command
         queries = []
-        def native_parent_glob(directory, argv, environment, input_bytes=None, *, cancellation=None):
+        def native_parent_glob(directory, argv, environment, input_bytes=None, **kwargs):
             converted = [re.sub(r"\{([^,{}]*)\}", r"\1", arg)
                          if '"' not in subprocess.list2cmdline([arg]) else arg for arg in argv]
             if "--format=%T" in argv:
                 queries.append(directory)
-            return original(directory, converted, environment, input_bytes, cancellation=cancellation)
+            return original(directory, converted, environment, input_bytes, **kwargs)
         with mock.patch.object(M, "run_command", side_effect=native_parent_glob):
             self.test_root_tree_query_is_equivalent_for_root_and_nested_working_directories()
         self.assertEqual(len(queries), 2)
@@ -1149,13 +1231,13 @@ class DeliveryRefusals(unittest.TestCase):
         with self.small_git_source() as (source, spec, nested):
             original = M.run_command
             queries = []
-            def native_parent_glob(directory, argv, environment, input_bytes=None, *, cancellation=None):
+            def native_parent_glob(directory, argv, environment, input_bytes=None, **kwargs):
                 # Model only unquoted singleton braces at the native/MSYS boundary.
                 # The executable remains real Git; this does not qualify Windows.
                 converted = [re.sub(r"\{([^,{}]*)\}", r"\1", arg)
                              if '"' not in subprocess.list2cmdline([arg]) else arg for arg in argv]
                 queries.append((argv[-1], converted[-1]))
-                return original(directory, converted, environment, input_bytes, cancellation=cancellation)
+                return original(directory, converted, environment, input_bytes, **kwargs)
             self.assertEqual(subprocess.list2cmdline(["HEAD^{tree}"]), "HEAD^{tree}")
             with mock.patch.object(M, "run_command", side_effect=native_parent_glob):
                 with self.assertRaises(M.Refusal):
@@ -1170,7 +1252,7 @@ class DeliveryRefusals(unittest.TestCase):
             with self.assertRaisesRegex(M.Refusal, "wrong Git tree"):
                 M.verify_git(source, spec)
             head = (source / ".git/HEAD").read_bytes()
-            with mock.patch.object(M, "REVISION", "0" * 40):
+            with mock.patch.object(spec, "pin", spec.pin._replace(revision="0" * 40)):
                 with self.assertRaisesRegex(M.Refusal, "HEAD is not the detached pin"):
                     M.verify_git(source, spec)
             self.assertEqual((source / ".git/HEAD").read_bytes(), head)
@@ -1203,7 +1285,7 @@ class DeliveryRefusals(unittest.TestCase):
         original = self.w.owner_path.read_bytes()
         for field in self.spec.delivery:
             value = json.loads(original)
-            value["delivery"][field] = "mismatch"
+            value["delivery"]["rmlui"][field] = "mismatch"
             data = M.encoded(value)
             self.w.owner_path.write_bytes(data)
             with self.assertRaises(M.Refusal):
@@ -1249,7 +1331,7 @@ class DeliveryRefusals(unittest.TestCase):
         release = threading.Event()
         failures = []
 
-        def fake_git(*args):
+        def fake_git(*args, **kwargs):
             entered.set()
             if not release.wait(HANG_GUARD):
                 raise AssertionError("fixture barrier did not release")
@@ -1299,7 +1381,7 @@ class DeliveryRefusals(unittest.TestCase):
                         StatFields(native, st_file_attributes=M.REPARSE)):
             with self.subTest(outcome=outcome):
                 def inspect(candidate, *args, **kwargs):
-                    if Path(candidate) == path:
+                    if same_path(candidate, path):
                         if isinstance(outcome, BaseException):
                             raise outcome
                         return outcome
@@ -1558,7 +1640,7 @@ class DeliveryRefusals(unittest.TestCase):
                     final_scans += 1
                 def inspect(path, *args, **stat_kwargs):
                     info = lstat(path, *args, **stat_kwargs)
-                    if Path(path) == target and (live or not transient):
+                    if same_path(path, target) and (live or not transient):
                         return StatFields(info, st_nlink=0)
                     return info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
@@ -1589,7 +1671,7 @@ class DeliveryRefusals(unittest.TestCase):
                     final_scans += 1
                 def inspect(path, *args, **stat_kwargs):
                     info = lstat(path, *args, **stat_kwargs)
-                    if Path(path) == target and (live or not transient):
+                    if same_path(path, target) and (live or not transient):
                         return StatFields(info, st_nlink=0)
                     return info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
@@ -1670,7 +1752,7 @@ class DeliveryRefusals(unittest.TestCase):
                 real_lstat = os.lstat
                 def lstat(candidate):
                     info = real_lstat(candidate)
-                    if Path(candidate) == path:
+                    if same_path(candidate, path):
                         if reparse:
                             # Supply Windows metadata even on POSIX: changing the
                             # link count must not erase a native reparse refusal.
@@ -1785,7 +1867,7 @@ class DeliveryRefusals(unittest.TestCase):
                 lstat = os.lstat
                 def inspect(candidate, *args, **kwargs):
                     info = lstat(candidate, *args, **kwargs)
-                    if Path(candidate) == admin and reparse:
+                    if same_path(candidate, admin) and reparse:
                         return StatFields(info, st_file_attributes=M.REPARSE,
                                           st_reparse_tag=0xA000000C)
                     return info
@@ -1805,7 +1887,7 @@ class DeliveryRefusals(unittest.TestCase):
             (root / "kept.txt").write_bytes(b"source")
             lstat = os.lstat
             def inspect(candidate, *args, **kwargs):
-                if Path(candidate) == vanished:
+                if same_path(candidate, vanished):
                     raise FileNotFoundError("controlled missing entry")
                 return lstat(candidate, *args, **kwargs)
             with mock.patch.object(M.os, "lstat", side_effect=inspect):
@@ -1864,7 +1946,7 @@ class DeliveryRefusals(unittest.TestCase):
                 lstat = os.lstat
                 def inspect(candidate, *args, **kwargs):
                     info = lstat(candidate, *args, **kwargs)
-                    return StatFields(info, st_mode=mode, st_nlink=links) if Path(candidate) == target else info
+                    return StatFields(info, st_mode=mode, st_nlink=links) if same_path(candidate, target) else info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
                     for live in (False, True):
                         if live and mode == stat.S_IFLNK and name.startswith(".git/"):
@@ -1886,7 +1968,7 @@ class DeliveryRefusals(unittest.TestCase):
         for links in (0, 2):
             def inspect(candidate, *args, **kwargs):
                 info = lstat(candidate, *args, **kwargs)
-                return StatFields(info, st_nlink=links) if Path(candidate) == target else info
+                return StatFields(info, st_nlink=links) if same_path(candidate, target) else info
             with self.subTest(links=links), mock.patch.object(M.os, "lstat", side_effect=inspect):
                 with mock.patch.object(M, "STORAGE_BYTES", 6):
                     self.assertEqual(set(M.inventory(root, live_git=True)), {".git/objects/tmp_obj_1"})
@@ -1894,7 +1976,7 @@ class DeliveryRefusals(unittest.TestCase):
                     with self.assertRaisesRegex(M.Refusal, "source storage bound exceeded"):
                         M.inventory(root, live_git=True)
         def vanished(candidate, *args, **kwargs):
-            if Path(candidate) == target:
+            if same_path(candidate, target):
                 raise FileNotFoundError("controlled missing entry")
             return lstat(candidate, *args, **kwargs)
         with mock.patch.object(M.os, "lstat", side_effect=vanished):
@@ -1910,7 +1992,7 @@ class DeliveryRefusals(unittest.TestCase):
         self.w.population.parent.mkdir()
         self.w.population.mkdir()
         self.w.preflight(False)
-        for name in ("CMakeLists.txt", "rmlui-population-only-" + M.SOURCE_ID + "/CMakeLists.txt"):
+        for name in ("CMakeLists.txt", "rmlui-population-only-" + M.RMLUI.source_id + "/CMakeLists.txt"):
             with self.subTest(path=name):
                 file = self.w.population / name
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -1954,18 +2036,18 @@ class DeliveryRefusals(unittest.TestCase):
 
     def test_manifest_metadata_path_matches_helper_cmake_and_lf_checkout(self):
         manifest = "vendor/rmlui/rmlui-6.1-source.json"
-        result = subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
+        result = subprocess.run([sys.executable, "-I", "-B", str(WRAPPER),
                                  "init", "--root", str(self.w.root)],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.w.owner_path.read_bytes())["delivery"], self.spec.delivery)
+        self.assertEqual(json.loads(self.w.owner_path.read_bytes())["delivery"], self.w.deliveries)
         self.assertEqual(self.spec.manifest_bytes, (ROOT / manifest).read_bytes())
         self.assertFalse((ROOT / "cmake/patches/rmlui-6.1-source.json").exists())
-        self.assertIn('repository / "' + manifest + '"', MODULE_PATH.read_text(encoding="utf-8", errors="strict"))
+        self.assertEqual(M.RMLUI.manifest, manifest)
         self.assertIn('set(_rmlui_manifest "${CMAKE_SOURCE_DIR}/' + manifest + '")',
                       (ROOT / "cmake/rmlui_source.cmake").read_text(encoding="utf-8", errors="strict"))
         result = subprocess.run(["git", "check-attr", "text", "eol", "--", manifest],
-                                cwd=ROOT, capture_output=True, text=True, check=True,
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
                                 env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
         self.assertEqual(result.stdout.splitlines(),
                          [manifest + ": text: set", manifest + ": eol: lf"])
@@ -1993,7 +2075,7 @@ class DeliveryRefusals(unittest.TestCase):
                            f"if [[ $1 == python ]]; then return {initialization_exit}; fi; }}\n"
                            + fragment + "\nprintf '%s' \"$rc\"\n")
                 result = subprocess.run([bash_executable(), "-c", harness], cwd=root,
-                                        capture_output=True, text=True, check=True)
+                                        capture_output=True, text=True, encoding="utf-8", check=True)
                 calls = (root / "calls").read_text(encoding="utf-8", errors="strict").splitlines()
                 self.assertEqual(calls, (["python", "cmake"] if initialization_exit == 0 else ["python"])
                                  if current else ["cmake"])
@@ -2061,8 +2143,7 @@ class PairedWorkflowInitialization(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve(strict=True)
         for checkout in ("base", "head"):
-            for name in ("tools/ci/rmlui_source.py", "vendor/rmlui/rmlui-6.1-source.json",
-                         "cmake/patches/rmlui-6.1-shadow.patch"):
+            for name in SOURCE_INPUTS:
                 destination = self.root / checkout / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes((ROOT / name).read_bytes())
@@ -2101,7 +2182,7 @@ class PairedWorkflowInitialization(unittest.TestCase):
         harness = ('python3() { "$FIXTURE_PYTHON" "$@"; }\n'
                    'cmake() { python3 -I -B boundary.py "$@"; }\n' + self.fragment)
         return subprocess.run([bash_executable(), "-e", "-o", "pipefail", "-c", harness],
-                              cwd=self.root, capture_output=True, text=True, check=False,
+                              cwd=self.root, capture_output=True, text=True, encoding="utf-8", check=False,
                               env=dict(os.environ, FIXTURE_PYTHON=Path(sys.executable).as_posix(),
                                        GITHUB_WORKSPACE=self.root.as_posix()))
 
@@ -2112,19 +2193,21 @@ class PairedWorkflowInitialization(unittest.TestCase):
     def assert_owner(self, checkout):
         root = self.root / "build" / checkout
         owner = json.loads((root / ".rmlui-owner.json").read_bytes())
-        expected = dict(specification().delivery)
-        expected["helper_sha256"] = M.digest((self.root / checkout / "tools/ci/rmlui_source.py").read_bytes())
+        expected = {key: M.Specification.load(pin).delivery for key, pin in M.PINS.items()}
+        wrapper = self.root / checkout / "tools/ci/rmlui_source.py"
+        for delivery in expected.values():
+            delivery["wrapper_sha256"] = M.digest(wrapper.read_bytes())
         self.assertEqual(owner["delivery"], expected)
         self.assertEqual(owner["root"], str(M.canonical(root)))
         self.assertEqual(set(p.name for p in root.iterdir()), {".rmlui-owner.json"})
-        return owner["delivery"]
+        return owner["delivery"]["rmlui"]
 
     def test_distinct_revisions_initialize_with_their_own_helpers(self):
         result = self.run_workflow()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         base = self.assert_owner("base")
         head = self.assert_owner("head")
-        self.assertNotEqual(base["helper_sha256"], head["helper_sha256"])
+        self.assertNotEqual(base["wrapper_sha256"], head["wrapper_sha256"])
         self.assertEqual([args[:4] for args in self.calls()],
                          [["-S", "base", "-B", "build/base"], ["-S", "head", "-B", "build/head"]])
 
@@ -2274,8 +2357,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="rmlui-interpreter-")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name).resolve(strict=True)
-        for name in ("cmake/rmlui_source.cmake", "tools/ci/rmlui_source.py",
-                     "vendor/rmlui/rmlui-6.1-source.json", "cmake/patches/rmlui-6.1-shadow.patch"):
+        for name in ("cmake/rmlui_source.cmake", *SOURCE_INPUTS):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes((ROOT / name).read_bytes())
@@ -2288,7 +2370,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
 
     def initialize(self, build):
         result = subprocess.run([sys.executable, "-I", "-B", str(self.root / "tools/ci/rmlui_source.py"),
-                                 "init", "--root", str(build)], capture_output=True, text=True, check=False)
+                                 "init", "--root", str(build)], capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return (build / ".rmlui-owner.json").read_bytes()
 
@@ -2296,7 +2378,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         args = ["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja"]
         if executable is not None:
             args.append("-DPython3_EXECUTABLE=" + executable)
-        return subprocess.run(args, capture_output=True, text=True, check=False)
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", check=False)
 
     def test_ucrt_workflow_binds_bootstrap_interpreter_at_real_cmake_boundary(self):
         workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
@@ -2323,7 +2405,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         script = ('python3() { "$FIXTURE_PYTHON" "$@"; }\n'
                   'cygpath() { printf \'%s\\n\' "$2"; }\n' + initializer + "\n" + configure)
         result = subprocess.run([bash_executable(), "-e", "-o", "pipefail", "-c", script],
-                                cwd=self.root, capture_output=True, text=True, check=False,
+                                cwd=self.root, capture_output=True, text=True, encoding="utf-8", check=False,
                                 env=dict(os.environ, FIXTURE_PYTHON=Path(sys.executable).as_posix(),
                                          CI_PYTHON_EXECUTABLE=Path(sys.executable).as_posix()))
         output = result.stdout + result.stderr
@@ -2382,15 +2464,15 @@ class BootstrapInterpreterBinding(unittest.TestCase):
 
     def test_mixed_writer_fixture_refuses_at_bootstrap_preflight_without_mutation(self):
         build = self.root / "build"
-        helper = str(self.root / "tools/ci/rmlui_source.py")
+        helper = str(self.root / "tools/ci/dependency_source.py")
         initialized = subprocess.run([sys.executable, "-I", "-B", "-c", self.mixed_writer_program(),
-                                      helper, str(build)], capture_output=True, text=True, check=False)
+                                      helper, str(build)], capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(initialized.returncode, 0, initialized.stdout + initialized.stderr)
         owner = (build / ".rmlui-owner.json").read_bytes()
         self.assertNotEqual(json.loads(owner)["root"], str(build))
         self.assertTrue(os.path.samefile(json.loads(owner)["root"], build))
         refused = subprocess.run([sys.executable, "-I", "-B", helper, "preflight", "--root", str(build)],
-                                 capture_output=True, text=True, check=False)
+                                 capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("workspace ownership root mismatch", refused.stdout + refused.stderr)
         self.assertEqual((build / ".rmlui-owner.json").read_bytes(), owner)
@@ -2403,8 +2485,8 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         # The unmodified reader still runs through LANGUAGES NONE.
         writer = self.mixed_writer_program()
         initialized = subprocess.run([sys.executable, "-I", "-B", "-c", writer,
-                                      str(self.root / "tools/ci/rmlui_source.py"), str(build)],
-                                     capture_output=True, text=True, check=False)
+                                      str(self.root / "tools/ci/dependency_source.py"), str(build)],
+                                     capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(initialized.returncode, 0, initialized.stdout + initialized.stderr)
         owner = (build / ".rmlui-owner.json").read_bytes()
         self.assertNotEqual(json.loads(owner)["root"], str(build))
@@ -2511,7 +2593,8 @@ class HostedConfigurationContracts(unittest.TestCase):
                     expected = {key.upper(): value for key, value in base.items()}
                     expected.update(forced)
                     expected.update(proxy_environment)
-                    command.assert_called_once_with(source, expected_argv, expected, payload, cancellation=None)
+                    command.assert_called_once_with(source, expected_argv, expected, payload,
+                                                    cancellation=None, pin=M.RMLUI)
 
     def test_dependency_configuration_keeps_the_original_shared_option_order(self):
         vendor = (ROOT / "vendor/CMakeLists.txt").read_text(encoding="utf-8", errors="strict")
@@ -2880,13 +2963,13 @@ class OwnedCommandLifetime(unittest.TestCase):
 
     def assert_child_stopped(self):
         pid = int((self.root / "child.pid").read_text(encoding="ascii"))
-        before = (self.root / "work").stat().st_size
-        time.sleep(0.12)
-        self.assertEqual(before, (self.root / "work").stat().st_size, "descendant continued work")
+        # The descendant has been signalled, but dying takes scheduler time. Wait
+        # for the death (bounded) before asserting that no work continues.
         if os.name == "posix":
-            status = Path("/proc") / str(pid) / "stat"
-            if status.exists():
-                self.assertEqual(status.read_text(encoding="ascii").split(") ", 1)[1][0], "Z")
+            if (PROC_ROOT / str(pid) / "stat").exists():
+                state = wait_for_process_death(pid, sleep=time.sleep, clock=time.monotonic)
+                self.assertIn(state, PROCESS_DEAD_STATES,
+                              f"descendant did not stop; descendant still in state {state!r} after {HANG_GUARD} s")
         else:
             import ctypes
             from ctypes import wintypes
@@ -2899,11 +2982,56 @@ class OwnedCommandLifetime(unittest.TestCase):
             handle = api.OpenProcess(0x00100000, False, pid)
             if handle:
                 try:
-                    self.assertEqual(api.WaitForSingleObject(handle, 0), 0)
+                    self.assertEqual(api.WaitForSingleObject(handle, HANG_GUARD * 1000), 0)
                 finally:
                     api.CloseHandle(handle)
             else:
                 self.assertEqual(ctypes.get_last_error(), 87)
+        before = (self.root / "work").stat().st_size
+        time.sleep(0.12)
+        self.assertEqual(before, (self.root / "work").stat().st_size, "descendant continued work")
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/stat").exists(), "needs /proc process states")
+    def test_descendant_that_exits_after_the_check_starts_is_accepted_as_a_zombie(self):
+        # A signalled descendant can still be runnable when the check starts on a
+        # loaded host (#1902). Reproduce that without load: the descendant keeps
+        # running for a fixed delay, then exits and stays unreaped.
+        (self.root / "work").write_bytes(b"x")
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c",
+                                  "import sys, time; time.sleep(float(sys.argv[1]))", str(SLOW_EXIT_DELAY)])
+        self.addCleanup(child.wait)
+        (self.root / "child.pid").write_text(str(child.pid), encoding="ascii")
+        self.assert_child_stopped()
+        self.assertEqual(read_process_state(child.pid), "Z")
+
+    def test_process_death_poll_returns_a_dead_state_as_soon_as_it_appears(self):
+        states = iter(["R", "R", "S", "Z", "R"])
+        sleeps = []
+        result = wait_for_process_death(1, 5, read_state=lambda pid: next(states),
+                                        sleep=sleeps.append, clock=lambda: 0)
+        self.assertEqual(result, "Z")
+        self.assertEqual(len(sleeps), 3)
+        for dead in PROCESS_DEAD_STATES:
+            self.assertEqual(wait_for_process_death(1, 5, read_state=lambda pid: dead,
+                                                    sleep=sleeps.append, clock=lambda: 0), dead)
+
+    def test_process_death_poll_reports_the_last_live_state_after_its_deadline(self):
+        now = [0.0]
+        def sleep(seconds):
+            now[0] += 1
+        states = iter(["R", "S", "S", "R", "R", "R", "R", "R"])
+        result = wait_for_process_death(1, 3, read_state=lambda pid: next(states), sleep=sleep,
+                                        clock=lambda: now[0])
+        self.assertEqual(result, "R")
+        self.assertEqual(now[0], 3)
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/stat").exists(), "needs /proc process states")
+    def test_child_stopped_check_fails_with_the_last_state_of_a_live_descendant(self):
+        (self.root / "work").write_bytes(b"x")
+        (self.root / "child.pid").write_text(str(os.getpid()), encoding="ascii")
+        with mock.patch.object(sys.modules[__name__], "wait_for_process_death", return_value="S"), \
+                self.assertRaisesRegex(AssertionError, "descendant still in state 'S'"):
+            self.assert_child_stopped()
 
 
     def pipe_exit_after_empty_read(self, final_output, returncode=0):
@@ -3515,7 +3643,7 @@ class CommandCancellationContract(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", "-c", script, ignored, str(Path(__file__).resolve()),
                      *["CommandCancellationContract." + case for case in cases]],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("Ran 5 tests", result.stderr)
 
@@ -3755,7 +3883,7 @@ class CommandCancellationContract(unittest.TestCase):
                         print('retired-and-restored', flush=True)
                         '''), encoding="utf-8")
                     process = subprocess.Popen([sys.executable, "-I", "-B", str(script),
-                                                str(MODULE_PATH.resolve()), str(root), mode, str(signum)],
+                                                str(MODULE_PATH.resolve()), str(root), mode, str(int(signum))],
                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     reader = None
                     try:
@@ -4503,7 +4631,7 @@ class OwnershipFieldDiagnostics(unittest.TestCase):
                     self.assertEqual(w.owner_path.read_bytes(), raw)
             for field in w.spec.delivery:
                 value = json.loads(original)
-                value["delivery"][field] = "secret"
+                value["delivery"]["rmlui"][field] = "secret"
                 raw = M.encoded(value)
                 w.owner_path.write_bytes(raw)
                 with self.assertRaisesRegex(M.Refusal, "delivery " + field) as result:
@@ -4664,11 +4792,11 @@ class ConfigureCallerBoundaries(unittest.TestCase):
                     # helper runs. No CMake or native gate commands execute.
                     def boundary():
                         if not os.path.lexists(root):
-                            init = subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
+                            init = subprocess.run([sys.executable, "-I", "-B", str(WRAPPER),
                                                    "init", "--root", str(root)], capture_output=True, check=False)
                             if init.returncode:
                                 return init
-                        return subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
+                        return subprocess.run([sys.executable, "-I", "-B", str(WRAPPER),
                                                "preflight", "--root", str(root)], capture_output=True, check=False)
                     result = boundary()
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -4811,7 +4939,7 @@ class FixtureCleanupCustody(unittest.TestCase):
                     with self.subTest(script=script):
                         result = subprocess.run(
                             [sys.executable, "-I", "-B", str(MODULE_PATH.with_name(script)), case],
-                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
+                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD)
                         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                         self.assertIn("UNAVAILABLE: RmlUiFixture:", result.stderr)
                         self.assertNotIn("ERROR: setUpClass", result.stderr)
@@ -4834,6 +4962,7 @@ class FixtureCleanupCustody(unittest.TestCase):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
                 environment = dict(os.environ)
                 environment.pop("LUMINUMBRA_RMLUI_TEST_SOURCE", None)
+                environment.pop("LUMINUMBRA_RMLUI_TEST_BUILD_ROOT", None)
                 with mock.patch.dict(os.environ, environment, clear=True), \
                         mock.patch.object(tempfile, "tempdir", directory), \
                         mock.patch.object(M.Workspace, "download", side_effect=error):
@@ -4935,7 +5064,7 @@ class FixtureCleanupCustody(unittest.TestCase):
                     real_stat = os.lstat
                     def lstat(candidate, *args, **kwargs):
                         info = real_stat(candidate, *args, **kwargs)
-                        return StatFields(info, st_file_attributes=attributes) if Path(candidate) == path else info
+                        return StatFields(info, st_file_attributes=attributes) if same_path(candidate, path) else info
                     error = PermissionError("controlled Windows removal refusal")
                     error.winerror = winerror
                     def rmtree(candidate, onerror=None):
@@ -4979,6 +5108,40 @@ class FixtureCleanupCustody(unittest.TestCase):
         else:
             self.test_readonly_object_retry_requires_exact_custody_attributes_and_unlink()
 
+    def test_teardown_fixture_retries_only_transient_winerror_32(self):
+        busy = PermissionError("transient sharing violation")
+        busy.winerror = 32
+        denied = PermissionError("access denied")
+        denied.winerror = 5
+        calls = []
+        sleeps = []
+
+        def recover(*args):
+            calls.append(args)
+            if len(calls) < 3:
+                raise busy
+
+        with mock.patch(__name__ + ".remove_source_fixture", side_effect=recover), \
+                mock.patch.object(time, "sleep", side_effect=sleeps.append):
+            remove_teardown_fixture(Path("root"), (1, 2), (), retries=4, delay=0.05)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [0.05, 0.1])
+
+        calls.clear()
+        sleeps.clear()
+        with mock.patch(__name__ + ".remove_source_fixture", side_effect=denied), \
+                mock.patch.object(time, "sleep", side_effect=sleeps.append):
+            with self.assertRaises(PermissionError):
+                remove_teardown_fixture(Path("root"), (1, 2), (), retries=4, delay=0.05)
+        self.assertEqual(sleeps, [])
+
+        sleeps.clear()
+        with mock.patch(__name__ + ".remove_source_fixture", side_effect=busy), \
+                mock.patch.object(time, "sleep", side_effect=sleeps.append):
+            with self.assertRaises(PermissionError):
+                remove_teardown_fixture(Path("root"), (1, 2), (), retries=2, delay=0.05)
+        self.assertEqual(sleeps, [0.05, 0.1])
+
 
 
 COMMAND_PARTITIONS = 12
@@ -5000,6 +5163,97 @@ def command_partition(suite, partition):
 
 
 class FixtureWorkContracts(unittest.TestCase):
+    def test_proc_paths_are_not_constructed_inside_functions(self):
+        # The child-exit tests patch os.name to "posix" to drive the /proc branch.
+        # A Path built at call time then becomes a PosixPath, which Windows refuses
+        # (UnsupportedOperation), so the branch could only run on POSIX hosts.
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        late = []
+
+        def is_proc_path(node):
+            return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in ("Path", "PurePath") and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("/proc"))
+
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                body = function.body if isinstance(function.body, list) else [function.body]
+                late += [node.lineno for statement in body for node in ast.walk(statement)
+                         if is_proc_path(node)]
+        self.assertEqual(sorted(set(late)), [], "build /proc paths from a module-level Path")
+
+    def test_child_exit_observation_handles_missing_invalid_and_expired_status(self):
+        self.root = Path("fixture")
+        cases = ((FileNotFoundError(), None, ""),
+                 (PermissionError("denied"), PermissionError, "denied"),
+                 ("", AssertionError, "invalid process status"),
+                 ("123 (child) ", AssertionError, "invalid process status"),
+                 ("123 (child) R", AssertionError, "descendant did not stop"),
+                 ("123 (nested ) child) Z", None, ""))
+        for record, error, message in cases:
+            with self.subTest(record=record), \
+                    mock.patch.object(os, "name", "posix"), \
+                    mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=1)), \
+                    mock.patch.object(Path, "exists", return_value=True), \
+                    mock.patch.object(Path, "read_text", side_effect=["123", record]), \
+                    mock.patch.object(time, "monotonic", side_effect=[0, HANG_GUARD]), \
+                    mock.patch.object(time, "sleep"), \
+                    (self.assertRaisesRegex(error, message) if error else contextlib.nullcontext()):
+                OwnedCommandLifetime.assert_child_stopped(self)
+
+    def test_windows_child_exit_observation_uses_a_bounded_wait(self):
+        import ctypes
+        self.root = Path("fixture")
+        for handle, status, last_error, fails in ((1, 0, 0, False), (1, 258, 0, True),
+                                                  (0, 0, 87, False), (0, 0, 5, True)):
+            api = mock.Mock()
+            api.OpenProcess.return_value = handle
+            api.WaitForSingleObject.return_value = status
+            with self.subTest(handle=handle, status=status, last_error=last_error), \
+                    mock.patch.object(os, "name", "nt"), \
+                    mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=1)), \
+                    mock.patch.object(Path, "read_text", return_value="123"), \
+                    mock.patch.object(time, "sleep"), \
+                    mock.patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                    mock.patch.object(ctypes, "get_last_error", return_value=last_error, create=True), \
+                    (self.assertRaises(AssertionError) if fails else contextlib.nullcontext()):
+                OwnedCommandLifetime.assert_child_stopped(self)
+            if handle:
+                api.WaitForSingleObject.assert_called_once_with(1, HANG_GUARD * 1000)
+                api.CloseHandle.assert_called_once_with(1)
+            else:
+                api.WaitForSingleObject.assert_not_called()
+                api.CloseHandle.assert_not_called()
+
+    def test_child_exit_observation_waits_through_running_state(self):
+        owner = self
+        owner.root = Path("fixture")
+        # A stopped writer may still be runnable before the kernel publishes Z.
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=1)), \
+                mock.patch.object(Path, "exists", return_value=True), \
+                mock.patch.object(Path, "read_text", side_effect=["123", "123 (child) R", "123 (child) Z"]) as read, \
+                mock.patch.object(time, "sleep"):
+            OwnedCommandLifetime.assert_child_stopped(owner)
+        self.assertEqual(read.call_count, 3)
+
+    def test_configured_fixture_refuses_missing_receipt_without_download(self):
+        class Fixture(SourceFiles):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True) / "configured"
+            M.Workspace(root, specification()).initialize()
+            with mock.patch.dict(os.environ, LUMINUMBRA_RMLUI_TEST_SOURCE="",
+                                 LUMINUMBRA_RMLUI_TEST_BUILD_ROOT=str(root)), \
+                    mock.patch.object(M.Workspace, "download", side_effect=AssertionError("download")):
+                with self.assertRaises(FileNotFoundError) as missing:
+                    Fixture.setUpClass()
+                self.assertEqual(Path(missing.exception.filename), root / ".rmlui-ready.json")
+                self.assertFalse(Fixture.directory.exists())
+
     def test_single_class_runner_has_no_outer_acquisition(self):
         for failure in (None, KeyboardInterrupt(), RuntimeError("runner failed")):
             suite = unittest.TestSuite([SourceFiles("test_full_pin_publication_and_readonly_repeat")])
@@ -5108,6 +5362,51 @@ class SourceFixtureRunner(unittest.TextTestRunner):
                 return super().run(suite)
         finally:
             SourceFiles.tearDownClass.__func__(Fixture)
+
+
+class ShellDocuments(unittest.TestCase):
+    def test_pages_and_bindings(self):
+        ui = ROOT / "data/ui"
+        modules = ROOT / "src/luminumbra_client/app/GameScreens.h"
+        self.assertTrue(modules.is_file(), "Missing screen registry")
+        registrations = modules.read_text(encoding="utf-8")
+        for path in sorted(ui.glob("*.rml")):
+            markup = re.sub(r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.S)
+            with self.subTest(path=path.name):
+                self.assertIn(f'"{path.name}"', registrations)
+                self.assertRegex(markup, rf'<body\b[^>]*id="{path.stem}"')
+                ids = re.findall(r'\sid="([^"]+)"', markup)
+                self.assertEqual(len(ids), len(set(ids)))
+                for sheet in re.findall(r'href="([^"]+\.rcss)"', markup):
+                    self.assertTrue((ui / sheet).is_file(), sheet)
+                for target in re.findall(r'\sfor="([^"]+)"', markup):
+                    self.assertIn(target, ids)
+                for target in re.findall(r'data-screen="([^"]+)"', markup):
+                    self.assertIn(f'"{target}"', registrations)
+                for action in re.findall(r'data-action="([^"]+)"', markup):
+                    self.assertIn(f"kb_{action}", ids)
+
+    def test_preview_uses_authored_seed(self):
+        client = ROOT / "src/luminumbra_client"
+        menu = (client / "app/MenuScreens.cpp").read_text(encoding="utf-8")
+        key, render = menu.split("void RenderMenuScreens(", 1)
+        self.assertRegex(key, r"pv\.seed\.empty\(\)\s*\?\s*4242\s*:")
+        self.assertRegex(key, r"ResolveWorldSeed\(\s*pv\.seed,\s*Luminumbra::world::kSeedConversionVersion")
+        self.assertRegex(key, r"sig\s*\+=.*seedVal")
+        self.assertIn("return {std::move(sig), seedVal};", key)
+        self.assertIn("const auto [sig, seedVal] = PreviewCandidateKey(pv);", render)
+        self.assertLess(render.index("if (sig != previewState.lastSig)"),
+                        render.index("set_candidate(resolved, data_root, seedVal)"))
+
+    def test_module_coverage(self):
+        client = ROOT / "src/luminumbra_client"
+        source = (client / "main_client.cpp").read_text(encoding="utf-8")
+        registry = (client / "debug/DeveloperWidgetRegistry.cpp").read_text(encoding="utf-8")
+        adapters = set(re.findall(r'widgetServices\["([^"]+)"\]', source))
+        builtins = set(re.findall(r'add\(\s*"([^"]+)"', registry))
+        self.assertIn("assets.animations", builtins)
+        self.assertEqual(adapters | {"shader.reload", "console.help"}, builtins)
+        self.assertNotIn("ImGui::Begin(", (client / "app/DebugOverlays.cpp").read_text(encoding="utf-8"))
 
 
 def run_tests():

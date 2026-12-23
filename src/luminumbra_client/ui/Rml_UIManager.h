@@ -2,6 +2,8 @@
 
 #include "BackdropBlurQuality.h"
 #include "GraphicsSettingsState.h"
+#include "debug/DeveloperWidgetRegistry.h"
+#include "ui/core/ScreenStack.h"
 
 #include "RmlInterfaces.h"          // The one true source for interface definitions
 #include "gl3/RmlUi_Renderer_GL3.h" // RmlUi 6.1 reference backend: real blur/box-shadow/layers
@@ -67,10 +69,24 @@ using PauseActionCallback = std::function<void(const std::string&)>;
 // pushes live changes via the setters, and persists via Save. Every field is optional —
 // any null callback is simply skipped, so the screen degrades gracefully if unwired.
 struct SettingsBridge {
+    // Optional game settings indexed by the registered field id.
+    std::map<std::string, UI::ParameterAccess> fields;
+    std::function<void()> ResetControls;
     // Graphics requests are queued by the host and applied together on the render thread.
     std::function<GraphicsSettingsDisplay()> GetGraphics;
+    std::function<std::string(bool overlay)> TexturePoolText;
     std::function<void(const GraphicsEdit&)> EditGraphics;
     std::function<void()> SaveGraphics;
+    std::function<void(bool)> GraphicsCheckpoint;
+    std::function<void(bool)> ControlsCheckpoint;
+    std::function<std::string()> GetThemeId;
+    std::function<void(const std::string&)> SetThemeId;
+    std::function<bool()> GetReducedMotion;
+    std::function<void(bool)> SetReducedMotion;
+    std::function<float()> GetTextScale;
+    std::function<void(float)> SetTextScale;
+    std::function<bool()> GetContrast;
+    std::function<void(bool)> SetContrast;
     // Video
     std::function<std::string()> GetResolution; // "" = native/default, else "WxH"
     std::function<void(const std::string&)> SetResolution;
@@ -106,7 +122,7 @@ struct SettingsBridge {
     std::function<bool()> Save;
 };
 
-class Rml_UIManager {
+class RmlUiManager {
 public:
     // Changes on successful document replacement, including hot reload.
     // Menu images must not cross that boundary.
@@ -120,12 +136,14 @@ public:
     const BackdropBlurQuality& GetBackdropBlurQuality() const {
         return m_backdropBlur;
     }
-    Rml_UIManager(const std::string& asset_root_path);
-    ~Rml_UIManager();
+    RmlUiManager(const std::string& asset_root_path);
+    RmlUiManager(const std::string& asset_root_path,
+                 const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens);
+    ~RmlUiManager();
 
     // Prevent copying
-    Rml_UIManager(const Rml_UIManager&) = delete;
-    Rml_UIManager& operator=(const Rml_UIManager&) = delete;
+    RmlUiManager(const RmlUiManager&) = delete;
+    RmlUiManager& operator=(const RmlUiManager&) = delete;
 
     void Init(GLFWwindow* window, IAudioManager* audioManager);
     void Shutdown();
@@ -140,6 +158,19 @@ public:
     }
 
     void RequestLoadDocument(std::string path);
+    void PushScreen(const std::string& path, const std::string& focus = {});
+    void ReplaceScreen(const std::string& path);
+    bool Back();
+    void ApplyTheme();
+    bool SetThemeId(const std::string& id);
+    const UI::Theme& CurrentTheme() const {
+        return m_fileInterface.theme;
+    }
+    Debug::DeveloperWidgetRegistry& Screens() {
+        return m_screens;
+    }
+    Rml::Element* HostedElement(const std::string& id) const;
+    UI::ParameterAccess SettingsAccess();
 
     // Runs synchronously when navigation is requested, before a queued entry
     // can advance in the host's next frame. Also covers the menu quit action.
@@ -167,6 +198,7 @@ public:
     struct PreviewState {
         bool active = false;
         std::string worldType = "default";
+        std::string seed;
         std::vector<WorldGenParam> params;
         int pane_x = 0;
         int pane_y = 0;
@@ -216,6 +248,9 @@ public:
     void ShowMessage(const std::string& message);
     void SetSettingsBridge(SettingsBridge bridge) {
         m_settingsBridge = std::move(bridge);
+        if (m_context && m_settingsBridge.GetThemeId)
+            SetThemeId(m_settingsBridge.GetThemeId());
+        ApplyTheme();
     }
     void SetPauseActionCallback(PauseActionCallback cb) {
         m_pauseActionCallback = std::move(cb);
@@ -293,7 +328,12 @@ private:
     // shadows, and the live blurred backdrop actually render. Built in this ctor, so GL/glad
     // must already be initialised when the manager is constructed (main_client: glad at the
     // GLFW context, manager constructed right after).
-    RenderInterface_GL3 m_renderInterface;
+    class GameRenderer final : public RenderInterface_GL3 {
+    public:
+        Rml::TextureHandle LoadTexture(Rml::Vector2i& dimensions,
+                                       const Rml::String& source) override;
+    };
+    GameRenderer m_renderInterface;
     BackdropBlurQuality m_backdropBlur;
 
     Rml::Context* m_context = nullptr;
@@ -313,13 +353,23 @@ private:
     WorldPresetRenamer m_worldPresetRenamer;
     LoadWorldCallback m_loadWorldCallback;
     SettingsBridge m_settingsBridge;
+    float m_density = 0;
+    double m_notificationUntil = 0;
     bool m_populatingGraphics = false;
     bool m_settingsSaveFailed = false;
     bool m_developerDebuggerVisible = false;
     PauseActionCallback m_pauseActionCallback;
     std::function<void()> m_navigationAwayCallback;
 
-    std::string m_documentToLoad;
+    Debug::DeveloperBindings m_screenBindings;
+    Debug::DeveloperWidgetRegistry m_screens{m_screenBindings};
+    UI::ScreenStack m_stack;
+    std::optional<UI::ScreenStack> m_pendingStack;
+    std::map<std::string, UI::Value> m_checkpoint;
+    bool m_syncing = false;
+    void QueueScreen(UI::ScreenStack next);
+    void Checkpoint();
+    void GenerateSettings(Rml::ElementDocument* document);
     std::string m_activeDocument;
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;
@@ -340,7 +390,10 @@ private:
     double m_lastUiFrameMs = 0.0;
 
     // Static pointer to the active instance for callbacks
-    static Rml_UIManager* s_active_manager;
+    static RmlUiManager* s_active_manager;
 };
+
+// Temporary alias for callers that still use the old name; #1603 removes it once they are migrated.
+using Rml_UIManager = RmlUiManager;
 
 } // namespace Luminumbra::Client

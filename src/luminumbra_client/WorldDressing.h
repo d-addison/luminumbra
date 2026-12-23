@@ -4,9 +4,8 @@
 // two one-time first-IN_GAME-frame bring-up blocks in main_client.cpp (the
 // tree/rock/bush scatter and the ambient-wildlife spawn loop, together ~30 s of
 // main-thread candidate probing in a debug build). The loops here are the legacy
-// inline loops MOVED VERBATIM — same RNG construction, same seed derivation from
-// the spawn anchor, same iteration order, same rejection tests — so the placement
-// output is byte-identical to what the inline code produced. The world/species
+// inline loops with a final voxel support check after each candidate's last
+// random draw. The check preserves the original scatter stream. The world/species
 // queries are injected as callbacks, which makes the computation pure and
 // unit-testable (a test binds synthetic terrain; the client binds
 // SHIELD_WorldSystem + the species registry) and lets it run on a background
@@ -27,15 +26,20 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+namespace Luminumbra::Rendering {
+class LandmarkVolumes;
+}
+
 namespace Luminumbra::Client {
 
-// The EXACT world/species queries the legacy inline loops made, one callback per
+// World and species queries used by scatter, one callback per
 // query shape. Every callback must be a pure, thread-safe read (they are invoked
 // from a background job).
 struct WorldDressingCallbacks {
@@ -44,11 +48,12 @@ struct WorldDressingCallbacks {
     std::function<float(float, float)> terrain_height;
     // ws->WaterLevelAt(x, z): sea + perched-lake water level at a column.
     std::function<float(float, float)> water_level;
-    // ws->get_density_at({x, y, z}): SDF read for the roofed-cave reject.
+    // ws->get_density_at({x, y, z}): roof rejection and voxel support.
     // DENSITY CONVENTION ( root cause): SOLID = < 0; air = >= 0.
     std::function<float(float, float, float)> density_at;
-    // biomes_enabled ? biome_table.vegetation_for(BiomeIdAt(x, z)).density
-    // 0.3f — the per-biome vegetation density gating shrubs.
+    // Generated structure stamps are absent from the scalar density field.
+    std::function<bool(int, int)> structure_in_cell;
+    // Blended ground-cover density gating shrubs, or 0.3f with biomes disabled.
     std::function<float(float, float)> vegetation_density;
     // biome_table.name_for(BiomeIdAt(x, z)): the wildlife species-selection key.
     std::function<std::string(float, float)> biome_name;
@@ -75,6 +80,18 @@ struct WorldDressingParams {
     // a successfully loaded rig were all present at dispatch time.
     bool compute_wildlife = false;
     int herd_count = 12; // render.creature_spawn SpawnHerdCount (config-resolved)
+    // A diagnostic consumer can request just the nearby props. Zero keeps the
+    // full horizon. The radius filters emissions after all scatter draws.
+    float prop_radius_m = 0;
+    // No tree stands this close to the spawn anchor, so a new player never starts
+    // inside a crown. The filter runs after all scatter draws. Zero turns it off.
+    float spawn_clear_radius_m = 16.0f;
+    // Optional content snapshot. Tops are local Y maxima before placement scale
+    // and settling. An unavailable bound is treated as tall inside protection.
+    std::shared_ptr<const Rendering::LandmarkVolumes> landmarks{};
+    float tree_height_m = 0;
+    std::vector<float> rock_tops{};
+    std::vector<float> bush_tops{};
 };
 
 // One tree candidate that PASSED every rejection test, in loop order.

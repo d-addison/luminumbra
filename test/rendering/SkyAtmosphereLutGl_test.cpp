@@ -2,6 +2,7 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include <glad/glad.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -64,6 +65,8 @@ struct ReadbackDriver {
     PFNGLCOPYBUFFERSUBDATAPROC copy = nullptr;
     unsigned int copies = 0;
     GLsizeiptr bytes = 0;
+    PFNGLTEXSUBIMAGE2DPROC upload = nullptr;
+    unsigned int uploads = 0;
 };
 
 ReadbackDriver& Driver() {
@@ -91,6 +94,23 @@ void APIENTRY CopyReadback(GLenum source,
         return;
     }
     copy_buffer(source, destination, source_offset, destination_offset, bytes);
+}
+
+void APIENTRY RecordSkyUpload(GLenum target,
+                              GLint level,
+                              GLint x,
+                              GLint y,
+                              GLsizei width,
+                              GLsizei height,
+                              GLenum format,
+                              GLenum type,
+                              const void* pixels) {
+    ++Driver().uploads;
+    GLint unpack_buffer = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+    EXPECT_NE(unpack_buffer, 0);
+    EXPECT_EQ(pixels, nullptr);
+    Driver().upload(target, level, x, y, width, height, format, type, pixels);
 }
 
 GLsync APIENTRY RejectFence(GLenum, GLbitfield) {
@@ -320,6 +340,7 @@ TEST_F(SkyAtmosphereLutGl, TimedOutReadbackIsNotConsumedByLaterSameFrameRefresh)
         ASSERT_TRUE(lut.refresh_sky_view(dusk));
     }
     ASSERT_NE(Tracker().first, nullptr);
+    EXPECT_EQ(lut.completed_synchronous_tag(), 0u);
     Tracker().signalled = Tracker().first;
     // The dawn request times out too, but the older dusk slot now signals. Its
     // payload belongs to another sun direction and must not be published.
@@ -328,6 +349,7 @@ TEST_F(SkyAtmosphereLutGl, TimedOutReadbackIsNotConsumedByLaterSameFrameRefresh)
                                                                 SignalOnlyTrackedFence);
         ASSERT_TRUE(lut.refresh_sky_view(dawn));
     }
+    EXPECT_EQ(lut.completed_synchronous_tag(), 0u);
     MatchesCpu(lut, reference);
 }
 
@@ -371,8 +393,10 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     }
     lut.set_gpu_skyview_enabled(true);
     Driver().copy = glad_glCopyBufferSubData;
+    Driver().upload = glad_glTexSubImage2D;
     const ScopedGlEntry<PFNGLCOPYBUFFERSUBDATAPROC> copy(glad_glCopyBufferSubData, CopyReadback);
     const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> poll(glad_glClientWaitSync, PollReadback);
+    const ScopedGlEntry<PFNGLTEXSUBIMAGE2DPROC> upload(glad_glTexSubImage2D, RecordSkyUpload);
     constexpr auto deferred = SkyAtmosphereLut::Publication::Deferred;
     double refresh_cost = -1.0;
     EXPECT_FALSE(lut.refresh_sky_view(dusk, &refresh_cost, deferred));
@@ -391,6 +415,7 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     }
     EXPECT_EQ(Driver().checks, 4u);
     EXPECT_EQ(Driver().copies, 1u);
+    EXPECT_EQ(Driver().uploads, 0u);
     // Complete the real copy outside the call under test. The fake driver then
     // exposes its signal without waiting inside the refresh.
     glFinish();
@@ -400,6 +425,10 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     EXPECT_NE(refresh_cost, -1.0);
     EXPECT_EQ(Driver().checks, 5u);
     EXPECT_EQ(Driver().copies, 1u);
+    EXPECT_EQ(Driver().uploads, 1u);
+    GLint unpack_buffer = -1;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+    EXPECT_EQ(unpack_buffer, 0);
     EXPECT_EQ(lut.sky_view_sun_dir(), reference.sky_view_sun_dir());
     EXPECT_EQ(lut.sky_ambient(), reference.sky_ambient());
     EXPECT_EQ(Pixels(lut), Pixels(reference));
@@ -412,6 +441,7 @@ TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) 
     Driver().status = GL_ALREADY_SIGNALED;
     ASSERT_TRUE(lut.refresh_sky_view(noon, nullptr, deferred));
     EXPECT_EQ(lut.sky_view_sun_dir(), noon);
+    EXPECT_EQ(Driver().uploads, 2u);
 }
 
 TEST_F(SkyAtmosphereLutGl, DeferredWaitFailureFallsBackForSubmittedInput) {
@@ -468,6 +498,47 @@ TEST_F(SkyAtmosphereLutGl, DeferredResourceFailuresMatchCpu) {
         // Every refusal leaves the next deferred request usable.
         ASSERT_FALSE(lut.refresh_sky_view(noon, nullptr, deferred));
     }
+}
+
+TEST_F(SkyAtmosphereLutGl, LutGenerationAndPendingCopy) {
+    const glm::vec3 noon(0.0f, 1.0f, 0.0f);
+    const auto dusk = glm::normalize(glm::vec3(-1.0f, 0.01f, -0.2f));
+    const auto dawn = glm::normalize(glm::vec3(1.0f, 0.1f, 0.2f));
+    constexpr auto deferred = SkyAtmosphereLut::Publication::Deferred;
+    SkyAtmosphereLut reference;
+    SkyAtmosphereLut lut;
+    ASSERT_TRUE(reference.initialize(dusk));
+    ASSERT_TRUE(lut.initialize(noon));
+    lut.set_gpu_skyview_enabled(true);
+    Driver().copy = glad_glCopyBufferSubData;
+    const ScopedGlEntry<PFNGLCOPYBUFFERSUBDATAPROC> copy(glad_glCopyBufferSubData, CopyReadback);
+    {
+        const ScopedGlEntry<PFNGLFENCESYNCPROC> reject(glad_glFenceSync, RejectFence);
+        ASSERT_TRUE(lut.refresh_sky_view(dusk, nullptr, deferred));
+    }
+    EXPECT_EQ(Driver().copies, 1u);
+    EXPECT_EQ(Driver().bytes, 248832);
+    EXPECT_FALSE(lut.readback_pending());
+    EXPECT_FALSE(lut.deferred_mapping_retained());
+    MatchesCpu(lut, reference);
+
+    // A capture must retire the next pending copy even if its fence has already signalled.
+    ASSERT_FALSE(lut.refresh_sky_view(noon, nullptr, deferred));
+    ASSERT_TRUE(lut.readback_pending());
+    glFinish();
+    const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> complete(glad_glClientWaitSync, CompleteReadback);
+    constexpr auto capture =
+        SkyAtmosphereLut::select_publication({.interactive = true, .capture = true});
+    ASSERT_TRUE(lut.refresh_sky_view(dawn, nullptr, capture));
+    EXPECT_EQ(Driver().copies, 3u);
+    EXPECT_FALSE(lut.readback_pending());
+    EXPECT_FALSE(lut.deferred_mapping_retained());
+    EXPECT_NE(lut.completed_synchronous_tag(), 0u);
+    reference.set_gpu_skyview_enabled(true);
+    ASSERT_TRUE(reference.refresh_sky_view(dawn));
+    EXPECT_EQ(lut.sky_view_sun_dir(), reference.sky_view_sun_dir());
+    EXPECT_EQ(lut.sky_ambient(), reference.sky_ambient());
+    EXPECT_EQ(Pixels(lut), Pixels(reference));
 }
 
 TEST_F(SkyAtmosphereLutGl, DeferredModeChangesDiscardPendingInput) {

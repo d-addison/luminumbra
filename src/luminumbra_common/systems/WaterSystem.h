@@ -103,6 +103,40 @@ Result StepSharedFace(Chunk& owner,
 // Returns true when the interval is reached and the water mesh was invalidated.
 bool AdvanceWaterMeshCadence(Chunk& chunk) noexcept;
 
+// Owner-thread activity origin, separate from each kernel's conservation totals.
+// Capture after preparation and before mutation. Storage is reused, bounded to 32x32
+// depths. Repeated Capture is idempotent for the same target/shape; Reset starts a
+// new tick. Invalid shapes, mismatched targets, negative sources, overflowing Refuse
+// injections and calls after Finalize refuse without changing the chunk.
+class ActivityBaseline {
+public:
+    void Reset() noexcept;
+    bool Capture(const Chunk& chunk);
+    Result Inject(Chunk& chunk,
+                  std::size_t cell,
+                  std::int32_t millimetres,
+                  OverflowPolicy policy = OverflowPolicy::Refuse);
+    Result StepInterior(Chunk& chunk,
+                        SHIELD_WorldSystem& shield,
+                        const InteriorInputs& inputs,
+                        OverflowPolicy policy = OverflowPolicy::Refuse);
+    // Final depth includes every source, interior and face mutation. Calm time advances
+    // only for interior/source targets; changed seam-only endpoints are still woken.
+    Result Finalize(Chunk& chunk, bool advance_calm);
+    [[nodiscard]] std::size_t cells_captured() const noexcept {
+        return m_depth.size();
+    }
+
+private:
+    bool Matches(const Chunk& chunk) const noexcept;
+    std::vector<std::int32_t> m_depth;
+    ChunkID m_id = 0;
+    int m_resolution = 0;
+    int m_calm_ticks = 0;
+    bool m_sleeping = false;
+    bool m_finalized = false;
+};
+
 } // namespace WaterKernels
 
 // Adaptive water grid resolution levels
@@ -301,6 +335,10 @@ public:
         m_boot_settle_mode = on;
     }
 
+    // Owner thread, immediately after the last fresh boot initialization pass.
+    // Only generated springs with no other forcing use the shorter settle budget.
+    [[nodiscard]] bool HasPerpetualBootRiver(const entt::registry& registry) const;
+
     // Owner-thread boot continuation immediately after update of this same chunk map.
     // Registry/residency must stay fixed until return.
     // Refusal changes nothing. Wall-clock timings retain only work actually executed.
@@ -423,11 +461,10 @@ private:
     // callers; the live path is the integer  StepChunkWaterFixed. Removed.
     Vec3 get_camera_position(entt::registry& registry) const;
     void inject_water_sources(entt::registry& registry, bool deterministic_authority);
+    WaterKernels::ActivityBaseline& activity_for(Chunk& chunk);
 
     std::vector<std::shared_ptr<HighWaterSeedInputs>>
-    prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
-                                   bool defer_fallback,
-                                   std::span<const std::vector<float>> terrain);
+    prepare_high_water_seed_inputs(std::span<Chunk* const> to_init);
     void initialize_water_chunks(std::span<Chunk* const> to_init, bool deterministic_authority);
     void seed_chunk_water(Chunk* chunk,
                           std::span<const float> terrain,
@@ -459,6 +496,15 @@ private:
     std::int64_t m_debug_source_injected_mm = 0;
     std::uint64_t m_water_epoch = 0; //  (see water_epoch())
     std::unordered_set<ChunkID> m_mesh_invalidations;
+    struct ActivityTarget {
+        Chunk* chunk = nullptr;
+        WaterKernels::ActivityBaseline baseline;
+    };
+    // Reused high-water storage for distinct source/solver participants only, never
+    // more than the supplied active map. Each baseline holds at most 1,024 depths.
+    std::vector<ActivityTarget> m_activity_targets;
+    std::unordered_map<ChunkID, std::size_t> m_activity_indices;
+    std::size_t m_activity_count = 0;
 
     // boot-settle mode (see SetBootSettleMode). Lifts the init/sim caps during Boot.
     bool m_boot_settle_mode = false;

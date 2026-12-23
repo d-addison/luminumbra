@@ -8,15 +8,17 @@
 #include "RenderPipeline.h"
 #include "UploadBudget.h"
 #include "WaterfallDetect.h"
+#include "WaterfallWater.h"
 #include "core/CaptureSizePolicy.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 
+#include "rhi/ReadPixels.h"
+
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <nlohmann/json.hpp>
@@ -80,6 +82,18 @@ frame_target(const std::string& label, glm::vec3 poi, float back, float up, floa
 }
 
 } // namespace
+
+bool AdvanceSurveyWater(world::GameSession& session, const glm::vec3& poi) {
+    session.SetLocalPlayerSimulationPosition(poi, true);
+    if (!session.SetHostSimulationAnchors(std::array{poi}))
+        return false;
+    for (int tick = 0; tick < kSurveyWaterTicks; ++tick) {
+        if (session.TickSimulation(session.GetSimulationClock().fixed_dt()) != 1u ||
+            session.GetRegionSchedulerFault())
+            return false;
+    }
+    return true;
+}
 
 bool RunSceneSurvey(GLFWwindow* window,
                     world::GameSession& session,
@@ -309,10 +323,16 @@ bool RunSceneSurvey(GLFWwindow* window,
             return false;
         }
         w->wait_for_streaming_jobs();
-        // Settle presentation and uploads. This loop does not tick GameSession;
-        // regional water authority therefore does not advance at these POIs.
+        const auto& feature =
+            t.waterfall_site ? pipeline.waterfall_sites()[*t.waterfall_site].crest : t.poi;
+        if (!AdvanceSurveyWater(session, feature)) {
+            LUMINUMBRA_CORE_ERROR("SceneSurvey '{}': water simulation did not advance", t.label);
+            return false;
+        }
+        w->wait_for_streaming_jobs();
+        // Presentation retries must not change the amount of water evolution.
         for (int i = 0; i < 130; ++i) {
-            w->update(session.GetRegistry(), anchor, phys);
+            w->update(session.GetRegistry(), anchor, phys, false);
             pipeline.render_frame(session.GetRegistry(), *w, camera, 1.0f / 60.0f, wireframe);
         }
         if (!settle_uploads(
@@ -336,12 +356,33 @@ bool RunSceneSurvey(GLFWwindow* window,
             LUMINUMBRA_CORE_ERROR("SceneSurvey '{}': render uploads did not settle", t.label);
             return false;
         }
-        //  probe: report the live sim's max water depth (mm) so river-fill is verifiable by DATA
-        // even when the dark survey scene / pixel heuristic can't show it.
-        LUMINUMBRA_CORE_INFO(
-            "SceneSurvey '{}': live max water depth = {} mm (session was not ticked)",
-            t.label,
-            w->debug_max_water_depth_mm());
+        // Recheck each target after rendering: never scan or read an uncalibrated verdict frame.
+        if (capture_verdict) {
+            using namespace Luminumbra::Client::ScenarioHarness;
+            glfwGetFramebufferSize(window, &fbw, &fbh);
+            const auto size = JudgeCaptureSize({kCapturePinnedWidth, kCapturePinnedHeight},
+                                               {fbw, fbh},
+                                               {static_cast<int>(pipeline.internal_width()),
+                                                static_cast<int>(pipeline.internal_height())},
+                                               {static_cast<int>(pipeline.screen_width()),
+                                                static_cast<int>(pipeline.screen_height())});
+            if (!size.accepted) {
+                LUMINUMBRA_CORE_ERROR("Capture refused: {}", size.detail);
+                capture_verdict->mark_unmeasured(size.detail);
+                return false;
+            }
+        }
+
+        const auto depth = [&](const glm::vec3& point) -> nlohmann::json {
+            if (const auto cell = LiveWaterCellAt(*w, point))
+                return cell->depth_mm;
+            return nullptr;
+        };
+        nlohmann::json water = {{"session_ticks", kSurveyWaterTicks}, {"depth_mm", depth(feature)}};
+        LUMINUMBRA_CORE_INFO("SceneSurvey '{}' after {} ticks: local depth_mm={} (null = no grid)",
+                             t.label,
+                             kSurveyWaterTicks,
+                             water.at("depth_mm").dump());
         if (t.waterfall_site) {
             const auto site_index = *t.waterfall_site;
             const auto& site = pipeline.waterfall_sites()[site_index];
@@ -367,29 +408,17 @@ bool RunSceneSurvey(GLFWwindow* window,
                 {"live_factor", diagnostic.live_factor},
                 {"crest_grid", crest_grid},
                 {"top_y", diagnostic.top_y},
+                {"foot_y", diagnostic.foot_y},
                 {"bed_y", bed_y},
                 {"flags", static_cast<std::uint32_t>(flags)},
                 {"generated_depth_m", WaterfallCrestDepth(*w, site)},
                 {"finite_hydrology", session.FiniteHydrologyEnabled()},
-                {"session_ticked", false}};
-            LUMINUMBRA_CORE_INFO("SceneSurveyWaterfall {}", waterfall.dump());
-        }
-
-        // Recheck each target after rendering: never scan or read an uncalibrated verdict frame.
-        if (capture_verdict) {
-            using namespace Luminumbra::Client::ScenarioHarness;
-            glfwGetFramebufferSize(window, &fbw, &fbh);
-            const auto size = JudgeCaptureSize({kCapturePinnedWidth, kCapturePinnedHeight},
-                                               {fbw, fbh},
-                                               {static_cast<int>(pipeline.internal_width()),
-                                                static_cast<int>(pipeline.internal_height())},
-                                               {static_cast<int>(pipeline.screen_width()),
-                                                static_cast<int>(pipeline.screen_height())});
-            if (!size.accepted) {
-                LUMINUMBRA_CORE_ERROR("Capture refused: {}", size.detail);
-                capture_verdict->mark_unmeasured(size.detail);
-                return false;
-            }
+                {"session_ticked", true},
+                {"upstream_mm", depth(site.crest - 8.0f * t.downstream)},
+                {"foot_mm", depth(site.foot)},
+                {"downstream_mm", depth(site.foot + 8.0f * t.downstream)}};
+            water.update(waterfall);
+            LUMINUMBRA_CORE_INFO("SceneSurveyWaterfall {}", water.dump());
         }
 
         // The image and scan share a capture stem and one joint completion verdict.
@@ -402,10 +431,11 @@ bool RunSceneSurvey(GLFWwindow* window,
                     return false;
 
                 std::vector<unsigned char> px(pixel_bytes);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, fbw, fbh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                if (glGetError() != GL_NO_ERROR ||
+                const Rhi::Extent output{static_cast<u32>(fbw), static_cast<u32>(fbh)};
+                if (!Rhi::read_pixels(Rhi::WindowBackBuffer{output},
+                                      {0, 0, output},
+                                      Rhi::PixelFormat::RGB8,
+                                      px) ||
                     !WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px) ||
                     !WriteFrameScanReport(rep, out_dir / (t.label + ".json")))
                     return false;
@@ -451,6 +481,7 @@ bool RunSceneSurvey(GLFWwindow* window,
                          {"yaw", camera.Yaw},
                          {"pitch", camera.Pitch},
                          {"tod", t.tod},
+                         {"water", water},
                          {"ppm", t.label + ".ppm"},
                          {"scan", t.label + ".json"}});
     }

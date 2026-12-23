@@ -1,7 +1,9 @@
+#include "FailureReport.h"
 #include "PreviewBuildIdentity.h"
 #include "ViewportServe.h"
 #include "authoring/PrefabDigest.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -142,17 +144,6 @@ Json Parse(const std::vector<std::uint8_t>& bytes) {
         return true;
     });
 }
-// The refusal handler may only report on a directory it can inspect without throwing: an
-// output directory that became inaccessible must not replace the refusal with std::terminate.
-bool CanWriteFailureReport(const fs::path& output) {
-    std::error_code error;
-    if (!fs::is_directory(fs::status(output, error)) || error)
-        return false;
-    const auto report = fs::status(output / "failure.json", error);
-    if (error && report.type() != fs::file_type::not_found)
-        return false;
-    return !fs::exists(report);
-}
 } // namespace
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--serve")
@@ -222,12 +213,27 @@ int main(int argc, char** argv) {
                      {"frames", Json::array()},
                      {"generations", Json::object()},
                      {"resources", Json::object()},
-                     {"profile", "static-perspective-opaque-mask-v1"}};
-        for (const char* name : {"static_asset.vert",
-                                 "static_asset.frag",
-                                 "lighting_pass.vert",
-                                 "lighting_pass.frag",
-                                 "config_constants.gen.glsl"})
+                     {"profile", "static-perspective-oit-v2"}};
+        constexpr auto shaders = std::to_array<const char*>({"static_asset.vert",
+                                                             "static_asset.frag",
+                                                             "lighting_pass.vert",
+                                                             "lighting_pass.frag",
+                                                             "glass_oit.vert",
+                                                             "glass_oit.frag",
+                                                             "glass_motion.glsl",
+                                                             "lod_fade.glsl",
+                                                             "volumetric_lighting.vert",
+                                                             "glass_oit_resolve.frag",
+                                                             "prop_variation.glsl",
+                                                             "static_wear.glsl",
+                                                             "surface_weather.glsl",
+                                                             "far_world_position.glsl",
+                                                             "gbuffer_finish.glsl",
+                                                             "specular_aa.glsl",
+                                                             "ssao.vert",
+                                                             "post.frag",
+                                                             "config_constants.gen.glsl"});
+        for (const char* name : shaders)
             receipt["resources"][name] =
                 Hash(Read(resources / "res/shaders" / name, 2 * 1024 * 1024));
         std::map<std::string, std::shared_ptr<const StaticPrefab>> prefabs;
@@ -392,7 +398,7 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "static-preview refused: " << error.what() << '\n';
-        if (owns_output && CanWriteFailureReport(output)) {
+        if (owns_output && Luminumbra::Viewport::CanWriteFailureReport(output)) {
             try {
                 WriteJson(
                     output / "failure.json",

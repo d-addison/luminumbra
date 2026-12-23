@@ -4,8 +4,11 @@ import struct
 import hashlib
 
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
-from .formats import validate_glb
+from .formats import FINISH_EXTENSIONS, FINISH_KEY, LEGACY_FINISHES, has_kit_finishes, validate_glb
+from . import kit_finish_glass as glass
+from .vignette import compile_vignette
 
+EMISSION_FIELDS = ("emissiveStrength", "emissiveFactor", "emissiveTexture")
 PROFILE = PREFAB_PROFILE
 SCHEMA = "luminumbra.asset.prefab.v1"
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
@@ -112,18 +115,42 @@ def image_size(data, mime):
 
 class PrefabPlan:
     def __init__(self, data, asset_id):
-        self.document = validate_glb(data)
+        self.document = validate_glb(data, prefab=True)
+        self.kit_finishes = has_kit_finishes(self.document)
         document = self.document
         json_size = struct.unpack_from("<I", data, 12)[0]
         require(json_size <= MAX_DOCUMENT, "prefab.document_budget", "Prefab JSON exceeds 1 MiB.")
         self.binary = data[28 + json_size:]
         buffers = document.get("buffers", [])
+        if not buffers and not self.binary and not document.get("meshes"):
+            buffers = [{"byteLength": 0}]
         require(len(buffers) == 1 and type(buffers[0].get("byteLength")) is int
                 and 0 <= len(self.binary) - buffers[0]["byteLength"] <= 3,
                 "prefab.buffer", "Expected one embedded binary buffer.")
         self.binary = self.binary[:buffers[0]["byteLength"]]
         require(not document.get("skins") and not document.get("animations"),
                 "prefab.static", "Use the character profile for skins or animation.")
+        # Only direct material dictionaries may carry finish or glass extensions.
+        # The native kit validator checks class limits on the original UV coverage.
+        self.optics = {}
+        raw_materials = document.get("materials", [])
+        raw_textures = document.get("textures", [])
+        require(isinstance(raw_materials, list) and isinstance(raw_textures, list),
+                "prefab.material", "Expected material and texture arrays.")
+        allowed_used = set(FINISH_EXTENSIONS) if self.kit_finishes else set()
+        allowed_used.add("KHR_texture_transform")
+        for source in raw_materials:
+            if isinstance(source, dict) and glass.candidate(source):
+                try:
+                    self.optics[id(source)] = glass.decode(
+                        source, len(raw_textures), allow_emissive_strength=True)
+                except ValueError as error:
+                    require(False, "prefab.glass", str(error))
+                allowed_used.update(source["extensions"].keys() & glass.FIELDS.keys())
+        used = document.get("extensionsUsed", [])
+        require(isinstance(used, list) and all(isinstance(name, str) and name in allowed_used for name in used),
+                "prefab.extension", "Unsupported prefab extension.")
+        materials = {id(m) for m in raw_materials} if self.kit_finishes else set()
         pending = [document]
         while pending:
             value = pending.pop()
@@ -131,9 +158,17 @@ class PrefabPlan:
                 pending.extend(value)
             elif isinstance(value, dict):
                 extensions = value.get("extensions", {})
-                require(isinstance(extensions, dict) and extensions.keys() <= {"KHR_texture_transform"}
+                if id(value) in self.optics:
+                    allowed = set(glass.FIELDS.keys())
+                    if id(value) in materials:
+                        allowed.add("KHR_materials_emissive_strength")
+                elif id(value) in materials:
+                    allowed = FINISH_EXTENSIONS
+                else:
+                    allowed = {"KHR_texture_transform"}
+                require(isinstance(extensions, dict) and extensions.keys() <= allowed
                         and all(isinstance(extension, dict) for extension in extensions.values()),
-                        "prefab.extension", "This prefab profile supports only texture-transform extensions.")
+                        "prefab.extension", "Unsupported extension or location in this prefab profile.")
                 pending.extend(value.values())
         self.tasks, self.materials, self.meshes = {}, {}, {}
         self.material_cache, self.mesh_cache = {}, {}
@@ -142,14 +177,56 @@ class PrefabPlan:
         self.texture_bytes = 0
         self.texture_inputs = 0
         self.asset_id = asset_id
-        nodes = self.nodes()
-        require(self.meshes and len(nodes) <= 4096 and len(self.tasks) <= 128,
-                "prefab.budget", "Prefab needs geometry and must fit node/draw/texture budgets.")
+        markers = []
+        nodes = self.nodes(markers)
+        self.vignette = compile_vignette(asset_id, markers)
+        require((self.meshes or self.vignette) and len(nodes) <= 4096 and len(self.tasks) <= 128,
+                "prefab.budget", "Prefab needs geometry or slots and must fit output budgets.")
         self.description = {"schema": SCHEMA, "asset_id": asset_id, "coordinates": "gltf-rh-y-up-meters",
                             "nodes": sorted(nodes, key=lambda n: n["id"]),
                             "meshes": dict(sorted(self.meshes.items())),
                             "materials": dict(sorted(self.materials.items())),
                             "runtime_components": False}
+
+    def bind_finishes(self, compiled):
+        """Join the full GLB readback before publication, independent of primitive order."""
+        sources = self.document["materials"]
+        records = compiled.get("materials") if isinstance(compiled, dict) else None
+        require(isinstance(records, list) and len(records) == len(sources)
+                and compiled.get("schema") == "luminumbra.kit_finishes.v1",
+                "output.finish", "Invalid compiled finish table.")
+        bindings = {}
+        for index, key in self.material_cache.items():
+            if index is None:
+                continue
+            source, record = sources[index], records[index]
+            kind = source["extras"].get(FINISH_KEY)
+            require(isinstance(record, dict) and "class" in record
+                    and (record["class"] == kind if kind is not None
+                         else record["class"] in ("matte_dielectric", "glass")),
+                    "output.finish", "Compiled finish class differs from source.", key)
+            # Emission is independent of class, including for implicit matte slots.
+            strength = source.get("extensions", {}).get("KHR_materials_emissive_strength")
+            sidecar = source["extras"].get("luminumbra_emission")
+            expected = {k: source[k] for k in ("emissiveFactor", "emissiveTexture") if k in source}
+            if strength is not None:
+                expected["emissiveStrength"] = strength.get("emissiveStrength", 1)
+            elif sidecar is not None:
+                expected["emissiveStrength"] = sidecar.get("intensity")
+            require({k: record[k] for k in EMISSION_FIELDS if k in record} == expected,
+                    "output.finish", "Compiled emission differs from source.", key)
+            if kind not in LEGACY_FINISHES and kind is not None:
+                for layer in source.get("extensions", {}).values():
+                    require(all(record.get(k) == v for k, v in layer.items()),
+                            "output.finish", "Compiled layer differs from source.", key)
+            require(key not in bindings or record == bindings[key],
+                    "prefab.identity", "Different finishes share one persistent ID.", key)
+            bindings[key] = record
+        for key, record in bindings.items():
+            if record["class"] not in LEGACY_FINISHES:
+                self.materials[key]["finish"] = {k: v for k, v in record.items() if k not in EMISSION_FIELDS}
+            if "emissiveStrength" in record:
+                self.materials[key]["emissive_strength"] = record["emissiveStrength"]
 
     def add_task(self, identity_data, kind, payload, arguments, signature=None):
         key = digest(canonical(identity_data))
@@ -181,8 +258,10 @@ class PrefabPlan:
         require(type(view.get("buffer")) is int and view["buffer"] == 0
                 and all(type(v) is int for v in (stride, count, start, offset, length))
                 and count > 0 and width <= stride <= 252 and start >= 0 and offset >= 0
+                and start % sizes[component] == offset % sizes[component] == 0
+                and ("byteStride" not in view or stride % 4 == 0)
                 and start + length <= len(self.binary) and offset + (count-1)*stride + width <= length,
-                "prefab.accessor", "Attribute data exceeds its embedded buffer view.")
+                "prefab.accessor", "Check attribute alignment, stride and embedded buffer view bounds.")
         normalized = accessor.get("normalized", False)
         require(type(normalized) is bool, "prefab.accessor", "normalized must be boolean.")
         self.accessor_bytes += count * width
@@ -270,6 +349,11 @@ class PrefabPlan:
                                       ("emissiveTexture", source, "color")):
             if name in container:
                 material["textures"][name] = self.texture(container[name], role, effective_cutoff if name == "baseColorTexture" else None)
+        if id(source) in self.optics:
+            material["glass"], selectors = self.optics[id(source)]
+            for role in ("thicknessTexture", "transmissionTexture"):
+                if role in selectors:
+                    material["textures"][role] = self.texture(selectors[role], "data", None)
         material["normal_scale"] = number(source.get("normalTexture", {}).get("scale", 1), "normal.scale", 0)
         material["occlusion_strength"] = number(source.get("occlusionTexture", {}).get("strength", 1), "occlusion.strength", 0, 1)
         coordinates = [value["coordinates"] for value in material["textures"].values()]
@@ -311,7 +395,9 @@ class PrefabPlan:
             # the compiler's coordinate selector, even when base color is flat.
             original = item(self.document, "materials", primitive["material"]) if "material" in primitive else {}
             original_pbr = original.get("pbrMetallicRoughness", {})
-            candidates = [original_pbr.get(name) or original.get(name) for name in material["textures"]]
+            selectors = self.optics.get(id(original), (None, {}))[1]
+            candidates = [original_pbr.get(name) or original.get(name) or selectors[name]
+                          for name in material["textures"]]
             # Retain the selected raw UV lane. Applying a texture transform to
             # vertices would also change the derivative normal-map basis. The
             # prefab material carries that transform for texture sampling only.
@@ -334,7 +420,7 @@ class PrefabPlan:
         self.mesh_cache[index] = key
         return key
 
-    def nodes(self):
+    def nodes(self, markers):
         document = self.document
         scenes = document.get("scenes", [])
         require(isinstance(scenes, list) and ("scene" in document or len(scenes) == 1),
@@ -357,9 +443,14 @@ class PrefabPlan:
             local = transform(node)
             world = multiply(parent_world, local)
             require(all(math.isfinite(v) and abs(v) <= 1e30 for v in world), "prefab.transform", "World transform overflow.")
+            # Match the runtime's affine check before compiling any members.
+            world_det = determinant(world)
+            require(abs(world_det) > 1e-12, "prefab.transform", "World transform is singular.", key)
             record = {"id": key, "label": node.get("name", ""), "parent": parent, "local_matrix": local,
-                      "reverse_front_face": determinant(world) < 0}
+                      "reverse_front_face": world_det < 0}
             require(isinstance(record["label"], str), "prefab.label", "Node labels must be strings.")
+            if record["label"].startswith("slot:"):
+                markers.append((node, key, world))
             if "mesh" in node:
                 record["mesh"] = self.mesh(node["mesh"])
             result.append(record)

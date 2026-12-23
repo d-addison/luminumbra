@@ -22,6 +22,10 @@ AUTHORING = ROOT / 'tools/blender/authoring'
 sys.path.insert(0, str(AUTHORING / 'service'))
 from luminumbra_author import contracts, file_io, meshgen_jobs
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from fault_paths import same_path
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def load(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -66,13 +70,13 @@ class SharedFileIOTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='shared-publication-')
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.target = self.root / 'current.json'
         self.old, self.new = {'revision': 1}, {'revision': 2}
         contracts.atomic_json(self.target, self.old)
 
     def test_path_validation_survives_lease_and_ancestor_disappearance(self):
-        original = Path.stat
+        original = Path.lstat
         for ancestor in (False, True):
             with self.subTest(ancestor=ancestor):
                 transient = self.root / ('transient-directory' if ancestor else 'frame-0.lease')
@@ -85,11 +89,11 @@ class SharedFileIOTests(unittest.TestCase):
                 observed = []
                 def disappear(path, *args, **kwargs):
                     info = original(path, *args, **kwargs)
-                    if path == transient:
+                    if same_path(path, transient):
                         observed.append(path)
                         (path.rmdir if ancestor else path.unlink)()
                     return info
-                with mock.patch.object(Path, 'stat', disappear):
+                with mock.patch.object(Path, 'lstat', disappear):
                     self.assertEqual(file_io.safe_path(target), target)
                 self.assertEqual(observed, [transient])
                 self.assertFalse(transient.exists())
@@ -108,7 +112,7 @@ class SharedFileIOTests(unittest.TestCase):
 
     def test_publication_destination_disappearance_matches_retained_directory_semantics(self):
         temporary = self.root / 'complete'
-        original = Path.stat
+        original = Path.lstat
         for error in (None, PermissionError('unreadable'), OSError('metadata unavailable')):
             with self.subTest(error=error):
                 temporary.write_bytes(b'complete')
@@ -116,13 +120,13 @@ class SharedFileIOTests(unittest.TestCase):
                 observed = []
                 def disappear(path, *args, **kwargs):
                     info = original(path, *args, **kwargs)
-                    if path == self.target:
+                    if same_path(path, self.target):
                         observed.append(path)
                         if len(observed) == 2:  # After safe_path, at destination validation.
                             if error is not None: raise error
                             path.unlink()
                     return info
-                with mock.patch.object(Path, 'stat', disappear):
+                with mock.patch.object(Path, 'lstat', disappear):
                     if error is None:
                         file_io.replace_file(temporary, self.target)
                     else:
@@ -401,7 +405,7 @@ class SharedFileIOTests(unittest.TestCase):
         fixture.wait(client.poll)
         with (fixture.broker_root / 'file_io.py').open('ab') as stream:
             stream.write(b'\n# changed pinned helper\n')
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertEqual(client.status['state'], 'failed')
         self.assertIn('broker/interpreter changed', client.status['error'])
         self.assertEqual(client.session_receipt()['status'], 'failed')
@@ -434,7 +438,7 @@ class SharedFileIOTests(unittest.TestCase):
                 'atomic_json(sys.argv[2],json.loads(sys.argv[3]));print("published",flush=True)')
         with generation.open_record_reader(path) as held:
             result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(archive), str(path), json.dumps(desired)],
-                                    cwd=self.root, capture_output=True, text=True, timeout=5)
+                                    cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, 'published\n')
             self.assertEqual(held.read(), previous)

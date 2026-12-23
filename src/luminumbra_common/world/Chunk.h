@@ -72,6 +72,8 @@ public:
     static constexpr i32 kPackedMaxY = (1 << 21) - 1;
 
     Chunk(const IVec3& coords);
+    // Owner only, after streaming quiescence. No runtime bindings or job state escape.
+    [[nodiscard]] std::shared_ptr<Chunk> capture_save_snapshot() const;
     const IVec3& get_coords() const {
         return m_coords;
     }
@@ -179,8 +181,10 @@ public:
     }
     void mark_sdf_generated_current_params() {
         invalidate_near_terrain_snapshot();
-        notify_far_world_change(World::FarWorldAuthorityChange::Terrain);
-        m_terrain_authority.store(false, std::memory_order_release);
+        // Far capture samples pristine terrain from the generator. Filling or
+        // promoting a resident SDF only changes that source if it loses an edit.
+        if (m_terrain_authority.exchange(false, std::memory_order_acq_rel))
+            notify_far_world_change(World::FarWorldAuthorityChange::Terrain);
         // Terrain ownership and provenance change on every path, so cached authority stamps are
         // stale.
         m_hash_revision.fetch_add(1u, std::memory_order_acq_rel);
@@ -311,7 +315,12 @@ public:
     // Re-arms the save-dirty bit WITHOUT touching provenance or the voxel revision (used to
     // transfer water divergence into the existing save selection and to retry after a failed save).
     void mark_dirty_for_save() {
+        m_save_request_generation.fetch_add(1, std::memory_order_acq_rel);
         m_voxel_data_dirty.store(true, std::memory_order_release);
+    }
+    // A retry can be requested while an earlier write of the same revision is in flight.
+    [[nodiscard]] u64 save_request_generation() const {
+        return m_save_request_generation.load(std::memory_order_acquire);
     }
     // Approximate heap footprint: sum of vector capacities * element size, including water and
     // mesh buffers. Used for the parked-bytes budget.
@@ -385,6 +394,28 @@ public:
         std::vector<f32>().swap(pending_heightmap_data);
         std::vector<u8>().swap(pending_material_data);
         set_state(ChunkState::Idle);
+    }
+    // Drops the terrain mesh and queues the chunk for a fresh mesh through the normal
+    // streaming pass (Idle with no pending LOD is what that pass collects). The water mesh
+    // belongs to a different generator and is kept. A chunk with no terrain authority has
+    // nothing to rebuild and is left alone. Call only after workers have drained.
+    // Returns true when the chunk was queued.
+    bool discard_terrain_mesh_for_remesh() {
+        if (sdf_data.empty() && heightmap_data.empty()) {
+            return false;
+        }
+        invalidate_near_terrain_snapshot();
+        std::vector<VoxelVertex>().swap(mesh_vertices);
+        std::vector<u32>().swap(mesh_indices);
+        std::vector<VoxelVertex>().swap(pending_mesh_vertices);
+        std::vector<u32>().swap(pending_mesh_indices);
+        pending_mesh_ready.store(false, std::memory_order_release);
+        pending_mesh_failed.store(false, std::memory_order_release);
+        pending_lod.store(-1, std::memory_order_release);
+        current_lod.store(-1, std::memory_order_release);
+        applied_transition_faces.store(0, std::memory_order_release);
+        set_state(ChunkState::Idle);
+        return true;
     }
     // Call only after workers have drained, when adopting persisted authority.
     // Serialized staging flags cannot represent a job in the current process.
@@ -592,6 +623,7 @@ private:
     mutable std::mutex m_lifecycle_mutex;
     std::weak_ptr<ChunkLifecycleChanges> m_lifecycle_changes;
     std::atomic<bool> m_voxel_data_dirty{false};
+    std::atomic<u64> m_save_request_generation{0};
     std::atomic<u8> m_sdf_provenance{static_cast<u8>(ChunkSdfProvenance::GeneratedCurrentParams)};
     std::atomic<u64> m_hash_revision{0};
     std::atomic<u32> m_voxel_revision{0};

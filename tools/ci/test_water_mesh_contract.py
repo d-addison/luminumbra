@@ -246,11 +246,13 @@ class WaterMeshContract(unittest.TestCase):
         self.assertRegex(self.sampler, r"if \(std::isfinite\(level\) && standing\) \{ "
                          r"contributors\[contributor_count\+\+\] = \{level, 1.0f\}; \}")
         # Clustering depends only on the footprint, so every quad at a corner agrees.
-        self.assertIn("contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM",
+        self.assertIn("contributors[end].level - cluster_min <= kMaxWaterWeldStepM",
                       self.sampler)
         self.assertIn("std::clamp(height, lower, upper)", self.sampler)
         self.assertIn("float reference_surface,", self.sampler)
         self.assertIn("constexpr float kMaxWaterCornerBandM = 0.5f;", self.mesh)
+        # Steps a river takes down a slope stay welded; taller falls stay hard steps.
+        self.assertIn("constexpr float kMaxWaterWeldStepM = 3.0f;", self.mesh)
         calls = re.findall(r"SampleChunkWaterLevel\(([^;]+)\);", self.producer)
         self.assertEqual(len(calls), 4)
         for call in calls:
@@ -305,7 +307,8 @@ class WaterMeshContract(unittest.TestCase):
     def test_native_and_source_regressions_are_registered(self):
         native = source("test/shield/async_water_meshing_test.cpp")
         for name in ("DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations",
-                     "WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners",
+                     "WetNeighboursBeyondTheWeldStepAreNotBlendedIntoCorners",
+                     "RiverSteppingDownASlopeStaysOneWatertightSheet",
                      "NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads",
                      "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights",
                      "MultiLevelGradientsShareOneHeightPerCorner",
@@ -358,7 +361,9 @@ class WaterPreparationContract(unittest.TestCase):
         plan = pipeline.split("Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {", 1)[1].split(
             "void RenderPipeline::execute_stage_opaque_snapshot(", 1)[0]
         self.assertIn("facts.water_has_draws = !m_frame_water_input.draw_items.empty();", plan)
-        self.assertIn("facts.glass_has_work = !m_glass_pane_items.empty() && m_glass_quad_vao != 0;", plan)
+        # Static kit glass meshes also schedule the OIT stages, with or without pane quads.
+        self.assertIn("facts.glass_has_work = (!m_glass_pane_items.empty() && m_glass_quad_vao != 0) || "
+                      "m_gbuffer_pass->static_glass();", plan)
         self.assertIn("facts.glass_can_resolve = m_screen_quad_vao != 0 && "
                       "!(resolve_shader && !resolve_shader->IsValid());", plan)
         self.assertIn("facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;", plan)
@@ -421,16 +426,22 @@ class WaterPreparationContract(unittest.TestCase):
 
     def test_empty_and_overflow_draws_cannot_trigger_caustics(self):
         water = source("src/luminumbra_client/rendering/passes/WaterPass.cpp")
-        execute = water.split("WaterDrawStats WaterPass::execute(", 1)[1].split(
-            "void WaterPass::capture_visibility(", 1)[0]
+        execute = water.split("WaterDrawStats WaterPass::execute(", 1)[1]
         self.assertIn("m_caustics_valid = false;", execute)
         self.assertIn("return WaterPreparationDrawConsumes(item.element_count);", execute)
-        self.assertIn(".water = water_draws, .capture = capture_visibility_requested",
-                      execute)
-        self.assertRegex(execute, r"if \(consumers.caustics\(\)\) \{ generate_caustics\(ctx\); \}")
-        self.assertEqual(execute.count("generate_caustics(ctx)"), 1)
-        self.assertIn("std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max()", water)
-        self.assertIn("m_caustics_valid = true;", water)
+        self.assertIn(".water = water_draws, .capture = capture_visibility_requested", execute)
+        self.assertRegex(execute, r"if \(\(consumers.caustics\(\) \|\| "
+                         r"!PerformanceLevers\(\).Enabled\(PerfLever::WaterCausticsSkip\)\) && "
+                         r"m_textures.generator && m_caustics_shader && m_caustics_shader->IsValid\(\)\) "
+                         r"\{ caustics = \{m_caustics_shader->handle\(\),")
+        self.assertEqual(execute.count("m_caustics_shader->handle()"), 1)
+        self.assertIn(".caustics = caustics,", execute)
+        adapter = source("src/luminumbra_client/rendering/rhi/gl/WaterDraw.cpp")
+        self.assertIn("std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max()", adapter)
+        self.assertIn("if (generator) { generate_caustics(generation, generator, quad, scene, draw.extent); "
+                      "result.generated = true; }", adapter)
+        self.assertEqual(adapter.count("generate_caustics("), 2)
+        self.assertIn("m_caustics_valid = result.generated;", execute)
         helper = source("src/luminumbra_client/rendering/passes/WaterPass.h")
         self.assertIn("return water || capture;", helper)
         self.assertIn("elements != 0 && elements <= "
@@ -466,7 +477,10 @@ class WaterPreparationContract(unittest.TestCase):
         terrain = source("src/luminumbra_client/rendering/TerrainCoverageCapture.cpp")
         terrain = terrain.split("bool RenderPipeline::capture_terrain_coverage(", 1)[1]
         self.assertIn("!m_terrain_coverage_enabled", terrain)
-        self.assertIn('"opaque-scene", context.opaque_scene.id', terrain)
+        self.assertIn("Rhi::capture_coverage_sources(", terrain)
+        self.assertIn("m_lighting_pass->lighting_fbo().opaque_color_texture", terrain)
+        coverage = source("src/luminumbra_client/rendering/rhi/gl/CoverageCapture.cpp")
+        self.assertIn('"opaque-scene", context.opaque_scene.id', coverage)
         shader = source("res/shaders/caustics_generator.frag")
         self.assertNotIn("sampler", shader)
         self.assertEqual(re.findall(r"uniform \w+ (\w+)", shader), ["u_time", "u_resolution"])

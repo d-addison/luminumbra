@@ -814,7 +814,8 @@ void Transaction::Begin(ActiveRegionLedger& ledger,
                                  .changed = false,
                                  .mesh_invalidated = false,
                                  .interior_stepped = false,
-                                 .face_cadence_advanced = false});
+                                 .face_cadence_advanced = false,
+                                 .source_accepted = false});
         }
         std::sort(m_entries.begin(), m_entries.end(), [](const auto& a, const auto& b) {
             return a.live->get_id() < b.live->get_id();
@@ -847,6 +848,29 @@ void Transaction::Begin(ActiveRegionLedger& ledger,
         Rollback();
         throw;
     }
+}
+
+void Transaction::BeginSourceActivity(ActiveRegionLedger& ledger,
+                                      std::uint64_t tick,
+                                      std::span<const std::shared_ptr<Chunk>> participants,
+                                      std::span<const RegionPlan> regions) {
+    Begin(ledger, tick, participants, regions);
+    try {
+        if (m_activity.size() < m_entries.size()) {
+            m_activity.resize(m_entries.size());
+        }
+        for (std::size_t index = 0; index < m_entries.size(); ++index) {
+            m_activity[index].Reset();
+        }
+        m_source_activity = true;
+    } catch (...) {
+        Rollback();
+        throw;
+    }
+}
+
+WaterKernels::ActivityBaseline& Transaction::Activity(Entry& entry) {
+    return m_activity[static_cast<std::size_t>(&entry - m_entries.data())];
 }
 
 const Chunk* Transaction::staged(ChunkID id) const noexcept {
@@ -905,7 +929,11 @@ WaterKernels::Result Transaction::StepInterior(ChunkID id,
         }
         auto& entry = FindEntry(id);
         auto& grid = *entry.grid;
-        const auto result = WaterKernels::StepInterior(grid, shield, inputs);
+        // Source-free interiors keep their existing cadence and calm accounting,
+        // even when a different chunk in the same transaction has a spring.
+        const auto result = m_source_activity && Activity(entry).cells_captured() != 0
+                                ? Activity(entry).StepInterior(grid, shield, inputs)
+                                : WaterKernels::StepInterior(grid, shield, inputs);
         Account(result, grid);
         entry.mesh_invalidated = entry.mesh_invalidated || result.water_mesh_invalidated;
         entry.interior_stepped = true;
@@ -922,6 +950,17 @@ WaterKernels::Result Transaction::StepFace(ChunkID positive, ChunkID other, bool
         auto& b_entry = FindEntry(other);
         auto& a = *a_entry.grid;
         auto& b = *b_entry.grid;
+        if (m_source_activity) {
+            // A completed interior already owns cadence for this tick. Only
+            // border-only endpoints still need a baseline before this seam.
+            if ((!a_entry.interior_stepped && !Activity(a_entry).Capture(a)) ||
+                (!b_entry.interior_stepped && !Activity(b_entry).Capture(b))) {
+                Refuse();
+            }
+            const auto result = WaterKernels::StepSharedFace(a, b, is_x);
+            Account(result, a);
+            return result;
+        }
         const auto before_a = a.water_depth_mm, before_b = b.water_depth_mm;
         const auto result = WaterKernels::StepSharedFace(a, b, is_x);
         Account(result, a);
@@ -973,6 +1012,9 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
         const int old_resolution = grid.current_water_resolution.load();
         if (initialized && old_resolution == resolution) {
             return;
+        }
+        if (m_source_activity && Activity(entry).cells_captured() != 0) {
+            Refuse();
         }
         const auto before = Volume(grid);
         auto old_depth = std::move(grid.water_depth_mm);
@@ -1055,6 +1097,14 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
 
 void Transaction::Inject(const Source& source) {
     try {
+        if (m_source_activity) {
+            auto& entry = FindEntry(source.target);
+            const auto result =
+                Activity(entry).Inject(*entry.grid, source.cell, source.millimetres);
+            Account(result, *entry.grid);
+            entry.source_accepted = entry.source_accepted || result.source_mm != 0;
+            return;
+        }
         auto& grid = Grid(source.target);
         if (source.millimetres < 0 || source.cell >= grid.water_depth_mm.size()) {
             Refuse();
@@ -1074,7 +1124,12 @@ void Transaction::Inject(const Source& source) {
 
 void Transaction::FinishInterior(ChunkID id) {
     try {
-        auto& grid = Grid(id);
+        auto& entry = FindEntry(id);
+        if (m_source_activity && Activity(entry).cells_captured() != 0) {
+            // Finalization is deferred until every seam and injection is staged.
+            return;
+        }
+        auto& grid = *entry.grid;
         // Only interior visits advance calm time. Later seam flux can wake either endpoint.
         if (grid.max_water_delta_last_tick < 0.0001f) {
             grid.ticks_below_threshold = std::min(grid.ticks_below_threshold, 119) + 1;
@@ -1090,7 +1145,8 @@ void Transaction::FinishInterior(ChunkID id) {
 }
 
 void Transaction::Publish(SHIELD_WorldSystem* shield,
-                          std::unordered_set<ChunkID>* mesh_invalidations) {
+                          std::unordered_set<ChunkID>* mesh_invalidations,
+                          std::span<const world::RegionWork> pending_work) {
     // At most one addition per captured participant (<= kMaxResidents). Never copy
     // the pending work set: it can contain unrelated residents from earlier ticks.
     std::vector<ChunkID> added_invalidations;
@@ -1104,6 +1160,14 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
                 entry.live->water_revision() != entry.water_revision) {
                 Refuse();
             }
+            if (m_source_activity && Activity(entry).cells_captured() != 0) {
+                const auto result = Activity(entry).Finalize(
+                    *entry.grid, entry.interior_stepped || entry.source_accepted);
+                if (!result.applied) {
+                    Refuse();
+                }
+                entry.mesh_invalidated = entry.mesh_invalidated || result.water_mesh_invalidated;
+            }
             ValidateStageGrid(*entry.grid);
             volume = AddVolume(volume, Volume(*entry.grid));
             entry.changed = !entry.live->same_water_state(*entry.grid);
@@ -1111,7 +1175,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
         if (volume != m_expectedVolume) {
             Refuse();
         }
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         std::optional<SHIELD_WorldSystem::WaterAuthorityPublication> authority;
         if (shield) {
             std::vector<Chunk*> changed;
@@ -1127,7 +1191,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
             authority.emplace(shield->prepare_water_authority_publication(changed));
         }
         // Recheck ledger admission before preparing mesh additions and committing water.
-        if (!m_ledger->prepare_water_patch(m_patches, m_debts)) {
+        if (!m_ledger->prepare_water_patch(m_patches, m_debts, pending_work)) {
             Refuse();
         }
         if (mesh_invalidations) {
@@ -1162,6 +1226,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
 
 void Transaction::Rollback() noexcept {
     m_ledger = nullptr;
+    m_source_activity = false;
     m_entries.clear();
     m_patches.clear();
     m_debts.clear();
@@ -1188,7 +1253,7 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
         m_rain_mm_per_tick < 0 || m_evap_mm_per_tick < 0 || m_weather_rain_scale_mm < 0) {
         throw std::invalid_argument("Regional water simulation context refused");
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     std::array<Vec3, RegionalWater::kMaxSimulationSources> sources{};
     std::size_t source_count = 0;
     std::vector<RegionalWater::SourceInput> source_inputs;
@@ -1334,7 +1399,7 @@ void WaterSystem::UpdateRegional(entt::registry& registry,
     if (!m_regional_scheduling || m_boot_paused) {
         return;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     if (!m_shield_system || m_shield_system->durable_read_failed() ||
         resident.size() > RegionalWater::kMaxResidents ||
         completed.size() > world::ActiveRegionLedger::kMaxRegions ||
@@ -1400,7 +1465,7 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
                                       std::vector<world::RegionWork>& completed,
                                       std::size_t source_count) {
     RegionalWater::Transaction stage;
-    stage.Begin(ledger, tick, participants, plan.regions);
+    stage.BeginSourceActivity(ledger, tick, participants, plan.regions);
     RegionalWork result;
     result.global_windows = plan.global_windows;
     result.border_windows = plan.border_windows;
@@ -1475,11 +1540,16 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
     completed.reserve(completed.size() + contributions.size());
     static_assert(std::is_nothrow_copy_constructible_v<world::RegionWork>);
     static_assert(std::is_nothrow_swappable_v<RegionalWork>);
-    stage.Publish(m_shield_system, &m_mesh_invalidations);
-    // Every allocation/refusal precedes this tail; the append has reserved capacity.
+    const auto original_size = completed.size();
     for (const auto& [owner, work] : contributions) {
         static_cast<void>(owner);
         completed.push_back(work);
+    }
+    try {
+        stage.Publish(m_shield_system, &m_mesh_invalidations, completed);
+    } catch (...) {
+        completed.resize(original_size);
+        throw;
     }
     m_debug_source_injected_mm += injected;
     m_debug_sources_seen += static_cast<std::int64_t>(source_count);

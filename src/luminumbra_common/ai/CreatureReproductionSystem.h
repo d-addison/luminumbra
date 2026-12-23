@@ -25,6 +25,7 @@
 
 #include "CreatureTickAdmission.h"
 #include "DecompositionSystem.h"
+#include "DistantPolicy.h"
 #include "MateSpatialIndex.h"
 
 #include <algorithm>
@@ -54,9 +55,9 @@ namespace dm = ::Luminumbra::DeterministicMath;
 
 inline constexpr std::uint64_t kReproSeedOffset = 16ull;
 
-// Runtime ownership only: deliberately absent from snapshots, saves, wire and hashes.
-// Replay recreates this tag by re-simulating births. Ambient/founder carcasses retain
-// their historical lifetime, including their entity IDs in the ecology hash.
+// Only offspring participate in newborn carcass cleanup. Regional snapshots
+// preserve this marker so reopening cannot change a carcass's lifetime.
+// Legacy replay recreates it by re-simulating births.
 struct ReproductionBorn {};
 
 struct NewbornCarcassCleanupStats {
@@ -289,6 +290,76 @@ RunMateSeekingOnTick(entt::registry& reg,
     return stats;
 }
 
+// Both tiers express the same inherited genes and create the same durable components.
+inline CreatureGenome InheritedTraits(const Comp::CreatureGenomeComponent& parent) {
+    return {parent.move_speed,
+            parent.vigilance,
+            parent.hunger_threshold,
+            parent.size_scale,
+            parent.vision_cos_half_fov,
+            parent.vision_range,
+            parent.hearing_range};
+}
+
+struct CreatureBirth {
+    CreatureGenome genome;
+    float x, y, z;
+    std::uint32_t generation;
+    bool female;
+    std::uint16_t species_id;
+    std::uint64_t identity = 0;
+};
+
+inline entt::entity CreateCreatureOffspring(entt::registry& reg,
+                                            const CreatureBirth& b,
+                                            const ReproductionTuning& tuning) {
+    const auto child = reg.create();
+    reg.emplace<ReproductionBorn>(child);
+    if (b.identity)
+        reg.emplace<Comp::SimulationIdentityComponent>(child, b.identity);
+    auto& tf = reg.emplace<Comp::TransformComponent>(child);
+    tf.position.x = b.x;
+    tf.position.y = b.y;
+    tf.position.z = b.z;
+    tf.scale = ::Luminumbra::Vec3(b.genome.size_scale);
+
+    auto& cr = reg.emplace<Comp::CreatureComponent>(child);
+    cr.is_predator = false;
+    cr.species_id = b.species_id; // inherit codex species from the mother
+    cr.hunger = 0.5f;
+    cr.stamina = 1.0f;
+    cr.move_speed = b.genome.move_speed;
+
+    reg.emplace<Comp::MortalComponent>(child).lifespan_ticks = tuning.lifespan_ticks;
+    // Reuse the ambient carcass/scavenger/decomposition flow for every newborn.
+    reg.emplace<Comp::DecayComponent>(child).decay_duration = 900u;
+
+    auto& gn = reg.emplace<Comp::CreatureGenomeComponent>(child);
+    gn.move_speed = b.genome.move_speed;
+    gn.vigilance = b.genome.vigilance;
+    gn.hunger_threshold = b.genome.hunger_threshold;
+    gn.size_scale = b.genome.size_scale;
+    gn.vision_cos_half_fov = b.genome.vision_cos_half_fov;
+    gn.vision_range = b.genome.vision_range;
+    gn.hearing_range = b.genome.hearing_range;
+    gn.age_ticks = 0;
+    gn.reproduce_cooldown = tuning.cooldown_ticks; // newborn can't immediately breed
+    gn.generation = b.generation;
+    gn.female = b.female;
+    gn.courting_ticks = 0;
+
+    // express the sensory genes into a PerceptionComponent so the offspring's senses are
+    // genetically determined (vision cone + range, hearing range). PerceptionComponent is pure
+    // data. Sensing also requires AwarenessComponent. The complete persistent
+    // ecology projection includes these traits even while the child is coarse.
+    auto& pc = reg.emplace<Comp::PerceptionComponent>(child);
+    pc.vision_cos_half_fov = b.genome.vision_cos_half_fov;
+    pc.vision_range = b.genome.vision_range;
+    pc.ear.range = b.genome.hearing_range;
+
+    return child;
+}
+
 // PHASE B (run AFTER the physics bridge): advance age/cooldown, accumulate courtship for ready
 // adjacent opposite-sex pairs, and birth one offspring per completed courtship (female-driven
 // so each completion makes exactly one baby; the chosen male is consumed for the tick).
@@ -302,7 +373,8 @@ RunMatingResolveOnTick(entt::registry& reg,
                        const ReproductionTuning& tuning = {},
                        const CreatureSpeciesRegistry* species = nullptr,
                        const CreatureTickAdmission* admission = nullptr,
-                       ::Luminumbra::world::ActiveRegionLedger* identity_ledger = nullptr) {
+                       ::Luminumbra::world::ActiveRegionLedger* identity_ledger = nullptr,
+                       const DistantPolicy* policy = nullptr) {
     CreatureReproductionStats stats;
     auto view = reg.view<Comp::CreatureComponent,
                          Comp::CreatureGenomeComponent,
@@ -356,6 +428,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         }
     };
     PopulationCensus live_counts;
+    DistantPopulation durable_counts;
     bool census_taken = false;
     // Stage only participating parents. Refused birth batches leave even age/cooldown
     // untouched. The legacy lane continues writing directly to its existing components.
@@ -405,15 +478,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         mates.Insert(index, males[index].x, males[index].z);
     }
 
-    struct Birth {
-        CreatureGenome genome;
-        float x, y, z;
-        std::uint32_t generation;
-        bool female;
-        std::uint16_t species_id;
-        std::uint64_t identity = 0;
-    };
-    std::vector<Birth> births;
+    std::vector<CreatureBirth> births;
     std::vector<bool> male_used(males.size(), false);
 
     // Female-driven courtship: each ready female courts her nearest unused ready male in range.
@@ -434,6 +499,14 @@ RunMatingResolveOnTick(entt::registry& reg,
             for (const auto entity : creatures) {
                 ++stats.population_visits;
                 const auto& creature = reg.get<Comp::CreatureComponent>(entity);
+                // Durable caps also count suspended creatures, retained carcasses
+                // and the coarse offspring already admitted this tick.
+                if (policy && reg.all_of<Comp::CreatureRegionComponent>(entity)) {
+                    const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at(
+                        reg.get<Comp::TransformComponent>(entity).position);
+                    if (!policy->TryAdd(durable_counts, creature.species_id, key.x, key.z))
+                        throw std::invalid_argument("Invalid durable creature census");
+                }
                 const auto* mortal = reg.try_get<Comp::MortalComponent>(entity);
                 if ((!admission || admission->Allows(entity)) && !creature.eaten &&
                     (!mortal || mortal->dead == 0)) {
@@ -472,26 +545,25 @@ RunMatingResolveOnTick(entt::registry& reg,
         // Courtship complete -> a baby. Consume this male for the tick.
         const auto male_index = males[best].parent_index;
         const entt::entity maleE = ents[male_index];
-        male_used[best] = true;
         auto& mgn = genome_at(male_index);
+        const auto& mtf = view.get<Comp::TransformComponent>(maleE);
+        CreatureBirth b;
+        b.x = (tf.position.x + mtf.position.x) * 0.5f;
+        b.y = (tf.position.y + mtf.position.y) * 0.5f;
+        b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
+        b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
+        b.species_id = cr.species_id; // offspring inherit the mother's codex species identity
+        if (policy) {
+            const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
+            if (!policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
+                --gn.courting_ticks;
+                continue;
+            }
+        }
+        male_used[best] = true;
 
-        CreatureGenome fG;
-        fG.move_speed = gn.move_speed;
-        fG.vigilance = gn.vigilance;
-        fG.hunger_threshold = gn.hunger_threshold;
-        fG.size_scale = gn.size_scale;
-        fG.vision_cos_half_fov = gn.vision_cos_half_fov;
-        fG.vision_range = gn.vision_range;
-        fG.hearing_range = gn.hearing_range;
-        CreatureGenome mG;
-        mG.move_speed = mgn.move_speed;
-        mG.vigilance = mgn.vigilance;
-        mG.hunger_threshold = mgn.hunger_threshold;
-        mG.size_scale = mgn.size_scale;
-        mG.vision_cos_half_fov = mgn.vision_cos_half_fov;
-        mG.vision_range = mgn.vision_range;
-        mG.hearing_range = mgn.hearing_range;
-
+        const auto fG = InheritedTraits(gn);
+        const auto mG = InheritedTraits(mgn);
         luminumbra::core::DeterministicRng rng = luminumbra::core::DeterministicRng::seeded(
             kReproSeedOffset ^ world_seed,
             (CreatureSeedIdentity(reg, e, stable_identity) * 0x9E3779B97F4A7C15ull) ^
@@ -508,15 +580,8 @@ RunMatingResolveOnTick(entt::registry& reg,
         // hash reads only move_speed/generation/age_ticks, so it is unchanged for genome rosters).
         childG = BreedSensoryInto(childG, fG, mG, rng, ranges);
 
-        const auto& mtf = view.get<Comp::TransformComponent>(maleE);
-        Birth b;
         b.genome = childG;
-        b.x = (tf.position.x + mtf.position.x) * 0.5f;
-        b.y = (tf.position.y + mtf.position.y) * 0.5f;
-        b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
-        b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
         b.female = childFemale;
-        b.species_id = cr.species_id; // offspring inherit the mother's codex species identity
         births.push_back(b);
         live_counts.Increment(cr.species_id);
 
@@ -544,53 +609,8 @@ RunMatingResolveOnTick(entt::registry& reg,
 
     // Create offspring AFTER the read pass (no view invalidation mid-iteration).
     // One child per completed female courtship: ascending mother ID, child ordinal zero.
-    for (const Birth& b : births) {
-        const auto child = reg.create();
-        reg.emplace<ReproductionBorn>(child);
-        if (stable_identity)
-            reg.emplace<Comp::SimulationIdentityComponent>(child, b.identity);
-        auto& tf = reg.emplace<Comp::TransformComponent>(child);
-        tf.position.x = b.x;
-        tf.position.y = b.y;
-        tf.position.z = b.z;
-        tf.scale = ::Luminumbra::Vec3(b.genome.size_scale);
-
-        auto& cr = reg.emplace<Comp::CreatureComponent>(child);
-        cr.is_predator = false;
-        cr.species_id = b.species_id; // inherit codex species from the mother
-        cr.hunger = 0.5f;
-        cr.stamina = 1.0f;
-        cr.move_speed = b.genome.move_speed;
-
-        reg.emplace<Comp::MortalComponent>(child).lifespan_ticks = tuning.lifespan_ticks;
-        // Reuse the ambient carcass/scavenger/decomposition flow for every newborn.
-        reg.emplace<Comp::DecayComponent>(child).decay_duration = 900u;
-
-        auto& gn = reg.emplace<Comp::CreatureGenomeComponent>(child);
-        gn.move_speed = b.genome.move_speed;
-        gn.vigilance = b.genome.vigilance;
-        gn.hunger_threshold = b.genome.hunger_threshold;
-        gn.size_scale = b.genome.size_scale;
-        gn.vision_cos_half_fov = b.genome.vision_cos_half_fov;
-        gn.vision_range = b.genome.vision_range;
-        gn.hearing_range = b.genome.hearing_range;
-        gn.age_ticks = 0;
-        gn.reproduce_cooldown = tuning.cooldown_ticks; // newborn can't immediately breed
-        gn.generation = b.generation;
-        gn.female = b.female;
-        gn.courting_ticks = 0;
-
-        // express the sensory genes into a PerceptionComponent so the offspring's senses are
-        // genetically determined (vision cone + range, hearing range). PerceptionComponent is pure
-        // data — it is not in the ecology hash, and the perception system needs an
-        // AwarenessComponent to act — so this is inert for the canonical hash and only bites where
-        // a roster opts its creatures into sensing. This is the read side that makes sensory
-        // divergence observable.
-        auto& pc = reg.emplace<Comp::PerceptionComponent>(child);
-        pc.vision_cos_half_fov = b.genome.vision_cos_half_fov;
-        pc.vision_range = b.genome.vision_range;
-        pc.ear.range = b.genome.hearing_range;
-
+    for (const CreatureBirth& b : births) {
+        CreateCreatureOffspring(reg, b, tuning);
         ++stats.born;
     }
     return stats;

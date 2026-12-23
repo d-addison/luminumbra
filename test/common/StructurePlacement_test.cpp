@@ -9,9 +9,15 @@
 
 #include "world/StructurePlacement.h"
 
+#include "../support/UniqueTempPath.h"
+
+#include <array>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
 #ifndef LUMINUMBRA_SOURCE_ROOT
@@ -41,6 +47,52 @@ StructureTemplatePool LoadRuin() {
 }
 
 } // namespace
+
+TEST(StructurePlacementTest, RawNulPlacementAndPieceRefusePool) {
+    const Luminumbra::TestSupport::ScopedTempFile placement("structure_bytes_", ".json");
+    const auto directory = placement.Path().parent_path();
+    const auto placement_path = directory / "placement.json";
+    const auto piece_path = directory / "piece.json";
+    const std::string placement_bytes = R"({"spacing":32,"salt":17})";
+    const std::string piece_bytes =
+        R"({"name":"block","boxes":[{"min":[0,0,0],"size":[1,1,1],"material":1}]})";
+    const auto write = [](const fs::path& path, const std::string& bytes) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << bytes;
+        output.close();
+        ASSERT_TRUE(output.good());
+    };
+    write(placement_path, placement_bytes);
+    write(piece_path, piece_bytes);
+    const auto clean = LoadStructureTemplatePool(directory, "fixture");
+    ASSERT_TRUE(clean.ok());
+    ASSERT_EQ(clean.pieces.size(), 1u);
+    EXPECT_EQ(clean.spacing, 32);
+    EXPECT_EQ(clean.salt, 17u);
+    for (const bool corrupt_placement : {true, false}) {
+        SCOPED_TRACE(corrupt_placement);
+        const auto& path = corrupt_placement ? placement_path : piece_path;
+        const auto& bytes = corrupt_placement ? placement_bytes : piece_bytes;
+        for (const auto& invalid : {bytes + '\0',
+                                    bytes + '\0' + "garbage",
+                                    bytes + '\x1a' + '\0' + "garbage",
+                                    '\0' + bytes}) {
+            write(path, invalid);
+            const auto refused = LoadStructureTemplatePool(directory, "fixture");
+            EXPECT_FALSE(refused.ok());
+            EXPECT_TRUE(refused.pieces.empty());
+            ASSERT_EQ(refused.errors.size(), 1u);
+            EXPECT_NE(refused.errors.front().find("raw NUL"), std::string::npos);
+        }
+        write(path, bytes);
+    }
+    const auto restored = LoadStructureTemplatePool(directory, "fixture");
+    ASSERT_TRUE(restored.ok());
+    EXPECT_EQ(restored.content_hash, clean.content_hash);
+    EXPECT_EQ(restored.spacing, clean.spacing);
+    EXPECT_EQ(restored.salt, clean.salt);
+    EXPECT_EQ(restored.pieces.size(), clean.pieces.size());
+}
 
 TEST(StructurePlacementTest, FixturePoolsLoad) {
     StructureTemplatePool cairn = LoadCairn();
@@ -186,4 +238,101 @@ TEST(StructurePlacementTest, AssembledRuinIsDeterministicAndUsesSockets) {
     std::printf("ruin assembled voxel hash (seed 0x1234567890ABCDEF): %016llx voxels=%zu\n",
                 static_cast<unsigned long long>(ComputeAssembledVoxelHash(a)),
                 a.size());
+}
+
+TEST(StructurePlacementTest, EnumerationAndCoordinateBoundsRefuseBeforeScanning) {
+    auto pool = LoadCairn();
+    ASSERT_TRUE(pool.ok());
+    EXPECT_TRUE(
+        SitesInArea(
+            pool, kSeed, std::numeric_limits<int>::min(), 0, std::numeric_limits<int>::max(), 100)
+            .empty());
+    EXPECT_FALSE(LocateNearestSite(pool, kSeed, 0, 0, -1));
+    EXPECT_FALSE(LocateNearestSite(pool, kSeed, 0, 0, 32));
+    EXPECT_FALSE(SiteInCell(pool, kSeed, std::numeric_limits<int>::max(), 0));
+    EXPECT_FALSE(SiteInCell(pool, kSeed, std::numeric_limits<int>::min(), 0));
+    pool.spacing = 0;
+    EXPECT_TRUE(SitesInArea(pool, kSeed, -1, -1, 1, 1).empty());
+    EXPECT_FALSE(LocateNearestSite(pool, kSeed, 0, 0));
+    EXPECT_FALSE(SiteInCell(pool, kSeed, 0, 0));
+    pool.spacing = 96;
+    pool.separation = std::numeric_limits<int>::max();
+    EXPECT_FALSE(SiteInCell(pool, kSeed, 0, 0));
+    pool.separation = 0;
+    pool.density = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(SiteInCell(pool, kSeed, 0, 0));
+}
+
+TEST(StructurePlacementTest, AssemblyRefusesOversizedOrOverflowingGeometryWithoutPartialOutput) {
+    auto pool = LoadCairn();
+    ASSERT_TRUE(pool.ok());
+    const StructureSite site{"cairn", {0, 0, 0}, 1};
+    ASSERT_FALSE(AssembleStructure(pool, site).empty());
+    auto oversized = pool;
+    oversized.pieces[0].boxes[0].size = Luminumbra::IVec3(1000000);
+    EXPECT_TRUE(AssembleStructure(oversized, site).empty());
+    auto negative = pool;
+    negative.pieces[0].boxes[0].size.x = -1;
+    EXPECT_TRUE(AssembleStructure(negative, site).empty());
+    auto too_many = pool;
+    too_many.pieces.resize(kMaxStructurePieces + 1);
+    EXPECT_TRUE(AssembleStructure(too_many, site).empty());
+    auto sockets = pool;
+    sockets.pieces[0].sockets.resize(kMaxStructureSockets + 1);
+    EXPECT_TRUE(AssembleStructure(sockets, site).empty());
+    auto boxes = pool;
+    boxes.pieces[0].boxes.resize(kMaxStructureBoxes + 1);
+    EXPECT_TRUE(AssembleStructure(boxes, site).empty());
+    auto translated = site;
+    translated.origin = Luminumbra::IVec3(std::numeric_limits<int>::max());
+    EXPECT_TRUE(AssembleStructure(pool, translated).empty());
+    // Even an unselected bad piece is rejected; root selection cannot hide malformed content.
+    pool.pieces.push_back(oversized.pieces[0]);
+    EXPECT_TRUE(AssembleStructure(pool, site).empty());
+}
+
+TEST(StructurePlacementTest, ParserBoundsTypesNumbersDepthAndInputBytes) {
+    const std::array<std::string, 7> invalid{{R"({"spacing":1e38})",
+                                              R"({"spacing":"bad"})",
+                                              R"({"separation":2147483647})",
+                                              R"({"density":2})",
+                                              R"({"salt":-1})",
+                                              R"({"salt":18446744073709551615})",
+                                              std::string(33, '[') + "0" + std::string(33, ']')}};
+    for (const auto& bytes : invalid) {
+        SCOPED_TRACE(bytes);
+        const auto pool =
+            LoadStructureTemplatePool(StructuresDir() / "cairn",
+                                      "cairn",
+                                      [&bytes](const fs::path& path, std::string& output) {
+                                          if (path.filename() == "placement.json") {
+                                              output = bytes;
+                                              return true;
+                                          }
+                                          return ReadStructureTemplateFile(path, output);
+                                      });
+        EXPECT_FALSE(pool.ok());
+        EXPECT_FALSE(pool.errors.empty());
+    }
+    const auto huge = LoadStructureTemplatePool(
+        StructuresDir() / "cairn", "cairn", [](const fs::path&, std::string& output) {
+            output.assign(1024u * 1024u + 1, ' ');
+            return true;
+        });
+    EXPECT_FALSE(huge.ok());
+    EXPECT_TRUE(huge.io_failed);
+    const auto unreadable = LoadStructureTemplatePool(
+        StructuresDir() / "cairn", "cairn", [](const fs::path&, std::string&) { return false; });
+    EXPECT_FALSE(unreadable.ok());
+    EXPECT_TRUE(unreadable.io_failed);
+    const auto invalid_box = LoadStructureTemplatePool(
+        StructuresDir() / "cairn", "cairn", [](const fs::path& path, std::string& output) {
+            if (path.filename() != "placement.json") {
+                output = R"({"boxes":[{"size":[1e38,1,1]}]})";
+                return true;
+            }
+            return ReadStructureTemplateFile(path, output);
+        });
+    EXPECT_FALSE(invalid_box.ok());
+    EXPECT_FALSE(invalid_box.errors.empty());
 }

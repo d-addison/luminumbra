@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -41,6 +42,7 @@
 #include "luminumbra_common/components/InstinctComponents.h"
 #include "luminumbra_common/core/CrashReport.h"
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/GnsTransport.h" // body #ifdef LUMINUMBRA_ENABLE_GNS
@@ -78,10 +80,12 @@ bool HasWorldPresets(const fs::path& candidate) {
 // working directory and the executable directory until a directory carrying
 // the world presets is found.
 fs::path ResolveServerRoot(const char* argv0) {
+    namespace Filesystem = Luminumbra::Filesystem;
     std::error_code ec;
+    const auto executable = Filesystem::ExecutablePath(argv0);
     const fs::path starts[] = {
         fs::current_path(ec),
-        (argv0 && argv0[0] != '\0') ? fs::absolute(fs::path(argv0).parent_path(), ec) : fs::path(),
+        executable.empty() ? fs::path() : Filesystem::AbsolutePath(executable.parent_path(), ec),
     };
     for (const fs::path& start : starts) {
         fs::path probe = start;
@@ -121,8 +125,30 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         return argv[++i];
     };
 
+    bool terrain_inputs = true;
+    const auto tick_count = [&](const char* value) {
+        const std::string_view digits(value);
+        if (digits.empty() || digits.find_first_not_of("0123456789") != std::string_view::npos) {
+            terrain_inputs = false;
+        }
+        return std::strtoull(value, nullptr, 10);
+    };
+    bool fixed_route_inputs = true;
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
+        // Fixed workloads must never silently ignore a conflicting mode or override.
+        const std::string_view flag(arg);
+        if (flag != "--edited-terrain" && flag != "--heavy" && flag != "--smoke" &&
+            flag != "--ticks" && flag != "--heavy-resim" && flag != "--root" &&
+            flag != "--artifact" && flag != "--crash-dir" && flag != "--no-audio" &&
+            flag != "--preset" && flag != "--seed" && flag != "--systems-config" &&
+            flag != "--preset-json" && flag != "--radius" && flag != "--collision-radius" &&
+            flag != "--test-streaming-radius-cap" && flag != "--autosave-ticks") {
+            terrain_inputs = false;
+        }
+        if (flag != "--residency-route" && flag != "--root" && flag != "--artifact" &&
+            flag != "--crash-dir" && flag != "--no-audio")
+            fixed_route_inputs = false;
         if (std::strcmp(arg, "--wind-bench") == 0) {
             options.wind_bench = true;
         } else if (std::strcmp(arg, "--weather-bench") == 0) {
@@ -131,11 +157,23 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             options.aether_bench = true;
         } else if (std::strcmp(arg, "--smoke") == 0) {
             options.smoke = true;
+        } else if (std::strcmp(arg, "--populated-continuation") == 0) {
+            options.populated_continuation = true;
+        } else if (std::strcmp(arg, "--residency-route") == 0) {
+            if (const char* v = next_value(i)) {
+                if (!options.residency_route.empty() || !*v)
+                    options.parse_error = true;
+                options.residency_route = v;
+            }
         } else if (std::strcmp(arg, "--heavy") == 0) {
             options.heavy = true;
+        } else if (std::strcmp(arg, "--edited-terrain") == 0) {
+            options.edited_terrain = true;
+            options.heavy = true;
         } else if (std::strcmp(arg, "--heavy-resim") == 0) {
-            if (const char* v = next_value(i))
-                options.heavy_resim = std::strtoull(v, nullptr, 10);
+            if (const char* v = next_value(i)) {
+                options.heavy_resim = tick_count(v);
+            }
         } else if (std::strcmp(arg, "--record") == 0) {
             if (const char* v = next_value(i))
                 options.record_path = v;
@@ -194,8 +232,9 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             if (const char* v = next_value(i))
                 options.world_id = v;
         } else if (std::strcmp(arg, "--ticks") == 0) {
-            if (const char* v = next_value(i))
-                options.ticks = std::strtoull(v, nullptr, 10);
+            if (const char* v = next_value(i)) {
+                options.ticks = tick_count(v);
+            }
         } else if (std::strcmp(arg, "--radius") == 0) {
             if (const char* v = next_value(i))
                 options.parse_error =
@@ -211,7 +250,7 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
                 options.test_streaming_radius_cap = std::atoi(v);
         } else if (std::strcmp(arg, "--autosave-ticks") == 0) {
             if (const char* v = next_value(i)) {
-                options.autosave_ticks = std::strtoull(v, nullptr, 10);
+                options.autosave_ticks = tick_count(v);
                 options.autosave_ticks_explicit = true;
             }
         } else if (std::strcmp(arg, "--parked-bytes-limit") == 0) {
@@ -243,6 +282,16 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             const char* value = next_value(i);
             if (!value || !options.regional_cadence_workload.SetAnchors(value)) {
                 LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires one of 1, 8, 32, 64");
+                options.parse_error = true;
+            }
+        } else if (std::strcmp(arg, "--regional-cadence-pass") == 0) {
+            const char* value = next_value(i);
+            if (value && std::strcmp(value, "1") == 0) {
+                options.regional_cadence_pass = 1;
+            } else if (value && std::strcmp(value, "2") == 0) {
+                options.regional_cadence_pass = 2;
+            } else {
+                LUMINUMBRA_CORE_ERROR("--regional-cadence-pass requires 1 or 2");
                 options.parse_error = true;
             }
         } else if (std::strcmp(arg, "--sim-budget") == 0) {
@@ -314,8 +363,26 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             options.parse_error = true;
         }
     }
+    if (options.edited_terrain &&
+        (!terrain_inputs || options.artifact_path.empty() || options.seed.empty() ||
+         options.ticks == 0 || options.ticks > 54000 || options.heavy_resim == 0 ||
+         options.heavy_resim > 54000 ||
+         (options.autosave_ticks_explicit && options.autosave_ticks != 0))) {
+        LUMINUMBRA_CORE_ERROR(
+            "Edited terrain requires a fresh heavy run, 1 to 54000 ticks per leg, "
+            "no autosaves and --artifact");
+        options.parse_error = true;
+    }
+    if (!options.residency_route.empty() && !fixed_route_inputs) {
+        LUMINUMBRA_CORE_ERROR("The residency route requires standalone fixed inputs");
+        options.parse_error = true;
+    }
     if (!options.regional_cadence_workload.Valid()) {
         LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires --regional-cadence-workload");
+        options.parse_error = true;
+    }
+    if (const std::string refusal = options.RegionalCadencePassRefusal(); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", refusal);
         options.parse_error = true;
     }
     return options;
@@ -381,10 +448,13 @@ int main(int argc, char* argv[]) {
     ServerCliOptions options = ParseOptions(argc, argv);
     if (options.parse_error) {
         LUMINUMBRA_CORE_ERROR(
-            "Usage: luminumbra_server_app [--smoke] [--water-smoke] [--sim-budget] [--no-audio] "
+            "Usage: luminumbra_server_app [--smoke] [--populated-continuation] [--water-smoke] "
+            "[--residency-route <full|slice|full-control|slice-control>] "
+            "[--sim-budget] [--no-audio] "
             "[--sim-budget-profile <path>] [--regional-cadence-workload "
-            "[--regional-cadence-anchors <1|8|32|64>]] "
-            "[--heavy [--heavy-resim <n>]] "
+            "[--regional-cadence-anchors <1|8|32|64>] [--regional-cadence-pass <1|2> "
+            "--artifact <path>]] "
+            "[--heavy [--heavy-resim <n>]] [--edited-terrain --artifact <path>] "
             "[--record <path>] [--replay <path>] [--mutate-replay-fixture <path>] "
             "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-corrupt-tick <t>] "
             "[--lockstep-dump <path>]] "
@@ -445,6 +515,15 @@ int main(int argc, char* argv[]) {
         options.preset_json_override = std::move(json_text);
     }
 
+    if (!options.residency_route.empty()) {
+        return RunMovingResidency(options);
+    }
+    if (options.populated_continuation) {
+        if (!options.SupportsRegionalCadenceWorkload() || options.regional_cadence_workload ||
+            options.sim_budget || options.smoke)
+            return 2;
+        return RunPopulatedContinuation(options);
+    }
     if (!options.mutate_replay_fixture.empty()) {
         return RunMutateReplayFixture(options);
     }

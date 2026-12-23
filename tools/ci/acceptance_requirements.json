@@ -21,8 +21,8 @@
     {
       "id": "dw.intro.006",
       "source": "docs/distant-world.md#distant-world-and-distant-simulation-contract",
-      "quote": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).",
-      "text": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320)."
+      "quote": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).",
+      "text": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610)."
     },
     {
       "id": "dw.intro.007",
@@ -501,26 +501,32 @@
     {
       "id": "dw.vertical.005",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "At 16 m and beyond, the noise-carved cave terms alias when point-sampled, so two representations are qualified against each other before the ladder is fixed: a band-limited field (noise caves to 4 km, analytic surface op",
-      "text": "At 16 m and beyond, the noise-carved cave terms alias when point-sampled, so two representations are qualified against each other before the ladder is fixed: a band-limited field (noise caves to 4 km, analytic surface openings to 16 km) and a filtered field (noise caves at every tier at higher tile cost)."
+      "quote": "Both coarse modes keep analytic openings to 16 km and filter noise at V3, while `BoxFiltered` also filters noise at V4 and V5.",
+      "text": "Both coarse modes keep analytic openings to 16 km and filter noise at V3, while `BoxFiltered` also filters noise at V4 and V5."
     },
     {
       "id": "dw.vertical.006",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "The design review chooses from measured aliasing and cost on the cave-dense preset;",
-      "text": "The design review chooses from measured aliasing and cost on the cave-dense preset;"
+      "quote": "The [cave-dense review](@ref far-cave-measurement) selects `BandLimited` for its steadier silhouette and lower geometry cost beyond the 4 km noise cutoff.",
+      "text": "The [cave-dense review](@ref far-cave-measurement) selects `BandLimited` for its steadier silhouette and lower geometry cost beyond the 4 km noise cutoff."
     },
     {
       "id": "dw.vertical.007",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "the band-limited field is the recorded fallback.",
-      "text": "the band-limited field is the recorded fallback."
+      "quote": "At V5, `BandLimited` retained 97.29% of the V2 surface profile with 0.26% phase flips and 33,244 triangles, while `BoxFiltered` retained 11.74% with 30.49% flips and 126,554 triangles.",
+      "text": "At V5, `BandLimited` retained 97.29% of the V2 surface profile with 0.26% phase flips and 33,244 triangles, while `BoxFiltered` retained 11.74% with 30.49% flips and 126,554 triangles."
+    },
+    {
+      "id": "dw.vertical.013",
+      "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
+      "quote": "`BandLimited` lost all 12 reference mouth centres at V5 while `BoxFiltered` retained 10 but opened 88.34% of the columns blocked in V2.",
+      "text": "`BandLimited` lost all 12 reference mouth centres at V5 while `BoxFiltered` retained 10 but opened 88.34% of the columns blocked in V2."
     },
     {
       "id": "dw.vertical.008",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "Whatever is chosen, openings, overhangs and arches remain silhouette features to the full radius, and the acceptance stations include deep interiors and distant mouths beyond the noise-cave cutoff, not only within it.",
-      "text": "Whatever is chosen, openings, overhangs and arches remain silhouette features to the full radius, and the acceptance stations include deep interiors and distant mouths beyond the noise-cave cutoff, not only within it."
+      "quote": "Openings, overhangs and arches must still retain their silhouettes to the full radius, and acceptance stations must cover deep interiors and distant mouths beyond the noise cutoff.",
+      "text": "Openings, overhangs and arches must still retain their silhouettes to the full radius, and acceptance stations must cover deep interiors and distant mouths beyond the noise cutoff."
     },
     {
       "id": "dw.overlay.001",
@@ -1173,14 +1179,14 @@
     {
       "id": "dw.persistence.013",
       "source": "docs/distant-world.md#persistence-and-format-contract",
-      "quote": "| `plant-entities.json` (PLANNED replacement: `luminumbra.plants.v2`;",
-      "text": "| `plant-entities.json` (PLANNED replacement: `luminumbra.plants.v2`;"
+      "quote": "| `plant-entities.json` (`luminumbra.plants.v2`;",
+      "text": "| `plant-entities.json` (`luminumbra.plants.v2`;"
     },
     {
       "id": "dw.persistence.014",
       "source": "docs/distant-world.md#persistence-and-format-contract",
-      "quote": "the shipped payload and identity sidecar remain until activation) | `<save>/chunks/region/` unchanged | PLANNED: refuse an existing save without the v2 envelope;",
-      "text": "the shipped payload and identity sidecar remain until activation) | `<save>/chunks/region/` unchanged | PLANNED: refuse an existing save without the v2 envelope;"
+      "quote": "empty rosters retain the shared cursor) | `<save>/chunks/region/` unchanged | refuse an existing save without the v2 envelope;",
+      "text": "empty rosters retain the shared cursor) | `<save>/chunks/region/` unchanged | refuse an existing save without the v2 envelope;"
     },
     {
       "id": "dw.persistence.015",
@@ -1629,8 +1635,8 @@
     {
       "id": "ar.scope.006",
       "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-      "quote": "consumer-specific activation and qualification remain separate from the ledger switch.",
-      "text": "consumer-specific activation and qualification remain separate from the ledger switch."
+      "quote": "the active-region gate selects fixed-tick water and scheduling based on simulation ownership.",
+      "text": "the active-region gate selects fixed-tick water and scheduling based on simulation ownership."
     },
     {
       "id": "ar.activation.001",
@@ -1953,8 +1959,8 @@
     {
       "id": "ar.activation.054",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "The server saves and exits with status 3, the client saves and quits, and replay recording aborts without a schedule trace.",
-      "text": "The server saves and exits with status 3, the client saves and quits, and replay recording aborts without a schedule trace."
+      "quote": "The server saves and exits with status 3, even when the fault comes after its last tick, or with status 1 when only that save failed, the client saves and quits, and replay recording aborts without a schedule trace.",
+      "text": "The server saves and exits with status 3, even when the fault comes after its last tick, or with status 1 when only that save failed, the client saves and quits, and replay recording aborts without a schedule trace."
     },
     {
       "id": "ar.activation.055",
@@ -2027,12 +2033,6 @@
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "Indexed saves use one compound transaction across chunk, plant, energy, ledger and metadata writers, including flag-off sessions writing an already indexed destination.",
       "text": "Indexed saves use one compound transaction across chunk, plant, energy, ledger and metadata writers, including flag-off sessions writing an already indexed destination."
-    },
-    {
-      "id": "ar.file.007",
-      "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Ordinary unindexed flag-off saves retain their existing bytes and partial-progress failure behavior.",
-      "text": "Ordinary unindexed flag-off saves retain their existing bytes and partial-progress failure behavior."
     },
     {
       "id": "ar.file.008",
@@ -2715,14 +2715,14 @@
     {
       "id": "ar.fixtures.004",
       "source": "docs/active-regions.md#verification-fixtures",
-      "quote": "The metadata byte-layout oracle remains `DefaultOffKeepsLegacyMetadataBytesAndTickZeroLoad`;",
-      "text": "The metadata byte-layout oracle remains `DefaultOffKeepsLegacyMetadataBytesAndTickZeroLoad`;"
+      "quote": "The metadata byte-layout oracle is `ExplicitlyDisabledKeepsLegacyMetadataBytesAndTickZeroLoad`.",
+      "text": "The metadata byte-layout oracle is `ExplicitlyDisabledKeepsLegacyMetadataBytesAndTickZeroLoad`."
     },
     {
       "id": "ar.fixtures.005",
       "source": "docs/active-regions.md#verification-fixtures",
-      "quote": "creation timestamps are observations rather than pinned fixture inputs.",
-      "text": "creation timestamps are observations rather than pinned fixture inputs."
+      "quote": "Creation timestamps come from the session under test.",
+      "text": "Creation timestamps come from the session under test."
     },
     {
       "id": "ar.fixtures.006",
@@ -2735,12 +2735,6 @@
       "source": "docs/active-regions.md#verification-fixtures",
       "quote": "these fixtures are never installed as runtime data.",
       "text": "these fixtures are never installed as runtime data."
-    },
-    {
-      "id": "ar.fixtures.008",
-      "source": "docs/active-regions.md#verification-fixtures",
-      "quote": "The unchanged LMR1/manifest validators supply their corruption and future-version refusals.",
-      "text": "The unchanged LMR1/manifest validators supply their corruption and future-version refusals."
     },
     {
       "id": "ar.fixtures.009",
@@ -2757,8 +2751,8 @@
     {
       "id": "ar.fixtures.011",
       "source": "docs/active-regions.md#verification-fixtures",
-      "quote": "`DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks every output file against the fixture: plant roster, `r.0.0.lmr`, and manifest, with no `r.1.0.lmr`.",
-      "text": "`DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks every output file against the fixture: plant roster, `r.0.0.lmr`, and manifest, with no `r.1.0.lmr`."
+      "quote": "`DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks the plant roster, `r.0.0.lmr`, manifest and snapshot index against the fixture, with no `r.1.0.lmr`.",
+      "text": "`DisabledPlantRosterThenMultiRegionEditMatchesDevelHashAndExactSaveBytes` checks the plant roster, `r.0.0.lmr`, manifest and snapshot index against the fixture, with no `r.1.0.lmr`."
     },
     {
       "id": "ar.fixtures.012",
@@ -2789,6 +2783,24 @@
       "source": "docs/active-regions.md#verification-fixtures",
       "quote": "Missing or changed fixture bytes still fail the tests.",
       "text": "Missing or changed fixture bytes still fail the tests."
+    },
+    {
+      "id": "ar.fixtures.017",
+      "source": "docs/active-regions.md#verification-fixtures",
+      "quote": "Each indexed manifest includes the terrain generation revision and the authority rules revision, and uses the v2 manifest schema.",
+      "text": "Each indexed manifest includes the terrain generation revision and the authority rules revision, and uses the v2 manifest schema."
+    },
+    {
+      "id": "ar.fixtures.018",
+      "source": "docs/active-regions.md#verification-fixtures",
+      "quote": "The historical files remain unchanged and each fixture stores its new plant, manifest and index bytes in the `v2/` subdirectory.",
+      "text": "The historical files remain unchanged and each fixture stores its new plant, manifest and index bytes in the `v2/` subdirectory."
+    },
+    {
+      "id": "ar.fixtures.019",
+      "source": "docs/active-regions.md#verification-fixtures",
+      "quote": "See [world format compatibility](engine-guide.md).",
+      "text": "See [world format compatibility](engine-guide.md)."
     },
     {
       "id": "ar.history.016",
@@ -2973,8 +2985,26 @@
     {
       "id": "dw.calendar.017",
       "source": "docs/distant-world.md#simulation-clock-and-calendar",
-      "quote": "With `sim.active_regions` disabled, opening a world restarts the tick counter at zero and biological consumers retain their legacy periods.",
-      "text": "With `sim.active_regions` disabled, opening a world restarts the tick counter at zero and biological consumers retain their legacy periods."
+      "quote": "With `sim.active_regions` disabled, a world that has ticked records the completed tick in the optional `legacyAmbientTick` key of `world_info.json`, and opening it resumes the tick counter there so wind, weather and Aether field state and their hash components match the live world.",
+      "text": "With `sim.active_regions` disabled, a world that has ticked records the completed tick in the optional `legacyAmbientTick` key of `world_info.json`, and opening it resumes the tick counter there so wind, weather and Aether field state and their hash components match the live world."
+    },
+    {
+      "id": "dw.calendar.065",
+      "source": "docs/distant-world.md#simulation-clock-and-calendar",
+      "quote": "A world that never ticked omits the key, and an older save without the key opens at tick zero.",
+      "text": "A world that never ticked omits the key, and an older save without the key opens at tick zero."
+    },
+    {
+      "id": "dw.calendar.066",
+      "source": "docs/distant-world.md#simulation-clock-and-calendar",
+      "quote": "An invalid key value refuses the open.",
+      "text": "An invalid key value refuses the open."
+    },
+    {
+      "id": "dw.calendar.067",
+      "source": "docs/distant-world.md#simulation-clock-and-calendar",
+      "quote": "Biological consumers retain their legacy periods.",
+      "text": "Biological consumers retain their legacy periods."
     },
     {
       "id": "dw.calendar.018",
@@ -3279,14 +3309,14 @@
     {
       "id": "ar.activation.062",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "On the first ownership probe of a tick, the host builds one set of pending work keys and all resident chunk region keys, including pristine and `Loading` chunks.",
-      "text": "On the first ownership probe of a tick, the host builds one set of pending work keys and all resident chunk region keys, including pristine and `Loading` chunks."
+      "quote": "On the first ownership probe that needs it each tick, the host collects region keys for pending work, plants and live creatures.",
+      "text": "On the first ownership probe that needs it each tick, the host collects region keys for pending work, plants and live creatures."
     },
     {
       "id": "ar.activation.063",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "These residents protect scheduling history even when they contribute no frozen content.",
-      "text": "These residents protect scheduling history even when they contribute no frozen content."
+      "quote": "Edits protect scheduling history through the ledger even after a chunk is parked, while pristine or `Loading` chunks alone cannot retain it.",
+      "text": "Edits protect scheduling history through the ledger even after a chunk is parked, while pristine or `Loading` chunks alone cannot retain it."
     },
     {
       "id": "ar.activation.064",
@@ -3453,20 +3483,20 @@
     {
       "id": "dw.vertical.010",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "The packaged `worlds/atlas/presets/cave_dense.json` now uses revision 8;",
-      "text": "The packaged `worlds/atlas/presets/cave_dense.json` now uses revision 8;"
+      "quote": "The packaged `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.",
+      "text": "The packaged `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3."
     },
     {
       "id": "dw.vertical.011",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "the revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.",
-      "text": "the revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`."
+      "quote": "The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.",
+      "text": "The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`."
     },
     {
       "id": "dw.vertical.012",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "See the shipping preset identities under \"Shipping defaults\" in the [engine guide](engine-guide.md) before comparing captures or synchronizing the game repository's fixture and identity sidecar.",
-      "text": "See the shipping preset identities under \"Shipping defaults\" in the [engine guide](engine-guide.md) before comparing captures or synchronizing the game repository's fixture and identity sidecar."
+      "quote": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies.",
+      "text": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies."
     },
     {
       "id": "dw.regions.029",
@@ -3519,14 +3549,14 @@
     {
       "id": "ar.scope.008",
       "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-      "quote": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).",
-      "text": "Regional continuation performance/default enablement is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320)."
+      "quote": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).",
+      "text": "In v0.3.3, active regions select idle eviction independent of streamed chunks and fixed-tick regional water by default, with profiling deferred to v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610)."
     },
     {
       "id": "ar.scope.009",
       "source": "docs/active-regions.md#active-region-ledger-and-scheduler",
-      "quote": "These consumers retain their individual activation gates.",
-      "text": "These consumers retain their individual activation gates."
+      "quote": "Disabling active regions also disables regional water.",
+      "text": "Disabling active regions also disables regional water."
     },
     {
       "id": "ar.scope.010",
@@ -3545,6 +3575,18 @@
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "Presets now use revision 8 with revision-6 omission compatibility and frozen packaged-preset fallback.",
       "text": "Presets now use revision 8 with revision-6 omission compatibility and frozen packaged-preset fallback."
+    },
+    {
+      "id": "ar.file.120",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior.",
+      "text": "Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior."
+    },
+    {
+      "id": "ar.file.121",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 24](@ref simulation-authority-compatibility).",
+      "text": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility) and [authority rules revision 24](@ref simulation-authority-compatibility)."
     },
     {
       "id": "dw.calendar.024",
@@ -3809,6 +3851,30 @@
       "source": "docs/active-regions.md#activation-and-ordering",
       "quote": "ARL1 bytes and timestamps are unchanged;",
       "text": "ARL1 bytes and timestamps are unchanged;"
+    },
+    {
+      "id": "ar.activation.068",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "The session synchronizes the populated flag with admitted creature owners before scheduling, after movement and births, and at save/load boundaries.",
+      "text": "The session synchronizes the populated flag with admitted creature owners before scheduling, after movement and births, and at save/load boundaries."
+    },
+    {
+      "id": "ar.activation.069",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "Creatures sharing a region hold it until the final departure.",
+      "text": "Creatures sharing a region hold it until the final departure."
+    },
+    {
+      "id": "ar.activation.070",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "Releasing the flag leaves every other eviction condition in force, including ambient pages and completed work.",
+      "text": "Releasing the flag leaves every other eviction condition in force, including ambient pages and completed work."
+    },
+    {
+      "id": "ar.activation.071",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "Live runtime-only creatures also protect their current region through the ownership probe.",
+      "text": "Live runtime-only creatures also protect their current region through the ownership probe."
     },
     {
       "id": "dw.station.001",
@@ -4495,12 +4561,6 @@
       "text": "malformed, unreadable, oversized or future control files refuse admission."
     },
     {
-      "id": "indexed.persistence.007",
-      "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
-      "text": "Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
-    },
-    {
       "id": "indexed.persistence.008",
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "LMR1 payload version 2 and the snapshot index schema remain unchanged;",
@@ -4592,289 +4652,289 @@
     },
     {
       "id": "sim.identity.002",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED for v0.3.3 (in preparation), issue #629: the following identity and plant-format contracts supersede the earlier plant sidecar and region-only identity/hash plan at activation;",
-      "text": "PLANNED for v0.3.3 (in preparation), issue #629: the following identity and plant-format contracts supersede the earlier plant sidecar and region-only identity/hash plan at activation;"
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Issue #629 replaces the plant sidecar with an indexed roster in both region modes.",
+      "text": "Issue #629 replaces the plant sidecar with an indexed roster in both region modes."
     },
     {
       "id": "sim.identity.003",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "none is shipped by this declaration.",
-      "text": "none is shipped by this declaration."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Plants use the same simulation IDs as persisted creatures.",
+      "text": "Plants use the same simulation IDs as persisted creatures."
     },
     {
       "id": "sim.identity.004",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "Preparatory work leaves shipping sessions, saved bytes, hashes, fixtures, `kAuthorityRulesRevision` and effective configuration identity unchanged until activation.",
-      "text": "Preparatory work leaves shipping sessions, saved bytes, hashes, fixtures, `kAuthorityRulesRevision` and effective configuration identity unchanged until activation."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "The plant format, ordering and hash changes raise `kAuthorityRulesRevision` from 17 to 18.",
+      "text": "The plant format, ordering and hash changes raise `kAuthorityRulesRevision` from 17 to 18."
     },
     {
       "id": "sim.identity.005",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "PLANNED: every authoritative ECS participant has one immutable `SimulationIdentityComponent::id` before participation, shared across all its simulation roles;",
       "text": "PLANNED: every authoritative ECS participant has one immutable `SimulationIdentityComponent::id` before participation, shared across all its simulation roles;"
     },
     {
       "id": "sim.identity.006",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "ground objects retain `GroundObject::id` from the same allocator without an ECS wrapper.",
       "text": "ground objects retain `GroundObject::id` from the same allocator without an ECS wrapper."
     },
     {
       "id": "sim.identity.007",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "The sole cursor belongs to `ActiveRegionLedger` in both region modes: IDs are in `[1, 2^63)`, next cursor in `[1, 2^63]`, zero is invalid and `2^63` means exhausted;",
       "text": "The sole cursor belongs to `ActiveRegionLedger` in both region modes: IDs are in `[1, 2^63)`, next cursor in `[1, 2^63]`, zero is invalid and `2^63` means exhausted;"
     },
     {
       "id": "sim.identity.008",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "issued IDs are never recycled, including after extinction.",
       "text": "issued IDs are never recycled, including after extinction."
     },
     {
       "id": "sim.identity.009",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "PLANNED: missing or duplicate identities refuse participant admission without runtime-handle fallback;",
       "text": "PLANNED: missing or duplicate identities refuse participant admission without runtime-handle fallback;"
     },
     {
       "id": "sim.identity.010",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "render-only dressing consumes no IDs, births use ascending parent identity then child ordinal, and boot or asynchronous sources publish in deterministic source order at an authoritative tick boundary.",
       "text": "render-only dressing consumes no IDs, births use ascending parent identity then child ordinal, and boot or asynchronous sources publish in deterministic source order at an authoritative tick boundary."
     },
     {
       "id": "sim.identity.011",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "Species IDs, network client IDs, chunk coordinates, rendering handles and replication's `uint32_t` session aliases remain separate identifiers;",
       "text": "Species IDs, network client IDs, chunk coordinates, rendering handles and replication's `uint32_t` session aliases remain separate identifiers;"
     },
     {
       "id": "sim.identity.012",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "simulation IDs are never narrowed into replication aliases.",
       "text": "simulation IDs are never narrowed into replication aliases."
     },
     {
       "id": "sim.identity.013",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED: one mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor.",
-      "text": "PLANNED: one mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "One mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor.",
+      "text": "One mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor."
     },
     {
       "id": "sim.identity.014",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "Existing saves with v1, a sidecar, an unknown version or no v2 envelope refuse before publication with an unsupported-format diagnostic;",
       "text": "Existing saves with v1, a sidecar, an unknown version or no v2 envelope refuse before publication with an unsupported-format diagnostic;"
     },
     {
       "id": "sim.identity.015",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "no converter exists, while a genuinely absent world remains a clean bootstrap.",
       "text": "no converter exists, while a genuinely absent world remains a clean bootstrap."
     },
     {
       "id": "sim.identity.016",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED: the envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence;",
-      "text": "PLANNED: the envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence;"
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "The envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence;",
+      "text": "The envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence;"
     },
     {
       "id": "sim.identity.017",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "any saved ledger allocator TLV must equal the envelope cursor.",
       "text": "any saved ledger allocator TLV must equal the envelope cursor."
     },
     {
       "id": "sim.identity.018",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record;",
-      "text": "PLANNED admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record;"
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record;",
+      "text": "Admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record;"
     },
     {
       "id": "sim.identity.019",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "exact fields, unsigned representations, duplicates, finite/domain values, ownership, stamps and aggregate sizes are checked before proportional allocation or conversion.",
       "text": "exact fields, unsigned representations, duplicates, finite/domain values, ownership, stamps and aggregate sizes are checked before proportional allocation or conversion."
     },
     {
       "id": "sim.identity.020",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED: mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor.",
-      "text": "PLANNED: mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "In v2, mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor.",
+      "text": "In v2, mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor."
     },
     {
       "id": "sim.identity.021",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED: both region modes use the indexed transaction, validating all payloads and consistency before writes, publishing metadata/index last and retiring the sidecar transactionally;",
-      "text": "PLANNED: both region modes use the indexed transaction, validating all payloads and consistency before writes, publishing metadata/index last and retiring the sidecar transactionally;"
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Both region modes publish the index after validating the staged plant, ground, creature and ledger members.",
+      "text": "Both region modes publish the index after validating the staged plant, ground, creature and ledger members."
     },
     {
       "id": "sim.identity.022",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "refusal preserves live state, prior committed bytes and dirty acknowledgements.",
-      "text": "refusal preserves live state, prior committed bytes and dirty acknowledgements."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "A refusal preserves live state, prior committed bytes and dirty acknowledgements.",
+      "text": "A refusal preserves live state, prior committed bytes and dirty acknowledgements."
     },
     {
       "id": "sim.identity.023",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "PLANNED creature scope is session-only until issue #137: creatures keep their ID through movement, reproduction, mortality and carcass decay, but this work adds no creature save records or distant creature simulation.",
-      "text": "PLANNED creature scope is session-only until issue #137: creatures keep their ID through movement, reproduction, mortality and carcass decay, but this work adds no creature save records or distant creature simulation."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Creature identity was session-only until issue #137 and regional saves now preserve the IDs of admitted creatures, including carcasses.",
+      "text": "Creature identity was session-only until issue #137 and regional saves now preserve the IDs of admitted creatures, including carcasses."
     },
     {
       "id": "sim.identity.024",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "Saving preserves the cursor consumed by creatures and other sources even with no surviving plants;",
       "text": "Saving preserves the cursor consumed by creatures and other sources even with no surviving plants;"
     },
     {
       "id": "sim.identity.025",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "source": "docs/distant-world.md#stable-simulation-identity",
       "quote": "wildlife recreated after reopening is a new incarnation with new IDs, without inferred old identities.",
       "text": "wildlife recreated after reopening is a new incarnation with new IDs, without inferred old identities."
     },
     {
       "id": "sim.identity.026",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "Issue #137 must persist existing creature IDs, complete evolution-relevant state, references and promotion/coarse state, restoring IDs before components and resolving references after record admission;",
-      "text": "Issue #137 must persist existing creature IDs, complete evolution-relevant state, references and promotion/coarse state, restoring IDs before components and resolving references after record admission;"
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "The loader restores existing creature IDs before gameplay components and resolves references after record admission;",
+      "text": "The loader restores existing creature IDs before gameplay components and resolves references after record admission;"
     },
     {
       "id": "sim.identity.027",
-      "source": "docs/distant-world.md#planned-stable-simulation-identity",
-      "quote": "plant continuation comparisons hold external wildlife inputs equivalent until then.",
-      "text": "plant continuation comparisons hold external wildlife inputs equivalent until then."
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "references to plants use the same shared ID with or without a regional owner.",
+      "text": "references to plants use the same shared ID with or without a regional owner."
     },
     {
       "id": "sim.identity.028",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
-      "quote": "PLANNED: this inventory is the independent completeness oracle for the later v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence;",
-      "text": "PLANNED: this inventory is the independent completeness oracle for the later v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence;"
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
+      "quote": "This table is the independent completeness oracle for the v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence.",
+      "text": "This table is the independent completeness oracle for the v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence."
     },
     {
       "id": "sim.identity.029",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
-      "quote": "the envelope's cursor/count and every ascending stable ID also enter the projection, including after extinction.",
-      "text": "the envelope's cursor/count and every ascending stable ID also enter the projection, including after extinction."
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
+      "quote": "The projection includes ascending IDs and record count, and retains the cursor even after extinction.",
+      "text": "The projection includes ascending IDs and record count, and retains the cursor even after extinction."
     },
     {
       "id": "sim.identity.030",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "Plant participation is implicit in a plant record (`PlantTag`), identity is a record field, and the following 17 component kinds define the admitted plant state;",
       "text": "Plant participation is implicit in a plant record (`PlantTag`), identity is a record field, and the following 17 component kinds define the admitted plant state;"
     },
     {
       "id": "sim.identity.031",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "optional absence stays absent, including exact grazing biomass and `uint32_t last_grazed_tick`, with issue #760 offspring defaults preserved.",
       "text": "optional absence stays absent, including exact grazing biomass and `uint32_t last_grazed_tick`, with issue #760 offspring defaults preserved."
     },
     {
       "id": "sim.identity.032",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `TransformComponent` | `position.x`, `position.y`, `position.z` |",
       "text": "| `TransformComponent` | `position.x`, `position.y`, `position.z` |"
     },
     {
       "id": "sim.identity.033",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `PlantGenomeComponent` | `genes[0..7]` in `PlantGene` order |",
       "text": "| `PlantGenomeComponent` | `genes[0..7]` in `PlantGene` order |"
     },
     {
       "id": "sim.identity.034",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `PlantGrowthComponent` | `species_id`, `stage`, `quality`, `growth_points`, `stress_points`, `tended`, `planted_tick`, `last_tick` |",
       "text": "| `PlantGrowthComponent` | `species_id`, `stage`, `quality`, `growth_points`, `stress_points`, `tended`, `planted_tick`, `last_tick` |"
     },
     {
       "id": "sim.identity.035",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `SoilFeederComponent` | `uptake`, `absorbed` |",
       "text": "| `SoilFeederComponent` | `uptake`, `absorbed` |"
     },
     {
       "id": "sim.identity.036",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `PlantHealthComponent` | `infection`, `resistance`, `state`, `infected_ticks` |",
       "text": "| `PlantHealthComponent` | `infection`, `resistance`, `state`, `infected_ticks` |"
     },
     {
       "id": "sim.identity.037",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `PollinationComponent` | `pollinated`, `last_pollen_tick`, `crosses`, `next_genome.genes[0..7]` |",
       "text": "| `PollinationComponent` | `pollinated`, `last_pollen_tick`, `crosses`, `next_genome.genes[0..7]` |"
     },
     {
       "id": "sim.identity.038",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `CropLifecycleComponent` | `perennial`, `ripe_ticks`, `lifespan_ticks`, `generations`, `species_id` |",
       "text": "| `CropLifecycleComponent` | `perennial`, `ripe_ticks`, `lifespan_ticks`, `generations`, `species_id` |"
     },
     {
       "id": "sim.identity.039",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `PlantRegionComponent` | `owner_x`, `owner_z`, `region_stamp`;",
       "text": "| `PlantRegionComponent` | `owner_x`, `owner_z`, `region_stamp`;"
     },
     {
       "id": "sim.identity.040",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "identity moves to the common record field |",
       "text": "identity moves to the common record field |"
     },
     {
       "id": "sim.identity.041",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `PollinationTag` | presence only |",
       "text": "| `PollinationTag` | presence only |"
     },
     {
       "id": "sim.identity.042",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `CombustibleComponent` | `fuel_milli`, `moisture_milli`, `burn_state`, `burn_ticks_remaining`, `ignition_radius` |",
       "text": "| `CombustibleComponent` | `fuel_milli`, `moisture_milli`, `burn_state`, `burn_ticks_remaining`, `ignition_radius` |"
     },
     {
       "id": "sim.identity.043",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `MortalComponent` | `age_ticks`, `lifespan_ticks`, `dead` |",
       "text": "| `MortalComponent` | `age_ticks`, `lifespan_ticks`, `dead` |"
     },
     {
       "id": "sim.identity.044",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `GrazeableComponent` | `biomass`, `last_grazed_tick` |",
       "text": "| `GrazeableComponent` | `biomass`, `last_grazed_tick` |"
     },
     {
       "id": "sim.identity.045",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `WaterSourceComponent` | `output` |",
       "text": "| `WaterSourceComponent` | `output` |"
     },
     {
       "id": "sim.identity.046",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `IgnitionSourceComponent` | `radius`, `intensity` |",
       "text": "| `IgnitionSourceComponent` | `radius`, `intensity` |"
     },
     {
       "id": "sim.identity.047",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `FlowingWaterSourceComponent` | `flow_rate` |",
       "text": "| `FlowingWaterSourceComponent` | `flow_rate` |"
     },
     {
       "id": "sim.identity.048",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `DecayComponent` | `decay_ticks`, `decay_duration`, `nutrient_released_milli`, `fully_decomposed` |",
       "text": "| `DecayComponent` | `decay_ticks`, `decay_duration`, `nutrient_released_milli`, `fully_decomposed` |"
     },
     {
       "id": "sim.identity.049",
-      "source": "docs/distant-world.md#planned-independent-plant-field-inventory",
+      "source": "docs/distant-world.md#independent-plant-field-inventory",
       "quote": "| `FieldEmitterComponent` | `channel`, `rate_raw_per_tick`, `radius_cells` |",
       "text": "| `FieldEmitterComponent` | `channel`, `rate_raw_per_tick`, `radius_cells` |"
     },
@@ -5091,14 +5151,14 @@
     {
       "id": "sim.identity.085",
       "source": "docs/distant-world.md#planned-ecology-projection-inventory",
-      "quote": "PLANNED activation selects stable seeds, ordering, complete projections and v2 session paths together under the then-current authority revision plus one;",
-      "text": "PLANNED activation selects stable seeds, ordering, complete projections and v2 session paths together under the then-current authority revision plus one;"
+      "quote": "Plant activation uses the then-current authority revision plus one (19) for stable seeds, ordering, projection and persistence.",
+      "text": "Plant activation uses the then-current authority revision plus one (19) for stable seeds, ordering, projection and persistence."
     },
     {
       "id": "sim.identity.086",
       "source": "docs/distant-world.md#planned-ecology-projection-inventory",
-      "quote": "existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay.",
-      "text": "existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay."
+      "quote": "Existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay.",
+      "text": "Existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay."
     },
     {
       "id": "sim.identity.087",
@@ -5114,81 +5174,105 @@
     },
     {
       "id": "sim.identity.089",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED for v0.3.3 (in preparation), issue #629: the ledger will own one shared allocator for plants, creatures, ground objects and other authoritative participants even when `sim.active_regions` is disabled;",
-      "text": "PLANNED for v0.3.3 (in preparation), issue #629: the ledger will own one shared allocator for plants, creatures, ground objects and other authoritative participants even when `sim.active_regions` is disabled;"
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "The ledger owns a shared allocator for plants, creatures and ground objects under issue #629.",
+      "text": "The ledger owns a shared allocator for plants, creatures and ground objects under issue #629."
     },
     {
       "id": "sim.identity.090",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "no shipping behavior changes in this contract-only preparation.",
-      "text": "no shipping behavior changes in this contract-only preparation."
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "Plants use it even when `sim.active_regions` is disabled.",
+      "text": "Plants use it even when `sim.active_regions` is disabled."
     },
     {
       "id": "sim.identity.091",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted;",
-      "text": "PLANNED IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted;"
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted.",
+      "text": "IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted."
     },
     {
       "id": "sim.identity.092",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "allocation/reservation stays O(1) and extinction never resets the cursor.",
-      "text": "allocation/reservation stays O(1) and extinction never resets the cursor."
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "Allocation and reservation take O(1) work and extinction never resets the cursor.",
+      "text": "Allocation and reservation take O(1) work and extinction never resets the cursor."
     },
     {
       "id": "sim.identity.093",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED: a mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants, replaces the v1 payload and sidecar entirely, and refuses pre-v2 saves rather than converting them;",
-      "text": "PLANNED: a mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants, replaces the v1 payload and sidecar entirely, and refuses pre-v2 saves rather than converting them;"
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "A mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants and replaces the v1 payload and sidecar.",
+      "text": "A mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants and replaces the v1 payload and sidecar."
     },
     {
       "id": "sim.identity.094",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "a truly absent world bootstraps normally.",
-      "text": "a truly absent world bootstraps normally."
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "Pre-v2 saves are refused while an absent world bootstraps normally.",
+      "text": "Pre-v2 saves are refused while an absent world bootstraps normally."
     },
     {
       "id": "sim.identity.095",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.",
-      "text": "PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation."
-    },
-    {
-      "id": "sim.identity.096",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED creature IDs remain stable only within the current session until issue #137 adds creature persistence;",
-      "text": "PLANNED creature IDs remain stable only within the current session until issue #137 adds creature persistence;"
-    },
-    {
-      "id": "sim.identity.097",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "reopening creates new wildlife incarnations with new IDs from the restored cursor.",
-      "text": "reopening creates new wildlife incarnations with new IDs from the restored cursor."
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "The envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.",
+      "text": "The envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation."
     },
     {
       "id": "sim.identity.098",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness;",
-      "text": "The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness;"
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "The plant field inventory in [the distant-world guide](distant-world.md) defines the codec and hash inputs.",
+      "text": "The plant field inventory in [the distant-world guide](distant-world.md) defines the codec and hash inputs."
     },
     {
       "id": "sim.identity.099",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "the earlier region-gated identity/hash plan is superseded only at activation in both region modes.",
-      "text": "the earlier region-gated identity/hash plan is superseded only at activation in both region modes."
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "The same inventory applies in both region modes.",
+      "text": "The same inventory applies in both region modes."
     },
     {
       "id": "sim.identity.100",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED activation changes seeds, ordering, hashes and session persistence together with a then-current authority revision increment;",
-      "text": "PLANNED activation changes seeds, ordering, hashes and session persistence together with a then-current authority revision increment;"
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19.",
+      "text": "Plant seeds, ordering, hashes and session persistence change together under `kAuthorityRulesRevision` 19."
     },
     {
       "id": "sim.identity.101",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity.",
-      "text": "this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity."
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "Replay admission checks the resulting configuration identity before advancement.",
+      "text": "Replay admission checks the resulting configuration identity before advancement."
+    },
+    {
+      "id": "sim.identity.102",
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "For issue #137, authority revision 16 persists admitted kinematic creatures and their references across reloads.",
+      "text": "For issue #137, authority revision 16 persists admitted kinematic creatures and their references across reloads."
+    },
+    {
+      "id": "sim.identity.103",
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "Runtime-only spawns still receive new incarnations.",
+      "text": "Runtime-only spawns still receive new incarnations."
+    },
+    {
+      "id": "sim.identity.104",
+      "source": "docs/active-regions.md#shared-simulation-identity",
+      "quote": "See [Creature entities](creature-entities.md) for the supported roster.",
+      "text": "See [Creature entities](creature-entities.md) for the supported roster."
+    },
+    {
+      "id": "sim.identity.105",
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Revision 17 implements [creature continuation](creature-entities.md) for admitted kinematic creatures in regional worlds.",
+      "text": "Revision 17 implements [creature continuation](creature-entities.md) for admitted kinematic creatures in regional worlds."
+    },
+    {
+      "id": "sim.identity.106",
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "Session-only identity still applies to runtime spawns outside that roster.",
+      "text": "Session-only identity still applies to runtime spawns outside that roster."
+    },
+    {
+      "id": "sim.identity.107",
+      "source": "docs/distant-world.md#stable-simulation-identity",
+      "quote": "The `PopulatedWorldReplay` gate compares full projections, persistent references and travel and promotion events across an uninterrupted run and a midpoint reload at 30 Hz for 30 minutes.",
+      "text": "The `PopulatedWorldReplay` gate compares full projections, persistent references and travel and promotion events across an uninterrupted run and a midpoint reload at 30 Hz for 30 minutes."
     },
     {
       "id": "ar.snapshot-peer.001",
@@ -5223,8 +5307,8 @@
     {
       "id": "ar.snapshot-peer.006",
       "source": "docs/active-regions.md#snapshot-decoding-and-peer-admission",
-      "quote": "The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope.",
-      "text": "The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope."
+      "quote": "Authority rules revision 24 (20 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding.",
+      "text": "Authority rules revision 24 (20 without active regions) rejects older peers and replays in both region modes and preserves the raw water-scheduler cursor binding."
     },
     {
       "id": "ar.snapshot-peer.007",
@@ -5241,8 +5325,8 @@
     {
       "id": "ar.continuation.002",
       "source": "docs/active-regions.md#regional-continuation-compatibility",
-      "quote": "Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select.",
-      "text": "Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select."
+      "quote": "Enabled active regions select fixed-tick regional water in clients, servers and replays.",
+      "text": "Enabled active regions select fixed-tick regional water in clients, servers and replays."
     },
     {
       "id": "ar.continuation.003",
@@ -5253,8 +5337,8 @@
     {
       "id": "ar.continuation.004",
       "source": "docs/active-regions.md#regional-continuation-compatibility",
-      "quote": "This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts.",
-      "text": "This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts."
+      "quote": "Revision 24 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts.",
+      "text": "Revision 24 requires an authority marker in save metadata and manifests and retains existing hash bindings, payloads, replay, checkpoint, Hello and configuration layouts."
     },
     {
       "id": "ar.history.100",
@@ -5297,6 +5381,12 @@
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324.",
       "text": "World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324."
+    },
+    {
+      "id": "indexed.persistence.028",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
+      "text": "With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
     },
     {
       "id": "ar.field-evidence.001",

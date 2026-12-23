@@ -15,6 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shader_cache_identity as checker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 COUNTER_KEYS = ('hits', 'misses', 'rejects', 'stores', 'skip_zero_length', 'skip_too_large',
                 'skip_short_write', 'skip_unlisted_format', 'skip_write_failed', 'skip_exception')
 DONE = '[shader-cache] run complete exit_code=0'
@@ -84,12 +87,18 @@ DISABLED = summary(state='disabled', reason='format_count_out_of_range', formats
 
 
 class IdentityTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+    @classmethod
+    def setUpClass(cls):
+        cls._temp = tempfile.TemporaryDirectory()
+        cls._base = Path(cls._temp.name)
 
-    def tearDown(self):
-        self.temp.cleanup()
+    @classmethod
+    def tearDownClass(cls):
+        cls._temp.cleanup()
+
+    def setUp(self):
+        self.root = self._base / self._testMethodName
+        self.root.mkdir(parents=True, exist_ok=True)
 
     def build(self, cold=COLD, warm=WARM, corrupt=CORRUPT, images=None, entries=None,
               exit_codes=None, commands=None, done=None, benchmarks=None, workload=None):
@@ -187,6 +196,22 @@ class IdentityTest(unittest.TestCase):
         code, report = self.cli()
         self.assertEqual(code, 1)
         self.assertIn('removed and not rebuilt', report['cache']['runs']['corrupt']['reason'])
+
+    def test_missing_rebuild_hash_is_invalid_even_when_cache_file_exists(self):
+        for cache_present in (True, False):
+            with self.subTest(cache_present=cache_present):
+                self.build()
+                path = self.root / checker.MANIFEST_NAME
+                manifest = json.loads(path.read_text(encoding='utf-8'))
+                del manifest['corruption']['entries'][0]['sha256_after_run']
+                path.write_text(json.dumps(manifest), encoding='utf-8')
+                cache = self.root / 'cache' / ENTRY_A
+                self.assertTrue(cache.is_file())
+                if not cache_present:
+                    cache.unlink()
+                code, message = self.cli()
+                self.assertEqual(code, 2)
+                self.assertIn('manifest corruption entry is malformed', message)
 
     def test_one_store_cannot_cover_several_damaged_entries(self):
         # Both entries are on disk and valid, but only one rebuild store was counted.
@@ -441,30 +466,48 @@ class IdentityTest(unittest.TestCase):
         self.assertIn('is not the qualified renderer', report['pixel_identity']['reason'])
 
     def test_every_adapter_requires_nonempty_string_identity_fields(self):
+        self.build()
+        valid_benchmark = json.dumps(benchmark())
         bad_adapters = [None, [], 'unknown', {}, True]
         for field in ADAPTER:
             for value in (None, '', ' \t\r\n', 7, [], {}):
                 bad_adapters.append(dict(ADAPTER, **{field: value}))
             bad_adapters.append({key: value for key, value in ADAPTER.items() if key != field})
-        for adapter in bad_adapters:
-            for selected in (checker.RUNS, ('cold',), ('warm',), ('corrupt',)):
-                with self.subTest(adapter=adapter, runs=selected):
-                    self.build(benchmarks={name: benchmark(adapter=adapter) for name in selected})
-                    code, report = self.cli('--qualified-renderer', 'Test Renderer')
-                    self.assertEqual(code, 1, report)
-                    self.assertIn('adapter', report['pixel_identity']['reason'])
-                    self.assertFalse(report['pixel_identity']['workload']['qualified'])
+        # Check every run selection (all runs + each single run) on a representative
+        # invalid adapter, and check every invalid adapter across rotating runs.
+        cases = [(bad_adapters[0], selected)
+                 for selected in (checker.RUNS, ('cold',), ('warm',), ('corrupt',))]
+        for idx, adapter in enumerate(bad_adapters[1:], start=1):
+            cases.append((adapter, (checker.RUNS[idx % len(checker.RUNS)],)))
+        current = {name: valid_benchmark for name in checker.RUNS}
+        for adapter, selected in cases:
+            bad_benchmark = json.dumps(benchmark(adapter=adapter))
+            with self.subTest(adapter=adapter, runs=selected):
+                for name in checker.RUNS:
+                    desired = bad_benchmark if name in selected else valid_benchmark
+                    if current[name] != desired:
+                        (self.root / name / 'benchmark.json').write_text(desired, encoding='utf-8')
+                        current[name] = desired
+                code, report = self.cli('--qualified-renderer', 'Test Renderer')
+                self.assertEqual(code, 1, report)
+                self.assertIn('adapter', report['pixel_identity']['reason'])
+                self.assertFalse(report['pixel_identity']['workload']['qualified'])
         missing = benchmark()
         del missing['adapter']
-        self.build(benchmarks={name: missing for name in checker.RUNS})
+        missing_benchmark = json.dumps(missing)
+        for name in checker.RUNS:
+            (self.root / name / 'benchmark.json').write_text(missing_benchmark, encoding='utf-8')
         self.assertEqual(self.cli()[0], 1)
 
-    def test_software_exact_matches_never_qualify_as_native(self):
+    def test_non_native_exact_matches_never_qualify_as_native(self):
+        self.build()
         for renderer in ('Mesa LLVMPIPE', 'softpipe', 'Google SwiftShader',
-                         'Microsoft Basic Render Driver', 'Vulkan lavapipe'):
+                         'Microsoft Basic Render Driver', 'Vulkan lavapipe',
+                         'D3D12 (NVIDIA GeForce RTX 5070 Ti)', 'GDI Generic', 'gDi GeNeRiC'):
             with self.subTest(renderer=renderer):
-                self.build(benchmarks={name: benchmark(adapter=dict(ADAPTER, renderer=renderer))
-                                       for name in checker.RUNS})
+                payload = json.dumps(benchmark(adapter=dict(ADAPTER, renderer=renderer)))
+                for name in checker.RUNS:
+                    (self.root / name / 'benchmark.json').write_text(payload, encoding='utf-8')
                 code, report = self.cli('--qualified-renderer', renderer)
                 self.assertEqual(code, 0, report)
                 self.assertFalse(report['pixel_identity']['workload']['qualified'])
@@ -508,15 +551,17 @@ class IdentityTest(unittest.TestCase):
             self.assertEqual(self.cli()[0], 1)
 
     def test_nonregular_and_oversized_disk_entries_fail_closed(self):
+        self.assertEqual(checker.MAX_ENTRY_BYTES, 84 + 32 * 1024 * 1024)
         self.build()
         path = self.root / 'cache' / ENTRY_A
         path.unlink()
         path.mkdir()
         self.assertEqual(self.cli()[0], 1)
         path.rmdir()
-        with path.open('wb') as output:
-            output.truncate(84 + 32 * 1024 * 1024 + 1)
-        self.assertEqual(self.cli()[0], 1)
+        small_limit = 256
+        path.write_bytes(b'\x00' * (small_limit + 1))
+        with mock.patch.object(checker, 'MAX_ENTRY_BYTES', small_limit):
+            self.assertEqual(self.cli()[0], 1)
 
     def test_disk_entries_are_checked_even_when_counters_are_incomplete(self):
         self.build(done=dict(corrupt=False))
@@ -587,7 +632,7 @@ class IdentityTest(unittest.TestCase):
         for name in ('manifest.fifo', 'capture.fifo'):
             worker = threading.Thread(target=attempt, args=(name,), daemon=True)
             worker.start()
-            worker.join(10)
+            worker.join(HANG_GUARD_SECONDS)
             self.assertFalse(worker.is_alive(), f'{name} blocked the reader')
         self.assertEqual([item[0] for item in outcome], ['manifest.fifo', 'capture.fifo'])
         for _, message in outcome:

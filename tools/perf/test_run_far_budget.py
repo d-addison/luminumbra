@@ -19,7 +19,7 @@ import render_runner_process as process
 import run_far_budget as runner
 import qualification_matrix as matrix_lib
 import render_contract as contract
-from test_far_budget import synthetic_capture
+from test_far_budget import enable_calibration, synthetic_capture
 from test_plan_qualification import committed, with_pose
 from test_render_contract import artifact as synthetic_artifact
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
@@ -59,6 +59,8 @@ class RunnerOverrideContractTests(unittest.TestCase):
         """Stop after inspecting launch arguments, before any process executes."""
 
     def check_launch(self, command, **kwargs):
+        self.assertEqual(command.count('--hidden-window'), 1)
+        self.assertEqual(command.count('--no-audio'), 1)
         declaration = Path(command[command.index('--declare-render-overrides') + 1])
         declared = json.loads(declaration.read_text(encoding='utf-8'))
         active = client_cli_overrides(command)
@@ -139,26 +141,87 @@ class RunnerOverrideContractTests(unittest.TestCase):
                     contract.validate(data, qualified_renderer=data['adapter']['renderer'])
 
 
-def write_evidence(root, cell, data):
+def write_evidence(root, matrix, cell, world, data):
     selected = runner.paths(root, cell)
     selected['capture'].parent.mkdir(parents=True, exist_ok=True)
     payload = budget.canonical(data)
     selected['capture'].write_bytes(payload)
     selected['retained'].write_bytes(payload)
     identity = 'a' * 64
+    work = root / 'work' / cell['id']
+    runtime = root / 'runtime'
+    systems = runtime / 'data/common/systems.json'
+    command = runner.command(cell, world, matrix, root / 'client', selected['capture'],
+                             work / 'workload.traversal')
+    command += runner.qualification.runtime_options(systems, runtime, work / 'storage')
+    command += ['--declare-render-overrides', str(work / 'render-overrides.json')]
     receipt = dict(schema=process.RECEIPT_SCHEMA, outcome='returned', return_code=0,
         binary_identity_status='verified', binary_sha256=identity, evidence_errors=[],
-        command=['synthetic-client', '--render-benchmark', str(selected['capture'])],
+        command=command, client_path=str(root / 'client'), runtime_root=str(runtime),
+        save_root=str(work / 'storage'),
         capture_status='retained', capture_path=selected['retained'].relative_to(root).as_posix(),
         capture_sha256=budget.digest(payload),
         client=dict(kind='native', native_build=True, sha256_verified=True, sha256=identity,
                     build_manifest_client_sha256=identity, build_manifest_sha256='b' * 64),
-        systems_config=dict(sha256='c' * 64, sha256_verified=True))
+        systems_config=dict(path=str(systems), sha256='c' * 64, sha256_verified=True))
     selected['receipt'].write_bytes(budget.canonical(receipt))
     return selected, receipt
 
 
 class FarBudgetRunnerTests(unittest.TestCase):
+    def test_calibration_cli_declares_the_session_request_only_for_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for calibration in (False, True):
+                kind = 'calibration' if calibration else 'production'
+                out = root / kind
+                args = ['--out-dir', str(out), '--runtime-root', str(budget.ROOT),
+                        '--build-manifest', 'manifest', '--client', 'synthetic']
+                if calibration:
+                    args.append('--calibration')
+                with mock.patch.object(runner.qualification, 'load_build_manifest', return_value={}), \
+                        mock.patch.object(runner.qualification, 'resolve_client', return_value='synthetic'), \
+                        mock.patch.object(runner.qualification, 'run_client_process',
+                                          return_value=(subprocess.CompletedProcess([], 0), [], {})) as launch, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(runner.main(args), 3)
+                self.assertEqual(launch.call_count, 32)
+                for call in launch.call_args_list:
+                    command = call.args[0]
+                    self.assertEqual(command.count('--far-ladder-diagnostics'), int(calibration))
+                    declaration = Path(command[command.index('--declare-render-overrides') + 1])
+                    overrides = {'cli:--systems-config': str(call.kwargs['systems_config'])}
+                    if calibration:
+                        overrides['cli:--far-ladder-diagnostics'] = 'true'
+                    self.assertEqual(client_cli_overrides(command), overrides)
+                    self.assertEqual(budget.decode(declaration.read_bytes()), overrides)
+                index = budget.decode((out / 'index.json').read_bytes())
+                self.assertEqual(index['run_kind'], kind)
+                self.assertEqual({cell['run_kind'] for cell in index['cells']}, {kind})
+                self.assertIn(kind, (out / 'review.md').read_text(encoding='utf-8'))
+
+    def test_inspection_requires_matching_process_command_and_capture_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data, matrix, cell, world, script = synthetic_capture(root)
+            selected, receipt = write_evidence(root, matrix, cell, world, data)
+            receipt['command'].append('--far-ladder-diagnostics')
+            selected['receipt'].write_bytes(budget.canonical(receipt))
+            self.assertEqual(runner.inspect_cell(root, matrix, cell, world, [], script)['state'], 'invalid')
+
+            enable_calibration(data)
+            selected, receipt = write_evidence(root, matrix, cell, world, data)
+            def inspect(calibration):
+                return runner.inspect_cell(root, matrix, cell, world, [], script, calibration=calibration)
+            self.assertEqual(inspect(True)['state'], 'invalid')
+            self.assertEqual(inspect(False)['state'], 'invalid')
+            receipt['command'].insert(receipt['command'].index('--systems-config'), '--far-ladder-diagnostics')
+            selected['receipt'].write_bytes(budget.canonical(receipt))
+            result = inspect(True)
+            self.assertEqual(result['state'], 'complete', result)
+            self.assertEqual(result['run_kind'], 'calibration')
+            self.assertEqual(inspect(False)['state'], 'invalid')
+
     def test_every_ready_scripted_traversal_runs_with_the_scripted_schema(self):
         """The client rejects traversal.v2 workloads unless benchmark schema v4 is selected."""
         matrix = budget.load_matrix()
@@ -174,13 +237,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             with self.subTest(cell=cell['id']):
                 self.assertEqual(argv[argv.index('--render-benchmark-schema') + 1], 'v4' if is_scripted else 'v3')
             scripted += is_scripted
-        # Cave and edited traversals stay blocked until their dependencies clear.
-        for cell in budget.cells(matrix):
-            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
-            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
-            if cell['workload'] == 'traversal' and text.startswith('luminumbra.traversal.v2'):
-                with self.subTest(blocked=cell['id']):
-                    self.assertTrue(budget.dependencies(world, cell))
+        self.assertEqual(scripted, 8)
 
     def test_observation_admission_boundaries_and_overflow(self):
         frames = matrix_lib.benchmark_observation_frames
@@ -301,7 +358,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data, matrix, cell, world, script = synthetic_capture(root)
-            selected, _ = write_evidence(root, cell, data)
+            selected, _ = write_evidence(root, matrix, cell, world, data)
             result = runner.inspect_cell(root, matrix, cell, world, [], script)
             self.assertEqual(result['state'], 'complete', result)
             self.assertEqual(result['capture_sha256'], budget.digest(selected['capture'].read_bytes()))
@@ -315,7 +372,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data, matrix, cell, world, script = synthetic_capture(root)
-            selected, receipt = write_evidence(root, cell, data)
+            selected, receipt = write_evidence(root, matrix, cell, world, data)
             mutations = [lambda r: r.update(outcome='timed_out'), lambda r: r.update(return_code=1),
                 lambda r: r.update(evidence_errors=['failed']), lambda r: r.update(schema='unknown'),
                 lambda r: r.update(capture_status='missing'), lambda r: r.update(command=[]),
@@ -343,7 +400,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data, matrix, cell, world, script = synthetic_capture(root)
-            selected, _ = write_evidence(root, cell, data)
+            selected, _ = write_evidence(root, matrix, cell, world, data)
             for value in (b'{', b'[]', b'', b'{"x":NaN}', b'[' * 65 + b']' * 65):
                 selected['receipt'].write_bytes(value)
                 self.assertEqual(runner.inspect_cell(root, matrix, cell, world, [], script)['state'], 'invalid')
@@ -358,7 +415,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data, matrix, cell, world, script = synthetic_capture(root)
-            write_evidence(root, cell, data)
+            write_evidence(root, matrix, cell, world, data)
             result = runner.inspect_cell(root, matrix, cell, world, ['missing commit/bake'], script)
             self.assertEqual(result['state'], 'incomplete')
             self.assertIsNotNone(result['capture_sha256'])
@@ -366,8 +423,13 @@ class FarBudgetRunnerTests(unittest.TestCase):
 
     def test_index_requires_complete_ordered_matrix_and_has_no_invented_caps(self):
         matrix = budget.load_matrix()
-        results = [dict(cell, state='complete') for cell in budget.cells(matrix)]
+        results = [dict(cell, state='complete', run_kind='production') for cell in budget.cells(matrix)]
         self.assertEqual(runner.build_index(matrix, results)['state'], 'complete')
+        mixed = copy.deepcopy(results)
+        mixed[1]['run_kind'] = 'calibration'
+        for calibration in (False, True):
+            with self.assertRaisesRegex(ValueError, 'cannot mix'):
+                runner.build_index(matrix, mixed, calibration=calibration)
         for bad in ([], results[:-1], results + results[:1], list(reversed(results))):
             with self.assertRaises(ValueError):
                 runner.build_index(matrix, bad)
@@ -388,12 +450,12 @@ class FarBudgetRunnerTests(unittest.TestCase):
             values = [row['frame_wall_ms'] for row in data['frame_samples']]
             data['distribution']['frame_wall_ms'] = dict(budget.distribution(values, 'ms'), unavailable_count=0)
             data['avg']['frame_wall_ms'] = sum(values) / len(values)
-            write_evidence(root, cell, data)
+            write_evidence(root, matrix, cell, world, data)
             failed = runner.inspect_cell(root, matrix, cell, world, [], script)
             self.assertEqual(failed['state'], 'fail', failed)
             matrix = budget.load_matrix()
             for state in ('complete', 'incomplete', 'invalid', 'unknown'):
-                results = [dict(item, state=state) for item in budget.cells(matrix)]
+                results = [dict(item, state=state, run_kind='production') for item in budget.cells(matrix)]
                 position = next(i for i, item in enumerate(results) if item['id'] == cell['id'])
                 results[position] = failed
                 with self.subTest(other_cells=state):
@@ -453,11 +515,12 @@ class FarBudgetRunnerTests(unittest.TestCase):
             local = copy.deepcopy(world)
             local['pose'] = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
             argv = runner.command(cell, local, matrix, 'client', 'capture', 'script')
+            scripted = cell['workload'] == 'traversal' or world['id'] == 'edited'
             for flag, expected in (('--capture-size', cell['display']), ('--perf-profile', cell['profile']),
-                                    ('--render-benchmark-schema', 'v3'), ('--render-benchmark-warmup', '400'),
+                                    ('--render-benchmark-schema', 'v4' if scripted and world['id'] in ('cave-dense', 'edited') else 'v3'), ('--render-benchmark-warmup', '400'),
                                     ('--world-preset', world['preset'])):
                 self.assertEqual(argv[argv.index(flag) + 1], expected)
-            if cell['workload'] == 'traversal':
+            if scripted:
                 self.assertEqual(argv[argv.index('--traversal') + 1], 'script')
             else:
                 self.assertEqual(argv[argv.index('--cam-pos') + 1], '1.0,2.0,3.0')
@@ -508,10 +571,12 @@ class FarBudgetRunnerTests(unittest.TestCase):
         pose = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
         seen = set()
         for cell in budget.cells(matrix):
-            world = dict(matrix['worlds'][0], pose=pose)
+            world = dict(next(w for w in matrix['worlds'] if w['id'] == cell['world']), pose=pose)
             with self.subTest(cell=cell['id']):
                 argv = runner.command(cell, world, matrix, 'client', 'capture', 'script')
                 self.assertEqual(argv.count('--hidden-window'), 1)
+                self.assertEqual(argv.count('--no-audio'), 1)
+                self.assertEqual(argv[argv.index('--world-preset') + 1], world['preset'])
                 seen.add(cell['workload'])
         self.assertIn('traversal', seen)
         self.assertGreater(len(seen), 1)
@@ -530,8 +595,8 @@ class FarBudgetRunnerTests(unittest.TestCase):
             (out / 'cells').mkdir(parents=True)
             build = runner.command
 
-            def without_flag(*args):
-                return [word for word in build(*args) if word != '--hidden-window']
+            def without_flag(*args, **kwargs):
+                return [word for word in build(*args, **kwargs) if word != '--hidden-window']
 
             with mock.patch.object(runner, 'command', side_effect=without_flag), \
                     mock.patch.object(process, 'run_process') as launch:

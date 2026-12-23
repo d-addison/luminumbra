@@ -2,7 +2,10 @@
 
 Regional resume can revisit a stage several times during one host tick. The
 collector sums those visits into one stage sample for that tick, including their
-work and measured durations. Integer work-item observations remain independent.
+work and measured durations. Independent work counters also sum repeated
+observations within the same tick. The [smoke profile](@ref smoke-budget-profiles)
+can cap either series. Only an explicit residency request enables the additional
+payload scan.
 The parameterised 3,600-tick parity test retains three passes per region mode,
 comparing telemetry work, world hashes and saves without adding another long test
 to the sanitizer shards.
@@ -463,6 +466,50 @@ large-world measurements remain pending. Continue using
 `capture_sim_budget.py` for representative default, mountains and archipelago
 per-system telemetry; this synthetic harness adds no replacement stage telemetry,
 enforced limits, shipping simulation inputs, save fields or replay bytes.
+
+## Persistent-region tour bundle
+
+The tour bundle is the evidence for ranked cadence, freezing and save-out across
+a multi-region tour. It complements the scale capture above, which measures
+synthetic fixtures and says nothing about a toured world.
+
+The deterministic headless scenario `luminumbra.persistent_region_tour.v1` walks
+six regions through visited, pinned and edited roles under a fixed scheduler
+budget. It then settles, saves, reopens and continues, and finally relieves
+pressure. The test-only `active_region_tour` target (built with the tests; it
+shares `test/support/ActiveRegionTour.h` with the `ActiveRegionTour` gtests) emits
+one packet and one save tree per worker count. Produce and validate a bundle
+outside the source tree with:
+
+```sh
+python3 -I -B tools/perf/capture_active_region_tour.py \
+  --binary build/debug/bin/active_region_tour --root . \
+  --evidence-dir <new-evidence-directory> [--workers 1 2 4] [--dump-binary <dump tool>]
+python3 -I -B tools/perf/check_active_region_tour.py <evidence-directory>
+```
+
+The producer publishes `tour-bundle.json`, schema
+`luminumbra.active_region_tour_bundle.v1`, listing each worker run's
+`w<N>/packet.json` (schema `luminumbra.active_region_tour_packet.v1`), save
+receipt and copied save tree with SHA-256 receipts. The validator is
+`check_active_region_tour.py`; it needs no engine and prints a verdict with
+schema `luminumbra.active_region_tour_verdict.v1`. It refuses a bundle when:
+
+- a declared region is missing from the packet, frames, ledger dump or saved
+  members, or was never visited;
+- cadence is unranked: due order is not rank order, a record rank disagrees with
+  its role, or a budget degrade or recovery violates rank;
+- a region never freezes, or a frozen region is still due or has inconsistent
+  frozen stamps or digest;
+- the save-out is not exact: a ledger or member file is missing or has a wrong
+  digest, or the reopened ledger, world hash or continuation schedule differs
+  from the source.
+
+Digests must also agree across worker counts. The saved `world_info.json`
+carries a creation timestamp, so it and its row in `chunks/region/snapshot.json`
+are excluded from that comparison; every other snapshot field is compared. `ActiveRegionTourCaptureContract`
+and `ActiveRegionTourEvidenceContract` register fixture bundles with one
+rejection per case and run without launching the engine.
 
 ## Representative comparison report
 

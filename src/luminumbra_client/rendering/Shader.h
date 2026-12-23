@@ -2,16 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map> // Added for the cache
 #include <vector>
 
-#include "AttributedGl.h"
-#include "ShaderReflection.h" // reflect resource layout at load time
+#include "rhi/Program.h"
 
 namespace Luminumbra::Rendering {
 
@@ -24,7 +21,7 @@ enum class ComputeProgramFailure {
     Link
 };
 struct ComputeProgramResult {
-    AttributedGl::Program program{};
+    Rhi::Program program{};
     ComputeProgramFailure failure = ComputeProgramFailure::None;
     // Driver info log of the failed stage, at most kComputeInfoLogBytes characters.
     std::string log;
@@ -32,7 +29,7 @@ struct ComputeProgramResult {
 inline constexpr std::size_t kComputeInfoLogBytes = 2047;
 // Loads the linked binary from the cache when it is enabled and usable. A miss, a rejected
 // binary or a disabled cache compiles and links from source and, when the cache is enabled,
-// stores the binary. On failure `program` is 0 and `failure` and `log` describe the stage;
+// stores the binary. On failure `program` is empty and `failure` and `log` describe the stage;
 // the caller decides what to log. Must run on the GL context thread.
 ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source);
 
@@ -42,15 +39,21 @@ public:
            const char* fragmentPath,
            std::vector<std::string> feedback_varyings = {},
            std::vector<std::string> defines = {});
+    static std::unique_ptr<Shader> WithGeometry(const char* vertexPath,
+                                                const char* geometryPath,
+                                                const char* fragmentPath,
+                                                std::vector<std::string> defines = {});
     ~Shader();
 
     void use() const;
     bool IsValid() const {
-        return m_valid && m_id != 0;
+        return static_cast<bool>(m_program);
     }
-    GLuint Id() const {
-        return m_id;
+    Rhi::ProgramHandle handle() const {
+        return m_program.handle();
     }
+    // Compatibility for direct bindings in passes awaiting migration.
+    std::uint32_t Id() const;
     // Changes only after successful program adoption, including initial link.
     std::uint64_t ProgramGeneration() const {
         return m_program_generation;
@@ -74,7 +77,7 @@ public:
     // The resource layout introspected from the linked program (samplers / UBO /
     // SSBO / outputs). Empty until a successful link.
     const ReflectedLayout& Reflected() const {
-        return m_reflected;
+        return m_program.reflected();
     }
 
     // Validate the bindings a PASS adopts (declared as an ExpectedLayout) against
@@ -85,6 +88,12 @@ public:
     // remembered so a later hot-reload re-validates against it and
     // rolls back on mismatch.
     [[nodiscard]] bool ValidateLayout(const ExpectedLayout& expected);
+
+    // Draw validation uses the same declaration as hot reload. The pass must
+    // discard the program on a failed ValidateLayout call.
+    const ExpectedLayout* DeclaredLayout() const {
+        return m_pending_layout ? m_pending_layout.get() : Rhi::declared_layout(handle());
+    }
 
     //  hot-reload safety: recompile+relink from the stored source paths
     // into a SEPARATE program, reflect it, and (if an expected layout was
@@ -108,39 +117,28 @@ public:
     void setMat4(std::string_view name, const glm::mat4& mat) const;
 
 private:
+    struct GeometryTag {};
+    Shader(GeometryTag,
+           const char* vertexPath,
+           const char* geometryPath,
+           const char* fragmentPath,
+           std::vector<std::string> defines);
     std::vector<std::string> m_feedback_varyings;
     std::vector<std::string> m_defines;
     std::uint64_t m_program_generation = 0;
-    bool checkCompileErrors(GLuint shader, const std::string& type);
-    GLint getUniformLocation(std::string_view name) const; // Helper to use the cache
+    Rhi::Program buildProgram(const char* vertexPath,
+                              const char* fragmentPath,
+                              const char* geometryPath = nullptr);
 
-    // Single compile+link path shared by the ctor and Reload. Reads the two
-    // source files, compiles+links, and returns a NEW program name (0 on any
-    // failure; m_diagnostic holds the reason). Does NOT touch m_id -- the caller
-    // decides whether to adopt it, which is what makes rollback safe.
-    AttributedGl::Program buildProgram(const char* vertexPath, const char* fragmentPath);
-
-    AttributedGl::Program m_id{};
-    bool m_valid = false;
+    Rhi::Program m_program{};
+    // A pass can declare its contract even when the initial compile failed.
+    // Keep it until a validated program can own the declaration.
+    std::unique_ptr<ExpectedLayout> m_pending_layout;
     std::string m_debug_name;
     std::string m_diagnostic;
-    struct UniformNameHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view name) const noexcept {
-            return std::hash<std::string_view>{}(name);
-        }
-    };
-    // Own keys across caller lifetimes; cache hits accept views without allocating.
-    mutable std::unordered_map<std::string, GLint, UniformNameHash, std::equal_to<>>
-        m_uniformLocationCache;
-
-    // stored source paths (for Reload), the reflected resource
-    // layout, and the optional pass-declared expectation re-checked on reload.
     std::string m_vertex_path;
+    std::string m_geometry_path;
     std::string m_fragment_path;
-    ReflectedLayout m_reflected;
-    ExpectedLayout m_expected;
-    bool m_has_expected = false;
 };
 
 } // namespace Luminumbra::Rendering

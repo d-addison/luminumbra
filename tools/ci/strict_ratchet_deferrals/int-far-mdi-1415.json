@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "2d3914602f339fcf85531a3888380a6aecdcff2d0e1d59945faca09d556515dc", "reason": "Far MDI batch touches shared CMake and render sources; the 268-pair selection is checked by the full required builds."}

@@ -1,18 +1,10 @@
 #include "SkyAtmosphereLut.h"
-#include "app/FrameAttribution.h"
-#include "rendering/AttributedGl.h"
-#include "rendering/Shader.h"
-
-#include "passes/PassGlHelpers.h"
 
 #include <glm/gtc/constants.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
-#include <limits>
-#include <thread>
 
 namespace Luminumbra::Rendering {
 
@@ -57,10 +49,6 @@ float mie_phase(float cos_theta, float g) {
 constexpr float kEpsilonM = 10.0f; // lift the viewer off the exact ground sphere
 constexpr std::size_t kSkyViewTexels =
     static_cast<std::size_t>(SkyAtmosphereLut::kSkyViewWidth) * SkyAtmosphereLut::kSkyViewHeight;
-constexpr std::size_t kSkyViewBytes = kSkyViewTexels * 3u * sizeof(float);
-static_assert(kSkyViewTexels <= std::numeric_limits<std::size_t>::max() / (3u * sizeof(float)));
-static_assert(kSkyViewBytes <= static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()));
-static_assert(sizeof(glm::vec3) == 3u * sizeof(float));
 
 // Populated 256x64 or 32x32 nonperiodic LUTs use texel-centred bilinear sampling.
 // Nearest sampling jumps at mu=0 during dusk integration, leaving a meridian
@@ -90,7 +78,7 @@ sample_lut_linear(const std::vector<glm::vec3>& lut, int width, int height, floa
 // L (vec3) into an std430 float[] SSBO (3 per texel) so it can be uploaded to the RGB16F sky-view
 // texture via a PIXEL_UNPACK_BUFFER (RGB16F is not image-store-able) and read back for the CPU
 // ambient reduction. The math mirrors the CPU reference line-for-line.
-const char* kSkyViewComputeSrc = R"GLSL(
+constexpr const char* kSkyViewComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) writeonly buffer SkyViewOut { float vals[]; };
@@ -202,7 +190,7 @@ void main() {
 )GLSL";
 
 // GPU-compute port of build_transmittance_cpu (256x64, 40 samples, no LUT input).
-const char* kTransmittanceComputeSrc = R"GLSL(
+constexpr const char* kTransmittanceComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) writeonly buffer Out { float vals[]; };
@@ -249,7 +237,7 @@ void main() {
 // GPU-compute port of build_multiscatter_cpu (32x32, 16 dirs x 20 samples; samples
 // the transmittance texture). Hillaire isotropic 1-bounce, folded as the analytic series
 // L2/(1-fms).
-const char* kMultiscatterComputeSrc = R"GLSL(
+constexpr const char* kMultiscatterComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) writeonly buffer Out { float vals[]; };
@@ -326,11 +314,8 @@ void main() {
 }
 )GLSL";
 
-// Compile + link a compute program from source through the shared cached factory. Returns 0 on
-// failure (caller falls back to CPU).
-AttributedGl::Program compile_compute(const char* src) {
-    return CreateCachedComputeProgram(src).program;
-}
+constexpr Rhi::Atmosphere::Kernels kAtmosphereKernels{
+    kTransmittanceComputeSrc, kMultiscatterComputeSrc, kSkyViewComputeSrc};
 
 } // namespace
 
@@ -614,273 +599,9 @@ void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
     (void)sun_cos_zenith;
 }
 
-// --- GPU sky-view ( , render.sky_lut_gpu) -----------------------
-
-bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
-    if (m_skyview_compute_prog == 0) {
-        m_skyview_compute_prog = compile_compute(kSkyViewComputeSrc);
-        if (m_skyview_compute_prog == 0)
-            return false;
-    }
-    if (m_skyview_ssbo == 0) {
-        glGenBuffers(1, &m_skyview_ssbo);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_skyview_ssbo);
-        PassGl::label_gl_object(GL_BUFFER, m_skyview_ssbo, "sky.lut.compute_ssbo");
-        // Sized to the LARGEST LUT (sky-view 192x108 > transmittance 256x64 > multiscatter 32x32),
-        // so the same SSBO is reused as the dispatch target + PBO upload source for all three.
-        glBufferData(GL_SHADER_STORAGE_BUFFER,
-                     static_cast<GLsizeiptr>(sizeof(float) * 3u * kSkyViewWidth * kSkyViewHeight),
-                     nullptr,
-                     GL_DYNAMIC_DRAW);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    }
-    return m_skyview_ssbo != 0;
-}
-
-namespace {
-// Allocate an empty RGB16F texture (GPU init fills it via glTexSubImage2D from the PBO).
-void allocate_empty_lut_texture(GLuint& tex, int width, int height, const char* label) {
-    if (tex != 0)
-        return;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
-}
-} // namespace
-
 void SkyAtmosphereLut::prewarm_gpu_compute() {
-    if (!m_use_gpu_skyview)
-        return;
-    ensure_skyview_compute_resources(); // compiles sky-view prog + allocates the shared SSBO
-    if (m_transmittance_compute_prog == 0)
-        m_transmittance_compute_prog = compile_compute(kTransmittanceComputeSrc);
-    if (m_multiscatter_compute_prog == 0)
-        m_multiscatter_compute_prog = compile_compute(kMultiscatterComputeSrc);
-}
-
-bool SkyAtmosphereLut::build_sky_lut_gpu_init(const glm::vec3& sun_dir_world) {
-    if (!ensure_skyview_compute_resources())
-        return false;
-    if (m_transmittance_compute_prog == 0) {
-        m_transmittance_compute_prog = compile_compute(kTransmittanceComputeSrc);
-        if (m_transmittance_compute_prog == 0)
-            return false;
-    }
-    if (m_multiscatter_compute_prog == 0) {
-        m_multiscatter_compute_prog = compile_compute(kMultiscatterComputeSrc);
-        if (m_multiscatter_compute_prog == 0)
-            return false;
-    }
-    allocate_empty_lut_texture(
-        m_transmittance_tex, kTransmittanceWidth, kTransmittanceHeight, "sky.lut.transmittance");
-    allocate_empty_lut_texture(
-        m_multiscatter_tex, kMultiScatterWidth, kMultiScatterHeight, "sky.lut.multiscatter");
-    allocate_empty_lut_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, "sky.lut.skyview");
-    if (m_transmittance_tex == 0 || m_multiscatter_tex == 0 || m_skyview_tex == 0)
-        return false;
-
-    auto dispatch_and_upload = [&](const AttributedGl::Program& prog, int w, int h, GLuint tex) {
-        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, prog);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_skyview_ssbo);
-        Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute,
-                                                    static_cast<GLuint>((w + 7) / 8),
-                                                    static_cast<GLuint>((h + 7) / 8),
-                                                    1u);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_skyview_ssbo);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_FLOAT, nullptr);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        // One-shot init: a full barrier before the next stage reuses the shared SSBO (correctness
-        // over throughput — this runs once at startup).
-        glMemoryBarrier(GL_ALL_BARRIER_BITS);
-    };
-
-    // 1. Transmittance (no input). 2. Multiscatter (samples transmittance). 3. Sky-view + ambient.
-    dispatch_and_upload(m_transmittance_compute_prog,
-                        kTransmittanceWidth,
-                        kTransmittanceHeight,
-                        m_transmittance_tex);
-
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_multiscatter_compute_prog);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_transmittance_tex);
-    glUniform1i(glGetUniformLocation(m_multiscatter_compute_prog, "u_transmittance"), 0);
-    dispatch_and_upload(
-        m_multiscatter_compute_prog, kMultiScatterWidth, kMultiScatterHeight, m_multiscatter_tex);
-
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
-    return build_sky_view_gpu(sun_dir_world); // dispatch + upload + ambient readback
-}
-
-bool SkyAtmosphereLut::dispatch_sky_view_gpu(const glm::vec3& sun_dir_world) {
-    // Compute samples the base LUTs and writes only the SSBO. Publication is
-    // handled by the same-frame or deferred consumer after this dispatch.
-    if (m_transmittance_tex == 0 || m_multiscatter_tex == 0 || m_skyview_tex == 0)
-        return false;
-    if (!ensure_skyview_compute_resources())
-        return false;
-
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_skyview_compute_prog);
-    glUniform3f(glGetUniformLocation(m_skyview_compute_prog, "u_sunDir"),
-                sun_dir_world.x,
-                sun_dir_world.y,
-                sun_dir_world.z);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_transmittance_tex);
-    glUniform1i(glGetUniformLocation(m_skyview_compute_prog, "u_transmittance"), 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, m_multiscatter_tex);
-    glUniform1i(glGetUniformLocation(m_skyview_compute_prog, "u_multiscatter"), 1);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_skyview_ssbo);
-
-    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute,
-                                                static_cast<GLuint>((kSkyViewWidth + 7) / 8),
-                                                static_cast<GLuint>((kSkyViewHeight + 7) / 8),
-                                                1u);
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT);
-    return true;
-}
-
-bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
-    if (!dispatch_sky_view_gpu(sun_dir_world))
-        return false;
-
-    // RGB16F is not image-store-able, so upload the SSBO into the sky-view texture through a
-    // PIXEL_UNPACK_BUFFER: 3 tightly-packed floats per texel match GL_RGB/GL_FLOAT exactly.
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_skyview_ssbo);
-    glBindTexture(GL_TEXTURE_2D, m_skyview_tex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, kSkyViewWidth, kSkyViewHeight, GL_RGB, GL_FLOAT, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    // Same-frame publication is contractual for the existing preset, replay
-    // and capture consumers. Retain their bounded wait and CPU timeout fallback.
-    const std::size_t skyview_bytes =
-        sizeof(float) * 3u * static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight;
-    m_skyview_cpu.assign(static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight, glm::vec3(0.0f));
-    bool readback_ok = false;
-    if (m_skyview_readback.ensure(skyview_bytes) && m_skyview_readback.begin()) {
-        m_skyview_readback.copy_region(m_skyview_ssbo, 0, 0, skyview_bytes);
-        // A request that timed out earlier leaves its slot in flight; the ring can deliver that
-        // older payload later. Tag this submission and accept only a result carrying the tag.
-        const std::uint64_t request_tag = ++m_skyview_request_tag;
-        m_skyview_readback.submit(request_tag);
-        glFlush();
-        const void* mapped = nullptr;
-        std::size_t mapped_bytes = 0;
-        const auto readback_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        for (;;) {
-            std::uint64_t result_tag = 0;
-            if (m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)) {
-                if (result_tag == request_tag) {
-                    readback_ok = true;
-                    break;
-                }
-                // consume() has retired that older slot; keep waiting for this request's own.
-                continue;
-            }
-            if (std::chrono::steady_clock::now() >= readback_deadline) {
-                break;
-            }
-            std::this_thread::yield();
-        }
-        if (readback_ok && mapped_bytes >= skyview_bytes) {
-            std::memcpy(m_skyview_cpu.data(), mapped, skyview_bytes);
-        } else {
-            readback_ok = false;
-        }
-    }
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
-    if (!readback_ok) {
-        return false; // caller falls back to the CPU sky-view path
-    }
-
-    reduce_sky_view_ambient(sun_dir_world);
-    return true;
-}
-
-void SkyAtmosphereLut::release_deferred_readback() {
-    if (m_deferred_fence != nullptr) {
-        glDeleteSync(m_deferred_fence);
-        m_deferred_fence = nullptr;
-    }
-    if (m_deferred_pbo != 0) {
-        if (m_deferred_mapped != nullptr) {
-            glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
-            glUnmapBuffer(GL_COPY_WRITE_BUFFER);
-            glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-        }
-        glDeleteBuffers(1, &m_deferred_pbo);
-        m_deferred_pbo = 0;
-    }
-    m_deferred_mapped = nullptr;
-}
-
-bool SkyAtmosphereLut::submit_deferred_sky_view(const glm::vec3& sun_dir_world) {
-    if (m_deferred_pbo == 0) {
-        glGenBuffers(1, &m_deferred_pbo);
-        if (m_deferred_pbo == 0)
-            return false;
-        glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
-        PassGl::label_gl_object(GL_BUFFER, m_deferred_pbo, "sky.lut.deferred_readback");
-        constexpr GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-        glBufferStorage(
-            GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(kSkyViewBytes), nullptr, flags);
-        m_deferred_mapped = glMapBufferRange(
-            GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(kSkyViewBytes), flags);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-        if (m_deferred_mapped == nullptr) {
-            release_deferred_readback();
-            return false;
-        }
-    }
-    if (!dispatch_sky_view_gpu(sun_dir_world))
-        return false;
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    glBindBuffer(GL_COPY_READ_BUFFER, m_skyview_ssbo);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
-    glCopyBufferSubData(
-        GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, static_cast<GLsizeiptr>(kSkyViewBytes));
-    glBindBuffer(GL_COPY_READ_BUFFER, 0);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-    m_deferred_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (m_deferred_fence == nullptr) {
-        release_deferred_readback();
-        return false;
-    }
-    m_deferred_sun = sun_dir_world;
-    glFlush();
-    return true;
-}
-
-SkyAtmosphereLut::DeferredResult SkyAtmosphereLut::adopt_deferred_sky_view() {
-    const GLenum status = glClientWaitSync(m_deferred_fence, 0, 0);
-    if (status == GL_TIMEOUT_EXPIRED)
-        return DeferredResult::Pending;
-    if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
-        release_deferred_readback();
-        return DeferredResult::Failed;
-    }
-    glDeleteSync(m_deferred_fence);
-    m_deferred_fence = nullptr;
-    m_skyview_cpu.resize(kSkyViewTexels);
-    std::memcpy(m_skyview_cpu.data(), m_deferred_mapped, kSkyViewBytes);
-    update_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu);
-    reduce_sky_view_ambient(m_deferred_sun);
-    return DeferredResult::Adopted;
+    if (m_use_gpu_skyview)
+        m_atmosphere.prewarm(kAtmosphereKernels);
 }
 
 void SkyAtmosphereLut::reduce_sky_view_ambient(const glm::vec3& sun_dir_world) {
@@ -905,35 +626,6 @@ void SkyAtmosphereLut::reduce_sky_view_ambient(const glm::vec3& sun_dir_world) {
         ambient_weight > 0.0f ? ambient_accum / ambient_weight * glm::pi<float>() : glm::vec3(0.0f);
 }
 
-// --- GL upload --------------------------------------------------------------
-
-void SkyAtmosphereLut::upload_texture(
-    GLuint& tex, int width, int height, const std::vector<glm::vec3>& cpu, const char* label) {
-    // GPU initialization may already have allocated this texture before its readback failed;
-    // reuse the handle so the CPU fallback does not orphan it (destroy() deletes only handles).
-    if (tex == 0)
-        glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, cpu.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
-}
-
-void SkyAtmosphereLut::update_texture(GLuint tex,
-                                      int width,
-                                      int height,
-                                      const std::vector<glm::vec3>& cpu) {
-    if (tex == 0)
-        return;
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_FLOAT, cpu.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-}
-
 bool SkyAtmosphereLut::initialize(const glm::vec3& sun_dir_world, double* out_full_precompute_ms) {
     // Direct reinitialization must retire both pending and published resources.
     if (m_base_built)
@@ -943,27 +635,22 @@ bool SkyAtmosphereLut::initialize(const glm::vec3& sun_dir_world, double* out_fu
     // build all three LUTs on the GPU when render.sky_lut_gpu is on (the CPU
     // integration is ~32 ms at startup, over the 8 ms budget). Falls back to the full CPU build if
     // any GPU resource fails.
+    const auto sun = glm::normalize(sun_dir_world);
     bool gpu_init_done = false;
     if (m_use_gpu_skyview) {
-        gpu_init_done = build_sky_lut_gpu_init(glm::normalize(sun_dir_world));
+        m_skyview_cpu.resize(kSkyViewTexels);
+        gpu_init_done = m_atmosphere.build_sky_lut_gpu_init(kAtmosphereKernels, sun, m_skyview_cpu);
+        if (gpu_init_done)
+            reduce_sky_view_ambient(sun);
     }
     if (!gpu_init_done) {
         build_transmittance_cpu();
         build_multiscatter_cpu();
-        build_sky_view_cpu(glm::normalize(sun_dir_world));
-
-        upload_texture(m_transmittance_tex,
-                       kTransmittanceWidth,
-                       kTransmittanceHeight,
-                       m_transmittance_cpu,
-                       "sky.lut.transmittance");
-        upload_texture(m_multiscatter_tex,
-                       kMultiScatterWidth,
-                       kMultiScatterHeight,
-                       m_multiscatter_cpu,
-                       "sky.lut.multiscatter");
-        upload_texture(
-            m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu, "sky.lut.skyview");
+        build_sky_view_cpu(sun);
+        if (!m_atmosphere.upload_textures(m_transmittance_cpu, m_multiscatter_cpu, m_skyview_cpu)) {
+            destroy();
+            return false;
+        }
     }
 
     m_base_built = true;
@@ -981,14 +668,16 @@ bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world,
         return false;
     glm::vec3 sun = glm::normalize(sun_dir_world);
     bool deferred_failed = false;
-    if (m_deferred_fence != nullptr) {
+    if (readback_pending()) {
         if (publication == Publication::Deferred && m_use_gpu_skyview) {
             const auto adoption_start = std::chrono::steady_clock::now();
-            const auto result = adopt_deferred_sky_view();
+            using DeferredResult = Rhi::Atmosphere::DeferredResult;
+            const auto result = m_atmosphere.adopt_deferred_sky_view(m_skyview_cpu);
             if (result == DeferredResult::Pending) {
                 return false;
             }
             if (result == DeferredResult::Adopted) {
+                reduce_sky_view_ambient(m_deferred_sun);
                 if (out_refresh_ms) {
                     *out_refresh_ms = std::chrono::duration<double, std::milli>(
                                           std::chrono::steady_clock::now() - adoption_start)
@@ -1002,7 +691,7 @@ bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world,
             deferred_failed = true;
         } else {
             // A policy/mode switch must never publish an older deferred input.
-            release_deferred_readback();
+            discard_pending_readback();
         }
     }
     // Only refresh when the sun has moved past the threshold (cosine of arc).
@@ -1010,20 +699,30 @@ bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world,
         return false;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    //  GPU compute path when render.sky_lut_gpu is on (it writes the texture +
-    // ambient itself); fall back to the CPU march if the path is off or its resources fail.
+    // Reduce ambient only after the matching GPU upload and readback have completed.
+    // A failed submission falls through to the CPU march for the same sun.
     bool gpu_done = false;
     if (m_use_gpu_skyview && !deferred_failed) {
         if (publication == Publication::Deferred) {
-            if (submit_deferred_sky_view(sun))
+            if (m_atmosphere.submit_deferred_sky_view(kSkyViewComputeSrc, sun)) {
+                m_deferred_sun = sun;
                 return false;
+            }
         } else {
-            gpu_done = build_sky_view_gpu(sun);
+            gpu_done = m_atmosphere.build_sky_view_gpu(kSkyViewComputeSrc, sun, m_skyview_cpu);
+            if (gpu_done)
+                reduce_sky_view_ambient(sun);
         }
     }
     if (!gpu_done) {
+        const auto previous_sun = m_skyview_sun_dir;
+        const auto previous_ambient = m_sky_ambient;
         build_sky_view_cpu(sun);
-        update_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu);
+        if (!m_atmosphere.update_sky_view(m_skyview_cpu)) {
+            m_skyview_sun_dir = previous_sun;
+            m_sky_ambient = previous_ambient;
+            return false;
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     if (out_refresh_ms) {
@@ -1033,38 +732,7 @@ bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world,
 }
 
 void SkyAtmosphereLut::destroy() {
-    release_deferred_readback();
-    if (m_transmittance_tex) {
-        glDeleteTextures(1, &m_transmittance_tex);
-        m_transmittance_tex = 0;
-    }
-    if (m_multiscatter_tex) {
-        glDeleteTextures(1, &m_multiscatter_tex);
-        m_multiscatter_tex = 0;
-    }
-    if (m_skyview_tex) {
-        glDeleteTextures(1, &m_skyview_tex);
-        m_skyview_tex = 0;
-    }
-    //  GPU sky-view resources.
-    if (m_skyview_compute_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_skyview_compute_prog);
-        m_skyview_compute_prog = {};
-    }
-    if (m_transmittance_compute_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram,
-                                                           m_transmittance_compute_prog);
-        m_transmittance_compute_prog = {};
-    }
-    if (m_multiscatter_compute_prog) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram,
-                                                           m_multiscatter_compute_prog);
-        m_multiscatter_compute_prog = {};
-    }
-    if (m_skyview_ssbo) {
-        glDeleteBuffers(1, &m_skyview_ssbo);
-        m_skyview_ssbo = 0;
-    }
+    m_atmosphere.reset();
     m_base_built = false;
 }
 

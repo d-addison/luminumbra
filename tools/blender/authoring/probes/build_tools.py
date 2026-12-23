@@ -17,7 +17,7 @@ def main():
     receipt = {'scope': 'CPU asset/animation evidence build only; no release build tree', 'commands': []}
     output = ROOT / 'evidence' / ('tool-build-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ') + '.json')
     def run(command):
-        result = subprocess.run([str(x) for x in command], cwd=ROOT, text=True, capture_output=True, timeout=180)
+        result = subprocess.run([str(x) for x in command], cwd=ROOT, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=180)
         receipt['commands'].append({'argv': [str(x) for x in command], 'returncode': result.returncode,
                                     'stdout': result.stdout, 'stderr': result.stderr})
         output.write_text(json.dumps(receipt, indent=2), encoding="utf-8")

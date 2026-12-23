@@ -1,4 +1,5 @@
 #pragma once
+#include "luminumbra_common/systems/SurfaceWeather.h"
 
 //  (, struct extraction): the per-frame RENDER LIGHT/WEATHER PODs
 // moved out of RenderPipeline.h so passes (Skybox, Lighting, Foliage, Particle,
@@ -8,8 +9,8 @@
 // RenderLightTypes/RenderLightState) overlapped on these types (ODR conflict) and
 // are consolidated into this ONE shared header.
 
-#include "../../include/luminumbra/core/Types.h"
 #include "LiveStrikeFlash.h"
+#include "luminumbra/core/Types.h"
 
 #include <glm/glm.hpp>
 #include <vector>
@@ -57,6 +58,7 @@ struct WeatherRenderState {
     float wetness = 0.0f;         // [0, 1] local precipitation -> material wetness
     glm::vec3 wind_direction = glm::vec3(1.0f, 0.0f, 0.0f); // normalized XZ wind
     float wind_strength = 0.0f;                             // [0, 1] wind magnitude (scaled)
+    Systems::SurfaceWeather surface{};
 };
 
 // cloud layer state. The cloud coverage field + its

@@ -1,11 +1,15 @@
 #pragma once
 
+#include "../RegionalHashes.h"
 #include "../ServerCliOptions.h"
 #include "../ServerWorldRunner.h"
+#include "luminumbra_common/simulation/RegionDiagnostics.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <nlohmann/json_fwd.hpp>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +23,8 @@ struct SmokeRunResult {
     std::string world_hash;
     // per-system sub-hashes (additive; top-level world_hash unchanged).
     Luminumbra::Persistence::WorldStreamingStateSubHashes sub_hashes;
+    std::optional<RegionalHashes> regional;
+    std::optional<simulation::RegionDiagnostics> region_ledger;
     std::string scent_hash;
     // gate-populated-world-replay: id-ordered ecology sub-hash (empty when no
     // roster) + creature counts before/after the run (non-vacuity oracle).
@@ -43,5 +49,15 @@ struct SmokeRunResult {
 int WriteSmokeArtifact(const ServerCliOptions& options,
                        const SmokeRunResult& first,
                        const SmokeRunResult& replay);
+
+// Diagnostic single-pass artifact (luminumbra.regional_cadence_pass.v1) for one fresh smoke
+// pass. It carries the pass number, boot descriptor, gates, hashes and traces, and deliberately
+// no replay, no determinism flag and no pass verdict. Returns false (leaving `artifact` empty)
+// when the options or the run cannot describe a complete pass.
+bool BuildRegionalCadencePassArtifact(const ServerCliOptions& options,
+                                      const SmokeRunResult& run,
+                                      nlohmann::json& artifact);
+// Builds and writes the pass artifact to options.artifact_path. Returns 0 on success.
+int WriteRegionalCadencePassArtifact(const ServerCliOptions& options, const SmokeRunResult& run);
 
 } // namespace Luminumbra::Server

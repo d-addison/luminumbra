@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -12,7 +14,22 @@ inline constexpr double kImpostorOpaqueCoverage = 0.98;
 inline constexpr double kImpostorEmptyCoverage = 0.002;
 inline constexpr int kImpostorMaxAtlasSide = 8192;
 inline constexpr int kImpostorMaxGrid = 16;
-inline constexpr const char* kTreeImpostorAtlasName = "tree-small-02/1.0.0";
+
+// "<name>/<version>" of the pinned tree pack. The application installs the verified pin's id
+// once at startup, before any tree content loads; mesh keys and the atlas name follow it.
+inline std::string& TreeImpostorAtlasNameSlot() {
+    static std::string name = "tree-small-02/1.0.0";
+    return name;
+}
+inline void SetTreeImpostorAtlasName(std::string name) {
+    TreeImpostorAtlasNameSlot() = std::move(name);
+}
+inline const std::string& TreeImpostorAtlasName() {
+    return TreeImpostorAtlasNameSlot();
+}
+inline std::string TreeMeshPrefix() {
+    return "game-assets/" + TreeImpostorAtlasName() + "/data/models/trees/tree_small_02_";
+}
 
 enum class ImpostorCoverageState {
     Unchecked,

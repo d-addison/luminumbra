@@ -1,0 +1,1250 @@
+{
+  "abi": {
+    "include/luminumbra/abi/body_feature.h": {
+      "guards": [
+        "# ifndef LUMINUMBRA_BODY_FEATURE_H",
+        "# ifdef __cplusplus",
+        "# endif",
+        "# ifdef __cplusplus",
+        "# endif",
+        "# endif",
+        "extern \"C\""
+      ],
+      "structs": {
+        "LumBodyBuffer": {
+          "alignment": 8,
+          "fields": [
+            "0 uint8_t * data",
+            "8 uint16_t capacity",
+            "10 uint16_t size"
+          ],
+          "size": 16
+        },
+        "LumBodyDeclared": {
+          "alignment": 8,
+          "fields": [
+            "0 const LumBodyFeatureDesc * desc",
+            "8 const LumBodyParam * params",
+            "16 uint32_t param_count",
+            "20 uint32_t rig_plan",
+            "24 uint32_t rig_capabilities"
+          ],
+          "size": 32
+        },
+        "LumBodyEvent": {
+          "alignment": 4,
+          "fields": [
+            "0 uint16_t code",
+            "4 int32_t value"
+          ],
+          "size": 8
+        },
+        "LumBodyEvents": {
+          "alignment": 8,
+          "fields": [
+            "0 LumBodyEvent * data",
+            "8 uint16_t capacity",
+            "10 uint16_t count"
+          ],
+          "size": 16
+        },
+        "LumBodyFeatureDesc": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t struct_size",
+            "4 uint16_t api_major",
+            "6 uint16_t api_minor",
+            "8 const char * id",
+            "16 uint16_t module",
+            "18 uint16_t state_schema",
+            "20 uint16_t state_bytes",
+            "22 uint8_t residency",
+            "23 uint8_t phase",
+            "24 uint32_t writes"
+          ],
+          "size": 32
+        },
+        "LumBodyFeatureTable": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t struct_size",
+            "8 void * ctx",
+            "16 LumBodyFeatureDesc desc",
+            "48 LumBodyStatus ( LUM_CALL * validate ) ( void * ctx , const LumBodyDeclared * declared )",
+            "56 LumBodyStatus ( LUM_CALL * initialize ) ( void * ctx , const LumBodySpawn * spawn , LumBodyBuffer * state )",
+            "64 LumBodyStatus ( LUM_CALL * propose ) ( void * ctx , const LumBodyTick * tick , const LumBodyView * state , const LumBodyQueries * queries , LumBodyProposal * out_proposal )",
+            "72 LumBodyStatus ( LUM_CALL * settle ) ( void * ctx , const LumBodyResult * result , const LumBodyView * state , LumBodyBuffer * next , LumBodyEvents * events )",
+            "80 LumBodyStatus ( LUM_CALL * encode ) ( void * ctx , const LumBodyView * state , LumBodyBuffer * canonical )",
+            "88 LumBodyStatus ( LUM_CALL * restore ) ( void * ctx , const LumBodyView * canonical , LumBodyBuffer * scratch , uint16_t * out_consumed )"
+          ],
+          "size": 96
+        },
+        "LumBodyHit": {
+          "alignment": 4,
+          "fields": [
+            "0 uint8_t hit",
+            "4 int32_t distance_mm",
+            "8 uint32_t material"
+          ],
+          "size": 12
+        },
+        "LumBodyParam": {
+          "alignment": 8,
+          "fields": [
+            "0 const char * name",
+            "8 int64_t value"
+          ],
+          "size": 16
+        },
+        "LumBodyProposal": {
+          "alignment": 4,
+          "fields": [
+            "0 uint32_t writes",
+            "4 int32_t root_priority",
+            "8 int32_t root_velocity_mm_s [ 3 ]",
+            "20 int32_t additive_mm_s2 [ 3 ]",
+            "32 int32_t speed_cap_mm_s",
+            "36 int32_t cost"
+          ],
+          "size": 40
+        },
+        "LumBodyQueries": {
+          "alignment": 8,
+          "fields": [
+            "0 void * gate",
+            "8 LumBodyCastFn cast"
+          ],
+          "size": 16
+        },
+        "LumBodyQuery": {
+          "alignment": 4,
+          "fields": [
+            "0 int32_t origin_mm [ 3 ]",
+            "12 int32_t direction_mm [ 3 ]"
+          ],
+          "size": 24
+        },
+        "LumBodyResolved": {
+          "alignment": 8,
+          "fields": [
+            "0 int32_t root_velocity_mm_s [ 3 ]",
+            "12 int32_t additive_mm_s2 [ 3 ]",
+            "24 int32_t speed_cap_mm_s",
+            "28 uint16_t root_module",
+            "32 int64_t cost"
+          ],
+          "size": 40
+        },
+        "LumBodyResult": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t tick",
+            "4 uint8_t proposed",
+            "5 uint8_t accepted",
+            "8 LumBodyResolved resolved"
+          ],
+          "size": 48
+        },
+        "LumBodySpawn": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t tick",
+            "8 uint64_t seed"
+          ],
+          "size": 16
+        },
+        "LumBodyTick": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t tick",
+            "4 uint16_t module_verb",
+            "8 uint64_t verbs_down"
+          ],
+          "size": 16
+        },
+        "LumBodyView": {
+          "alignment": 8,
+          "fields": [
+            "0 const uint8_t * data",
+            "8 uint16_t size"
+          ],
+          "size": 16
+        }
+      },
+      "symbols": [
+        "# define LUMINUMBRA_BODY_FEATURE_H",
+        "# define LUM_BODY_FEATURE_API_MAJOR 1 u",
+        "# define LUM_BODY_FEATURE_API_MINOR 0 u",
+        "# define LUM_BODY_FEATURE_REGISTER_PROC \"luminumbra_body_feature_register_v1\"",
+        "# define LUM_BODY_FEATURE_MAX_ID 128 u",
+        "# define LUM_BODY_OK 0",
+        "# define LUM_BODY_REFUSED 1",
+        "# define LUM_BODY_FAULT 2",
+        "# define LUM_BODY_RESIDENCY_COSMETIC 0 u",
+        "# define LUM_BODY_RESIDENCY_AUTHORITY 1 u",
+        "# define LUM_BODY_PHASE_INTENT 0 u",
+        "# define LUM_BODY_PHASE_MOTION 1 u",
+        "# define LUM_BODY_PHASE_ACTION 2 u",
+        "# define LUM_BODY_PHASE_CONSTRAINT 3 u",
+        "# define LUM_BODY_PHASE_COST 4 u",
+        "# define LUM_BODY_WRITE_ROOT 0 x01u",
+        "# define LUM_BODY_WRITE_POSTURE 0 x02u",
+        "# define LUM_BODY_WRITE_GAIT 0 x04u",
+        "# define LUM_BODY_WRITE_ACTION 0 x08u",
+        "# define LUM_BODY_WRITE_CAMERA 0 x10u",
+        "# define LUM_BODY_WRITE_ADDITIVE 0 x20u",
+        "# define LUM_BODY_WRITE_CONSTRAINT 0 x40u",
+        "# define LUM_BODY_WRITE_COST 0 x80u",
+        "typedef int32_t LumBodyStatus",
+        "typedef LumBodyStatus ( LUM_CALL * LumBodyCastFn ) ( void * gate , const LumBodyQuery * query , LumBodyHit * out_hit )",
+        "typedef LumStatus ( LUM_CALL * LumBodyFeatureRegisterFn ) ( const LumBodyFeatureTable * table )"
+      ]
+    },
+    "include/luminumbra/abi/luminumbra_abi.h": {
+      "guards": [
+        "# ifndef LUMINUMBRA_ABI_H",
+        "# if defined ( _WIN32 )",
+        "# if defined ( LUM_PLUGIN_BUILD )",
+        "# define LUM_EXPORT __declspec ( dllexport )",
+        "# else",
+        "# define LUM_EXPORT",
+        "# endif",
+        "# define LUM_CALL __cdecl",
+        "# else",
+        "# define LUM_EXPORT __attribute__ ( ( visibility ( \"default\" ) ) )",
+        "# define LUM_CALL",
+        "# endif",
+        "# ifdef __cplusplus",
+        "# endif",
+        "# ifdef __cplusplus",
+        "# endif",
+        "# endif",
+        "extern \"C\""
+      ],
+      "structs": {
+        "LumHostApi": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t struct_size",
+            "4 uint32_t abi_major",
+            "8 uint32_t abi_minor",
+            "16 LumGetProcAddressFn get_proc_address"
+          ],
+          "size": 24
+        },
+        "LumPluginInfo": {
+          "alignment": 8,
+          "fields": [
+            "0 uint32_t struct_size",
+            "4 uint32_t required_abi_major",
+            "8 uint32_t min_abi_minor",
+            "12 uint32_t rules_revision",
+            "16 uint8_t residency",
+            "24 const char * mod_id",
+            "32 const char * version"
+          ],
+          "size": 40
+        },
+        "LumSlice": {
+          "alignment": 8,
+          "fields": [
+            "0 const uint8_t * data",
+            "8 uint64_t len"
+          ],
+          "size": 16
+        },
+        "LumStrView": {
+          "alignment": 8,
+          "fields": [
+            "0 const char * data",
+            "8 uint64_t len"
+          ],
+          "size": 16
+        }
+      },
+      "symbols": [
+        "# define LUMINUMBRA_ABI_H",
+        "# define LUM_ABI_MAJOR 1 u",
+        "# define LUM_ABI_MINOR 0 u",
+        "# define LUM_STATUS_OK 0",
+        "# define LUM_STATUS_ERROR ( - 1 )",
+        "typedef uint64_t LumEntityId",
+        "typedef uint32_t LumComponentId",
+        "typedef int32_t LumStatus",
+        "typedef void ( LUM_CALL * LumProc ) ( void )",
+        "typedef LumProc ( LUM_CALL * LumGetProcAddressFn ) ( const char * proc_name )",
+        "typedef bool ( LUM_CALL * LumPluginQueryFn ) ( LumPluginInfo * out_info )",
+        "typedef LumStatus ( LUM_CALL * LumPluginInitFn ) ( const LumHostApi * host , void * * out_ctx )",
+        "typedef void ( LUM_CALL * LumPluginShutdownFn ) ( void * ctx )",
+        "LUM_EXPORT bool LUM_CALL luminumbra_plugin_query ( LumPluginInfo * out_info )",
+        "LUM_EXPORT LumStatus LUM_CALL luminumbra_plugin_init ( const LumHostApi * host , void * * out_ctx )",
+        "LUM_EXPORT void LUM_CALL luminumbra_plugin_shutdown ( void * ctx )"
+      ]
+    }
+  },
+  "headers": {
+    "include/luminumbra/PropStory.h": {
+      "global": [
+        "namespace Luminumbra :: Props"
+      ],
+      "global / namespace Luminumbra :: Props": [
+        "struct StoryState",
+        "static_assert ( sizeof ( StoryState ) == 8 )",
+        "static_assert ( sizeof ( StoryState ) * 16384 == 128 * 1024 )",
+        "[ [ nodiscard ] ] constexpr StoryState CosmeticDecay ( std :: uint64_t placement_tick , std :: uint64_t world_tick , StoryState base )",
+        "struct StoryPlacement"
+      ],
+      "global / namespace Luminumbra :: Props / struct StoryPlacement": [
+        "StoryState base { }",
+        "std :: uint64_t placement_tick { }",
+        "[ [ nodiscard ] ] constexpr StoryState At ( std :: uint64_t world_tick ) const",
+        "bool operator == ( const StoryPlacement & ) const = default"
+      ],
+      "global / namespace Luminumbra :: Props / struct StoryState": [
+        "static constexpr std :: uint8_t decay = 1",
+        "static constexpr std :: uint8_t repaired = 2",
+        "std :: uint8_t age { } , neglect { } , burn { } , flood_line { } , damage { } , flags { }",
+        "std :: uint16_t reserved { }",
+        "[ [ nodiscard ] ] static constexpr std :: uint8_t Quantize ( float value )",
+        "[ [ nodiscard ] ] constexpr bool Valid ( ) const",
+        "[ [ nodiscard ] ] constexpr float FractureWeight ( ) const",
+        "bool operator == ( const StoryState & ) const = default"
+      ]
+    },
+    "include/luminumbra/body/Feature.h": {
+      "global": [
+        "namespace luminumbra :: body :: native"
+      ],
+      "global / namespace luminumbra :: body :: native": [
+        "namespace detail",
+        "template < typename Impl > [ [ nodiscard ] ] LumBodyFeatureTable MakeFeatureTable ( const Impl & impl , const LumBodyFeatureDesc & desc ) noexcept",
+        "inline LumStatus RegisterFeature ( const LumHostApi & host , const LumBodyFeatureTable & table ) noexcept"
+      ],
+      "global / namespace luminumbra :: body :: native / namespace detail": [
+        "template < typename Impl > struct FeatureThunks"
+      ],
+      "global / namespace luminumbra :: body :: native / namespace detail / template < typename Impl > struct FeatureThunks": [
+        "static const Impl & Self ( void * ctx ) noexcept",
+        "static LumBodyStatus LUM_CALL Validate ( void * ctx , const LumBodyDeclared * declared ) noexcept",
+        "static LumBodyStatus LUM_CALL Initialize ( void * ctx , const LumBodySpawn * spawn , LumBodyBuffer * state ) noexcept",
+        "static LumBodyStatus LUM_CALL Propose ( void * ctx , const LumBodyTick * tick , const LumBodyView * state , const LumBodyQueries * queries , LumBodyProposal * proposal ) noexcept",
+        "static LumBodyStatus LUM_CALL Settle ( void * ctx , const LumBodyResult * result , const LumBodyView * state , LumBodyBuffer * next , LumBodyEvents * events ) noexcept",
+        "static LumBodyStatus LUM_CALL Encode ( void * ctx , const LumBodyView * state , LumBodyBuffer * canonical ) noexcept",
+        "static LumBodyStatus LUM_CALL Restore ( void * ctx , const LumBodyView * canonical , LumBodyBuffer * scratch , std :: uint16_t * consumed ) noexcept"
+      ]
+    },
+    "include/luminumbra/core/Behavior.h": {
+      "global": [
+        "namespace luminumbra :: core"
+      ],
+      "global / namespace luminumbra :: core": [
+        "template < typename State > class Resource",
+        "template < typename State > class Lifetime",
+        "class UtilityChoice"
+      ],
+      "global / namespace luminumbra :: core / class UtilityChoice": [
+        "static constexpr std :: size_t MaxActions = 256",
+        "explicit constexpr UtilityChoice ( std :: size_t budget = MaxActions ) noexcept",
+        "[ [ nodiscard ] ] bool register_action ( int id , float score ) noexcept",
+        "[ [ nodiscard ] ] int selected ( ) const noexcept"
+      ],
+      "global / namespace luminumbra :: core / template < typename State > class Lifetime": [
+        "constexpr Lifetime ( std :: uint32_t State :: * age , std :: uint32_t State :: * limit )",
+        "[ [ nodiscard ] ] constexpr bool advance ( State & state , std :: uint32_t elapsed ) const noexcept"
+      ],
+      "global / namespace luminumbra :: core / template < typename State > class Resource": [
+        "constexpr Resource ( float State :: * value , float minimum , float maximum )",
+        "constexpr float adjust ( State & state , float delta ) const noexcept"
+      ]
+    },
+    "include/luminumbra/core/CommandRegistry.h": {
+      "global": [
+        "namespace Luminumbra :: Commands"
+      ],
+      "global / namespace Luminumbra :: Commands": [
+        "enum class ArgumentType",
+        "using Value = std :: variant < bool , float , std :: string >",
+        "enum class EntryPoint",
+        "enum class Authority",
+        "struct Context",
+        "enum class Status",
+        "struct Result",
+        "struct Availability",
+        "struct Argument",
+        "struct Invocation",
+        "struct Definition",
+        "struct HistoryEntry",
+        "class Registry"
+      ],
+      "global / namespace Luminumbra :: Commands / class Registry": [
+        "static constexpr std :: size_t MaxCommands = 256",
+        "static constexpr std :: size_t MaxArguments = 16",
+        "static constexpr std :: size_t MaxChoices = 64",
+        "static constexpr std :: size_t MaxName = 128",
+        "static constexpr std :: size_t MaxInput = 4096",
+        "static constexpr std :: size_t MaxHistory = 128",
+        "bool Register ( const Definition & definition )",
+        "void Seal ( )",
+        "Result Dispatch ( std :: string_view name , const std :: vector < std :: string > & arguments = { } , Context context = { } )",
+        "Result Submit ( std :: string_view line , Context context = { } )",
+        "std :: string Help ( std :: string_view name ) const",
+        "std :: vector < std :: string > Complete ( std :: string_view prefix ) const",
+        "const std :: deque < HistoryEntry > & History ( ) const"
+      ],
+      "global / namespace Luminumbra :: Commands / enum class ArgumentType": [
+        "0 Bool",
+        "1 Float",
+        "2 Enum",
+        "3 String"
+      ],
+      "global / namespace Luminumbra :: Commands / enum class Authority": [
+        "0 Local",
+        "1 Authoritative"
+      ],
+      "global / namespace Luminumbra :: Commands / enum class EntryPoint": [
+        "0 Console",
+        "1 Panel",
+        "2 Shortcut",
+        "3 Headless"
+      ],
+      "global / namespace Luminumbra :: Commands / enum class Status": [
+        "0 Ok",
+        "1 UnknownCommand",
+        "2 InvalidInput",
+        "3 Unavailable",
+        "4 Denied",
+        "5 Failed"
+      ],
+      "global / namespace Luminumbra :: Commands / struct Argument": [
+        "std :: string name",
+        "ArgumentType type = ArgumentType :: String",
+        "bool optional = false",
+        "std :: vector < std :: string > choices = { }",
+        "float minimum = 0",
+        "float maximum = 16"
+      ],
+      "global / namespace Luminumbra :: Commands / struct Availability": [
+        "bool available = true",
+        "std :: string reason"
+      ],
+      "global / namespace Luminumbra :: Commands / struct Context": [
+        "EntryPoint entry = EntryPoint :: Headless",
+        "Authority authority = Authority :: Local",
+        "bool operator == ( const Context & ) const = default"
+      ],
+      "global / namespace Luminumbra :: Commands / struct Definition": [
+        "std :: string name",
+        "std :: string description",
+        "std :: vector < Argument > arguments",
+        "Authority authority = Authority :: Local",
+        "void * state = nullptr",
+        "Availability ( * available ) ( void * ) = nullptr",
+        "Result ( * execute ) ( void * , const Invocation & ) = nullptr"
+      ],
+      "global / namespace Luminumbra :: Commands / struct HistoryEntry": [
+        "std :: string name",
+        "std :: vector < std :: string > arguments",
+        "Context context",
+        "Result result"
+      ],
+      "global / namespace Luminumbra :: Commands / struct Invocation": [
+        "std :: span < const Value > arguments",
+        "Context context"
+      ],
+      "global / namespace Luminumbra :: Commands / struct Result": [
+        "Status status = Status :: Ok",
+        "std :: string message = { }",
+        "bool operator == ( const Result & ) const = default"
+      ]
+    },
+    "include/luminumbra/core/FieldService.h": {
+      "global": [
+        "namespace luminumbra :: core"
+      ],
+      "global / namespace luminumbra :: core": [
+        "struct FieldKernel",
+        "class FieldChannel",
+        "class FieldService"
+      ],
+      "global / namespace luminumbra :: core / class FieldChannel": [
+        "static constexpr std :: size_t MaxCells = 1024 * 1024",
+        "FieldChannel ( std :: size_t width , std :: size_t height , FieldKernel kernel )",
+        "[ [ nodiscard ] ] std :: span < std :: uint16_t > cells ( ) noexcept",
+        "[ [ nodiscard ] ] std :: span < const std :: uint16_t > cells ( ) const noexcept",
+        "[ [ nodiscard ] ] std :: uint16_t sample ( std :: size_t x , std :: size_t y ) const",
+        "std :: int32_t adjust ( std :: size_t x , std :: size_t y , std :: int32_t delta )",
+        "std :: size_t step ( ) noexcept"
+      ],
+      "global / namespace luminumbra :: core / class FieldService": [
+        "static constexpr std :: size_t MaxChannels = 16",
+        "using Channels = std :: map < std :: uint32_t , FieldChannel >",
+        "[ [ nodiscard ] ] bool register_channel ( std :: uint32_t id , std :: size_t width , std :: size_t height , FieldKernel kernel )",
+        "[ [ nodiscard ] ] FieldChannel & channel ( std :: uint32_t id )",
+        "[ [ nodiscard ] ] const Channels & channels ( ) const noexcept",
+        "std :: size_t step ( ) noexcept"
+      ],
+      "global / namespace luminumbra :: core / struct FieldKernel": [
+        "unsigned decay_shift = 0",
+        "std :: uint32_t loss = 0",
+        "unsigned diffusion_shift = 4",
+        "unsigned sweeps = 1",
+        "[ [ nodiscard ] ] constexpr bool valid ( ) const noexcept",
+        "[ [ nodiscard ] ] constexpr std :: uint16_t decay ( std :: uint16_t value ) const"
+      ]
+    },
+    "include/luminumbra/core/OrderedEventBus.h": {
+      "global": [
+        "namespace luminumbra :: core"
+      ],
+      "global / namespace luminumbra :: core": [
+        "struct ScheduledEvent",
+        "struct PendingEventUsage",
+        "template < typename SimulationEvent > class BasicOrderedEventBus",
+        "using OrderedEventBus = BasicOrderedEventBus < ScheduledEvent >"
+      ],
+      "global / namespace luminumbra :: core / struct PendingEventUsage": [
+        "static constexpr std :: size_t kMaxEvents = 16384",
+        "static constexpr std :: size_t kMaxTextBytes = 8 u * 1024 u * 1024 u",
+        "std :: size_t count = 0",
+        "std :: size_t text_bytes = 0",
+        "void add ( std :: string_view topic , std :: string_view payload )"
+      ],
+      "global / namespace luminumbra :: core / struct ScheduledEvent": [
+        "std :: uint64_t tick = 0",
+        "std :: int32_t lane = 0",
+        "std :: uint64_t sequence = 0",
+        "std :: string topic",
+        "std :: string payload",
+        "static bool separate_budget ( std :: string_view ) noexcept",
+        "[ [ nodiscard ] ] std :: size_t canonical_size ( ) const noexcept",
+        "bool operator == ( const ScheduledEvent & ) const = default"
+      ],
+      "global / namespace luminumbra :: core / template < typename SimulationEvent > class BasicOrderedEventBus": [
+        "explicit BasicOrderedEventBus ( bool durable = true )",
+        "class PreparedBatch",
+        "[ [ nodiscard ] ] static PreparedBatch prepare_pending ( std :: vector < SimulationEvent > events , std :: uint64_t next_sequence , bool durable = true )",
+        "void install_pending ( PreparedBatch batch ) noexcept",
+        "void set_durable ( bool enabled )",
+        "[ [ nodiscard ] ] PendingEventUsage pending_usage ( ) const noexcept",
+        "using Handler = std :: function < void ( const SimulationEvent & ) >",
+        "std :: uint64_t publish ( std :: uint64_t tick , std :: string topic , std :: string payload , std :: int32_t lane = 0 )",
+        "[ [ nodiscard ] ] std :: uint64_t schedule_at ( std :: uint64_t tick , std :: string topic , std :: string payload , std :: int32_t lane = 0 )",
+        "[ [ nodiscard ] ] std :: uint64_t schedule_after ( std :: uint64_t now , std :: uint64_t delay , std :: string topic , std :: string payload , std :: int32_t lane = 0 )",
+        "[ [ nodiscard ] ] std :: uint64_t schedule_after ( const SimulationClock & clock , std :: uint64_t delay , std :: string topic , std :: string payload , std :: int32_t lane = 0 )",
+        "[ [ nodiscard ] ] bool cancel ( std :: uint64_t sequence )",
+        "std :: vector < SimulationEvent > drain ( std :: uint64_t inclusive_tick , const std :: function < bool ( ) > & continue_delivery = { } )",
+        "template < typename ContinueDelivery > requires ( std :: is_class_v < ContinueDelivery > && ! std :: is_base_of_v < std :: function < bool ( ) > , ContinueDelivery > && std :: is_invocable_r_v < bool , const ContinueDelivery & > ) std :: vector < SimulationEvent > drain ( std :: uint64_t inclusive_tick , const ContinueDelivery & continue_delivery )",
+        "void drain_without_capture ( std :: uint64_t inclusive_tick , const std :: function < bool ( ) > & continue_delivery = { } )",
+        "template < typename ContinueDelivery > requires ( std :: is_class_v < ContinueDelivery > && ! std :: is_base_of_v < std :: function < bool ( ) > , ContinueDelivery > && std :: is_invocable_r_v < bool , const ContinueDelivery & > ) void drain_without_capture ( std :: uint64_t inclusive_tick , const ContinueDelivery & continue_delivery )",
+        "struct DrainWork",
+        "[ [ nodiscard ] ] const DrainWork & drain_work ( ) const noexcept",
+        "void subscribe ( Handler handler )",
+        "void subscribe_when ( std :: function < bool ( const SimulationEvent & ) > condition , Handler handler )",
+        "void clear ( )",
+        "[ [ nodiscard ] ] std :: size_t pending_count ( ) const noexcept",
+        "[ [ nodiscard ] ] std :: vector < SimulationEvent > pending_events ( ) const",
+        "[ [ nodiscard ] ] std :: vector < SimulationEvent > undelivered_events ( ) const",
+        "[ [ nodiscard ] ] std :: size_t pending_bytes ( std :: string_view topic ) const",
+        "[ [ nodiscard ] ] std :: uint64_t next_sequence ( ) const noexcept",
+        "struct Snapshot",
+        "[ [ nodiscard ] ] Snapshot snapshot ( ) const",
+        "void restore ( Snapshot state )",
+        "void restore_pending ( std :: vector < SimulationEvent > events , std :: uint64_t next_sequence )"
+      ],
+      "global / namespace luminumbra :: core / template < typename SimulationEvent > class BasicOrderedEventBus / struct DrainWork": [
+        "std :: size_t sort_comparisons = 0",
+        "std :: size_t delivered_copy_bytes = 0",
+        "std :: size_t scratch_growths = 0",
+        "std :: size_t replacement_records = 0"
+      ],
+      "global / namespace luminumbra :: core / template < typename SimulationEvent > class BasicOrderedEventBus / struct Snapshot": [
+        "std :: vector < SimulationEvent > events",
+        "std :: uint64_t next_sequence = 0"
+      ]
+    },
+    "include/luminumbra/core/SimulationClock.h": {
+      "global": [
+        "namespace luminumbra :: core"
+      ],
+      "global / namespace luminumbra :: core": [
+        "class SimulationClock"
+      ],
+      "global / namespace luminumbra :: core / class SimulationClock": [
+        "static constexpr double kCanonicalTickRateHz = 30 . 0",
+        "static constexpr std :: uint32_t kMaxCatchUpTicksPerFrame = 4",
+        "explicit SimulationClock ( double tick_rate_hz = kCanonicalTickRateHz , std :: uint32_t max_catch_up_ticks = kMaxCatchUpTicksPerFrame )",
+        "std :: uint32_t advance ( double frame_dt )",
+        "void return_unconsumed_ticks ( std :: uint32_t ticks ) noexcept",
+        "void reset ( std :: uint64_t base_tick = 0 )",
+        "[ [ nodiscard ] ] double fixed_dt ( ) const noexcept",
+        "[ [ nodiscard ] ] double tick_rate_hz ( ) const noexcept",
+        "[ [ nodiscard ] ] std :: uint32_t max_catch_up_ticks ( ) const noexcept",
+        "[ [ nodiscard ] ] std :: uint64_t tick_count ( ) const noexcept",
+        "[ [ nodiscard ] ] double accumulator ( ) const noexcept",
+        "[ [ nodiscard ] ] double dropped_time_seconds ( ) const noexcept",
+        "[ [ nodiscard ] ] std :: uint64_t dropped_frame_count ( ) const noexcept"
+      ]
+    },
+    "include/luminumbra/core/Types.h": {
+      "global": [
+        "namespace Luminumbra"
+      ],
+      "global / namespace Luminumbra": [
+        "using EntityID = entt :: entity",
+        "using ChunkID = uint64_t",
+        "using MeshID = uint32_t",
+        "using MaterialID = uint32_t",
+        "using TextureID = uint32_t",
+        "using SoundID = uint32_t",
+        "using i8 = int8_t",
+        "using i16 = int16_t",
+        "using i32 = int32_t",
+        "using i64 = int64_t",
+        "using u8 = uint8_t",
+        "using u16 = uint16_t",
+        "using u32 = uint32_t",
+        "using u64 = uint64_t",
+        "using f32 = float",
+        "using f64 = double",
+        "using Vec2 = glm :: vec2",
+        "using Vec3 = glm :: vec3",
+        "using Vec4 = glm :: vec4",
+        "using IVec2 = glm :: ivec2",
+        "using IVec3 = glm :: ivec3",
+        "using IVec4 = glm :: ivec4",
+        "using Mat3 = glm :: mat3",
+        "using Mat4 = glm :: mat4",
+        "using Quat = glm :: quat",
+        "constexpr u32 TICKS_PER_SECOND = 30",
+        "constexpr f32 SECONDS_PER_TICK = 1 . 0 f / static_cast < f32 > ( TICKS_PER_SECOND )",
+        "constexpr i32 CHUNK_SIZE_X = 16",
+        "constexpr i32 CHUNK_SIZE_Y = 16",
+        "constexpr i32 CHUNK_SIZE_Z = 16",
+        "constexpr i32 CHUNK_VOLUME = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z",
+        "constexpr i32 WATER_SIM_RESOLUTION_X = 8",
+        "constexpr i32 WATER_SIM_RESOLUTION_Z = 8",
+        "constexpr f32 SEA_LEVEL = 0 . 0 f",
+        "const int RENDER_DISTANCE = 32",
+        "const int RENDER_DISTANCE_UP = 8",
+        "const int RENDER_DISTANCE_DOWN = 16",
+        "enum class MaterialType : u32"
+      ],
+      "global / namespace Luminumbra / enum class MaterialType : u32": [
+        "0 Air = 0",
+        "1 Stone = 1",
+        "2 Soil = 2",
+        "3 Grass = 3",
+        "4 Sand = 4",
+        "5 Deepslate = 5",
+        "6 LuminCrystal = 6",
+        "7 Water = 7"
+      ]
+    },
+    "include/luminumbra/modules/ModuleRegistry.h": {
+      "global": [
+        "namespace Luminumbra"
+      ],
+      "global / namespace Luminumbra": [
+        "struct ModuleDescriptor",
+        "enum class ModuleResult",
+        "class ModuleRegistry"
+      ],
+      "global / namespace Luminumbra / class ModuleRegistry": [
+        "static constexpr std :: size_t MaxModules = PhaseScheduler :: MaxTasks",
+        "static constexpr std :: size_t MaxServices = 256",
+        "ModuleRegistry ( ) = default",
+        "~ ModuleRegistry ( )",
+        "ModuleRegistry ( const ModuleRegistry & ) = delete",
+        "ModuleRegistry & operator = ( const ModuleRegistry & ) = delete",
+        "ModuleRegistry ( ModuleRegistry && ) = delete",
+        "ModuleRegistry & operator = ( ModuleRegistry && ) = delete",
+        "ModuleResult register_module ( const ModuleDescriptor & module )",
+        "ModuleResult startup ( )",
+        "ModuleResult shutdown ( ) noexcept",
+        "[ [ nodiscard ] ] bool contains ( std :: string_view id ) const noexcept",
+        "bool running ( ) const noexcept",
+        "std :: size_t size ( ) const noexcept",
+        "std :: uint64_t execution_trace_hash ( ) const noexcept"
+      ],
+      "global / namespace Luminumbra / enum class ModuleResult": [
+        "0 Ok",
+        "1 Busy",
+        "2 LimitExceeded",
+        "3 InvalidIdentifier",
+        "4 DuplicateId",
+        "5 DuplicateService",
+        "6 MissingService",
+        "7 Cycle",
+        "8 StartupFailed"
+      ],
+      "global / namespace Luminumbra / struct ModuleDescriptor": [
+        "std :: string id",
+        "std :: vector < std :: string > provides",
+        "std :: vector < std :: string > requires_services",
+        "bool ( * startup ) ( void * ) noexcept = nullptr",
+        "void ( * shutdown ) ( void * ) noexcept = nullptr",
+        "void * context = nullptr"
+      ]
+    },
+    "include/luminumbra/modules/PhaseScheduler.h": {
+      "global": [
+        "namespace Luminumbra"
+      ],
+      "global / namespace Luminumbra": [
+        "bool IsScheduleIdentifier ( std :: string_view id )",
+        "enum class ScheduleResult",
+        "struct PhaseTask",
+        "class ExecutionTrace",
+        "class PhaseScheduler"
+      ],
+      "global / namespace Luminumbra / class ExecutionTrace": [
+        "void record ( std :: string_view event , std :: string_view phase , std :: string_view id ) noexcept",
+        "std :: uint64_t hash ( ) const noexcept"
+      ],
+      "global / namespace Luminumbra / class PhaseScheduler": [
+        "PhaseScheduler ( ) = default",
+        "PhaseScheduler ( const PhaseScheduler & ) = delete",
+        "PhaseScheduler & operator = ( const PhaseScheduler & ) = delete",
+        "PhaseScheduler ( PhaseScheduler && ) = delete",
+        "PhaseScheduler & operator = ( PhaseScheduler && ) = delete",
+        "static constexpr std :: size_t MaxPhases = 64",
+        "static constexpr std :: size_t MaxTasks = 1024",
+        "static constexpr std :: size_t MaxDependencies = 256",
+        "ScheduleResult compile ( const std :: vector < std :: string > & phases , const std :: vector < PhaseTask > & tasks )",
+        "const std :: vector < std :: vector < std :: string > > & ordered_ids ( ) const",
+        "template < typename Visitor > ScheduleResult execute ( std :: size_t phase_index , Visitor && visitor )",
+        "std :: uint64_t execution_trace_hash ( ) const noexcept"
+      ],
+      "global / namespace Luminumbra / enum class ScheduleResult": [
+        "0 Ok",
+        "1 Busy",
+        "2 LimitExceeded",
+        "3 InvalidIdentifier",
+        "4 DuplicateId",
+        "5 UnknownPhase",
+        "6 MissingDependency",
+        "7 LaterPhaseDependency",
+        "8 Cycle"
+      ],
+      "global / namespace Luminumbra / struct PhaseTask": [
+        "std :: string id",
+        "std :: string phase",
+        "std :: vector < std :: string > after"
+      ]
+    },
+    "include/luminumbra/rendering/PropVariation.h": {
+      "global": [
+        "namespace Luminumbra :: Rendering"
+      ],
+      "global / namespace Luminumbra :: Rendering": [
+        "struct PropVariation",
+        "static_assert ( sizeof ( PropVariation ) == 3 * sizeof ( float ) )",
+        "struct PropVariationRanges",
+        "struct PropAppearance"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct PropAppearance": [
+        "PropVariationRanges ranges { }",
+        "std :: uint64_t seed = 0",
+        "Props :: StoryPlacement story { }",
+        "[ [ nodiscard ] ] static constexpr PropAppearance Cosmetic ( PropVariationRanges ranges , std :: uint64_t seed , std :: uint64_t placement_tick )",
+        "[ [ nodiscard ] ] constexpr PropVariation Sample ( ) const"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct PropVariation": [
+        "float tint = 0",
+        "float dirt = 0",
+        "float edgeWear = 0",
+        "bool operator == ( const PropVariation & ) const = default"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct PropVariationRanges": [
+        "static constexpr float maxTint = . 25 f",
+        "float tint = 0",
+        "float dirt = 0",
+        "float edgeWear = 0",
+        "[ [ nodiscard ] ] constexpr PropVariation Sample ( std :: uint64_t seed ) const"
+      ]
+    },
+    "include/luminumbra/rendering/RenderView.h": {
+      "global": [
+        "namespace Luminumbra :: Rendering"
+      ],
+      "global / namespace Luminumbra :: Rendering": [
+        "using ViewMatrix = std :: array < double , 16 >",
+        "struct RenderViewDescription",
+        "class RenderView"
+      ],
+      "global / namespace Luminumbra :: Rendering / class RenderView": [
+        "static RenderView Validate ( const RenderViewDescription & description )",
+        "const RenderViewDescription & description ( ) const",
+        "const std :: array < float , 16 > & view ( ) const",
+        "const std :: array < float , 16 > & projection ( ) const",
+        "const std :: array < float , 16 > & inverse_view ( ) const",
+        "const std :: array < float , 16 > & view_projection ( ) const",
+        "const std :: array < float , 3 > & eye ( ) const",
+        "bool orthographic ( ) const",
+        "const std :: array < std :: array < float , 4 > , 6 > & frustum_planes ( ) const"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct RenderViewDescription": [
+        "ViewMatrix view { 1 , 0 , 0 , 0 , 0 , 1 , 0 , 0 , 0 , 0 , 1 , 0 , 0 , 0 , 0 , 1 }",
+        "ViewMatrix projection { }",
+        "std :: uint32_t width = 0",
+        "std :: uint32_t height = 0",
+        "std :: uint64_t revision = 0",
+        "double near_plane = 0 . 1",
+        "double far_plane = 1000 . 0"
+      ]
+    },
+    "include/luminumbra/rendering/StaticRenderer.h": {
+      "global": [
+        "namespace Luminumbra :: Rendering"
+      ],
+      "global / namespace Luminumbra :: Rendering": [
+        "struct StaticLightRig",
+        "struct StaticMaterialPlanes",
+        "struct StaticRenderOptions",
+        "struct StaticFrame",
+        "struct StaticInspection",
+        "class StaticRenderer"
+      ],
+      "global / namespace Luminumbra :: Rendering / class StaticRenderer": [
+        "explicit StaticRenderer ( const std :: string & resource_root , bool require_software_renderer = false )",
+        "~ StaticRenderer ( )",
+        "static std :: string ModulePath ( )",
+        "StaticRenderer ( const StaticRenderer & ) = delete",
+        "StaticRenderer & operator = ( const StaticRenderer & ) = delete",
+        "void LoadKitTextures ( StaticMaterial & material , const std :: string & mesh , std :: size_t material_index , bool force_uncompressed = false )",
+        "StaticFrame Render ( const RenderView & view , const std :: shared_ptr < const StaticDrawSnapshot > & scene )",
+        "StaticFrame Render ( const RenderView & view , const std :: shared_ptr < const StaticDrawSnapshot > & scene , const StaticRenderOptions & options , StaticInspection * inspection = nullptr )",
+        "StaticFrame Render ( const RenderView & view , const std :: shared_ptr < const StaticDrawSnapshot > & scene , StaticInspection * inspection )"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticFrame": [
+        "std :: uint64_t sequence = 0 , scene_revision = 0",
+        "RenderViewDescription camera",
+        "std :: array < float , 16 > actual_view { } , actual_projection { }",
+        "std :: vector < std :: uint8_t > rgba8",
+        "std :: vector < float > depth32f",
+        "std :: vector < std :: uint8_t > coverage8",
+        "std :: size_t draw_count = 0 , index_count = 0",
+        "std :: size_t uploaded_meshes = 0 , uploaded_textures = 0 , updated_instances = 0",
+        "double synchronous_render_readback_ms = 0",
+        "std :: string vendor , renderer , version",
+        "StaticMaterialPlanes material"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticInspection": [
+        "std :: array < float , 3 > light_direction { } , light_color { } , sky_ambient { }",
+        "std :: vector < float > specular_rgba",
+        "std :: vector < std :: uint8_t > albedo_roughness",
+        "bool studio_reflections = false"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticLightRig": [
+        "std :: array < float , 3 > sun_direction { . 35 f , - . 55 f , - . 75 f }",
+        "std :: array < float , 3 > sun_color { 1 . 0 f , 1 . 0 f , 1 . 0 f }",
+        "float sun_intensity = 1 . 0 f",
+        "std :: array < float , 3 > sky_ambient { . 22 f , . 22 f , . 22 f }",
+        "std :: array < float , 3 > moon_direction { 0 . 0 f , 0 . 0 f , 0 . 0 f }",
+        "std :: array < float , 3 > moon_radiance { . 40 f , . 52 f , . 92 f }",
+        "float moon_illumination = 0 . 0 f",
+        "float exposure = 1 . 0 f"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticMaterialPlanes": [
+        "std :: vector < float > albedo_rgb",
+        "std :: vector < float > roughness",
+        "std :: vector < float > metallic",
+        "std :: vector < float > emissive_rgb"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticRenderOptions": [
+        "StaticLightRig rig",
+        "bool read_material_planes = false"
+      ]
+    },
+    "include/luminumbra/rendering/StaticScene.h": {
+      "global": [
+        "namespace Luminumbra :: Rendering"
+      ],
+      "global / namespace Luminumbra :: Rendering": [
+        "using StaticMatrix4 = std :: array < double , 16 >",
+        "using StaticMatrix3 = std :: array < double , 9 >",
+        "inline constexpr StaticMatrix4 kStaticIdentity { 1 , 0 , 0 , 0 , 0 , 1 , 0 , 0 , 0 , 0 , 1 , 0 , 0 , 0 , 0 , 1 }",
+        "struct StaticBounds",
+        "struct StaticVertex",
+        "struct StaticMesh",
+        "enum class StaticEncoding",
+        "enum class StaticStorage",
+        "struct StaticMip",
+        "struct StaticTexture",
+        "struct StaticSampler",
+        "struct StaticTextureBinding",
+        "enum class StaticTextureRole : std :: size_t",
+        "inline constexpr auto kStaticTextureCount = static_cast < std :: size_t > ( StaticTextureRole :: Count )",
+        "struct StaticGlassVolume",
+        "enum class StaticAlphaMode",
+        "enum class StaticFinishKind",
+        "struct StaticFinish",
+        "struct StaticTextureArray",
+        "struct StaticWearKnobs",
+        "struct StaticMaterial",
+        "class StaticPrefab",
+        "struct StaticDrawKey",
+        "struct StaticDraw",
+        "struct StaticDrawSnapshot",
+        "std :: shared_ptr < const StaticDrawSnapshot > PlaceStaticDraws ( const StaticDrawSnapshot & source , const std :: string & instance , const StaticMatrix4 & placement , std :: uint64_t revision , PropAppearance appearance = { } )",
+        "struct StaticLocalMatrixUpdate",
+        "struct StaticNodeMatrix",
+        "struct StaticInstanceDescription",
+        "class StaticScene"
+      ],
+      "global / namespace Luminumbra :: Rendering / class StaticPrefab": [
+        "static std :: shared_ptr < const StaticPrefab > Load ( const std :: string & project_root , const std :: string & generation_id , const std :: string & manifest_sha256 )",
+        "~ StaticPrefab ( )",
+        "const std :: string & generation_id ( ) const",
+        "const std :: string & manifest_sha256 ( ) const"
+      ],
+      "global / namespace Luminumbra :: Rendering / class StaticScene": [
+        "StaticScene ( )",
+        "~ StaticScene ( )",
+        "StaticScene ( const StaticScene & ) = delete",
+        "StaticScene & operator = ( const StaticScene & ) = delete",
+        "std :: shared_ptr < const StaticDrawSnapshot > Snapshot ( ) const",
+        "void Replace ( const std :: string & instance_id , std :: shared_ptr < const StaticPrefab > prefab , const StaticMatrix4 & placement , std :: uint64_t expected_revision , PropAppearance appearance = { } )",
+        "void UpdateLocalMatrices ( std :: span < const StaticLocalMatrixUpdate > updates , std :: uint64_t expected_revision )",
+        "void Remove ( const std :: string & instance_id , std :: uint64_t expected_revision )",
+        "void ReplaceAll ( std :: span < const StaticInstanceDescription > instances , std :: uint64_t expected_revision )"
+      ],
+      "global / namespace Luminumbra :: Rendering / enum class StaticAlphaMode": [
+        "0 Opaque",
+        "1 Mask",
+        "2 Blend"
+      ],
+      "global / namespace Luminumbra :: Rendering / enum class StaticEncoding": [
+        "0 Linear",
+        "1 Srgb"
+      ],
+      "global / namespace Luminumbra :: Rendering / enum class StaticFinishKind": [
+        "0 Legacy",
+        "1 Glossy",
+        "2 Coat",
+        "3 Pearl",
+        "4 Sheen",
+        "5 Thin",
+        "6 Polished",
+        "7 Brushed",
+        "8 Subsurface"
+      ],
+      "global / namespace Luminumbra :: Rendering / enum class StaticStorage": [
+        "0 Rgba8",
+        "1 Bc1",
+        "2 Bc5",
+        "3 Bc7",
+        "4 Bc4",
+        "5 Bc6h",
+        "6 Rgba16f"
+      ],
+      "global / namespace Luminumbra :: Rendering / enum class StaticTextureRole : std :: size_t": [
+        "0 BaseColor",
+        "1 MetallicRoughness",
+        "2 Normal",
+        "3 Occlusion",
+        "4 Emissive",
+        "5 Thickness",
+        "6 Transmission",
+        "7 Count"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticBounds": [
+        "std :: array < double , 3 > minimum { } , maximum { }"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticDraw": [
+        "StaticDrawKey key",
+        "std :: string material_id",
+        "std :: shared_ptr < const StaticPrefab > generation",
+        "std :: shared_ptr < const StaticMesh > mesh",
+        "std :: shared_ptr < const StaticMaterial > material",
+        "StaticMatrix4 model = kStaticIdentity",
+        "StaticMatrix3 normal { }",
+        "bool reverse_front_face = false",
+        "StaticBounds world_bounds",
+        "PropVariation variation { }",
+        "Props :: StoryPlacement story { }",
+        "double story_origin_y = 0",
+        "bool hero_held = false",
+        "std :: uint8_t lod_level = 0",
+        "bool merged_proxy = false"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticDrawKey": [
+        "std :: string instance_id , node_id",
+        "std :: uint32_t primitive_index = 0",
+        "bool operator == ( const StaticDrawKey & ) const = default"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticDrawSnapshot": [
+        "std :: uint64_t revision = 0",
+        "std :: vector < StaticDraw > draws"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticFinish": [
+        "StaticFinishKind kind = StaticFinishKind :: Legacy",
+        "double dielectric_f0 = . 04",
+        "double coat = 0 , coat_roughness = . 1",
+        "std :: array < double , 3 > sheen { }",
+        "double sheen_roughness = . 5",
+        "double iridescence = . 65 , film_ior = 1 . 3 , thickness_nm = 400",
+        "double transmission = . 35",
+        "double anisotropy = . 65 , rotation = 0",
+        "double thickness = . 01 , attenuation_distance = . 02",
+        "std :: array < double , 3 > attenuation_color { 1 , . 4 , . 2 }"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticGlassVolume": [
+        "double transmission = 1",
+        "double ior = 1 . 5",
+        "double thickness = 0",
+        "double attenuation_distance = 0",
+        "std :: array < double , 3 > attenuation_color { 1 , 1 , 1 }"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticInstanceDescription": [
+        "std :: string instance_id",
+        "std :: shared_ptr < const StaticPrefab > prefab",
+        "StaticMatrix4 placement = kStaticIdentity",
+        "std :: vector < StaticNodeMatrix > locals",
+        "PropAppearance appearance { }"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticLocalMatrixUpdate": [
+        "std :: string instance_id , node_id",
+        "StaticMatrix4 local = kStaticIdentity"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticMaterial": [
+        "std :: string identity",
+        "std :: array < double , 4 > base_color { 1 , 1 , 1 , 1 }",
+        "std :: array < double , 3 > emissive { 0 , 0 , 0 }",
+        "double metallic = 1 , roughness = 1 , normal_scale = 1 , occlusion_strength = 1",
+        "StaticAlphaMode alpha_mode = StaticAlphaMode :: Opaque",
+        "double alpha_cutoff = . 5",
+        "bool double_sided = false",
+        "std :: array < StaticTextureBinding , kStaticTextureCount > textures",
+        "StaticFinish finish",
+        "std :: optional < StaticGlassVolume > glass",
+        "std :: shared_ptr < const StaticTextureArray > library",
+        "std :: uint32_t library_entry = 0",
+        "std :: array < float , 2 > strip_v { 0 , 1 }",
+        "double emissive_strength = 1",
+        "StaticWearKnobs wear",
+        "double glow_intensity = 1 , glow_pulse = 1 , glow_response = 0",
+        "double landmark_radius = 0",
+        "std :: string landmark_hum"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticMesh": [
+        "std :: string identity",
+        "std :: vector < StaticVertex > vertices",
+        "std :: vector < std :: uint32_t > indices",
+        "StaticBounds bounds",
+        "std :: vector < std :: array < std :: uint8_t , 4 > > wear"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticMip": [
+        "std :: uint32_t width = 0 , height = 0",
+        "std :: vector < std :: uint8_t > rgba8"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticNodeMatrix": [
+        "std :: string node_id",
+        "StaticMatrix4 local = kStaticIdentity"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticSampler": [
+        "std :: uint32_t wrap_s = 10497 , wrap_t = 10497",
+        "std :: uint32_t min_filter = 9987 , mag_filter = 9729"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticTexture": [
+        "std :: string identity",
+        "StaticEncoding encoding = StaticEncoding :: Linear",
+        "std :: vector < StaticMip > mips",
+        "StaticStorage storage = StaticStorage :: Rgba8"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticTextureArray": [
+        "std :: string identity",
+        "std :: uint32_t edge = 0 , entries = 0",
+        "std :: vector < std :: uint8_t > base_srgb8_alpha8 , data_rgba8"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticTextureBinding": [
+        "std :: shared_ptr < const StaticTexture > texture",
+        "StaticSampler sampler",
+        "std :: uint32_t source_uv_set = 0",
+        "std :: array < double , 2 > offset { 0 , 0 } , scale { 1 , 1 }",
+        "double rotation = 0"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticVertex": [
+        "std :: array < float , 3 > position { } , normal { }",
+        "std :: array < float , 2 > uv { }"
+      ],
+      "global / namespace Luminumbra :: Rendering / struct StaticWearKnobs": [
+        "bool enabled = false",
+        "double edge_gain = 0 , edge_threshold = 0 . 4 , grime_gain = 0 , grime_threshold = 0 . 3",
+        "std :: array < double , 3 > layer_albedo { 1 , 1 , 1 }",
+        "double layer_roughness = 1 , layer_metallic = 0",
+        "std :: array < double , 3 > grime_color { 1 , 1 , 1 }",
+        "double grime_roughness = 0 , layer_contrast = 1 , layer_height_influence = 0",
+        "double cavity_ao = 0 , macro_amplitude = 0 , macro_scale = 1"
+      ]
+    },
+    "include/luminumbra/session/SessionHost.h": {
+      "#": [
+        "# if defined ( _WIN32 )",
+        "# if defined ( LUMINUMBRA_SESSION_BUILD )",
+        "# define LUMINUMBRA_SESSION_API __declspec ( dllexport )",
+        "# else",
+        "# define LUMINUMBRA_SESSION_API __declspec ( dllimport )",
+        "# endif",
+        "# else",
+        "# define LUMINUMBRA_SESSION_API",
+        "# endif",
+        "# undef LUMINUMBRA_SESSION_API"
+      ],
+      "global": [
+        "namespace luminumbra :: session"
+      ],
+      "global / namespace luminumbra :: session": [
+        "struct SessionPaths",
+        "struct NewWorld",
+        "struct WorldId",
+        "class SessionHost final"
+      ],
+      "global / namespace luminumbra :: session / class SessionHost final": [
+        "LUMINUMBRA_SESSION_API SessionHost ( const SessionPaths & paths , const NewWorld & world )",
+        "LUMINUMBRA_SESSION_API SessionHost ( const SessionPaths & paths , const WorldId & saved )",
+        "LUMINUMBRA_SESSION_API ~ SessionHost ( )",
+        "SessionHost ( const SessionHost & ) = delete",
+        "SessionHost & operator = ( const SessionHost & ) = delete",
+        "SessionHost ( SessionHost && ) = delete",
+        "SessionHost & operator = ( SessionHost && ) = delete",
+        "[ [ nodiscard ] ] LUMINUMBRA_SESSION_API WorldId world_id ( ) const",
+        "[ [ nodiscard ] ] LUMINUMBRA_SESSION_API std :: uint64_t tick_count ( ) const noexcept",
+        "LUMINUMBRA_SESSION_API void tick ( )",
+        "[ [ nodiscard ] ] LUMINUMBRA_SESSION_API std :: string world_hash ( ) const",
+        "LUMINUMBRA_SESSION_API void save ( )"
+      ],
+      "global / namespace luminumbra :: session / struct NewWorld": [
+        "std :: string name",
+        "std :: string seed",
+        "std :: string preset = \"default\""
+      ],
+      "global / namespace luminumbra :: session / struct SessionPaths": [
+        "std :: filesystem :: path content_root",
+        "std :: filesystem :: path save_root"
+      ],
+      "global / namespace luminumbra :: session / struct WorldId": [
+        "std :: string value"
+      ]
+    }
+  },
+  "lua": {
+    "deterministic_order": "module_then_name",
+    "entries": [
+      {
+        "description": "Read-only energy-field sampler; alias of world.sample_energy_field.",
+        "kind": "function",
+        "module": "",
+        "name": "sample_energy_field",
+        "signature": "sample_energy_field(x: number, y: number, z: number) -> number"
+      },
+      {
+        "description": "Read-only sample of the stateful energy field at a world position, in gameplay units; 0 when the layer is absent.",
+        "kind": "function",
+        "module": "world",
+        "name": "sample_energy_field",
+        "signature": "world.sample_energy_field(x: number, y: number, z: number) -> number"
+      }
+    ],
+    "manifest_version": "1.1.0",
+    "schema": "luminumbra.scripting.lua_api_manifest.v1"
+  },
+  "mod": {
+    "$defs": {
+      "hints": {
+        "items": {
+          "$ref": "#/$defs/id"
+        },
+        "maxItems": 128,
+        "type": "array",
+        "uniqueItems": true
+      },
+      "id": {
+        "maxLength": 128,
+        "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)+$",
+        "type": "string"
+      },
+      "relation": {
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "version": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "ModManifest also checks the 65536-byte document limit, nesting, duplicate keys, unique relation IDs, uint64 SemVer components and range syntax. Unknown fields are ignored.",
+    "properties": {
+      "dependencies": {
+        "items": {
+          "$ref": "#/$defs/relation",
+          "properties": {
+            "optional": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        },
+        "maxItems": 128,
+        "type": "array"
+      },
+      "id": {
+        "$ref": "#/$defs/id"
+      },
+      "incompatible_with": {
+        "items": {
+          "$ref": "#/$defs/relation"
+        },
+        "maxItems": 128,
+        "type": "array"
+      },
+      "load_order": {
+        "properties": {
+          "after": {
+            "$ref": "#/$defs/hints"
+          },
+          "before": {
+            "$ref": "#/$defs/hints"
+          }
+        },
+        "type": "object"
+      },
+      "schema": {
+        "const": "luminumbra.mod.manifest.v1"
+      },
+      "tier": {
+        "enum": [
+          "client_cosmetic",
+          "sim_data",
+          "sim_script",
+          "sim_native",
+          "client_native"
+        ]
+      },
+      "version": {
+        "maxLength": 128,
+        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema",
+      "id",
+      "version",
+      "tier"
+    ],
+    "title": "Luminumbra mod manifest",
+    "type": "object"
+  },
+  "version": "0.3.3-dev"
+}

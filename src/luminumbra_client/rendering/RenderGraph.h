@@ -87,7 +87,7 @@ struct RenderGraphPlan {
 // the mapping here (pure CPU, no GL) lets the conditional stages be tested without a context.
 struct FrameGraphFacts {
     bool water_has_draws = false;      // the prepared water draw list is not empty
-    bool glass_has_work = false;       // glass panes exist and the pane quad VAO is present
+    bool glass_has_work = false;       // glass panes with their quad VAO, or static glass meshes
     bool glass_can_resolve = true;     // the resolve stage can run (fullscreen quad, usable shader)
     bool glass_capture_active = false; // a diagnostic capture reads the accumulation draws
     bool snapshot_read_outside = false; // terrain coverage or water visibility reads the snapshot
@@ -490,7 +490,15 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // native stage: it exists as a node + executor entry, never in a hand script.
     g.add({"luminance_meter", {"lighting.color"}, {"exposure.meter"}, {}, true});
     // 8 / 8b: particles then lightning composite over the lit target.
-    g.add({"particles", {"lighting.depth"}, {"lighting.color"}, {}, true});
+    g.add({"particles",
+           {"lighting.depth",
+            "gbuffer.depth",
+            "gbuffer.normal_material",
+            "gbuffer.albedo",
+            "shadow.depth_array"},
+           {"lighting.color"},
+           {},
+           true});
     g.add({"lightning_overlay", {"lighting.color", "gbuffer.depth"}, {"lighting.color"}, {}, true});
     // 9: final blit of the lit color to the swapchain (or offscreen preview target).
     g.add({"final_blit", {"lighting.color"}, {"swapchain.color"}, {}, false});

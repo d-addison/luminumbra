@@ -17,8 +17,12 @@
 #include "gtest/gtest.h"
 
 #define GLFW_INCLUDE_NONE
+#include "rendering/rhi/ImGuiBackend.h"
+#include "rendering/rhi/gl/Resources.h"
 #include <GLFW/glfw3.h>
+#include <SOIL2/SOIL2.h>
 #include <glad/glad.h>
+#include <imgui.h>
 
 #include <algorithm>
 #include <chrono>
@@ -130,8 +134,10 @@ Luminumbra::Systems::TerrainGenParams FixedCandidate() {
 std::vector<unsigned char> ReadTarget(const Luminumbra::Client::WorldgenPreview& preview) {
     const int w = preview.target_width();
     const int h = preview.target_height();
-    std::vector<unsigned char> px(static_cast<std::size_t>(w) * h * 4u);
-    glBindTexture(GL_TEXTURE_2D, preview.color_texture());
+    std::vector<unsigned char> px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+    glBindTexture(GL_TEXTURE_2D,
+                  Luminumbra::Rendering::Rhi::Gl::Resources::name(preview.target().resources(),
+                                                                  preview.target().texture()));
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     glBindTexture(GL_TEXTURE_2D, 0);
     return px;
@@ -203,6 +209,36 @@ struct PreviewFixture {
 };
 
 } // namespace
+
+TEST(WorldgenPreviewTest, ResizePublishesMatchingColorDepthAndViewportTexture) {
+    namespace Rhi = Luminumbra::Rendering::Rhi;
+    const HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::Client::WorldgenPreview preview;
+    preview.ensure_target(61, 39);
+    const auto& target = preview.target();
+    const auto& registry = target.resources();
+    const auto color = target.texture();
+    const auto depth = registry.renderbuffer("depth");
+    const auto output = registry.fbo("target");
+    ASSERT_TRUE(registry.valid(color));
+    ASSERT_TRUE(registry.valid(depth));
+    ASSERT_TRUE(registry.valid(output));
+    preview.ensure_target(61, 39);
+    EXPECT_EQ(target.texture(), color);
+    preview.ensure_target(47, 25);
+    EXPECT_EQ(preview.target_width(), 47);
+    EXPECT_EQ(preview.target_height(), 25);
+    EXPECT_FALSE(registry.valid(color));
+    EXPECT_FALSE(registry.valid(depth));
+    EXPECT_FALSE(registry.valid(output));
+    EXPECT_TRUE(registry.valid(registry.renderbuffer("depth")));
+    EXPECT_TRUE(registry.valid(registry.fbo("target")));
+    const auto name = Rhi::Gl::Resources::name(registry, target.texture());
+    ASSERT_NE(name, 0u);
+    EXPECT_EQ(Rhi::ImGuiBackend::image(target).GetTexID(), name);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 TEST(WorldgenPreviewTest, CandidateAdmissionReportsRefusalSeparatelyFromBuildStatus) {
     Luminumbra::Client::WorldgenPreview preview;
@@ -553,4 +589,50 @@ TEST(WorldgenPreviewTest, ResolvedShippingHillsRendersWithDefaultTemporalPresent
     capture.close();
     ASSERT_TRUE(capture);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// Opt-in art review fixture. Keep the CPU world build out of ordinary UI smoke runs.
+TEST(WorldgenPreviewTest, DISABLED_MenuPlate) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::Rendering::RenderPipeline pipeline;
+    Luminumbra::Client::WorldgenPreview preview;
+    constexpr int width = 1920, height = 1080;
+    ASSERT_TRUE(pipeline.startup(640, 360, SourceRoot()));
+    preview.set_active(true);
+    preview.ensure_target(640, 360);
+    auto params = FixedCandidate();
+    params.height_offset = 23.0f;
+    params.base_amplitude = 30;
+    params.peaks_amplitude = 22;
+    preview.set_params(params, 4242);
+    preview.tick(1);
+    ASSERT_TRUE(PumpRebuild(preview, pipeline, 1)) << preview.last_error();
+    // First visible does not mean every terrain batch has reached the GPU.
+    for (int frame = 0;
+         frame < 48 && pipeline.get_last_mesh_upload_stats().terrain_uploads_deferred > 0;
+         ++frame)
+        ASSERT_TRUE(preview.render(pipeline, 1.0f / 60.0f));
+    ASSERT_EQ(pipeline.get_last_mesh_upload_stats().terrain_uploads_deferred, 0u);
+    preview.reset_view();
+    preview.orbit(106, -22);
+    preview.zoom(8);
+    preview.set_time_of_day(0.25f);
+    preview.ensure_target(width, height);
+    ASSERT_TRUE(preview.render(pipeline, 1.0f / 60.0f));
+    auto pixels = ReadTarget(preview);
+    ASSERT_GT(Foreground(pixels), width * height / 2);
+    constexpr std::size_t stride = width * 4;
+    for (std::size_t y = 0; y < height / 2; ++y)
+        std::swap_ranges(pixels.data() + y * stride,
+                         pixels.data() + (y + 1) * stride,
+                         pixels.data() + (height - 1 - y) * stride);
+    const auto dir = fs::path(LUMINUMBRA_TEST_ARTIFACT_DIR) / "ui";
+    fs::create_directories(dir);
+    ASSERT_TRUE(SOIL_save_image((dir / "preview.png").string().c_str(),
+                                SOIL_SAVE_TYPE_PNG,
+                                width,
+                                height,
+                                4,
+                                pixels.data()));
 }

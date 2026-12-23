@@ -265,7 +265,7 @@ struct OwnedDriver final : FakeDriver {
 struct PooledDriver : FakeDriver {
     FarTileRangeAllocator vertices, indices;
     unsigned acquired = 0, released = 0, owned_draws = 0, legacy_draws = 0, object_draws = 0;
-    bool owned = true, enabled = true, draw_result = true;
+    bool owned = true, enabled = true, draw_result = true, detach_after_acquire = false;
     FarVolumePoolSlot submitted;
     std::int32_t submitted_count = 0;
     explicit PooledDriver(std::uint64_t vertex_capacity = 1792 * 8,
@@ -292,6 +292,8 @@ struct PooledDriver : FakeDriver {
                 index_bytes,
                 static_cast<std::int32_t>(vertex_range.offset / sizeof(FarTileVertex))};
         ++acquired;
+        if (detach_after_acquire)
+            current_context = 0;
         return true;
     }
     void ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept override {
@@ -881,6 +883,20 @@ TEST(FarTileRangeAllocator, OtherThreadCannotAllocateOrRelease) {
     EXPECT_EQ(allocator.live_count(), 1u);
     EXPECT_EQ(allocator.free_range_count(), 1u);
     EXPECT_TRUE(allocator.Release(range));
+}
+
+TEST(FarVolumeGpuBackend, ContextChangeDuringAcquisitionReturnsBothRangesBeforePublication) {
+    PooledDriver driver;
+    driver.detach_after_acquire = true;
+    auto result = UploadFarVolumeGpu(Mesh(), driver);
+    driver.current_context = driver.context;
+    EXPECT_EQ(result, nullptr);
+    EXPECT_EQ(driver.acquired, 1u);
+    EXPECT_EQ(driver.released, 1u);
+    EXPECT_EQ(driver.vertices.used_bytes(), 0u);
+    EXPECT_EQ(driver.indices.used_bytes(), 0u);
+    EXPECT_EQ(driver.operation_count, 0u);
+    driver.ExpectOldBindings();
 }
 
 TEST(FarVolumeGpuBackend, PooledUploadChargeParityHasNoObjectsAndReusesReleasedSlot) {

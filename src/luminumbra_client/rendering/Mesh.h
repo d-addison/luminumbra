@@ -1,8 +1,11 @@
 #pragma once
+#include "luminumbra_common/animation/SkinnedMorph.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
+#include "rhi/SceneDraw.h"
 #include <cstddef>
 #include <cstdint>
-#include <glad/glad.h>
 #include <glm/glm.hpp>
+#include <luminumbra/rendering/StaticScene.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +17,8 @@ struct Vertex {
     glm::vec3 norm;
     glm::vec2 uv;
 };
+
+static_assert(sizeof(Vertex) == 32, "LMSH vertex layout is 32 bytes");
 
 //.lmesh v2 (LMS2) vertex layout for skinned meshes. Guarded as a separate
 // struct so the v1 (LMSH) load path above stays untouched: v1 files keep the
@@ -28,34 +33,51 @@ struct SkinnedVertex {
 static_assert(sizeof(SkinnedVertex) == 40, "LMS2 vertex layout is 40 bytes");
 
 struct Mesh {
-    GLuint vao = 0;
-    GLuint vbo = 0;
-    GLuint ebo = 0;
+private:
+    Rhi::SceneGeometry geometry_;
+
+public:
+    Mesh() = default;
+    explicit Mesh(Rhi::SceneGeometry geometry);
+    ~Mesh() = default;
+    Rhi::GeometryHandle geometry() const {
+        return geometry_.handle();
+    }
+
     uint32_t indexCount = 0;
+    bool hasWind = false;
     // Non-zero only for skinned (LMS2) meshes: the joint palette uploaded to
     // the skinning SSBO must carry exactly this many mat4s.
     uint32_t jointCount = 0;
-    glm::vec4 boundingSphere; // x, y, z, radius
+    luminumbra::animation::MorphBinding morph{};
+    std::vector<uint32_t> jointSlots;
+    std::vector<std::unique_ptr<Mesh>> skinLods;
+    Authoring::LMeshMaterial material;
+    Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
+    glm::vec4 boundingSphere;    // x, y, z, radius
+};
 
-    ~Mesh() {
-        if (vao)
-            glDeleteVertexArrays(1, &vao);
-        if (vbo)
-            glDeleteBuffers(1, &vbo);
-        if (ebo)
-            glDeleteBuffers(1, &ebo);
-    }
+struct MeshMaps {
+    StaticTextureBinding base, emission;
 };
 
 // CPU-only ownership: safe to prepare and destroy on a JobSystem worker.
 // Payload storage is bounded by the validated file's exact vertex/index counts.
 struct MeshPayload {
     std::vector<Vertex> vertices;
+    std::vector<Authoring::WindWeights> wind;
     std::vector<SkinnedVertex> skinnedVertices;
+    std::vector<luminumbra::animation::MorphDelta> morphDeltas;
     std::vector<uint32_t> indices;
     glm::vec4 boundingSphere{0.0f};
     uint32_t jointCount = 0;
+    luminumbra::animation::MorphBinding morph{};
+    Authoring::LMeshMaterial material;
+    Authoring::LMeshGlass glass; // Zero transmission for legacy mesh records.
+    MeshMaps maps;
     std::string resolvedPath;
+    std::vector<uint32_t> jointSlots;
+    std::vector<MeshPayload> skinLods;
 
     std::size_t upload_bytes() const;
 };

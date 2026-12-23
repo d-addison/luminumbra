@@ -1,7 +1,7 @@
 #pragma once
 
-// Application-owned GLFW callbacks feed UI backends once, then route through
-// explicit ownership. The bindings hold addresses of current-service owners so
+// Application-owned GLFW callbacks route presses to the focused backend and
+// forward releases for cleanup. The bindings hold addresses of current-service owners so
 // callbacks remain valid across world transitions.
 
 #include "app/ClientAppContext.h"
@@ -15,8 +15,13 @@
 struct GLFWwindow;
 
 namespace Luminumbra::Client {
+namespace Input {
+class GamepadInput;
+}
+class BodyCapture;
+class LocalBodyHost;
 class PlayerController;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
 class Camera;
@@ -40,11 +45,25 @@ struct InputCallbackBindings {
     WindowState* windowState = nullptr;
     std::unique_ptr<Luminumbra::Rendering::Camera>* camera = nullptr;
     std::unique_ptr<Luminumbra::Client::PlayerController>* playerController = nullptr;
-    std::unique_ptr<Luminumbra::Client::Rml_UIManager>* uiManager = nullptr;
+    std::unique_ptr<Luminumbra::Client::RmlUiManager>* uiManager = nullptr;
+    // Optional ordered body-intent sink. Receives gameplay key and mouse button presses,
+    // every release, gameplay mouse motion, focus and the gameplay gate in callback order.
+    // Null leaves the legacy paths unchanged.
+    Luminumbra::Client::BodyCapture* bodyCapture = nullptr;
+    // Exclusive staged route. While selected, neither the legacy delegate nor
+    // the standalone comparison sink receives a second copy of an event.
+    LocalBodyHost* localBody = nullptr;
 };
 
+// Closes the Codex screen: the one close path shared by the keyboard (C or Escape through the
+// UI owner) and the controller (a fresh dismiss press while the Codex owns input). Releases
+// no gameplay action; the next ownership refresh returns input to gameplay.
+void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager);
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
+void RefreshInputSettings(GLFWwindow* window);
+void DispatchUiNavigation(GLFWwindow* window, const Input::GamepadInput& pad);
+void content_scale_callback(GLFWwindow* window, float xscale, float yscale);
 void char_callback(GLFWwindow* window, unsigned int codepoint);
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods);
 void window_focus_callback(GLFWwindow* window, int focused);

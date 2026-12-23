@@ -23,6 +23,7 @@ from .contracts import (ASSET, GENERATION, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHO
                         digest, file_digest, read_bounded, read_json, relative_path,
                         path_is_link, require, validate_asset)
 from .formats import clip_info, mesh_info, texture_info, validate_glb
+from .vignette import SCHEMA as VIGNETTE_SCHEMA
 from .prefab import PrefabPlan, SCHEMA as PREFAB_SCHEMA, encode_glb
 from .locking import ProjectLock
 
@@ -210,7 +211,7 @@ class BuildService:
 
     def capabilities(self):
         return {"version": VERSION, "protocol": 1, "mode": "NATIVE", "profiles": [PROFILE, PREFAB_PROFILE],
-                "schemas": [ASSET, PREFAB_SCHEMA], "engine_compilation": True, "engine_preview": False,
+                "schemas": [ASSET, PREFAB_SCHEMA, VIGNETTE_SCHEMA], "engine_compilation": True, "engine_preview": False,
                 "graph_execution": False, "material_binding": True, "prefab_hierarchy": True,
                 "source_revision_guards": True,
                 "features": {"max_tris_setting": True},
@@ -241,7 +242,7 @@ class BuildService:
         require(read_bounded(source_path, MAX_DOCUMENT) == files[source]
                 and read_json(source_path) == asset,
                 "revision.stale", "Sidecar changed during extraction.")
-        validate_glb(files[asset["source"]])
+        validate_glb(files[asset["source"]], prefab=asset["profile"] == PREFAB_PROFILE)
         hashes = {name: digest(data) for name, data in sorted(files.items())}
         for name, expected in asset.get("expected_dependency_hashes", {}).items():
             require(hashes[name] == expected, "revision.stale",
@@ -357,6 +358,14 @@ class BuildService:
                 raise cleanup_errors[0]
 
     def _compile_prefab(self, job_id, outputs, plan):
+        if plan.kit_finishes:
+            self._check_cancelled(job_id)
+            table = outputs / "source.finishes.json"
+            try:
+                self._invoke(job_id, outputs.parent / "source.glb", table, ["--kit"])
+                plan.bind_finishes(read_json(table))
+            finally:
+                table.unlink(missing_ok=True)
         parts = []
         for index, (name, task) in enumerate(sorted(plan.tasks.items())):
             self._check_cancelled(job_id)
@@ -374,10 +383,15 @@ class BuildService:
             require(sum(p.stat().st_size for p in outputs.iterdir()) <= MAX_OUTPUT,
                     "output.limit", "Compiled prefab exceeds the output budget.")
         atomic_json(outputs / "prefab.json", plan.description)
+        if plan.vignette is not None:
+            atomic_json(outputs / "vignette.json", plan.vignette)
 
     def _prefab_outputs(self, directory, plan):
         paths = list(directory.iterdir())
-        require({p.name for p in paths} == set(plan.tasks) | {"prefab.json"},
+        expected = set(plan.tasks) | {"prefab.json"}
+        if plan.vignette is not None:
+            expected.add("vignette.json")
+        require({p.name for p in paths} == expected,
                 "output.prefab_members", "Unexpected or missing prefab output.")
         result, total = {}, 0
         for path in sorted(paths):
@@ -388,6 +402,10 @@ class BuildService:
                 require(read_json(path) == plan.description, "output.prefab", "Prefab descriptor changed during compilation.")
                 info = {"format": "PREFAB", "schema": PREFAB_SCHEMA, "nodes": len(plan.description["nodes"]),
                         "meshes": len(plan.meshes), "materials": len(plan.materials), "bytes": len(data)}
+            elif path.name == "vignette.json":
+                require(read_json(path) == plan.vignette, "output.vignette",
+                        "Vignette descriptor changed during compilation.")
+                info = {"format": "VIGNETTE", "schema": VIGNETTE_SCHEMA, "bytes": len(data)}
             elif plan.tasks[path.name]["kind"] == "mesh":
                 info = mesh_info(data)
                 require(info["format"] == "LMSH", "output.prefab_skin", "Static prefab produced a skinned mesh.")
@@ -420,7 +438,8 @@ class BuildService:
                     "asset.lmesh")
         outputs = {}
         for name, data in sorted(payloads.items()):
-            info = clip_info(data, primary["joint_ids"]) if name.endswith(".lanim") else mesh_info(data)
+            info = (clip_info(data, primary["joint_ids"], primary.get("morph"))
+                    if name.endswith(".lanim") else mesh_info(data))
             if max_tris is not None and name in ("asset.lod1.lmesh", "asset.lod2.lmesh"):
                 require(info["triangles"] <= primary["triangles"], "output.lod_exceeded",
                         "LOD triangle count exceeds the primary mesh.", name)
@@ -540,7 +559,7 @@ class BuildService:
             # Hash exact service code as well as the executable/library manifest.
             service_hashes = {name: digest(pkgutil.get_data(__package__, name)) for name in (
                 "__init__.py", "__main__.py", "contracts.py", "formats.py",
-                "locking.py", "process.py", "service.py", "prefab.py", "file_io.py")}
+                "locking.py", "process.py", "service.py", "prefab.py", "vignette.py", "kit_finish_glass.py", "file_io.py")}
             identity = digest(canonical({"inputs": hashes, "toolchain": toolchain,
                                          "service": service_hashes, "profile": asset["profile"],
                                          "host": self.host_profile}))

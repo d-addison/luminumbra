@@ -2,7 +2,7 @@
 
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
-#include "PassUniformLocations.h"
+#include "../rhi/GlassDraw.h"
 
 #include <filesystem>
 #include <memory>
@@ -17,6 +17,7 @@ struct GlassOitPassInput {
     const std::vector<GlassPaneItem>* glass_items = nullptr;
     u32 glass_vao = 0;
     std::filesystem::path root_path;
+    Rhi::GlassMeshes meshes{};
 };
 
 // Weighted blended order-independent-transparency glass pass extracted from
@@ -26,9 +27,9 @@ struct GlassOitPassInput {
 // Converted to the RenderContext seam: accumulation reads the prepared view and
 // projection, camera, output/internal extents, opaque-scene color, and shared
 // lighting depth from ctx; resolve reads the lit-scene FBO, internal extent, and
-// fullscreen quad from ctx. The pane list, pane VAO, and shader root are
-// pass-specific inputs. The MRT FBO and textures remain pass-owned raw GL
-// objects, preserving their lazy allocation and cleanup lifetime; the shaders can
+// fullscreen quad from ctx. The pane list, pane VAO, visible mesh batches and
+// shader root are pass-specific inputs. The adapter owns the lazily created MRT and its
+// storage for the lifetime of the pass targets. The shaders can
 // additionally be built ahead of time by prewarm. Shader lifetime is independent of
 // the targets: a resize rebuilds only the targets (destroy_targets), and a failed or
 // layout-rejected shader can be rebuilt on its own (reload_missing_shaders).
@@ -56,23 +57,29 @@ public:
     // Releases the targets only; the shaders (and any prewarm) survive. Used when the
     // internal size changes and the shared lighting depth is replaced.
     void destroy_targets();
+    bool accumulated() const {
+        return m_accumulated;
+    }
+
     // Releases the targets and the shaders.
     void destroy();
 
-    // Offers an existing R16F texture of the internal extent as the reveal target. It is
-    // used only when the targets are next created, belongs to its owner (this pass never
-    // deletes it), and must be offered again after destroy_targets(). Zero, or never
-    // calling this, keeps a private reveal texture.
+    // Offers an existing 2D R16F texture of the internal extent with nearest filtering
+    // as the reveal target. Invalid donors and incomplete borrowed attachments fall
+    // back to a private texture. The donor is used only when the targets are next
+    // created, belongs to its owner (this pass never deletes it), and must be offered
+    // again after destroy_targets(). Zero, or never calling this, keeps a private
+    // reveal texture.
     void set_borrowed_reveal_target(u32 texture) {
-        m_borrowed_reveal_tex = texture;
+        m_targets.offer(texture);
     }
 
     // Const diagnostic for replay admission; shader validity is checked separately.
     bool has_targets() const {
-        return m_fbo != 0 && m_accum_tex != 0 && m_reveal_tex != 0;
+        return static_cast<bool>(m_targets.handle());
     }
     bool reveal_is_borrowed() const {
-        return m_reveal_borrowed;
+        return m_targets.borrowed();
     }
 
     const std::unique_ptr<Shader>& accum_shader() const {
@@ -100,18 +107,18 @@ private:
     void build_resolve_shader(const std::filesystem::path& root_path);
     bool shaders_ready() const;
     // Creates the accum/reveal textures and the MRT FBO; false when the FBO is incomplete.
-    bool create_targets(const RenderContext& ctx);
+    bool create_targets(const RenderContext& ctx, const Rhi::LitScene& scene);
     std::unique_ptr<Shader> m_accum_shader;
-    PassUniformLocations<3> m_pane_locations;
+    Rhi::GlassPaneBindings m_pane_locations;
     std::unique_ptr<Shader> m_resolve_shader;
     std::string m_accum_rejection;
     std::string m_resolve_rejection;
     bool m_shaders_built = false; // a build was attempted; cleared only by destroy()
-    u32 m_fbo = 0;
-    u32 m_accum_tex = 0;            // RGBA16F: rgb = sum(w*a*c), a = sum(w*a)
-    u32 m_reveal_tex = 0;           // R16F: product of (1 - a_i)
-    u32 m_borrowed_reveal_tex = 0;  // offered by the pipeline; see set_borrowed_reveal_target
-    bool m_reveal_borrowed = false; // m_reveal_tex belongs to another owner
+    bool m_accumulated = false;
+    std::vector<glm::mat4> m_previous_models;
+    bool m_transforms_changed = false;
+    Rhi::GlassTargets m_targets;
+    RenderResourceRegistry m_external; // Direct hosts without a pipeline registry.
 };
 
 } // namespace Luminumbra::Rendering

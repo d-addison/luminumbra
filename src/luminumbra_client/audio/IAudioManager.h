@@ -3,15 +3,22 @@
 #include "luminumbra_common/components/audio/AudioTypes.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 using Luminumbra::Common::AudioEventHandle;
 using Luminumbra::Common::AudioEventID;
 using Luminumbra::Common::AudioParamID;
 
 namespace Luminumbra::Client {
+
+namespace App {
+struct PartSound;
+}
 
 // Pure presentation gain: stronger is louder; each additional 600 m attenuates
 // the cue. Negative distance is treated as zero; unknown inputs are silent.
@@ -41,6 +48,16 @@ enum class BusId : uint8_t {
     Ui,
 };
 
+// Prepared off the device thread. Mono fallback PCM already includes gain
+// and pitch. Optional recordings use the same start sample and position.
+struct PropVoice {
+    std::uint64_t sample;
+    glm::vec3 point;
+    std::string recording;
+    float gain, pitch;
+    std::vector<float> fallback;
+};
+
 class IAudioManager {
 public:
     virtual ~IAudioManager() = default;
@@ -52,6 +69,9 @@ public:
     // assert that a particular sound is audible or that an output device works.
     virtual bool IsPlaybackEnabled() const = 0;
 
+    virtual void PlayPropVoices(std::span<const PropVoice>) {}
+    virtual void ClearPropVoices() {}
+
     virtual bool LoadBank(const std::string& bankPath) = 0;
     virtual void UnloadBank(const std::string& bankPath) = 0;
 
@@ -60,6 +80,15 @@ public:
                                       const glm::vec3& up) = 0;
 
     virtual bool PlayEvent(const AudioEventID& eventID, AudioEventHandle& outHandle) = 0;
+    // A site is a stable world object identity, independent of the visual mesh.
+    // Reissuing a live site updates it in place. Silent backends return handle zero.
+    virtual AudioEventHandle PlayPart(const App::PartSound&,
+                                      std::uint64_t /*site*/,
+                                      std::size_t /*lod*/,
+                                      const glm::vec3&,
+                                      float /*wetness*/) {
+        return {};
+    }
     // One-shot playback with explicit bus routing. The default,
     // BusId::Sfx, preserves the pre-bus behaviour for every existing call site
     // (all bus volumes boot at 1.0, so audio is unchanged until a volume moves).
@@ -84,6 +113,13 @@ public:
     // No-op if that loop isn't currently playing. Lets a bed swell/fade at runtime — e.g. the
     // wind bed rising with the wind-field strength. Render-only.
     virtual void SetAmbientVolume(const AudioEventID& eventID, float scale) = 0;
+
+    // Biome beds own handles independently of global loops using the same bank id.
+    // Pass zero to start, then reuse the handle for crossfades. Stop with StopEvent.
+    virtual AudioEventHandle
+    UpdateBiomeLoop(const AudioEventID&, AudioEventHandle, const glm::vec3&, float) {
+        return {};
+    }
 
     // Master output gain [0,1] (user.audio.master). Render-only player setting.
     virtual void SetMasterVolume(float volume) = 0;

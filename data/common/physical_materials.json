@@ -1,0 +1,1207 @@
+{
+  "schema": "luminumbra.physical_materials.v1",
+  "summary": "One physical material ID per surface. Every system that needs a surface property (friction, density, footstep/impact/scrape sound, acoustic class and bands, decals, burnability, wetness response, break behaviour, albedo band) reads it from the entry with that ID; no parallel table may carry an independent copy. Values are authored approximations seeded from the cited sources and are tightened by measurement later; IDs are wordless and never reused.",
+  "acoustic_bands": [
+    {
+      "name": "low",
+      "range_hz": [0, 800],
+      "reference_hz": 400
+    },
+    {
+      "name": "mid",
+      "range_hz": [800, 8000],
+      "reference_hz": 2500
+    },
+    {
+      "name": "high",
+      "range_hz": [8000, 24000],
+      "reference_hz": 15000
+    }
+  ],
+  "break_energy_reference_mass_kg": 1,
+  "reference_sources": [
+    "Acoustic bands: three bands (low <800 Hz, mid 800-8000 Hz, high >8000 Hz, reference 400/2500/15000 Hz) match the Steam Audio built-in material presets, so a Steam-Audio-class propagation library consumes absorption, scattering and transmission without resampling. Three bands are the smallest set that separates bass transmission through a wall from high-frequency absorption.",
+    "Absorption and transmission seeds: Steam Audio SDK material presets (wood, metal, glass, ceramic, rock, gravel, carpet); Vorlaender, Auralization (Springer 2008), absorption coefficient tables; ISO 354 reverberation-room absorption ranges. Authored approximations: soft materials follow the carpet/curtain trend of rising absorption with frequency.",
+    "Density: CRC Handbook of Chemistry and Physics (metals, glass); Engineering Toolbox solid density tables (woods air-dry 400-900 kg/m3, charcoal ~300, terracotta 1700-2000, granite/sandstone 2300-2700, cortical bone ~1900, dry bulk soil 1300-1600).",
+    "Friction and restitution: Engineering Toolbox friction coefficient tables and common rigid-body engine defaults (Jolt combines two bodies by the geometric mean of friction and the maximum of restitution); values are play-feel approximations, not measurements.",
+    "Albedo bands (linear relative luminance Y of the base colour): Oke, Boundary Layer Climates, surface albedo tables (soil, dry grass and thatch-like vegetation, masonry); Hoffman, Physics and Math of Shading (SIGGRAPH 2013 course) for metal F0 luminance (iron ~0.56, copper ~0.7, aluminium ~0.91); Epic Games, Physically Based Materials chart (charcoal ~0.04). Terrain bands live in albedo_calibration_reference.json; these are the prop counterpart.",
+    "Wetness: Lekner and Dorf, Why some things are darker when wet, Applied Optics 27(7), 1988; Jensen, Legakis and Dorsey, Rendering of Wet Materials, Rendering Techniques 1999. Porous surfaces darken; sealed surfaces keep albedo and lose roughness.",
+    "Burn parameters seed CombustibleComponent (fuel and moisture in milli-units, burn ticks at the fixed 30 Hz tick, ignition radius in metres); relative flammability ordering follows standard fuel-class guidance (thatch and dry fibre ignite fastest, wet wood and leather resist). Authored game-balance values.",
+    "Break energy: joules for a 1 kg reference part; the break system scales linearly by part mass. Authored ordering (glass and fired clay brittle, cloth, rope and leather never shatter, metals deform before breaking); to be tightened by the fracture lane."
+  ],
+  "materials": [
+    {
+      "id": "alloy",
+      "physics": {
+        "friction": 0.4,
+        "restitution": 0.35,
+        "density_kg_m3": 2700
+      },
+      "audio": {
+        "acoustic_class": "metal",
+        "footstep": {
+          "event": "footstep_metal",
+          "fallback": {
+            "event": "footstep_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.4
+          }
+        },
+        "impact": {
+          "event": "impact_metal",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": 0,
+            "pitch_ratio": 0.7
+          }
+        },
+        "scrape": {
+          "event": "scrape_metal",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.5
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.03, 0.02, 0.02],
+        "scattering": [0.05, 0.05, 0.05],
+        "transmission": [0.2, 0.025, 0.01]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.0,
+        "roughness_delta": -0.3,
+        "retention": 0.03,
+        "drying_rate_per_s": 0.01
+      },
+      "break_energy_j": 12000,
+      "albedo_linear_luminance": [0.45, 0.9],
+      "decal_class": "metal",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "bone",
+      "physics": {
+        "friction": 0.35,
+        "restitution": 0.3,
+        "density_kg_m3": 1900
+      },
+      "audio": {
+        "acoustic_class": "hard_organic",
+        "footstep": {
+          "event": "footstep_hard_organic",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": -2,
+            "pitch_ratio": 1.3
+          }
+        },
+        "impact": {
+          "event": "impact_hard_organic",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        },
+        "scrape": {
+          "event": "scrape_hard_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -4,
+            "pitch_ratio": 1.1
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.05, 0.04, 0.05],
+        "scattering": [0.1, 0.1, 0.1],
+        "transmission": [0.06, 0.02, 0.008]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.1,
+        "roughness_delta": -0.15,
+        "retention": 0.35,
+        "drying_rate_per_s": 0.004
+      },
+      "break_energy_j": 150,
+      "albedo_linear_luminance": [0.4, 0.75],
+      "decal_class": "organic",
+      "transparent": false,
+      "translucency": 0.05
+    },
+    {
+      "id": "cloth",
+      "physics": {
+        "friction": 0.6,
+        "restitution": 0.02,
+        "density_kg_m3": 500
+      },
+      "audio": {
+        "acoustic_class": "soft_organic",
+        "footstep": {
+          "event": "footstep_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "impact": {
+          "event": "impact_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -6,
+            "pitch_ratio": 0.8
+          }
+        },
+        "scrape": {
+          "event": "scrape_soft_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.15, 0.45, 0.6],
+        "scattering": [0.2, 0.25, 0.3],
+        "transmission": [0.4, 0.3, 0.2]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 700,
+        "moisture_milli": 100,
+        "burn_ticks": 300,
+        "ignition_radius_m": 1.0
+      },
+      "wetness": {
+        "darkening": 0.35,
+        "roughness_delta": -0.1,
+        "retention": 0.95,
+        "drying_rate_per_s": 0.002
+      },
+      "break_energy_j": 100000,
+      "albedo_linear_luminance": [0.04, 0.75],
+      "decal_class": "fabric",
+      "transparent": false,
+      "translucency": 0.35
+    },
+    {
+      "id": "copper",
+      "physics": {
+        "friction": 0.4,
+        "restitution": 0.25,
+        "density_kg_m3": 8960
+      },
+      "audio": {
+        "acoustic_class": "metal",
+        "footstep": {
+          "event": "footstep_metal",
+          "fallback": {
+            "event": "footstep_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.4
+          }
+        },
+        "impact": {
+          "event": "impact_metal",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": 0,
+            "pitch_ratio": 0.7
+          }
+        },
+        "scrape": {
+          "event": "scrape_metal",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.5
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.02, 0.02, 0.02],
+        "scattering": [0.05, 0.05, 0.05],
+        "transmission": [0.2, 0.025, 0.01]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.0,
+        "roughness_delta": -0.3,
+        "retention": 0.05,
+        "drying_rate_per_s": 0.01
+      },
+      "break_energy_j": 15000,
+      "albedo_linear_luminance": [0.35, 0.75],
+      "decal_class": "metal",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "fibre",
+      "physics": {
+        "friction": 0.7,
+        "restitution": 0.05,
+        "density_kg_m3": 400
+      },
+      "audio": {
+        "acoustic_class": "soft_organic",
+        "footstep": {
+          "event": "footstep_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "impact": {
+          "event": "impact_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -6,
+            "pitch_ratio": 0.8
+          }
+        },
+        "scrape": {
+          "event": "scrape_soft_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.2, 0.5, 0.65],
+        "scattering": [0.25, 0.3, 0.35],
+        "transmission": [0.3, 0.2, 0.12]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 750,
+        "moisture_milli": 150,
+        "burn_ticks": 450,
+        "ignition_radius_m": 1.2
+      },
+      "wetness": {
+        "darkening": 0.3,
+        "roughness_delta": -0.05,
+        "retention": 0.85,
+        "drying_rate_per_s": 0.003
+      },
+      "break_energy_j": 5000,
+      "albedo_linear_luminance": [0.2, 0.55],
+      "decal_class": "fabric",
+      "transparent": false,
+      "translucency": 0.2
+    },
+    {
+      "id": "fired_clay",
+      "physics": {
+        "friction": 0.6,
+        "restitution": 0.2,
+        "density_kg_m3": 1900
+      },
+      "audio": {
+        "acoustic_class": "ceramic",
+        "footstep": {
+          "event": "footstep_ceramic",
+          "fallback": {
+            "event": "footstep_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.25
+          }
+        },
+        "impact": {
+          "event": "impact_ceramic",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "scrape": {
+          "event": "scrape_ceramic",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -4,
+            "pitch_ratio": 1.3
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.02, 0.03, 0.04],
+        "scattering": [0.08, 0.08, 0.08],
+        "transmission": [0.06, 0.044, 0.011]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.25,
+        "roughness_delta": -0.2,
+        "retention": 0.6,
+        "drying_rate_per_s": 0.003
+      },
+      "break_energy_j": 20,
+      "albedo_linear_luminance": [0.1, 0.4],
+      "decal_class": "masonry",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "glass",
+      "physics": {
+        "friction": 0.3,
+        "restitution": 0.4,
+        "density_kg_m3": 2500
+      },
+      "audio": {
+        "acoustic_class": "glass",
+        "footstep": {
+          "event": "footstep_glass",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "impact": {
+          "event": "impact_glass",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": 0,
+            "pitch_ratio": 1.3
+          }
+        },
+        "scrape": {
+          "event": "scrape_glass",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": -4,
+            "pitch_ratio": 1.6
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.06, 0.03, 0.02],
+        "scattering": [0.02, 0.02, 0.02],
+        "transmission": [0.06, 0.044, 0.011]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.0,
+        "roughness_delta": -0.2,
+        "retention": 0,
+        "drying_rate_per_s": 0.012
+      },
+      "break_energy_j": 15,
+      "albedo_linear_luminance": [0.0, 0.3],
+      "decal_class": "glass",
+      "transparent": true,
+      "translucency": 0.0
+    },
+    {
+      "id": "gourd_shell",
+      "physics": {
+        "friction": 0.4,
+        "restitution": 0.25,
+        "density_kg_m3": 350
+      },
+      "audio": {
+        "acoustic_class": "hard_organic",
+        "footstep": {
+          "event": "footstep_hard_organic",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": -2,
+            "pitch_ratio": 1.3
+          }
+        },
+        "impact": {
+          "event": "impact_hard_organic",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        },
+        "scrape": {
+          "event": "scrape_hard_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -4,
+            "pitch_ratio": 1.1
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.08, 0.06, 0.06],
+        "scattering": [0.1, 0.1, 0.1],
+        "transmission": [0.05, 0.02, 0.01]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 500,
+        "moisture_milli": 250,
+        "burn_ticks": 600,
+        "ignition_radius_m": 0.8
+      },
+      "wetness": {
+        "darkening": 0.15,
+        "roughness_delta": -0.1,
+        "retention": 0.35,
+        "drying_rate_per_s": 0.004
+      },
+      "break_energy_j": 40,
+      "albedo_linear_luminance": [0.1, 0.45],
+      "decal_class": "organic",
+      "transparent": false,
+      "translucency": 0.1
+    },
+    {
+      "id": "leather",
+      "physics": {
+        "friction": 0.6,
+        "restitution": 0.15,
+        "density_kg_m3": 860
+      },
+      "audio": {
+        "acoustic_class": "soft_organic",
+        "footstep": {
+          "event": "footstep_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "impact": {
+          "event": "impact_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -6,
+            "pitch_ratio": 0.8
+          }
+        },
+        "scrape": {
+          "event": "scrape_soft_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.1, 0.3, 0.4],
+        "scattering": [0.1, 0.15, 0.2],
+        "transmission": [0.1, 0.05, 0.03]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 600,
+        "moisture_milli": 200,
+        "burn_ticks": 600,
+        "ignition_radius_m": 0.8
+      },
+      "wetness": {
+        "darkening": 0.25,
+        "roughness_delta": -0.1,
+        "retention": 0.6,
+        "drying_rate_per_s": 0.002
+      },
+      "break_energy_j": 100000,
+      "albedo_linear_luminance": [0.03, 0.3],
+      "decal_class": "fabric",
+      "transparent": false,
+      "translucency": 0.05
+    },
+    {
+      "id": "resin",
+      "physics": {
+        "friction": 0.35,
+        "restitution": 0.25,
+        "density_kg_m3": 1100
+      },
+      "audio": {
+        "acoustic_class": "hard_organic",
+        "footstep": {
+          "event": "footstep_hard_organic",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": -2,
+            "pitch_ratio": 1.3
+          }
+        },
+        "impact": {
+          "event": "impact_hard_organic",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        },
+        "scrape": {
+          "event": "scrape_hard_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -4,
+            "pitch_ratio": 1.1
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.03, 0.03, 0.03],
+        "scattering": [0.05, 0.05, 0.05],
+        "transmission": [0.08, 0.03, 0.01]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 900,
+        "moisture_milli": 0,
+        "burn_ticks": 1200,
+        "ignition_radius_m": 1.5
+      },
+      "wetness": {
+        "darkening": 0.0,
+        "roughness_delta": -0.15,
+        "retention": 0.05,
+        "drying_rate_per_s": 0.008
+      },
+      "break_energy_j": 90,
+      "albedo_linear_luminance": [0.05, 0.4],
+      "decal_class": "organic",
+      "transparent": false,
+      "translucency": 0.5
+    },
+    {
+      "id": "rope",
+      "physics": {
+        "friction": 0.65,
+        "restitution": 0.05,
+        "density_kg_m3": 600
+      },
+      "audio": {
+        "acoustic_class": "soft_organic",
+        "footstep": {
+          "event": "footstep_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "impact": {
+          "event": "impact_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -6,
+            "pitch_ratio": 0.8
+          }
+        },
+        "scrape": {
+          "event": "scrape_soft_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.15, 0.4, 0.55],
+        "scattering": [0.25, 0.3, 0.35],
+        "transmission": [0.3, 0.2, 0.12]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 700,
+        "moisture_milli": 150,
+        "burn_ticks": 450,
+        "ignition_radius_m": 0.8
+      },
+      "wetness": {
+        "darkening": 0.3,
+        "roughness_delta": -0.05,
+        "retention": 0.85,
+        "drying_rate_per_s": 0.003
+      },
+      "break_energy_j": 100000,
+      "albedo_linear_luminance": [0.15, 0.5],
+      "decal_class": "fabric",
+      "transparent": false,
+      "translucency": 0.1
+    },
+    {
+      "id": "rusted_steel",
+      "physics": {
+        "friction": 0.6,
+        "restitution": 0.3,
+        "density_kg_m3": 6500
+      },
+      "audio": {
+        "acoustic_class": "metal",
+        "footstep": {
+          "event": "footstep_metal",
+          "fallback": {
+            "event": "footstep_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.4
+          }
+        },
+        "impact": {
+          "event": "impact_metal",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": 0,
+            "pitch_ratio": 0.7
+          }
+        },
+        "scrape": {
+          "event": "scrape_metal",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.5
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.04, 0.04, 0.05],
+        "scattering": [0.15, 0.2, 0.25],
+        "transmission": [0.2, 0.025, 0.01]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.1,
+        "roughness_delta": -0.1,
+        "retention": 0.25,
+        "drying_rate_per_s": 0.006
+      },
+      "break_energy_j": 4000,
+      "albedo_linear_luminance": [0.04, 0.25],
+      "decal_class": "metal",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "sand",
+      "physics": {
+        "friction": 0.85,
+        "restitution": 0.02,
+        "density_kg_m3": 1600
+      },
+      "audio": {
+        "acoustic_class": "earth",
+        "footstep": {
+          "event": "footstep_sand",
+          "fallback": {
+            "event": "footstep_sand",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "impact": {
+          "event": "impact_earth",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -2,
+            "pitch_ratio": 1.0
+          }
+        },
+        "scrape": {
+          "event": "scrape_earth",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.2, 0.5, 0.65],
+        "scattering": [0.35, 0.45, 0.55],
+        "transmission": [0.031, 0.012, 0.008]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.5,
+        "roughness_delta": -0.15,
+        "drying_rate_per_s": 0.002
+      },
+      "break_energy_j": 20,
+      "albedo_linear_luminance": [0.3, 0.45],
+      "decal_class": "earth",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "soil",
+      "physics": {
+        "friction": 0.8,
+        "restitution": 0.05,
+        "density_kg_m3": 1500
+      },
+      "audio": {
+        "acoustic_class": "earth",
+        "footstep": {
+          "event": "footstep_soil",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "impact": {
+          "event": "impact_earth",
+          "fallback": {
+            "event": "dig_soil",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "scrape": {
+          "event": "scrape_earth",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": 0,
+            "pitch_ratio": 0.9
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.15, 0.4, 0.55],
+        "scattering": [0.3, 0.4, 0.5],
+        "transmission": [0.031, 0.012, 0.008]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.45,
+        "roughness_delta": -0.1,
+        "retention": 1,
+        "drying_rate_per_s": 0.0015
+      },
+      "break_energy_j": 30,
+      "albedo_linear_luminance": [0.06, 0.25],
+      "decal_class": "earth",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "steel",
+      "physics": {
+        "friction": 0.45,
+        "restitution": 0.4,
+        "density_kg_m3": 7850
+      },
+      "audio": {
+        "acoustic_class": "metal",
+        "footstep": {
+          "event": "footstep_metal",
+          "fallback": {
+            "event": "footstep_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.4
+          }
+        },
+        "impact": {
+          "event": "impact_metal",
+          "fallback": {
+            "event": "footstep_crystal",
+            "gain_db": 0,
+            "pitch_ratio": 0.7
+          }
+        },
+        "scrape": {
+          "event": "scrape_metal",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -2,
+            "pitch_ratio": 1.5
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.02, 0.02, 0.02],
+        "scattering": [0.05, 0.05, 0.05],
+        "transmission": [0.2, 0.025, 0.01]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.0,
+        "roughness_delta": -0.3,
+        "retention": 0.04,
+        "drying_rate_per_s": 0.01
+      },
+      "break_energy_j": 20000,
+      "albedo_linear_luminance": [0.45, 0.75],
+      "decal_class": "metal",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "stone",
+      "physics": {
+        "friction": 0.7,
+        "restitution": 0.3,
+        "density_kg_m3": 2500
+      },
+      "audio": {
+        "acoustic_class": "stone",
+        "footstep": {
+          "event": "footstep_stone",
+          "fallback": {
+            "event": "footstep_stone",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "impact": {
+          "event": "impact_stone",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": 0,
+            "pitch_ratio": 1.0
+          }
+        },
+        "scrape": {
+          "event": "scrape_stone",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": 0,
+            "pitch_ratio": 0.8
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.13, 0.2, 0.24],
+        "scattering": [0.15, 0.2, 0.25],
+        "transmission": [0.015, 0.002, 0.001]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.25,
+        "roughness_delta": -0.15,
+        "retention": 0.55,
+        "drying_rate_per_s": 0.004
+      },
+      "break_energy_j": 600,
+      "albedo_linear_luminance": [0.06, 0.35],
+      "decal_class": "masonry",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "thatch",
+      "physics": {
+        "friction": 0.75,
+        "restitution": 0.05,
+        "density_kg_m3": 150
+      },
+      "audio": {
+        "acoustic_class": "soft_organic",
+        "footstep": {
+          "event": "footstep_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "impact": {
+          "event": "impact_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -6,
+            "pitch_ratio": 0.8
+          }
+        },
+        "scrape": {
+          "event": "scrape_soft_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.25, 0.6, 0.75],
+        "scattering": [0.3, 0.4, 0.5],
+        "transmission": [0.25, 0.15, 0.08]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 800,
+        "moisture_milli": 100,
+        "burn_ticks": 600,
+        "ignition_radius_m": 2.5
+      },
+      "wetness": {
+        "darkening": 0.3,
+        "roughness_delta": -0.05,
+        "retention": 0.8,
+        "drying_rate_per_s": 0.004
+      },
+      "break_energy_j": 5000,
+      "albedo_linear_luminance": [0.12, 0.4],
+      "decal_class": "organic",
+      "transparent": false,
+      "translucency": 0.15
+    },
+    {
+      "id": "wax",
+      "physics": {
+        "friction": 0.25,
+        "restitution": 0.1,
+        "density_kg_m3": 900
+      },
+      "audio": {
+        "acoustic_class": "soft_organic",
+        "footstep": {
+          "event": "footstep_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        },
+        "impact": {
+          "event": "impact_soft_organic",
+          "fallback": {
+            "event": "footstep_grass",
+            "gain_db": -6,
+            "pitch_ratio": 0.8
+          }
+        },
+        "scrape": {
+          "event": "scrape_soft_organic",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -6,
+            "pitch_ratio": 1.2
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.04, 0.04, 0.05],
+        "scattering": [0.05, 0.05, 0.05],
+        "transmission": [0.08, 0.03, 0.01]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 800,
+        "moisture_milli": 0,
+        "burn_ticks": 900,
+        "ignition_radius_m": 1.2
+      },
+      "wetness": {
+        "darkening": 0.0,
+        "roughness_delta": -0.15,
+        "retention": 0.02,
+        "drying_rate_per_s": 0.006
+      },
+      "break_energy_j": 80,
+      "albedo_linear_luminance": [0.35, 0.85],
+      "decal_class": "organic",
+      "transparent": false,
+      "translucency": 0.6
+    },
+    {
+      "id": "wood_charred",
+      "physics": {
+        "friction": 0.6,
+        "restitution": 0.15,
+        "density_kg_m3": 300
+      },
+      "audio": {
+        "acoustic_class": "wood",
+        "footstep": {
+          "event": "footstep_wood",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": -1,
+            "pitch_ratio": 1.2
+          }
+        },
+        "impact": {
+          "event": "impact_wood",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -4,
+            "pitch_ratio": 0.85
+          }
+        },
+        "scrape": {
+          "event": "scrape_wood",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.14, 0.1, 0.09],
+        "scattering": [0.2, 0.25, 0.3],
+        "transmission": [0.07, 0.014, 0.005]
+      },
+      "burn": {
+        "flammable": false
+      },
+      "wetness": {
+        "darkening": 0.1,
+        "roughness_delta": -0.05,
+        "retention": 0.75,
+        "drying_rate_per_s": 0.005
+      },
+      "break_energy_j": 60,
+      "albedo_linear_luminance": [0.02, 0.06],
+      "decal_class": "wood",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "wood_dry",
+      "physics": {
+        "friction": 0.5,
+        "restitution": 0.35,
+        "density_kg_m3": 600
+      },
+      "audio": {
+        "acoustic_class": "wood",
+        "footstep": {
+          "event": "footstep_wood",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": -1,
+            "pitch_ratio": 1.2
+          }
+        },
+        "impact": {
+          "event": "impact_wood",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -4,
+            "pitch_ratio": 0.85
+          }
+        },
+        "scrape": {
+          "event": "scrape_wood",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.11, 0.07, 0.06],
+        "scattering": [0.1, 0.1, 0.1],
+        "transmission": [0.07, 0.014, 0.005]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 900,
+        "moisture_milli": 100,
+        "burn_ticks": 1800,
+        "ignition_radius_m": 1.5
+      },
+      "wetness": {
+        "darkening": 0.35,
+        "roughness_delta": -0.15,
+        "retention": 0.7,
+        "drying_rate_per_s": 0.003
+      },
+      "break_energy_j": 250,
+      "albedo_linear_luminance": [0.08, 0.35],
+      "decal_class": "wood",
+      "transparent": false,
+      "translucency": 0.0
+    },
+    {
+      "id": "wood_wet",
+      "physics": {
+        "friction": 0.4,
+        "restitution": 0.25,
+        "density_kg_m3": 900
+      },
+      "audio": {
+        "acoustic_class": "wood",
+        "footstep": {
+          "event": "footstep_wood",
+          "fallback": {
+            "event": "footstep_soil",
+            "gain_db": -1,
+            "pitch_ratio": 1.2
+          }
+        },
+        "impact": {
+          "event": "impact_wood",
+          "fallback": {
+            "event": "dig_stone",
+            "gain_db": -4,
+            "pitch_ratio": 0.85
+          }
+        },
+        "scrape": {
+          "event": "scrape_wood",
+          "fallback": {
+            "event": "dig_sand",
+            "gain_db": -3,
+            "pitch_ratio": 0.9
+          }
+        }
+      },
+      "acoustics": {
+        "absorption": [0.12, 0.08, 0.07],
+        "scattering": [0.1, 0.1, 0.1],
+        "transmission": [0.08, 0.016, 0.006]
+      },
+      "burn": {
+        "flammable": true,
+        "fuel_milli": 900,
+        "moisture_milli": 650,
+        "burn_ticks": 1800,
+        "ignition_radius_m": 1.0
+      },
+      "wetness": {
+        "darkening": 0.2,
+        "roughness_delta": -0.2,
+        "retention": 0.85,
+        "drying_rate_per_s": 0.002
+      },
+      "break_energy_j": 300,
+      "albedo_linear_luminance": [0.04, 0.22],
+      "decal_class": "wood",
+      "transparent": false,
+      "translucency": 0.0
+    }
+  ]
+}

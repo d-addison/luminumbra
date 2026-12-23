@@ -25,7 +25,7 @@
 namespace Luminumbra::world {
 
 // Explicit preset revisions must match the current algorithm contract.
-inline constexpr std::int64_t kTerrainPresetSchemaRevision = 8;
+inline constexpr std::int64_t kTerrainPresetSchemaRevision = 9;
 inline constexpr std::int64_t kMinTerrainPresetSchemaRevision = 6;
 // Keep historical canonical identity bytes at revision 7. Revision 8 gates the
 // complete activation/material sampling contract against older readers.
@@ -58,6 +58,7 @@ struct TerrainBiomesPreset {
     bool enabled = true;                      // a non-empty "table" was supplied
     std::string table = "common/biomes.json"; // verbatim relative path from the preset
     std::string resolved_table_path;          // absolute UTF-8 path handed to TerrainGenParams
+    std::string culture_table;                // optional data-root-relative culture bindings
     float temperature_frequency = 0.005f;
     float humidity_frequency = 0.005f;
     bool relief_enabled = true; //  temperature-driven ridge scaling
@@ -120,14 +121,14 @@ enum class TerrainPresetUse {
 };
 // Resolve before hashing, saving or adopting parameters. Explicit selectors are
 // authoritative. Historical omission means revision 1 and stays absent to retain
-// existing identity bytes; new-world omission selects revision 2. Revision 2
+// existing identity bytes; new-world omission selects revision 3. Revision 2
 // carries schema 8, which older preset readers refuse; revision 1 uses schema 7
 // after materializing the original defaults. Safe to apply repeatedly.
 nlohmann::json ResolveEffectivePreset(const nlohmann::json& preset,
                                       TerrainPresetUse use = TerrainPresetUse::Historical);
 
 // Identity bytes: effective preset, schema 7 for historical sampling or schema 8
-// for revision 2, sorted object keys, compact JSON, ASCII escapes and
+// for revision 2 or 9 for revision 3, sorted object keys, compact JSON, ASCII escapes and
 // locale-independent binary64 numbers.
 // No filesystem paths derived from data_root or provenance enter this form.
 std::string CanonicalResolvedTerrainPresetJson(const nlohmann::json& preset);
@@ -161,9 +162,9 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 // structure pools must be readable and valid; absent tables use legacy classification.
 // Disabled features require no files. `provenance` only
 // labels diagnostics. Identity binds the selected
-// biome table and enabled structure placement/piece files through portable paths.
+// biome table, optional cultures and enabled structure files through portable paths.
 // The status reader queries links themselves and permits deterministic I/O failure coverage.
-// A supplied dependency reader must provide every consumed biome, structure and
+// A supplied dependency reader must provide every consumed biome, culture, kit, item, structure and
 // species file; bounded hosts can serve validated snapshots without reopening bytes.
 TerrainPresetLoadResult LoadTerrainPresetFromJson(
     const nlohmann::json& data,

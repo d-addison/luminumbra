@@ -3,14 +3,74 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include <algorithm>
+#include <glad/glad.h>
 #include <nlohmann/json.hpp>
 #include <set>
 
 namespace Luminumbra::Rendering {
 
 struct TerrainCullingTestPeer {
+    // Seed the public tree bake hosts without starting the whole pipeline.
+    static void TreeMaterial(RenderPipeline& pipeline,
+                             const std::string& key,
+                             const StaticModelTex& texture,
+                             u32 albedo,
+                             u32 normal,
+                             u32 surface) {
+        pipeline.m_staticModelTextureArray = albedo;
+        pipeline.m_staticModelNormalArray = normal;
+        pipeline.m_staticModelSurfaceArray = surface;
+        pipeline.m_staticModelTextures[key] = texture;
+    }
+
+    static ChunkGeometryPool& TerrainPool(RenderPipeline& pipeline) {
+        return pipeline.m_chunk_geometry_pool;
+    }
+
+    // Install real resident slices in deliberate cull order, then return the
+    // same submission callback used by the G-buffer and each shadow cascade.
+    static SubmitTerrainChunksFn TerrainSubmitter(RenderPipeline& pipeline,
+                                                  std::span<const u32, 4> handles) {
+        std::vector<RenderPipeline::ChunkMeshSnapshot> chunks;
+        for (const auto index : {2u, 0u, 3u, 1u}) {
+            auto& chunk = chunks.emplace_back();
+            chunk.coords = {static_cast<int>(index), 0, 0};
+            chunk.id = Chunk::calculate_id(chunk.coords);
+            const auto& allocation = TerrainPool(pipeline).allocation(handles[index]);
+            chunk.terrain_vertex_count = allocation.vertex_count;
+            chunk.terrain_index_count = allocation.index_count;
+            auto& resident = pipeline.m_chunk_render_data[chunk.id];
+            resident.pool_handle = handles[index];
+            resident.element_count = allocation.index_count;
+            resident.mesh_version = 100 + index;
+            resident.diagnostic_lod = static_cast<int>(index);
+        }
+        pipeline.m_hierarchicalCuller.BuildHierarchy(chunks);
+        return pipeline.make_terrain_submitter();
+    }
+
+    static void TerrainMode(RenderPipeline& pipeline, bool ladder, bool paired = false) {
+        pipeline.m_frame_far_selection.effective =
+            ladder ? FarWorldMode::Ladder : FarWorldMode::Legacy;
+        pipeline.m_far_world_paired = paired;
+    }
+
+    // The persistent client mapping is write-only. Observe the actual store
+    // without changing the caller's array or copy-buffer bindings.
+    static VoxelVertex ReadPoolVertex(const ChunkGeometryPool& pool,
+                                      const ChunkGeometryPool::Block& block,
+                                      u32 offset) {
+        VoxelVertex vertex{};
+        glGetNamedBufferSubData(Rhi::Gl::Resources::terrain_names(pool, block.geometry).vbo,
+                                static_cast<GLintptr>(offset * sizeof(VoxelVertex)),
+                                sizeof(vertex),
+                                &vertex);
+        return vertex;
+    }
+
     static void SeedRetainedLegacyInventory(RenderPipeline& pipeline,
                                             std::size_t bytes,
                                             std::size_t vertex_arrays) {
@@ -86,7 +146,8 @@ struct TerrainCullingTestPeer {
     }
 
     static std::set<ChunkID> Cull(const std::vector<IVec3>& coordinates,
-                                  const glm::vec4 (&planes)[6]) {
+                                  const glm::vec4 (&planes)[6],
+                                  bool terrain_culling = true) {
         std::vector<RenderPipeline::ChunkMeshSnapshot> snapshots;
         for (const auto& coords : coordinates) {
             RenderPipeline::ChunkMeshSnapshot snapshot;
@@ -97,6 +158,7 @@ struct TerrainCullingTestPeer {
             snapshots.push_back(snapshot);
         }
         RenderPipeline::HierarchicalCuller culler;
+        culler.enabled = terrain_culling;
         culler.BuildHierarchy(snapshots);
         std::vector<const RenderPipeline::ChunkCullEntry*> visible;
         culler.CullHierarchical(planes, visible);

@@ -1,8 +1,10 @@
 #include "PhysicsSystem.h"
 #include "../../../include/luminumbra/core/Types.h"
+#include "../body/CollisionView.h"
 #include "../world/Chunk.h"
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
+#include "PhysicsSweepGather.h"
 #include "SHIELD_WorldSystem.h"
 #include "world/TerrainCollision.h"
 
@@ -22,6 +24,7 @@
 #include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
@@ -70,7 +73,7 @@ constexpr std::uint32_t kFrozenBodyOwner = 1;
 constexpr std::uint32_t kSphereOwner = 3;
 constexpr std::uint32_t kMaxOwnerContacts = 256;
 constexpr std::uint32_t kMaxOwnerPairs = 64;
-constexpr std::uint32_t kPhysicsCapacity = 10240;
+constexpr std::uint32_t kPhysicsCapacity = PhysicsSystem::kPhysicsCapacity;
 struct OwnerStateRefusal {};
 
 class OwnerNativeStream final : public JPH::StateRecorder {
@@ -539,11 +542,7 @@ void OwnerSchema(OwnerCodec& codec, OwnerRecipe& recipe) {
 // Controller scalar schema is version 1; body snapshots retain independent
 // version 2. Persistence wraps these payloads; wire and hash inputs are unchanged.
 void ControllerSchema(OwnerCodec& codec, OwnerRecipe& recipe) {
-#ifdef JPH_DOUBLE_PRECISION
-    constexpr std::uint32_t version = 0x00010001u;
-#else
-    constexpr std::uint32_t version = 1;
-#endif
+    const auto version = World::PhysicsOwnerState::ControllerVersion(false);
     OwnerCodec::require(codec.word(version) == version);
     recipe.kind = codec.word(recipe.kind);
     OwnerCodec::require(recipe.kind == 1u || recipe.kind == 2u);
@@ -575,8 +574,34 @@ void ControllerSchema(OwnerCodec& codec, OwnerRecipe& recipe) {
     codec.finish();
 }
 
+bool ControllerSchema(const luminumbra::body::BodyContinuation& record,
+                      luminumbra::body::ControllerKind kind,
+                      World::PhysicsOwnerState& output) {
+    World::PhysicsOwnerState staged;
+    if (record.kind != kind ||
+        !luminumbra::body::EncodeContinuation(
+            record, World::PhysicsOwnerState::ControllerVersion(true), staged.bytes, staged.size) ||
+        !World::ValidatePhysicsOwner(staged))
+        return false;
+    output = staged;
+    return true;
+}
+
+bool ControllerSchema(const World::PhysicsOwnerState& state,
+                      luminumbra::body::ControllerKind kind,
+                      luminumbra::body::BodyContinuation& output) {
+    World::ControllerDescriptor description;
+    luminumbra::body::BodyContinuation staged;
+    if (!World::DescribeController(state, description, &staged) || !description.biped ||
+        staged.kind != kind)
+        return false;
+    output = std::move(staged);
+    return true;
+}
+
 bool ParseController(const World::PhysicsOwnerState& state, OwnerRecipe& recipe) {
-    if (!World::ValidatePhysicsOwner(state)) {
+    World::ControllerDescriptor description;
+    if (!World::DescribeController(state, description) || description.biped) {
         return false;
     }
     try {
@@ -816,6 +841,22 @@ bool ReferencesExist(const OwnerRecipe& recipe,
     return true;
 }
 
+JPH::CharacterVirtual::ExtendedUpdateSettings TerrainStepSettings() {
+    JPH::CharacterVirtual::ExtendedUpdateSettings settings;
+    settings.mWalkStairsStepUp = JPH::Vec3(0.0f, 0.7f, 0.0f);
+    settings.mWalkStairsStepDownExtra = -settings.mWalkStairsStepUp;
+    return settings;
+}
+
+float WalkingVerticalSpeed(const JPH::CharacterVirtual& character,
+                           bool grounded,
+                           float gravity_step,
+                           float jump_speed = 0.0f) {
+    // ExtendedUpdate follows descending ground with a floor sweep. A downward
+    // walking velocity would also project onto the slope and drive us downhill.
+    return grounded ? jump_speed : character.GetLinearVelocity().GetY() + gravity_step;
+}
+
 JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset) {
     const JPH::Ref<JPH::Shape> capsule =
         JPH::CapsuleShapeSettings(half_height, 0.4f).Create().Get();
@@ -831,7 +872,7 @@ std::unique_ptr<JPH::CharacterVirtual> PrepareController(const JPH::Ref<JPH::Sha
     JPH::CharacterVirtualSettings settings;
     settings.mShape = shape;
     settings.mMass = 80.0f;
-    settings.mMaxSlopeAngle = glm::radians(50.0f);
+    settings.mMaxSlopeAngle = glm::radians(World::kPlayerMaxSlopeDegrees);
     settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -0.4f);
     return std::make_unique<JPH::CharacterVirtual>(
         &settings, JPH::RVec3(feet.x, feet.y, feet.z), JPH::Quat::sIdentity(), system);
@@ -1066,6 +1107,14 @@ private:
     bool m_owned = false;
 };
 
+void JoltRuntimeLeaseDeleter::operator()(JoltRuntimeLease* lease) const noexcept {
+    delete lease;
+}
+
+JoltRuntimeLeaseHandle acquire_jolt_runtime_lease() {
+    return JoltRuntimeLeaseHandle(new JoltRuntimeLease());
+}
+
 namespace {
 struct PendingPhysicsResources {
     // Reverse destruction joins/releases jobs before their dependencies and
@@ -1161,14 +1210,195 @@ void SetOwnerVelocityWithoutActivation(JPH::PhysicsSystem& system,
 }
 } // namespace
 
+namespace {
+// One static shape per column preserves the private body pool and saved IDs.
+// Regional shapes are column-relative; legacy shapes bake in their world origin.
+JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
+    if (!column.layers) {
+        JPH::HeightFieldShapeSettings settings(
+            column.heights.data(),
+            JPH::Vec3(static_cast<float>(column.x * CHUNK_SIZE_X),
+                      0,
+                      static_cast<float>(column.z * CHUNK_SIZE_Z)),
+            JPH::Vec3::sReplicate(1.0f),
+            CHUNK_SIZE_X + 1);
+        settings.mBlockSize = 2;
+        return settings.Create();
+    }
+    JPH::MeshShapeSettings settings;
+    settings.mBuildQuality = JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed;
+    const auto& layers = *column.layers;
+    const std::size_t max_tris = layers.facets.size() + 2u * CHUNK_SIZE_X * CHUNK_SIZE_Z;
+    settings.mIndexedTriangles.reserve(max_tris);
+
+    std::size_t table_size = 256u;
+    const std::size_t target_slots = std::max<std::size_t>(256u, max_tris * 2u);
+    while (table_size < target_slots)
+        table_size <<= 1u;
+    constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+    thread_local std::vector<std::uint32_t> table;
+    table.assign(table_size, kEmpty);
+    settings.mTriangleVertices.reserve(std::min<std::size_t>(max_tris, table_size / 2u));
+
+    const auto hash_bits = [](std::uint32_t bx, std::uint32_t by, std::uint32_t bz) -> std::size_t {
+        std::size_t h = (static_cast<std::size_t>(bx) * 0x9e3779b1u) ^
+                        (static_cast<std::size_t>(by) * 0x85ebca77u) ^
+                        (static_cast<std::size_t>(bz) * 0xc2b2ae3du);
+        h ^= h >> 16u;
+        return h;
+    };
+    const auto rehash = [&](std::size_t new_size) {
+        std::vector<std::uint32_t> next(new_size, kEmpty);
+        const std::size_t mask = new_size - 1u;
+        for (std::uint32_t idx = 0; idx < settings.mTriangleVertices.size(); ++idx) {
+            const JPH::Float3& existing = settings.mTriangleVertices[idx];
+            std::size_t slot = hash_bits(std::bit_cast<std::uint32_t>(existing.x),
+                                         std::bit_cast<std::uint32_t>(existing.y),
+                                         std::bit_cast<std::uint32_t>(existing.z)) &
+                               mask;
+            while (next[slot] != kEmpty)
+                slot = (slot + 1u) & mask;
+            next[slot] = idx;
+        }
+        table = std::move(next);
+    };
+
+    JPH::AABox bounds;
+    const auto intern = [&](float px, float py, float pz) -> std::uint32_t {
+        if ((settings.mTriangleVertices.size() + 1u) * 2u >= table.size())
+            rehash(table.size() * 2u);
+        const float fx = px + 0.0f;
+        const float fy = py + 0.0f;
+        const float fz = pz + 0.0f;
+        const std::uint32_t bx = std::bit_cast<std::uint32_t>(fx);
+        const std::uint32_t by = std::bit_cast<std::uint32_t>(fy);
+        const std::uint32_t bz = std::bit_cast<std::uint32_t>(fz);
+        const std::size_t mask = table.size() - 1u;
+        std::size_t slot = hash_bits(bx, by, bz) & mask;
+        for (;;) {
+            const std::uint32_t idx = table[slot];
+            if (idx == kEmpty) {
+                const auto new_idx = static_cast<std::uint32_t>(settings.mTriangleVertices.size());
+                settings.mTriangleVertices.emplace_back(fx, fy, fz);
+                bounds.Encapsulate(JPH::Vec3(fx, fy, fz));
+                table[slot] = new_idx;
+                return new_idx;
+            }
+            const JPH::Float3& existing = settings.mTriangleVertices[idx];
+            if (std::bit_cast<std::uint32_t>(existing.x) == bx &&
+                std::bit_cast<std::uint32_t>(existing.y) == by &&
+                std::bit_cast<std::uint32_t>(existing.z) == bz) {
+                return idx;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    };
+
+    const float base_x = static_cast<float>(column.x * CHUNK_SIZE_X);
+    const float base_z = static_cast<float>(column.z * CHUNK_SIZE_Z);
+    std::array<std::uint32_t, body::kColumnSamples> height_indices;
+    height_indices.fill(kEmpty);
+    const auto height_vertex = [&](int cx, int cz) -> std::uint32_t {
+        const auto hidx = static_cast<std::size_t>(cz * static_cast<int>(body::kColumnSide) + cx);
+        std::uint32_t& cached_idx = height_indices[hidx];
+        if (cached_idx == kEmpty) {
+            cached_idx = intern(base_x + static_cast<float>(cx),
+                                column.heights[hidx],
+                                base_z + static_cast<float>(cz));
+        }
+        return cached_idx;
+    };
+
+    for (int z = 0; z < CHUNK_SIZE_Z; ++z) {
+        for (int x = 0; x < CHUNK_SIZE_X; ++x) {
+            const auto cell = static_cast<std::size_t>(z * CHUNK_SIZE_X + x);
+            if (!layers.replaced[cell]) {
+                const std::uint32_t v00 = height_vertex(x, z);
+                const std::uint32_t v01 = height_vertex(x, z + 1);
+                const std::uint32_t v11 = height_vertex(x + 1, z + 1);
+                const std::uint32_t v10 = height_vertex(x + 1, z);
+                if (v00 != v01 && v01 != v11 && v00 != v11)
+                    settings.mIndexedTriangles.emplace_back(v00, v01, v11);
+                if (v00 != v11 && v11 != v10 && v00 != v10)
+                    settings.mIndexedTriangles.emplace_back(v00, v11, v10);
+                continue;
+            }
+            const float cell_x = base_x + static_cast<float>(x);
+            const float cell_z = base_z + static_cast<float>(z);
+            for (std::uint32_t fi = layers.offsets[cell]; fi < layers.offsets[cell + 1]; ++fi) {
+                const auto& f = layers.facets[fi];
+                const float fy = static_cast<float>(f.y);
+                const auto& va = f.vertices[0];
+                const auto& vb = f.vertices[1];
+                const auto& vc = f.vertices[2];
+                const std::uint32_t i0 = intern(cell_x + static_cast<float>(va[0]) / 1000.0f,
+                                                fy + static_cast<float>(va[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(va[2]) / 1000.0f);
+                const std::uint32_t i1 = intern(cell_x + static_cast<float>(vb[0]) / 1000.0f,
+                                                fy + static_cast<float>(vb[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(vb[2]) / 1000.0f);
+                const std::uint32_t i2 = intern(cell_x + static_cast<float>(vc[0]) / 1000.0f,
+                                                fy + static_cast<float>(vc[1]) / 1000.0f,
+                                                cell_z + static_cast<float>(vc[2]) / 1000.0f);
+                if (i0 != i1 && i1 != i2 && i0 != i2)
+                    settings.mIndexedTriangles.emplace_back(i0, i1, i2);
+            }
+        }
+    }
+
+    if (settings.mIndexedTriangles.empty())
+        return JPH::EmptyShapeSettings().Create();
+
+    // Filter float-degenerate and 21-bit quantized-degenerate triangles directly
+    // instead of running MeshShapeSettings::Sanitize()'s full UnorderedSet pass.
+    constexpr std::uint32_t kQuantMask = (1u << 21u) - 1u;
+    const JPH::Vec3 compress_scale =
+        JPH::Vec3::sReplicate(static_cast<float>(kQuantMask)) /
+        JPH::Vec3::sMax(bounds.GetSize(), JPH::Vec3::sReplicate(1.0e-20f));
+    const auto quantize = [&](std::uint32_t idx) {
+        return ((JPH::Vec3(settings.mTriangleVertices[idx]) - bounds.mMin) * compress_scale +
+                JPH::Vec3::sReplicate(0.5f))
+            .ToInt();
+    };
+    bool removed_any = false;
+    for (int t = static_cast<int>(settings.mIndexedTriangles.size()) - 1; t >= 0; --t) {
+        const JPH::IndexedTriangle& tri = settings.mIndexedTriangles[static_cast<std::size_t>(t)];
+        const JPH::UVec4 q0 = quantize(tri.mIdx[0]);
+        const JPH::UVec4 q1 = quantize(tri.mIdx[1]);
+        const JPH::UVec4 q2 = quantize(tri.mIdx[2]);
+        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2) {
+            settings.mIndexedTriangles[static_cast<std::size_t>(t)] =
+                settings.mIndexedTriangles.back();
+            settings.mIndexedTriangles.pop_back();
+            removed_any = true;
+        }
+    }
+    if (settings.mIndexedTriangles.empty())
+        return JPH::EmptyShapeSettings().Create();
+
+    auto result = settings.Create();
+    if (removed_any && (result.HasError() || !result.Get())) {
+        JPH::MeshShapeSettings fallback(std::move(settings.mTriangleVertices),
+                                        std::move(settings.mIndexedTriangles));
+        fallback.mBuildQuality = JPH::MeshShapeSettings::EBuildQuality::FavorBuildSpeed;
+        if (fallback.mIndexedTriangles.empty())
+            return JPH::EmptyShapeSettings().Create();
+        result = fallback.Create();
+    }
+    return result;
+}
+
+bool SameLayers(const body::TerrainLayerPtr& a, const body::TerrainLayerPtr& b) {
+    return a == b || (a && b && a->digest == b->digest && a->replaced == b->replaced &&
+                      a->facets == b->facets);
+}
+} // namespace
+
 // --- PhysicsSystem implementation -------------------------------------------
 // Only simulation owners enter this fixed-capacity cache. Render admission never
 // consumes its body ids, so asynchronous render order cannot reorder solver inputs.
 struct PhysicsSystem::SimulationCollisions {
-    static constexpr std::size_t kSamples = (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1);
-    struct Column {
-        ChunkID id = 0;
-        std::array<float, kSamples> heights{};
+    struct Column : body::ViewColumn {
         JPH::RefConst<JPH::Shape> shape;
     };
     JPH::RefConst<JPH::Shape> placeholder;
@@ -1197,6 +1427,10 @@ struct PhysicsSystem::SimulationCollisions {
     bool ready = false;
     std::uint64_t tick = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t edit_revision = 0;
+    // This tick's creature candidates, bounded by the owner budget. A body view
+    // reserved later in the same tick rebuilds the horizon and must keep them.
+    std::vector<Vec3> creatures;
+    std::uint64_t creature_tick = std::numeric_limits<std::uint64_t>::max();
 };
 
 bool PhysicsSystem::simulation_collisions_enabled() const {
@@ -1224,6 +1458,7 @@ void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
 }
 
 void PhysicsSystem::clear_simulation_collisions() {
+    invalidate_collision_view();
     if (!m_simulation_collisions) {
         return;
     }
@@ -1293,6 +1528,8 @@ std::uint64_t PhysicsSystem::simulation_collision_hash() const {
             for (const float height : state.published[i].heights) {
                 fold(std::bit_cast<std::uint32_t>(height));
             }
+            if (state.published[i].layers)
+                fold(state.published[i].layers->digest);
         }
     } else {
         fold(0);
@@ -1329,9 +1566,374 @@ bool PhysicsSystem::can_admit_simulation_owner(const glm::vec3& position,
     return true;
 }
 
+// --- Body collision view ----------------------------------------------
+static_assert(body::kViewOwnerBudget == PhysicsSystem::kSimulationOwnerBudget);
+static_assert(body::kViewColumnBudget == PhysicsSystem::kSimulationColliderBudget);
+static_assert(body::kColumnCells == CHUNK_SIZE_X && body::kColumnCells == CHUNK_SIZE_Z);
+static_assert(body::kColumnSamples == (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1));
+
+// Heap-held: the prepared view is about 150 KB. The solid registry holds engine
+// values only. Nothing here owns or registers a Jolt body, so enabling the view
+// leaves the allocator history, the saves and the rules revision untouched.
+struct PhysicsSystem::BodyViewState {
+    body::PreparedCollisionView view;
+    std::array<body::SolidDescriptor, body::kViewSolidBudget> registry{};
+    std::size_t registry_count = 0;
+    std::uint64_t next_generation = 1;
+    body::ViewTotals totals{};
+};
+
+namespace {
+body::CollisionLease LeaseOf(const body::PreparedCollisionView& view) {
+    return {view.generation, view.tick, view.edit_revision, view.owner_set_id};
+}
+
+bool FiniteVec(const glm::vec3& value) {
+    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+} // namespace
+
+void PhysicsSystem::invalidate_collision_view() {
+    if (m_body_view) {
+        m_body_view->view.valid = false;
+        m_body_view->view.frozen = false;
+    }
+}
+
+body::PrepareOutcome
+PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners,
+                                      std::span<const body::OwnerGroupSpan> groups,
+                                      std::uint64_t tick) try {
+    if (!m_body_view) {
+        m_body_view = std::make_unique<BodyViewState>();
+    }
+    auto& state = *m_body_view;
+    auto& view = state.view;
+    // A global refusal publishes nothing and invalidates the old lease. It spends
+    // no tick, no random draw and no hash: only the refusal counter moves.
+    const auto refuse = [&](body::Refusal reason) {
+        view.valid = false;
+        view.frozen = false;
+        ++state.totals.refusals;
+        return body::PrepareOutcome{reason, {}};
+    };
+    if (!m_body_interface) {
+        return refuse(body::Refusal::NoCollisionContract);
+    }
+    if (!m_world_system) {
+        return refuse(body::Refusal::MissingProvider);
+    }
+    if (owners.size() > body::kViewOwnerBudget) {
+        return refuse(body::Refusal::OwnerBudget);
+    }
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        if (!SimulationHorizon::valid(owners[i].anchor)) {
+            return refuse(body::Refusal::InvalidOwner);
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (owners[j].token == owners[i].token) {
+                return refuse(body::Refusal::DuplicateOwner);
+            }
+        }
+    }
+    std::array<std::uint8_t, body::kViewOwnerBudget> group_len{};
+    if (!body::LayoutGroups(owners.size(), groups, group_len)) {
+        return refuse(body::Refusal::BadGroups);
+    }
+    const auto owner_set_id = body::OwnerSetId(owners, groups);
+    const auto edit_revision = m_world_system->collision_edit_revision();
+    if (view.valid && view.tick == tick && view.edit_revision == edit_revision) {
+        if (view.owner_set_id == owner_set_id) {
+            ++state.totals.reuses;
+            return {body::Refusal::None, LeaseOf(view)};
+        }
+        // The view of a prepared tick is frozen: a different owner set cannot
+        // silently replace it.
+        return refuse(body::Refusal::OwnerSetChanged);
+    }
+    view.valid = false;
+    view.frozen = false;
+
+    // Whole groups, in request order, against the shared 128-column horizon. A
+    // group that does not fit waits intact; later groups may still fit.
+    SimulationHorizon horizon;
+    std::array<bool, body::kViewOwnerBudget> admitted{};
+    for (std::size_t first = 0; first < owners.size();) {
+        const std::size_t length = std::max<std::size_t>(group_len[first], 1);
+        const SimulationHorizon snapshot = horizon;
+        bool fits = true;
+        for (std::size_t i = first; i < first + length && fits; ++i) {
+            fits = horizon.add(owners[i].anchor);
+        }
+        if (!fits) {
+            horizon = snapshot;
+        }
+        for (std::size_t i = first; i < first + length; ++i) {
+            admitted[i] = fits;
+        }
+        first += length;
+    }
+
+    // Sample straight into the view: any failure below invalidates it anyway.
+    view.column_count = 0;
+    std::uint32_t samples = 0;
+    for (std::size_t i = 0; i < horizon.count; ++i) {
+        auto& column = view.columns[i];
+        column.id = horizon.columns[i];
+        const auto coords = Chunk::decode_id(column.id);
+        column.x = coords.x;
+        column.z = coords.z;
+        ++samples;
+        if (!m_world_system->sample_simulation_collision(
+                coords.x, coords.z, column.heights, {}, &column.layers)) {
+            ++state.totals.refusals;
+            return {body::Refusal::SamplingFailed, {}};
+        }
+    }
+    view.column_count = horizon.count;
+
+    if (simulation_collisions_enabled()) {
+        // Regional hosts also publish the horizon as private terrain bodies. Force
+        // a rebuild: the legacy same-tick shortcut knows nothing about owner sets.
+        if (m_simulation_collisions) {
+            m_simulation_collisions->ready = false;
+        }
+        std::array<Vec3, body::kViewOwnerBudget> anchors{};
+        std::size_t anchor_count = 0;
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            if (admitted[i]) {
+                anchors[anchor_count++] = owners[i].anchor;
+            }
+        }
+        std::span<const Vec3> creatures;
+        if (m_simulation_collisions && m_simulation_collisions->creature_tick == tick) {
+            creatures = m_simulation_collisions->creatures;
+        }
+        if (!prepare_simulation_collisions_impl(
+                std::span<const Vec3>(anchors.data(), anchor_count), tick, false, creatures)) {
+            view.column_count = 0;
+            ++state.totals.refusals;
+            return {body::Refusal::BodyPoolRefused, {}};
+        }
+    }
+
+    view.owner_count = owners.size();
+    std::uint32_t covered = 0;
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        auto& coverage = view.owners[i];
+        coverage.token = owners[i].token;
+        coverage.anchor = owners[i].anchor;
+        coverage.state = admitted[i] ? body::OwnerState::Covered : body::OwnerState::Waiting;
+        coverage.blocked_edges = 0;
+        std::size_t leader = i;
+        while (leader > 0 && group_len[leader] == 0) {
+            --leader;
+        }
+        coverage.group_first = static_cast<std::uint32_t>(leader);
+        coverage.group_count =
+            static_cast<std::uint32_t>(std::max<std::size_t>(group_len[leader], 1));
+        if (admitted[i]) {
+            ++covered;
+            continue;
+        }
+        const auto cx =
+            static_cast<i32>(std::floor(static_cast<double>(owners[i].anchor.x) / CHUNK_SIZE_X));
+        const auto cz =
+            static_cast<i32>(std::floor(static_cast<double>(owners[i].anchor.z) / CHUNK_SIZE_Z));
+        const auto end = horizon.columns.begin() + static_cast<std::ptrdiff_t>(horizon.count);
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (std::binary_search(horizon.columns.begin(),
+                                       end,
+                                       Chunk::calculate_id(IVec3(cx + dx, 0, cz + dz)))) {
+                    continue;
+                }
+                if (dx < 0) {
+                    coverage.blocked_edges |= body::kEdgeMinX;
+                }
+                if (dx > 0) {
+                    coverage.blocked_edges |= body::kEdgeMaxX;
+                }
+                if (dz < 0) {
+                    coverage.blocked_edges |= body::kEdgeMinZ;
+                }
+                if (dz > 0) {
+                    coverage.blocked_edges |= body::kEdgeMaxZ;
+                }
+            }
+        }
+        if (coverage.blocked_edges == 0) {
+            // Its own ring is present: a group member holds it back, so no
+            // single side can be named and every side stays blocked.
+            coverage.blocked_edges =
+                body::kEdgeMinX | body::kEdgeMaxX | body::kEdgeMinZ | body::kEdgeMaxZ;
+        }
+    }
+    view.counters = {static_cast<std::uint32_t>(owners.size()),
+                     covered,
+                     static_cast<std::uint32_t>(owners.size()) - covered,
+                     static_cast<std::uint32_t>(horizon.count),
+                     samples};
+    view.generation = state.next_generation++;
+    view.tick = tick;
+    view.edit_revision = edit_revision;
+    view.owner_set_id = owner_set_id;
+    view.content_hash = body::HashColumns(
+        std::span<const body::ViewColumn>(view.columns.data(), view.column_count));
+    view.solid_count = 0;
+    view.solid_tick = 0;
+    view.frozen = false;
+    view.valid = true;
+    ++state.totals.prepares;
+    state.totals.peak_columns =
+        std::max(state.totals.peak_columns, static_cast<std::uint32_t>(horizon.count));
+    state.totals.peak_owners =
+        std::max(state.totals.peak_owners, static_cast<std::uint32_t>(owners.size()));
+    return {body::Refusal::None, LeaseOf(view)};
+} catch (const std::exception&) {
+    // Allocation or provider exceptions are a refusal, never a half-built view.
+    if (m_body_view) {
+        m_body_view->view.valid = false;
+        m_body_view->view.frozen = false;
+        ++m_body_view->totals.refusals;
+    }
+    return {body::Refusal::SamplingFailed, {}};
+}
+
+bool PhysicsSystem::collision_lease_valid(const body::CollisionLease& lease) const {
+    return m_body_view && m_world_system && m_body_view->view.valid && lease.named() &&
+           lease == LeaseOf(m_body_view->view) &&
+           m_world_system->collision_edit_revision() == m_body_view->view.edit_revision;
+}
+
+const body::PreparedCollisionView*
+PhysicsSystem::collision_view(const body::CollisionLease& lease) const {
+    return collision_lease_valid(lease) ? &m_body_view->view : nullptr;
+}
+
+body::Refusal PhysicsSystem::freeze_collision_view(const body::CollisionLease& lease) {
+    if (!collision_lease_valid(lease)) {
+        return body::Refusal::Stale;
+    }
+    auto& state = *m_body_view;
+    auto& view = state.view;
+    if (view.frozen) {
+        return body::Refusal::None; // once per generation: later motion waits
+    }
+    view.solid_count = state.registry_count;
+    for (std::size_t i = 0; i < state.registry_count; ++i) {
+        view.solids[i] = state.registry[i];
+    }
+    view.solid_tick = view.tick;
+    view.frozen = true;
+    return body::Refusal::None;
+}
+
+body::SweepFault gather_sweep_candidates(const PhysicsSystem& physics,
+                                         const body::CollisionLease& lease,
+                                         const body::GatherBox& box,
+                                         body::CandidateSet& out,
+                                         body::WorkBudget& budget) {
+    out.fault = body::SweepFault::None;
+    out.count = 0;
+    const auto* view = physics.collision_view(lease);
+    if (!view || !view->frozen) {
+        out.fault = body::SweepFault::UnknownGeometry;
+        return out.fault;
+    }
+    return body::GatherCandidates(*view, box, out, budget);
+}
+
+bool PhysicsSystem::register_collision_solid(const body::SolidDescriptor& solid) {
+    if (!FiniteVec(solid.center) || !FiniteVec(solid.half_extents) || !FiniteVec(solid.velocity) ||
+        !std::isfinite(solid.yaw) || !std::isfinite(solid.yaw_rate) ||
+        solid.half_extents.x <= 0.0f || solid.half_extents.y <= 0.0f ||
+        solid.half_extents.z <= 0.0f) {
+        return false;
+    }
+    if (!m_body_view) {
+        m_body_view = std::make_unique<BodyViewState>();
+    }
+    auto& state = *m_body_view;
+    const auto begin = state.registry.begin();
+    const auto end = begin + static_cast<std::ptrdiff_t>(state.registry_count);
+    const auto found = std::lower_bound(
+        begin, end, solid.key, [](const body::SolidDescriptor& left, const body::SolidKey& key) {
+            return left.key < key;
+        });
+    if (found != end && found->key == solid.key) {
+        *found = solid; // the same key replaces, so duplicates collapse
+        return true;
+    }
+    if (state.registry_count >= body::kViewSolidBudget) {
+        return false;
+    }
+    std::move_backward(found, end, end + 1);
+    *found = solid;
+    ++state.registry_count;
+    return true;
+}
+
+bool PhysicsSystem::move_collision_solid(const body::SolidKey& key,
+                                         const glm::vec3& center,
+                                         float yaw,
+                                         const glm::vec3& velocity,
+                                         float yaw_rate) {
+    if (!m_body_view || !FiniteVec(center) || !FiniteVec(velocity) || !std::isfinite(yaw) ||
+        !std::isfinite(yaw_rate)) {
+        return false;
+    }
+    auto& state = *m_body_view;
+    for (std::size_t i = 0; i < state.registry_count; ++i) {
+        if (state.registry[i].key == key) {
+            state.registry[i].center = center;
+            state.registry[i].yaw = yaw;
+            state.registry[i].velocity = velocity;
+            state.registry[i].yaw_rate = yaw_rate;
+            return true;
+        }
+    }
+    return false;
+}
+
+void PhysicsSystem::remove_collision_solid(const body::SolidKey& key) {
+    if (!m_body_view) {
+        return;
+    }
+    auto& state = *m_body_view;
+    for (std::size_t i = 0; i < state.registry_count; ++i) {
+        if (state.registry[i].key == key) {
+            std::move(state.registry.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                      state.registry.begin() + static_cast<std::ptrdiff_t>(state.registry_count),
+                      state.registry.begin() + static_cast<std::ptrdiff_t>(i));
+            --state.registry_count;
+            return;
+        }
+    }
+}
+
+std::size_t PhysicsSystem::collision_solid_count() const {
+    return m_body_view ? m_body_view->registry_count : 0;
+}
+
+const body::ViewTotals& PhysicsSystem::collision_view_totals() const {
+    static const body::ViewTotals kEmpty{};
+    return m_body_view ? m_body_view->totals : kEmpty;
+}
+
 bool PhysicsSystem::prepare_simulation_collisions(std::span<const Vec3> anchors,
-                                                  std::uint64_t tick) {
-    return prepare_simulation_collisions_impl(anchors, tick, false);
+                                                  std::uint64_t tick,
+                                                  std::span<const Vec3> creatures) {
+    if (!prepare_simulation_collisions_impl(anchors, tick, false, creatures)) {
+        return false;
+    }
+    if (m_simulation_collisions) {
+        auto& state = *m_simulation_collisions;
+        const auto kept = creatures.first(std::min(creatures.size(), kSimulationOwnerBudget));
+        state.creatures.assign(kept.begin(), kept.end());
+        state.creature_tick = tick;
+    }
+    return true;
 }
 
 bool PhysicsSystem::refresh_simulation_collisions(const Vec3& edit_anchor) {
@@ -1342,7 +1944,8 @@ bool PhysicsSystem::refresh_simulation_collisions(const Vec3& edit_anchor) {
 
 bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anchors,
                                                        std::uint64_t tick,
-                                                       bool retain_horizon) try {
+                                                       bool retain_horizon,
+                                                       std::span<const Vec3> creatures) try {
     if (!simulation_collisions_enabled()) {
         return true; // Preserve the legacy path, including body allocation order and hashes.
     }
@@ -1379,8 +1982,8 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
     }
     // Validate every participating position, but do not stall an existing world
     // when movement or authority activation puts its population over budget.
-    // Complete rings are admitted in stable owner order; sampling stays <=128
-    // columns x 289 heights, with no resident-world traversal or growing scratch.
+    // Complete rings are admitted in stable owner order. Each of at most 128
+    // columns has a fixed height grid and a bounded band of SDF slabs.
     const auto include_existing = [&horizon, &state](const Vec3& position) {
         ++state.owner_visit_count;
         if (!SimulationHorizon::valid(position)) {
@@ -1402,36 +2005,45 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
             return false;
         }
     }
+    // The same fixed terrain budget covers creature candidates, after host
+    // owners. A skipped ring holds its controller still until it is covered.
+    for (const auto& position : creatures) {
+        if (state.owner_visit_count >= kSimulationOwnerBudget)
+            break;
+        ++state.owner_visit_count;
+        (void)horizon.add(position);
+    }
     const auto count = horizon.count;
     // Everything that can refuse happens before publication. Staged shapes have fixed
     // slots and replace old references; steady ticks allocate nothing. Changed geometry
     // holds at most two sets of 128 shapes, independent of world size or tick count.
+    // Both lists are sorted by column id. Extending an edit's horizon can
+    // move a retained column to a different body slot without changing its mesh.
+    std::size_t previous = 0;
     for (std::size_t i = 0; i < count; ++i) {
         auto& staged = state.staged[i];
         staged.id = horizon.columns[i];
         const auto coords = Chunk::decode_id(staged.id);
         ++state.sampled_count;
-        if (!m_world_system->sample_simulation_collision(coords.x, coords.z, staged.heights)) {
+        if (!m_world_system->sample_simulation_collision(
+                coords.x, coords.z, staged.heights, {}, &staged.layers)) {
             return false;
         }
-        const auto& published = state.published[i];
-        if (i < state.published_count && staged.id == published.id &&
+        while (previous < state.published_count && state.published[previous].id < staged.id)
+            ++previous;
+        if (previous < state.published_count && staged.id == state.published[previous].id &&
+            SameLayers(staged.layers, state.published[previous].layers) &&
             std::equal(staged.heights.begin(),
                        staged.heights.end(),
-                       published.heights.begin(),
+                       state.published[previous].heights.begin(),
                        [](float left, float right) {
                            return std::bit_cast<std::uint32_t>(left) ==
                                   std::bit_cast<std::uint32_t>(right);
                        })) {
-            staged.shape = published.shape;
+            staged.shape = state.published[previous].shape;
             continue;
         }
-        JPH::HeightFieldShapeSettings settings(staged.heights.data(),
-                                               JPH::Vec3::sZero(),
-                                               JPH::Vec3::sReplicate(1.0f),
-                                               CHUNK_SIZE_X + 1);
-        settings.mBlockSize = 2;
-        const auto result = settings.Create();
+        const auto result = TerrainShape(staged);
         if (result.HasError() || !result.Get()) {
             return false;
         }
@@ -1485,9 +2097,11 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
         m_body_interface->SetShape(
             state.bodies[i], state.placeholder.GetPtr(), false, JPH::EActivation::DontActivate);
         state.published[i].shape = nullptr;
+        state.published[i].layers.reset();
     }
     for (auto& staged : state.staged) {
         staged.shape = nullptr;
+        staged.layers.reset();
     }
     state.published_count = count;
     state.horizon = horizon;
@@ -1543,6 +2157,7 @@ bool PhysicsSystem::capture_simulation_terrain(SimulationTerrainState& output) c
 }
 
 bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& input) {
+    invalidate_collision_view();
     if (!m_body_interface || m_simulation_collisions ||
         input.bodies.size() > kSimulationColliderBudget ||
         input.columns.size() > input.bodies.size()) {
@@ -1565,16 +2180,19 @@ bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& inp
             })) {
             return false;
         }
-        JPH::HeightFieldShapeSettings settings(column.heights.data(),
-                                               JPH::Vec3::sZero(),
-                                               JPH::Vec3::sReplicate(1.0f),
-                                               CHUNK_SIZE_X + 1);
-        settings.mBlockSize = 2;
-        const auto shape = settings.Create();
-        if (shape.HasError() || !shape.Get()) {
-            return false;
+        auto& restored = state->published[i];
+        restored.id = column.id;
+        restored.heights = column.heights;
+        if (m_world_system) {
+            auto samples = column.heights;
+            if (!m_world_system->sample_simulation_collision(
+                    coords.x, coords.z, samples, {}, &restored.layers))
+                return false;
         }
-        state->published[i] = {.id = column.id, .heights = column.heights, .shape = shape.Get()};
+        const auto shape = TerrainShape(restored);
+        if (shape.HasError() || !shape.Get())
+            return false;
+        restored.shape = shape.Get();
     }
     for (std::size_t i = 0; i < input.bodies.size(); ++i) {
         const JPH::BodyID id(input.bodies[i]);
@@ -1618,6 +2236,11 @@ PhysicsSystem::~PhysicsSystem() {
 }
 
 void PhysicsSystem::startup() {
+    const auto hardware_threads = std::thread::hardware_concurrency();
+    startup_with_workers(hardware_threads > 1 ? hardware_threads - 1 : 1);
+}
+
+void PhysicsSystem::startup_with_workers(unsigned workers) {
     if (m_started) {
         LUMINUMBRA_CORE_WARN("PhysicsSystem startup requested while already running.");
         return;
@@ -1638,10 +2261,8 @@ void PhysicsSystem::startup() {
                           broad_phase_layer_interface,
                           object_vs_broadphase_layer_filter,
                           object_vs_object_layer_filter);
-    const uint hardware_threads = std::thread::hardware_concurrency();
-    const uint num_worker_threads = hardware_threads > 1 ? hardware_threads - 1 : 1;
-    pending.jobs = std::make_unique<JobSystemThreadPool>(
-        cMaxPhysicsJobs, cMaxPhysicsBarriers, num_worker_threads);
+    pending.jobs =
+        std::make_unique<JobSystemThreadPool>(cMaxPhysicsJobs, cMaxPhysicsBarriers, workers);
     auto* const body_interface = &pending.physics->GetBodyInterface();
     LUMINUMBRA_CORE_INFO("Jolt Physics System Initialized.");
 
@@ -1676,6 +2297,7 @@ void PhysicsSystem::shutdown() {
     }
     m_chunk_bodies.clear();
     m_player_character.reset();
+    m_creatureAvatars.clear();
     clear_avatar_characters(); // Release server avatars before the Jolt system.
     // Properly release the reference-counted shapes
     m_player_stand_shape = nullptr;
@@ -1687,6 +2309,12 @@ void PhysicsSystem::shutdown() {
     m_temp_allocator.reset();
     m_runtime_lease.reset();
     m_started = false;
+}
+
+bool PhysicsSystem::step_solver(float delta_time) {
+    ++m_solver_steps;
+    return m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get()) ==
+           JPH::EPhysicsUpdateError::None;
 }
 
 void PhysicsSystem::update(float delta_time) {
@@ -1727,7 +2355,7 @@ void PhysicsSystem::update(float delta_time) {
             }
         }
     }
-    m_jolt_system->Update(delta_time, 1, m_temp_allocator.get(), m_jolt_job_system.get());
+    static_cast<void>(step_solver(delta_time));
 
     // Process batched physics queries each frame
     m_batched_queries.ProcessBatch(this);
@@ -1775,6 +2403,44 @@ bool PhysicsSystem::refresh_chunk_collision(Chunk& chunk) {
     return add_chunk_collision_impl(chunk, JPH::BodyID(), {}, true);
 }
 
+JPH::ShapeSettings::ShapeResult PhysicsSystem::build_terrain_shape(const body::ViewColumn& column) {
+    return TerrainShape(column);
+}
+
+bool PhysicsSystem::publish_chunk_collision(Chunk& chunk,
+                                            const JPH::RefConst<JPH::Shape>& shape,
+                                            bool replace_existing) {
+    if (simulation_collisions_enabled()) {
+        return true;
+    }
+    if (!m_body_interface)
+        return true;
+    if (!replace_existing && m_chunk_bodies.find(chunk.get_id()) != m_chunk_bodies.end())
+        return true;
+    if (!shape)
+        return false;
+
+    if (replace_existing)
+        remove_chunk_collision(chunk.get_id());
+
+    const glm::ivec3 cc = chunk.get_coords();
+    JPH::BodyCreationSettings body_settings(shape,
+                                            JPH::RVec3::sZero(),
+                                            JPH::Quat::sIdentity(),
+                                            JPH::EMotionType::Static,
+                                            Layers::NON_MOVING);
+    JPH::Body* body = m_body_interface->CreateBody(body_settings);
+    if (body == nullptr) {
+        LUMINUMBRA_CORE_WARN(
+            "Body pool refused chunk collision for chunk ({},{},{})", cc.x, cc.y, cc.z);
+        return false;
+    }
+    record_body_allocation(body->GetID());
+    m_body_interface->AddBody(body->GetID(), JPH::EActivation::DontActivate);
+    m_chunk_bodies[chunk.get_id()] = ChunkCollisionData{body->GetID()};
+    return true;
+}
+
 bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
                                              JPH::BodyID restored_id,
                                              std::span<const float> restored_heights,
@@ -1797,24 +2463,9 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
         return !replace_existing;
     }
 
-    // 1. Copy the cached heightmap data into a Jolt-compatible array.
-    // The resolution of our heightmap includes the +1 padding for seamless chunk borders.
-    const int resolution = CHUNK_SIZE_X + 1;
-    JPH::Array<float> height_samples;
-    height_samples.resize(resolution * resolution);
-
-    float min_h = 99999.0f;
-    float max_h = -99999.0f;
-
-    for (int i = 0; i < resolution * resolution; ++i) {
-        float h = chunk.heightmap_data[static_cast<std::size_t>(i)];
-        height_samples[static_cast<std::size_t>(i)] = h;
-        if (h < min_h)
-            min_h = h;
-        if (h > max_h)
-            max_h = h;
-    }
-
+    body::ViewColumn column;
+    std::copy(chunk.heightmap_data.begin(), chunk.heightmap_data.end(), column.heights.begin());
+    constexpr int resolution = CHUNK_SIZE_X + 1;
     glm::ivec3 cc = chunk.get_coords();
     const float chunk_min_y = static_cast<float>(cc.y) * static_cast<float>(CHUNK_SIZE_Y);
     const float chunk_max_y = static_cast<float>(cc.y + 1) * static_cast<float>(CHUNK_SIZE_Y);
@@ -1828,7 +2479,16 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
 
     // Keep generated heightmaps and persistence bytes unchanged. Both live paths
     // use the same authoritative SDF projection, including other vertical slabs.
-    std::span<float> collision_heights(height_samples.data(), height_samples.size());
+    column.x = cc.x;
+    column.z = cc.z;
+    std::span<float> collision_heights(column.heights);
+    // A standalone heightmap may describe a custom surface unrelated to
+    // the generator. Only derive its layers from an available lattice.
+    const bool standalone =
+        !m_world_system || m_world_system->find_streamed_chunk(cc).get() != &chunk;
+    auto* layers = standalone && (chunk.sdf_data.empty() || chunk.has_terrain_authority())
+                       ? nullptr
+                       : &column.layers;
     if (!restored_heights.empty()) {
         if (restored_heights.size() != collision_heights.size() ||
             !std::all_of(restored_heights.begin(), restored_heights.end(), [](float height) {
@@ -1837,40 +2497,30 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
                        height < (static_cast<float>(Chunk::kPackedMaxY) + 1) * CHUNK_SIZE_Y;
             }))
             return false;
+        if (m_world_system && !m_world_system->sample_simulation_collision(
+                                  cc.x, cc.z, collision_heights, restored_heights, layers))
+            return false;
         std::copy(restored_heights.begin(), restored_heights.end(), collision_heights.begin());
     } else if (m_world_system) {
         if (!m_world_system->sample_simulation_collision(
-                cc.x, cc.z, collision_heights, chunk.heightmap_data))
+                cc.x, cc.z, collision_heights, chunk.heightmap_data, layers))
             return false;
     }
-    // Also cover callers that have not adopted this chunk into the world yet.
-    if (restored_heights.empty() && !World::OverlayTerrainCollision(chunk, collision_heights)) {
+    // A standalone chunk can precede streaming adoption. Use its actual
+    // edited lattice, without publishing it into the world's resident cache.
+    if (standalone && chunk.has_terrain_authority() && !chunk.sdf_data.empty()) {
+        const Chunk* source = &chunk;
+        if ((restored_heights.empty() &&
+             !World::OverlayTerrainCollision(chunk, collision_heights)) ||
+            !World::BuildTerrainLayers(std::span(&source, 1), collision_heights, column.layers))
+            return false;
+    }
+
+    const auto result = TerrainShape(column);
+    if (result.HasError() || !result.Get()) {
+        LUMINUMBRA_CORE_ERROR(
+            "Terrain shape creation failed for chunk ({},{},{})", cc.x, cc.y, cc.z);
         return false;
-    }
-
-    // 2. Create the HeightFieldShape.
-    // The height samples are in absolute world coordinates. We provide Jolt with the
-    // world-space position of the heightmap's origin (the corner of the chunk).
-    glm::vec3 chunk_base_pos(cc.x * CHUNK_SIZE_X, 0.0f, cc.z * CHUNK_SIZE_Z);
-    JPH::HeightFieldShapeSettings shape_settings(
-        height_samples.data(),
-        JPH::Vec3(chunk_base_pos.x, 0.0f, chunk_base_pos.z),
-        JPH::Vec3(1.0f, 1.0f, 1.0f),
-        resolution);
-    shape_settings.mBlockSize = 2; // Recommended default for good performance
-
-    JPH::ShapeSettings::ShapeResult result = shape_settings.Create();
-    if (result.HasError()) {
-        LUMINUMBRA_CORE_ERROR(
-            "HeightFieldShape error for chunk ({},{},{}): {}", cc.x, cc.y, cc.z, result.GetError());
-        return !replace_existing;
-    }
-
-    // Additional safety check
-    if (!result.Get()) {
-        LUMINUMBRA_CORE_ERROR(
-            "HeightFieldShape creation returned null for chunk ({},{},{})", cc.x, cc.y, cc.z);
-        return !replace_existing;
     }
 
     // Retain the published body through every sample/shape refusal. Removal frees
@@ -1982,61 +2632,15 @@ void PhysicsSystem::update_player(const glm::vec3& wish_velocity,
     }
     ++m_work_items.characters;
 
-    // Get the character's current state
-    JPH::Vec3 current_velocity = m_player_character->GetLinearVelocity();
-    bool is_grounded =
-        m_player_character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
-    // Start with the desired horizontal velocity from player input.
-    // The vertical component will be calculated next.
-    JPH::Vec3 desired_velocity(wish_velocity.x, current_velocity.GetY(), wish_velocity.z);
-
-    if (is_grounded) {
-        // The character is on the ground.
-        if (wants_to_jump) {
-            // Apply jump impulse to the vertical velocity.
-            desired_velocity.SetY(jump_force);
-        } else {
-            // When on the ground and not jumping, reset vertical velocity.
-            // A small negative value helps the character "stick" to slopes.
-            desired_velocity.SetY(-1.0f);
-        }
-    } else {
-        // The character is in the air. Manually apply gravity.
-        // Jolt's Update function does NOT do this for us.
-        JPH::Vec3 gravity = m_jolt_system->GetGravity();
-        desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
-    }
-
-    // Set the calculated velocity on the character controller.
-    m_player_character->SetLinearVelocity(desired_velocity);
-
-    // Update the character controller, which will handle movement and collision.
-    // The gravity parameter here is used for ground detection, not for applying acceleration.
-    //
-    // TRAVERSAL-LITE step-up / mantle: use Jolt's ExtendedUpdate
-    // instead of the plain Update. ExtendedUpdate runs WalkStairs internally, which
-    // robustly lifts the capsule over short ledges (up to mWalkStairsStepUp high)
-    // when forward motion is blocked by a low obstacle that has clear space above --
-    // exactly the "step up a ledge without jumping" behaviour we want. This is NOT a
-    // climb FSM and NOT wall-scaling: mMaxSlopeAngle still blocks steep faces taller
-    // than the step, and the lift only triggers when there's horizontal wish motion.
-    //
-    // All settings are FIXED constants (no wall-clock / no random) so the path stays
-    // deterministic. NOTE: this is the CLIENT-ONLY local player controller; the
-    // server-authoritative avatars (update_avatars, which fold into the entities
-    // sub-hash) are deliberately left on plain Update -> no world_hash change.
-    JPH::CharacterVirtual::ExtendedUpdateSettings step_settings;
-    // Lift over ledges up to ~0.7 m (knee/waist height) -- mounts short steps and
-    // small ledges without a jump. Jolt default is 0.4 m; we raise it for traversal.
-    step_settings.mWalkStairsStepUp = JPH::Vec3(0.0f, 0.7f, 0.0f);
-    // Match the step-down sweep so the character settles back onto the surface after
-    // cresting a step (otherwise it can briefly float off the top of the ledge).
-    step_settings.mWalkStairsStepDownExtra = JPH::Vec3(0.0f, -0.7f, 0.0f);
-    // Keep the default stick-to-floor sweep so it tracks down the far side of a step.
-    // (mStickToFloorStepDown left at its default of {0,-0.5,0}.)
+    const auto gravity = m_jolt_system->GetGravity();
+    const float vertical = WalkingVerticalSpeed(*m_player_character,
+                                                is_player_grounded(),
+                                                gravity.GetY() * dt,
+                                                wants_to_jump ? jump_force : 0.0f);
+    m_player_character->SetLinearVelocity(JPH::Vec3(wish_velocity.x, vertical, wish_velocity.z));
     m_player_character->ExtendedUpdate(dt,
-                                       m_jolt_system->GetGravity(),
-                                       step_settings,
+                                       gravity,
+                                       TerrainStepSettings(),
                                        BroadPhaseLayerFilterAll(),
                                        ObjectLayerFilterAll(),
                                        JPH::BodyFilter(),
@@ -2189,6 +2793,10 @@ void PhysicsSystem::clear_avatar_characters() {
 }
 
 void PhysicsSystem::remove_avatar_character(std::size_t index) {
+    if (index >= kInvalidAvatar / 2) {
+        m_creatureAvatars.erase(index);
+        return;
+    }
     if (index >= m_avatars.size() || !m_avatars[index].character) {
         return;
     }
@@ -2330,8 +2938,6 @@ void PhysicsSystem::update_avatars(float dt) {
         return;
     // Step the live list in creation order, including reused slots at the tail,
     // so collide-and-slide remains deterministic for the same lifecycle history.
-    // Gravity and ground-stick mirror update_player's vertical handling.
-    const JPH::Vec3 gravity = m_jolt_system->GetGravity();
     for (auto i = m_avatar_head; i != kNoAvatar; i = m_avatars[i].next) {
         auto& character = m_avatars[i].character;
         if (!character || m_avatars[i].frozen ||
@@ -2339,43 +2945,93 @@ void PhysicsSystem::update_avatars(float dt) {
              !m_simulation_collisions->horizon.covers(get_avatar_position(i)))) {
             continue;
         }
-        ++m_work_items.characters;
-        const glm::vec2 wish = m_avatars[i].wish;
-        const JPH::Vec3 current_velocity = character->GetLinearVelocity();
-        const bool grounded =
-            character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
-        JPH::Vec3 desired_velocity(wish.x, current_velocity.GetY(), wish.y);
-        if (grounded) {
-            desired_velocity.SetY(-1.0f); // stick to slopes / ground
-        } else {
-            desired_velocity.SetY(current_velocity.GetY() + gravity.GetY() * dt);
-        }
-        character->SetLinearVelocity(desired_velocity);
-        character->Update(dt,
-                          gravity,
-                          BroadPhaseLayerFilterAll(),
-                          ObjectLayerFilterAll(),
-                          JPH::BodyFilter(),
-                          JPH::ShapeFilter(),
-                          *m_temp_allocator);
+        step_character(*character, m_avatars[i].wish, is_avatar_grounded(i), dt);
     }
 }
 
+void PhysicsSystem::step_character(JPH::CharacterVirtual& character,
+                                   glm::vec2 wish,
+                                   bool grounded,
+                                   float dt) {
+    const auto gravity = m_jolt_system->GetGravity();
+    ++m_work_items.characters;
+
+    const float vertical = WalkingVerticalSpeed(character, grounded, gravity.GetY() * dt);
+    character.SetLinearVelocity(JPH::Vec3(wish.x, vertical, wish.y));
+    character.ExtendedUpdate(dt,
+                             gravity,
+                             TerrainStepSettings(),
+                             BroadPhaseLayerFilterAll(),
+                             ObjectLayerFilterAll(),
+                             JPH::BodyFilter(),
+                             JPH::ShapeFilter(),
+                             *m_temp_allocator);
+}
+
+std::size_t
+PhysicsSystem::create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded) {
+    if (!m_jolt_system || m_nextCreatureHandle == kInvalidAvatar)
+        throw std::runtime_error("Creature avatar unavailable");
+    if (!m_avatar_shape)
+        m_avatar_shape = FeetCapsule(0.9f, 1.3f);
+    const auto handle = m_nextCreatureHandle++;
+    auto character = PrepareController(m_avatar_shape, position, m_jolt_system.get());
+    character->SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
+    m_creatureAvatars.emplace(handle, CreatureAvatar{std::move(character), grounded});
+    return handle;
+}
+
+void PhysicsSystem::reset_creature_avatar(std::size_t handle,
+                                          const Vec3& position,
+                                          const Vec3& velocity,
+                                          bool grounded) {
+    auto& avatar = m_creatureAvatars.at(handle);
+    avatar.character->SetPosition(JPH::RVec3(position.x, position.y, position.z));
+    avatar.character->SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
+    avatar.grounded = grounded;
+}
+
+void PhysicsSystem::step_creature_avatar(std::size_t handle, glm::vec2 wish, float dt) {
+    auto& avatar = m_creatureAvatars.at(handle);
+    if (!simulation_collisions_ready() ||
+        (simulation_collisions_enabled() &&
+         (!m_simulation_collisions ||
+          !m_simulation_collisions->horizon.covers(get_avatar_position(handle))))) {
+        return;
+    }
+    step_character(*avatar.character, wish, avatar.grounded, dt);
+    avatar.grounded =
+        avatar.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+}
+
+const JPH::CharacterVirtual* PhysicsSystem::avatar_character(std::size_t index) const {
+    if (index < m_avatars.size())
+        return m_avatars[index].character.get();
+    const auto found = m_creatureAvatars.find(index);
+    return found != m_creatureAvatars.end() ? found->second.character.get() : nullptr;
+}
+
 glm::vec3 PhysicsSystem::get_avatar_position(std::size_t index) const {
-    if (index >= m_avatars.size() || !m_avatars[index].character)
+    const auto* character = avatar_character(index);
+    if (!character)
         return glm::vec3(0.0f);
-    const JPH::RVec3 p = m_avatars[index].character->GetPosition();
+    const auto p = character->GetPosition();
     return glm::vec3((float)p.GetX(), (float)p.GetY(), (float)p.GetZ());
 }
 
 glm::vec3 PhysicsSystem::get_avatar_velocity(std::size_t index) const {
-    if (index >= m_avatars.size() || !m_avatars[index].character)
+    const auto* character = avatar_character(index);
+    if (!character)
         return glm::vec3(0.0f);
-    const JPH::Vec3 v = m_avatars[index].character->GetLinearVelocity();
+    const auto v = character->GetLinearVelocity();
     return glm::vec3((float)v.GetX(), (float)v.GetY(), (float)v.GetZ());
 }
 
 bool PhysicsSystem::is_avatar_grounded(std::size_t index) const {
+    if (index >= kInvalidAvatar / 2) {
+        const auto found = m_creatureAvatars.find(index);
+        return found != m_creatureAvatars.end() && found->second.grounded;
+    }
     if (index >= m_avatars.size() || !m_avatars[index].character)
         return false;
     return m_avatars[index].character->GetGroundState() ==
@@ -2398,6 +3054,7 @@ bool PhysicsSystem::capture_player_owner(World::PhysicsOwnerState& output) const
 }
 
 bool PhysicsSystem::restore_player_owner(const World::PhysicsOwnerState& state) {
+    invalidate_collision_view();
     OwnerRecipe recipe;
     if (!m_jolt_system || m_player_character || !ParseController(state, recipe) ||
         recipe.kind != 2u ||
@@ -2450,6 +3107,7 @@ bool PhysicsSystem::restore_avatar_owner(
     const World::PhysicsOwnerState& state,
     std::size_t& index,
     std::span<const World::PhysicsOwnerState> remaining_frozen) {
+    invalidate_collision_view();
     OwnerRecipe recipe;
     if (!m_jolt_system || m_avatars.size() >= kMaxRestoredAvatars ||
         !ParseController(state, recipe) || recipe.kind != 1u ||
@@ -2652,6 +3310,23 @@ bool PhysicsSystem::OwnerContinuation::capture_player_owner(
 bool PhysicsSystem::OwnerContinuation::restore_player_owner(const World::PhysicsOwnerState& state) {
     return m_physics.restore_player_owner(state);
 }
+bool PhysicsSystem::OwnerContinuation::capture_player_owner(
+    const luminumbra::body::BodyContinuation& body, World::PhysicsOwnerState& output) const {
+    return ControllerSchema(body, luminumbra::body::ControllerKind::Player, output);
+}
+bool PhysicsSystem::OwnerContinuation::restore_player_owner(
+    const World::PhysicsOwnerState& state, luminumbra::body::BodyContinuation& body) const {
+    return ControllerSchema(state, luminumbra::body::ControllerKind::Player, body);
+}
+
+bool PhysicsSystem::OwnerContinuation::capture_avatar_owner(
+    const luminumbra::body::BodyContinuation& body, World::PhysicsOwnerState& output) const {
+    return ControllerSchema(body, luminumbra::body::ControllerKind::Avatar, output);
+}
+bool PhysicsSystem::OwnerContinuation::restore_avatar_owner(
+    const World::PhysicsOwnerState& state, luminumbra::body::BodyContinuation& body) const {
+    return ControllerSchema(state, luminumbra::body::ControllerKind::Avatar, body);
+}
 
 bool PhysicsSystem::capture_body_owner(JPH::BodyID body, BodyOwnerState& output) const {
     if (!m_jolt_system || body.IsInvalid() || body.GetIndex() >= kPhysicsCapacity) {
@@ -2773,6 +3448,7 @@ bool PhysicsSystem::capture_body_owners(BodySetState& output) const {
 }
 
 bool PhysicsSystem::restore_body_owners(const BodySetState& state, std::span<JPH::BodyID> bodies) {
+    invalidate_collision_view();
     const auto& states = state.owners;
     if (!m_jolt_system || m_avatars.size() > kMaxRestoredAvatars ||
         states.size() > kMaxRestoredBodies || bodies.size() != states.size() ||
@@ -3145,7 +3821,8 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
                 normal = -normal;
             }
             result.surface_normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
-            terrain_hit = body.GetShape()->GetSubType() == JPH::EShapeSubType::HeightField;
+            terrain_hit = body.GetShape()->GetSubType() == JPH::EShapeSubType::HeightField ||
+                          body.GetShape()->GetSubType() == JPH::EShapeSubType::Mesh;
         }
 
         if (terrain_hit && m_world_system) {
@@ -3392,11 +4069,55 @@ void PhysicsSystem::BatchedPhysicsQueries::SortQueriesSpatially(
 namespace Luminumbra::world {
 
 bool GameSession::CapturePlayerOwner(World::PhysicsOwnerState& output) const {
+    if (const auto& plan = m_continuationOptions.body_plan) {
+        body::BodyContinuation record;
+        const auto* participant = FindBodyParticipant(plan->player);
+        if (!participant || !m_physicsSystem || !m_continuationOptions.owner_continuation ||
+            !body::CaptureContinuation(*plan,
+                                       m_bodyRoster,
+                                       m_bodyCustody,
+                                       body::ControllerKind::Player,
+                                       0,
+                                       BodyContinuationIdentity(),
+                                       record) ||
+            record.state.tick != GetSimulationTickCount())
+            return false;
+        record.load = participant->load;
+        return Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+            .capture_player_owner(record, output);
+    }
     return m_physicsSystem &&
            Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).capture_player_owner(output);
 }
 
 bool GameSession::RestorePlayerOwner(const World::PhysicsOwnerState& state) {
+    if (const auto& plan = m_continuationOptions.body_plan) {
+        // Coupled owners must go through StageBodyOwners as one transaction.
+        if (!m_physicsSystem || !m_continuationOptions.owner_continuation ||
+            !plan->avatars.empty() || !m_bodyRoster.empty() || !m_bodyParticipants.empty() ||
+            !m_bodyCustody.empty() || m_physicsSystem->has_player_controller() ||
+            m_physicsSystem->avatar_character_slot_count() || !IsSimulationTickBoundary())
+            return false;
+        body::BodyContinuation record;
+        body::RestoredBodies scratch;
+        std::string error;
+        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                 .restore_player_owner(state, record) ||
+            record.held || // retained objects require the saved allocator and owner group
+            !body::RestoreContinuations(*plan,
+                                        {&record, 1},
+                                        GetSimulationTickCount(),
+                                        BodyContinuationIdentity(),
+                                        m_groundObjects,
+                                        scratch,
+                                        error,
+                                        true))
+            return false;
+        m_bodyParticipants.push_back({.key = plan->player, .load = record.load});
+        m_bodyRoster = std::move(scratch.roster);
+        m_bodyCustody = std::move(scratch.custody);
+        return true;
+    }
     return m_physicsSystem &&
            Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).restore_player_owner(state);
 }
@@ -3409,8 +4130,27 @@ bool GameSession::CaptureAvatarOwner(const World::PlayerAvatar& avatar,
     }
     World::PlayerAvatarOwnerState staged;
     staged.avatar = avatar;
-    if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-             .capture_avatar_owner(physics_index, staged.physics)) {
+    if (const auto& plan = m_continuationOptions.body_plan) {
+        body::BodyContinuation record;
+        if (!m_continuationOptions.owner_continuation || physics_index != avatar.player_id ||
+            !body::CaptureContinuation(*plan,
+                                       m_bodyRoster,
+                                       m_bodyCustody,
+                                       body::ControllerKind::Avatar,
+                                       avatar.player_id,
+                                       BodyContinuationIdentity(),
+                                       record) ||
+            record.state.tick != GetSimulationTickCount())
+            return false;
+        const auto* participant = FindBodyParticipant(record.state.key);
+        if (!participant)
+            return false;
+        record.load = participant->load;
+        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                 .capture_avatar_owner(record, staged.physics))
+            return false;
+    } else if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                    .capture_avatar_owner(physics_index, staged.physics)) {
         return false;
     }
     if (!World::ValidateAvatarOwner(staged)) {
@@ -3424,9 +4164,33 @@ bool GameSession::RestoreAvatarOwner(const World::PlayerAvatarOwnerState& state,
                                      World::PlayerAvatar& avatar,
                                      std::size_t& physics_index,
                                      std::span<const World::PhysicsOwnerState> remaining_frozen) {
-    if (!m_physicsSystem || GetSimulationTickCount() != 0 ||
-        state.avatar.player_id != m_physicsSystem->avatar_character_slot_count()) {
+    const auto& plan = m_continuationOptions.body_plan;
+    if (!m_physicsSystem ||
+        (!plan && (GetSimulationTickCount() != 0 ||
+                   state.avatar.player_id != m_physicsSystem->avatar_character_slot_count()))) {
         return false;
+    }
+    if (plan) {
+        // Bind the projection only after atomic group adoption. Never create a legacy slot.
+        const auto id = state.avatar.player_id;
+        body::BodyContinuation record;
+        if (!remaining_frozen.empty() || !m_continuationOptions.owner_continuation ||
+            id >= plan->avatars.size() || !World::ValidateAvatarOwner(state) ||
+            !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+                 .restore_avatar_owner(state.physics, record) ||
+            record.identity != BodyContinuationIdentity() ||
+            record.state.key != plan->avatars[id] || !m_bodyRoster.Find(record.state.key) ||
+            record.state.tick != GetSimulationTickCount() || !m_restoredOwnerContinuation ||
+            id >= m_restoredOwnerContinuation->avatars.size())
+            return false;
+        const auto& adopted = m_restoredOwnerContinuation->avatars[id].physics;
+        if (adopted.size != state.physics.size || !std::equal(adopted.bytes.begin(),
+                                                              adopted.bytes.begin() + adopted.size,
+                                                              state.physics.bytes.begin()))
+            return false;
+        physics_index = id;
+        avatar = state.avatar;
+        return true;
     }
     if (!World::ValidateAvatarOwner(state) ||
         !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)

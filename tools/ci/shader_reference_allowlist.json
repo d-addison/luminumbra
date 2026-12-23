@@ -1,6 +1,14 @@
 {
   "entries": [
     {
+      "file": "config/public-asset-inventory.json",
+      "names": [
+        "test/fixtures/shaders/dual_compute.comp",
+        "test/fixtures/shaders/shader_block.frag"
+      ],
+      "reason": "The asset inventory lists every shader in the tree; these are test fixtures and never ship under res/shaders/."
+    },
+    {
       "file": "docs/development/naming.md",
       "names": [
         "enhanced_skybox.frag"
@@ -61,6 +69,34 @@
       "reason": "Fake shader files the test writes into its own temporary directory to exercise the shader cache, reload, diagnostics and program labels."
     },
     {
+      "file": "test/rendering/rhi_far_fixture.h",
+      "names": [
+        "far.frag",
+        "far.vert"
+      ],
+      "reason": "Fake shader files the far-world RHI fixture writes into its own temporary directory."
+    },
+    {
+      "file": "test/rendering/rhi_shader_abi_test.cpp",
+      "names": [
+        "/test/fixtures/shaders/shader_block.frag"
+      ],
+      "reason": "The shader ABI test loads its generated-block fragment fixture from the test tree; it never ships under res/shaders/."
+    },
+    {
+      "file": "tools/ci/shader_programs.json",
+      "names": [
+        "a.glsl",
+        "b.glsl",
+        "inc/a.glsl",
+        "k.comp",
+        "main.frag",
+        "main.vert",
+        "not-expanded.glsl"
+      ],
+      "reason": "Byte fixtures: the loader and define-injection replays write these fake shader files into temporary directories, plus deliberately absent includes and stale or unlisted names for the refusal cases."
+    },
+    {
       "file": "tools/ci/test_check_naming.py",
       "names": [
         "limits.comp",
@@ -119,14 +155,20 @@
         "entry.vert",
         "extra.frag",
         "extra.glsl",
+        "extra.vert",
         "fixture.comp",
         "fixture.frag",
         "fixture.geom",
         "fixture.vert",
+        "ghost.frag",
+        "ghost.glsl",
         "included.glsl",
+        "k.comp",
+        "lonely.glsl",
         "main.frag",
         "mesh.vert",
         "not-expanded.glsl",
+        "orphan.frag",
         "other.frag",
         "other.vert",
         "out.glsl",
@@ -137,11 +179,20 @@
         "res/shaders/ignored.vert",
         "res/shaders/mesh.vert",
         "res/shaders/new.vert",
+        "res/shaders/other.frag",
         "res/shaders/unknown.vert",
         "sub/a.glsl",
+        "unreviewed.frag",
         "unused.vert"
       ],
       "reason": "Fixture shaders the compile tests write into temporary directories, plus deliberately absent includes."
+    },
+    {
+      "file": "tools/ci/test_shader_layouts.py",
+      "names": [
+        "test/fixtures/shaders/shader_block.frag"
+      ],
+      "reason": "The block layout generator test reads the shader ABI fragment fixture from the test tree; it never ships under res/shaders/."
     },
     {
       "file": "tools/gates/test_shader_scenes.py",

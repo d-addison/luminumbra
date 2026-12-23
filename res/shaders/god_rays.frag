@@ -6,11 +6,13 @@
 // around them. Composited ADDITIVELY over the lit scene. Render-only; gated off when
 // the sun is below the horizon or off-screen (zero contribution). Reads a separate
 // scene snapshot (no framebuffer feedback).
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out float outReactive;
+layout (location = 2) out float outComposition;
 
 in vec2 TexCoords;
 
-uniform sampler2D u_scene;   // post-sky scene snapshot (display-space)
+uniform sampler2D u_scene;   // post-sky scene snapshot (scene-linear HDR)
 uniform sampler2D u_sceneDepth; // opaque depth: only cleared pixels supply sky light
 uniform vec2 u_sunUV;        // sun screen-space position [0,1]
 uniform float u_sunVisible;  // 0..1 master gate (above horizon + on screen)
@@ -19,6 +21,7 @@ uniform float u_strength;    // overall intensity
 const int SAMPLES = 24; // radial blur stays smooth at 24; keeps the pass cheap
 
 void main() {
+    outReactive = outComposition = 0.0;
     if (u_sunVisible <= 0.0 || texture(u_sceneDepth, TexCoords).r > 0.0 ||
         texture(u_sceneDepth, u_sunUV).r > 0.0) {
         FragColor = vec4(0.0);
@@ -46,4 +49,6 @@ void main() {
     // Radial falloff so the shafts concentrate around the sun, fade across frame.
     float radial = 1.0 - smoothstep(0.0, 1.1, length(u_sunUV - TexCoords));
     FragColor = vec4(accum * u_sunVisible * u_strength * radial, 1.0);
+    outComposition = clamp(max(max(FragColor.r, FragColor.g), FragColor.b), 0.0, 1.0);
+    outReactive = min(1.0, 4.0 * outComposition);
 }

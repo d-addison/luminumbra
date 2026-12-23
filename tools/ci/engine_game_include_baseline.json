@@ -358,6 +358,21 @@
     ],
     [
       "luminumbra_client",
+      "src/luminumbra_client/app/PlantVisuals.cpp",
+      "src/luminumbra_client/app/ProcgenPalettes.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/PlantVisuals.cpp",
+      "src/luminumbra_common/components/GrazeableComponent.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/PlantVisuals.cpp",
+      "src/luminumbra_common/systems/PlantProcgen.h"
+    ],
+    [
+      "luminumbra_client",
       "src/luminumbra_client/app/ProcgenPalettes.cpp",
       "src/luminumbra_client/app/BushFoliage.h"
     ],
@@ -943,6 +958,11 @@
     ],
     [
       "luminumbra_client_qa",
+      "src/luminumbra_client/core/scenarios/PerfLeverTiming.cpp",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -1173,6 +1193,91 @@
     ],
     [
       "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/ai/CreatureReproductionSystem.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/AlarmComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/CircadianComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/CreatureComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/DecayComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/ForagingComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/GrazeableComponent.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/IrrigationComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/MigratoryComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/MortalComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/PackHunterComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/PlantComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/ScavengerComponent.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/TerritoryComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/components/ThirstComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/persistence/PlantPersistence.h"
+    ],
+    [
+      "luminumbra_common",
       "src/luminumbra_common/ai/InstinctLocomotionSystem.cpp",
       "src/luminumbra_common/ai/CreatureTickAdmission.h"
     ],
@@ -1259,7 +1364,7 @@
     [
       "luminumbra_common",
       "src/luminumbra_common/persistence/WorldSaveService.cpp",
-      "src/luminumbra_common/game/WorldClockAuthorityAdapter.h"
+      "src/luminumbra_common/ai/CreaturePersistence.h"
     ],
     [
       "luminumbra_common",
@@ -1408,6 +1513,16 @@
     ],
     [
       "luminumbra_common",
+      "src/luminumbra_common/world/CreatureRegions.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/world/CreatureRegions.cpp",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_common",
       "src/luminumbra_common/world/GameSession.cpp",
       "src/luminumbra_common/ai/CircadianSystem.h"
     ],
@@ -1420,6 +1535,11 @@
       "luminumbra_common",
       "src/luminumbra_common/world/GameSession.cpp",
       "src/luminumbra_common/ai/CreatureBrainSystem.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/world/GameSession.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
     ],
     [
       "luminumbra_common",
@@ -1594,11 +1714,6 @@
     [
       "luminumbra_common",
       "src/luminumbra_common/world/GameSession.cpp",
-      "src/luminumbra_common/game/WorldClockAuthorityAdapter.h"
-    ],
-    [
-      "luminumbra_common",
-      "src/luminumbra_common/world/GameSession.cpp",
       "src/luminumbra_common/persistence/PlantPersistence.h"
     ],
     [
@@ -1745,6 +1860,21 @@
       "luminumbra_server_app",
       "src/luminumbra_server/modes/ModeIncludes.h",
       "src/luminumbra_common/world/PlayerAvatar.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+      "src/luminumbra_common/ai/EcologyHash.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+      "src/luminumbra_common/world/GameSession.h"
     ]
   ]
 }

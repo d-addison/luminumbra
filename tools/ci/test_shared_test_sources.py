@@ -18,13 +18,6 @@ ROOT = Path(__file__).resolve().parents[2]
 _PARSE = runpy.run_path(str(ROOT / "tools/ci/test_containment_link_closure.py"))["targets_in"]
 
 # Remove owners as sharing becomes possible; do not extend existing allowances.
-_CAPTURE_VARIANTS = (
-    frozenset({"capture_profile_test_support", "capture_launch_test_support",
-               "capture_manifest_test", "diagnostic_bundle_test"}),
-    "Profile support uses first-party warnings/debug definitions; launch support "
-    "does not. Manifest adds glad (including its shared-library export definition); "
-    "bundle adds LUMINUMBRA_SOURCE_ROOT.",
-)
 _DEVELOPER_VARIANTS = (
     frozenset({"developer_console_pure_test", "developer_console_imgui_test"}),
     "The pure target links spdlog's compiled-library definitions; the ImGui target "
@@ -55,14 +48,11 @@ ALLOWLIST = {
         "Hardware collection adds the fake SDK include path; the standalone "
         "classifier has no SDK override in its compiler arguments."),
     "src/luminumbra_client/audio/AudioSpatialCluster.cpp": (
-        frozenset({"audio_occlusion_test", "audio_physics_binding_test"}),
-        "Physics binding inherits miniaudio's include path; occlusion keeps "
-        "the common-only header search path."),
+        frozenset({"audio_occlusion_test", "audio_manager_test_support"}),
+        "The shared audio manager library inherits miniaudio's include path; "
+        "occlusion keeps the common-only header search path."),
     "src/luminumbra_client/ui/core/UIComponent.cpp": _UI_VARIANTS,
     "src/luminumbra_client/ui/core/UIStateManager.cpp": _UI_VARIANTS,
-    "src/luminumbra_client/core/RuntimeScenarioConfig.cpp": _CAPTURE_VARIANTS,
-    "src/luminumbra_client/rendering/DiagnosticCapture.cpp": _CAPTURE_VARIANTS,
-    "src/luminumbra_client/rendering/TemporalAudit.cpp": _CAPTURE_VARIANTS,
     "src/luminumbra_client/app/RegisterDeveloperWidgets.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/debug/DeveloperCommandRegistry.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/debug/DeveloperConsole.cpp": _DEVELOPER_VARIANTS,
@@ -70,6 +60,7 @@ ALLOWLIST = {
     "src/luminumbra_client/debug/DeveloperWidgetRegistry.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/rendering/PassShaderLayouts.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/ShaderReflection.cpp": _REFLECTION_VARIANTS,
+    "src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/CaptureHooks.cpp": (
         frozenset({"capture_sdk_trigger_test", "render_capture_test"}),
         "Render capture adds LUMINUMBRA_SOURCE_ROOT, first-party policy and GL "
@@ -79,9 +70,9 @@ ALLOWLIST = {
         "Device bringup is conditional on LUMINUMBRA_ENABLE_DILIGENT and inherits "
         "Diligent backend definitions; the parser target has no backend dependency."),
     "src/luminumbra_common/core/FilesystemPath.cpp": (
-        frozenset({"morph_asset_test", "filesystem_path_test", "game_assets_test",
+        frozenset({"asset_import_test_support", "filesystem_path_test", "game_assets_test",
                    "shader_reflection_test", "created_world_artifacts_test"}),
-        "Morph pins FP and first-party policy; path defines LUMINUMBRA_SOURCE_ROOT; "
+        "The shared importer pins FP and first-party policy; path defines LUMINUMBRA_SOURCE_ROOT; "
         "assets inherits JSON definitions; reflection defines source/artifact roots "
         "and inherits GL exports; created-world interception uses first-party "
         "policy without those definitions. Keep interception isolated."),
@@ -158,6 +149,14 @@ def violations(targets, allowance):
 class SharedTestSourcesTests(unittest.TestCase):
     def test_repository(self):
         self.assertEqual(violations(test_targets(), ALLOWLIST), [])
+
+    def test_importer_consumers_share_one_filesystem_owner(self):
+        targets = test_targets()
+        filesystem = Path("src/luminumbra_common/core/FilesystemPath.cpp")
+        for name in ("morph_asset_test", "client_body_kit_test"):
+            with self.subTest(target=name):
+                self.assertIn("asset_import_test_support", targets[name]["links"])
+                self.assertEqual(source_closure(targets, name)[filesystem], 1)
 
     def fixture(self, body, files=None):
         directory = tempfile.TemporaryDirectory()

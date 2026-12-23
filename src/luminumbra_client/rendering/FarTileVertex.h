@@ -60,8 +60,12 @@ inline bool FarTileOriginOnLattice(const World::FarVolumePosition& origin, doubl
 }
 
 // Accepts non-negative source doubles, never previously narrowed local floats.
-// Neighbour doubles differing by about 1e-13 from an exact integer shift could
-// flip only on an exact tie; the residual probability is negligible.
+// On a shared X/Z face only Y can have different local offsets. The mesher
+// interpolates the same ordered binary32 density pair. A vertical crossing
+// within 1/256 sample of a rounding boundary (odd/128) has density ratio
+// <= 255, hence a fraction with denominator < 2^32. A non-tie is at least
+// 2^-39 sample from the boundary, wider than binary64 error over the <1024
+// samples in a U16 span. Exact ties and whole-brick shifts are binary exact.
 // U16 Y covers just under eight edges (V1: 4095.9375 m), including the
 // development span extent of 2048 m. Refusals leave the destination unchanged.
 inline bool EncodeFarTileVertex(const World::FarVolumeVector& position,
@@ -78,7 +82,8 @@ inline bool EncodeFarTileVertex(const World::FarVolumeVector& position,
         if (step == 0 || !std::isfinite(position[axis]) || position[axis] < 0 ||
             position[axis] > 65535.0 * step)
             return false;
-        const double quantised = std::floor(position[axis] / step + 0.5);
+        // Adding 0.5 first would round the double just below 0.5 up to 1.
+        const double quantised = std::round(position[axis] / step);
         candidate.position[axis] = static_cast<std::uint16_t>(quantised);
         if (!std::isfinite(normal[axis]) ||
             std::abs(normal[axis]) > std::numeric_limits<float>::max())

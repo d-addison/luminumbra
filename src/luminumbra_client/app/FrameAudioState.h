@@ -1,27 +1,76 @@
 #pragma once
 
 #include "audio/IAudioManager.h"
+#include "audio/PropAudio.h"
+#include "audio/Soundscape.h"
+#include "luminumbra/core/Types.h"
+#include "luminumbra_common/systems/AmbientContinuation.h"
+#include "rendering/Landmarks.h"
 
 #include <glm/glm.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+namespace Luminumbra::Rendering::Liquid {
+struct Body;
+}
 namespace Luminumbra::Client::App {
 
 // Client presentation cues only; never serialized or included in authority hashes.
 struct PendingThunder {
-    std::uint64_t strike_tick = 0;
+    Systems::StrikeEvent event;
     double fired_at_seconds = 0.0;
     float distance_m = 0.0f;
-    float magnitude = 0.0f;
+
+    [[nodiscard]] bool due(double now_seconds) const {
+        return now_seconds - fired_at_seconds >= distance_m / 343.0;
+    }
+
+    [[nodiscard]] float gain() const {
+        return ThunderCueGain(event.magnitude, distance_m);
+    }
 };
 
 // App-owned history for one world presentation. Reset on replacement, clear or menu exit.
 struct FrameAudioState {
+    AudioModel::SoundscapeState soundscape;
+    struct BiomeBed {
+        AudioEventHandle handle = 0;
+        float gain = 0;
+    };
+    std::map<AudioEventID, BiomeBed> biomeBeds;
+
+    void UpdateBiomeBeds(IAudioManager& audio,
+                         const glm::vec3& listener,
+                         const std::map<AudioEventID, float>& mix) {
+        std::erase_if(biomeBeds, [&](const auto& bed) {
+            if (mix.contains(bed.first))
+                return false;
+            if (bed.second.handle)
+                audio.StopEvent(bed.second.handle);
+            return true;
+        });
+        for (const auto& [id, gain] : mix) {
+            auto [it, added] = biomeBeds.try_emplace(id);
+            auto& bed = it->second;
+            // A missing bank event stays silent until the next entry.
+            if (added || (bed.handle && bed.gain != gain)) {
+                bed.handle = audio.UpdateBiomeLoop(id, bed.handle, listener, gain);
+                bed.gain = gain;
+            }
+            if (bed.handle && !added)
+                audio.SetEventPosition(bed.handle, listener);
+        }
+    }
+    PropAudio::Queue props;
+    Rendering::LandmarkHum hum;
+    float traversalCue = 0;
     std::vector<PendingThunder> pendingThunder;
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
@@ -36,12 +85,49 @@ struct FrameAudioState {
     float thunderTimer = 0.0f;
     bool rainOn = false;
     bool waterOn = false;
+    glm::vec3 streamPosition{};
+    std::shared_ptr<const Rendering::Liquid::Body> streamTile;
     int sunUp = -1; // -1 uninitialized, 0 below horizon, 1 above
     std::unordered_map<std::uint32_t, std::pair<glm::vec2, float>> stride;
+
+    AudioEventHandle rustleHandle{};
+    std::uint64_t rustleSite = 0;
+
+    void UpdateRustle(IAudioManager& audio,
+                      const PartSound* sound,
+                      std::uint64_t site,
+                      const glm::vec3& position,
+                      float wetness) {
+        if (rustleHandle && (!sound || site != rustleSite))
+            audio.StopEvent(rustleHandle);
+        rustleHandle = sound ? audio.PlayPart(*sound, site, 0, position, wetness) : 0;
+        rustleSite = rustleHandle ? site : 0;
+    }
+
+    AudioEventHandle canopyHandle{};
+    std::uint64_t canopySite = 0;
+    void UpdateCanopy(IAudioManager& audio,
+                      const PartSound* sound,
+                      std::uint64_t site,
+                      std::size_t level,
+                      const glm::vec3& position,
+                      float wetness) {
+        if (canopyHandle && (!sound || site != canopySite))
+            audio.StopEvent(canopyHandle);
+        canopyHandle = sound ? audio.PlayPart(*sound, site, level, position, wetness) : 0;
+        canopySite = canopyHandle ? site : 0;
+    }
 
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
         if (audioManager) {
+            UpdateBiomeBeds(*audioManager, {}, {});
+            hum.update(*audioManager, {}, false);
+            audioManager->ClearPropVoices();
+            if (canopyHandle)
+                audioManager->StopEvent(canopyHandle);
+            if (rustleHandle)
+                audioManager->StopEvent(rustleHandle);
             if (rainOn)
                 audioManager->StopAmbientLoop("ambient_rain");
             if (waterOn)
@@ -63,6 +149,26 @@ struct FrameAudioState {
         sleepTimer += deltaTime;
         feedTimer += deltaTime;
         colonyTimer += deltaTime;
+    }
+
+    static constexpr const char* FootstepEvent(MaterialType support, bool wet) {
+        if (wet)
+            return "footstep_water";
+        switch (support) {
+            case MaterialType::Stone:
+            case MaterialType::Deepslate:
+                return "footstep_stone";
+            case MaterialType::Soil:
+                return "footstep_soil";
+            case MaterialType::Sand:
+                return "footstep_sand";
+            case MaterialType::Water:
+                return "footstep_water";
+            case MaterialType::LuminCrystal:
+                return "footstep_crystal";
+            default:
+                return "footstep_grass";
+        }
     }
 
     // Called only on eligible live frames, preserving pause/scenario/audio-disabled gating.

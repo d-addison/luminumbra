@@ -52,9 +52,29 @@ def resolve_path(path: Path) -> Path:
         raise DependencyError(f"cyclic path: {path}") from error
 
 
-def declarations(root: Path) -> dict:
-    text = (root / "vendor/CMakeLists.txt").read_text(encoding="utf-8")
+OPTIONAL = {
+    "diligent": ("cmake/diligent.cmake",),
+    "gns": ("cmake/tracy.cmake", "src/luminumbra_common/CMakeLists.txt"),
+}
+_SOURCE_SPEC = importlib.util.spec_from_file_location(
+    "_dependency_source", ROOT / "tools/ci/dependency_source.py")
+_SOURCE = importlib.util.module_from_spec(_SOURCE_SPEC)
+_SOURCE_SPEC.loader.exec_module(_SOURCE)
+PINS = _SOURCE.PINS
+
+
+def declarations(root: Path, profile="all") -> dict:
+    files = [root / "vendor/CMakeLists.txt"]
+    for group, paths in OPTIONAL.items():
+        if profile in ("all", group):
+            files.extend(root / path for path in paths if (root / path).is_file())
+    text = "\n".join(path.read_text(encoding="utf-8") for path in files)
     text = re.sub(r"#[^\n]*", "", text)
+    if "${LUMINUMBRA_TRACY_REVISION}" in text:
+        revisions = re.findall(r'set\(LUMINUMBRA_TRACY_REVISION\s+"([0-9a-f]{40})"\)', text)
+        if len(revisions) != 1:
+            raise DependencyError("expected exactly one pinned Tracy revision")
+        text = text.replace("${LUMINUMBRA_TRACY_REVISION}", revisions[0])
     matches = re.findall(r"FetchContent_Declare\s*\(([^()]*)\)", text, re.I)
     if len(matches) != len(re.findall(r"FetchContent_Declare\s*\(", text, re.I)):
         raise DependencyError("unsupported FetchContent declaration")
@@ -84,10 +104,10 @@ def declarations(root: Path) -> dict:
     return result
 
 
-def unresolved_lock(root: Path) -> dict:
+def unresolved_lock(root: Path, profile="all") -> dict:
     return {"version": 1, "status": "unresolved", "dependencies": {
         name: {**decl, "commit": None, "sha256": None, "submodules": None}
-        for name, decl in declarations(root).items()
+        for name, decl in declarations(root, profile).items()
     }}
 
 
@@ -339,7 +359,8 @@ def git(source: Path, *args: str, cache: Path, network=False) -> str:
               "protocol.ext.allow=never",
               "protocol.http.allow=never",
               "protocol.https.allow=" + ("always" if network else "never"),
-              "init.templateDir=", "core.pager=cat", "core.useReplaceRefs=false")
+              "init.templateDir=", "core.pager=cat", "core.useReplaceRefs=false",
+              "gc.auto=0", "maintenance.auto=false")
     options = [option for value in config for option in ("-c", value)]
     # Preserve NUL-framed tree records and trailing whitespace in paths.
     return subprocess.check_output(
@@ -389,9 +410,40 @@ def glad_inputs(source: Path) -> None:
             raise DependencyError(f"missing bundled GLAD input: {name}")
 
 
-def verify(root: Path, cache: Path, lock_path: Path) -> dict:
+def pack_digest(cache: Path, name: str) -> str:
+    path = cache / f"{name}.pack"
+    contained(path, cache)
+    if path.is_symlink() or not path.is_file() or not 32 < path.stat().st_size <= _SOURCE.STORAGE_BYTES:
+        raise DependencyError(f"missing or invalid {name} pack")
+    with path.open("rb") as stream:
+        if stream.read(4) != b"PACK":
+            raise DependencyError(f"invalid {name} pack header")
+        digest = hashlib.sha256(b"PACK")
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def snapshot_pack(root: Path, cache: Path, name: str) -> str:
+    # Cache only the object pack. Each build still gets a fresh Git directory,
+    # verified commit, patched source, ownership record and receipt.
+    pin = PINS[name]
+    revision = json.loads((root / pin.manifest).read_bytes())["revision"]
+    if revision != pin.revision:
+        raise DependencyError(f"unexpected {name} manifest revision")
+    with tempfile.TemporaryDirectory(dir=cache) as directory:
+        source = Path(directory)
+        git(source, "init", "--quiet", cache=cache)
+        git(source, "-c", "fetch.unpackLimit=1", "fetch", "--depth=1", "--no-tags",
+            pin.upstream, revision, cache=cache, network=True)
+        pack, = (source / ".git/objects/pack").glob("*.pack")
+        shutil.copyfile(pack, cache / f"{name}.pack")
+    return pack_digest(cache, name)
+
+
+def verify(root: Path, cache: Path, lock_path: Path, profile="all") -> dict:
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    expected = declarations(root)
+    expected = declarations(root, profile)
     if not isinstance(lock, dict):
         raise DependencyError("invalid dependency lock")
     deps = lock.get("dependencies", {})
@@ -424,16 +476,21 @@ def verify(root: Path, cache: Path, lock_path: Path) -> dict:
             raise DependencyError(f"wrong submodule revisions: {name}")
         if name == "glad":
             glad_inputs(source)
+    for name, pin in PINS.items():
+        key = f"{name}_pack"
+        if key in lock or (root / pin.manifest).is_file():
+            if lock.get(key) != pack_digest(cache, name):
+                raise DependencyError(f"{name} pack digest mismatch")
     return lock
 
 
-def snapshot(root: Path, cache: Path, lock_path: Path) -> None:
+def snapshot(root: Path, cache: Path, lock_path: Path, profile="all") -> None:
     # Fresh directories avoid reusing stale or partially populated sources.
     reject_reparse_points(cache)
     if cache.exists() and any(cache.iterdir()):
         raise DependencyError("snapshot requires an empty cache directory")
     cache.mkdir(parents=True, exist_ok=True)
-    lock = unresolved_lock(root)
+    lock = unresolved_lock(root, profile)
     for name, entry in lock["dependencies"].items():
         source = cache / name
         source.mkdir()
@@ -449,6 +506,10 @@ def snapshot(root: Path, cache: Path, lock_path: Path) -> None:
         if name == "glad":
             glad_inputs(source)
         entry["sha256"] = source_digest(source)
+    # Comparison jobs can snapshot an older checkout with fewer owned sources.
+    for name, pin in PINS.items():
+        if (root / pin.manifest).is_file():
+            lock[f"{name}_pack"] = snapshot_pack(root, cache, name)
     lock["status"] = "resolved"
     # Verify a temporary lock before atomically replacing the published lock.
     scratch = root / "scratch"
@@ -457,7 +518,7 @@ def snapshot(root: Path, cache: Path, lock_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="deps-lock-", dir=scratch) as temporary:
         candidate = Path(temporary) / "lock.json"
         candidate.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
-        verify(root, cache, candidate)
+        verify(root, cache, candidate, profile)
         candidate.replace(lock_path)
 
 
@@ -508,7 +569,7 @@ def publish_initial_cache(candidate: Path, init: Path) -> None:
 
 
 def stage(root: Path, cache: Path, lock_path: Path, dest: Path, init: Path,
-          *, build_local: bool = False) -> None:
+          *, build_local: bool = False, profile="all") -> None:
     scratch = root / "scratch"
     if scratch.is_symlink():
         raise DependencyError("symlinked scratch root")
@@ -535,7 +596,7 @@ def stage(root: Path, cache: Path, lock_path: Path, dest: Path, init: Path,
             or dest.is_relative_to(resolved_cache) or resolved_cache.is_relative_to(dest)
             or init.is_relative_to(resolved_cache)):
         raise DependencyError("stage needs fresh, separate destination and initial cache paths")
-    lock = verify(root, cache, lock_path)
+    lock = verify(root, cache, lock_path, profile)
     dest.mkdir(parents=True)
     candidate = None
     candidate_identity = None
@@ -565,6 +626,15 @@ def stage(root: Path, cache: Path, lock_path: Path, dest: Path, init: Path,
                 raise DependencyError(f"source changed during copy: {name}")
             lines.append(f'set(FETCHCONTENT_SOURCE_DIR_{name.upper()} '
                          f'{cmake_string(str(target))} CACHE PATH "" FORCE)')
+        for name in PINS:
+            if f"{name}_pack" not in lock:
+                continue
+            pack = dest / f"{name}.pack"
+            shutil.copyfile(cache / pack.name, pack)
+            if pack_digest(dest, name) != lock[f"{name}_pack"]:
+                raise DependencyError(f"{name} pack changed during staging")
+            lines.append(f'set(LUMINUMBRA_{name.upper()}_PACK '
+                         f'{cmake_string(pack.as_posix())} CACHE FILEPATH "" FORCE)')
         if not build_local:
             lines += [f'set(FETCHCONTENT_BASE_DIR {cmake_string(str(dest / "_deps"))} CACHE PATH "" FORCE)',
                       'set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)']
@@ -694,6 +764,7 @@ def prepare_scratch(root: Path) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("snapshot", "verify", "stage", "prepare"))
+    parser.add_argument("--profile", choices=("all", "core", *OPTIONAL), default="all")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--lock", type=Path, default=Path("tools/ci/deps-lock.json"))
@@ -714,14 +785,21 @@ def main(argv=None) -> int:
         root = resolve_path(args.root)
         lock = root / args.lock
         if args.command == "snapshot":
-            snapshot(root, cache, lock)
+            snapshot(root, cache, lock, args.profile)
         elif args.command == "verify":
-            verify(root, cache, lock)
+            verify(root, cache, lock, args.profile)
         else:
             stage(root, cache, lock, root / args.dest, root / args.init,
-                  build_local=args.build_local)
+                  build_local=args.build_local, profile=args.profile)
     except (DependencyError, OSError, ValueError, TypeError, KeyError,
             subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from dependency_outage import classify, report
+            diagnostic = error.stderr.decode("utf-8", errors="replace")
+            print(diagnostic, file=sys.stderr)
+            if source := classify(diagnostic):
+                report(source)
         print(f"offline dependencies: {error}", file=sys.stderr)
         return 1
     print(f"offline dependencies: {args.command} complete")

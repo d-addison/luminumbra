@@ -146,7 +146,9 @@ class Histogram:
 
 
 def luminance(rgb):
-    return sum(v * w for v, w in zip(rgb, (.2126, .7152, .0722)))
+    # Python's float sum changed in 3.12. Keep neutral ramps flat in the
+    # second derivative on every supported interpreter.
+    return math.fsum(v * w for v, w in zip(rgb, (.2126, .7152, .0722)))
 
 
 def identity(draw, meshes):
@@ -447,8 +449,9 @@ def continuity(history, current, frame, roi, region, record):
         record['reason'] = 'lighting derivatives require positive tick intervals'
         return
     weights = {k: min(g[k]['count'] for _, _, g in history) for k in common}
-    lights = [sum(luminance(g[k]['rgb']) * weights[k] for k in sorted(common)) /
-              sum(weights.values()) for _, _, g in history]
+    total_weight = sum(weights.values())
+    lights = [math.fsum(luminance(g[k]['rgb']) * weights[k] for k in sorted(common)) /
+              total_weight for _, _, g in history]
     def derivatives(values):
         first = [(values[i + 1] - values[i]) / intervals[i] for i in range(2)]
         return dict(first=first, second=(first[1] - first[0]) / (sum(intervals) / 2))

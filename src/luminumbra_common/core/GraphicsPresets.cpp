@@ -3,6 +3,7 @@
 #include "core/FramePacing.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -30,6 +31,7 @@ constexpr GraphicsValues kUltraRevision1{
     .shadow_splits_m = {0.1, 15.0, 40.0, 100.0, 250.0},
     .shadow_resolution = 2048,
     .volumetric_quality = 1,
+    .bloom_quality = 0,
     .grass_candidates_per_column = 8192,
     .grass_instance_cap = 262144,
     .shadow_cascades = 4,
@@ -52,6 +54,10 @@ constexpr GraphicsValues kUltraRevision1{
     .gpu_sky_lut = true,
     .exposure_meter = false,
     .live_menu_preview = true,
+    .texture_pool_mib = 0,
+    .texture_overlay = false,
+    .mip_debug = false,
+    .shared_tree_impostors = false,
     .terrain_near_refinement = false,
 };
 
@@ -94,6 +100,15 @@ constexpr auto kRevision4 = [] {
     return values;
 }();
 
+// Revision 5 adds HDR bloom. Leave earlier selections at their original zero cost.
+constexpr auto kRevision5 = [] {
+    auto values = kRevision4;
+    values[1].bloom_quality = 1;
+    values[2].bloom_quality = 2;
+    values[3].bloom_quality = 2;
+    return values;
+}();
+
 // Compare every resolved field without serialization or allocation.
 auto GraphicsValueMembers(const GraphicsValues& values) {
     return std::tie(values.render_scale,
@@ -110,6 +125,9 @@ auto GraphicsValueMembers(const GraphicsValues& values) {
                     values.shadow_splits_m,
                     values.shadow_resolution,
                     values.volumetric_quality,
+                    values.bloom_quality,
+                    values.specular_aa_variance,
+                    values.specular_aa_threshold,
                     values.grass_candidates_per_column,
                     values.grass_instance_cap,
                     values.shadow_cascades,
@@ -132,6 +150,10 @@ auto GraphicsValueMembers(const GraphicsValues& values) {
                     values.gpu_sky_lut,
                     values.exposure_meter,
                     values.live_menu_preview,
+                    values.texture_pool_mib,
+                    values.texture_overlay,
+                    values.mip_debug,
+                    values.shared_tree_impostors,
                     values.terrain_near_refinement);
 }
 
@@ -149,6 +171,19 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
                 values.terrain_near_refinement = *enabled;
                 continue;
             }
+        } else if (key == "shared_tree_impostors") {
+            if (const auto* enabled = std::get_if<bool>(&value)) {
+                values.shared_tree_impostors = *enabled;
+                continue;
+            }
+        } else if (key == "texture_overlay" || key == "mip_debug") {
+            if (const auto* enabled = std::get_if<bool>(&value)) {
+                if (key == "texture_overlay")
+                    values.texture_overlay = *enabled;
+                else
+                    values.mip_debug = *enabled;
+                continue;
+            }
         } else if (key == "ui_blur") {
             if (const auto* quality = std::get_if<std::string>(&value)) {
                 if (*quality == "off" || *quality == "half" || *quality == "full") {
@@ -161,6 +196,13 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
         } else if (const auto* number = std::get_if<double>(&value);
                    number && std::isfinite(*number)) {
             // Explicit supported ranges, validated before any runtime conversion.
+            if (key == "texture_pool_mib" &&
+                (*number == 0 ||
+                 (*number >= 64 && *number <= 16384 && std::floor(*number) == *number &&
+                  std::has_single_bit(static_cast<unsigned>(*number))))) {
+                values.texture_pool_mib = static_cast<int>(*number);
+                continue;
+            }
             if (key == "render_scale" && *number >= 0.5 && *number <= 1.0) {
                 values.render_scale = *number;
                 continue;
@@ -185,6 +227,18 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
             if (key == "shadow_resolution" &&
                 (*number == 1024.0 || *number == 1536.0 || *number == 2048.0)) {
                 values.shadow_resolution = static_cast<int>(*number);
+                continue;
+            }
+            if (key == "bloom_quality" && (*number == 0.0 || *number == 1.0 || *number == 2.0)) {
+                values.bloom_quality = static_cast<int>(*number);
+                continue;
+            }
+            if (key == "specular_aa_variance" && *number >= 0.0 && *number <= 1.0) {
+                values.specular_aa_variance = *number;
+                continue;
+            }
+            if (key == "specular_aa_threshold" && *number >= 0.0 && *number <= 1.0) {
+                values.specular_aa_threshold = *number;
                 continue;
             }
             if (key == "volumetric_quality" && (*number == 0.0 || *number == 1.0)) {
@@ -260,7 +314,8 @@ bool ResolveGraphics(const GraphicsSettings& settings,
                      std::string& error,
                      FramePacing frame_pacing) {
     if ((settings.preset_revision != 1 && settings.preset_revision != 2 &&
-         settings.preset_revision != 3 && settings.preset_revision != kGraphicsPresetRevision) ||
+         settings.preset_revision != 3 && settings.preset_revision != 4 &&
+         settings.preset_revision != kGraphicsPresetRevision) ||
         GraphicsPresetName(settings.base_preset).empty()) {
         error = "unsupported graphics preset or revision";
         return false;
@@ -270,7 +325,8 @@ bool ResolveGraphics(const GraphicsSettings& settings,
         return false;
     }
     const auto index = static_cast<std::size_t>(settings.base_preset);
-    const auto& base = settings.preset_revision == kGraphicsPresetRevision ? kRevision4[index]
+    const auto& base = settings.preset_revision == kGraphicsPresetRevision ? kRevision5[index]
+                       : settings.preset_revision == 4                     ? kRevision4[index]
                        : settings.preset_revision == 2                     ? kRevision2[index]
                                                                            : kRevision1[index];
     ResolvedGraphics resolved{.values = base,
@@ -285,7 +341,7 @@ bool ResolveGraphics(const GraphicsSettings& settings,
     if (!ApplyGraphicsOverrides(session_overrides, resolved.values, error))
         return false;
     resolved.custom = resolved.custom || resolved.values != base;
-    // Validation restricts this copy to the nine supported keys and scalar values.
+    // Validation restricts this copy to the supported keys and scalar values.
     resolved.session_overrides = session_overrides;
     result = std::move(resolved);
     error.clear();

@@ -17,6 +17,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixture_paths import read_text
+import qualification_matrix as matrix_lib
 import render_budget
 import render_contract
 import perf
@@ -170,7 +171,7 @@ def close_camera_matrix(actual, expected, position, label, source_rotation_error
 
 
 def validate_cell(data, args):
-    """Bind a v3 capture to any expected cell parameters supplied by the caller."""
+    """Bind a v3/v4 capture to any expected cell parameters supplied by the caller."""
     for name, path in (('profile', ('profile', 'name')),
                        ('width', ('width',)), ('height', ('height',)),
                        ('warmup_frames', ('warmup_frames',)),
@@ -179,13 +180,18 @@ def validate_cell(data, args):
         if expected is None:
             continue
         option = '--' + name.replace('_', '-')
-        if data.get('schema') != render_contract.SCHEMA:
-            raise ValueError(f'{option} requires a v3 capture')
+        if data.get('schema') not in render_contract.SCHEMAS:
+            raise ValueError(f'{option} requires a v3 capture or v4 workload')
         actual = data
         for key in path:
             actual = actual[key]
         if type(actual) is not type(expected) or actual != expected:
             raise ValueError(f'{option} mismatch: actual={actual!r}, expected={expected!r}')
+    preset = getattr(args, 'graphics_preset', None)
+    if preset is not None:
+        if data.get('schema') not in render_contract.SCHEMAS:
+            raise ValueError('--graphics-preset requires a v3 capture or v4 workload')
+        matrix_lib.validate_preset_capture(data, preset)
 
 
 def validate(data, args):
@@ -207,6 +213,7 @@ def validate(data, args):
         if missing:
             raise ValueError('v2 capture requires missing arguments: ' + ', '.join(missing))
     if schema == 'luminumbra.render_benchmark.v2':
+        perf.require_hardware_gl_renderer(data)
         perf.validate_far_world_reporting(data, getattr(args, 'ladder_baseline', False))
     measurement = None
     if schema in render_contract.SCHEMAS:
@@ -214,7 +221,11 @@ def validate(data, args):
         workload = json.loads(read_text(Path(manifest_path).parent, Path(manifest_path))) if manifest_path else None
         measurement = render_contract.validate(data, getattr(args, 'qualified_renderer', None),
             getattr(args, 'qualified_vendor', None), getattr(args, 'traversal', None), workload,
-            ladder_baseline=getattr(args, 'ladder_baseline', False))
+            ladder_baseline=getattr(args, 'ladder_baseline', False),
+            far_observation=getattr(args, 'require_checkpoint', False))
+        if getattr(args, 'require_checkpoint', False) and (
+                schema != render_contract.WORKLOAD_SCHEMA or 'checkpoint' not in data['workload']):
+            raise ValueError('missing v4 commit and bake checkpoint')
         if args.position is None:
             if any(value is not None for value in (args.yaw, args.pitch, args.tod, args.fov)) or any(
                     getattr(args, name, False) for name in ('require_controller', 'require_distinct_controller',
@@ -352,14 +363,18 @@ def main():
                         help='Validate a reference capture and require the same complete render identity')
     parser.add_argument('--profile', choices=('legacy', 'quality', 'performance'),
                         help='Expected v3 performance profile')
+    parser.add_argument('--graphics-preset', choices=matrix_lib.PRESET_FPS,
+                        help='Bind the v3 named graphics preset, revision, overrides and p99 target')
     parser.add_argument('--width', type=int, help='Expected v3 capture width')
     parser.add_argument('--height', type=int, help='Expected v3 capture height')
     parser.add_argument('--warmup-frames', type=int, help='Expected v3 warmup frame count')
     parser.add_argument('--frames', type=int, help='Expected v3 measured frame count')
-    parser.add_argument('--workload-kind', choices=('fixed_view', 'traversal'),
+    parser.add_argument('--workload-kind', choices=('fixed_view', 'traversal', 'cave', 'edit'),
                         help='Expected v3 workload kind')
     parser.add_argument('--traversal', type=Path, help='Expected committed traversal script')
     parser.add_argument('--workload-manifest', type=Path, help='Expected workload fields as a JSON object')
+    parser.add_argument('--require-checkpoint', action='store_true',
+                        help='Validate the measured v4 commit and all-tier bake without a timing verdict')
     parser.add_argument('--enforce-floor', action='store_true',
                         help='v3/v4 only: exit 4 when frame_wall_ms p99 exceeds 16.67 ms')
     parser.add_argument('--verdict-out', type=Path,
@@ -374,7 +389,7 @@ def main():
             if data.get('schema') not in render_contract.SCHEMAS:
                 print(json.dumps({'verdict': 'FAIL', 'reason': '--enforce-floor requires a v3/v4 capture'}, indent=2))
                 return 1
-            floor = render_budget.evaluate(data)
+            floor = render_budget.evaluate(data, graphics_preset=args.graphics_preset)
             result['floor'] = floor
             if args.verdict_out is not None:
                 args.verdict_out.write_text(json.dumps(floor, indent=2) + '\n', encoding='utf-8')

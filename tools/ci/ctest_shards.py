@@ -17,13 +17,18 @@ import xml.etree.ElementTree as ET
 
 PROFILES = {"asan": ("debug-asan", 2, 300), "gcc": ("release", 4, 180),
             "msvc": ("release", 4, 180), "ucrt64": ("release", 4, 360)}
-SHARD_COUNTS = {"asan": 3, "gcc": 2, "msvc": 2, "ucrt64": 2}
+SHARD_COUNTS = {"asan": 8, "gcc": 3, "msvc": 2, "ucrt64": 2}
 ASAN_SUITES = ("SimBudgetWorldParity.", "AmbientDeterminismReceipt.")
 FLOORS = {"gcc": 2340, "msvc": 2320, "ucrt64": 2320, "asan": 2320}
 HEAVY_NAMES = frozenset(
     "ActiveRegions/SimBudgetWorldParity.Populated3600TicksPreserveWorldHashAndReplayWork/" + variant
     for variant in ("Disabled", "Enabled")
 )
+# Warn-only timings drift thresholds (seconds, ratio). Never gates a job.
+DRIFT_DELTA = 30.0
+DRIFT_RATIO = 3.0
+DRIFT_UNLISTED = 30.0
+DRIFT_ROWS = 40
 RELATIONS = {"FIXTURES_SETUP", "FIXTURES_CLEANUP", "FIXTURES_REQUIRED", "DEPENDS", "RESOURCE_LOCK"}
 
 
@@ -146,9 +151,11 @@ def relationship_groups(all_tests, eligible, profile):
             if kind == "RESOURCE_LOCK" and name in excluded_manual:
                 continue
             for value in prop["value"]:
-                # Each ASan runner has its own Xvfb server. Keep the CTest
-                # lock in the inventory, but do not use it for placement.
-                if profile == "asan" and kind == "RESOURCE_LOCK" and value == "luminumbra_gl_context":
+                # Each ASan and Windows shard runs in its own job with an isolated
+                # software-GL context. Keep the CTest lock in the inventory so tests
+                # stay serialized inside each shard, without forcing all GL tests
+                # onto one shard.
+                if profile in ("asan", "msvc", "ucrt64") and kind == "RESOURCE_LOCK" and value == "luminumbra_gl_context":
                     isolated_gl.add(name)
                     continue
                 if kind == "DEPENDS":
@@ -180,8 +187,8 @@ def shard_ids(profile):
     return range(1, SHARD_COUNTS[profile] + 1)
 
 
-def _partition_asan(all_tests, eligible, groups, timings):
-    timings = {} if timings is None else timings
+def _asan_weights(all_tests, timings):
+    """Prefer observed seconds, then CTest COST, then the test kind's default."""
     require(isinstance(timings, dict) and all(isinstance(key, str) and
             isinstance(value, (int, float)) and not isinstance(value, bool) and
             0 < value <= sys.float_info.max for key, value in timings.items()), "invalid timings")
@@ -190,21 +197,156 @@ def _partition_asan(all_tests, eligible, groups, timings):
         cost = next((prop["value"] for prop in test.get("properties", []) if prop["name"] == "COST"), 0)
         require(isinstance(cost, (int, float)) and not isinstance(cost, bool) and
                 0 <= cost <= sys.float_info.max, "invalid CTest COST")
-        weights[test["name"]] = timings.get(test["name"], cost or 1)
-    # Canonicalize each fixture/suite component once. Work is bounded by the
-    # discovery roster and supplied timing observations, with one sort of groups.
+        # The timing file starts at four seconds. In the December 2026 ASan
+        # reports, unlisted GoogleTest cases below that cut averaged 0.25 s.
+        # Charging a second for each of thousands of them buries the lock cost.
+        gtest = any(arg.startswith("--gtest_filter=") for arg in test.get("command", ()))
+        weights[test["name"]] = timings.get(test["name"], cost or (0.25 if gtest else 1))
+    return weights
+
+
+def _asan_locks(all_tests):
+    """RESOURCE_LOCK names held by each test, read from the CTest inventory."""
+    locks = {}
+    for test in all_tests:
+        held = sorted({value for prop in test.get("properties", []) if prop["name"] == "RESOURCE_LOCK"
+                       for value in prop["value"]})
+        if held:
+            locks[test["name"]] = held
+    return locks
+
+
+def _wall_estimate(total, longest, peak_chain, parallel):
+    """Estimated shard wall time: CTest runs `parallel` tests at once, but tests
+    holding one RESOURCE_LOCK run one after another, and no shard can finish
+    before its longest single test."""
+    return max(total / parallel, longest, peak_chain)
+
+
+def _asan_shape(names, weights, locks):
+    """Summed seconds, longest test and per-lock serial chains for one shard."""
+    chains = {}
+    for name in names:
+        for lock in locks.get(name, ()):
+            chains[lock] = chains.get(lock, 0.0) + weights[name]
+    return (sum(weights[name] for name in names), max((weights[name] for name in names), default=0.0), chains)
+
+
+def asan_forecast(all_tests, parts, timings=None):
+    """Per-shard rows (names, summed s, longest lock chain s, lock, wall s) for ASan parts."""
+    weights = _asan_weights(all_tests, {} if timings is None else timings)
+    locks = _asan_locks(all_tests)
+    parallel = PROFILES["asan"][1]
+    rows = []
+    for part in parts:
+        total, longest, chains = _asan_shape(part, weights, locks)
+        lock, chain = max(chains.items(), key=lambda item: (item[1], item[0]), default=("", 0.0))
+        rows.append((len(part), total, chain, lock, _wall_estimate(total, longest, chain, parallel)))
+    return rows
+
+
+def asan_forecast_text(all_tests, parts, timings=None, shard=None):
+    lines = ["ASan predicted shard wall time (max of summed/parallel, longest test, longest lock chain):"]
+    for index, (count, total, chain, lock, wall) in enumerate(asan_forecast(all_tests, parts, timings), 1):
+        held = f", longest lock chain {chain:.0f} s" + (f" on {lock}" if lock else "")
+        lines.append(f"  shard {index}/{len(parts)}{' (this job)' if index == shard else ''}: "
+                     f"predicted wall {wall:.0f} s ({wall / 60:.1f} min), {count} tests, summed {total:.0f} s{held}")
+    return "\n".join(lines)
+
+
+def _asan_place(items, count, parallel, cap=math.inf, *, priority="load"):
+    """Place whole groups by load, extended lock chain or projected wall time.
+
+    Score by worst wall time, then longest lock chain, then largest total.
+    Return None when no shard can take some group under the cap.
+    """
+    loads = [0.0] * count
+    held = [{} for _ in range(count)]
+    owners = []
+    for total, longest, chains, _ in items:
+        if chains:
+            candidates = []
+            for index, current in enumerate(held):
+                chain = max(current.get(lock, 0.0) + seconds for lock, seconds in chains.items())
+                if chain <= cap:
+                    cost = chain if priority == "chain" else 0
+                    if priority == "wall":
+                        # Only the new load and extended chains can raise the
+                        # worst wall time. All other bounds are common to every choice.
+                        cost = _wall_estimate(loads[index] + total, longest, chain, parallel)
+                    candidates.append((cost, loads[index], index))
+            if not candidates:
+                return None
+            owner = min(candidates)[2]
+        else:
+            owner = min(range(count), key=loads.__getitem__)
+        loads[owner] += total
+        for lock, chain in chains.items():
+            held[owner][lock] = held[owner].get(lock, 0.0) + chain
+        owners.append(owner)
+    peak = max((seconds for current in held for seconds in current.values()), default=0.0)
+    worst = _wall_estimate(max(loads), max(item[1] for item in items), peak, parallel)
+    return owners, (worst, peak, max(loads))
+
+
+def _partition_asan(all_tests, eligible, groups, timings):
+    timings = {} if timings is None else timings
+    weights = _asan_weights(all_tests, timings)
+    locks = _asan_locks(all_tests)
+    parallel = PROFILES["asan"][1]
+    # Canonicalize each fixture/suite component once for all placement passes.
     components = {id(groups[name]): groups[name] for name in eligible}
-    unique = [tuple(sorted(group)) for group in components.values()]
-    weighted = [(sum(weights[name] for name in group), group) for group in unique]
-    require(all(math.isfinite(weight) for weight, _ in weighted), "invalid group cost")
-    weighted.sort(key=lambda item: (-item[0], item[1]))
-    loads = [0.0] * SHARD_COUNTS["asan"]
+    items = []
+    for group in components.values():
+        group = tuple(sorted(group))
+        total, longest, chains = _asan_shape(group, weights, locks)
+        items.append((total, longest, chains, group))
+    require(all(math.isfinite(item[0]) for item in items), "invalid group cost")
+    items.sort(key=lambda item: (-item[0], item[3]))
+    count = SHARD_COUNTS["asan"]
+    shape = {}
+    for _, _, chains, _ in items:
+        for lock, chain in chains.items():
+            shape[lock] = shape.get(lock, 0.0) + chain
+    # Spread each lock's expensive groups before the many short tests can
+    # hide an uneven distribution behind equal totals. Prefer this placement
+    # on exact ties. Unlocked work always goes to the least loaded shard.
+    best, score = _asan_place(items, count, parallel, priority="chain")
+    if shape:
+        high = max(shape.values())
+        low = max(max(chains.values(), default=0.0) for _, _, chains, _ in items)
+        low = max(low, high / count)
+        # Load-first placement with progressively tighter caps can improve
+        # the wall time if one shard already has a large unlocked suite.
+        average = sum(item[0] for item in items) / count
+        steps = 24
+        for step in range(steps + 1):
+            # The longest individual test is fixed. Reaching both other
+            # lower bounds proves no further placement can improve the score.
+            _, peak, load = score
+            if peak <= low and load <= average:
+                break
+            cap = high * (low / high) ** (step / steps) if high > low else high
+            attempt = _asan_place(items, count, parallel, cap)
+            if attempt is not None and attempt[1] < score:
+                best, score = attempt
+
+        # A large fixture can contain very little serial work. If there is
+        # room to improve, try the longest predicted groups first, retaining
+        # the total and name ordering on ties.
+        def group_wall(item):
+            total, longest, chains, _ = item
+            return _wall_estimate(total, longest, max(chains.values(), default=0.0), parallel)
+
+        if score[0] > _wall_estimate(average, max(item[1] for item in items), low, parallel):
+            ordered = sorted(items, key=group_wall, reverse=True)
+            placement, projected = _asan_place(ordered, count, parallel, priority="wall")
+            if projected[0] < score[0]:
+                items, best = ordered, placement
     owners = {}
-    for weight, group in weighted:
-        owner = min(range(len(loads)), key=lambda index: (loads[index], index))
-        loads[owner] += weight
+    for owner, (_, _, _, group) in zip(best, items):
         owners.update((name, owner) for name in group)
-    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(len(loads))]
+    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS["asan"])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -213,7 +355,7 @@ def partition(all_tests, eligible, profile="gcc", timings=None):
     groups = relationship_groups(all_tests, eligible, profile)
     names = [test["name"] for test in all_tests]
     selected = set(eligible)
-    assignments = [[], []]
+    assignments = [[] for _ in range(SHARD_COUNTS[profile])]
     if profile == "asan":
         return _partition_asan(all_tests, eligible, groups, timings)
     else:
@@ -224,16 +366,17 @@ def partition(all_tests, eligible, profile="gcc", timings=None):
         # Unknown tests get at least a minute, or the largest known observation.
         unknown_weight = max([60.0, *timings.values()])
         unique = sorted({tuple(sorted(groups[name])) for name in eligible})
-        loads = [0.0, 0.0]
+        loads = [0.0] * SHARD_COUNTS[profile]
         if timings:
             unique.sort(key=lambda group: (-sum(timings.get(name, unknown_weight) for name in group), group))
         for group in unique:
-            owner = min(range(2), key=lambda index: (loads[index], index)) if timings else int(digest(group), 16) % 2
+            owner = (min(range(SHARD_COUNTS[profile]), key=lambda index: (loads[index], index)) if timings
+                     else int(digest(group), 16) % SHARD_COUNTS[profile])
             assignments[owner].extend(group)
             loads[owner] += sum(timings.get(name, unknown_weight) for name in group)
         # Preserve registration order for index selection; COST controls scheduling.
         owners = {name: owner for owner, part in enumerate(assignments) for name in part}
-        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(2)]
+        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS[profile])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -245,7 +388,7 @@ def _partition_validated(all_tests, eligible, profile="gcc", timings=None, *, _p
     groups = relationship_groups(all_tests, eligible, profile)
     names = [test["name"] for test in all_tests]
     selected = set(eligible)
-    assignments = [[], []]
+    assignments = [[] for _ in range(SHARD_COUNTS[profile])]
     if profile == "asan":
         return _partition_asan(all_tests, eligible, groups, timings)
     else:
@@ -256,16 +399,17 @@ def _partition_validated(all_tests, eligible, profile="gcc", timings=None, *, _p
         # Unknown tests get at least a minute, or the largest known observation.
         unknown_weight = max([60.0, *timings.values()])
         unique = sorted({tuple(sorted(groups[name])) for name in eligible})
-        loads = [0.0, 0.0]
+        loads = [0.0] * SHARD_COUNTS[profile]
         if timings:
             unique.sort(key=lambda group: (-sum(timings.get(name, unknown_weight) for name in group), group))
         for group in unique:
-            owner = min(range(2), key=lambda index: (loads[index], index)) if timings else int(digest(group), 16) % 2
+            owner = (min(range(SHARD_COUNTS[profile]), key=lambda index: (loads[index], index)) if timings
+                     else int(digest(group), 16) % SHARD_COUNTS[profile])
             assignments[owner].extend(group)
             loads[owner] += sum(timings.get(name, unknown_weight) for name in group)
         # Preserve registration order for index selection; COST controls scheduling.
         owners = {name: owner for owner, part in enumerate(assignments) for name in part}
-        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(2)]
+        assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS[profile])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -332,7 +476,7 @@ def _partition_projected(all_tests, eligible, profile="gcc", timings=None):
     # Shared grouping validates closure. Canonicalize each selected component
     # once, by its local set identity, rather than once per eligible member.
     components = {id(groups[name]): groups[name] for name in eligible}
-    assignments = [[], []]
+    assignments = [[] for _ in range(SHARD_COUNTS[profile])]
     timings = {} if timings is None else timings
     require(isinstance(timings, dict) and all(isinstance(key, str) and
             isinstance(value, (int, float)) and not isinstance(value, bool) and
@@ -342,16 +486,17 @@ def _partition_projected(all_tests, eligible, profile="gcc", timings=None):
     # Each local component is canonicalized once, including overlapping edges.
     unique = sorted(tuple(group) if len(group) == 1 else tuple(sorted(group))
                     for group in components.values())
-    loads = [0.0, 0.0]
+    loads = [0.0] * SHARD_COUNTS[profile]
     if timings:
         unique.sort(key=lambda group: (-sum(timings.get(name, unknown_weight) for name in group), group))
     for group in unique:
-        owner = min(range(2), key=lambda index: (loads[index], index)) if timings else int(digest(group), 16) % 2
+        owner = (min(range(SHARD_COUNTS[profile]), key=lambda index: (loads[index], index)) if timings
+                     else int(digest(group), 16) % SHARD_COUNTS[profile])
         assignments[owner].extend(group)
         loads[owner] += sum(timings.get(name, unknown_weight) for name in group)
     # Preserve registration order for index selection; COST controls scheduling.
     owners = {name: owner for owner, part in enumerate(assignments) for name in part}
-    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(2)]
+    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS[profile])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -564,9 +709,9 @@ def merge(directory, output, profile="gcc", evidence=True, full=False, selection
     print(f"Merged {len(observed)} tests")
 
 
-def collect(directory, prefix, attempt, full=False):
+def collect(directory, prefix, attempt, full=False, profile="gcc"):
     """Select each producer's latest attempt, preserving successful older shards."""
-    expected = (0,) if full else (1, 2)
+    expected = (0,) if full else tuple(shard_ids(profile))
     entries = sorted(directory.iterdir())
     if full and entries and all(path.is_file() for path in entries):
         # download-artifact extracts a lone pattern match straight into its path, so the
@@ -581,7 +726,7 @@ def collect(directory, prefix, attempt, full=False):
             stage.rename(directory / "shard-0")
         return
     selected = {}
-    pattern = re.compile(re.escape(prefix) + r"-shard-([012])-attempt-([1-9][0-9]*)")
+    pattern = re.compile(re.escape(prefix) + r"-shard-([0-9])-attempt-([1-9][0-9]*)")
     for path in entries:
         match = pattern.fullmatch(path.name)
         require(match is not None and path.is_dir(), "unexpected shard artifact")
@@ -606,6 +751,82 @@ def collect(directory, prefix, attempt, full=False):
             for destination in exposed:
                 shutil.rmtree(destination)
             raise
+
+
+def measured_times(junit):
+    """Return {test name: wall seconds} from a merged CTest JUnit file."""
+    times = {}
+    for case in ET.parse(junit).getroot().iter("testcase"):
+        name = case.get("name")
+        try:
+            seconds = float(case.get("time", ""))
+        except ValueError:
+            continue
+        if name and math.isfinite(seconds) and seconds >= 0:
+            times[name] = seconds
+    return times
+
+
+def drift_findings(measured, timings, selection=None):
+    """Compare measured seconds with timings entries; an unlisted test counts as 1 s.
+
+    Returns (stale, unlisted_slow, dead_keys). Stale rows are (name, recorded,
+    measured) with |recorded - measured| > DRIFT_DELTA and a ratio above
+    DRIFT_RATIO. A light run legitimately omits the reviewed heavy names, so
+    those keys are not dead then.
+    """
+    stale = []
+    slow = []
+    for name, seconds in measured.items():
+        if name in timings:
+            recorded = float(timings[name])
+            low, high = sorted((recorded, seconds))
+            if high - low > DRIFT_DELTA and high > DRIFT_RATIO * low:
+                stale.append((name, recorded, seconds))
+        elif seconds >= DRIFT_UNLISTED:
+            slow.append((name, 1.0, seconds))
+    absent = HEAVY_NAMES if selection == "light" else frozenset()
+    dead = sorted(key for key in timings if key not in measured and key not in absent)
+    stale.sort(key=lambda row: (-abs(row[1] - row[2]), row[0]))
+    slow.sort(key=lambda row: (-row[2], row[0]))
+    return stale, slow, dead
+
+
+def drift_report(measured, timings, selection=None):
+    """Return (finding count, markdown) for the step summary."""
+    stale, slow, dead = drift_findings(measured, timings, selection)
+    total = len(stale) + len(slow) + len(dead)
+    lines = ["### ASan shard timings drift (warn-only)", ""]
+    if not total:
+        lines.append(f"No drift: {len(measured)} measured tests agree with the timings file.")
+        return 0, "\n".join(lines) + "\n"
+    lines += [f"{total} finding(s). Refresh `tools/ci/asan_timings.json` from this run; the job is not failed.", ""]
+
+    def table(title, rows):
+        if rows:
+            lines.extend([f"**{title}** ({len(rows)})", "", "| test | recorded s | measured s |", "| --- | ---: | ---: |"])
+            lines.extend("| `{}` | {:.0f} | {:.0f} |".format(name.replace("|", "\\|"), recorded, seconds)
+                         for name, recorded, seconds in rows[:DRIFT_ROWS])
+            lines.extend([f"| ... {len(rows) - DRIFT_ROWS} more | | |"] if len(rows) > DRIFT_ROWS else [])
+            lines.append("")
+
+    table(f"Stale: off by more than {DRIFT_DELTA:.0f} s and {DRIFT_RATIO:.0f}x", stale)
+    table(f"Unlisted and at least {DRIFT_UNLISTED:.0f} s", slow)
+    if dead:
+        lines.extend([f"**Dead keys: match no test in this run** ({len(dead)})", ""])
+        lines.extend(f"- `{key}`" for key in dead[:DRIFT_ROWS])
+        lines.extend([f"- ... {len(dead) - DRIFT_ROWS} more"] if len(dead) > DRIFT_ROWS else [])
+        lines.append("")
+    return total, "\n".join(lines)
+
+
+def drift(junit, timings_path, selection=None):
+    count, text = drift_report(measured_times(junit), read_json(timings_path), selection)
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+            handle.write(text)
+    return count
 
 
 def gate(result, cpp, cancelled, event, draft, qualification, enabled, classification):
@@ -650,16 +871,35 @@ def main(default_profile="gcc", legacy_evidence=False):
         sub.add_argument("--prefix", required=True)
         sub.add_argument("--attempt", type=int, required=True)
         sub.add_argument("--full", action="store_true")
+        sub.add_argument("--profile", choices=PROFILES, required=True)
+    sub = commands.add_parser("drift")
+    if not gate_only:
+        sub.add_argument("--junit", type=Path, required=True)
+        sub.add_argument("--timings", type=Path, required=True)
+        sub.add_argument("--needs-heavy", default="")
+        sub.add_argument("--selection", choices=("full", "light", "heavy"))
     sub = commands.add_parser("gate")
     for key in ("result", "cpp", "cancelled", "event", "draft", "qualification", "enabled", "classification"):
         sub.add_argument("--" + key, required=True)
     args = parser.parse_args()
+    if args.mode == "drift":
+        # Warn-only: a malformed input is reported but never fails the job.
+        try:
+            drift(args.junit, args.timings, selection_policy(args.needs_heavy, args.selection))
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as error:
+            print(f"CTest drift report skipped: {error}", file=sys.stderr)
+        return 0
     try:
         if args.mode == "plan":
             names = planned_roster(args.directory)
             require(all(any(suite in name for name in names) for suite in args.require_suite), "missing expected CTest suite")
-            prefab = plan(args.directory, args.shard, args.profile, read_json(args.timings) if args.timings else None,
+            timings = read_json(args.timings) if args.timings else None
+            prefab = plan(args.directory, args.shard, args.profile, timings,
                           selection_policy(args.needs_heavy, args.selection))
+            if args.profile == "asan" and args.shard != 0:
+                manifest = read_json(args.directory / "ctest.partition.json")
+                print(asan_forecast_text(inventory(read_json(args.directory / "ctest.all.json")),
+                                         manifest["partitions"], timings, args.shard))
             if os.environ.get("GITHUB_OUTPUT"):
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
                     handle.write(f"prefab={'true' if prefab else 'false'}\n")
@@ -669,7 +909,7 @@ def main(default_profile="gcc", legacy_evidence=False):
             merge(args.directory, args.output, args.profile, evidence=not legacy_evidence, full=args.full,
                   selection=selection_policy(args.needs_heavy, args.selection), reason=args.reason)
         elif args.mode == "collect":
-            collect(args.directory, args.prefix, args.attempt, args.full)
+            collect(args.directory, args.prefix, args.attempt, args.full, args.profile)
         else:
             route = gate(args.result, args.cpp, args.cancelled, args.event, args.draft, args.qualification, args.enabled, args.classification)
             print(f"route: {route}")

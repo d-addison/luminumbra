@@ -3,14 +3,15 @@
 
 A gate CI never runs isn't a gate: these fixtures pin every objective flag the
 WorldVisualSweep critique can raise, so a threshold edit that silently stops
-catching a defect fails here. Pure numpy (no Pillow / no disk) -- each fixture
-builds a synthetic RGB array that should trip exactly the targeted defect and
-asserts analyze_array() raises it. Run directly; exits non-zero on any failure.
+catching a defect fails here. Most fixtures use synthetic RGB arrays. The plant
+checks also exercise the PPM and material mask reader in a temporary directory. Run directly; exits non-zero on any failure.
 
   python tools/test_visual_critique.py
 """
-import os, sys
-from unittest.mock import patch
+import json, os, sys
+import tempfile
+from pathlib import Path
+from unittest.mock import mock_open, patch
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +36,21 @@ def check(name, arr, meta, expect_present=(), expect_absent=()):
         if f in flags:
             _failures.append(f"[{name}] flag {f!r} should NOT fire but got {sorted(flags)}")
     return res
+
+# Keep the image fixed while changing only the submitted model counts.
+def model_row(lods, proxies, triangles):
+    return dict(lod_histogram=lods, merged_proxies=proxies,
+                visible_instances=sum(lods) + proxies, submitted_triangles=triangles)
+
+
+detail_flag = "TRIANGLES_PER_VISIBLE_INSTANCE"
+empty = model_row([0, 0, 0, 0, 0], 0, 0)
+forced = model_row([0, 0, 0, 8192, 0], 0, 8192 * 2400)
+tail = model_row([0, 0, 0, 0, 8191], 1, 8192 * 600)
+check("forced_lod3", frame(100), {"model_detail": dict(gbuffer=forced, glass=empty)},
+      expect_present=[detail_flag])
+check("lod4_and_proxy", frame(100), {"model_detail": dict(gbuffer=tail, glass=empty)},
+      expect_absent=[detail_flag])
 
 # --- DEAD_BLACK_FRAME: >92% near-black pixels ---
 check("dead_black", frame(0), {}, expect_present=["DEAD_BLACK_FRAME"])
@@ -403,12 +419,189 @@ for key, value, flag, extra in (
         check('clear_excluded', a, dict(native, tod=tod, storm=False, cloud_coverage=.2),
               expect_absent=[flag])
 
+# --- issue #1873 single-frame detectors are wired into every sweep cell ---
+# (the detectors themselves are pinned in tools/test_frame_defects.py; these fixtures
+# prove analyze_array routes cell labels into them and that clean cells stay clean)
+import test_frame_defects as tfd  # noqa: E402
+dusk_cell = {"tod": "dusk", "weather": "clear", "angle": "yaw000", "season": "summer"}
+noon_cell = {"tod": "noon", "weather": "clear", "angle": "yaw000", "season": "summer"}
+check("sweep_edge_wedge", tfd.with_edge_wedge(tfd.clean_scene()), noon_cell,
+      expect_present=["EDGE_BLACK_WEDGE"])
+check("sweep_floating_dots", tfd.with_specks(tfd.clean_scene()), noon_cell,
+      expect_present=["BRIGHT_SPECKS"])
+check("sweep_floating_dots_storm", tfd.with_specks(tfd.clean_scene()),
+      dict(noon_cell, weather="storm", storm=True), expect_absent=["BRIGHT_SPECKS"])
+check("sweep_dusk_fog_wedge", tfd.with_fog_wedge(tfd.fog_scene()), dusk_cell,
+      expect_present=["DUSK_FOG_WEDGE"])
+check("sweep_noon_fog_wedge_is_out_of_scope", tfd.with_fog_wedge(tfd.fog_scene()), noon_cell,
+      expect_absent=["DUSK_FOG_WEDGE"])
+check("sweep_canopy_shadow", tfd.shaded_scene((72, 44, 20)), noon_cell,
+      expect_present=["CANOPY_SHADOW_ORANGE"])
+check("sweep_canopy_shadow_dusk_is_out_of_scope", tfd.shaded_scene((72, 44, 20)), dusk_cell,
+      expect_absent=["CANOPY_SHADOW_ORANGE"])
+for name, cell in (("noon", noon_cell), ("dusk", dusk_cell)):
+    check("sweep_clean_" + name, tfd.clean_scene(), cell,
+          expect_absent=sorted(tfd.fd.FLAGS))
+json.dumps(vc.analyze_array(tfd.with_fog_wedge(tfd.fog_scene()), dusk_cell)["metrics"])  # JSON-serialisable
+
+# The plant gate sees the mask alone, even against more saturated grass.
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / 'frame_0059.ppm'
+    path.with_suffix('.grow.pgm').write_bytes(
+        b'P5\n12 10\n255\n' + bytes([201])*20 + bytes([202])*4 + bytes([3])*96)
+    def plant_scene(leaf, grass):
+        path.write_bytes(b'P6\n12 10\n255\n' + bytes(leaf)*20 + bytes((80, 70, 60))*4 + bytes(grass)*96)
+        return vc.analyze_scene(path)
+    neon, sage = (5, 240, 10), (88, 126, 76)
+    assert 'PLANT_OVERSATURATED' in plant_scene(neon, sage)['flags']
+    clean = plant_scene(sage, neon)
+    assert 'PLANT_OVERSATURATED' not in clean['flags']
+    assert clean['metrics']['plant_pixels'] == 24
+    # With four bark pixels at 0.25 saturation, the leaf limit is 0.73.
+    assert 'PLANT_OVERSATURATED' in plant_scene((26, 100, 26), sage)['flags']
+    assert 'PLANT_OVERSATURATED' not in plant_scene((28, 100, 28), sage)['flags']
+
+# A moon is expected only where the camera projects it above the horizon.
+# Noon is time zero. At midnight and neutral tilt the moon is at (0,1,-.2).
+night = dict(tod="night", weather="clear", time_of_day=.5, cloud_coverage=0.,
+             camera=dict(yaw=-90., pitch=78.69, fov=60.))
+a = frame((25, 32, 64))
+a[H//2, W//2] = 240  # a lone star cannot stand in for the disc
+check("missing_moon", a, night, expect_present=["MOON_DISC_MISSING"])
+check("offscreen_moon", a, dict(night, camera=dict(yaw=-90., pitch=0., fov=45.)),
+      expect_absent=["MOON_DISC_MISSING"])
+check("overcast_moon", a, dict(night, cloud_coverage=.9), expect_absent=["MOON_DISC_MISSING"])
+a[40:50, :] = 220
+check("bright_stripe", a, night, expect_present=["MOON_DISC_MISSING"])
+yy, xx = np.indices((H, W))
+a = frame((25, 32, 64))
+a[(xx-60)**2 + (yy-45)**2 <= 4**2] = (224, 222, 211)
+check("compact_moon", a, night, expect_absent=["MOON_DISC_MISSING"])
+
+# Native manifests provide seasonal tilt. A neutral-season projection would
+# miss this moon, even though it is centred in the captured frame.
+def critique_scene(a, config):
+    with patch.object(vc, "load", return_value=a), patch("builtins.open", mock_open(read_data=json.dumps(config))):
+        return vc.analyze_scene("capture.ppm", "capture.json")
+
+
+manifest = dict(camera=dict(forward=[0., .8, -.6], vertical_fov_degrees=60),
+                render_settings=dict(weather_type=0, time_of_day=.5, cloud_coverage=.2,
+                                     sun_direction_x=0., sun_direction_y=.8, sun_direction_z=-.6))
+assert critique_scene(a, manifest)["metrics"]["moon_disc_pixels"] == 49
+assert "MOON_DISC_MISSING" in critique_scene(frame(30), manifest)["flags"]
+
+level = dict(tod="night", weather="clear", angle="yaw120")
+a = frame((46, 63, 118))
+a[42:] -= 32
+check("night_band", a, level, expect_present=["NIGHT_HORIZON_BAND"])
+# A steep ramp without any isolated step (the old detector misses this).
+ramp = np.full((360, 480, 3), 104., dtype=np.float32)
+ramp -= np.clip((np.arange(360)-155)*4, 0, 68)[:, None, None]
+check("steep_night", ramp, dict(level, camera=dict(yaw=0, pitch=0, fov=45)),
+      expect_present=["NIGHT_HORIZON_BAND"], expect_absent=["HORIZON_ROW_STEP"])
+a = frame((46, 63, 118)) - np.clip((yy-30)*2, 0, 32)[..., None]
+check("soft_night", a, level, expect_absent=["NIGHT_HORIZON_BAND"])
+# Thin green grass at the horizon and the frame border are not aurora edges.
+a = frame((12, 19, 45))
+a[42:48] = (30, 90, 15)
+a[4:33, 32:94] = (30, 114, 100)
+check("aurora_rectangle", a, level, expect_present=["AURORA_STRAIGHT_EDGE"])
+check("storm_excludes_aurora", a, dict(level, storm=True), expect_absent=["AURORA_STRAIGHT_EDGE"])
+
+
+def soft_curtain(distance):
+    weight = np.clip(distance, 0, 1)[..., None]
+    return (12, 19, 45) + weight*weight*(3-2*weight) * np.array((18, 95, 55))
+
+
+# Both masks are feathered enough to pass the existing seam and step rules.
+y, x = np.indices((180, 240))
+soft = soft_curtain(np.minimum(28-abs(y-36), 62-abs(x-126))/18)
+check("aurora_soft_rectangle", soft, level, expect_present=["AURORA_STRAIGHT_EDGE"],
+      expect_absent=["AURORA_PANEL_STEPS", "SKY_VERTICAL_SEAM", "HORIZON_ROW_STEP"])
+curved = soft_curtain(1-((x-y-56)/30)**2-((y-37)/32)**2)
+check("slanted_curtain", curved, level, expect_absent=["AURORA_STRAIGHT_EDGE", "SKY_VERTICAL_SEAM"])
+
+storm_scene = dict(weather="storm", tod="dusk", storm=True)
+a = frame((62, 65, 72))
+a[H//2:] = (97, 92, 64)
+check("olive_fog", a, storm_scene, expect_present=["STORM_FOG_TINT"])
+assert "STORM_FOG_TINT" in critique_scene(a, dict(weather=dict(type="storm", intensity=1),
+                                                  time_of_day=.24, clouds=dict(coverage=.9)))["flags"]
+check("warm_clear", a, level, expect_absent=["STORM_FOG_TINT"])
+a[H//2:] = (92, 90, 80)  # olive even below the general chroma ceiling
+check("subtle_olive", a, storm_scene, expect_present=["STORM_FOG_TINT"])
+a[H//2:] = (80, 86, 115)
+check("saturated_fog", a, storm_scene, expect_present=["STORM_FOG_TINT"])
+a[H//2:] = (64, 68, 73)
+check("grey_fog", a, storm_scene, expect_absent=["STORM_FOG_TINT"])
+a[(xx-50)**2 + (yy-68)**2 <= 12**2] = (40, 78, 33)
+for tod in ("noon", "dusk"):
+    check("disc_card", a, dict(storm_scene, tod=tod), expect_present=["SHRUB_DISC"],
+          expect_absent=["STORM_FOG_TINT"])
+a = frame((64, 68, 73))
+a[(xx-50)**2 + 3*(yy-68)**2 <= 12**2] = (40, 78, 33)
+a[56:80, 75:99] = (40, 78, 33)
+check("leaf_and_square", a, storm_scene, expect_absent=["SHRUB_DISC"])
+def check_chunk_edges():
+    # Downward 90-degree pinhole at y=32. Each 16 m cell projects to 64 px.
+    # The camera is over negative world coordinates, 4 m off a grid crossing.
+    view = np.array([[1, 0, 0, 12], [0, 0, -1, -16], [0, 1, 0, -32], [0, 0, 0, 1]])
+    projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, .1], [0, 0, -1, 0]])
+    meta = {"camera": {"matrix_order": "column_major", "position": [-12, 32, -16],
+                       "view": view.T.flatten().tolist(), "projection": projection.T.flatten().tolist()},
+            "ground_y": 0}
+    light, grass = "CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"
+    clean = np.full((256, 256, 3), 80., dtype=np.float32)
+    patch = clean.copy()
+    patch[64:128, 48:112] = 115
+    result = check("chunk_luma", patch, meta, [light], [grass])
+    assert abs(result["metrics"]["chunk_edges"]["luma"]["step"] - 35) < .001
+    # Equal luminance, changed green coverage. Roll both axes off-grid as a control.
+    patch[64:128, 48:112] = (40, (80 - .2848*40)/.7152, 40)
+    result = check("chunk_grass", patch, meta, [grass], [light])
+    assert result["metrics"]["chunk_edges"]["grass"]["step"] == 1
+    check("chunk_off_grid", np.roll(patch, (23, 18), axis=(0, 1)), meta, [], [grass, light])
+    noise = np.random.default_rng(2643).normal(0, 5, clean.shape)
+    check("chunk_textured", clean + noise, meta, [], [grass, light])
+    check("chunk_no_plane", patch, {"camera": meta["camera"]}, [], [grass, light])
+
+
+check_chunk_edges()
+
+# --- TINT_REGRESSION & NIGHT_READABILITY_FLOOR (issue #2459) ---
+base_neutral = frame((112.0, 114.0, 116.0))
+check("tint_regression_baseline_clean", base_neutral, {"baseline_rgb": base_neutral},
+      expect_absent=["TINT_REGRESSION"])
+shifted_tint = np.clip(base_neutral + np.array((14.0, -5.0, -9.0), dtype=np.float32), 0, 255)
+check("tint_regression_seeded_shift", shifted_tint, {"baseline_rgb": base_neutral},
+      expect_present=["TINT_REGRESSION"])
+check("tint_regression_approved_exempt", shifted_tint,
+      {"baseline_rgb": base_neutral, "approved_tint_scene": True},
+      expect_absent=["TINT_REGRESSION"])
+
+readable_night = frame((18.0, 21.0, 28.0))
+readable_night[20:65, 30:90] = (34.0, 38.0, 48.0)
+readable_night[38:46, 56:64] = (180.0, 145.0, 90.0)
+check("night_readability_baseline_ok", readable_night, {"require_night_readability": True},
+      expect_absent=["NIGHT_READABILITY_FLOOR"])
+darkened_night = np.clip(readable_night * 0.25, 0, 255)
+check("night_readability_darkened_fail", darkened_night, {"require_night_readability": True},
+      expect_present=["NIGHT_READABILITY_FLOOR"])
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
-raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
+raised = {"PLANT_OVERSATURATED", "DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
           "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE",
           "SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
-          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"}
+          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS",
+          "CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"} | set(tfd.fd.FLAGS)
+raised.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
+               "STORM_FOG_TINT", "SHRUB_DISC"})
+raised.update({"LUMA_TILE_REPEAT", "SKY_SILHOUETTE_REPEAT", "PATCH_REPEAT"})
+raised.update({"TINT_REGRESSION", "NIGHT_READABILITY_FLOOR"})
+raised.add(detail_flag)
 assert raised == vc.HARD_FLAGS
 missing = raised - vc.HARD_FLAGS
 if missing:

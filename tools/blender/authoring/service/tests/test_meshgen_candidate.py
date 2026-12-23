@@ -20,6 +20,10 @@ from luminumbra_author.meshgen_config import resolve
 from luminumbra_author.meshgen_provenance import build_evidence
 from test_meshgen_config import project_fixture
 from luminumbra_author import file_io
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from fault_paths import same_path
+from hang_guard import HANG_GUARD_SECONDS
 
 
 JOB = digest(b'job')[:32]
@@ -30,7 +34,7 @@ SECOND = digest(b'second')[:32]
 class CandidateStorage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.project = Path(self.tmp.name)
+        self.project = Path(self.tmp.name).resolve()
         self.store = CandidateStore(self.project)
         self.members = members()
 
@@ -252,12 +256,14 @@ class CandidateStorage(unittest.TestCase):
                     candidate, area = store.paths(JOB)
                     retained = store.root/'retained.bin'; retained.write_bytes(b'x')
 
+                    observed = []
                     @contextmanager
                     def retained_usage(directory):
                         with scandir(directory) as entries:
                             wrapped = []
                             for entry in entries:
-                                if Path(entry.path) == retained:
+                                if same_path(entry.path, retained):
+                                    observed.append(entry.path)
                                     info = entry.stat(follow_symlinks=False)
                                     fields = {name: getattr(info, name) for name in dir(info) if name.startswith('st_')}
                                     fields['st_size'] = used_mib*1024**2
@@ -278,6 +284,7 @@ class CandidateStorage(unittest.TestCase):
                     with patch('luminumbra_author.meshgen_candidate.os.scandir', retained_usage):
                         if cap == 64: self.refusal('candidate.limit', mutate)
                         else: mutate()
+                    self.assertTrue(observed, "retained usage injection never fired")
                     if cap == 64:
                         self.assertEqual(store._head_path(JOB).read_bytes(), head)
                         self.assertFalse(destination.exists())
@@ -321,18 +328,18 @@ class CandidateStorage(unittest.TestCase):
                 def hold_after_admission(incoming, byte_limit):
                     quota(incoming, byte_limit)
                     admitted.set()
-                    self.assertTrue(resume.wait(5), 'Publication was not released.')
+                    self.assertTrue(resume.wait(HANG_GUARD_SECONDS), 'Publication was not released.')
 
                 try:
                     with patch.object(stores[0], '_quota', side_effect=hold_after_admission):
                         with ThreadPoolExecutor(max_workers=1) as pool:
                             first = pool.submit(mutate, 0)
                             try:
-                                self.assertTrue(admitted.wait(5), 'First document did not reach quota admission.')
+                                self.assertTrue(admitted.wait(HANG_GUARD_SECONDS), 'First document did not reach quota admission.')
                                 self.refusal('busy', lambda: mutate(1))
                             finally:
                                 resume.set()
-                            first.result(timeout=5)
+                            first.result(timeout=HANG_GUARD_SECONDS)
                     self.refusal('candidate.limit', lambda: mutate(1))
                     if operation == 'import':
                         self.assertEqual(destinations[0].read_bytes(), evidence['candidate.glb'])
@@ -648,7 +655,7 @@ ledger.commit_success(job, lambda: store.publish(job, members()))
 """
         bootstrap = 'import sys; sys.path[:0]='+repr([str(service), str(tests)])+'; exec('+repr(source)+')'
         completed = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project)],
-                                   capture_output=True, text=True, timeout=10)
+                                   capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(completed.returncode, 23, completed.stderr)
         job = completed.stdout.strip()
         from luminumbra_author.meshgen_candidate import CandidateLedger
@@ -697,7 +704,7 @@ ledger.commit_success(job, lambda: store.publish(job, members()))
         destination = area/'import-private'/'snapshot.glb'
         actual = self.store._write
         def replace_source(path, data, decoded=None):
-            if path == destination: (candidate/'candidate.glb').write_bytes(b'replaced after validation')
+            if same_path(path, destination): (candidate/'candidate.glb').write_bytes(b'replaced after validation')
             actual(path, data, decoded)
         with patch.object(self.store, '_write', side_effect=replace_source):
             snapshot = self.store.stage_for_import(JOB, receipt['candidate']['sha256'], receipt['candidate']['provenance_sha256'], destination)
@@ -857,7 +864,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
         bootstrap = 'import sys; sys.path[:0]='+repr([str(service), str(tests)])+'; exec('+repr(source)+')'
         for mode in modes:
             with self.subTest(mode=mode):
-                result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), JOB, mode], capture_output=True, text=True, timeout=10)
+                result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), JOB, mode], capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 23, result.stderr)
                 store = CandidateStore(self.project, mode)
                 self.assertEqual(len(store.recover_attestation(JOB)), 1)
@@ -970,7 +977,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
         for mode in ('candidate_first', 'head_first', 'head_committed'):
             with self.subTest(mode=mode):
                 result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), mode, JOB],
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 23, result.stderr)
                 fresh = CandidateStore(self.project, mode)
                 recovered = fresh.recover_attestation(JOB)

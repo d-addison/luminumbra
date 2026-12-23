@@ -3,19 +3,28 @@
 
 import argparse
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+import time
 
 
 # main (RC and final cuts) needs the validator's release record and the native
 # verdicts. devel only reports CI readiness for promotion: its record and verdicts
 # cannot exist before the version change reaches main.
-REQUIRED_GATES = ("release-gates", "native-evidence")
-PROMOTE_GATES = ("release-gates",)
+REQUIRED_GATES = ("release-gates", "native-evidence", "windows-hosted")
+PROMOTE_GATES = ("release-gates", "windows-self-hosted", "windows-hosted")
+# Three days tolerates two missed daily runs without hiding a multi-week gap.
+WINDOWS_MAX_AGE_DAYS = 3
+# Discover delayed/queued runs too; freshness is measured at job completion.
+WINDOWS_DISCOVERY_DAYS = 35
+WINDOWS_WORKFLOW = "398983695"
+WINDOWS_PATH = ".github/workflows/windows-daily.yml"
 VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-dev|-rc\.([1-9]\d*))?")
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 MILESTONE = re.compile(r"^v?(\d+\.\d+\.\d+)(?=$|\s|[:—–-])")
@@ -71,7 +80,7 @@ def tag_matches_version(tag, version_text) -> str | None:
 def decide(version_text, branch, head_sha, milestones, gates, tags, *,
            main_version_text=None, branches=None, open_prs=None,
            devel_in_main=None, releases=None, devel_version_text=None,
-           resumable_branches=None) -> Decision:
+           resumable_branches=None, weekly_rc=False) -> Decision:
     """Fail closed on incomplete inputs, in the documented decision order.
 
     Every tag is cut on main, because the release validator only qualifies commits
@@ -100,7 +109,7 @@ def decide(version_text, branch, head_sha, milestones, gates, tags, *,
     try:
         return _decide(version_text, branch, head_sha, milestones, gates, tags,
                        main_version_text, branches, open_prs, devel_in_main, releases, devel_version_text,
-                       resumable_branches)
+                       resumable_branches, weekly_rc)
     except Exception:
         # Malformed captured data must never turn a scheduled decision into a cut.
         return _noop("Malformed release input prevents a cut.")
@@ -282,8 +291,8 @@ def _bump_devel(core, head_sha, entries, branches, open_prs, resumable):
                     "devel", following)
 
 
-def _milestone_refusal(entries, core):
-    """Return a NOOP unless the single milestone for core is open, empty and had closed work."""
+def _milestone_refusal(entries, core, *, allow_open_issues=False):
+    """Return a NOOP unless the single milestone for core is open and valid (and empty unless weekly RC)."""
     matches = [milestone for found, milestone in entries if found == core]
     if not matches:
         return _noop(f"VERSION {core} has no milestone (mismatch).")
@@ -295,7 +304,7 @@ def _milestone_refusal(entries, core):
     open_issues = milestone.get("open_issues")
     if type(open_issues) is not int or open_issues < 0:
         return _noop("Milestone has invalid open issues count.")
-    if open_issues != 0:
+    if not allow_open_issues and open_issues != 0:
         return _noop(f"Milestone has {open_issues} open issues.")
     closed_issues = milestone.get("closed_issues")
     if type(closed_issues) is not int or closed_issues < 1:
@@ -305,7 +314,8 @@ def _milestone_refusal(entries, core):
 
 def _decide(version_text, branch, head_sha, milestones, gates, tags,
             main_version_text=None, branches=None, open_prs=None,
-            devel_in_main=None, releases=None, devel_version_text=None, resumable_branches=None):
+            devel_in_main=None, releases=None, devel_version_text=None, resumable_branches=None,
+            weekly_rc=False):
     resumable = resumable_branches if isinstance(resumable_branches, (list, set, tuple, frozenset)) and all(
         isinstance(name, str) for name in resumable_branches) else ()
     version = _version(version_text)
@@ -350,8 +360,12 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     # A tag already cut at this head is resumed or finalized after the gates, and a
     # resumed release is not gated on the milestone, which cannot undo the cut.
     cut_at_head = (final_tag in tags) if kind == "final" else str(tags.get(rc_tag, "")).lower() == head_sha
+    # Weekly automated RC runs allow promoting devel and cutting main RCs even
+    # while the open milestone still has remaining issues. Finalization
+    # (FINALIZE / CUT-FINAL) always requires open_issues == 0.
+    allow_open_for_weekly = bool(weekly_rc and (branch == "devel" or (branch == "main" and kind == "rc")))
     if not cut_at_head:
-        refusal = _milestone_refusal(entries, core)
+        refusal = _milestone_refusal(entries, core, allow_open_issues=allow_open_for_weekly)
         if refusal:
             return refusal
 
@@ -360,6 +374,8 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     if gates["commit"].lower() != head_sha:
         return _noop("Gate results are stale: commit differs from head.")
     results = gates.get("results")
+    if branch == "main" and isinstance(results, dict) and results.get("release-gates") == "waiting":
+        return _noop(f"waiting for CI on {head_sha}")
     for name in (PROMOTE_GATES if branch == "devel" else REQUIRED_GATES):
         if not isinstance(results, dict) or results.get(name) != "pass":
             return _noop(f"Required gate {name} is missing or not pass.")
@@ -381,8 +397,147 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
             return refusal
         return _finalize(
             core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text, resumable)
-    return Decision("CUT-RC", rc_tag, head_sha,
-                    "Milestone is empty and every required gate passed for main.")
+    reason = (
+        "Weekly RC cadence active and every required gate passed for main."
+        if allow_open_for_weekly
+        else "Milestone is empty and every required gate passed for main."
+    )
+    return Decision("CUT-RC", rc_tag, head_sha, reason)
+
+
+def _windows_time(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        raise ValueError("Invalid Windows evidence timestamp")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _windows_pages(api, endpoint, field):
+    pages = api(endpoint)
+    # GitHub limits filtered workflow searches to 1000 runs. Refuse truncation;
+    # jobs/artifacts use the same explicit bound, across every returned page.
+    if not isinstance(pages, list) or not 1 <= len(pages) <= 10:
+        raise ValueError("Incomplete Windows API pages")
+    rows = []
+    total = None
+    for page in pages:
+        if (not isinstance(page, dict) or type(page.get("total_count")) is not int
+                or not 0 <= page["total_count"] <= 1000
+                or not isinstance(page.get(field), list) or len(page[field]) > 100):
+            raise ValueError("Malformed Windows API page")
+        if total is not None and total != page["total_count"]:
+            raise ValueError("Windows API changed during pagination")
+        total = page["total_count"]
+        rows.extend(page[field])
+    if len(rows) != total or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Partial Windows API response")
+    ids = [row.get("id") for row in rows]
+    if any(type(identity) is not int or identity <= 0 for identity in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Invalid or duplicate Windows API identity")
+    return rows
+
+
+def windows_gates(repository, head, now, api, is_ancestor):
+    """Evaluate captured API pages and ancestry, with an explicit UTC decision time.
+
+    Artifact names bind the actual checkout SHA, not the scheduled run's main SHA.
+    Only the current attempt's green jobs on the expected runners qualify. All
+    scans are bounded to 1000 runs, each with at most 1000 jobs/artifacts.
+    """
+    if (not isinstance(repository, str) or not isinstance(head, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(part in (".", "..") for part in repository.split("/")) or not SHA.fullmatch(head)):
+        raise ValueError("Invalid Windows repository or candidate")
+    head = head.lower()
+    current = _windows_time(now)
+    cutoff = current - timedelta(days=WINDOWS_MAX_AGE_DAYS)
+    discovery = current - timedelta(days=WINDOWS_DISCOVERY_DAYS)
+    prefix = f"repos/{repository}/actions"
+    runs = _windows_pages(api, f"{prefix}/workflows/{WINDOWS_WORKFLOW}/runs?"
+                          f"created={discovery.strftime('%Y-%m-%dT%H:%M:%SZ')}..{now}&per_page=100", "workflow_runs")
+    results = {"windows-self-hosted": "fail", "windows-hosted": "fail"}
+    for run in runs:
+        if (run.get("workflow_id") != int(WINDOWS_WORKFLOW) or run.get("path") != WINDOWS_PATH
+                or run.get("event") not in ("schedule", "workflow_dispatch")
+                or run.get("head_branch") not in ("main", "devel")):
+            continue
+        attempt = run.get("run_attempt")
+        created = _windows_time(run.get("created_at"))
+        if type(attempt) is not int or attempt <= 0 or not discovery <= created <= current:
+            raise ValueError("Invalid Windows run metadata")
+        workflow_sha = run.get("head_sha")
+        if not isinstance(workflow_sha, str) or not SHA.fullmatch(workflow_sha):
+            raise ValueError("Invalid Windows workflow revision")
+        # head_branch alone cannot distinguish a branch from a same-named tag.
+        # The workflow code must itself belong to fetched trusted history.
+        if not any(is_ancestor(workflow_sha, ref) for ref in
+                   ("refs/remotes/origin/main", "refs/remotes/origin/devel")):
+            continue
+        run_id = run["id"]
+        jobs = _windows_pages(api, f"{prefix}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        artifacts = _windows_pages(api, f"{prefix}/runs/{run_id}/artifacts?per_page=100", "artifacts")
+        green = {}
+        names = set()
+        for job in jobs:
+            name, labels = job.get("name"), job.get("labels")
+            if not isinstance(name, str) or not isinstance(labels, list) or any(not isinstance(label, str) for label in labels):
+                raise ValueError("Invalid Windows job metadata")
+            if name in names:
+                raise ValueError("Duplicate Windows job name")
+            names.add(name)
+            if job.get("status") == "completed" and job.get("conclusion") == "success":
+                completed = _windows_time(job.get("completed_at"))
+                if max(cutoff, created) <= completed <= current:
+                    green[name] = {label.lower() for label in labels}
+        proofs = {}
+        hosted = False
+        for artifact in artifacts:
+            if not isinstance(artifact.get("name"), str) or type(artifact.get("expired")) is not bool:
+                raise ValueError("Invalid Windows artifact metadata")
+            if artifact["expired"]:
+                continue
+            name = artifact["name"]
+            if name == f"hosted-msvc-compile-{head}-{run_id}-{attempt}":
+                hosted = True
+            match = re.fullmatch(r"(msvc|ucrt64)-junit-([0-9a-f]{40})-" + str(run_id)
+                                 + r"-shard-([012])-attempt-" + str(attempt), name)
+            if match:
+                proofs.setdefault(match[2], {}).setdefault(match[1], set()).add(match[3])
+        hosted_labels = green.get("Windows / Hosted MSVC compile", set())
+        if hosted and "windows-2025" in hosted_labels and "self-hosted" not in hosted_labels:
+            results["windows-hosted"] = "pass"
+        self_labels = {"self-hosted", "windows", "x64", "lum-windows"}
+        if all(self_labels <= green.get(f"build / Windows / {lane}", set())
+               for lane in ("MSVC", "MSYS2 UCRT64")):
+            for sha, lanes in proofs.items():
+                if all(lanes.get(lane) in ({"0"}, {"1", "2"}) for lane in ("msvc", "ucrt64")) and is_ancestor(sha, head):
+                    results["windows-self-hosted"] = "pass"
+    return results
+
+
+def capture_windows_gates(repository, head, now):
+    # One deadline bounds all pagination, API requests and ancestry subprocesses.
+    deadline = time.monotonic() + 120
+
+    def command(arguments):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Windows evidence deadline expired")
+        return subprocess.run(arguments, capture_output=True, text=True, encoding="utf-8",
+                              timeout=remaining, check=False)
+
+    def api(endpoint):
+        response = command(["gh", "api", "--paginate", "--slurp", endpoint])
+        if response.returncode:
+            raise ValueError("Windows API request failed")
+        return json.loads(response.stdout)
+
+    def ancestor(sha, candidate):
+        response = command(["git", "merge-base", "--is-ancestor", sha, candidate])
+        if response.returncode not in (0, 1):
+            raise ValueError("Windows evidence ancestry unavailable")
+        return response.returncode == 0
+
+    return windows_gates(repository, head, now, api, ancestor)
 
 
 def required_contexts(rules, branch=None):
@@ -447,7 +602,7 @@ def _check_requirement(check, app_field):
     return check["context"], app_id
 
 
-PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
+PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target", "merge_group"})
 
 
 def _yaml_scalar(text) -> str:
@@ -529,11 +684,11 @@ def _workflow_jobs(lines):
 
 
 def pull_request_only_contexts(workflows_dir) -> frozenset:
-    """Return the check contexts of workflows that run only on pull requests.
+    """Return contexts confined to pull requests and merge groups.
 
     Such a context has no check run on a push commit, so a required one is
     expected to be absent on the devel head. A workflow counts only when every
-    trigger it declares is pull_request or pull_request_target. A job reports the
+    trigger is pull_request, pull_request_target or merge_group. A job reports the
     check name from its name:, or its id when it has no name; both that name and
     "<workflow name> / <job name>" are returned. A job whose name is an
     expression yields nothing, so an unreadable workflow never exempts a check.
@@ -574,8 +729,8 @@ def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) ->
     a check run from that App; commit statuses cannot supply App identity.
 
     pull_request_only lists the contexts of workflows that run only on pull
-    requests. Those produce no check run on a push commit, so a required one that
-    is absent is exempt, bound or not; one that is present still has to succeed.
+    requests or merge groups. They produce no check run on a push commit. An absent
+    context is exempt even when bound. A present one still has to succeed.
     """
     contexts = required_contexts(rules, branch)
     if contexts is None:
@@ -721,17 +876,57 @@ def workflow_drift(main_path, devel_path):
     return "identical" if main_workflow == devel else "different"
 
 
+def promotion_preflight(root, branch, base, candidate):
+    """Require the same zero-pair proof CI uses before publishing a promotion.
+
+    Without compile databases a header's fanout cannot be bounded safely. Refuse
+    an unproven promotion instead of guessing its selection or accepting a deferral.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_release_strict_ratchet", Path(__file__).resolve().parents[1] / "ci/strict_ratchet.py")
+    ratchet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ratchet)
+    devel = ratchet.promotion_base(Path(root), head=candidate, event="pull_request",
+                                  base=base, branch=branch)
+    if devel is not None:
+        try:
+            # PROMOTE will merge previous main before changing VERSION. Prove that
+            # merge cannot introduce code absent from the ratcheted candidate.
+            def git(*arguments):
+                return subprocess.run(["git", "--no-replace-objects", *arguments], cwd=root,
+                                      check=True, capture_output=True, text=True).stdout.rstrip("\n")
+            common = git("merge-base", candidate, "refs/remotes/origin/main")
+            paths = git("diff", "--name-only", "-z", common, "refs/remotes/origin/main", "--").split("\0")
+            if any(path and path != "VERSION" and not path.startswith("docs/release-gates/") for path in paths):
+                devel = None
+        except (OSError, subprocess.CalledProcessError):
+            devel = None
+    if devel is None:
+        raise ValueError("PROMOTE refused: strict ratchet selection may defer above 40 pairs. "
+                         "Fetch devel history and rebuild the release candidate from the ratcheted "
+                         "devel commit; move code or conflict-resolution changes through devel first. "
+                         "Do not raise the limit or add a release deferral override.")
+    return ratchet.PROMOTION_MESSAGE + " (" + devel + ")"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    preflight_parser = commands.add_parser("promotion-preflight")
+    preflight_parser.add_argument("--repo-root", type=Path, default=Path("."))
+    for argument in ("branch", "base", "candidate"):
+        preflight_parser.add_argument("--" + argument, required=True)
     decision_parser = commands.add_parser("decide")
     for argument in ("branch", "head", "version-file", "milestones", "gates", "tags"):
         decision_parser.add_argument("--" + argument, required=True)
     decision_parser.add_argument("--github-output")
+    decision_parser.add_argument("--promotion-repo-root", type=Path)
     for argument in ("main-version-file", "devel-version-file", "branches", "open-prs", "releases",
                      "resumable-branches"):
         decision_parser.add_argument("--" + argument)
     decision_parser.add_argument("--devel-in-main", choices=("true", "false"))
+    decision_parser.add_argument("--weekly-rc", action="store_true")
     check_parser = commands.add_parser("check-tag")
     check_parser.add_argument("--tag", required=True)
     check_parser.add_argument("--version-file", required=True)
@@ -752,7 +947,18 @@ def main(argv=None):
         resume_parser.add_argument("--" + argument, required=True)
     for argument in ("run-status", "run-conclusion"):
         resume_parser.add_argument("--" + argument)
+    windows_parser = commands.add_parser("windows-ready")
+    for argument in ("repository", "head", "now"):
+        windows_parser.add_argument("--" + argument, required=True)
     args = parser.parse_args(argv)
+    if args.command == "windows-ready":
+        try:
+            results = capture_windows_gates(args.repository, args.head, args.now)
+        except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+            print("Windows evidence refused: " + " ".join(str(exc).splitlines()), file=sys.stderr)
+            return 1
+        print(json.dumps(results, sort_keys=True))
+        return 0
     if args.command == "resume-build":
         try:
             if (args.run_status is None) != (args.run_conclusion is None):
@@ -778,6 +984,13 @@ def main(argv=None):
             except (OSError, UnicodeError) as exc:
                 print(f"::warning::summary unwritable: {exc}", file=sys.stderr)
         return 0
+    if args.command == "promotion-preflight":
+        try:
+            print(promotion_preflight(args.repo_root, args.branch, args.base, args.candidate))
+            return 0
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if args.command == "devel-ready":
         try:
             reason = devel_ready(json.loads(_read_text(args.check_runs)), json.loads(_read_text(args.status)),
@@ -832,7 +1045,18 @@ def main(argv=None):
             extra["releases"] = json.loads(_read_text(args.releases))
         if args.devel_in_main:
             extra["devel_in_main"] = args.devel_in_main == "true"
+        if args.weekly_rc:
+            extra["weekly_rc"] = True
         decision = decide(version, args.branch, args.head, milestones, gates, tags, **extra)
+        if args.promotion_repo_root and (decision.action == "PROMOTE" or
+                decision.action == "RESUME-PR" and args.branch == "devel" and decision.base == "main"):
+            candidate = ("refs/remotes/origin/" + decision.branch
+                         if decision.action == "RESUME-PR" else decision.sha)
+            try:
+                promotion_preflight(args.promotion_repo_root, decision.branch, decision.base, candidate)
+            except (OSError, ValueError) as error:
+                decision = _noop(str(error))
+
     except (OSError, ValueError, RecursionError) as exc:
         reason = "input unreadable: " + " ".join(str(exc).splitlines())
         decision = _noop(reason)

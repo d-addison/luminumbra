@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra acoustic material table",
+  "description": "Three-band acoustic material coefficients (absorption, scattering, transmission) for client audio propagation and dynamic body classification. The C++ AcousticMaterialTable loader and tools/audio/validate_acoustic_materials.py enforce the same closed-object and finite-range rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "bands", "default_dynamic_material", "materials"],
+  "properties": {
+    "schema": {
+      "const": "luminumbra.acoustic_materials.v1"
+    },
+    "bands": {
+      "description": "Fixed three-band frequency partition in Hertz (low, mid, high).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["low_hz", "mid_hz", "high_hz"],
+      "properties": {
+        "low_hz": {
+          "type": "array",
+          "prefixItems": [{"const": 0}, {"const": 800}],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "mid_hz": {
+          "type": "array",
+          "prefixItems": [{"const": 800}, {"const": 8000}],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "high_hz": {
+          "type": "array",
+          "prefixItems": [{"const": 8000}, {"const": 24000}],
+          "minItems": 2,
+          "maxItems": 2
+        }
+      }
+    },
+    "default_dynamic_material": {
+      "description": "Default acoustic class applied to dynamic bodies without an explicit material_id; never stone.",
+      "const": "dynamic_body"
+    },
+    "materials": {
+      "type": "object",
+      "minProperties": 8,
+      "maxProperties": 4096,
+      "required": [
+        "dynamic_body",
+        "foliage",
+        "glass",
+        "snow",
+        "soil",
+        "stone",
+        "water",
+        "wood"
+      ],
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/material"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "unit": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "bands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["low", "mid", "high"],
+      "properties": {
+        "low": {"$ref": "#/$defs/unit"},
+        "mid": {"$ref": "#/$defs/unit"},
+        "high": {"$ref": "#/$defs/unit"}
+      }
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["absorption", "scattering", "transmission"],
+      "properties": {
+        "absorption": {"$ref": "#/$defs/bands"},
+        "scattering": {"$ref": "#/$defs/bands"},
+        "transmission": {"$ref": "#/$defs/bands"}
+      }
+    }
+  }
+}

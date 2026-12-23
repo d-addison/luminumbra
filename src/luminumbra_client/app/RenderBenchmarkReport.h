@@ -14,14 +14,21 @@
 namespace Luminumbra::Client::Measurement {
 
 inline void add_far_ladder_binding(nlohmann::json& report,
-                                   const Rendering::FarLadderBindingReport& binding) {
-    report["far_world"]["diagnostics_binding"] = {{"enabled", binding.enabled},
-                                                  {"attempted", binding.attempted},
-                                                  {"attached", binding.attached},
-                                                  {"refused", binding.refused},
-                                                  {"refusal", binding.refusal},
-                                                  {"error", binding.error},
-                                                  {"epoch", binding.epoch}};
+                                   const Rendering::FarLadderBindingReport& binding,
+                                   bool diagnostics) {
+    const auto encode = [](const Rendering::FarLadderBindingReport& value) {
+        return nlohmann::json{{"enabled", value.enabled},
+                              {"attempted", value.attempted},
+                              {"attached", value.attached},
+                              {"refused", value.refused},
+                              {"refusal", Rendering::FarWorldRefusalName(value.refusal)},
+                              {"error", value.error},
+                              {"epoch", value.epoch}};
+    };
+    auto& block = report["far_world"];
+    block["diagnostics_binding"] = diagnostics ? encode(binding) : encode({});
+    if (!diagnostics && binding.enabled)
+        block["session_binding"] = encode(binding);
 }
 
 inline nlohmann::json optional_value(const std::optional<double>& value) {
@@ -43,6 +50,31 @@ inline void capture_far_world_authority(FarFrameSample& sample,
     sample.target_serial = snapshot.target_serial;
     sample.manifest_fingerprint = snapshot.manifest_fingerprint;
     sample.latest_target_ready = snapshot.latest_target_ready;
+    sample.captured = snapshot.captured;
+    sample.complete = snapshot.complete;
+    sample.advancement_occurred = snapshot.advanced;
+    sample.ladder_water_available = snapshot.ladder_water_available;
+    sample.horizon_refused = snapshot.upload.horizon_refused;
+    static_assert(std::tuple_size_v<decltype(sample.tiers)> == World::kFarTierCount);
+    for (std::size_t i = 0; i < sample.tiers.size(); ++i) {
+        const auto& tier = snapshot.tiers[i];
+        const auto& resident = tier.resident;
+        const auto& work = snapshot.upload.tiers[i];
+        sample.tiers[i] = {.wanted = resident.wanted,
+                           .settled = resident.settled,
+                           .covering = resident.covering,
+                           .building = resident.building,
+                           .stuck_building = tier.stuck_building,
+                           .oldest_building_age_frames = tier.oldest_building_age_frames,
+                           .water_known_dry_tiles = resident.water_known_dry_tiles,
+                           .water_wet_tiles = resident.water_wet_tiles,
+                           .request_rejected = resident.request_rejected,
+                           .budget_evicted = resident.budget_evicted,
+                           .dispatched = work.dispatched,
+                           .completed = work.completed,
+                           .uploaded = work.uploaded,
+                           .rejected = work.rejected};
+    }
     // A newer candidate remains private during admission. The old admitted target
     // may still cover, but cannot stand in for the pending refresh in a baseline.
     if (snapshot.authority_kind == Rendering::FarWorldAuthorityKind::Session && admission_pending) {
@@ -94,8 +126,36 @@ inline void add_far_budget_reporting(nlohmann::json& report,
         }
         return "unknown";
     };
+    // Keep per-render deltas for consumers which sum their own windows.
+    // Include warmup in the capture totals even when all measured rows are idle.
+    using Work = Rendering::FarVolumeTierWork;
+    std::array<Work, World::kFarTierCount> capture{}, measured{};
+    const auto accumulate = [](Work& total, const Work& frame) {
+        total.build_attempts += frame.build_attempts;
+        total.dispatched += frame.dispatched;
+        total.completed += frame.completed;
+        total.upload_attempts += frame.upload_attempts;
+        total.uploaded += frame.uploaded;
+        total.upload_bytes += frame.upload_bytes;
+        total.successful_upload_bytes += frame.successful_upload_bytes;
+        total.rejected += frame.rejected;
+        total.evicted += frame.evicted;
+    };
+    const auto encode_work = [](const Work& work) {
+        return nlohmann::json{{"build_attempts", work.build_attempts},
+                              {"dispatched", work.dispatched},
+                              {"completed", work.completed},
+                              {"upload_attempts", work.upload_attempts},
+                              {"uploaded", work.uploaded},
+                              {"upload_bytes", work.upload_bytes},
+                              {"successful_upload_bytes", work.successful_upload_bytes},
+                              {"rejected", work.rejected},
+                              {"evicted", work.evicted}};
+    };
     nlohmann::json block = {{"schema", "luminumbra.far_budget.v1"},
                             {"origin", "before_first_advancement"},
+                            {"work_scope", "per_render_frame"},
+                            {"work_totals", nlohmann::json::array()},
                             {"origin_ms", 0},
                             {"deadline_ms", 90000},
                             {"storage_complete", storage_complete},
@@ -124,6 +184,9 @@ inline void add_far_budget_reporting(nlohmann::json& report,
             const auto& resident = tier.observation.resident;
             const auto& memory = resident.memory;
             const auto& work = tier.work;
+            accumulate(capture[i], work);
+            if (frame.timing_frame)
+                accumulate(measured[i], work);
             row["tiers"].push_back({{"tier", i + 1},
                                     {"current_coverage", tier.current_coverage},
                                     {"wanted", resident.wanted},
@@ -142,16 +205,7 @@ inline void add_far_budget_reporting(nlohmann::json& report,
                                       {"total_bytes", memory.bytes_total},
                                       {"peak_bytes", memory.peak_total},
                                       {"admission_refusals", memory.admission_refusals}}},
-                                    {"work",
-                                     {{"build_attempts", work.build_attempts},
-                                      {"dispatched", work.dispatched},
-                                      {"completed", work.completed},
-                                      {"upload_attempts", work.upload_attempts},
-                                      {"uploaded", work.uploaded},
-                                      {"upload_bytes", work.upload_bytes},
-                                      {"successful_upload_bytes", work.successful_upload_bytes},
-                                      {"rejected", work.rejected},
-                                      {"evicted", work.evicted}}}});
+                                    {"work", encode_work(work)}});
         }
         block["frames"].push_back(std::move(row));
         nlohmann::json fill = {{"event", frame.event},
@@ -171,7 +225,21 @@ inline void add_far_budget_reporting(nlohmann::json& report,
         else
             block["fills"].back() = std::move(fill);
     }
+    for (std::size_t i = 0; i < capture.size(); ++i)
+        block["work_totals"].push_back({{"tier", i + 1},
+                                        {"capture", encode_work(capture[i])},
+                                        {"measured", encode_work(measured[i])}});
     report["far_budget"] = std::move(block);
+}
+
+// Emit the same fields in per-frame v3/v4 rows and in all-schema averages.
+inline void add_far_render_metrics(nlohmann::json& row, const FarRenderSample& sample) {
+    row["cpu_far_session_ms"] = sample.session_ms;
+    row["cpu_far_wait_ms"] = sample.wait_ms;
+    row["cpu_far_pump_ms"] = sample.pump_ms;
+    row["cpu_far_submit_ms"] = sample.submit_ms;
+    row["far_mdi_commands"] = sample.mdi_commands;
+    row["far_mdi_indices"] = sample.mdi_indices;
 }
 
 inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
@@ -183,9 +251,35 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
                               {"submission_refusal", nlohmann::json::object()},
                               {"suppressed_frames", 0},
                               {"unsettled_frames", 0}};
+    FarRenderSample totals;
     for (std::size_t i = 0; i < ring.size(); ++i) {
         const auto& sample = ring.at(ring.first() + i);
+        totals.session_ms += sample.far_render.session_ms;
+        totals.wait_ms += sample.far_render.wait_ms;
+        totals.pump_ms += sample.far_render.pump_ms;
+        totals.submit_ms += sample.far_render.submit_ms;
+        totals.mdi_commands += sample.far_render.mdi_commands;
+        totals.mdi_indices += sample.far_render.mdi_indices;
         const auto& far_state = sample.far_world;
+        auto tiers = nlohmann::json::array();
+        for (std::size_t index = 0; index < far_state.tiers.size(); ++index) {
+            const auto& t = far_state.tiers[index];
+            tiers.push_back({{"tier", index + 1},
+                             {"wanted", t.wanted},
+                             {"settled", t.settled},
+                             {"covering", t.covering},
+                             {"building", t.building},
+                             {"stuck_building", t.stuck_building},
+                             {"oldest_building_age_frames", t.oldest_building_age_frames},
+                             {"water_known_dry_tiles", t.water_known_dry_tiles},
+                             {"water_wet_tiles", t.water_wet_tiles},
+                             {"request_rejected", t.request_rejected},
+                             {"budget_evicted", t.budget_evicted},
+                             {"dispatched", t.dispatched},
+                             {"completed", t.completed},
+                             {"uploaded", t.uploaded},
+                             {"rejected", t.rejected}});
+        }
         block["frames"].push_back(
             {{"frame", sample.frame},
              {"requested_mode", far_state.requested_mode},
@@ -209,6 +303,12 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
              {"target_serial", far_state.target_serial},
              {"manifest_fingerprint", std::to_string(far_state.manifest_fingerprint)},
              {"latest_target_ready", far_state.latest_target_ready},
+             {"captured", far_state.captured},
+             {"complete", far_state.complete},
+             {"advancement_occurred", far_state.advancement_occurred},
+             {"ladder_water_available", far_state.ladder_water_available},
+             {"frame_upload", {{"horizon_refused", far_state.horizon_refused}}},
+             {"tiers", std::move(tiers)},
              {"source_error", far_state.source_error},
              {"capture_error", far_state.capture_error},
              {"refresh_work", refresh_work_json(far_state.refresh_work)},
@@ -233,6 +333,12 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
             summary["unsettled_frames"].get<std::size_t>() + !far_frame_settled(far_state);
     }
     block["summary"] = std::move(summary);
+    if (ring.size()) {
+        nlohmann::json metrics;
+        add_far_render_metrics(metrics, totals);
+        for (const auto& [key, value] : metrics.items())
+            report["avg"][key] = value.get<double>() / static_cast<double>(ring.size());
+    }
 }
 
 inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
@@ -251,6 +357,20 @@ inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
             const auto& value = values[metric];
             if (value)
                 metrics[metric].push_back(*value);
+        }
+        add_far_render_metrics(row, sample.far_render);
+        const auto& stats = sample.instances;
+        row["cpu_static_prop_ms"] = sample.prop_submit_ms;
+        row["instance_candidates"] = stats.candidates;
+        row["instance_indirect_calls"] = stats.indirect_calls;
+        row["instance_direct_calls"] = stats.direct_calls;
+        row["instance_culling"] = nullptr;
+        if (stats.has_readback) {
+            row["instance_culling"] = {{"source_frame", stats.source_frame},
+                                       {"visible", stats.completed.visible},
+                                       {"frustum_rejected", stats.completed.frustum},
+                                       {"hiz_tested", stats.completed.tested},
+                                       {"hiz_rejected", stats.completed.occluded}};
         }
         row["gpu_timer_unavailable"] = nlohmann::json::object();
         if (!sample.gpu)
@@ -316,6 +436,7 @@ inline nlohmann::json workload_observation_json(const WorkloadObservation& recor
                              {"region", record.region},
                              {"far_requested", record.far_requested},
                              {"far_effective", record.far_effective},
+                             {"far_refusal", record.far_refusal},
                              {"underground", record.underground},
                              {"camera_in_air", record.camera_in_air},
                              {"foliage_build_generation", record.foliage_build_generation},
@@ -346,7 +467,10 @@ inline nlohmann::json workload_observation_json(const WorkloadObservation& recor
 
 // Flush explicitly so buffered/partial output failures are visible to all three schemas.
 inline bool write_render_benchmark(std::ostream& output, const nlohmann::json& report) {
-    output << report.dump(2);
+    // Pretty-printing 18,000 five-tier rows can exceed the bounded capture reader.
+    const bool long_traversal =
+        report.contains("frame_samples") && report.at("frame_samples").size() == kMaxFrames;
+    output << report.dump(long_traversal ? -1 : 2);
     output.flush();
     return static_cast<bool>(output);
 }
@@ -370,8 +494,11 @@ inline nlohmann::json render_overrides(int argc, char** argv) {
     nlohmann::json result = nlohmann::json::object();
     // CLI options outside workload and window controls require an exact declaration.
     // Roots select file locations; --systems-config still requires a declaration.
-    const std::vector<std::string> flags = {
-        "--no-audio", "--auto-create-world", "--auto-enter-world", "--no-menu-backdrop"};
+    const std::vector<std::string> flags = {"--no-audio",
+                                            "--auto-create-world",
+                                            "--auto-enter-world",
+                                            "--no-menu-backdrop",
+                                            "--allow-software-renderer"};
     // Window visibility does not change benchmark pixels: --capture-size pins
     // and verifies the framebuffer independently. Like --window-mode below,
     // these controls belong to window metadata, not render overrides.
@@ -424,6 +551,7 @@ inline nlohmann::json render_overrides(int argc, char** argv) {
                              "LUMIN_GRADE",
                              "LUMIN_CAVE_AO",
                              "LUMIN_SCENT_DECAL",
+                             "LUMIN_TRACE_FIELDS",
                              "LUMIN_PERF_LEVERS_OFF",
                              "LUMIN_RHI",
                              "LUMIN_FRAME_SCAN_SETTLE",

@@ -107,11 +107,17 @@ class PathRuleTests(unittest.TestCase):
         self.assertEqual(rules("include/luminumbra/abi/luminumbra_abi_extra.h"), ["file-casing"])
         self.assertEqual(rules("src/luminumbra_client/luminumbra_abi.h"), ["file-casing"])
 
-    def test_baseline_entry_for_a_casing_exception_is_not_stale(self):
+    def test_baseline_entry_for_a_casing_exception_is_stale(self):
+        # #1978: the transition tolerance is gone; an exception needs no entry.
         entry = ("file-casing", "include/luminumbra/abi/luminumbra_abi.h", "luminumbra_abi")
         other = ("file-casing", "src/luminumbra_client/ui/Rml_Interfaces.cpp", "Rml_Interfaces")
-        self.assertEqual(MODULE.compare(Counter(), Counter({entry: 1})), [])
-        self.assertEqual(len(MODULE.compare(Counter(), Counter({other: 1}))), 1)
+        for stale in (entry, other):
+            with self.subTest(stale=stale):
+                errors = MODULE.compare(Counter(), Counter({stale: 1}))
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"stale baseline file-casing: {stale[1]}", errors[0])
+        baseline = json.loads((ROOT / "tools/ci/naming_baseline.json").read_text(encoding="utf-8"))
+        self.assertNotIn(entry[1], {row["path"] for row in baseline["entries"]})
 
     def test_third_party_trees_are_out_of_scope(self):
         self.assertEqual(MODULE.first_party([
@@ -410,7 +416,10 @@ class ShaderScanCostTests(unittest.TestCase):
     """Shader text is PR-controlled, so the shader scans must stay linear."""
 
     # Each quadratic scan below takes 10 s or more on these sizes; the linear
-    # scans take milliseconds, so the bound sits well clear of both.
+    # scans take milliseconds, so the bound sits well clear of both. The bound is
+    # on this process's CPU time, not wall-clock time: on a loaded host the linear
+    # scan waited 3.15 s for a CPU and failed (#1902), while the quadratic scan
+    # still burns 10 s of CPU.
     BOUND_SECONDS = 3.0
 
     def timed(self, scan, source):
@@ -789,8 +798,8 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotRegex(job, r"(?m)^    (?:if|needs|continue-on-error):")
         checkout = job.split("      - name: Check naming baseline", 1)[0]
         self.assertIn("          fetch-depth: 0\n", checkout)
-        self.assertIn("        if: github.event_name == 'pull_request'\n", step)
-        self.assertIn("          BASE: ${{ github.event.pull_request.base.sha }}\n", step)
+        self.assertIn("        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'\n", step)
+        self.assertIn("          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}\n", step)
         self.assertIn('checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_naming.py)', step)
         self.assertIn('git show "$BASE:tools/ci/check_naming.py" > "$RUNNER_TEMP/check_naming_base.py"', step)
         for checker in ('"$RUNNER_TEMP/check_naming_base.py"', "tools/ci/check_naming.py"):

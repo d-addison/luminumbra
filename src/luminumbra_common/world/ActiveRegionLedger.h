@@ -126,6 +126,8 @@ using BoundedRegionResumeHook = std::function<void(const RegionResumeWindow&)>;
 
 class ActiveRegionLedger {
 public:
+    static constexpr std::uint16_t kCreatureContentVersion = 4;
+    static constexpr std::size_t kCreatureContentBytes = 48;
     static constexpr std::uint32_t kMaxRegions = 1u << 20;
     static constexpr std::size_t kRecordBytes = 104;
     // Magic, version, reserved, canonical tick, validation ceiling, config,
@@ -133,7 +135,8 @@ public:
     static constexpr std::size_t kHeaderBytes = 56;
     // Version 2 adds a u32 extension length and ascending TLVs: type 1 allocator (14 bytes),
     // type 2 digest projection (7 bytes), type 4 energy ages, type 5 water debt and
-    // type 6 completed work (each 10 + 16 bytes per owner). The original file cap is
+    // type 6 completed work, and v3 type 7 foliage completion stamps
+    // (each 10 + 16 bytes per owner). The original file cap is
     // unchanged; encode refuses when the records and extensions together exceed it.
     static constexpr std::size_t kMaxFileBytes =
         kHeaderBytes + kMaxRegions * kRecordBytes + 4 + 7 + 8;
@@ -185,6 +188,9 @@ public:
     // Returns false and changes nothing once next_persistent_id() reaches kPersistentIdLimit.
     // Throws std::length_error without mutation when the allocator TLV exceeds the file cap.
     bool allocate_persistent_id(std::uint64_t& id);
+    // Reserve the record, policy and allocator space together before consuming an ID.
+    [[nodiscard]] bool
+    allocate_creature_id(RegionKey key, std::string_view content, std::uint64_t& id);
     // Detached preparation only: reserve [next_persistent_id(), next_id) or restore a
     // saved cursor in O(1). Accepts [current, kPersistentIdLimit], including exhaustion.
     // Invalid/backward cursors or insufficient envelope capacity refuse without mutation.
@@ -211,43 +217,10 @@ public:
     // Scratch owns replacement nodes; neither records nor unrelated debts are copied.
     // Reserve projection bytes conservatively, avoiding a full record scan near
     // the file cap. Refusal changes neither scratch nor live registers.
-    bool prepare_water_patch(std::span<const WaterPatch> patches, WaterDebts& scratch) const {
-        if (patches.size() > kMaxRegions || &scratch == &m_waterDebts) {
-            return false;
-        }
-        auto count = m_waterDebts.size();
-        for (std::size_t i = 0; i < patches.size(); ++i) {
-            const auto& patch = patches[i];
-            const auto record = m_records.find(patch.key);
-            if ((i != 0 && patches[i - 1].key >= patch.key) || record == m_records.end() ||
-                record->second.state == RegionState::Frozen || patch.debt > kMaxWaterDebt) {
-                return false;
-            }
-            count -= m_waterDebts.contains(patch.key) ? std::size_t{1} : std::size_t{0};
-            if (patch.debt != 0) {
-                ++count;
-            }
-        }
-        // Every count is <= 2^20; the full envelope sum fits even 32-bit size_t.
-        const auto extension_bytes = [](std::size_t owners) {
-            return owners == 0 ? std::size_t{0} : 10u + 16u * owners;
-        };
-        const auto bytes = kHeaderBytes + m_records.size() * kRecordBytes + 8u + 4u + 7u +
-                           (m_nextPersistentId == 1 ? 0u : 14u) +
-                           extension_bytes(energy_ages().size()) + extension_bytes(count) +
-                           extension_bytes(completed_work().size());
-        if (count > kMaxRegions || bytes > kMaxFileBytes) {
-            return false;
-        }
-        WaterDebts next;
-        for (const auto& patch : patches) {
-            if (patch.debt != 0) {
-                next.emplace(patch.key, patch.debt);
-            }
-        }
-        scratch.swap(next);
-        return true;
-    }
+    // Nonempty pending work also reserves the final combined consumer envelope.
+    bool prepare_water_patch(std::span<const WaterPatch> patches,
+                             WaterDebts& scratch,
+                             std::span<const RegionWork> pending_work = {}) const;
     // Requires successful preparation and exclusive owner-thread access until commit.
     // Node transfer, erasure and scalar writes allocate nothing and cannot refuse.
     void commit_water_patch(std::span<const WaterPatch> patches, WaterDebts& scratch) noexcept {
@@ -317,17 +290,40 @@ public:
     // Publish prepared owners only after successful register preparation, on the same
     // owner thread. Transfers preallocated nodes; existing records stay untouched.
     void commit_owner_adoption() noexcept;
-    // Wake an edited owner, retaining matching materialized-completion stamps
-    // while frozen_at still identifies an unacknowledged resume.
+    // Wake an edited owner without publishing foliage completion.
     void mark_edited(RegionKey key, const WorldClock& clock);
-    // A materialized field edit advances last_ticked as well as last_edit.
+    // Only call after foliage materialization completes. Publishes its exclusive
+    // completion stamp (including tick zero), and advances last_ticked and last_edit.
+    // Validation/capacity/allocation failure leaves all live registers unchanged.
     // Thaw immediately so this stamp remains encodable; retain frozen_at until
     // the remaining resume consumers acknowledge their historical window.
     void mark_materialized_edit(RegionKey key, const WorldClock& clock);
+    // Stage completion stamps for the foliage windows that publish at clock.tick(), without
+    // touching any live register. Owners must be known, thawed records. Throws
+    // std::invalid_argument for an unknown/frozen owner or an unrepresentable tick and
+    // std::length_error when the stamps cannot be encoded. An empty span discards any
+    // earlier preparation. Refusal leaves every live register unchanged.
+    void prepare_foliage_completions(std::span<const RegionKey> owners, const WorldClock& clock);
+    // Publish the prepared stamps by transferring preallocated nodes. Retains the stamps
+    // after the resume acknowledgement; eviction drops them with their record.
+    void commit_foliage_completions() noexcept;
+    // Exclusive foliage completion evidence: only the persisted register. Matching
+    // last_edit/last_ticked stamps are ordinary edits and never count, including in ledgers
+    // written before the register existed (no earlier writer ever materialized a window).
+    [[nodiscard]] std::optional<std::uint64_t> foliage_completion(RegionKey key) const noexcept {
+        const auto found = m_foliageCompletions.find(key);
+        if (found == m_foliageCompletions.end())
+            return std::nullopt;
+        return found->second;
+    }
     // Wakes an existing Frozen record whose authority changed; never creates or alters others.
     void wake_frozen(RegionKey key) noexcept;
     void pin(RegionKey key, bool pinned, const WorldClock& clock);
     void set_populated(RegionKey key, bool populated);
+    // Sorted, unique owner keys. Admit new regions without refreshing proximity
+    // or waking existing frozen records. Only the last departure clears a bit.
+    void replace_population(std::span<const RegionKey> previous,
+                            std::span<const RegionKey> current);
     void set_water_cursor(RegionKey key, std::uint64_t cursor);
     void mark_saved(const WorldClock& clock);
     // Completed consumer work produced at tick(), consumed once by schedule(tick()+1).
@@ -368,6 +364,17 @@ public:
     // Const diagnostic: cumulative comparisons maintaining runtime priority order.
     // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
     [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
+    // V4 adds type 3 between projection and owner extensions. A bound
+    // identity survives extinction and cannot be replaced by another policy.
+    [[nodiscard]] bool bind_creature_content(std::string_view content);
+    [[nodiscard]] const std::string& creature_content() const {
+        return m_creatureContent;
+    }
+    [[nodiscard]] bool needs_frozen_projection_adoption() const noexcept {
+        return !m_legacyFrozenDigests.empty();
+    }
+    // Cold adoption only. Resolve every missing stamp before mutating any record.
+    void adopt_frozen_projection(const DurableDigest& digest);
     [[nodiscard]] std::string canonical_bytes() const;
     // Throws std::length_error if the envelope would exceed kMaxFileBytes.
     [[nodiscard]] std::string encode() const;
@@ -383,18 +390,20 @@ private:
     bool any_frozen_history() const;
     bool inspect_frozen_history(const ActiveRegionRecord& record) noexcept;
     // Whether the combined envelope fits kMaxFileBytes with the proposed owner counts.
-    // Omitted completed owners and the allocator flag retain their current registers.
+    // Omitted completed/foliage owners and the allocator flag retain current registers.
     bool encodable_with_counts(std::size_t energy_owners,
                                std::size_t water_debts,
                                std::optional<std::size_t> completed_owners = std::nullopt,
                                bool allocator_advanced = false,
-                               std::optional<std::size_t> record_count = std::nullopt) const;
+                               std::optional<std::size_t> record_count = std::nullopt,
+                               std::optional<std::size_t> foliage_owners = std::nullopt) const;
     struct ScheduleScratch;
     std::shared_ptr<ScheduleScratch> m_scheduleScratch;
     struct EnergyPublication;
     // Derived scratch for sparse transactional energy publication.
     std::shared_ptr<EnergyPublication> m_energyPublication;
     std::map<RegionKey, std::uint64_t> m_completedWork;
+    std::map<RegionKey, std::uint64_t> m_foliageCompletions;
     EnergyAges m_energyAges;
     WaterDebts m_waterDebts;
     RegionSchedulerConfig m_config;
@@ -409,6 +418,10 @@ private:
     std::uint64_t m_tick = 0;
     std::uint64_t m_headerTick = 0;
     std::uint64_t m_nextPersistentId = 1;
+    std::string m_creatureContent;
+    [[nodiscard]] std::size_t creature_extension_bytes() const {
+        return m_creatureContent.empty() ? 0u : 6u + kCreatureContentBytes;
+    }
 };
 
 } // namespace Luminumbra::world

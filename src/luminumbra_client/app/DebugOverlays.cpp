@@ -1,6 +1,5 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "app/DebugOverlays.h"
 
@@ -8,6 +7,7 @@
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
+#include "core/StrictNumeric.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
@@ -23,6 +23,8 @@
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/Shader.h"
+#include "rendering/rhi/ProgramInspection.h"
+#include "ui/PhotographicArt.h"
 #include "ui/Rml_UIManager.h"
 
 #include <charconv>
@@ -37,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -159,7 +162,7 @@ GatherPhotoSubjects(const entt::registry& reg,
 // and the farming HUD (verbatim; the outer interactive-play guard lives in
 // UpdatePhotoModeAndHud).
 void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
-                                  Luminumbra::Client::PlayerController* playerController,
+                                  const PlayerHudCommands& commands,
                                   Luminumbra::Rendering::Camera* camera,
                                   Luminumbra::Client::Rml_UIManager* uiManager,
                                   Luminumbra::Client::IAudioManager* audioManager,
@@ -175,7 +178,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
     // Codex browse overlay (client-only). Its toggle takes precedence
     // over the HUD/viewfinder swap below and cannot open while the
     // viewfinder is active. Closing it resyncs the hud-swap state.
-    if (playerController->consume_codex_toggle() && !app.hud.photoMode.active) {
+    if (commands.codex && !app.hud.photoMode.active) {
         app.hud.codexOpen = !app.hud.codexOpen;
         if (audioManager)
             audioManager->PlayOneShot2D(app.hud.codexOpen ? "ui_codex_open" : "ui_codex_close");
@@ -219,9 +222,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                 if (auto* list = doc->GetElementById("codex_list")) {
                     std::string rows_rml;
                     for (const auto& r : cv.rows) {
-                        std::string stars;
-                        for (int s = 0; s < 5; ++s)
-                            stars += (s < r.stars) ? "\xE2\x98\x85" : "\xE2\x98\x86";
+                        const auto stars = UiTexture::PhotoRating(r.stars);
                         const std::string cls =
                             r.discovered ? "codex-row codex-found" : "codex-row codex-locked";
                         const std::string name = r.discovered ? r.display_name : "? ? ?";
@@ -251,7 +252,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
         app.hud.objectivesInit = true;
     }
     if (!app.hud.codexOpen && !app.hud.photoMode.active && uiManager && uiManager->GetContext()) {
-        if (auto* hud = uiManager->GetContext()->GetDocument("hud")) {
+        if (uiManager->GetContext()->GetDocument("hud")) {
             const luminumbra::game::Objective* cur =
                 app.hud.objectives.next_incomplete(app.hud.photoCodex);
             const std::uint32_t done = app.hud.objectives.completed_count(app.hud.photoCodex);
@@ -285,14 +286,14 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                                     std::to_string(app.hud.objectives.size()) + "|" +
                                     std::string(title) + "|" + std::to_string(pct) + "|" +
                                     (show_tutorial ? "t1" : "t0");
-                if (auto* e = hud->GetElementById("obj_title"))
+                if (auto* e = uiManager->HostedElement("obj_title"))
                     e->SetInnerRML(std::string(title));
-                if (auto* e = hud->GetElementById("obj_progress"))
+                if (auto* e = uiManager->HostedElement("obj_progress"))
                     e->SetInnerRML(std::to_string(pct) + "%");
-                if (auto* e = hud->GetElementById("obj_count"))
+                if (auto* e = uiManager->HostedElement("obj_count"))
                     e->SetInnerRML(std::to_string(done) + " / " +
                                    std::to_string(app.hud.objectives.size()) + " goals");
-                if (auto* e = hud->GetElementById("tutorial_hint"))
+                if (auto* e = uiManager->HostedElement("tutorial_hint"))
                     e->SetClass("hidden", !show_tutorial);
             }
         }
@@ -304,7 +305,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
     // sim state).
     if (!app.hud.codexOpen && !app.hud.photoMode.active && uiManager && uiManager->GetContext() &&
         gameSession && camera) {
-        if (auto* hud = uiManager->GetContext()->GetDocument("hud")) {
+        if (uiManager->GetContext()->GetDocument("hud")) {
             namespace FC = Luminumbra::Components;
             const auto& freg = gameSession->GetRegistry();
             const glm::vec3 ffwd =
@@ -378,11 +379,11 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                     }
                 }
                 app.hud.farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
-                if (auto* e = hud->GetElementById("farming_panel"))
+                if (auto* e = uiManager->HostedElement("farming_panel"))
                     e->SetClass("hidden", !show);
-                if (auto* e = hud->GetElementById("farm_inv"))
+                if (auto* e = uiManager->HostedElement("farm_inv"))
                     e->SetInnerRML(inv);
-                if (auto* e = hud->GetElementById("farm_crop"))
+                if (auto* e = uiManager->HostedElement("farm_crop"))
                     e->SetInnerRML(cropText);
             }
         }
@@ -393,7 +394,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
 void UpdatePhotoCapture(ClientAppContext& app,
                         GLFWwindow* window,
                         const std::string& root_path_str,
-                        Luminumbra::Client::PlayerController* playerController,
+                        const PlayerHudCommands& commands,
                         Luminumbra::Rendering::Camera* camera,
                         Luminumbra::Client::Rml_UIManager* uiManager,
                         Luminumbra::Client::IAudioManager* audioManager,
@@ -402,12 +403,12 @@ void UpdatePhotoCapture(ClientAppContext& app,
     if (app.hud.photoMode.active) {
         // Apply lens nudges (aperture stops + focus metres), clamped
         // to sane photographic ranges.
-        app.hud.photoMode.lens.aperture_f += playerController->consume_aperture_nudge();
+        app.hud.photoMode.lens.aperture_f += commands.aperture;
         if (app.hud.photoMode.lens.aperture_f < 1.0f)
             app.hud.photoMode.lens.aperture_f = 1.0f;
         if (app.hud.photoMode.lens.aperture_f > 32.0f)
             app.hud.photoMode.lens.aperture_f = 32.0f;
-        app.hud.photoMode.lens.focus_distance_m += playerController->consume_focus_nudge();
+        app.hud.photoMode.lens.focus_distance_m += commands.focus;
         if (app.hud.photoMode.lens.focus_distance_m < 0.2f)
             app.hud.photoMode.lens.focus_distance_m = 0.2f;
         if (app.hud.photoMode.lens.focus_distance_m > 200.0f)
@@ -416,7 +417,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
         //  manual exposure — shutter speed + ISO nudges
         // applied multiplicatively in stops. + shutter stop = FASTER
         // (less light, shorter time); + ISO stop = higher sensitivity.
-        const float shutter_stops = playerController->consume_shutter_speed_nudge();
+        const float shutter_stops = commands.shutter_speed;
         if (shutter_stops != 0.0f) {
             app.hud.photoMode.lens.shutter_s *= std::pow(2.0f, -shutter_stops);
             if (app.hud.photoMode.lens.shutter_s < 1.0f / 4000.0f)
@@ -424,7 +425,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
             if (app.hud.photoMode.lens.shutter_s > 30.0f)
                 app.hud.photoMode.lens.shutter_s = 30.0f;
         }
-        const float iso_stops = playerController->consume_iso_nudge();
+        const float iso_stops = commands.iso;
         if (iso_stops != 0.0f) {
             app.hud.photoMode.lens.iso *= std::pow(2.0f, iso_stops);
             if (app.hud.photoMode.lens.iso < 50.0f)
@@ -502,7 +503,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
             }
         }
 
-        if (playerController->consume_shutter_request()) {
+        if (commands.shutter) {
             // The core action gets its sound: a soft camera shutter on every
             // capture.
             if (audioManager)
@@ -553,7 +554,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
                     }
                     if (auto* note = doc->GetElementById("verdict_note")) {
                         if (is_discovery) {
-                            note->SetInnerRML("New species discovered! \xE2\x98\x85 " +
+                            note->SetInnerRML("New species discovered! · " +
                                               std::to_string(app.hud.photoCodex.species_count()) +
                                               " in codex");
                             note->SetClass("verdict-discovery", true);
@@ -566,16 +567,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
                         }
                     }
                     if (auto* st = doc->GetElementById("verdict_stars")) {
-                        std::string stars_rml;
-                        for (int si = 0; si < 5; ++si) {
-                            stars_rml += (si < app.hud.photoMode.last_stars)
-                                             ? "<span class=\"verdict-star "
-                                               "verdict-star-on\">\xE2\x98\x85</span>"
-                                             : "<span "
-                                               "class=\"verdict-star\">\xE2\x98\x85</"
-                                               "span>";
-                        }
-                        st->SetInnerRML(stars_rml);
+                        st->SetInnerRML(UiTexture::PhotoRating(app.hud.photoMode.last_stars));
                     }
                 }
             }
@@ -624,11 +616,41 @@ void UpdatePhotoCapture(ClientAppContext& app,
 
 } // namespace
 
+bool PlayerOverlayInput::photo_mode_active() const {
+    return m_commands ? m_commands->PhotoActive() : m_legacy && m_legacy->photo_mode_active();
+}
+
+PlayerHudCommands PlayerOverlayInput::TakeHud() const {
+    if (m_commands)
+        return m_commands->TakeHud();
+    PlayerHudCommands commands;
+    if (m_legacy) {
+        commands.codex = m_legacy->consume_codex_toggle();
+        if (photo_mode_active()) {
+            commands.shutter = m_legacy->consume_shutter_request();
+            commands.aperture = m_legacy->consume_aperture_nudge();
+            commands.focus = m_legacy->consume_focus_nudge();
+            commands.shutter_speed = m_legacy->consume_shutter_speed_nudge();
+            commands.iso = m_legacy->consume_iso_nudge();
+        }
+    }
+    return commands;
+}
+
+PhotoEnvironmentCommands PlayerOverlayInput::TakeEnvironment() const {
+    if (m_commands)
+        return m_commands->TakeEnvironment();
+    if (m_legacy)
+        return {m_legacy->consume_tod_nudge(), m_legacy->consume_weather_cycle()};
+    return {};
+}
+
 void UpdatePhotoEnvironment(ClientAppContext& app,
-                            Luminumbra::Client::PlayerController* playerController,
+                            PlayerOverlayInput input,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             bool capture_pinned) {
     auto& photo = app.hud.photoEnvironment;
+    const auto* playerController = input.get();
     const bool photo_active = playerController && playerController->photo_mode_active();
     app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);
     if (!photo_active || capture_pinned) {
@@ -638,9 +660,10 @@ void UpdatePhotoEnvironment(ClientAppContext& app,
             photo.time_active = true;
             photo.time_of_day = renderPipeline.get_time_of_day();
         }
-        photo.time_of_day += playerController->consume_tod_nudge();
+        const auto commands = playerController->TakeEnvironment();
+        photo.time_of_day += commands.day;
         photo.time_of_day -= std::floor(photo.time_of_day);
-        if (const int cycle = playerController->consume_weather_cycle(); cycle != 0) {
+        if (const int cycle = commands.weather; cycle != 0) {
             photo = CyclePhotoWeather(photo, cycle);
         }
     }
@@ -669,22 +692,23 @@ void UpdatePhotoModeAndHud(ClientAppContext& app,
                            GameState currentState,
                            GLFWwindow* window,
                            const std::string& root_path_str,
-                           Luminumbra::Client::PlayerController* playerController,
+                           PlayerOverlayInput input,
                            Luminumbra::Rendering::Camera* camera,
                            Luminumbra::Client::Rml_UIManager* uiManager,
                            Luminumbra::Client::IAudioManager* audioManager,
                            Luminumbra::world::GameSession* gameSession,
                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
                            const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
+    const auto* playerController = input.get();
     if (playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !app.hud.paused) {
         app.hud.photoMode.active = playerController->photo_mode_active();
-        UpdateCodexObjectivesFarmHud(
-            app, playerController, camera, uiManager, audioManager, gameSession);
+        const auto commands = playerController->TakeHud();
+        UpdateCodexObjectivesFarmHud(app, commands, camera, uiManager, audioManager, gameSession);
         UpdatePhotoCapture(app,
                            window,
                            root_path_str,
-                           playerController,
+                           commands,
                            camera,
                            uiManager,
                            audioManager,
@@ -699,8 +723,7 @@ void ReleasePhotoModeAndHud(ClientAppContext& app,
     app.hud.photoModeUiShown = false;
     // Run the inactive path to retire capture-local scrub state as well. Inactive
     // capture does not access the player, world, UI or capture destinations.
-    UpdatePhotoCapture(
-        app, nullptr, {}, nullptr, nullptr, nullptr, nullptr, nullptr, renderPipeline);
+    UpdatePhotoCapture(app, nullptr, {}, {}, nullptr, nullptr, nullptr, nullptr, renderPipeline);
     // Transition cleanup must also work without a subsequent gameplay frame. Release
     // only photo-owned overrides: untouched or simulation-driven weather is retained.
     app.hud.photoEnvironment = {};
@@ -757,10 +780,10 @@ void DrawCreatureNameplates(ClientAppContext& app,
                 }
                 const ImVec2 sz = ImGui::CalcTextSize(label);
                 const ImVec2 at(sx - sz.x * 0.5f, sy - sz.y);
-                dl->AddText(ImVec2(at.x + 1.0f, at.y + 1.0f),
-                            IM_COL32(0, 0, 0, 200),
-                            label); // shadow
-                dl->AddText(at, IM_COL32(255, 255, 255, 235), label);
+                dl->AddRectFilled({at.x - 4, at.y - 2},
+                                  {at.x + sz.x + 4, at.y + sz.y + 2},
+                                  ImGui::GetColorU32(ImGuiCol_WindowBg));
+                dl->AddText(at, ImGui::GetColorU32(ImGuiCol_Text), label);
             }
         }
     }
@@ -773,6 +796,20 @@ void DrawFarmDiagnosticsContents(ClientAppContext& app) {
                 app.hud.farming.total_yield);
 }
 
+static void DrawModelDetail(const char* pass, const Rendering::ModelDetailStats& detail) {
+    ImGui::Text("%s   %llu instances   %.2f tris/instance",
+                pass,
+                static_cast<unsigned long long>(detail.visible_instances()),
+                detail.triangles_per_visible_instance());
+    ImGui::TextUnformatted("  LOD0..4");
+    for (const auto count : detail.lod_histogram) {
+        ImGui::SameLine();
+        ImGui::Text("%llu", static_cast<unsigned long long>(count));
+    }
+    ImGui::SameLine();
+    ImGui::Text("merged %llu", static_cast<unsigned long long>(detail.merged_proxies));
+}
+
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
                              Luminumbra::Client::Rml_UIManager* uiManager) {
     const auto& gp = renderPipeline.get_last_render_pass_stats();
@@ -781,11 +818,11 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
                             gp.skybox_gpu_ms + gp.particle_gpu_ms + gp.foliage_gpu_ms +
                             gp.aerial_gpu_ms + gp.final_blit_gpu_ms;
     if (!gp.gpu_timers_supported) {
-        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered),
                            "GPU timers unsupported on this context");
     }
-    const ImVec4 over(1.0f, 0.45f, 0.45f, 1.0f);
-    const ImVec4 okc(0.70f, 0.85f, 0.70f, 1.0f);
+    const auto& over = ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered);
+    const auto& okc = ImGui::GetStyleColorVec4(ImGuiCol_PlotLines);
     ImGui::TextColored(total_ms > 3.333 ? over : okc,
                        "Selected GPU passes: %6.3f ms   (reference 3.333 ms @ 300fps)",
                        total_ms);
@@ -806,17 +843,30 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
     row("skybox", gp.skybox_gpu_ms);
     row("final_blit", gp.final_blit_gpu_ms);
     ImGui::Separator();
+    DrawModelDetail("Camera G-buffer", gp.model_detail.gbuffer);
+    DrawModelDetail("Camera glass", gp.model_detail.glass);
+    for (std::size_t i = 0; i < gp.model_detail.shadow_cascades.size(); ++i) {
+        ImGui::Text("Cascade %zu", i);
+        ImGui::SameLine();
+        DrawModelDetail("shadow", gp.model_detail.shadow_cascades[i]);
+    }
+    ImGui::Separator();
     ImGui::Text("terrain: %5zu draws  %5zu chunks  %7zu tris",
                 gp.terrain_draws,
                 gp.terrain_visible_chunks,
                 gp.terrain_indices_drawn / 3);
     ImGui::Text("far-LOD: %5zu draws  %7zu tris", gp.far_region_draws, gp.far_indices_drawn / 3);
+    ImGui::Text("skinned  %5zu draws  %7zu tris", gp.skinned_draws, gp.skinned_indices_drawn / 3);
+    ImGui::Text("props    %5zu draws  %7llu tris",
+                gp.static_prop_draws,
+                static_cast<unsigned long long>(gp.static_prop_triangles));
     const auto& fw = renderPipeline.far_world_diagnostic();
     using namespace Luminumbra::Rendering;
-    ImGui::Text("far world: requested %s / effective %s / %s",
-                FarWorldModeName(fw.selection.requested),
-                FarWorldModeName(fw.selection.effective),
-                FarWorldRefusalName(fw.selection.refusal));
+    const auto selection = renderPipeline.far_world_reporting_state().selection;
+    ImGui::Text("far world: requested %s / effective %s / refusal %s",
+                FarWorldModeName(selection.requested),
+                FarWorldModeName(selection.effective),
+                FarWorldRefusalName(selection.refusal));
     ImGui::Text("epoch %llu frame %llu plane %.0f numeric %d; advanced %d submitted %d",
                 static_cast<unsigned long long>(fw.world_epoch),
                 static_cast<unsigned long long>(fw.frame),
@@ -862,14 +912,14 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
         }
     }
     ImGui::Text("selected %d; draws %zu indices %zu; suppression %s; water capability %d",
-                fw.selection.effective == FarWorldMode::Ladder,
+                selection.effective == FarWorldMode::Ladder,
                 fw.draws,
                 fw.indices,
-                fw.selection.submit ? "None" : "SubmissionOverride",
+                selection.submit ? "None" : "SubmissionOverride",
                 static_cast<int>(fw.water_capability));
     if (!fw.captured) {
         ImGui::TextUnformatted("Frame streaming work unavailable (snapshot unavailable).");
-    } else if (fw.advanced && fw.selection.effective == FarWorldMode::Ladder) {
+    } else if (fw.advanced && selection.effective == FarWorldMode::Ladder) {
         ImGui::Text("upload attempts %zu debit %llu success %llu horizon refusal %d",
                     fw.upload.upload_attempts,
                     static_cast<unsigned long long>(fw.upload.upload_bytes),
@@ -1065,88 +1115,40 @@ void DrawShaderContents(ClientAppContext& app,
         ImGui::PushID(sh_name);
         if (ImGui::CollapsingHeader(sh_name)) {
             const bool sh_ok = sh->IsValid();
-            ImGui::TextColored(sh_ok ? ImVec4(0.70f, 0.85f, 0.70f, 1.0f)
-                                     : ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
-                               sh_ok ? "valid" : "INVALID (prior program kept)");
+            ImGui::TextColored(
+                ImGui::GetStyleColorVec4(sh_ok ? ImGuiCol_PlotLines : ImGuiCol_PlotLinesHovered),
+                sh_ok ? "valid" : "INVALID (prior program kept)");
             if (!sh->Diagnostic().empty()) {
                 ImGui::TextWrapped("%s", sh->Diagnostic().c_str());
             }
             if (ImGui::Button("Reload"))
                 console.Commands().Dispatch("shader reload", {std::string(sh_name)});
-            const GLuint prog = sh->Id();
-            GLint uniform_count = 0;
-            // A shader whose first build failed has no program; skip uniform inspection.
-            if (prog != 0U) {
-                glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &uniform_count);
-            }
-            for (GLint u = 0; u < uniform_count; ++u) {
-                char uname[128];
-                GLsizei ulen = 0;
-                GLint usize = 0;
-                GLenum utype = 0;
-                glGetActiveUniform(
-                    prog, static_cast<GLuint>(u), sizeof(uname), &ulen, &usize, &utype, uname);
-                if (usize != 1)
-                    continue; // arrays: not editable here
-                const GLint loc = glGetUniformLocation(prog, uname);
-                if (loc < 0)
-                    continue;
-                ImGui::PushID(u);
-                const bool looks_color =
-                    std::string_view(uname).find("olor") != std::string_view::npos;
-                switch (utype) {
-                    case GL_FLOAT: {
-                        float v = 0.0f;
-                        glGetUniformfv(prog, loc, &v);
-                        if (ImGui::DragFloat(uname, &v, 0.01f))
-                            glProgramUniform1f(prog, loc, v);
-                        break;
-                    }
-                    case GL_FLOAT_VEC2: {
-                        float v[2] = {};
-                        glGetUniformfv(prog, loc, v);
-                        if (ImGui::DragFloat2(uname, v, 0.01f))
-                            glProgramUniform2fv(prog, loc, 1, v);
-                        break;
-                    }
-                    case GL_FLOAT_VEC3: {
-                        float v[3] = {};
-                        glGetUniformfv(prog, loc, v);
-                        const bool edited =
-                            looks_color ? ImGui::ColorEdit3(uname, v, ImGuiColorEditFlags_Float)
-                                        : ImGui::DragFloat3(uname, v, 0.01f);
-                        if (edited)
-                            glProgramUniform3fv(prog, loc, 1, v);
-                        break;
-                    }
-                    case GL_FLOAT_VEC4: {
-                        float v[4] = {};
-                        glGetUniformfv(prog, loc, v);
-                        const bool edited =
-                            looks_color ? ImGui::ColorEdit4(uname, v, ImGuiColorEditFlags_Float)
-                                        : ImGui::DragFloat4(uname, v, 0.01f);
-                        if (edited)
-                            glProgramUniform4fv(prog, loc, 1, v);
-                        break;
-                    }
-                    case GL_INT: {
-                        GLint v = 0;
-                        glGetUniformiv(prog, loc, &v);
-                        if (ImGui::DragInt(uname, &v))
-                            glProgramUniform1i(prog, loc, v);
-                        break;
-                    }
-                    case GL_BOOL: {
-                        GLint v = 0;
-                        glGetUniformiv(prog, loc, &v);
-                        bool b = v != 0;
-                        if (ImGui::Checkbox(uname, &b))
-                            glProgramUniform1i(prog, loc, b ? 1 : 0);
-                        break;
-                    }
-                    default:
-                        break; // samplers/matrices: display-only, skip
-                }
+            for (const auto& uniform : Rendering::Rhi::inspect_uniforms(sh->handle())) {
+                const char* name = uniform.name().c_str();
+                ImGui::PushID(name);
+                auto value = uniform.value();
+                const bool edited = std::visit(
+                    [&]<typename T>(T& v) {
+                        if constexpr (std::same_as<T, float>)
+                            return ImGui::DragFloat(name, &v, 0.01f);
+                        else if constexpr (std::same_as<T, Vec2>)
+                            return ImGui::DragFloat2(name, &v.x, 0.01f);
+                        else if constexpr (std::same_as<T, Vec3>) {
+                            return uniform.name().find("olor") != std::string::npos
+                                       ? ImGui::ColorEdit3(name, &v.x, ImGuiColorEditFlags_Float)
+                                       : ImGui::DragFloat3(name, &v.x, 0.01f);
+                        } else if constexpr (std::same_as<T, Vec4>) {
+                            return uniform.name().find("olor") != std::string::npos
+                                       ? ImGui::ColorEdit4(name, &v.x, ImGuiColorEditFlags_Float)
+                                       : ImGui::DragFloat4(name, &v.x, 0.01f);
+                        } else if constexpr (std::same_as<T, int>)
+                            return ImGui::DragInt(name, &v);
+                        else
+                            return ImGui::Checkbox(name, &v);
+                    },
+                    value);
+                if (edited)
+                    (void)uniform.edit(value);
                 ImGui::PopID();
             }
         }
@@ -1162,12 +1164,9 @@ void DrawSettingsContents(ClientAppContext& app,
                           WindowState& windowState,
                           Debug::DeveloperConsole& console) {
     luminumbra::core::UserSettings& us = systemConfig.user();
-    if (ImGui::SliderFloat("Look sensitivity", &us.mouse_sensitivity, 0.01f, 1.0f, "%.3f")) {
-        camera->MouseSensitivity = us.mouse_sensitivity; // applied live
-    }
-    if (ImGui::SliderFloat("FOV", &us.fov, 30.0f, 110.0f, "%.0f deg")) {
-        camera->Zoom = us.fov;
-    }
+    // Look and bus controls are shared with RmlUi through SettingsAccess.
+    (void)camera;
+    (void)audioManager;
     ImGui::Checkbox("VSync", &us.vsync);
     const char* cap_labels[] = {"Unlimited", "30", "60", "120", "144", "165", "240"};
     static_assert(std::size(cap_labels) == std::size(luminumbra::core::kFrameCaps));
@@ -1204,39 +1203,17 @@ void DrawSettingsContents(ClientAppContext& app,
             if (us.resolution == resos[i])
                 rcur = i;
         if (ImGui::Combo("Resolution", &rcur, resos, 6) && rcur >= 0) {
-            us.resolution = resos[rcur];
-            const std::string& r = us.resolution;
-            const auto xp = r.find('x');
-            if (xp != std::string::npos) {
-                const int rw = std::atoi(r.substr(0, xp).c_str());
-                const int rh = std::atoi(r.substr(xp + 1).c_str());
-                if (rw > 0 && rh > 0) {
-                    windowState.windowedWidth = rw;
-                    windowState.windowedHeight = rh;
-                    if (us.window_mode == "windowed" && !windowState.capture_pinned)
-                        glfwSetWindowSize(window, rw, rh);
-                }
+            int width = 0;
+            int height = 0;
+            if (Core::ParseResolution(resos[rcur], width, height)) {
+                us.resolution = resos[rcur];
+                windowState.windowedWidth = width;
+                windowState.windowedHeight = height;
+                if (us.window_mode == "windowed" && !windowState.capture_pinned)
+                    glfwSetWindowSize(window, width, height);
             }
         }
     }
-    const bool audio_disabled = audioManager && !audioManager->IsPlaybackEnabled();
-    ImGui::TextWrapped(audio_disabled ? "Audio playback disabled or unavailable."
-                       : audioManager ? "Experimental audio enabled."
-                                      : "Saved audio levels.");
-    ImGui::BeginDisabled(audio_disabled);
-    if (ImGui::SliderFloat("Master volume", &us.audio_master, 0.0f, 1.0f, "%.2f")) {
-        if (audioManager)
-            audioManager->SetMasterVolume(us.audio_master); // applied live
-    }
-    if (ImGui::SliderFloat("Music volume", &us.audio_music, 0.0f, 1.0f, "%.2f")) {
-        if (audioManager)
-            audioManager->SetMusicVolume(us.audio_music); // applied live (music bus)
-    }
-    if (ImGui::SliderFloat("SFX volume", &us.audio_sfx, 0.0f, 1.0f, "%.2f")) {
-        if (audioManager)
-            audioManager->SetSfxVolume(us.audio_sfx); // applied live (sfx bus)
-    }
-    ImGui::EndDisabled();
     if (ImGui::CollapsingHeader("Controls (keyboard)")) {
         for (const auto& def : Luminumbra::Client::kInputActionDefs) {
             const int idx = static_cast<int>(def.action);

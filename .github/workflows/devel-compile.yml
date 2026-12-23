@@ -1,0 +1,84 @@
+name: Devel compile
+
+# Sentinel for devel only. It configures and compiles luminumbra_common and
+# common_tests, then stops: no CTest, no lint, no packaging. It exists because the
+# full CI run on a devel push takes an hour or more, and in a burst of merges
+# GitHub keeps one waiting run per concurrency group. Two PRs that each compiled
+# on their own base could merge into a devel that no longer compiled and 16 more
+# merges landed before a run reported it (#2604).
+#
+# It is advisory and not a required check. Never add it to a ruleset.
+on:
+  push:
+    branches: [devel]
+
+permissions:
+  contents: read
+
+concurrency:
+  # One group per commit. A shared group keeps only the newest waiting run even
+  # with cancel-in-progress false, so a burst of merges would drop the runs in
+  # the middle and hide which merge broke devel. Distinct groups queue nothing
+  # behind another run; every devel push gets its own verdict. The price is one
+  # run per push, so a burst of N pushes starts N runs. Newer pushes never cancel.
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    name: Devel compile / GCC
+    runs-on: ubuntu-24.04
+    # A warm ccache restore finishes in minutes. A cold build of these targets
+    # stays well inside the 60-minute cap of the Linux/GCC build jobs.
+    timeout-minutes: 60
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 400M
+      CCACHE_SLOPPINESS: pch_defines,time_macros
+    defaults:
+      run:
+        shell: python3 -I -B tools/ci/image/runner.py run {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select pinned Linux toolchain
+        shell: bash
+        run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install build dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
+      - name: Restore compiler cache read-only
+        # Restore only. This workflow never saves a compiler cache: the
+        # repository's Actions cache is over its limit, and the Linux/GCC lane in
+        # ci.yml already saves the generation this restore reads.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
+            linux-x64-gcc-ccache-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+      - name: Prepare fresh RmlUi build root
+        run: python3 -I -B tools/ci/rmlui_source.py init --root build/release
+      - name: Configure
+        run: |
+          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake \
+            -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
+      - name: Reset compiler cache statistics
+        continue-on-error: true
+        run: ccache -z || true
+      - name: Compile luminumbra_common and common_tests
+        # luminumbra_common compiles the generated core/EngineVersion.h; common_tests
+        # compiles the physics admission tests among the test sources. -k 0 reports
+        # every failing translation unit in one run instead of the first.
+        run: cmake --build --preset release --parallel 4 --target luminumbra_common common_tests -- -k 0
+      - name: Report compiler cache statistics
+        if: always()
+        continue-on-error: true
+        run: ccache -s || true

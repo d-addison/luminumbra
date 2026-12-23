@@ -8,7 +8,10 @@
 
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h" // window-mode helpers
+#include "input/GamepadGate.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "player/BodyCapture.h"
+#include "player/LocalBodyHost.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/passes/DebugViewPass.h"
@@ -32,6 +35,78 @@ InputCallbackBindings& CallbackBindings(GLFWwindow* window) {
     return *static_cast<InputCallbackBindings*>(glfwGetWindowUserPointer(window));
 }
 
+// Temporary adapter for the owner that main re-seats on world transitions.
+PlayerController* LegacyPlayer(const InputCallbackBindings& b) {
+    return !b.localBody && b.playerController ? b.playerController->get() : nullptr;
+}
+
+bool PhotoActive(const InputCallbackBindings& b) {
+    const auto* player = LegacyPlayer(b);
+    return b.localBody ? b.localBody->Commands().PhotoActive()
+                       : player && player->photo_mode_active();
+}
+
+void PhotoControl(InputCallbackBindings& b, InputAction control, int event) {
+    if (b.localBody)
+        b.localBody->Commands().ApplyInputEvent(control, event, false);
+    else if (auto* player = LegacyPlayer(b))
+        player->ProcessPhotoInput(control, event);
+}
+
+void PhotoKey(InputCallbackBindings& b, int key, int event) {
+    auto* player = LegacyPlayer(b);
+    if (!player && !b.localBody)
+        return;
+    for (const auto& def : kInputActionDefs) {
+        if (def.action < InputAction::TogglePhotoMode ||
+            def.action > InputAction::PhotoWeatherCycle)
+            continue;
+        const int binding = b.localBody ? b.localBody->key(def.action) : player->key(def.action);
+        if (key == binding) {
+            PhotoControl(b, def.action, event);
+            return;
+        }
+    }
+}
+
+void HandleUiBack(GLFWwindow* window) {
+    auto& b = CallbackBindings(window);
+    if (b.router->BackFromRegisteredLayer())
+        return;
+    auto* ui = b.uiManager->get();
+    const auto owner = b.router->NavigationOwner();
+    if (owner == InputOwner::Developer || (ui && ui->DeveloperDebuggerVisible())) {
+        if (DeveloperUiAllowed(*b.app) && b.developerConsole)
+            b.developerConsole->CloseTopInteraction();
+    } else if (owner == InputOwner::PhotoTools) {
+        PhotoControl(b, InputAction::TogglePhotoMode, GLFW_PRESS);
+    } else if (owner == InputOwner::RmlUi) {
+        if (b.app->hud.codexOpen && b.router->LegacyScreenFocused())
+            CloseCodexScreen(*b.app, ui);
+        else if ((!ui || !ui->Back()) && b.app->hud.paused)
+            SetGamePaused(window, false);
+    }
+}
+
+void ResetLiveInput(GLFWwindow* window) {
+    auto& b = CallbackBindings(window);
+    if (b.router) {
+        b.router->Contexts().ReleaseHeldInput();
+        RefreshInputOwnership(window);
+    }
+}
+
+void RebindPlayer(InputCallbackBindings& b, const luminumbra::core::SystemConfig& config) {
+    if (b.localBody) {
+        b.localBody->ApplyKeyBindings(config);
+        return;
+    }
+    if (auto* player = LegacyPlayer(b))
+        player->ApplyKeyBindings(config);
+    if (b.bodyCapture)
+        b.bodyCapture->Rebind(ResolvePlayerKeys(config));
+}
+
 // Arming yields the world cursor, but must not steal a menu or debugger interaction.
 bool ViewportPickingAllowed(const InputCallbackBindings& bindings) {
     const auto& app = *bindings.app;
@@ -52,7 +127,43 @@ void InstallInputCallbacks(GLFWwindow* window) {
     glfwSetCursorPosCallback(window, mouse_callback);
     glfwSetScrollCallback(window, scroll_callback);
     glfwSetWindowFocusCallback(window, window_focus_callback);
+    glfwSetWindowContentScaleCallback(window, content_scale_callback);
     glfwSetCursorEnterCallback(window, cursor_enter_callback);
+}
+
+void RefreshInputSettings(GLFWwindow* window) {
+    auto& b = CallbackBindings(window);
+    if (!b.router || !b.systemConfig)
+        return;
+    const auto& user = b.systemConfig->user();
+    auto& service = b.router->Contexts();
+    auto settings = service.Settings();
+    settings.sensitivity = user.mouse_sensitivity;
+    settings.ui_scale = user.ui_scale;
+    settings.text_scale = user.text_scale;
+    glfwGetWindowContentScale(window, &settings.dpi_x, &settings.dpi_y);
+    service.SetSettings(settings);
+    if (b.camera && *b.camera)
+        (*b.camera)->MouseSensitivity = service.Settings().sensitivity;
+}
+
+void content_scale_callback(GLFWwindow* window, float xscale, float yscale) {
+    auto& b = CallbackBindings(window);
+    if (!b.router)
+        return;
+    auto& service = b.router->Contexts();
+    auto settings = service.Settings();
+    settings.dpi_x = xscale;
+    settings.dpi_y = yscale;
+    service.SetSettings(settings);
+    ResetLiveInput(window);
+}
+
+void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager) {
+    app.hud.codexOpen = false;
+    app.hud.photoModeUiShown = false;
+    if (uiManager)
+        uiManager->RequestLoadDocument("hud.rml");
 }
 
 void RefreshInputOwnership(GLFWwindow* window) {
@@ -74,8 +185,10 @@ void RefreshInputOwnership(GLFWwindow* window) {
                                   b.developerConsole->Widgets().HasInteractivePanel("ui.debugger");
     ownership.interactive_panel = ownership.interactive_panel || ViewportPickingAllowed(b);
     ownership.rml_debugger = ui_enabled && ui && ui->DeveloperDebuggerVisible();
-    ownership.rml_interaction = ownership.rml_debugger || app.hud.paused || app.hud.codexOpen ||
-                                (ui && ui->HasInputInteraction());
+    ownership.modal_menu = app.hud.paused;
+    ownership.photo_tools = b.in_world && PhotoActive(b);
+    ownership.rml_interaction =
+        ownership.rml_debugger || app.hud.codexOpen || (ui && ui->HasInputInteraction());
     ownership.rml_text_input = ui && ui->HasTextInputFocus();
     ownership.imgui_text_input = imgui && ImGui::GetIO().WantTextInput;
     ownership.imgui_keyboard = imgui && ImGui::GetIO().WantCaptureKeyboard;
@@ -83,9 +196,15 @@ void RefreshInputOwnership(GLFWwindow* window) {
     if (b.router->SetOwnership(ownership)) {
         app.interactions = {};
         app.input.firstMouse = true;
-        if (auto* player = b.playerController->get())
+        if (auto* player = LegacyPlayer(b))
             player->ClearQueuedLiveInput();
     }
+    // Same gate as the pad: a revision change or a closed gate releases body controls once.
+    const auto gate = Input::MakeGamepadGate(*b.router, app.hud.codexOpen);
+    if (b.localBody)
+        b.localBody->OnGate(gate);
+    else if (b.bodyCapture)
+        b.bodyCapture->OnGate(gate);
     const int cursor = b.router->CursorCaptured() ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL;
     if (glfwGetInputMode(window, GLFW_CURSOR) != cursor) {
         glfwSetInputMode(window, GLFW_CURSOR, cursor);
@@ -101,18 +220,23 @@ void char_callback(GLFWwindow* window, unsigned int codepoint) {
     const auto owner = b.router ? b.router->Character(codepoint) : InputOwner::Developer;
     if (owner == InputOwner::Unfocused)
         return;
-    if (b.app->overlay.imgui_enabled && ImGui::GetCurrentContext())
+    if (owner == InputOwner::Developer && b.app->overlay.imgui_enabled &&
+        ImGui::GetCurrentContext())
         ImGui_ImplGlfw_CharCallback(window, codepoint);
     if (owner == InputOwner::RmlUi)
         Luminumbra::Client::Rml_UIManager::CharCallback(window, codepoint);
 }
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods) {
     auto& b = CallbackBindings(window);
-    if (b.app->overlay.imgui_enabled && ImGui::GetCurrentContext())
-        ImGui_ImplGlfw_MouseButtonCallback(window, button, action, mods);
     RefreshInputOwnership(window);
+    const auto owner =
+        b.router ? b.router->MouseButton(button, action == GLFW_PRESS) : InputOwner::Gameplay;
+    if ((owner == InputOwner::Developer || action == GLFW_RELEASE) &&
+        b.app->overlay.imgui_enabled && ImGui::GetCurrentContext())
+        ImGui_ImplGlfw_MouseButtonCallback(window, button, action, mods);
     auto& diagnostics = Rendering::DebugViewPass::controls();
-    if (ViewportPickingAllowed(b) && button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS &&
+    if (owner == InputOwner::Developer && ViewportPickingAllowed(b) &&
+        button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS &&
         (!ImGui::GetCurrentContext() || !ImGui::GetIO().WantCaptureMouse)) {
         double cursor_x = 0;
         double cursor_y = 0;
@@ -139,7 +263,15 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
             return;
         }
     }
-    if (b.router && (b.router->Owner() == InputOwner::RmlUi || action == GLFW_RELEASE))
+    const bool deliver = action == GLFW_RELEASE || owner == InputOwner::Gameplay;
+    if (b.localBody && deliver)
+        b.localBody->OnMouseButton(button, action);
+    else if (b.bodyCapture && deliver) {
+        const auto* player = LegacyPlayer(b);
+        b.bodyCapture->SetPhotoMode(player && player->photo_mode_active());
+        b.bodyCapture->OnMouseButton(button, action);
+    }
+    if (owner == InputOwner::RmlUi || action == GLFW_RELEASE)
         Luminumbra::Client::Rml_UIManager::MouseButtonCallback(window, button, action, mods);
     RefreshInputOwnership(window);
 }
@@ -148,6 +280,10 @@ void window_focus_callback(GLFWwindow* window, int focused) {
     if (b.app->overlay.imgui_enabled && ImGui::GetCurrentContext())
         ImGui_ImplGlfw_WindowFocusCallback(window, focused);
     b.window_focused = focused != 0;
+    if (b.localBody)
+        b.localBody->OnFocus(b.window_focused);
+    else if (b.bodyCapture)
+        b.bodyCapture->OnFocus(b.window_focused);
     RefreshInputOwnership(window);
 }
 void cursor_enter_callback(GLFWwindow* window, int entered) {
@@ -156,24 +292,86 @@ void cursor_enter_callback(GLFWwindow* window, int entered) {
         ImGui_ImplGlfw_CursorEnterCallback(window, entered);
 }
 
+void DispatchUiNavigation(GLFWwindow* window, const Input::GamepadInput& pad) {
+    auto& b = CallbackBindings(window);
+    if (!b.router)
+        return;
+    const auto owner = b.router->NavigationOwner();
+    const auto pressed = pad.NavigationPresses();
+    if (pressed.none() || owner == InputOwner::Unfocused || owner == InputOwner::Gameplay)
+        return;
+
+    using Button = Input::GamepadButton;
+    const auto edge = [&](Button button) {
+        return pressed.test(static_cast<std::size_t>(button));
+    };
+    // Back wins a simultaneous confirm. Never replay the other edges into the
+    // newly exposed screen, or pass UI events through gameplay key bindings.
+    if (edge(Button::B)) {
+        HandleUiBack(window);
+    } else if (owner == InputOwner::PhotoTools) {
+        for (const auto control : {InputAction::TogglePhotoMode, InputAction::Shutter}) {
+            if (pad.NavigationPressed(control)) {
+                PhotoControl(b, control, GLFW_PRESS);
+                break;
+            }
+        }
+    } else if (!(b.app->hud.codexOpen && b.router->LegacyScreenFocused())) {
+        struct NavigationKey {
+            Button button;
+            int glfw;
+            ImGuiKey imgui;
+        };
+        constexpr NavigationKey keys[] = {{Button::DpadUp, GLFW_KEY_UP, ImGuiKey_UpArrow},
+                                          {Button::DpadDown, GLFW_KEY_DOWN, ImGuiKey_DownArrow},
+                                          {Button::DpadLeft, GLFW_KEY_LEFT, ImGuiKey_LeftArrow},
+                                          {Button::DpadRight, GLFW_KEY_RIGHT, ImGuiKey_RightArrow},
+                                          {Button::A, GLFW_KEY_ENTER, ImGuiKey_Enter},
+                                          {Button::RightBumper, GLFW_KEY_TAB, ImGuiKey_Tab}};
+        for (const auto& [button, glfw, imgui] : keys) {
+            if (!edge(button))
+                continue;
+            if (owner == InputOwner::Developer && ImGui::GetCurrentContext()) {
+                ImGui::GetIO().AddKeyEvent(imgui, true);
+                ImGui::GetIO().AddKeyEvent(imgui, false);
+            } else if (owner == InputOwner::RmlUi && *b.uiManager) {
+                Rml_UIManager::KeyCallback(window, glfw, 0, GLFW_PRESS, 0);
+                Rml_UIManager::KeyCallback(window, glfw, 0, GLFW_RELEASE, 0);
+            }
+            break;
+        }
+    }
+    RefreshInputOwnership(window);
+}
+
 void key_callback(GLFWwindow* window, int key, int scancode, int action, int mods) {
     InputCallbackBindings& bindings = CallbackBindings(window);
     ClientAppContext& app = *bindings.app;
     luminumbra::core::SystemConfig& systemConfig = *bindings.systemConfig;
     WindowState& windowState = *bindings.windowState;
-    Luminumbra::Client::PlayerController* playerController = bindings.playerController->get();
+    auto* playerController = LegacyPlayer(bindings);
     Luminumbra::Client::Rml_UIManager* uiManager = bindings.uiManager->get();
-    if (app.overlay.imgui_enabled && ImGui::GetCurrentContext())
-        ImGui_ImplGlfw_KeyCallback(window, key, scancode, action, mods);
     RefreshInputOwnership(window);
     auto* console = DeveloperUiAllowed(app) ? bindings.developerConsole : nullptr;
-    const bool photo = playerController && playerController->photo_mode_active();
+    auto* local = bindings.localBody;
+    const bool photo = PhotoActive(bindings);
     const bool worldShortcuts =
         bindings.router ? bindings.router->WorldShortcutsAllowed() : bindings.in_world;
     const unsigned scope =
         worldShortcuts ? (photo ? Debug::Photo : Debug::Gameplay) : Debug::Global;
-    const auto route = DispatchDeveloperKey(console, bindings.router, key, action, mods, scope);
+    const bool window_shortcut =
+        key == GLFW_KEY_F11 || (key == GLFW_KEY_ENTER && (mods & GLFW_MOD_ALT));
+    const auto route =
+        DispatchDeveloperKey(console, bindings.router, key, action, mods, scope, window_shortcut);
+    if ((route == KeyRoute::Developer || action == GLFW_RELEASE) && app.overlay.imgui_enabled &&
+        ImGui::GetCurrentContext())
+        ImGui_ImplGlfw_KeyCallback(window, key, scancode, action, mods);
     if (action == GLFW_RELEASE) {
+        // Releases always reach the body sink; it ignores keys it never saw go down.
+        if (local)
+            local->ProcessKeyInput(key, action);
+        else if (bindings.bodyCapture)
+            bindings.bodyCapture->OnKey(key, action);
         if (uiManager)
             uiManager->KeyCallback(window, key, scancode, action, mods);
         return;
@@ -190,11 +388,10 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         RefreshInputOwnership(window);
         return;
     }
-    if (route == KeyRoute::DeveloperEscape) {
-        if (console && console->CloseTopInteraction()) {
-            RefreshInputOwnership(window);
-            return;
-        }
+    if (route == KeyRoute::DeveloperEscape ||
+        ((route == KeyRoute::RmlUi || route == KeyRoute::PhotoTools) && key == GLFW_KEY_ESCAPE &&
+         action == GLFW_PRESS)) {
+        HandleUiBack(window);
         RefreshInputOwnership(window);
         return;
     }
@@ -202,37 +399,32 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         RefreshInputOwnership(window);
         return;
     }
-    if (route != KeyRoute::Capture &&
-        (!bindings.router || bindings.router->Owner() != InputOwner::Unfocused)) {
-        // Alt+Enter: runtime windowed <-> borderless toggle.
-        if (key == GLFW_KEY_ENTER && action == GLFW_PRESS && (mods & GLFW_MOD_ALT)) {
+    if (route == KeyRoute::WindowShortcut) {
+        if (key == GLFW_KEY_ENTER)
             ToggleWindowedBorderless(window, windowState);
-            RefreshInputOwnership(window);
-            return;
-        }
-        if (key == GLFW_KEY_F11 && action == GLFW_PRESS) {
+        else
             ToggleFullscreen(window, windowState);
-            RefreshInputOwnership(window);
-            return;
-        }
+        RefreshInputOwnership(window);
+        return;
+    }
+    if (route == KeyRoute::PhotoTools) {
+        PhotoKey(bindings, key, action);
+        RefreshInputOwnership(window);
+        return;
     }
     if (route == KeyRoute::RmlUi) {
-        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && app.hud.paused)
-            SetGamePaused(window, false);
-        else if (app.hud.codexOpen && playerController && action == GLFW_PRESS &&
-                 (key == playerController->key(Luminumbra::Client::InputAction::ToggleCodex) ||
-                  key == GLFW_KEY_ESCAPE)) {
+        if (app.hud.codexOpen && bindings.router->LegacyScreenFocused() &&
+            (local || playerController) && action == GLFW_PRESS &&
+            key == (local ? local->key(InputAction::ToggleCodex)
+                          : playerController->key(InputAction::ToggleCodex))) {
             // Closing a gameplay screen belongs to that UI, without releasing gameplay actions.
-            app.hud.codexOpen = false;
-            app.hud.photoModeUiShown = false;
-            if (uiManager)
-                uiManager->RequestLoadDocument("hud.rml");
+            CloseCodexScreen(app, uiManager);
         } else if (uiManager)
             uiManager->KeyCallback(window, key, scancode, action, mods);
         RefreshInputOwnership(window);
         return;
     }
-    if (route == KeyRoute::Ignore)
+    if (route == KeyRoute::Ignore || route == KeyRoute::Developer)
         return;
     // Rebind capture: while waiting for a key for some action, the next key press becomes
     // its binding (Escape cancels). Intercept first so any key — even F-keys — can be bound.
@@ -261,24 +453,33 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
                 LUMINUMBRA_CORE_WARN("Gameplay binding conflicts with a developer action");
             else {
                 systemConfig.user().keybinds[name] = captured->key;
-                if (playerController)
-                    playerController->ApplyKeyBindings(systemConfig);
+                RebindPlayer(bindings, systemConfig);
                 if (console)
                     console->RefreshAvailability();
-                if (uiManager)
-                    uiManager->RefreshDeveloperSettings();
             }
         }
+        if (uiManager && app.hud.rebindCaptureAction < 0)
+            uiManager->RefreshDeveloperSettings();
         RefreshInputOwnership(window);
         return;
     }
     // Developer Escape was routed above; gameplay Escape toggles the pause overlay.
-    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && playerController) {
+    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && (local || playerController)) {
         SetGamePaused(window, !app.hud.paused);
         return;
     }
-    if (playerController)
-        playerController->ProcessKeyInput(key, action);
+    if (local) {
+        local->ProcessKeyInput(key, action);
+    } else {
+        if (bindings.bodyCapture) {
+            bindings.bodyCapture->SetPhotoMode(photo);
+            bindings.bodyCapture->OnKey(key, action);
+        }
+        if (playerController)
+            playerController->ProcessKeyInput(key, action);
+    }
+    if (photo != PhotoActive(bindings))
+        RefreshInputOwnership(window);
 }
 
 void SetGameState(GLFWwindow* window, GameStateManager& gameStateManager, GameState newState) {
@@ -305,14 +506,15 @@ void mouse_callback(GLFWwindow* window, double xpos, double ypos) {
     InputCallbackBindings& bindings = CallbackBindings(window);
     ClientAppContext& app = *bindings.app;
     Luminumbra::Rendering::Camera* camera = bindings.camera->get();
-    if (app.overlay.imgui_enabled && ImGui::GetCurrentContext())
-        ImGui_ImplGlfw_CursorPosCallback(window, xpos, ypos);
     RefreshInputOwnership(window);
-    if (bindings.router && bindings.router->Owner() == InputOwner::RmlUi) {
+    const auto owner = bindings.router ? bindings.router->PointerOwner() : InputOwner::Gameplay;
+    if (owner == InputOwner::Developer && app.overlay.imgui_enabled && ImGui::GetCurrentContext())
+        ImGui_ImplGlfw_CursorPosCallback(window, xpos, ypos);
+    if (owner == InputOwner::RmlUi) {
         Luminumbra::Client::Rml_UIManager::CursorPosCallback(window, xpos, ypos);
         return;
     }
-    if (bindings.router && !bindings.router->GameplayMouseAllowed())
+    if (owner != InputOwner::Gameplay && owner != InputOwner::PhotoTools)
         return;
     if (app.input.firstMouse) {
         app.input.lastX = (float)xpos;
@@ -323,6 +525,19 @@ void mouse_callback(GLFWwindow* window, double xpos, double ypos) {
     float yoffset = app.input.lastY - (float)ypos;
     app.input.lastX = (float)xpos;
     app.input.lastY = (float)ypos;
+    if (bindings.router && bindings.router->Contexts().Settings().invert_y)
+        yoffset = -yoffset;
+    if (owner == InputOwner::PhotoTools) {
+        if (camera)
+            camera->ProcessMouseMovement(xoffset, yoffset);
+        return;
+    }
+    if (bindings.localBody) {
+        bindings.localBody->OnLook(xoffset, yoffset);
+        return;
+    }
+    if (bindings.bodyCapture)
+        bindings.bodyCapture->OnLook(xoffset, yoffset);
     if (camera)
         camera->ProcessMouseMovement(xoffset, yoffset);
 }
@@ -331,25 +546,30 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
     InputCallbackBindings& bindings = CallbackBindings(window);
     ClientAppContext& app = *bindings.app;
     Luminumbra::Rendering::Camera* camera = bindings.camera->get();
-    Luminumbra::Client::PlayerController* playerController = bindings.playerController->get();
+    auto* playerController = LegacyPlayer(bindings);
     Luminumbra::Client::Rml_UIManager* uiManager = bindings.uiManager->get();
-    if (app.overlay.imgui_enabled && ImGui::GetCurrentContext())
-        ImGui_ImplGlfw_ScrollCallback(window, xoffset, yoffset);
     RefreshInputOwnership(window);
-    if (bindings.router && bindings.router->Owner() == InputOwner::RmlUi) {
+    const auto owner = bindings.router ? bindings.router->PointerOwner() : InputOwner::Gameplay;
+    if (owner == InputOwner::Developer && app.overlay.imgui_enabled && ImGui::GetCurrentContext())
+        ImGui_ImplGlfw_ScrollCallback(window, xoffset, yoffset);
+    if (owner == InputOwner::RmlUi) {
         if (bindings.in_world)
             Luminumbra::Client::Rml_UIManager::ScrollCallback(window, xoffset, yoffset);
         else
             menu_scroll_callback(window, xoffset, yoffset);
         return;
     }
-    if (bindings.router && !bindings.router->GameplayMouseAllowed())
+    if (owner != InputOwner::Gameplay && owner != InputOwner::PhotoTools)
         return;
     if (uiManager && uiManager->GetContext() && uiManager->GetContext()->GetHoverElement())
         return;
     if (camera)
         camera->ProcessMouseScroll((float)yoffset);
-    if (playerController)
+    if (owner == InputOwner::PhotoTools)
+        return;
+    if (bindings.localBody)
+        bindings.localBody->ProcessMouseScroll(yoffset);
+    else if (playerController)
         playerController->ProcessMouseScroll(yoffset);
 }
 
@@ -366,7 +586,7 @@ void menu_scroll_callback(GLFWwindow* window, double xoffset, double yoffset) {
 void framebuffer_size_callback(GLFWwindow* window, int width, int height) {
     InputCallbackBindings& bindings = CallbackBindings(window);
     WindowState& windowState = *bindings.windowState;
-    (void)window;
+    ResetLiveInput(window);
     if (width <= 0 || height <= 0)
         return; // minimized window: ignore
     // Capture-pinned (scenario) runs must never resize their targets; the gate

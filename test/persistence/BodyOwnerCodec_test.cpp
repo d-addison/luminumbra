@@ -1,0 +1,231 @@
+#include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <bit>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace luminumbra::body;
+namespace P = Luminumbra::Persistence;
+namespace W = Luminumbra::World;
+using Scalar = W::PhysicsOwnerState;
+
+BodyContinuation Sample(ControllerKind kind) {
+    BodyContinuation value;
+    value.identity = "0123456789abcdef";
+    value.kind = kind;
+    value.state.key = {BodyKind::Avatar, 17, 7};
+    value.shapes.count = 1;
+    value.shapes.shapes[0] = {0, 0, {0, 150, 0}, {0, 1650, 0}, 150};
+    return value;
+}
+
+void Put(std::span<std::uint8_t> bytes,
+         std::size_t offset,
+         std::uint64_t word,
+         unsigned width = 4) {
+    for (unsigned i = 0; i < width; ++i)
+        bytes[offset + i] = static_cast<std::uint8_t>(word >> (i * 8));
+}
+
+// Independent LE vectors. The empty state is exactly 192 bytes including its
+// wire tag. Freeze both precision tags, both kinds and the trailing checksum.
+std::vector<std::uint8_t> Frozen(bool wide, bool avatar) {
+    std::vector<std::uint8_t> bytes(331);
+    Put(bytes, 0, wide ? 0x10003u : 3u);
+    Put(bytes, 4, 315);
+    bytes[8] = avatar ? 1 : 2;
+    for (auto offset : {13u, 47u}) {
+        bytes[offset] = 1;
+        bytes[offset + 1] = 17;
+        bytes[offset + 9] = 7;
+    }
+    std::string_view identity = "0123456789abcdef";
+    std::copy(identity.begin(), identity.end(), bytes.begin() + 26);
+    bytes[42] = 192;
+    bytes[46] = 1;
+    bytes[238] = 1;
+    bytes[253] = 150;
+    Put(bytes, 277, 1650);
+    bytes[293] = 150;
+    Put(bytes,
+        323,
+        wide ? (avatar ? 0xc2244894760a4f76ULL : 0x0d7c760da4d34707ULL)
+             : (avatar ? 0x2f8ad44d00b28775ULL : 0x146dc009b9e50b88ULL),
+        8);
+    return bytes;
+}
+
+TEST(PlayerBodyContinuation, OrientedBoxScalar) {
+    auto input = Sample(ControllerKind::Avatar);
+    auto& box = input.shapes.shapes[0];
+    box.a = box.b = {25, 350, 0};
+    box.radius = 0;
+    box.half_mm = {300, 25, 125};
+    box.orientation = {0, 0, 707107, 707107};
+    Scalar state;
+    const auto version = Scalar::ControllerVersion(true);
+    ASSERT_TRUE(EncodeContinuation(input, version, state.bytes, state.size));
+    EXPECT_EQ(state.size, 371u);
+    BodyContinuation restored;
+    ASSERT_TRUE(DecodeContinuation(std::span(state.bytes).first(state.size), version, restored));
+    EXPECT_EQ(restored, input);
+    box.orientation.w = 0;
+    EXPECT_FALSE(EncodeContinuation(input, version, state.bytes, state.size));
+    box.orientation = {};
+    box.half_mm.x = 0;
+    EXPECT_FALSE(EncodeContinuation(input, version, state.bytes, state.size));
+}
+
+TEST(PlayerBodyContinuation, Scalars) {
+    static_assert(Scalar::kControllerVersion == 3 && Scalar::kLegacyControllerVersion == 1);
+    static_assert(P::WorldSaveService::kTerrainGenerationRevision == 1 &&
+                  P::WorldSaveService::kContainerVersion == 2 &&
+                  P::WorldSaveService::kIndexedMetadataVersion == 3);
+    const auto version = Scalar::ControllerVersion(true);
+    ASSERT_EQ(version, Scalar::ControllerVersion(false) + 2);
+    for (auto kind : {ControllerKind::Player, ControllerKind::Avatar}) {
+        auto input = Sample(kind);
+        Scalar state;
+        ASSERT_TRUE(EncodeContinuation(input, version, state.bytes, state.size));
+        const auto bytes = std::span(state.bytes).first(state.size);
+        EXPECT_EQ(std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
+                  Frozen(version > 3, kind == ControllerKind::Avatar));
+        BodyContinuation actual;
+        W::ControllerDescriptor descriptor;
+        ASSERT_TRUE(W::DescribeController(state, descriptor, &actual));
+        EXPECT_EQ(actual, input);
+        EXPECT_EQ(descriptor.kind, static_cast<std::uint32_t>(kind));
+
+        EXPECT_EQ(descriptor.frozen_body, UINT32_MAX);
+        EXPECT_TRUE(descriptor.biped);
+        EXPECT_NE(bytes[4], descriptor.kind) << "legacy kind offset";
+        EXPECT_NE(bytes[20], descriptor.frozen_body) << "legacy frozen offset";
+        for (auto offset : {2u, 4u, 8u, 22u, 42u, 323u}) {
+            SCOPED_TRACE(offset);
+            Scalar bad = state;
+            bad.bytes[offset] ^= 0x80;
+            if (offset == 2)
+                bad.bytes[offset] = state.bytes[offset] ^ 1u;
+            if (offset != 323)
+                Put(bad.bytes, 323, HashBytes(std::span(bad.bytes).first(323)), 8);
+            EXPECT_FALSE(W::ValidatePhysicsOwner(bad))
+                << "precision/size/kind/generation/canonical size/digest";
+            EXPECT_FALSE(W::DescribeController(bad, descriptor, &actual));
+
+            EXPECT_EQ(actual, input);
+        }
+        for (const auto tag : {Scalar::ControllerVersion(false), version - 1, version + 1}) {
+            Scalar unsupported = state;
+            Put(unsupported.bytes, 0, tag);
+            Put(unsupported.bytes, 323, HashBytes(std::span(unsupported.bytes).first(323)), 8);
+            EXPECT_FALSE(W::ValidatePhysicsOwner(unsupported)) << "unsupported exact import";
+        }
+        state.size = Scalar::kMaxBytes + 1;
+        EXPECT_FALSE(W::ValidatePhysicsOwner(state)) << "64 KiB + 1";
+    }
+
+    auto avatar = Sample(ControllerKind::Avatar);
+    avatar.state.position_mm[0] = -1234567;
+    avatar.state.velocity_mm_s[2] = -1701;
+    avatar.state.yaw = 23040;
+    W::PlayerAvatarOwnerState wrapper;
+    wrapper.avatar = W::ProjectBodyAvatar(0, avatar.state);
+    ASSERT_TRUE(EncodeContinuation(avatar, version, wrapper.physics.bytes, wrapper.physics.size));
+    std::vector<std::uint8_t> bytes(W::kMaxAvatarOwnerBytes);
+    std::size_t size = 0;
+    ASSERT_TRUE(W::EncodeAvatarOwner(wrapper, bytes, size));
+    ASSERT_EQ(size, 40u + wrapper.physics.size);
+    bytes.resize(size);
+    W::PlayerAvatarOwnerState restored;
+    ASSERT_TRUE(W::DecodeAvatarOwner(bytes, restored));
+    for (auto offset : {4u, 8u, 12u, 16u, 20u, 24u, 28u, 32u, 36u}) {
+        SCOPED_TRACE(offset);
+        bytes[offset] ^= 1;
+        EXPECT_FALSE(W::DecodeAvatarOwner(bytes, restored)) << "wrapper float projection or length";
+
+        EXPECT_EQ(restored.physics.bytes, wrapper.physics.bytes);
+        bytes[offset] ^= 1;
+    }
+    auto local = Sample(ControllerKind::Player);
+    local.state.key.id = 18;
+    local.state.modules.push_back({1, 1, std::vector<std::uint8_t>(4096 - 192 - 6)});
+    P::OwnerContinuation record;
+    EXPECT_EQ(record.version, 2u);
+    record.player.emplace();
+    auto& scalar = record.player->state;
+    ASSERT_TRUE(EncodeContinuation(local, version, scalar.bytes, scalar.size));
+    auto previous = scalar;
+    local.state.modules.front().bytes.push_back(0);
+    EXPECT_FALSE(EncodeContinuation(local, version, scalar.bytes, scalar.size)) << "4096 + 1";
+    EXPECT_EQ(scalar.bytes, previous.bytes);
+    EXPECT_EQ(scalar.size, previous.size);
+    record.preset_identity = local.identity;
+    record.avatars.push_back(wrapper);
+    record.anchor = wrapper.avatar.position;
+    record.slot_count = 2;
+    record.free_slots = {1, 0};
+    std::string encoded;
+    ASSERT_TRUE(P::EncodeOwnerContinuation(record, encoded));
+    P::OwnerContinuation copy;
+    ASSERT_TRUE(P::DecodeOwnerContinuation(encoded, copy));
+    EXPECT_EQ(record.free_slots, copy.free_slots);
+    auto padded = encoded;
+    padded.resize(P::kOwnerContinuationRecordBytes, ' ');
+    EXPECT_TRUE(P::DecodeOwnerContinuation(padded, copy));
+    padded.push_back(' ');
+    EXPECT_FALSE(P::DecodeOwnerContinuation(padded, copy)) << "1536 KiB + 1";
+    std::string unchanged = "prior";
+    record.free_slots = {0, 0};
+    EXPECT_FALSE(P::EncodeOwnerContinuation(record, unchanged));
+    record.free_slots = {0};
+    EXPECT_FALSE(P::EncodeOwnerContinuation(record, unchanged));
+    record.free_slots = {1, 0};
+    record.player.reset();
+    EXPECT_FALSE(P::EncodeOwnerContinuation(record, unchanged)) << "missing local shared owner";
+    EXPECT_EQ(unchanged, "prior");
+
+    // Account for the wrapper, including a final player after 15 large records.
+    P::OwnerContinuation budget;
+    budget.avatars.resize(15);
+    for (auto& owner : budget.avatars)
+        owner.physics.size = Scalar::kMaxBytes;
+    auto& player_bytes = budget.player.emplace().state.size;
+    player_bytes = Scalar::kMaxBytes - 15 * 40;
+    EXPECT_TRUE(budget.FitsPayloadBudget());
+    ++player_bytes;
+    EXPECT_FALSE(budget.FitsPayloadBudget()) << "1 MiB + 1";
+
+    EXPECT_FALSE(P::EncodeOwnerContinuation(budget, unchanged));
+    EXPECT_EQ(unchanged, "prior");
+}
+
+TEST(PlayerBodyContinuation, Projection) {
+    using Values = luminumbra::core::SimulationIdentityValues;
+    static_assert(Values::kAuthorityRulesRevision == 25);
+    Values values;
+    const auto live = values.ComputeIdentity();
+    const std::string a(64, 'a'), b(64, 'b');
+    Values::BodyPins pins{Scalar::ControllerVersion(true), 1, a, a, a, a};
+    const auto body = values.ComputeBodyIdentity(pins);
+    ASSERT_EQ(body.size(), 16u);
+    EXPECT_NE(live, body);
+    for (auto* field : {&pins.profile, &pins.rig, &pins.items, &pins.modules}) {
+        *field = b;
+        EXPECT_NE(body, values.ComputeBodyIdentity(pins));
+        *field = a;
+    }
+    ++pins.policy_epoch;
+    EXPECT_NE(body, values.ComputeBodyIdentity(pins));
+    --pins.policy_epoch;
+    pins.controller_version ^= 1u << 16;
+    EXPECT_NE(body, values.ComputeBodyIdentity(pins));
+    EXPECT_EQ(live, values.ComputeIdentity());
+}
+} // namespace

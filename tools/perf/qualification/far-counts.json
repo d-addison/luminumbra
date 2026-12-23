@@ -1,0 +1,297 @@
+{
+  "schema": "luminumbra.far_count_budgets.v1",
+  "status": "reviewed",
+  "matrix_sha256": "16cc67bbb79c42bf371548041faf4fd0e9c1b87d6910ef844c2684303168a09c",
+  "limits": {
+    "V1": {
+      "wanted_records": 26,
+      "reservation_operations": 1923424,
+      "resident_bytes": 237545734,
+      "builds": 1,
+      "uploads": 1,
+      "upload_bytes": 14393834,
+      "draws": 1,
+      "indices": 2377749
+    },
+    "V2": {
+      "wanted_records": 26,
+      "reservation_operations": 1442152,
+      "resident_bytes": 184093399,
+      "builds": 1,
+      "uploads": 1,
+      "upload_bytes": 12286124,
+      "draws": 1,
+      "indices": 2018372
+    },
+    "V3": {
+      "wanted_records": 26,
+      "reservation_operations": 903626,
+      "resident_bytes": 102987425,
+      "builds": 1,
+      "uploads": 1,
+      "upload_bytes": 7252383,
+      "draws": 1,
+      "indices": 1153105
+    },
+    "V4": {
+      "wanted_records": 26,
+      "reservation_operations": 198486,
+      "resident_bytes": 24827470,
+      "builds": 1,
+      "uploads": 1,
+      "upload_bytes": 1091072,
+      "draws": 1,
+      "indices": 153007
+    },
+    "V5": {
+      "wanted_records": 22,
+      "reservation_operations": 472160,
+      "resident_bytes": 58689650,
+      "builds": 1,
+      "uploads": 1,
+      "upload_bytes": 1192184,
+      "draws": 1,
+      "indices": 163079
+    },
+    "refresh": {
+      "source_operations": 911,
+      "planning_operations": 2543840,
+      "admission_operations": 13919379,
+      "copied_records": 83
+    }
+  },
+  "measurements": {
+    "default": {
+      "V1": {
+        "wanted_records": 24,
+        "reservation_operations": 1658294,
+        "resident_bytes": 193008916,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 12418236,
+        "draws": 1,
+        "indices": 2044758
+      },
+      "V2": {
+        "wanted_records": 24,
+        "reservation_operations": 1281792,
+        "resident_bytes": 165134036,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 10809204,
+        "draws": 1,
+        "indices": 1771806
+      },
+      "V3": {
+        "wanted_records": 24,
+        "reservation_operations": 808804,
+        "resident_bytes": 91598796,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 6338712,
+        "draws": 1,
+        "indices": 998808
+      },
+      "V4": {
+        "wanted_records": 24,
+        "reservation_operations": 180442,
+        "resident_bytes": 22570428,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 991884,
+        "draws": 1,
+        "indices": 139098
+      },
+      "V5": {
+        "wanted_records": 20,
+        "reservation_operations": 429184,
+        "resident_bytes": 52322756,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 1083804,
+        "draws": 1,
+        "indices": 148254
+      },
+      "refresh": {
+        "source_operations": 829,
+        "planning_operations": 169612,
+        "admission_operations": 9762987,
+        "copied_records": 0
+      }
+    },
+    "mountains": {
+      "V1": {
+        "wanted_records": 24,
+        "reservation_operations": 1748568,
+        "resident_bytes": 215950668,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 13085304,
+        "draws": 1,
+        "indices": 2161590
+      },
+      "V2": {
+        "wanted_records": 24,
+        "reservation_operations": 1311048,
+        "resident_bytes": 166545812,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 11169204,
+        "draws": 1,
+        "indices": 1834884
+      },
+      "V3": {
+        "wanted_records": 24,
+        "reservation_operations": 821479,
+        "resident_bytes": 93624932,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 6593076,
+        "draws": 1,
+        "indices": 1048278
+      },
+      "V4": {
+        "wanted_records": 24,
+        "reservation_operations": 154053,
+        "resident_bytes": 21051180,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 865512,
+        "draws": 1,
+        "indices": 126042
+      },
+      "V5": {
+        "wanted_records": 20,
+        "reservation_operations": 394630,
+        "resident_bytes": 50709844,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 882432,
+        "draws": 1,
+        "indices": 122928
+      },
+      "refresh": {
+        "source_operations": 829,
+        "planning_operations": 169617,
+        "admission_operations": 10792652,
+        "copied_records": 0
+      }
+    },
+    "cave-dense": {
+      "V1": {
+        "wanted_records": 24,
+        "reservation_operations": 1468261,
+        "resident_bytes": 191870484,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 9682212,
+        "draws": 1,
+        "indices": 1588512
+      },
+      "V2": {
+        "wanted_records": 24,
+        "reservation_operations": 1059521,
+        "resident_bytes": 125334484,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 7658448,
+        "draws": 1,
+        "indices": 1234536
+      },
+      "V3": {
+        "wanted_records": 24,
+        "reservation_operations": 681989,
+        "resident_bytes": 75806820,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 4247316,
+        "draws": 1,
+        "indices": 665388
+      },
+      "V4": {
+        "wanted_records": 24,
+        "reservation_operations": 155237,
+        "resident_bytes": 21076460,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 878592,
+        "draws": 1,
+        "indices": 127638
+      },
+      "V5": {
+        "wanted_records": 20,
+        "reservation_operations": 397444,
+        "resident_bytes": 52374228,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 889680,
+        "draws": 1,
+        "indices": 123726
+      },
+      "refresh": {
+        "source_operations": 829,
+        "planning_operations": 2312582,
+        "admission_operations": 12317441,
+        "copied_records": 76
+      }
+    },
+    "edited": {
+      "V1": {
+        "wanted_records": 22,
+        "reservation_operations": 1660814,
+        "resident_bytes": 197508532,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 12434148,
+        "draws": 1,
+        "indices": 2047398
+      },
+      "V2": {
+        "wanted_records": 24,
+        "reservation_operations": 1282383,
+        "resident_bytes": 167357636,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 10812336,
+        "draws": 1,
+        "indices": 1772319
+      },
+      "V3": {
+        "wanted_records": 24,
+        "reservation_operations": 808804,
+        "resident_bytes": 92697100,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 6338736,
+        "draws": 1,
+        "indices": 998808
+      },
+      "V4": {
+        "wanted_records": 24,
+        "reservation_operations": 180442,
+        "resident_bytes": 22570428,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 991884,
+        "draws": 1,
+        "indices": 139098
+      },
+      "V5": {
+        "wanted_records": 20,
+        "reservation_operations": 429237,
+        "resident_bytes": 53354228,
+        "builds": 1,
+        "uploads": 1,
+        "upload_bytes": 1083804,
+        "draws": 1,
+        "indices": 148254
+      },
+      "refresh": {
+        "source_operations": 829,
+        "planning_operations": 1619342,
+        "admission_operations": 12653981,
+        "copied_records": 52
+      }
+    }
+  }
+}

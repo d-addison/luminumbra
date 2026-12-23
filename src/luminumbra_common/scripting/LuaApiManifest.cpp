@@ -120,6 +120,14 @@ std::string SerializeLuaApiManifestJson(const LuaApiManifest& manifest) {
         AppendJsonString(out, entry.signature);
         out << ", \"description\": ";
         AppendJsonString(out, entry.description);
+        if (!entry.deprecated_since.empty()) {
+            out << ", \"deprecated_since\": ";
+            AppendJsonString(out, entry.deprecated_since);
+            out << ", \"replacement\": ";
+            AppendJsonString(out, entry.replacement);
+            out << ", \"removal_version\": ";
+            AppendJsonString(out, entry.removal_version);
+        }
         out << "}";
         if (i + 1 < manifest.entries.size()) {
             out << ",";
@@ -153,6 +161,10 @@ bool LuaApiManifestMeetsBaseline(const LuaApiManifest& manifest) {
     }
     for (const auto& entry : manifest.entries) {
         if (entry.kind != "function" || entry.signature.empty()) {
+            return false;
+        }
+        if (entry.deprecated_since.empty() != entry.replacement.empty() ||
+            entry.deprecated_since.empty() != entry.removal_version.empty()) {
             return false;
         }
     }

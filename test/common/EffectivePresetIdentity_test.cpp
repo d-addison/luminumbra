@@ -222,20 +222,25 @@ TEST_F(EffectivePresetIdentity, TcpHostAndDefaultJoinAgreeIncludingUnstampedOver
                 LoadTerrainPresetFromJson(nlohmann::json::parse(saved.preset_json), root / "data");
             ASSERT_TRUE(catalog.ok);
             EXPECT_EQ(catalog.preset_content_hash, join.preset_content_hash);
-            EXPECT_EQ(catalog.params.surface_sampling_revision, 2);
-            // The previous binary's enforced maximum is 7: it refuses this
+            EXPECT_EQ(catalog.params.surface_sampling_revision, unstamped ? 3 : 4);
+            // The previous binary's enforced maximum is 8: it refuses this
             // embedded preset before accepting its identity or generating data.
-            EXPECT_EQ(nlohmann::json::parse(saved.preset_json).at("schema_rev"), 8);
-            EXPECT_GT(nlohmann::json::parse(saved.preset_json).at("schema_rev").get<int>(), 7);
+            EXPECT_EQ(nlohmann::json::parse(saved.preset_json).at("schema_rev"), 9);
+            EXPECT_GT(nlohmann::json::parse(saved.preset_json).at("schema_rev").get<int>(), 8);
         }
     }
 }
 
 TEST_F(EffectivePresetIdentity, ReplayBootRetainsHistoricalAndCurrentPresetIdentities) {
     // Each selector form is a distinct recorded identity. Playback must preserve
-    // omission as well as explicit 1 and 2, for both named and custom presets.
-    for (const auto& [schema, revision] :
-         {std::pair{0, 0}, std::pair{6, 0}, std::pair{7, 0}, std::pair{7, 1}, std::pair{8, 2}}) {
+    // omission and every explicit revision, for both named and custom presets.
+    for (const auto& [schema, revision] : {std::pair{0, 0},
+                                           std::pair{6, 0},
+                                           std::pair{7, 0},
+                                           std::pair{7, 1},
+                                           std::pair{8, 2},
+                                           std::pair{9, 3},
+                                           std::pair{9, 4}}) {
         auto source = shipping;
         if (schema == 0)
             source.erase("schema_rev");
@@ -299,6 +304,41 @@ TEST_F(EffectivePresetIdentity, ReplayBootRetainsHistoricalAndCurrentPresetIdent
             runner.Shutdown();
         }
     }
+}
+
+TEST_F(EffectivePresetIdentity, JoinAndReplayResolveTheSameDistantPolicyAsTheHost) {
+    const auto sim = root / "data/common/sim";
+    fs::create_directories(sim);
+    const auto file = sim / "distant_policy.json";
+    const auto write = [&](int limit) {
+        std::ofstream(file) << R"({"schema":"luminumbra.distant_policy.v1","creature_species":{},
+            "population":{"max_creatures":4,"max_per_species":4,"max_per_region":)"
+                            << limit << "}}";
+    };
+    write(3);
+    GameSession host;
+    Configure(host);
+    ASSERT_TRUE(host.CreateWorld("Host", options.seed, options.preset)) << host.GetWorldOpenError();
+    const auto hello = RuntimeHelloFrom(options);
+    ASSERT_EQ(hello.preset_content_hash, host.PresetContentHash());
+    Luminumbra::Replay::ReplayHeader header;
+    header.seed_string = options.seed;
+    header.preset = options.preset;
+    header.surface_radius = 0;
+    header.collision_radius = 0;
+    header.system_config_identity = host.SystemConfigIdentity();
+    header.preset_content_hash = host.PresetContentHash();
+    ASSERT_TRUE(ReplayRunnerConfigFrom(options, header));
+    for (const int limit : {2, 0}) {
+        write(limit);
+        const auto client = RuntimeHelloFrom(options);
+        EXPECT_EQ(client.preset_content_hash.empty(), limit == 0);
+        EXPECT_FALSE(Luminumbra::Net::HelloMatches(hello, client));
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, header));
+        EXPECT_EQ(host.PresetContentHash(), hello.preset_content_hash);
+    }
+    fs::remove(file);
+    EXPECT_FALSE(Luminumbra::Net::HelloMatches(hello, RuntimeHelloFrom(options)));
 }
 
 TEST_F(EffectivePresetIdentity, ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff) {
@@ -386,7 +426,7 @@ TEST_F(EffectivePresetIdentity, UnstampedRecordingReplaysItsEffectiveRevision) {
     const auto effective = LoadTerrainPresetFromJson(
         ResolveEffectivePreset(source, TerrainPresetUse::NewWorld), root / "data");
     ASSERT_TRUE(effective.ok);
-    ASSERT_EQ(effective.params.surface_sampling_revision, 2);
+    ASSERT_EQ(effective.params.surface_sampling_revision, 3);
     for (const bool custom : {false, true}) {
         SCOPED_TRACE(custom);
         options.preset_json_override = custom ? std::optional(source.dump()) : std::nullopt;
@@ -506,7 +546,7 @@ TEST_F(EffectivePresetIdentity, ReplayRefusesInvalidOrMismatchedIdentityBeforeCr
         EXPECT_EQ(retained.GetWorldSystem(), retained_world);
         EXPECT_EQ(retained.PresetContentHash(), retained_identity);
         EXPECT_FALSE(fs::exists(root / "worlds/saves"));
-        const auto dependency_path = root / "data/common/biomes.json";
+        const auto dependency_path = root / "data/common/atlas_biomes.json";
         std::ifstream dependency(dependency_path, std::ios::binary);
         ASSERT_TRUE(dependency);
         const std::string dependency_bytes((std::istreambuf_iterator<char>(dependency)), {});
@@ -615,7 +655,7 @@ TEST_F(EffectivePresetIdentity, TransientWorldsHashTheResolvedSelector) {
             ResolveEffectivePreset(source, TerrainPresetUse::NewWorld), root / "data");
         ASSERT_TRUE(expected.ok);
         EXPECT_EQ(transient.GetWorldSystem()->get_params().surface_sampling_revision,
-                  explicit_one ? 1 : 2);
+                  explicit_one ? 1 : 3);
         EXPECT_EQ(transient.PresetContentHash(), expected.preset_content_hash);
         EXPECT_EQ(transient.PresetContentHash(), RuntimeHelloFrom(options).preset_content_hash);
         if (explicit_one) {
@@ -639,8 +679,7 @@ TEST_F(EffectivePresetIdentity, UnstampedPreviewCandidatesMatchWorldCreation) {
     EXPECT_FALSE(custom.changed);
     EXPECT_FALSE(knobs.changed);
     const auto expected = ResolveEffectivePreset(source, TerrainPresetUse::NewWorld);
-    // Numeric knobs take absolute spline outputs, including at neutral; flags
-    // and unmapped values inherit the resolved baseline.
+    // Neutral knobs inherit the entire resolved baseline.
     const auto expected_knobs =
         Luminumbra::world::ApplyKnobLayer(expected, Luminumbra::world::NeutralKnobVector());
     EXPECT_EQ(custom.json, expected);
@@ -655,7 +694,7 @@ TEST_F(EffectivePresetIdentity, UnstampedPreviewCandidatesMatchWorldCreation) {
         EXPECT_EQ(generation, expected_candidate->at("generation_params"));
         const auto preview = LoadTerrainPresetFromJson(*candidate, root / "data");
         ASSERT_TRUE(preview.ok);
-        EXPECT_EQ(preview.params.surface_sampling_revision, 2);
+        EXPECT_EQ(preview.params.surface_sampling_revision, 3);
         EXPECT_EQ(preview.params.surface_sampling_revision,
                   created.GetWorldSystem()->get_params().surface_sampling_revision);
         WriteCatalog(*candidate);
@@ -684,13 +723,15 @@ TEST_F(EffectivePresetIdentity, MalformedHydroIterationsReturnRefusalsAcrossLoad
     EXPECT_FALSE(loaded.ok);
     EXPECT_TRUE(loaded.preset_content_hash.empty());
     ASSERT_EQ(loaded.errors.size(), 1u);
-    EXPECT_NE(loaded.errors.front().find("invalid world preset JSON values"), std::string::npos);
+    EXPECT_NE(loaded.errors.front().find("generation_params.terrain.hydro.iterations"),
+              std::string::npos);
     ASSERT_NO_THROW(
         loaded = Luminumbra::world::LoadTerrainPreset(root / "worlds/atlas/presets/default.json"));
     EXPECT_FALSE(loaded.ok);
     EXPECT_TRUE(loaded.preset_content_hash.empty());
     ASSERT_EQ(loaded.errors.size(), 1u);
-    EXPECT_NE(loaded.errors.front().find("invalid world preset JSON values"), std::string::npos);
+    EXPECT_NE(loaded.errors.front().find("generation_params.terrain.hydro.iterations"),
+              std::string::npos);
     GameSession created;
     Configure(created);
     bool created_ok = true;

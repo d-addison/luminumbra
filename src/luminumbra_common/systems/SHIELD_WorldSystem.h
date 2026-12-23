@@ -1,5 +1,6 @@
 #pragma once
 
+#include "body/TerrainLayers.h"
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -9,6 +10,7 @@
 #include "../world/Chunk.h"
 #include "../world/FarLodStore.h"
 #include "../world/FarVolume.h"
+#include "../world/SimulationTerrain.h"
 #include "../world/StructurePlacement.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "FastNoise/FastNoise.h"
@@ -20,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -38,6 +41,11 @@
 
 namespace Luminumbra::Persistence {
 struct RegionDigestInputs;
+struct SimulationTerrainSource;
+} // namespace Luminumbra::Persistence
+
+namespace Luminumbra::World {
+struct WaterfallSite;
 }
 
 namespace Luminumbra::world {
@@ -48,15 +56,17 @@ namespace Luminumbra::Systems {
 
 class PhysicsSystem;
 class WaterSystem;
-class WeatherSystem; // Weather-driven rain passthrough.
-inline constexpr int kSurfaceSamplingRevision = 2;
+class WeatherSystem;                               // Weather-driven rain passthrough.
+inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
+inline constexpr int kClimateTerrainRevision = 3;
+inline constexpr int kCaveRoofTerrainRevision = 4;
 struct TerrainGenParams {
     // The preset load result carries its immutable inputs through parameter
     // adoption (including GameSession create/open). Null retains direct loading.
     std::shared_ptr<const World::WorldgenDependencySnapshot> worldgen_dependencies;
     // Saved presets without this selector retain historical activation spans and
-    // vertex materials. New worlds record revision 2 (issue #453). This does not
-    // change generated terrain or the frozen hydraulic-erosion substrate.
+    // vertex materials. Revision 2 adds complete sampling. Revision 3 changes
+    // generated terrain and the hydraulic-erosion substrate for new worlds.
     int surface_sampling_revision = 1;
     float base_frequency = 0.01f;
     float base_amplitude = 50.0f;
@@ -289,7 +299,48 @@ struct ChunkLOD {
 class WaterSystem;
 
 class SHIELD_WorldSystem {
+    friend class FarDensityRow;
+
 public:
+    // Explicit preparation seam; no session selects it. Pins the current resolved generation
+    // dependencies and one bounded committed source. Failed/repeated attachment changes nothing.
+    // Generation setters throw while selected; canonical edits survive live eviction.
+    // Resolved dependencies: 64 pools, 256 biomes/knots, 8 MiB copied payload.
+    // Source admission/read: 64 members, 4096 records, 8192 probes/headers, 64 MiB pool;
+    // payloads: 4 MiB/member and 16 MiB total compressed, 16/32 MiB decoded, 2 MiB controls.
+    bool EnableSimulationTerrain(const std::filesystem::path& saved_source,
+                                 const world::SimulationTerrain::Limits& limits,
+                                 std::string& error);
+    // At most 128 unique keys per call, each in +/-2000 on every axis. Existing canonical
+    // records are retained without source reads. Only proven absent full lattices regenerate.
+    // Refusal never changes retained records; no residency or render source is consulted.
+    [[nodiscard]] world::SimulationTerrain::Admission
+    AdmitSimulationTerrain(std::span<const world::SimulationTerrain::Key> keys);
+    [[nodiscard]] const world::SimulationTerrain* simulation_terrain() const;
+
+    // Ground objects use the procedural surface outside full edited slabs. An
+    // unavailable durable edit must refuse settlement, even in a streamed column.
+    [[nodiscard]] world::SimulationTerrain::Result ground_object_surface(
+        std::int64_t x_mm, std::int64_t start_mm, std::int64_t z_mm, double procedural_mm) const;
+    struct SimulationTerrainWork {
+        std::size_t source_windows = 0;
+        std::size_t generated_lattices = 0;
+        bool operator==(const SimulationTerrainWork&) const = default;
+    };
+    // Lifetime preparation work only. Queries and retained-key admission do neither operation.
+    [[nodiscard]] SimulationTerrainWork simulation_terrain_work() const;
+    struct TerrainVoxelReplacement {
+        std::shared_ptr<Chunk> chunk;
+        std::span<const float> samples;
+        std::span<const u8> materials;
+    };
+    // Owner-thread atomic data publication, at most 128 full live lattices plus optional
+    // full material channels. Validates identity, finiteness, sizes, shared nodes and canonical
+    // capacity before either copy. Callers notify other observers after publication,
+    // under LiveSaveOwnership.
+    // Without the service this preserves the historical live-only edit behavior.
+    [[nodiscard]] world::SimulationTerrain::Admission
+    PublishTerrainVoxelEdits(std::span<const TerrainVoxelReplacement> replacements);
     struct StreamingBudgetFrameStats {
         int update_interval_frames = 0;
         int requested_render_radius = 0;
@@ -512,6 +563,8 @@ public:
     // callbacks or live-world pointers escape; exact immutable noise nodes,
     // parameters and warm hydro regions are retained. Only derived caches mutate.
     [[nodiscard]] std::shared_ptr<const SHIELD_WorldSystem> capture_water_seed_sampler() const;
+    // Includes the resolved surface palettes used by the saved far overlay.
+    [[nodiscard]] std::shared_ptr<const SHIELD_WorldSystem> capture_save_sampler() const;
 
     // Changes with seed/terrain parameters, independently of worker completion.
     [[nodiscard]] std::uint64_t water_seed_terrain_generation() const {
@@ -554,7 +607,32 @@ public:
     // Generated initial surface: sea, lake, or river bed plus generated river
     // depth, bounded by its carved bank. Pure; finite hydrology seeds this once
     // and subsequently evolves saved integer volumes without restoring the surface.
+    enum class WaterSource {
+        Sea,
+        Lake,
+        River,
+        Resident
+    };
+    struct GeneratedWater {
+        WaterSource source;
+        float level;
+    };
+    GeneratedWater GeneratedWaterAt(float world_x, float world_z) const;
     float WaterLevelAt(float world_x, float world_z) const;
+
+    static constexpr std::int64_t kImmersionMarginMm = 50;
+    static bool ValidWaterPosition(float x, float z);
+    struct ResidentWater {
+        std::int64_t bed_mm, level_mm;
+        Vec2 flow;
+        u32 revision;
+
+        bool wet() const {
+            return level_mm > bed_mm;
+        }
+    };
+    // Copy one fixed-point cell on the owner thread. A dry cell is a valid observation.
+    std::optional<ResidentWater> ResidentWaterAt(float world_x, float world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
     // a column's water grid is ready. A dry cave below a lake bed is not water.
@@ -583,15 +661,21 @@ public:
     }
 
     // ---  structures ---
+    // True if a generated structure stamps any corner of this one-metre XZ cell.
+    bool StructureOccupiesSurfaceCell(int x, int z) const;
     bool structures_enabled() const {
         return m_structures_enabled;
     }
     const std::vector<World::StructureTemplatePool>& structure_pools() const {
         return m_structure_pools;
     }
+    // Assemble at the supplied Y, applying the same culture and footprint checks
+    // used by stamping, occupancy and collision sampling.
+    std::vector<World::StructureVoxel> AssembleSite(const World::StructureTemplatePool& pool,
+                                                    const World::StructureSite& site) const;
     // Nearest structure site of the given type to (world_x, world_z) within the
     // search radius (cells), or nullopt. Deterministic; pure function of the
-    // world seed + the type's grid. Used by gates and locate(type, near).
+    // world seed, biome culture and the type's grid. Used by gates and locate(type, near).
     std::optional<World::StructureSite> LocateStructure(const std::string& type,
                                                         int world_x,
                                                         int world_z,
@@ -603,6 +687,22 @@ public:
     // kNoBiome (255) when biomes are disabled or no row matches, so callers
     // fall back to the legacy single-material classifier.
     u8 BiomeIdAt(float world_x, float world_z) const;
+    const World::CultureKit* CultureAt(float world_x, float world_z) const {
+        return m_biome_table.culture_for(BiomeIdAt(world_x, world_z));
+    }
+    bool AllowsItemAt(float world_x, float world_z, const std::string& item) const {
+        return m_biome_table.allows_item(BiomeIdAt(world_x, world_z), item);
+    }
+
+    // Ground cover snapshots the same local climate margins used for surface palettes.
+    World::BiomeClimateSample BiomeClimateAt(float world_x, float world_z) const;
+    World::BiomeBlend BiomeBlendAt(float world_x, float world_z) const;
+    World::BiomeAtmosphere BiomeAtmosphereAt(float world_x, float world_z) const {
+        if (!m_biomes_enabled || !m_biome_table.has_environment())
+            return {};
+        return m_biome_table.atmosphere(BiomeBlendAt(world_x, world_z));
+    }
+    u8 SurfaceBiomeIdAt(float world_x, float world_z) const;
 
     // environmental-audio reverb profile for the biome at a column.
     // Returns the active biome's reverb when biomes are enabled, else the
@@ -611,7 +711,7 @@ public:
 
     //  biome-aware surface material. Given a solid surface sample (its
     // world Y, the column's final terrain height, and the column biome id from
-    // BiomeIdAt), returns the palette material for the band the sample sits in:
+    // SurfaceBiomeIdAt), returns the palette material for the band the sample sits in:
     //   below the waterline -> palette.underwater
     //   depth < 1 m (top)   -> palette.top
     //   depth < 5 m (filler)-> palette.filler
@@ -693,6 +793,9 @@ public:
     // not outlive an owner-thread seed/parameter reset. Chunk clearing and water
     // edits preserve this cache because neither changes generated-world queries.
     [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
+    // Same survey, including the profiles for the standing-water surface.
+    // Called on the owner thread or under the mesh job's worldgen sample scope.
+    [[nodiscard]] const std::vector<World::WaterfallSite>& waterfall_sites_for_meshing() const;
     // Const diagnostic: completed default scans in the current generated identity.
     [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
     // Test seam: installs a sorted, unique crest list in place of the detected one
@@ -961,13 +1064,21 @@ public:
     // the rotating water sim-window cursor: evolution-relevant sim state,
     // persisted with the world and restored on load. See WaterSystem::GetSimWindowCursor.
     [[nodiscard]] std::size_t GetWaterSimWindowCursor() const;
+    // Authority must distinguish a detached or replaced scheduler from the fresh cursor.
+    [[nodiscard]] std::optional<std::size_t>
+    CheckedWaterSimWindowCursor(const WaterSystem* owner) const {
+        if (!owner || owner != m_water_system) {
+            return std::nullopt;
+        }
+        return GetWaterSimWindowCursor();
+    }
     void SetWaterSimWindowCursor(std::size_t cursor);
 
     // PLAYER-FACING terraform: carve (fill=false) or fill (fill=true) a
     // sphere of radius_m into the voxel terrain at world_pos, remesh + rebuild colliders, and
     // couple the water bed (dig drains, fill dams). Deterministic + persisted (edits sdf_data).
     // Returns the number of chunks modified.
-    // Observers run under SaveOwnership and must not dispatch or wait for jobs.
+    // Observers run under LiveSaveOwnership and must not dispatch or wait for jobs.
     // Owner-boundary render source binding; independent of durable residency.
     bool set_far_world_authority_changes(std::shared_ptr<World::FarWorldAuthorityChanges> changes);
     void SetVoxelEditObserver(std::function<void(const IVec3&)> observer) {
@@ -1160,7 +1271,11 @@ public:
     bool sample_simulation_collision(i32 chunk_x,
                                      i32 chunk_z,
                                      std::span<float> heights,
-                                     std::span<const float> baseline = {}) const;
+                                     std::span<const float> baseline = {},
+                                     ::luminumbra::body::TerrainLayerPtr* layers = nullptr) const;
+    u64 simulation_collision_layer_rebuilds() const {
+        return m_collision_layer_rebuilds;
+    }
     // Owner-thread diagnostic: scalar terrain evaluations performed by collision sampling.
     u64 simulation_collision_terrain_evaluations() const {
         return m_collision_terrain_evaluations;
@@ -1193,6 +1308,9 @@ public:
     ParkingStatus parking_status() const;
     bool persistence_save_requested() const {
         return m_persistence_save_requested;
+    }
+    [[nodiscard]] std::uint64_t persistence_request_generation() const {
+        return m_persistence_request_generation;
     }
     void clear_persistence_save_request() {
         m_persistence_save_requested = false;
@@ -1288,6 +1406,17 @@ public:
     void note_persistence_outcome(bool ok);
 
 private:
+    int EditCanonicalTerrainVoxel(const Vec3& world_pos,
+                                  float radius_m,
+                                  bool fill,
+                                  PhysicsSystem* physics_system);
+    // Collision bodies and brush queries for the band an edit touched; shared by both edit paths.
+    void RefreshEditedTerrainCollisions(const Vec3& world_pos,
+                                        float radius_m,
+                                        const IVec3& lo,
+                                        const IVec3& hi,
+                                        PhysicsSystem* physics_system);
+    std::unique_ptr<Persistence::SimulationTerrainSource> m_simulation_terrain;
     struct StreamingState {
         std::unordered_map<ChunkID, std::shared_ptr<::Luminumbra::Chunk>> chunks;
         // Per-lane batches retain handles, chunks and the original due tick.
@@ -1448,6 +1577,8 @@ private:
     // Derived column membership; never serialized or hashed.
     static constexpr std::size_t kCollisionSamples = (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1);
     struct CollisionSlab {
+        // Owner-published edits only. Cold inventory is represented by pending keys.
+        std::shared_ptr<const world::SimulationTerrain> ground_edit;
         std::array<float, kCollisionSamples> surfaces{};
         u64 revision = 0;
         bool prepared = false;
@@ -1464,7 +1595,7 @@ private:
     };
     struct CollisionColumn {
         // Generated inputs are not staged before their first edit, unless
-        // retiring an existing authority slab. No SDF copies.
+        // retiring an existing authority slab.
         std::map<i32, CollisionSlab> slabs;
         std::set<i32> pending;
         // Disjoint inclusive runs of active slabs, for clearing baseline heights.
@@ -1490,6 +1621,9 @@ private:
         bool saved = false;
         bool sdf = false;
         bool projected = false;
+        bool layers_ready = false;
+        ::luminumbra::body::TerrainLayerPtr layers;
+        std::vector<float> layer_heights;
         bool initialized = false;
         bool valid = false;
         bool complete = false;
@@ -1503,6 +1637,25 @@ private:
     mutable u64 m_collision_sdf_samples = 0;
     u64 m_collision_edit_revision = 0;
     mutable u64 m_collision_sample_clock = 0;
+    mutable u64 m_collision_layer_rebuilds = 0;
+    bool sample_collision_layers(CollisionSamples& cached,
+                                 std::span<const float> heights,
+                                 ::luminumbra::body::TerrainLayerPtr& layers,
+                                 std::span<const std::shared_ptr<Chunk>> resolved = {},
+                                 bool heights_are_generated = false) const;
+    bool build_generated_collision_layers(
+        i32 chunk_x,
+        i32 chunk_z,
+        std::span<const float> heights,
+        bool heights_are_generated,
+        i32 first_y,
+        std::size_t slab_count,
+        std::array<std::shared_ptr<const Chunk>, ::luminumbra::body::TerrainLayers::kSlabBudget>&
+            slabs,
+        ::luminumbra::body::TerrainLayerPtr& layers) const;
+    bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
+                                        std::span<Luminumbra::Chunk* const> chunks,
+                                        std::size_t* succeeded_count = nullptr);
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds; read-only hash/collision probes do no extra work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
@@ -1525,6 +1678,11 @@ private:
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
     std::size_t m_parked_bytes_limit = World::kDefaultParkedBytesLimit;
+    void request_persistence_save() {
+        ++m_persistence_request_generation;
+        m_persistence_save_requested = true;
+    }
+    std::uint64_t m_persistence_request_generation = 0;
     bool m_persistence_save_requested = false;
     std::int64_t m_persistence_tick = -1;
     std::size_t m_parking_blocked_dirty = 0;
@@ -1715,6 +1873,26 @@ private:
     ShapedHeightSample ComputeShapedHeightSample(float world_x, float world_z) const;
     float ComputeShapedHeight(float world_x, float world_z) const;
     struct SamplingCache;
+    struct ChunkSdfScratch {
+        std::vector<float> cave_noise;
+        std::vector<float> spaghetti_noise;
+        std::vector<float> worley_noise;
+    };
+    void populate_chunk_sdf(
+        ::Luminumbra::Chunk& chunk,
+        std::span<const float> shaped_heights,
+        const std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+        bool any_surface_break,
+        float max_terrain_h,
+        SamplingCache& cache,
+        ChunkSdfScratch& scratch,
+        bool stamp_structures = true,
+        bool write_heightmap = true) const;
+    bool scan_column_surface_breaks(
+        i32 base_x,
+        i32 base_z,
+        std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+        SamplingCache& cache) const;
     struct ShapingNoiseSample {
         float continentalness = 0.0f;
         float erosion = 0.0f;
@@ -1766,14 +1944,7 @@ private:
     // ComputeShapedHeightSample reads them) so terrain and biomes agree;
     // temperature/humidity are the new +8/+9 climate noises. Only meaningful
     // when m_biomes_enabled.
-    struct ClimateSample {
-        float continentalness = 0.0f;
-        float erosion = 0.0f;
-        float peaks_valleys = 0.0f;
-        float temperature = 0.0f;
-        float humidity = 0.0f;
-    };
-    ClimateSample ComputeClimateSample(float world_x, float world_z) const;
+    World::BiomeClimate ComputeClimateSample(float world_x, float world_z) const;
 
     // river influence [0, 1] from the +10 noise folded into PV space,
     // ramped across the valleys band. 0 outside the band / rivers disabled.
@@ -1823,7 +1994,10 @@ private:
     struct SurfaceBreakSample {
         float effective_cap;
         float carve;
+        bool inside_footprint = false;
     };
+    float
+    AnalyticOpeningAt(const Vec3& world_pos, float surface_height, bool& inside_footprint) const;
     SurfaceBreakSample sample_surface_breaks(const Vec3& world_pos,
                                              float surface_h,
                                              SamplingCache* cache = nullptr) const;

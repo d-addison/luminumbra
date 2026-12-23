@@ -1,8 +1,9 @@
 #pragma once
 
 #include "../RenderContext.h"
+#include "../RenderResourceRegistry.h"
 #include "../WaterfallDetect.h"
-#include "PassUniformLocations.h"
+#include "../rhi/WaterfallDraw.h"
 
 #include <algorithm>
 #include <array>
@@ -65,6 +66,33 @@ inline glm::vec3 SurveyWaterfallDownstream(const WaterfallSite& site) {
     return run > 1e-3f && std::isfinite(run) ? delta / run : glm::vec3(1.0f, 0.0f, 0.0f);
 }
 
+// Horizontal frame of one baked sheet: the crest XZ, the unit downstream azimuth,
+// and the sheet/pool extents. build_geometry bakes the quads from it and execute
+// hands the same values to the shader, which fades the curtain sides and shapes
+// the plunge pool in that frame instead of drawing two hard-edged flat quads.
+struct WaterfallSheetFrame {
+    glm::vec2 crest_xz{0.0f};
+    glm::vec2 flow{1.0f, 0.0f};
+    float half_width = 0.0f;
+    float run = 0.0f;
+    float pool_half = 0.0f;
+};
+
+inline WaterfallSheetFrame ComputeWaterfallSheetFrame(const WaterfallSite& site) {
+    constexpr float kMinWidth = 2.0f; // a sane minimum sheet width (m)
+    constexpr float kMinRun = 0.5f;   // ensure the foot is advanced downstream
+    // Downhill flow azimuth in XZ. Guard div-by-zero on normalize (fallback +X).
+    glm::vec2 flow = site.flow_dir;
+    const float flow_len = std::sqrt(flow.x * flow.x + flow.y * flow.y);
+    flow = flow_len > 1e-5f ? flow / flow_len : glm::vec2(1.0f, 0.0f);
+    const float half_width = std::max(site.width, kMinWidth) * 0.5f;
+    return {.crest_xz = glm::vec2(site.crest.x, site.crest.z),
+            .flow = flow,
+            .half_width = half_width,
+            .run = std::max(site.run_length, kMinRun),
+            .pool_half = std::max(half_width * 1.6f, 2.0f)};
+}
+
 // Waterfall dressing pass extracted from RenderPipeline. The world-deterministic
 // site cache, baked sheet geometry, shader, bake, and draw stay together under
 // one owner; per-frame state arrives through RenderContext.
@@ -80,7 +108,9 @@ public:
 
     // Main thread, once before particle motion. Shares the existing per-site
     // world queries between sheets, spray and audio; no frame allocations.
-    void update_liveness(const Systems::SHIELD_WorldSystem& world, ParticlePass* particle_pass);
+    void update_liveness(const Systems::SHIELD_WorldSystem& world,
+                         ParticlePass* particle_pass,
+                         glm::vec3 camera = {});
 
     struct RoarSource {
         const WaterfallSite* site = nullptr;
@@ -132,29 +162,31 @@ public:
         // Actual adopted/uploaded height, never a world-state recomputation.
         // Zero for absent sites; available during partial adoption as well.
         float top_y = 0.0f;
+        float foot_y = 0.0f;
     };
     // Most recent frame's submissions, excluding pool-only ranges. Zero after
     // preparation until execute submits, including frames that bypass the pass.
     SheetDiagnostic sheet_diagnostic(std::size_t site_index) const {
+        const auto uniforms = sheet_uniforms(site_index);
         return {.frame_sheet_draws = m_frame_sheet_draws,
                 .sheet_draws = site_index < m_sheet_draws.size() ? m_sheet_draws[site_index] : 0u,
-                .live_factor =
-                    site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
-                .top_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f};
+                .live_factor = uniforms.live_factor,
+                .top_y = uniforms.crest_y,
+                .foot_y = uniforms.foot_y};
     }
-    struct SheetUniforms {
-        float live_factor = 0.0f;
-        float crest_y = 0.0f;
-        float foot_y = 0.0f;
-    };
+    using SheetUniforms = Rhi::WaterfallUniforms;
     // Exact per-site values submitted by execute; no world queries or GL context.
-    // Uploaded geometry owns the crest height, including during partial adoption.
-    // Missing sites return zeros, matching sheet_diagnostic.
+    // Use the same two heights as the VBO, including during partial adoption.
     SheetUniforms sheet_uniforms(std::size_t site_index) const {
-        return {
-            .live_factor = site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
-            .crest_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f,
-            .foot_y = site_index < m_sheet_sites.size() ? m_sheet_sites[site_index].foot.y : 0.0f};
+        if (site_index >= m_sheet_sites.size())
+            return {};
+        const auto base = site_index * kFloatsPerSite;
+        const auto frame = ComputeWaterfallSheetFrame(m_sheet_sites[site_index]);
+        return {.live_factor = m_live_factors[site_index],
+                .crest_y = m_vertices[base + 1],
+                .foot_y = m_vertices[base + 7],
+                .frame = glm::vec4(frame.crest_xz, frame.flow),
+                .extent = glm::vec3(frame.half_width, frame.run, frame.pool_half)};
     }
     WaterfallSiteCache& waterfall_cache() {
         return m_sites;
@@ -165,36 +197,31 @@ public:
 
 private:
     void reset_draw_diagnostics();
-    void update_sheet_tops(const Systems::SHIELD_WorldSystem& world);
+    void update_sheet_heights(const Systems::SHIELD_WorldSystem& world);
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
-    // u_live_factor, u_crest_y, u_foot_y locations for the per-segment loop; diagnostic
-    // variants use call-local storage.
-    PassUniformLocations<3> m_sheet_locations;
-    // Baked waterfall sheet geometry. One vertical world-space quad plus one
-    // plunge-pool quad (12 verts, interleaved pos+normal) per detected site,
-    // packed in fixed-size pages. Render-only, never hashed.
-    // One page per loading frame: at most 64 KiB of allocation AND upload.
-    // Each site has 12 vertices of 6 floats; keep whole sites within a page.
-    static constexpr std::size_t kSitesPerPage = (64 * 1024) / (72 * sizeof(float));
-    struct GeometryPage {
-        u32 vao = 0;
-        u32 vbo = 0;
-    };
-    std::vector<GeometryPage> m_pages;
+    Rhi::WaterfallBindings m_sheet_locations;
+    RenderResourceRegistry m_external;
+    static constexpr std::size_t kFloatsPerSite = Rhi::WaterfallGeometry::kFloatsPerSite;
+    static constexpr std::size_t kSitesPerPage = Rhi::WaterfallGeometry::kSitesPerPage;
+    Rhi::WaterfallGeometry m_geometry;
+    // Scratch capacity is reserved at adoption. Keep baked indices in the compact live list.
+    std::vector<Rhi::WaterfallSheet> m_visible;
     std::vector<WaterfallSite> m_sheet_sites;
     std::vector<float> m_live_factors;
-    struct SheetTop {
-        float y = 0.0f;
-        std::optional<bool> grid_present;
+    struct SheetGrids {
+        std::optional<bool> crest;
+        std::optional<bool> foot;
     };
-    std::vector<SheetTop> m_sheet_tops;
-    std::size_t m_top_cursor = 0;
+    std::vector<SheetGrids> m_sheet_grids;
+    std::size_t m_height_cursor = 0;
     // One byte per baked site, allocated only during adoption; no frame allocation.
     std::vector<unsigned char> m_sheet_draws;
     std::size_t m_frame_sheet_draws = 0;
     bool m_geometry_built = false;
-    std::vector<float> m_pending_vertices;
+    // Retain the interleaved bake (288 bytes/site) for one contiguous in-place
+    // upload when either endpoint moves. No per-frame allocation or GPU reads.
+    std::vector<float> m_vertices;
     std::size_t m_uploaded_floats = 0;
     std::size_t m_adopted_spray = 0;
     bool m_replace_spray = false;

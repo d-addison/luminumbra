@@ -9,29 +9,50 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/BackgroundWorldScanState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CrashHandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PhotoEnvironment.h
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/KitBrowser.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/KitBrowserPanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/EcotopePreviewPanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusterLod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusterProxy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/static_scene/StaticScene.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../luminumbra_common/authoring/PrefabScene.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeRoot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WindowModeControls.cpp
 
     # Core
     ${CMAKE_CURRENT_LIST_DIR}/core/HardwareInfo.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/StbImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
     # Audio
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticEnvironmentEstimator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/HrtfSpatializer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudioDrive.cpp
 
     # Debug
     ${CMAKE_CURRENT_LIST_DIR}/app/RegisterDeveloperWidgets.cpp
@@ -48,13 +69,26 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/debug/WorldGenViewer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DebugCamera.cpp
 
+    # Input devices (backend-neutral gamepad seam + GLFW backend)
+    ${CMAKE_CURRENT_LIST_DIR}/input/GamepadInput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/input/GlfwGamepadBackend.cpp
+
     # Player
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyBindings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyPredictionHost.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyView.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.h
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/AsyncReadbackRing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AsyncReadbackRing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
@@ -66,8 +100,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeBuildQueue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeUpload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeGpuBackend.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeGlBackend.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldReplayGl.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FarUpload.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FarDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FarWorldReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldDiagnostics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldSessionController.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldRenderer.cpp
@@ -79,10 +114,13 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FarWorldPassUniforms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeResidency.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/GlDebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/Canopy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
@@ -91,15 +129,55 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/TerrainCoverageCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderPipeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderResourceRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AdapterIdentity.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AssetTexture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GBufferDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/RasterState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShadowDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/StaticDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GlassDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AtlasBake.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Atmosphere.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/TerrainPool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PlantDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FoliageDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalBoxDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/LoadingDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Compute.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Ui.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/UiPrograms.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ReadPixels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CoverageCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugView.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParityTargets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParticleDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterfallDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ProgramInspection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderSource.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GBufferTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/static_preview/RenderView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderReflection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PassShaderLayouts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/SkyIrradiance.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldLoadingVisualizer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/AerialPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ChunkGeometryPool.cpp
@@ -107,15 +185,19 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/StaticDrawPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/HierarchicalCuller.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/HizPyramidPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/InstanceCullPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LightingPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LuminanceMeterPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ShadowAtlasBudget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ShadowPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/SkyboxPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ParticlePass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/GroundCover.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FoliagePass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FroxelPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GlassOitPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/PlantProcgenPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/DecalBoxPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GroundDecalPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/GodRaysPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/DebugViewPass.cpp
@@ -144,18 +226,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIDataStream.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIHotReload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIStateManager.cpp
-    # RmlUi reference GL3 backend (vendored copy of the 6.1 renderer). It implements the
-    # layered/filter/clip-mask render API absent from the old renderer, so
-    # backdrop-filter / filter / box-shadow actually render. Compiled against the engine's
-    # own glad loader via RMLUI_GL3_CUSTOM_LOADER (set below) instead of its bundled glad.
+    # RmlUi callback glue. The GL implementation and embedded shaders live in the RHI.
     ${CMAKE_CURRENT_LIST_DIR}/ui/gl3/RmlUi_Renderer_GL3.cpp
 )
-
-# Route the vendored GL3 backend at the engine's glad (gl 4.6 core) instead of the glad 2.x
-# loader it bundles — two GL loaders in one link would collide. The custom-loader hook makes
-# RmlGL3::Initialize/Shutdown no-ops (the engine already owns the GL context + loader).
-set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/ui/gl3/RmlUi_Renderer_GL3.cpp
-    PROPERTIES COMPILE_DEFINITIONS "RMLUI_GL3_CUSTOM_LOADER=<glad/glad.h>")
 
 # QA scenario-harness sources (the luminumbra_client_qa static library).
 # ScenarioRunner{Drive,Capture}.cpp carry the scenario driving/capture hook
@@ -167,6 +240,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/AtmosphereAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CloudShadow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CreatureSliceSmoke.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarHorizonStations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarLodHorizonSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FoliageInstancing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/LightningStrike.cpp
@@ -175,12 +249,14 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/MaterialVisual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/NetworkedSessionDriver.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/ParticleEmitterDeterminism.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/PerfLeverTiming.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/PersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/PlayerViewSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/Precipitation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkinnedMeshTestAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkinnedMeshVisualSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/SkyboxVisual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/StormReloadEvidence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/StreamingLodBoundary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/TimeOfDaySeasonSweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/WaterfallVisual.cpp
@@ -222,6 +298,9 @@ endif()
 
 # GL-free temporal plan admission (shared by both client source sets).
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
+
+# GL-free hardware capability and lighting tier model.
+list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

@@ -25,6 +25,12 @@ run, replay, and network comparisons meaningful. Work may execute concurrently,
 but availability and activation of authoritative state must be derived from
 deterministic inputs rather than wall-clock completion order.
 
+Paired server smoke runs can enforce an operator profile against deterministic
+per-tick work and peak CPU payload bytes. Sampling occurs after activation and
+water publication. The profile checks read completed work and leave simulation
+order, save bytes and hashes unchanged. The separate scheduler configuration
+retains its existing authority and compatibility rules.
+
 The common engine groups functionality by responsibility:
 
 - `world/` owns spatial data: chunks, meshing, biome/erosion tables, far-LOD
@@ -47,11 +53,11 @@ and orients it against the incoming ray. Attached terrain queries use the world'
 voxel/biome material classifier; dynamic bodies use Stone. Height-band material
 fallback applies only when no world system is attached.
 
-Persistence uses LMR1 container v2, the v1 world-manifest schema identifying that
-container version, and FSD2 payload v3. The
-[world format contract](engine-guide.md) gives the
-v0.3.0 refusal message, preset revisions 6–8 and separate obsolete/future/corrupt
-failure behavior. Durable legacy worlds are not migrated.
+Persistence uses `LMR1` container v2 (unindexed) or v3 (indexed), the corresponding
+world-manifest schemas (`v1`/`v2`), and `FSD2` far-LOD payload v3. The
+[world format contract](engine-guide.md) documents the current admission revisions
+(`terrainGenerationRevision: 1`, `authorityRulesRevision: 24`, preset `schema_rev: 9`)
+and separate obsolete/future/corrupt refusal behavior. Durable legacy worlds are not migrated.
 
 Reliable and unreliable delivery are implemented in the shared GNS/Steam
 `NetSocketsTransport`; Loopback/TCP remain reliable. The GNS CI build validates
@@ -76,6 +82,11 @@ parity, without linking Diligent into shipping binaries. Current motion vectors
 cover camera reprojection and instanced foliage sway; independent rigid-object
 and skinned previous-frame history remain gaps. Tree impostors default on when
 startup atlas baking succeeds.
+See the [motion and history contract](@ref motion-history) for the
+headless render-history model and reconstruction inputs.
+
+The [rendering backend proposal](@ref rendering-backend-proposal) covers the pending
+backend decision, the GL migration, and evidence required before switching.
 
 ## Data flow
 

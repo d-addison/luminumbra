@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from fixture_paths import read_text
+from gl_renderer import require_hardware_gl_renderer
 
 
 SCHEMA = "luminumbra.perf_run.v2"
@@ -53,6 +54,12 @@ EVIDENCE_METRICS: dict[str, dict[str, Any]] = {
         "path": ("water_phase_ms", "total", "p95"),
     },
 }
+# Diagnostic only. Historical binaries have no timing rows. Keep these outside
+# metric_schema so their presence and idle zeroes cannot change the wall-time gate.
+TICK_SUBSYSTEMS = (
+    "physics", "simulation", "body_step", "terrain", "water", "activation",
+    "replication", "autosave", "other", "replay_checkpoint",
+)
 BUILD_CONFIGURATION_FIELDS = {
     "build_type",
     "effective_flags_sha256",
@@ -238,13 +245,32 @@ def canonical_identity(document: dict[str, Any]) -> dict[str, Any]:
         "compiler": build["compiler"],
         "configuration": build["configuration"],
         "renderer": build["renderer"],
+        **({"gl_renderer": document["gl_renderer"]} if "gl_renderer" in document else {}),
         "platform": document["platform"],
         "sample_policy": document["sample_policy"],
         "metric_schema": document["metric_schema"],
     }
 
 
-def validate_server_smoke_evidence(path: Path, parameters: dict[str, Any]) -> None:
+def valid_duration(value: Any) -> bool:
+    return type(value) in (float, int) and 0 <= value <= sys.float_info.max
+
+
+def smoke_tick_timings(runs: list[dict[str, Any]]) -> dict[str, float] | None:
+    if all("tick_subsystem_ms" not in run for run in runs):
+        return None
+    rows = [run.get("tick_subsystem_ms") for run in runs]
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != set(TICK_SUBSYSTEMS)
+                or not all(valid_duration(value) for value in row.values())):
+            raise ValueError("invalid server tick subsystem timings")
+    # Both passes have the same tick count. One process produces one observation.
+    return {name: rows[0][name] / 2 + rows[1][name] / 2 for name in TICK_SUBSYSTEMS}
+
+
+def validate_server_smoke_evidence(
+    path: Path, parameters: dict[str, Any]
+) -> dict[str, float] | None:
     try:
         evidence = json.loads(read_text(path.parent, path))
     except (OSError, json.JSONDecodeError) as exc:
@@ -275,6 +301,7 @@ def validate_server_smoke_evidence(path: Path, parameters: dict[str, Any]) -> No
     world_hash = evidence.get("world_hash")
     if not world_hash or world_hash != evidence.get("world_hash_replay"):
         raise ValueError("server smoke evidence has no stable state hash")
+    return smoke_tick_timings(runs)
 
 
 def read_evidence_metric(path: Path, name: str) -> float:
@@ -351,10 +378,53 @@ def _validate_far_authority(row: dict[str, Any], ladder_baseline: bool) -> None:
                          "far-world content identity is unavailable (zero)")
 
 
+def _check_ladder_progress(document: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Check the full measured interval, including builds dispatched during warmup."""
+    if not all(isinstance(row, dict) and row.get("effective_mode") == "ladder" for row in rows):
+        return
+    # Older captures have tier evidence only in far_budget. Its cold renders
+    # must never count as progress in the measured window.
+    budget = document.get("far_budget")
+    if isinstance(budget, dict) and isinstance(budget.get("frames"), list):
+        measured = [r for r in budget["frames"] if isinstance(r, dict) and r.get("phase") == "measured"]
+        if [r.get("timing_frame") for r in measured] == [r.get("frame") for r in rows]:
+            rows = measured
+    if not any("tiers" in row for row in rows):
+        return  # Historical captures without tier observations.
+    stalled = set(range(1, 6))
+    previous = {}
+    for row in rows:
+        tiers = row.get("tiers")
+        if not isinstance(tiers, list) or len(tiers) != 5:
+            raise ValueError("missing measured Ladder tier evidence")
+        for number, tier in enumerate(tiers, 1):
+            if not isinstance(tier, dict) or type(tier.get("tier")) is not int or tier["tier"] != number:
+                raise ValueError("invalid measured Ladder tier order")
+            work = tier.get("work", tier)
+            if (not isinstance(work, dict)
+                    or any(type(tier.get(k)) is not int or tier[k] < 0 for k in ("building", "settled", "covering"))
+                    or any(type(work.get(k)) is not int or work[k] < 0
+                           for k in ("completed", "uploaded", "rejected"))):
+                raise ValueError("invalid measured Ladder build evidence")
+            # Dispatch refusals return completed handles. A loop of rejected
+            # retries must not look like successful work.
+            counts = (tier["settled"], tier["covering"])
+            old = previous.get(number, counts)
+            if (not tier["building"] or work["completed"] > work["rejected"] or work["uploaded"]
+                    or counts[0] > old[0] or counts[1] > old[1]):
+                stalled.discard(number)
+            previous[number] = counts
+    if stalled:
+        names = ", ".join(f"T{tier}" for tier in sorted(stalled))
+        raise ValueError(f"Ladder {names} building with no progress across {len(rows)} measured frames")
+
+
 def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -> None:
     """Validate measured-frame evidence; a Ladder label never waives missing coverage."""
     if not isinstance(document, dict):
         raise ValueError("far-world capture must be an object")
+    if ladder_baseline:
+        require_hardware_gl_renderer(document)
     overrides = document.get("debug_overrides")
     active = overrides.get("active") if isinstance(overrides, dict) else None
     block = document.get("far_world")
@@ -372,12 +442,12 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             f"far-ladder diagnostics requested but no Ladder effective mode in "
             f"{document.get('frames')} measured frames; effective_mode={{}}, refusal={{}}; "
             "binding outcome not recorded (far_world absent)")
-    if block is None and not ladder_baseline:
-        return  # Older diagnostic captures have no far-world evidence.
     if not isinstance(block, dict):
-        raise ValueError("Ladder baseline requires far-world frame evidence")
-    binding = block.get("diagnostics_binding")
-    if "diagnostics_binding" in block:
+        raise ValueError("render benchmark requires far-world frame evidence")
+    for name in ("diagnostics_binding", "session_binding"):
+        if name not in block:
+            continue
+        binding = block[name]
         keys = {"enabled", "attempted", "attached", "refused", "refusal", "error", "epoch"}
         if (not isinstance(binding, dict) or set(binding) != keys
                 or any(type(binding[key]) is not bool
@@ -389,20 +459,25 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
                 # only an attempted binding attaches or refuses.
                 or (binding["attempted"] and not binding["enabled"])
                 or ((binding["attached"] or binding["refused"]) and not binding["attempted"])):
-            raise ValueError("invalid far-world diagnostics binding outcome")
+            raise ValueError(f"invalid far-world {name.replace('_', ' ')} outcome")
+    if diagnostics and "session_binding" in block:
+        raise ValueError("diagnostics and production session bindings are mutually exclusive")
+    binding = recorded
     count, warmup = document.get("frames"), document.get("warmup_frames")
     if type(count) is not int or not 1 <= count <= 18000 or type(warmup) is not int or warmup < 0:
         raise ValueError("invalid far-world measured window")
     rows = block.get("frames")
     if not isinstance(rows, list) or len(rows) != count:
         raise ValueError("incomplete far-world frame evidence")
+    _check_ladder_progress(document, rows)
     summary: dict[str, Any] = {key: {} for key in (
         "requested_mode", "effective_mode", "refusal", "submission_refusal")}
     summary.update(suppressed_frames=0, unsettled_frames=0)
     reasons = {"None", "ImmutableAuthorityUnavailable", "MissingLimits", "BackendUnavailable",
                "AdmissionFailed", "InvalidRequests", "SpanRejected", "PreviewOverride",
                "OffscreenSuppressed", "SpanHistoryExhausted", "ShaderProgramUnavailable",
-               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused"}
+               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused",
+               "HostAttachFailed"}
     submission_reasons = {"None", "LiveOwnershipIncomplete", "LogicalStoreAdmission",
                           "BackendUnavailable", "DrawRejected", "IsolationSuppressed"}
     for index, row in enumerate(rows):
@@ -415,6 +490,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             if not isinstance(value, str) or value not in allowed:
                 raise ValueError(f"invalid far-world {key}")
             summary[key][value] = summary[key].get(value, 0) + 1
+        if row["requested_mode"] != row["effective_mode"] and row["refusal"] == "None":
+            raise ValueError(f"far-world mode mismatch requires a refusal at frame {row['frame']}")
         if type(row.get("suppressed")) is not bool or type(row.get("coverage_settled")) is not bool:
             raise ValueError("invalid far-world suppression/coverage evidence")
         if row["submission_refusal"] != "None" and not row["suppressed"]:
@@ -472,11 +549,21 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
 
 def validate_workload_evidence(
     contract: str, path: Path | None, parameters: dict[str, Any]
-) -> None:
+) -> dict[str, float] | None:
     if contract == "server-smoke" and path is not None:
-        validate_server_smoke_evidence(path, parameters)
-        return
+        return validate_server_smoke_evidence(path, parameters)
     raise ValueError(f"unsupported or missing workload evidence contract: {contract}")
+
+
+def needs_gl_renderer(layer: str, build: dict[str, Any]) -> bool:
+    # End-to-end runs can leave --renderer at its default even for the GL client.
+    binary = str(build.get("binary", "")).lower().removesuffix(".exe")
+    if binary in ("luminumbra_client_app", "luminumbra_client_qa_app"):
+        return True
+    renderer = build.get("renderer")
+    return renderer in ("opengl", "software-opengl") or (
+        renderer == "none" and layer in ("rendering-cpu", "rendering-gpu")
+    )
 
 
 def run_command(args: argparse.Namespace) -> int:
@@ -560,8 +647,15 @@ def run_command(args: argparse.Namespace) -> int:
         write_json(args.output, result)
         return UNEVALUATED
 
+    gl_timing = needs_gl_renderer(args.layer, result["build"])
+    if args.renderer == "software-opengl":
+        raise ValueError("software GL renderer cannot provide hardware timings")
+    if gl_timing and args.evidence is None:
+        raise ValueError("native GL timings require --evidence with gl_renderer")
+
     samples: list[float] = []
     evidence_samples: dict[str, list[float]] = {name: [] for name in evidence_metrics}
+    tick_samples: list[dict[str, float]] = []
     for iteration in range(args.warmup + args.samples):
         if args.evidence is not None:
             args.evidence.unlink(missing_ok=True)
@@ -585,9 +679,25 @@ def run_command(args: argparse.Namespace) -> int:
             ]
             write_json(args.output, result)
             return 1
+        if gl_timing:
+            try:
+                evidence = json.loads(read_text(args.evidence.parent, args.evidence))
+                device = require_hardware_gl_renderer(evidence)
+                if result.setdefault("gl_renderer", device) != device:
+                    raise ValueError("gl_renderer changed between timing samples")
+                result["comparability_key"] = stable_hash(canonical_identity(result))
+            except (OSError, ValueError) as exc:
+                result["reasons"] = [str(exc)]
+                write_json(args.output, result)
+                return 1
         if args.evidence_contract:
             try:
-                validate_workload_evidence(args.evidence_contract, args.evidence, parameters)
+                row = validate_workload_evidence(args.evidence_contract, args.evidence, parameters)
+                if iteration >= args.warmup:
+                    if samples and bool(tick_samples) != (row is not None):
+                        raise ValueError("server tick timings changed availability between samples")
+                    if row is not None:
+                        tick_samples.append(row)
             except ValueError as exc:
                 result["reasons"] = [str(exc)]
                 write_json(args.output, result)
@@ -604,6 +714,11 @@ def run_command(args: argparse.Namespace) -> int:
 
     result["status"] = "evaluated"
     result["metrics"] = {"wall_time": summarize(samples, "ms", "lower")}
+    if tick_samples:
+        result["tick_subsystem_ms"] = {
+            name: summarize([row[name] for row in tick_samples], "ms/tick")
+            for name in TICK_SUBSYSTEMS
+        }
     for name in evidence_metrics:
         result["metrics"][name] = summarize(
             evidence_samples[name],
@@ -641,6 +756,14 @@ def validate_run(document: Any) -> list[str]:
         or not workload.get("fixture_hash")
     ):
         errors.append("workload identity is missing")
+    if isinstance(build, dict) and isinstance(workload, dict):
+        if build.get("renderer") == "software-opengl":
+            errors.append("software GL renderer cannot provide hardware timings")
+        elif "gl_renderer" in document or needs_gl_renderer(workload.get("layer"), build):
+            try:
+                require_hardware_gl_renderer(document)
+            except ValueError as exc:
+                errors.append(str(exc))
     compiler = build.get("compiler") if isinstance(build, dict) else None
     configuration = build.get("configuration") if isinstance(build, dict) else None
     if (
@@ -708,6 +831,18 @@ def validate_run(document: Any) -> list[str]:
         or not re.fullmatch(r"[0-9a-f]{40,64}", str(workload.get("fixture_hash", "")))
     ):
         errors.append("gating workload evidence identity is invalid")
+    if "tick_subsystem_ms" in document:
+        timings = document["tick_subsystem_ms"]
+        if not isinstance(timings, dict) or set(timings) != set(TICK_SUBSYSTEMS):
+            errors.append("invalid server tick subsystem table")
+        elif isinstance(sample_policy, dict):
+            for name, timing in timings.items():
+                values = timing.get("samples") if isinstance(timing, dict) else None
+                if (not isinstance(values, list) or not values
+                        or len(values) != sample_policy.get("samples")
+                        or not all(valid_duration(value) for value in values)
+                        or timing != summarize(values, "ms/tick")):
+                    errors.append(f"invalid server tick samples for {name}")
     metric_schema = document.get("metric_schema")
     if not isinstance(metric_schema, dict) or set(metric_schema) != set(metrics or {}):
         errors.append("metric schema does not match metrics")
@@ -887,6 +1022,7 @@ def combine_command(args: argparse.Namespace) -> int:
         or run["comparability_key"] != first["comparability_key"]
         or run["build"] != first["build"]
         or set(run["metrics"]) != set(first["metrics"])
+        or ("tick_subsystem_ms" in run) != ("tick_subsystem_ms" in first)
         for run in runs
     ):
         print("performance fragments are not equivalent", file=sys.stderr)
@@ -910,6 +1046,10 @@ def combine_command(args: argparse.Namespace) -> int:
         combined["metrics"][name] = summarize(
             samples, metric["unit"], metric["direction"]
         )
+    if "tick_subsystem_ms" in combined:
+        for name in TICK_SUBSYSTEMS:
+            samples = [value for run in runs for value in run["tick_subsystem_ms"][name]["samples"]]
+            combined["tick_subsystem_ms"][name] = summarize(samples, "ms/tick")
     combined["comparability_key"] = stable_hash(canonical_identity(combined))
     errors = validate_run(combined)
     if errors:
@@ -993,6 +1133,20 @@ def compare_runs(
     if set(base["metrics"]) != set(candidate["metrics"]) or not base["metrics"]:
         result["reasons"] = ["metric sets differ or are empty"]
         return result
+    if "tick_subsystem_ms" in base or "tick_subsystem_ms" in candidate:
+        table = {}
+        for name in TICK_SUBSYSTEMS:
+            before = base.get("tick_subsystem_ms", {}).get(name, {}).get("p50")
+            after = candidate.get("tick_subsystem_ms", {}).get(name, {}).get("p50")
+            delta = None if before is None or after is None else after - before
+            table[name] = {"base_p50": before, "candidate_p50": after, "delta_ms": delta}
+        result["tick_subsystem_ms"] = table
+        increases = {
+            name: row["delta_ms"] for name, row in table.items()
+            if row["delta_ms"] is not None and row["delta_ms"] > 0
+        }
+        if increases:
+            result["largest_tick_increase"] = max(increases, key=increases.get)
     shared = sorted(base["metrics"])
     verdict = "stable"
     for name in shared:
@@ -1090,7 +1244,8 @@ def validate_command(args: argparse.Namespace) -> int:
         if args.ladder_baseline:
             document = json.loads(args.run.read_text(encoding="utf-8-sig"))
             if not isinstance(document, dict) or document.get("schema") not in (
-                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3"):
+                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3",
+                    "luminumbra.render_benchmark.v4"):
                 raise ValueError("Ladder baseline requires a render benchmark capture")
             validate_far_world_reporting(document, ladder_baseline=True)
         else:

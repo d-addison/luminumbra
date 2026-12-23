@@ -1,4 +1,8 @@
 #version 450 core
+#include "lod_fade.glsl"
+#include "prop_variation.glsl"
+#include "specular_aa.glsl"
+#include "surface_weather.glsl"
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 6) out uvec4 gDiagnosticIds;
@@ -79,6 +83,7 @@ uniform int u_terrainRoughnessValid;
 // UV arrays use sampleBias; terrain uses explicit gradients so mixed-material
 // branches retain defined sampling. The material LUT is not mipmapped.
 uniform float u_lodBias = 0.0;
+uniform bool u_mipDebug = false;
 vec4 sampleBias(sampler2DArray s, vec3 uvw) {
 #ifdef LUMIN_DIAG_SURFACE
     // Same UV derivatives and bias as the production implicit sample below.
@@ -101,6 +106,13 @@ layout(binding = 5) uniform sampler2DArray u_staticNormals;
 uniform int u_staticNormalsBound = 0;
 layout(binding = 6) uniform sampler2DArray u_staticSurface;
 uniform int u_staticSurfaceLayer = -1;
+// LMS4 material, alpha test, base texture and emission mask respectively.
+uniform int u_kitFlags = 0;
+uniform vec4 u_kitBaseFactor;
+uniform vec4 u_kitEmission; // linear RGB and independent HDR intensity
+uniform float u_kitCutoff;
+layout(binding = 7) uniform sampler2D u_kitBase;
+layout(binding = 8) uniform sampler2D u_kitMask;
 uniform int u_staticDoubleSided = 0;
 uniform float u_staticMetallicFactor = 1.0;
 uniform int u_skinnedAlbedoLayer = -1;
@@ -164,9 +176,17 @@ struct FarDrawRecord {
     vec2 child_local_y_spans[4];                // 64, stride 8
     vec4 tier_values;                          // 96: edge, outer, finer, bias
 };
+// Only the terrain MDI variant carries these values. Keep the ordinary
+// uniform path and the reference record shader free of extra varyings.
+#ifdef LUMIN_FAR_FLAT_RECORDS
+flat in FarDrawRecord farRecord;
+#define FAR_RECORD farRecord
+#else
+#define FAR_RECORD u_farRecords[fs_in.FarRecord]
 layout(std430, binding = 4) readonly buffer FarWorldDrawRecords {
     FarDrawRecord u_farRecords[];
 };
+#endif
 uniform int u_farUseRecords;
 
 uniform int u_farWorldLadder;
@@ -204,6 +224,9 @@ in VS_OUT {
     flat uint MaterialID;
     vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
     float DeepslateWeight;
+    flat vec3 PropVariation;
+    flat vec3 PropStory;
+    flat vec4 PropMarks;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -215,29 +238,29 @@ bool farUsesRecords() {
     return u_farWorldLadder == 1 && u_farUseRecords == 1;
 }
 int farArrivalEligible() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].arrival_eligible : u_farArrivalEligible;
+    return farUsesRecords() ? FAR_RECORD.arrival_eligible : u_farArrivalEligible;
 }
 vec2 farChildY(int child) {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].child_local_y_spans[child] : u_farChildY[child];
+    return farUsesRecords() ? FAR_RECORD.child_local_y_spans[child] : u_farChildY[child];
 }
 ivec3 farOriginChunk() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].origin_chunk : u_farOriginChunk;
+    return farUsesRecords() ? FAR_RECORD.origin_chunk : u_farOriginChunk;
 }
 vec3 farOriginRemainder() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].origin_remainder : u_farOriginRemainder;
+    return farUsesRecords() ? FAR_RECORD.origin_remainder : u_farOriginRemainder;
 }
 float farTileEdge() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.x : u_farTileEdge;
+    return farUsesRecords() ? FAR_RECORD.tier_values.x : u_farTileEdge;
 }
 float farOuterRadius() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.y : u_farOuterRadius;
+    return farUsesRecords() ? FAR_RECORD.tier_values.y : u_farOuterRadius;
 }
 float farFinerOuterRadius() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.z : u_farFinerOuterRadius;
+    return farUsesRecords() ? FAR_RECORD.tier_values.z : u_farFinerOuterRadius;
 }
 #ifdef LUMINUMBRA_FAR_WORLD_LADDER
 float farRayBiasMeters() {
-    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.w : u_farRayBiasMeters;
+    return farUsesRecords() ? FAR_RECORD.tier_values.w : u_farRayBiasMeters;
 }
 #endif
 bool farCellLess(ivec3 a, ivec3 b) {
@@ -270,7 +293,7 @@ bool farLiveOwns(vec3 local, uint materialId) {
 
 
 vec3 farVertexLocal(uint index) {
-    uint vertexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].vertex_word_base : 0u;
+    uint vertexBase = farUsesRecords() ? FAR_RECORD.vertex_word_base : 0u;
     uint word = vertexBase + index * 3u;
     uint packedXY = u_farVertexWords[word];
     uint packedZ = u_farVertexWords[word + 1u];
@@ -279,7 +302,7 @@ vec3 farVertexLocal(uint index) {
            vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0);
 }
 vec3 farTileLocal() {
-    uint indexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].index_base : 0u;
+    uint indexBase = farUsesRecords() ? FAR_RECORD.index_base : 0u;
     uint first = indexBase + uint(gl_PrimitiveID) * 3u;
     vec3 a = farVertexLocal(u_farIndices[first]);
     vec3 b = farVertexLocal(u_farIndices[first + 1u]);
@@ -491,6 +514,12 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     // the map array is unavailable.
     float baseRoughness = (u_terrainRoughnessValid == 1)
         ? triplanar_roughness(worldPos, weights, texLayer, scale, dx, dy): roughness;
+    // Grass and dry soil are matte. The Grass003 plate is a glossy wet-blade
+    // photo (median 0.29, three quarters of its texels under the 0.35 floor),
+    // so sunlit grass slopes rendered as white GGX blotches over the dark
+    // albedo. Their authored roughness (materials.json) is the floor; the plate
+    // only adds variation above it.
+    if (materialId == 2u || materialId == 3u) baseRoughness = max(baseRoughness, roughness);
 
     if (materialId == 4u) {
         // A finer, incommensurate scale breaks the plate's short repeat.
@@ -551,7 +580,6 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     roughness = baseRoughness;
 }
 
-#ifdef LUMIN_DIAG_SURFACE
 float diagnosticProjectionMip(sampler2DArray image, vec3 projected) {
     // Query the actual sampler, including anisotropy and mip clamps. The uniform
     // bias scales the same projection derivatives used by textureGrad/sampleBias.
@@ -567,6 +595,7 @@ float diagnosticTerrainMip(vec3 position, float scale) {
         lod = max(lod, diagnosticProjectionMip(u_terrainRoughness, projected));
     return lod;
 }
+#ifdef LUMIN_DIAG_SURFACE
 void diagnosticQueryMips() {
     // Six bounded material slots, three projections and at most three arrays per
     // slot, plus sand detail and three UV arrays: <=66 LOD queries + seven LUT fetches.
@@ -593,6 +622,17 @@ void main()
     vec3 surfaceN = vec3(0.0);
     if (u_macroRockOverlay == 1) {
         surfaceN = terrain_surface_normal(fs_in.FragPos, normalize(fs_in.WorldNormal));
+    }
+    float debugMip = 0.0;
+    if (u_mipDebug) {
+        if (u_skinnedAlbedoLayer >= 0) {
+            debugMip = textureQueryLod(u_skinnedTextures, fs_in.UV * exp2(u_lodBias)).x;
+        } else if (u_macroRockOverlay == 1) {
+            vec2 coord = vec2(float(fs_in.MaterialID) / 255.0, lutRowV(1));
+            float tile = max(texture(u_materialLUT, coord).b * 64.0, 0.0625);
+            debugMip = diagnosticTerrainMip(fs_in.WorldPos, 1.0 / tile)
+                       + log2(1024.0 / float(textureSize(u_terrainTextures, 0).x));
+        }
     }
 #ifdef LUMIN_DIAG_SURFACE
     if (u_surfaceMode == 30) {
@@ -733,7 +773,11 @@ void main()
     vec3 worldN = normalize(fs_in.WorldNormal);
     float coverage = dot(fs_in.GroundWeights, vec4(1.0)) + fs_in.DeepslateWeight;
     bool naturalCoverage = coverage > 0.999 && fs_in.MaterialID >= 1u && fs_in.MaterialID <= 5u;
+    float retentionMask = 1.0;
     bool textured = false;
+    // Only authored tangent-space normal maps widen roughness for specular AA.
+    bool normalMapped = false;
+    float normalLength = 1.0;
     if (proceduralLeaf || u_leafSurface == 1) {
         // The same leaf reflectance at every mesh LOD avoids a bright green
         // distance band. Keep ground textures and their normal maps off leaves.
@@ -746,7 +790,7 @@ void main()
         }
         // Closed distant shrub hulls keep the inverse-transposed view-space
         // normal: their instances are scaled nonuniformly.
-    } else if (u_skinnedAlbedoLayer >= 0) {
+    } else if (u_skinnedAlbedoLayer >= 0 || u_kitFlags != 0) {
         // UV-mapped skinned/creature texturing. Samples the skinned
         // texture array by the mesh UVs; optionally perturbs the normal by a
         // tangent-derivative-free approximation (UV-space normal map, applied in
@@ -755,14 +799,26 @@ void main()
 #ifdef LUMIN_DIAG_SURFACE
         diagnosticRecordMip(diagnosticUvMips.x);
 #endif
-        vec4 baseColor = sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedAlbedoLayer)));
-        if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
+        vec4 baseColor = vec4(1.0);
+        if ((u_kitFlags & 4) != 0)
+            baseColor = texture(u_kitBase, fs_in.UV, u_lodBias);
+        else if (u_skinnedAlbedoLayer >= 0)
+            baseColor = sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedAlbedoLayer)));
+        if (u_kitFlags != 0) {
+            baseColor *= u_kitBaseFactor;
+            vec3 emission = u_kitEmission.rgb * u_kitEmission.a;
+            if ((u_kitFlags & 8) != 0)
+                emission *= texture(u_kitMask, fs_in.UV, u_lodBias).rgb;
+            if ((u_kitFlags & 2) != 0 && baseColor.a < u_kitCutoff) discard;
+            if (u_kitEmission.a > 0.0) gAuthoredSurface = vec4(emission, 1.0);
+        } else if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
         albedo = baseColor.rgb * u_albedo_tint;
         if (u_staticSurfaceLayer >= 0) {
 #ifdef LUMIN_DIAG_SURFACE
             diagnosticRecordMip(diagnosticUvMips.z);
 #endif
-            vec3 surface = sampleBias(u_staticSurface, vec3(fs_in.UV, float(u_staticSurfaceLayer))).rgb;
+            vec4 surface = sampleBias(u_staticSurface, vec3(fs_in.UV, float(u_staticSurfaceLayer)));
+            if (u_retentionMask != 0) retentionMask = surface.a;
             ao = surface.r;
             roughness = surface.g;
             metallic = surface.b * u_staticMetallicFactor;
@@ -784,6 +840,9 @@ void main()
             vec3 tn = (u_staticNormalsBound == 1
                 ? sampleBias(u_staticNormals, vec3(fs_in.UV, float(u_skinnedNormalLayer)))
                 : sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedNormalLayer)))).xyz * 2.0 - 1.0;
+            normalMapped = true;
+            // Mip-filtered normals shorten where texels disagree (Toksvig).
+            normalLength = length(tn);
             // Derivatives align tangent-space normals to the authored UVs, including mirrors.
             vec3 dp1 = dFdx(fs_in.WorldPos), dp2 = dFdy(fs_in.WorldPos);
             vec2 duv1 = dFdx(fs_in.UV), duv2 = dFdy(fs_in.UV);
@@ -806,8 +865,25 @@ void main()
             roughness = 0.0;
             metallic = 0.0;
             ao = 0.0;
-            // Five natural materials; at most three lanes contribute per triangle.
+            // Packed corners can interpolate to five nonzero lanes. Drop the
+            // weakest, preferring the lower registry byte on exact ties.
+            int omitted = -1;
+            // Reserve Stone for the slope overlay on potentially rocky faces.
+            bool rock = u_macroRockOverlay == 1 && geomN.y < 0.89;
+            if (fs_in.DeepslateWeight > 0.0 && (rock || fs_in.GroundWeights.x > 0.0) &&
+                all(greaterThan(fs_in.GroundWeights.yzw, vec3(0.0)))) {
+                omitted = 4;
+                float least = fs_in.DeepslateWeight;
+                for (int i = 3; i >= (rock ? 1 : 0); --i) {
+                    if (fs_in.GroundWeights[i] < least) {
+                        least = fs_in.GroundWeights[i];
+                        omitted = i;
+                    }
+                }
+                coverage -= least;
+            }
             for (int lane = 0; lane < 5; ++lane) {
+                if (lane == omitted) continue;
                 float weight = lane < 4 ? fs_in.GroundWeights[lane] : fs_in.DeepslateWeight;
                 if (weight > 0.0) {
                     vec3 laneN = geomN;
@@ -868,7 +944,41 @@ void main()
     float material_id_normalized = float(fs_in.MaterialID) / 255.0;
     gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, 0.0, material_id_normalized);
 
+    // A cutout leaf is one flat card about 4 cm wide. Neither its normal map nor the
+    // derivatives inside its triangle see the other leaves sharing a distant pixel, so
+    // low sun leaves white dots. Those leaves face any way on this side, and directions
+    // spread over a hemisphere average to half length. Close leaves keep their shine.
+    if (u_alphaTest == 3) {
+        const float leafWidth = 0.04;
+        float pixel = min(length(worldDx), length(worldDy));
+        normalLength *= 1.0 - 0.5 * clamp(pixel / leafWidth, 0.0, 1.0);
+        normalMapped = true;
+    }
+    // Specular AA: widen normal-mapped roughness by the in-pixel normal variance.
+    roughness = filteredRoughness(roughness, worldN, normalLength, normalMapped);
+    vec3 variation = propWear(fs_in.PropVariation, fs_in.PropStory);
+    tintProp(variation, albedo);
+    propStamps(fs_in.UV, fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
+    if (variation.y > 0.0 || variation.z > 0.0) {
+        float bevel = propBevel(worldDx, worldDy, fs_in.WorldNormal);
+        applyPropPatina(variation, bevel, 1.0 - 0.5 * ao, albedo, roughness);
+    }
+    float propSide = u_staticDoubleSided == 1 && !gl_FrontFacing ? -1.0 : 1.0;
+    propDeposits(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, ao, metallic,
+                 fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
+    if (lodMasked()) discard;
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
+    if (fs_in.MaterialID != 200u) {
+        vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);
+        float side = (proceduralLeaf || u_staticDoubleSided == 1) && !gl_FrontFacing ? -1.0 : 1.0;
+        applySurfaceWeather(gAlbedoRoughness, fs_in.WorldPos, side * normalize(fs_in.WorldNormal).y,
+                            ao, naturalCoverage ? u_surfaceGround * (weights / coverage) : u_surfaceResponse,
+                            retentionMask, naturalCoverage);
+    }
+    if (u_mipDebug) {
+        float t = clamp(floor(debugMip) / 8.0, 0.0, 1.0);
+        gAlbedoRoughness.rgb = vec3(t, 1.0 - abs(2.0 * t - 1.0), 1.0 - t);
+    }
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif

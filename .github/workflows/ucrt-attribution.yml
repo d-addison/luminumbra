@@ -122,27 +122,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        id: msys
         with:
-          msystem: UCRT64
-          update: true
-          # The action clears its package cache at the end; restores come from
-          # the archives the script stages itself, so the cache stays off.
-          # Provision libatomic before baseline capture: the pinned old cc-libs
-          # requires it, and intervention swaps only already installed members.
           cache: false
-          install: >-
-            curl
-            diffutils
-            git
-            procps-ng
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-libatomic
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-python-numpy
-            mingw-w64-ucrt-x86_64-python-pillow
+          msystem: UCRT64
+          update: false
+      - name: Install MSYS2 packages
+        uses: ./tools/ci/packages
+        with:
+          list: pacman/attribution.txt
+          python: python
+          msys-root: ${{ steps.msys.outputs.msys2-location }}
       - name: Record revisions and runner image
         shell: pwsh
         env:
@@ -169,9 +160,13 @@ jobs:
           python tools/ci/test_ucrt_attribution.py
           python tools/ci/test_ucrt_gcc_cohort.py
           python tools/ci/test_check_worldgen_probe_smoke.py
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          python: python
       - name: Run package cohort cells
         shell: msys2 {0}
-        run: bash tools/ci/ucrt_attribution.sh
+        run: bash tools/ci/ucrt_attribution.sh --cached
       - name: Upload attribution evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

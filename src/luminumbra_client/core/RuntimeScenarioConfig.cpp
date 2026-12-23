@@ -77,6 +77,36 @@ GetCommandLineOption(int argc, char* argv[], const std::string& flag, const std:
     return fallback;
 }
 
+std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const std::string& flag) {
+    if (!HasCommandLineOption(argc, argv, flag))
+        return std::nullopt;
+    const std::string value = GetCommandLineOption(argc, argv, flag, {});
+    if (flag == "--timelapse-tod" && value == "dusk")
+        return 0.25f;
+    float parsed = 0.0f;
+    if (!Core::ParseNumber(value, parsed))
+        throw std::invalid_argument("Invalid numeric operand for " + flag);
+    return parsed;
+}
+
+std::optional<std::array<float, 3>>
+ParseCommandLineFloat3Option(int argc, char* argv[], const std::string& flag) {
+    if (!HasCommandLineOption(argc, argv, flag))
+        return std::nullopt;
+    const std::string value = GetCommandLineOption(argc, argv, flag, {});
+    std::string_view remaining = value;
+    std::array<float, 3> parsed{};
+    for (std::size_t index = 0; index < parsed.size(); ++index) {
+        const auto comma = remaining.find(',');
+        if ((index < parsed.size() - 1) != (comma != std::string_view::npos) ||
+            !Core::ParseNumber(remaining.substr(0, comma), parsed[index]))
+            throw std::invalid_argument("Invalid three-component numeric operand for " + flag);
+        if (comma != std::string_view::npos)
+            remaining.remove_prefix(comma + 1);
+    }
+    return parsed;
+}
+
 int GetCommandLineIntOption(int argc, char* argv[], const std::string& flag, int fallback) {
     const std::string value = GetCommandLineOption(argc, argv, flag, {});
     if (value.empty()) {
@@ -141,47 +171,57 @@ CapturePinMetadata(WindowMode active_window_mode, int capture_width, int capture
                           {"pinned", pinned}};
 }
 
-namespace {
 std::string ResolveRuntimeScenario(int argc, char* argv[]) {
     auto scenario = GetCommandLineOption(argc, argv, "--scenario", "");
     // Preserve the launch-wrapper fallback: a nonempty CLI scenario wins.
     if (scenario.empty()) {
         const auto sweep_env = Core::ReadEnvironment("LUMINUMBRA_VISUAL_SWEEP");
         if (sweep_env && !sweep_env->empty() && sweep_env->front() != '0') {
-            scenario = "world_visual_sweep";
+            scenario = ScenarioName::world_visual_sweep;
         }
+    }
+    const auto& known_names = ScenarioName::kKnownNames;
+    if (!scenario.empty() && std::ranges::find(known_names, scenario) == known_names.end()) {
+        throw std::invalid_argument("Unknown --scenario name '" + scenario + "'");
     }
     return scenario;
 }
 
+namespace {
 // Both startup paths must reject the matrix before creating a save root or world.
-void RefuseIncompatibleSweepProfile(int argc, char* argv[]) {
-    const auto profile = ParseCaptureFeatureProfile(argc, argv);
-    if (ResolveRuntimeScenario(argc, argv) == "world_visual_sweep") {
+void RefuseIncompatibleSweepProfile(std::string_view scenario,
+                                    RuntimeScenarioConfig::FeatureProfile profile,
+                                    int argc,
+                                    char* argv[]) {
+    if (scenario == ScenarioName::perf_lever_timing) {
+        // The sweep owns world creation, camera, timing and termination.
+        for (const auto* option : {"--load-world",
+                                   "--world-preset",
+                                   "--preset-json",
+                                   "--systems-config",
+                                   "--timed-run",
+                                   "--isolation-layers",
+                                   "--debug-glass-pane",
+                                   "--frame-scan",
+                                   "--render-benchmark",
+                                   "--scene-config",
+                                   "--survey",
+                                   "--timelapse",
+                                   "--timelapse-frames",
+                                   "--runtime-boot-metrics",
+                                   "--gpu-pass-timing",
+                                   "--capture-feature-profile"}) {
+            if (HasCommandLineOption(argc, argv, option))
+                throw std::invalid_argument(std::string("perf_lever_timing refuses ") + option);
+        }
+    }
+    if (scenario == ScenarioName::world_visual_sweep) {
         const auto reason = Rendering::WorldSweepMatrixRefusal(
             profile == RuntimeScenarioConfig::FeatureProfile::AllFeatures);
         if (!reason.empty()) {
             throw std::invalid_argument(std::string(reason));
         }
     }
-}
-
-// Parses "WxH" (e.g. "1600x900") into width/height. Returns false (leaving the
-// outputs untouched) on any malformed/non-positive value.
-bool ParseResolution(const std::string& value, int& out_width, int& out_height) {
-    const auto x_pos = value.find_first_of("xX");
-    if (x_pos == std::string::npos || x_pos == 0 || x_pos + 1 >= value.size()) {
-        return false;
-    }
-    const std::string_view dimensions(value);
-    int width = 0;
-    int height = 0;
-    if (!Core::ParseNumber(dimensions.substr(0, x_pos), width) ||
-        !Core::ParseNumber(dimensions.substr(x_pos + 1), height) || width <= 0 || height <= 0)
-        return false;
-    out_width = width;
-    out_height = height;
-    return true;
 }
 
 void ParseSurfaceRadiusOptions(int argc,
@@ -220,7 +260,8 @@ void ParseSurfaceRadiusOptions(int argc,
 } // namespace
 
 RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
-    RefuseIncompatibleSweepProfile(argc, argv);
+    const auto scenario = ResolveRuntimeScenario(argc, argv);
+    RefuseIncompatibleSweepProfile(scenario, ParseCaptureFeatureProfile(argc, argv), argc, argv);
     const auto temporal_audit = ParseTemporalAuditRuntimeOptions(argc, argv);
     // Admission precedes --save-root directory creation.
     const auto diagnostic_environment = Core::ReadEnvironment("LUMIN_CAPTURE_DIAGNOSTICS");
@@ -251,7 +292,6 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
                                             "; completed-frame adapter unavailable");
             }
         }
-        const auto scenario = ResolveRuntimeScenario(argc, argv);
         const bool frame_scan = HasCommandLineOption(argc, argv, "--frame-scan");
         const bool render_benchmark = HasCommandLineOption(argc, argv, "--render-benchmark");
         if ((!scenario.empty() && (frame_scan || render_benchmark)) ||
@@ -261,26 +301,29 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
         // These producers transform pixels, resize/redispatch targets or require forward
         // contributors that the completed-frame adapter cannot yet attribute.
         // Admission must precede save-root and scenario artifact creation.
-        for (const auto* unsupported : {"window_mode_stress_smoke",
-                                        "material_visual_smoke",
-                                        "farlod_horizon_smoke",
-                                        "water_visual_smoke",
-                                        "weather_visual_smoke",
-                                        "particle_emitter_determinism_smoke",
-                                        "foliage_visual_smoke",
-                                        "precipitation_smoke"}) {
+        for (const auto unsupported : {ScenarioName::window_mode_stress_smoke,
+                                       ScenarioName::material_visual_smoke,
+                                       ScenarioName::farlod_horizon_smoke,
+                                       ScenarioName::water_visual_smoke,
+                                       ScenarioName::weather_visual_smoke,
+                                       ScenarioName::particle_emitter_determinism_smoke,
+                                       ScenarioName::foliage_visual_smoke,
+                                       ScenarioName::precipitation_smoke}) {
             if (scenario == unsupported) {
-                throw std::invalid_argument(std::string("capture diagnostics refuse ") +
-                                            unsupported +
+                throw std::invalid_argument("capture diagnostics refuse " +
+                                            std::string(unsupported) +
                                             "; producer or extent coverage unavailable");
             }
         }
-        const bool scenario_capture =
-            scenario == "world_visual_sweep" || scenario == "lod_seam_arrival_smoke" ||
-            scenario == "lod_ground_smoke" || scenario == "skybox_visual_smoke" ||
-            scenario == "cloud_shadow_smoke" || scenario == "timeofday_sweep_smoke" ||
-            scenario == "player_view_smoke" || scenario == "skinned_mesh_visual_smoke" ||
-            scenario == "creature_slice_smoke";
+        const bool scenario_capture = scenario == ScenarioName::world_visual_sweep ||
+                                      scenario == ScenarioName::lod_seam_arrival_smoke ||
+                                      scenario == ScenarioName::lod_ground_smoke ||
+                                      scenario == ScenarioName::skybox_visual_smoke ||
+                                      scenario == ScenarioName::cloud_shadow_smoke ||
+                                      scenario == ScenarioName::timeofday_sweep_smoke ||
+                                      scenario == ScenarioName::player_view_smoke ||
+                                      scenario == ScenarioName::skinned_mesh_visual_smoke ||
+                                      scenario == ScenarioName::creature_slice_smoke;
         const bool benchmark =
             !GetCommandLineOption(argc, argv, "--render-benchmark", "").empty() &&
             !GetCommandLineOption(argc, argv, "--render-benchmark-screenshot", "").empty();
@@ -333,18 +376,40 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
     return options;
 }
 
+std::string_view RuntimeScenarioConfig::software_renderer_refusal(RuntimeTimingModes modes) const {
+    if (allow_software_renderer)
+        return {};
+    if (modes.render_benchmark)
+        return "--render-benchmark";
+    if (modes.runtime_boot)
+        return "--runtime-boot-metrics";
+    if (modes.gpu_pass_timing)
+        return "--gpu-pass-timing";
+    if (modes.profile_fly)
+        return "--profile-fly";
+    if (modes.frame_csv)
+        return "--frame-attribution-csv";
+    if (modes.frame_attribution)
+        return "--frame-attribution";
+    // Foliage qualification includes a mandatory 64-frame GPU timing budget.
+    if (scenario.starts_with("perf_") || foliage_visual_smoke())
+        return scenario;
+    return {};
+}
+
 RuntimeScenarioConfig
 ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& root_dir) {
-    RefuseIncompatibleSweepProfile(argc, argv);
     RuntimeScenarioConfig config;
-    config.temporal_audit = ParseTemporalAuditRuntimeOptions(argc, argv);
+    config.scenario = ResolveRuntimeScenario(argc, argv);
     config.capture_feature_profile = ParseCaptureFeatureProfile(argc, argv);
+    RefuseIncompatibleSweepProfile(config.scenario, config.capture_feature_profile, argc, argv);
+    config.temporal_audit = ParseTemporalAuditRuntimeOptions(argc, argv);
     if (config.temporal_audit) {
         config.temporal_audit_plan = config.temporal_audit->plan;
     }
     ParseSurfaceRadiusOptions(
         argc, argv, config.horizon_radius, config.collision_radius, config.benchmark_stream_radius);
-    config.scenario = ResolveRuntimeScenario(argc, argv);
+    config.allow_software_renderer = HasCommandLineFlag(argc, argv, "--allow-software-renderer");
     config.systems_config_path = GetCommandLineOption(argc, argv, "--systems-config", "");
     config.preset_json_path = GetCommandLineOption(argc, argv, "--preset-json", "");
     config.auto_create_world = HasCommandLineFlag(argc, argv, "--auto-create-world");
@@ -364,12 +429,13 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     if (config.window_mode == WindowMode::Headless) {
         config.hidden_window = true;
     }
-    ParseResolution(GetCommandLineOption(argc, argv, "--resolution", ""),
-                    config.windowed_width,
-                    config.windowed_height);
+    Core::ParseResolution(GetCommandLineOption(argc, argv, "--resolution", ""),
+                          config.windowed_width,
+                          config.windowed_height);
 
     config.isolation_layers = GetCommandLineOption(argc, argv, "--isolation-layers", "");
     config.isolation_backdrop = GetCommandLineOption(argc, argv, "--isolation-backdrop", "");
+    config.terrain_culling = !HasCommandLineFlag(argc, argv, "--no-terrain-culling");
     {
         // #1b-lush: render-only foliage density multiplier (showcase/photo scenes).
         const std::string s = GetCommandLineOption(argc, argv, "--foliage-density-scale", "1.0");
@@ -397,6 +463,17 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     config.persistence_session_dir =
         GetCommandLineOption(argc, argv, "--persistence-session-dir", "");
     config.world_preset = GetCommandLineOption(argc, argv, "--world-preset", "");
+    if (HasCommandLineOption(argc, argv, "--station-manifest")) {
+        config.station_manifest = GetCommandLineOption(argc, argv, "--station-manifest", "");
+        if (!config.farlod_horizon_smoke() || config.station_manifest.empty()) {
+            throw std::invalid_argument(
+                "--station-manifest requires farlod_horizon_smoke and a path");
+        }
+    }
+    if (config.perf_lever_timing()) {
+        config.world_preset = "flat_lands";
+        config.no_ui = true;
+    }
     config.creature_archetype = GetCommandLineOption(argc, argv, "--creature-archetype", "");
 
     // resolve the skinned-mesh UV texture set data-drivenly.
@@ -453,9 +530,10 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
         config.weather_visual_smoke() || config.particle_emitter_determinism_smoke() ||
         config.timeofday_sweep_smoke() || config.lod_boundary_oscillation_smoke() ||
         config.lod_seam_arrival_smoke() || config.persistence_roundtrip_smoke() ||
-        config.player_view_smoke() || config.farlod_horizon_smoke() ||
-        config.skinned_mesh_visual_smoke() || config.creature_slice_smoke() ||
-        config.window_mode_stress_smoke() || config.world_visual_sweep() || config.temporal_audit) {
+        config.storm_reload_smoke() || config.player_view_smoke() ||
+        config.farlod_horizon_smoke() || config.skinned_mesh_visual_smoke() ||
+        config.creature_slice_smoke() || config.window_mode_stress_smoke() ||
+        config.world_visual_sweep() || config.perf_lever_timing() || config.temporal_audit) {
         config.auto_create_world = true;
         config.auto_enter_world = true;
     }
@@ -632,10 +710,10 @@ std::optional<Rendering::TemporalAuditPlan> ParseTemporalAuditPlanOptions(int ar
 std::optional<RuntimeTemporalAudit> ParseTemporalAuditRuntimeOptions(int argc, char* argv[]) {
     auto plan = ParseTemporalAuditPlanOptions(argc, argv);
     const auto scenario = GetCommandLineOption(argc, argv, "--scenario", "");
-    if (!plan && scenario != "temporal_audit") {
+    if (!plan && scenario != ScenarioName::temporal_audit) {
         return std::nullopt;
     }
-    if (!plan || scenario != "temporal_audit") {
+    if (!plan || scenario != ScenarioName::temporal_audit) {
         throw std::invalid_argument(
             "temporal execution requires --scenario=temporal_audit and a plan");
     }

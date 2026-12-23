@@ -14,8 +14,9 @@ Indexed authority durability and rehydration are implemented, with native qualif
 Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
 and regional foliage/water continuation (issue #242) are implemented for v0.3.2
 (in preparation), with native qualification pending. The per-system continuation and transaction requirements below
-remain qualification obligations after implementation. Regional continuation performance/default enablement
-is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).
+remain qualification obligations after implementation. In v0.3.3, active regions select idle eviction independent of streamed
+chunks and fixed-tick regional water by default, with profiling deferred to
+v0.8.0 under [issue #610](https://github.com/d-addison/luminumbra/issues/610).
 No current-candidate native qualification is claimed and no acceptance threshold
 is waived by source landing.
 
@@ -179,22 +180,26 @@ the span, so a camera descending a deep cave extends the spans of the tiles
 around it without any unbounded column scan, and deep interior sightlines
 beyond the requested span appear as the request grows. Pristine bricks sample the same terrain and cave density
 composition the live path uses. At spacings of 8 m or less (V1 and V2) the full
-cave router is sampled unchanged. At 16 m and beyond, the noise-carved cave
-terms alias when point-sampled, so two representations are qualified against
-each other before the ladder is fixed: a band-limited field (noise caves to
-4 km, analytic surface openings to 16 km) and a filtered field (noise caves at
-every tier at higher tile cost). The design review chooses from measured
-aliasing and cost on the cave-dense preset; the band-limited field is the
-recorded fallback. Whatever is chosen, openings, overhangs and arches remain
-silhouette features to the full radius, and the acceptance stations include
-deep interiors and distant mouths beyond the noise-cave cutoff, not only within
-it.
+cave router is sampled unchanged. Both coarse modes keep analytic openings to
+16 km and filter noise at V3, while `BoxFiltered` also filters noise at V4 and V5.
+
+The [cave-dense review](@ref far-cave-measurement) selects `BandLimited`
+for its steadier silhouette and lower geometry cost beyond the 4 km noise cutoff.
+At V5, `BandLimited` retained 97.29% of the V2 surface profile with 0.26%
+phase flips and 33,244 triangles, while `BoxFiltered` retained 11.74%
+with 30.49% flips and 126,554 triangles.
+`BandLimited` lost all 12 reference mouth centres at V5 while `BoxFiltered`
+retained 10 but opened 88.34% of the columns blocked in V2.
+Openings, overhangs and arches must still retain their silhouettes to the
+full radius, and acceptance stations must cover deep interiors and distant
+mouths beyond the noise cutoff.
 
 Qualification must pin the cave-dense revision and identity. The packaged
-`worlds/atlas/presets/cave_dense.json` now uses revision 8; the revision-6 fixture
-is frozen in `worlds/atlas/presets-rev6/cave_dense.json`. See the
-shipping preset identities under "Shipping defaults" in the [engine guide](engine-guide.md) before comparing
-captures or synchronizing the game repository's fixture and identity sidecar.
+`worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.
+The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.
+When comparing captures or syncing the game fixture and identity sidecar,
+use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876`
+including dependencies.
 
 ### Edits and the far authority overlay
 
@@ -389,9 +394,13 @@ the enabled clock's canonical hash contribution. The calendar change does not
 alter replay layouts; the current configuration and preset identity contract
 is described below.
 
-With `sim.active_regions` disabled, opening a world restarts the tick counter
-at zero and biological consumers retain their legacy periods. Explicit snapshot
-loads retain the running simulation tick. New disabled worlds carry
+With `sim.active_regions` disabled, a world that has ticked records the
+completed tick in the optional `legacyAmbientTick` key of `world_info.json`, and
+opening it resumes the tick counter there so wind, weather and Aether field state
+and their hash components match the live world. A world that never ticked omits
+the key, and an older save without the key opens at tick zero. An invalid key
+value refuses the open. Biological consumers retain their legacy periods.
+Explicit snapshot loads retain the running simulation tick. New disabled worlds carry
 a presentation-only `renderCalendar` marker with the complete version 2 object;
 it neither requires active regions nor contributes to the disabled simulation
 hash. Existing unmarked disabled worlds retain symmetric 216,000-tick rendering
@@ -443,7 +452,7 @@ in the engine guide:
 | `far/v<tier>.<tx>.<tz>.lmr` (FSV1 payload, edit-baked bricks with tombstones and generation) | `<save>/far/` | regenerate or rebuild from edited chunk records | refuse | refuse as future format |
 | `snapshot.json` commit index (members, content identities, generation, tick, anchors) | `<save>/chunks/region/` | legacy save without simulation records: load with defaults | refuse as inconsistent snapshot | refuse as future format |
 | `aether_state.efs` (existing) | `<save>/` unchanged | none | refuse | refuse as future format |
-| `plant-entities.json` (PLANNED replacement: `luminumbra.plants.v2`; the shipped payload and identity sidecar remain until activation) | `<save>/chunks/region/` unchanged | PLANNED: refuse an existing save without the v2 envelope; absent world bootstraps normally | refuse | refuse as future format |
+| `plant-entities.json` (`luminumbra.plants.v2`; empty rosters retain the shared cursor) | `<save>/chunks/region/` unchanged | refuse an existing save without the v2 envelope; absent world bootstraps normally | refuse | refuse as future format |
 | scent grid section of `field-pages.fpg` (the near scent field is historical state; it is persisted so near creatures that consume it resume continuously) | `<save>/chunks/region/` | re-seeded empty | refuse | refuse as future format |
 
 Persisted creature records inventory every evolution-relevant component and
@@ -524,30 +533,36 @@ detection, not admission: qualified sessions must run with checkpoint
 exchange enabled, and a mismatch ends the session at the first exchange after
 it arises.
 
-## Planned stable simulation identity
+## Stable simulation identity
 
-PLANNED for v0.3.3 (in preparation), issue #629: the following identity and plant-format contracts supersede the earlier plant sidecar and region-only identity/hash plan at activation; none is shipped by this declaration.
-Preparatory work leaves shipping sessions, saved bytes, hashes, fixtures, `kAuthorityRulesRevision` and effective configuration identity unchanged until activation.
+Issue #629 replaces the plant sidecar with an indexed roster in both region modes. Plants use the same simulation IDs as persisted creatures.
+The plant format, ordering and hash changes raise `kAuthorityRulesRevision` from 17 to 18.
 
 PLANNED: every authoritative ECS participant has one immutable `SimulationIdentityComponent::id` before participation, shared across all its simulation roles; ground objects retain `GroundObject::id` from the same allocator without an ECS wrapper.
 The sole cursor belongs to `ActiveRegionLedger` in both region modes: IDs are in `[1, 2^63)`, next cursor in `[1, 2^63]`, zero is invalid and `2^63` means exhausted; issued IDs are never recycled, including after extinction.
 PLANNED: missing or duplicate identities refuse participant admission without runtime-handle fallback; render-only dressing consumes no IDs, births use ascending parent identity then child ordinal, and boot or asynchronous sources publish in deterministic source order at an authoritative tick boundary.
 Species IDs, network client IDs, chunk coordinates, rendering handles and replication's `uint32_t` session aliases remain separate identifiers; simulation IDs are never narrowed into replication aliases.
 
-PLANNED: one mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor.
+One mandatory `luminumbra.plants.v2` envelope replaces the v1 plant payload, identity sidecar and legacy selection lane entirely, including an empty roster with the consumed shared cursor.
 Existing saves with v1, a sidecar, an unknown version or no v2 envelope refuse before publication with an unsupported-format diagnostic; no converter exists, while a genuinely absent world remains a clean bootstrap.
-PLANNED: the envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence; any saved ledger allocator TLV must equal the envelope cursor.
-PLANNED admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record; exact fields, unsigned representations, duplicates, finite/domain values, ownership, stamps and aggregate sizes are checked before proportional allocation or conversion.
-PLANNED: mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor.
-PLANNED: both region modes use the indexed transaction, validating all payloads and consistency before writes, publishing metadata/index last and retiring the sidecar transactionally; refusal preserves live state, prior committed bytes and dirty acknowledgements.
+The envelope declares schema/order identifiers, authority revision, next-ID cursor, counts and ascending-ID records with fixed versioned component tags and explicit absence; any saved ledger allocator TLV must equal the envelope cursor.
+Admission retains the 256 MiB file, 1 MiB component and 128 MiB aggregate component limits and JSON depth admission, with at most `2^20` plant records and 17 component kinds per record; exact fields, unsigned representations, duplicates, finite/domain values, ownership, stamps and aggregate sizes are checked before proportional allocation or conversion.
+In v2, mixed owned/unowned plants are valid, full opening validates detached saved state without comparing runtime handles to unrelated residents, and in-session adoption replaces even an empty roster while preserving unrelated residents, checking collisions and retaining the greater live/saved cursor.
+Both region modes publish the index after validating the staged plant, ground, creature and ledger members. A refusal preserves live state, prior committed bytes and dirty acknowledgements.
 
-PLANNED creature scope is session-only until issue #137: creatures keep their ID through movement, reproduction, mortality and carcass decay, but this work adds no creature save records or distant creature simulation.
+Creature identity was session-only until issue #137 and regional saves now preserve the IDs of admitted creatures, including carcasses.
 Saving preserves the cursor consumed by creatures and other sources even with no surviving plants; wildlife recreated after reopening is a new incarnation with new IDs, without inferred old identities.
-Issue #137 must persist existing creature IDs, complete evolution-relevant state, references and promotion/coarse state, restoring IDs before components and resolving references after record admission; plant continuation comparisons hold external wildlife inputs equivalent until then.
+The loader restores existing creature IDs before gameplay components and resolves references after record admission; references to plants use the same shared ID with or without a regional owner.
 
-### Planned independent plant field inventory
+Revision 17 implements [creature continuation](creature-entities.md) for
+admitted kinematic creatures in regional worlds. Session-only identity
+still applies to runtime spawns outside that roster. The `PopulatedWorldReplay`
+gate compares full projections, persistent references and travel and promotion
+events across an uninterrupted run and a midpoint reload at 30 Hz for 30 minutes.
 
-PLANNED: this inventory is the independent completeness oracle for the later v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence; the envelope's cursor/count and every ascending stable ID also enter the projection, including after extinction.
+### Independent plant field inventory
+
+This table is the independent completeness oracle for the v2 codec and `plant:v2` projection, with a separate mutation regression for every field and component presence. The projection includes ascending IDs and record count, and retains the cursor even after extinction.
 Plant participation is implicit in a plant record (`PlantTag`), identity is a record field, and the following 17 component kinds define the admitted plant state; optional absence stays absent, including exact grazing biomass and `uint32_t last_grazed_tick`, with issue #760 offspring defaults preserved.
 
 | Component | Fields required by codec and projection |
@@ -586,7 +601,7 @@ PLANNED `ecology:v3` covers ascending stable IDs, presence/version tags and the 
 PLANNED canonical encodings use explicit widths, little-endian integers, finite binary32 float bits, counted UTF-8 strings and ordered collections, with signed-zero treatment specified consistently with simulation equality; no locale text or `std::hash` enters identity.
 Ground-object durable IDs/fields retain their regional projection with cross-kind uniqueness checked on admission; `plant:v2` carries the shared cursor in the existing plants hash slot rather than the earlier allocator-in-ecology plan.
 PLANNED: identity lookup and reservation are O(1), ordering uses fixed-pass 64-bit radix work where needed, and checkpoint projections read participants once with reused scratch, without identity repair or chunk/page scans.
-PLANNED activation selects stable seeds, ordering, complete projections and v2 session paths together under the then-current authority revision plus one; existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay.
+Plant activation uses the then-current authority revision plus one (19) for stable seeds, ordering, projection and persistence. Existing Hello/checkpoint/LREC layouts remain unchanged and old configuration identities refuse before advancement across TCP on Windows/POSIX, loopback, Steam, GNS and replay.
 Fresh-boot replay uses deterministic spawn requests; replay from a resumed snapshot remains unsupported without a boot contract supplying that snapshot's IDs and cursor.
 
 ## Performance measurement contract

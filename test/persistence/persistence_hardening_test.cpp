@@ -1927,6 +1927,7 @@ TEST(PersistenceHardening, FullSaveThenDirtySaveOfSameWorldAgree) {
 TEST(PersistenceHardening, BadMagicRejectedWithError) {
     TempSaveDir save_dir("bad_magic");
     WorldSaveService service;
+    ASSERT_TRUE(service.save_world(WorldStreamingState{}, save_dir.path));
     std::string bytes = "XXXX"; // wrong magic
     bytes.append(8, '\0');
     WriteFileBytes(WorldSaveService::region_file_path(save_dir.path, 0, 0), bytes);
@@ -1934,12 +1935,15 @@ TEST(PersistenceHardening, BadMagicRejectedWithError) {
     WorldStreamingState state;
     std::vector<std::string> errors;
     EXPECT_FALSE(service.load_world(state, save_dir.path, errors));
-    EXPECT_FALSE(errors.empty()) << "wrong magic must surface a load error";
+    ASSERT_FALSE(errors.empty());
+    EXPECT_TRUE(errors.front().starts_with("region file is missing the LMR1 magic"))
+        << errors.front();
 }
 
 TEST(PersistenceHardening, UnsupportedVersionRejectedWithError) {
     TempSaveDir save_dir("bad_version");
     WorldSaveService service;
+    ASSERT_TRUE(service.save_world(WorldStreamingState{}, save_dir.path));
     // Build a syntactically plausible header with magic LMR1 but version 0xFFFF
     // and zero records.
     std::string bytes = "LMR1";
@@ -1952,12 +1956,15 @@ TEST(PersistenceHardening, UnsupportedVersionRejectedWithError) {
     WorldStreamingState state;
     std::vector<std::string> errors;
     EXPECT_FALSE(service.load_world(state, save_dir.path, errors));
-    EXPECT_FALSE(errors.empty()) << "unknown container version must be rejected";
+    ASSERT_FALSE(errors.empty());
+    EXPECT_TRUE(errors.front().starts_with("unsupported future LMR1 container version"))
+        << errors.front();
 }
 
 TEST(PersistenceHardening, TruncatedRecordManifestRejected) {
     TempSaveDir save_dir("trunc_manifest");
     WorldSaveService service;
+    ASSERT_TRUE(service.save_world(WorldStreamingState{}, save_dir.path));
     // Claims 5 records but provides no record manifest bytes.
     std::string bytes = "LMR1";
     bytes.push_back('\x02');
@@ -1969,7 +1976,9 @@ TEST(PersistenceHardening, TruncatedRecordManifestRejected) {
     WorldStreamingState state;
     std::vector<std::string> errors;
     EXPECT_FALSE(service.load_world(state, save_dir.path, errors));
-    EXPECT_FALSE(errors.empty()) << "truncated record manifest must be rejected";
+    ASSERT_FALSE(errors.empty());
+    EXPECT_TRUE(errors.front().starts_with("region file record manifest is truncated"))
+        << errors.front();
 }
 
 TEST(PersistenceHardening, TruncatedPayloadRejected) {
@@ -1999,23 +2008,27 @@ TEST(PersistenceHardening, TruncatedPayloadRejected) {
 TEST(PersistenceHardening, EmptyRegionFileRejected) {
     TempSaveDir save_dir("empty_region");
     WorldSaveService service;
+    ASSERT_TRUE(service.save_world(WorldStreamingState{}, save_dir.path));
     WriteFileBytes(WorldSaveService::region_file_path(save_dir.path, 0, 0), std::string());
 
     WorldStreamingState state;
     std::vector<std::string> errors;
     EXPECT_FALSE(service.load_world(state, save_dir.path, errors));
-    EXPECT_FALSE(errors.empty()) << "a zero-byte region file must be rejected";
+    ASSERT_FALSE(errors.empty());
+    EXPECT_TRUE(errors.front().starts_with("truncated region file header")) << errors.front();
 }
 
 TEST(PersistenceHardening, HeaderShorterThanEightBytesRejected) {
     TempSaveDir save_dir("short_header");
     WorldSaveService service;
+    ASSERT_TRUE(service.save_world(WorldStreamingState{}, save_dir.path));
     WriteFileBytes(WorldSaveService::region_file_path(save_dir.path, 0, 0), std::string("LMR"));
 
     WorldStreamingState state;
     std::vector<std::string> errors;
     EXPECT_FALSE(service.load_world(state, save_dir.path, errors));
-    EXPECT_FALSE(errors.empty()) << "a sub-header region file must be rejected, not crash";
+    ASSERT_FALSE(errors.empty());
+    EXPECT_TRUE(errors.front().starts_with("truncated region file header")) << errors.front();
 }
 
 // ---------------------------------------------------------------------------

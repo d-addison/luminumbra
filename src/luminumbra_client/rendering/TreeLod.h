@@ -14,6 +14,8 @@
 // selection logic can be unit-tested in isolation (see
 // test/rendering/tree_lod_test.cpp).
 
+#include "luminumbra_common/authoring/StaticPropLod.h"
+
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -21,8 +23,10 @@
 
 namespace Luminumbra::Rendering {
 
-// Number of LOD buckets we support (LOD0 = full asset, LOD1..LOD2 = coarser).
+// Trees retain three mesh bands and the atlas. Only static props have a fifth band.
 inline constexpr int kTreeLodCount = 4;
+using Authoring::kStaticPropLodCount;
+inline constexpr float kStaticPropLod4Distance = 960.0f;
 
 // Data-driven LOD distance thresholds (world units, render-only -- NEVER hashed).
 // An instance whose camera distance is < lod1Distance draws LOD0 (the full,
@@ -52,7 +56,7 @@ struct TreeLodConfig {
 };
 
 // Preserve all source leaf surfaces in each mesh LOD, reducing only the wooden
-// geometry. The 384-pixel atlas tiles replace the complete tree beyond 65 m.
+// geometry. The tier-selected atlas tiles replace the complete tree beyond 65 m.
 // These distances and actual pack triangle counts share the 16k-tree budget gate.
 inline TreeLodConfig AuthoredTreeLodConfig(bool impostors) {
     TreeLodConfig config;
@@ -83,13 +87,15 @@ inline int SelectTreeLod(float cameraDistance, const TreeLodConfig& cfg) {
     return 0;
 }
 
+inline int SelectStaticPropLod(float distance) {
+    return distance >= kStaticPropLod4Distance ? 4 : SelectTreeLod(distance, TreeLodConfig{});
+}
+
 // Derives the LOD-variant mesh path from a base ".lmesh" asset path.
 //   lod == 0 -> the base path unchanged (full mesh).
 //   lod >= 1 -> "<stem>.lodN.lmesh" (e.g. "tree_leaves.lmesh" -> "tree_leaves.lod1.lmesh").
-// The asset processor emits these coarser variants via its existing --max-tris
-// decimation path (see tools/asset_processor.cpp). If the derived file is absent
-// the draw path falls back to the base path, so a world with no LOD variants
-// renders exactly as before.
+// Both ordinary and kit exports use this convention. A missing far variant
+// falls back through finer levels, ending at the base mesh.
 inline std::string LodMeshPath(std::string_view basePath, int lod) {
     if (lod <= 0) {
         return std::string(basePath);
@@ -106,6 +112,11 @@ inline std::string LodMeshPath(std::string_view basePath, int lod) {
         out += suffix;
     }
     return out;
+}
+
+// Keep the file-based atlas source independent of the last runtime mesh band.
+inline std::string ImpostorBakeMeshPath(std::string_view basePath) {
+    return LodMeshPath(basePath, 3);
 }
 
 } // namespace Luminumbra::Rendering

@@ -4,11 +4,16 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+
 PERSISTENCE = ROOT / "src/luminumbra_common/persistence"
 
 
@@ -392,7 +397,8 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
             else:
                 command = [compiler, "-std=c++20", "-fsyntax-only", "-Wall", "-Wextra", "-Wshadow",
                            "-Wmissing-field-initializers", "-Werror", "-I", str(PERSISTENCE), str(unit)]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=HANG_GUARD_SECONDS, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):
@@ -581,7 +587,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         collision = opening.index("active->boundary == Boundary::PublicationLinkedOccupant",
                                   binding)
         self.assertLess(collision, opening.index("BeforePublish(path, active->target)", binding))
-        self.assertLess(collision, opening.index("return ::CreateFileW("))
+        self.assertLess(collision, opening.index("::CreateFileW(path, access, share,"))
         hook = body(native, "bool BeforePublish(")
         self.assertIn("std::filesystem::create_hard_link(source, destination)", hook)
         self.assertIn("EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(source, destination))", hook)
@@ -723,7 +729,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
         metadata = body(writer, "bool WorldSaveService::save_metadata(")
         self.assertIn("const SaveGuard guard;", metadata)
-        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata);", metadata)
+        self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(clock, metadata);", metadata)
         self.assertIn('metadata["renderCalendar"] = world::WorldClock(0, *calendar).calendar_metadata();',
                       metadata)
         self.assertRegex(metadata, r"WriteDurableRegionTemp\(destination, output_bytes, temp, errors, artifacts\)")
@@ -753,7 +759,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
             match = re.search(r"if \(!ReadWorldStateFrom\([^;]*,\s*state\)\) \{", loading)
             self.assertIsNotNone(match)
             refusal = loading[match.end():].split("return false;", 1)[0]
-            refusal = body(refusal, "if (!state.input_refused)")
+            refusal = body(refusal, "if (!state.input_refused")
             self.assertIn("++m_worldRevision;", refusal)
             self.assertLess(refusal.index("++m_worldRevision;"),
                             refusal.index("m_worldSystem->clear_world("))
@@ -838,9 +844,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         restoration = stages.split("case WorldEntryStage::RestoreState:", 1)[1].split(
             "case WorldEntryStage::PrepareWaterfalls:", 1)[0]
         self.assertIn("if (!request.create)", restoration)
-        self.assertIn("scenario_config.persistence_roundtrip_smoke() &&", restoration)
-        self.assertIn('scenario_config.persistence_phase == "load" &&', restoration)
-        self.assertIn("!scenario_config.persistence_session_dir.empty()", restoration)
+        self.assertIn("scenario_config.restores_session_directory()", restoration)
         self.assertIn("? scenario_config.persistence_session_dir", restoration)
         self.assertIn(": gameSession->GetWorldSaveDir()", restoration)
         self.assertIn("options = gameSession->CaptureWorldPreparationOptions()", restoration)
@@ -894,10 +898,22 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         boot = source.split("const bool wrote_metrics = runtime_boot_recorder.write_artifacts();", 1)[1]
         self.assertLess(boot.index("prepare_world_entry();"), boot.index("clear_world(nullptr)"))
         viewer = (ROOT / "src/luminumbra_client/debug/WorldGenViewer.cpp").read_text(encoding="utf-8")
-        application = viewer.split('if (ImGui::Button("Apply & Regenerate"))', 1)[1]
-        self.assertLess(application.index("pipeline.prepare_world_swap();"),
-                        application.index("main_world_system->set_params(m_params)"))
-        self.assertIn("worldGenViewer->DrawContents(liveWorld, renderPipeline);", source)
+        application = body(viewer, 'if (ImGui::Button("Apply & Regenerate"))')
+        live = body(application, "if (main_world_system)")
+        for change in ("set_params(m_params)", "set_seed(m_seed)", "regenerate_all_chunks(nullptr)"):
+            self.assertLess(live.index("pipeline.prepare_world_swap();"),
+                            live.index(f"main_world_system->{change}"))
+        widget = body(source, 'widgetServices["world.generation"] =')
+        self.assertIn(
+            "auto* liveWorld = worldAvailable().available && !scenario_config.active() && "
+            "DeveloperUiAllowed(g_app) ? gameSession->GetWorldSystem() : nullptr;",
+            " ".join(widget.split()),
+        )
+        self.assertIn(
+            'worldGenViewer->DrawContents(liveWorld,renderPipeline,'
+            'developerConsole.Widgets().ParameterFilter("world.generation"));',
+            re.sub(r"\s+", "", widget),
+        )
         scenario = (ROOT / "src/luminumbra_client/core/ScenarioRunnerDrive.cpp").read_text(encoding="utf-8")
         saving = body(scenario, "bool ScenarioRunnerImpl::drivePersistenceRoundtrip()")
         self.assertLess(saving.index("renderPipeline.prepare_world_swap();"),

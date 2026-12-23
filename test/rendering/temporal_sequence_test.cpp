@@ -12,10 +12,16 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+namespace Luminumbra::Rendering::Detail {
+using TemporalPublicationProbe = void (*)(bool recording_failure);
+TemporalPublicationProbe& PublicationProbe();
+} // namespace Luminumbra::Rendering::Detail
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -136,6 +142,46 @@ void ReachFilePublication(TemporalAuditSequence& sequence,
         }
     }
     FAIL() << "file-backed sequence did not reach publication";
+}
+
+TEST(TemporalAuditSequence, PublicationAllocationFailureHasNonallocatingStickyRefusal) {
+    const auto plan = Plan();
+    CompletionDirectory directory;
+    const auto target = directory.path / "sequence.json";
+    TemporalAuditSequence ready(plan, FileBudget(plan));
+    ReachFilePublication(ready, plan, directory.path);
+    for (const bool fail_detail : {false, true}) {
+        auto sequence = ready;
+        struct RestoreProbe {
+            Detail::TemporalPublicationProbe previous = Detail::PublicationProbe();
+            ~RestoreProbe() {
+                Detail::PublicationProbe() = previous;
+            }
+        };
+        bool published = true;
+        {
+            const RestoreProbe restore;
+            Detail::PublicationProbe() = fail_detail ? +[](bool) { throw std::bad_alloc(); }
+                                                    : +[](bool recording_failure) {
+                                                          if (!recording_failure) {
+                                                              throw std::bad_alloc();
+                                                          }
+                                                      };
+            EXPECT_NO_THROW(published = sequence.publishCompletionManifest(target));
+        }
+        EXPECT_FALSE(published);
+        if (fail_detail) {
+            EXPECT_EQ(sequence.refusal(), "publish failed");
+            sequence.refuse();
+            EXPECT_EQ(sequence.refusal(), "publish failed");
+        } else {
+            EXPECT_TRUE(sequence.refusal().starts_with("sequence manifest publication failed: "));
+        }
+        EXPECT_FALSE(sequence.complete());
+        EXPECT_TRUE(sequence.completionManifest().empty());
+        EXPECT_FALSE(std::filesystem::exists(target));
+        EXPECT_FALSE(std::filesystem::exists(directory.path / "sequence.json.tmp"));
+    }
 }
 
 TEST(TemporalAuditSequence, ExactEndpointsBurstsAndHoldsWithoutExtraFrameDeltaTicks) {
@@ -772,5 +818,95 @@ TEST(TemporalAuditSequence, PublicationRequiresFileAcknowledgementsAndManifestRe
     EXPECT_FALSE(tight.publishCompletionManifest(directory.path / "tight.json"));
     EXPECT_FALSE(std::filesystem::exists(directory.path / "tight.json"));
     EXPECT_FALSE(std::filesystem::exists(directory.path / "tight.json.tmp"));
+}
+
+// Replace the capture directory at the same pathname: rename the original away, then
+// create a fresh directory under the old spelling. Windows refuses to rename a
+// directory that a sequence still holds open, which blocks the same race.
+bool SwapDirectoryAway(const std::filesystem::path& directory,
+                       const std::filesystem::path& moved_to) {
+    std::error_code error;
+    std::filesystem::rename(directory, moved_to, error);
+    if (error) {
+        return false;
+    }
+    return std::filesystem::create_directory(directory);
+}
+
+TEST(TemporalAuditSequence, ReplacedCaptureDirectoryIsRefusedBetweenAcknowledgements) {
+    const CompletionDirectory container;
+    const auto captures = container.path / "captures";
+    const auto moved = container.path / "moved";
+    ASSERT_TRUE(std::filesystem::create_directory(captures));
+    const auto plan = Plan(TemporalAuditSpan::DayNight, 1);
+    TemporalAuditSequence sequence(plan, FileBudget(plan));
+    auto tick = plan.request.start_tick;
+    Reach(sequence, Action::Capture, tick);
+    ASSERT_TRUE(WriteBytes(captures / "frame-0.ppm", "abc"));
+    const std::array<std::string, 1> first{"frame-0.ppm"};
+    ASSERT_TRUE(sequence.acknowledgeCaptureFiles(tick, captures, first));
+    Reach(sequence, Action::Capture, tick);
+    ASSERT_TRUE(WriteBytes(captures / "frame-1.ppm", "abc"));
+    auto relocated = sequence;
+    if (!SwapDirectoryAway(captures, moved)) {
+        // Windows refuses renaming an open capture directory, blocking the swap race at the OS
+        // boundary.
+        EXPECT_FALSE(std::filesystem::exists(moved));
+        EXPECT_TRUE(std::filesystem::is_directory(captures));
+        const std::array<std::string, 1> second{"frame-1.ppm"};
+        EXPECT_TRUE(sequence.acknowledgeCaptureFiles(tick, captures, second));
+        EXPECT_EQ(sequence.captured_frames(), 2U);
+        return;
+    }
+    ASSERT_TRUE(WriteBytes(captures / "frame-1.ppm", "foreign"));
+    const std::array<std::string, 1> second{"frame-1.ppm"};
+    EXPECT_FALSE(sequence.acknowledgeCaptureFiles(tick, captures, second));
+    EXPECT_EQ(sequence.refusal(), "sequence capture directory changed");
+    EXPECT_EQ(sequence.captured_frames(), 1U);
+    EXPECT_TRUE(sequence.completionManifest().empty());
+    // The same directory object is accepted under its new spelling.
+    EXPECT_TRUE(relocated.acknowledgeCaptureFiles(tick, moved, second));
+    EXPECT_EQ(relocated.captured_frames(), 2U);
+}
+
+TEST(TemporalAuditSequence, ReplacedCaptureDirectoryNeverReceivesOrDescribesForeignManifest) {
+    const CompletionDirectory container;
+    const auto captures = container.path / "captures";
+    const auto moved = container.path / "moved";
+    ASSERT_TRUE(std::filesystem::create_directory(captures));
+    const auto plan = Plan(TemporalAuditSpan::DayNight, 1);
+    TemporalAuditSequence sequence(plan, FileBudget(plan));
+    ReachFilePublication(sequence, plan, captures);
+    ASSERT_EQ(sequence.next(plan.end_tick).action, Action::Publish);
+    const auto text = sequence.completionManifest();
+    ASSERT_FALSE(text.empty());
+    auto relocated = sequence;
+    if (!SwapDirectoryAway(captures, moved)) {
+        // Windows refuses renaming an open capture directory, blocking the swap race at the OS
+        // boundary.
+        EXPECT_FALSE(std::filesystem::exists(moved));
+        EXPECT_TRUE(std::filesystem::is_directory(captures));
+        ASSERT_TRUE(sequence.publishCompletionManifest(captures / "sequence.json"));
+        std::ifstream input(captures / "sequence.json", std::ios::binary);
+        const std::string written{std::istreambuf_iterator<char>(input), {}};
+        EXPECT_EQ(written, text);
+        return;
+    }
+    // Same payload names under the old spelling, but not the hashed directory.
+    for (const auto& entry : std::filesystem::directory_iterator(moved)) {
+        ASSERT_TRUE(WriteBytes(captures / entry.path().filename(), "foreign"));
+    }
+    EXPECT_FALSE(sequence.publishCompletionManifest(captures / "sequence.json"));
+    EXPECT_FALSE(sequence.complete());
+    EXPECT_EQ(sequence.refusal(), "sequence manifest is outside the capture directory");
+    EXPECT_FALSE(std::filesystem::exists(captures / "sequence.json"));
+    EXPECT_FALSE(std::filesystem::exists(captures / "sequence.json.tmp"));
+    EXPECT_FALSE(std::filesystem::exists(moved / "sequence.json"));
+    // The original directory still publishes under its new spelling.
+    ASSERT_TRUE(relocated.publishCompletionManifest(moved / "sequence.json"));
+    std::ifstream input(moved / "sequence.json", std::ios::binary);
+    const std::string written{std::istreambuf_iterator<char>(input), {}};
+    EXPECT_EQ(written, text);
+    EXPECT_FALSE(std::filesystem::exists(captures / "sequence.json"));
 }
 } // namespace

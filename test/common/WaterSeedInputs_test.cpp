@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -326,7 +327,7 @@ TEST(WaterSeedInputs, HighInitializationPreservesInlineRoundingAndCellLayout) {
 // relief on, every cell must still carry GetTerrainHeightAt's exact bits, including
 // the chunks on both sides of the x = 0 hydro-region seam.
 TEST(WaterSeedInputs, BatchedFallbackTerrainMatchesScalarBitsWithHydro) {
-    for (const int resolution : {2, 4, 8}) {
+    for (const int resolution : {2, 4, 8, 16}) {
         SeedFixture fixture(6);
         auto params = SeedParams();
         params.hydro_enabled = true;
@@ -338,6 +339,10 @@ TEST(WaterSeedInputs, BatchedFallbackTerrainMatchesScalarBitsWithHydro) {
         for (const auto& [id, chunk] : fixture.chunks())
             chunk->is_water_sleeping.store(true);
         fixture.tick();
+        if (resolution == HighWaterSeedInputs::kResolution) {
+            EXPECT_EQ(fixture.water().dbg_seed_attribution().fallback_columns, 6u);
+            EXPECT_EQ(fixture.water().dbg_seed_attribution().precomputed_columns, 0u);
+        }
         const auto cells =
             static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
         for (const auto& [id, chunk] : fixture.chunks()) {
@@ -2253,17 +2258,22 @@ TEST(WaterSeedInputs, MixedReadinessPreservesHashedStateAndInitializationOrder) 
     SeedFixture fallback(13);
     SeedFixture mixed(13);
     std::vector<ChunkID> original_order;
-    std::size_t index = 0;
+    original_order.reserve(prepared.chunks().size());
     for (const auto& [id, chunk] : prepared.chunks()) {
+        (void)chunk;
         original_order.push_back(id);
+    }
+    std::sort(original_order.begin(), original_order.end());
+    for (std::size_t index = 0; index < original_order.size(); ++index) {
+        const ChunkID id = original_order[index];
+        auto& chunk = *prepared.chunks().at(id);
         auto& other = *mixed.chunks().at(id);
         // Exercise the edited-terrain path in the same hash comparison.
-        chunk->mark_voxel_data_dirty();
+        chunk.mark_voxel_data_dirty();
         fallback.chunks().at(id)->mark_voxel_data_dirty();
         other.mark_voxel_data_dirty();
-        prepared.prepare(*chunk);
+        prepared.prepare(chunk);
         mixed.prepare(other, index % 2 == 0);
-        ++index;
     }
     for (std::size_t tick = 0; tick < 4; ++tick) {
         prepared.tick();
@@ -3154,9 +3164,12 @@ TEST(WaterSeedInputs, AdmittedEditedHeightmapsIgnoreRendererLodAndInsertionOrder
                             const float height = -8.0f +
                                                  (static_cast<float>(x) + 0.5f) * step * 0.25f +
                                                  (static_cast<float>(z) + 0.5f) * step * 0.5f;
+                            const auto cell = static_cast<std::size_t>(z * resolution + x);
                             EXPECT_EQ(
-                                chunk.water_bed_mm[static_cast<std::size_t>(z * resolution + x)],
-                                static_cast<std::int32_t>(std::lround(height * 1000.0f)));
+                                std::bit_cast<std::uint32_t>(chunk.water_sim_terrain_height[cell]),
+                                std::bit_cast<std::uint32_t>(height));
+                            EXPECT_EQ(chunk.water_bed_mm[cell],
+                                      static_cast<std::int32_t>(std::lround(height * 1000.0f)));
                         }
                     }
                 }
@@ -4870,6 +4883,9 @@ void TickUntilCrestHasLiveWater(world::GameSession& session,
 
 TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
     const TestSupport::HeadlessRoot root;
+    // The surveyed crest at these coordinates belongs to the revision 2 river field.
+    const auto preset = TestSupport::ReadClockTestFile(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/worldgen/default-rev8.json");
     const Vec3 crest(60.0f, 18.08f, -452.0f);
     // Repeat (2,0) in a fresh session to compare exact surfaces and grid membership.
     const std::array<std::array<int, 2>, 8> offsets{
@@ -4884,7 +4900,8 @@ TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
         world::GameSession session;
         session.SetJobSystem(&jobs);
         session.SetRootPath(root.root_string());
-        ASSERT_TRUE(session.CreateWorld("Water crest " + std::to_string(run), "424242", "default"));
+        ASSERT_TRUE(session.CreateWorld(
+            "Water crest " + std::to_string(run), "424242", "default", &preset));
         auto* ws = session.GetWorldSystem();
         ASSERT_NE(ws, nullptr);
         ws->debug_set_streaming_radius_cap(8);
@@ -4924,6 +4941,9 @@ TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
 
 TEST(WaterSeedInputs, WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid) {
     const TestSupport::HeadlessRoot root;
+    // The surveyed crest at these coordinates belongs to the revision 2 river field.
+    const auto preset = TestSupport::ReadClockTestFile(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/worldgen/default-rev8.json");
     const Vec3 crest(60.0f, 18.08f, -452.0f);
     // Every anchor remains in crest owner (0,-1), including the negative X offset.
     // Repeat four chunks in fresh sessions to pin columns and live surface bits.
@@ -4939,8 +4959,8 @@ TEST(WaterSeedInputs, WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid) {
         world::GameSession session;
         session.SetJobSystem(&jobs);
         session.SetRootPath(root.root_string());
-        ASSERT_TRUE(
-            session.CreateWorld("Distant water crest " + std::to_string(run), "424242", "default"));
+        ASSERT_TRUE(session.CreateWorld(
+            "Distant water crest " + std::to_string(run), "424242", "default", &preset));
         auto* ws = session.GetWorldSystem();
         ASSERT_NE(ws, nullptr);
         ws->debug_set_streaming_radius_cap(8);
@@ -5511,7 +5531,6 @@ TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWate
     JobSystem jobs;
     jobs.startup(1);
     WorldStreamingState original;
-    const Persistence::WorldSaveService service;
     std::vector<std::string> errors;
     for (const bool prepared : {false, true}) {
         SCOPED_TRACE(prepared);
@@ -5525,13 +5544,18 @@ TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWate
             const auto chunk = original.get_or_create_chunk({0, y, 0});
             session.GetWaterSystem()->InitializeGeneratedWater(*chunk,
                                                                std::vector<float>(64, 100.0f));
+            // Indexed layers outside the spawn footprint are restored on demand.
+            // A non-surface layer needs terrain as well as owned water.
+            chunk->heightmap_data.assign((CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 100.0f);
+            chunk->set_water_authority();
             chunk->water_depth_mm[0] = y;
             // Legacy per-chunk admission accepts absent render mirrors. They
             // must not trigger the stricter regional migration admission.
             if (y == 1)
                 chunk->water_flow_data.clear();
         }
-        ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+        ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors))
+            << (errors.empty() ? "" : errors.front());
         // Session entry repairs absent derived mirrors at the saved resolution.
         // Integer water and the independent layer identities must stay unchanged.
         const auto repaired = original.find_chunk({0, 1, 0});
@@ -5546,6 +5570,8 @@ TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWate
             ASSERT_TRUE(session.LoadWorldStateFrom(storage.Path())) << session.GetWorldOpenError();
         }
         for (const int y : {1, 3}) {
+            ASSERT_TRUE(session.GetWorldSystem()->restore_authoritative_chunk({0, y, 0}));
+            ASSERT_FALSE(session.GetWorldSystem()->durable_read_failed());
             const auto chunk = session.GetWorldSystem()->find_authoritative_chunk({0, y, 0});
             ASSERT_NE(chunk, nullptr);
             EXPECT_TRUE(chunk->same_water_state(*original.find_chunk({0, y, 0})));
@@ -5570,9 +5596,9 @@ TEST(WaterSeedInputs, PreparedWaterProfileMismatchRefusesBeforeLiveWorldChanges)
         WorldStreamingState original;
         const auto source = original.get_or_create_chunk({0, 1, 0});
         session.GetWaterSystem()->InitializeGeneratedWater(*source, std::vector<float>(64, 100.0f));
-        const Persistence::WorldSaveService service;
         std::vector<std::string> errors;
-        ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+        ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors))
+            << (errors.empty() ? "" : errors.front());
         auto options = session.CaptureWorldPreparationOptions();
         options.regional_water = !regional_water;
         const auto candidate = world::GameSession::PrepareWorldState(options, storage.Path());
@@ -5616,15 +5642,18 @@ TEST(WaterSeedInputs, RefusedLegacyWaterMigrationPreservesLiveWorldAndLegacyOpen
         legacy.GetWaterSystem()->InitializeGeneratedWater(*chunk, std::vector<float>(64, 100.0f));
         chunk->water_depth_mm[0] = y;
         if (y == 3) {
-            // Conflicting layers now migrate; a malformed layer still refuses.
-            chunk->water_edge_flux.pop_back();
+            // Per-chunk admission permits an absent flow mirror. Regional
+            // migration must refuse the incomplete layer before adoption.
+            chunk->water_flow_data.clear();
+            ASSERT_FALSE(Persistence::HasValidWaterColumnState(*chunk));
         }
     }
-    const Persistence::WorldSaveService service;
     std::vector<std::string> errors;
-    ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+    ASSERT_TRUE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors))
+        << (errors.empty() ? "" : errors.front());
     EXPECT_FALSE(regional.LoadWorldStateFrom(storage.Path()));
-    EXPECT_TRUE(regional.GetWorldOpenError().starts_with("Saved-input admission refused:"));
+    EXPECT_EQ(regional.GetWorldOpenError(),
+              "Saved-input admission refused: incomplete legacy water record.");
     EXPECT_EQ(regional.ComputeChunkStateHash(), live_hash);
     EXPECT_EQ(regional.GetWorldSystem()->find_authoritative_chunk({0, 0, 0}), live);
     EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*live), live_bytes);
@@ -5634,6 +5663,16 @@ TEST(WaterSeedInputs, RefusedLegacyWaterMigrationPreservesLiveWorldAndLegacyOpen
         ASSERT_NE(restored, nullptr);
         EXPECT_EQ(restored->water_depth_mm[0], y);
     }
+    // A truncated flux pair cannot even be published in an indexed world.
+    // A failed replacement must leave the previously admitted layers readable.
+    const auto malformed = original.find_chunk({0, 3, 0});
+    ASSERT_NE(malformed, nullptr);
+    ASSERT_FALSE(malformed->water_edge_flux.empty());
+    malformed->water_edge_flux.pop_back();
+    ASSERT_FALSE(Persistence::HasValidWaterPersistenceState(*malformed));
+    EXPECT_FALSE(Luminumbra::Test::SaveIndexedWorld(original, storage.Path(), &errors));
+    EXPECT_FALSE(errors.empty());
+    EXPECT_TRUE(legacy.LoadWorldStateFrom(storage.Path())) << legacy.GetWorldOpenError();
 }
 
 TEST(WaterSeedInputs, WaterOnlyLegacyRetirementsStayDirtyUntilCanonicalCommit) {

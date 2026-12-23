@@ -24,7 +24,9 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-sys.path.append(str(Path(__file__).resolve().parent))
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +118,33 @@ sys.exit(0)
 """
 
 
+def read_published_pid(path):
+    """Return the grandchild pid once the writer has published it, else None.
+
+    The fixture publishes the file with an atomic rename. On Windows a reader that
+    opens the name while the rename or a scanner still holds it gets a transient
+    PermissionError (access denied or sharing violation), and an empty or
+    half-visible file is not a pid yet. All of these mean "not published yet".
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, PermissionError):
+        return None
+    return int(text) if text.strip().isdigit() else None
+
+
+def wait_for_published_pid(case, path, guard=HANG_GUARD_SECONDS, *, sleep=time.sleep,
+                           clock=time.monotonic):
+    """Poll for the grandchild pid within the existing hang guard."""
+    deadline = clock() + guard
+    while True:
+        pid = read_published_pid(path)
+        if pid is not None:
+            return pid
+        case.assertLess(clock(), deadline, "grandchild did not start")
+        sleep(0.01)  # short-wait: pacing interval of a polling loop, not a limit
+
+
 def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, driver_exits=False,
                         interrupt=False, ready_event=None):
     """Exercise a real driver and grandchild, and reap the fixture on failure."""
@@ -161,11 +190,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
             def wait_until_ready(input=None, timeout=None):
                 nonlocal grandchild, handle
                 if timeout is not None:
-                    deadline = time.monotonic() + HANG_GUARD_SECONDS
-                    while not ready.exists() or not ready.read_text(encoding="utf-8"):
-                        case.assertLess(time.monotonic(), deadline, "grandchild did not start")
-                        time.sleep(0.01)
-                    grandchild = int(ready.read_text(encoding="utf-8"))
+                    grandchild = wait_for_published_pid(case, ready)
                     if os.name == "nt":
                         handle = kernel.OpenProcess(0x100001, False, grandchild)
                         case.assertTrue(handle)
@@ -786,6 +811,26 @@ class WindowsJobTests(unittest.TestCase):
 
 
 class ProcessTreeTests(unittest.TestCase):
+    def test_pid_file_polling_tolerates_transient_access_denied(self):
+        # Windows reports a rename or scanner holding the new name as PermissionError.
+        ready = Path("grandchild.pid")
+        records = [FileNotFoundError(), PermissionError(13, "Permission denied"), "",
+                   PermissionError(13, "Permission denied"), "4242"]
+        ticks = iter(range(100))
+        with patch.object(Path, "read_text", side_effect=records) as read:
+            pid = wait_for_published_pid(self, ready, 50, sleep=lambda _: None,
+                                         clock=lambda: next(ticks))
+        self.assertEqual(pid, 4242)
+        self.assertEqual(read.call_count, len(records))
+
+    def test_pid_file_polling_still_fails_when_never_published(self):
+        ready = Path("grandchild.pid")
+        ticks = iter(range(100))
+        with patch.object(Path, "read_text", side_effect=PermissionError(13, "denied")), \
+                self.assertRaisesRegex(AssertionError, "grandchild did not start"):
+            wait_for_published_pid(self, ready, 5, sleep=lambda _: None,
+                                   clock=lambda: next(ticks))
+
     def test_later_failure_cancels_and_reaps_owned_driver_and_descendant(self):
         for driver_exits in (False, True):
             with self.subTest(driver_exits=driver_exits):
@@ -1347,7 +1392,7 @@ class ToolIdentityTests(unittest.TestCase):
         safety_content = "before"
 
         def content(path):
-            return safety_content if path == MODULE._PATH_SPEC.origin else "unchanged"
+            return safety_content if same_path(path, MODULE._PATH_SPEC.origin) else "unchanged"
 
         with patch.object(MODULE, "sha256_file", side_effect=content):
             before = MODULE.combined_tool_hash([])

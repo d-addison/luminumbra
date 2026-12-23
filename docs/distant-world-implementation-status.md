@@ -1,37 +1,72 @@
 # Distant-world implementation and acceptance gaps
 
-Updated October 14, 2026 for the final v0.3.0 release scope. This document
-separates implemented source from deferred native qualification; it changes no
-format, scenario denominator, budget or acceptance threshold. Historical
-execution receipts retain their original source identities.
+Reviewed December 13, 2026. The [contract](distant-world.md) defines the target.
+Use this map for current source and the [roadmap](roadmap.md) for ownership.
+v0.3.1 was never released. The [v0.3.2 release notes](release-notes-v0.3.2.md)
+describe the approved exceptions for that release. Its six gate results are
+in `docs/release-gates/v0.3.2.json`. The [v0.3 acceptance record](v0.3-acceptance.md)
+preserves earlier plans and receipts.
 
-The [accepted distant-world contract](distant-world.md) remains the scope
-authority. Ladder is the default requested far-world mode. Missing immutable authority
-in normal presets still causes an explicit refusal and effective Legacy fallback
-(roughly 3 km range and a 3,200 m far plane); the default request does not establish 16
-km native coverage. Generation, meshing, canonical build queues, residency, upload
-accounting, renderer integration, far-water submission, fog, shadow exclusion and
-horizon diagnostics are implemented. Overlay codecs/writers and bake derivation are
-implemented; the committed-generation edited-SDF producer and FW S8 consumer are planned
-for v0.3.1.
+The current milestone is [v0.3.3 — Distant creatures and far-world binding](https://github.com/d-addison/luminumbra/milestone/11).
 
-The persisted clock, active-region ledger, edited-content digest and scheduler-fault
-foundations are implemented. Indexed authority durability/rehydration, durable completed
-work and ground-object continuation, durable regional fields/weather/scent/energy, and
-regional foliage/water continuation with host persistence are planned for v0.3.1. Strict
-distant policy and distant creatures (S8), remaining S9 closure, the
-committed-generation edited-SDF producer and FW S8 consumer, the render qualification
-tooling stack, acceptance-matrix completeness, the developer console, asymmetric
-day/night and the calendar-relative lunar cycle, GNS/Steam admission identity, and the
-MG2 E4 candidate directory are also planned for v0.3.1.
+- **Landed infrastructure** includes five volumetric tiers, bounded build and
+  upload queues, committed terrain reads, edit baking and regional
+  simulation with indexed saves.
+- **Diagnostics-only binding** can connect Ladder to a running session.
+  Ordinary supported sessions still need production binding in v0.3.3.
+- **Creature simulation** covers the regional transaction, retention,
+  policy identity, coarse steps, session tiers and controller continuation. Population activation and
+  deterministic promotion and demotion remain in v0.3.3.
+- **Deferred native qualification** belongs to v0.3.4. The tests below identify
+  what can be checked in isolation. They confer no native or visual approval.
 
-Performance work to ship regional continuation on by default is planned for v0.4.0 as
-[issue #320](https://github.com/d-addison/luminumbra/issues/320).
+## Landed infrastructure
 
-## Dimensions and limits retained
+### Regional simulation and saves
 
-The implemented `src/luminumbra_common/world/FarTierTable.h`
-defines the ladder consumed by the volumetric runtime.
+The packaged `data/common/systems.json` enables `sim.active_regions`. In
+`src/luminumbra_common/world/GameSession.cpp`, `GameSession::GameSession`
+selects regional water, host integration and elapsed-time consumers.
+`TickSimulation` runs the regional schedule. Idle retention ignores streamed
+residency under [authority rules revision 24](@ref simulation-authority-compatibility).
+Profiling is deferred to v0.8.0 ([#610](https://github.com/d-addison/luminumbra/issues/610)).
+
+- **Clock, cadence and hashes.** `GameSession::RunRegionScheduler` calls
+  `ActiveRegionLedger::schedule` in `src/luminumbra_common/world/ActiveRegionLedger.cpp`.
+  `GameSession::FoldClockIntoEcologyHash` includes the clock, ledger, ground
+  objects, pending notifications and field pages when enabled.
+  `test/common/ActiveRegionAcceptance_test.cpp` covers worker replay and the
+  disabled path in `EnabledReplayMatchesAcrossWorkers` and
+  `DisabledInputsLeaveHashesAndSaveMembersUnchanged`.
+- **Durable authority.** `GameSession::SaveWorldStateToImpl` and
+  `ReadPreparedWorldState` handle indexed saves and reloads. See
+  `SessionSavesAndReloadsParkedEditedChunk` and
+  `FailedWholeSaveRetainsDirtyParkedPayloadAndInventory` in
+  `test/common/WorldDurableResidency_test.cpp`. Restoring a chunk is distinct
+  from publishing an edited far tile.
+- **Regional consumers.** `PrepareScheduledFieldPages`, `AdvanceRegionalWeather`,
+  `CaptureRegionalScent`, `AdvanceEnergy`, `AdvanceGroundObjects` and
+  `PublishRegionCompletedWork` in the same session implementation cover the host
+  steps. `test/common/GameSessionHeadlessWorld_test.cpp` exercises
+  `ScheduledFieldsPreserveOrderAndCompletedWorkAcrossReopen`,
+  `RegionalWeatherSpawnAndStrikeContinueAcrossReopen`,
+  `ActiveScentContinuesBitExactlyAcrossReopenAtCurrentSpawn`,
+  `RegionalEnergySavesObserveAndReopenContinuesOwnerCadence`,
+  `ResumedSessionMatchesUninterruptedGroundObjectsAndHash` and
+  `SchedulerFaultStopsTheFrameAndLeavesASavableConsistentSession`.
+- **Foliage and water.** `TickSimulation` captures foliage windows and calls
+  `UpdateRegionalWaterFromSimulation`. `WaterSystem::ExecuteRegionalPlan` in
+  `src/luminumbra_common/systems/RegionalWater.cpp` applies the water plan.
+  See `ReopenPreservesNextDueWindow` in `test/sim/RegionalCadenceIntegration_test.cpp`
+  and `BoundaryWaterAndFreezeIgnoreCameraFramesAndRestore` in
+  `test/common/GameSessionHeadlessWorld_test.cpp`.
+
+### Dimensions and limits retained
+
+`FarTierAt` and `FarTierForHorizontalDistance` in
+`src/luminumbra_common/world/FarTierTable.h` define the ladder.
+`test/common/FarTierTable_test.cpp` checks `PublishedValues` and
+`HorizontalDistanceBoundaries`.
 
 | Tier | Sample spacing | Brick edge | Tile edge | Horizontal outer radius |
 |---|---:|---:|---:|---:|
@@ -48,38 +83,241 @@ streaming without a fixed world edge, and qualification within 32 km of the
 origin. Floating-origin qualification beyond that extent remains deferred.
 Render visibility, simulation activation and storage residency remain distinct.
 
-Local full-SDF cave residency remains bounded at 128 m horizontally and 64 m
-vertically. Volumetric far representation does not establish complete native
-cave or edited-world acceptance. The ladder horizon gate in
-`tools/gates/validate-engine-frontier.ps1` refuses before
-launch because its presets lack injected immutable authority. That gate remains
-a documented v0.3.1 limitation; legacy evidence cannot qualify the ladder.
+For anchors below the surface band, `SHIELD_WorldSystem::update_chunk_activation`
+in `src/luminumbra_common/systems/SHIELD_WorldSystem.cpp` bounds the local
+full-SDF neighbourhood at 128 m horizontally and 64 m vertically. Compare
+`FullScan` in `test/common/ActivationResidencyIndex_test.cpp`. Distant cave
+sightlines require separate Ladder evidence.
 
-## Implementation map
+### Implementation map
 
-DW01–DW09 are engineering work packages, not additional visual scenario IDs.
-Their implementation subsets are recorded below. Complete native render and
-budget qualification remains deferred to v0.3.1; none is inferred from source landing.
+DW01–DW09 identify engineering work packages. The last column names a focused
+regression for each capability. The native checklist below gives the remaining
+acceptance requirements for each package.
 
-| Work package | Implemented v0.3.0 source | Remaining v0.3.1 obligation |
+| Work package | Landed source | Regression evidence |
 |---|---|---|
-| **DW01: generation and tier identity** | Table-driven five-tier canonical volumetric generation and sparse brick identity in `src/luminumbra_common/world/FarVolumeTile.cpp`, with `test/fixtures/far_volume/foundation-reference.json`. | Complete native coverage and cold-rebuild packets across the contract variants. |
-| **DW02: vertical requests and caves** | Volumetric world generation and request infrastructure in `src/luminumbra_common/world/FarVolumeWorld.cpp`. | Native deep/tall/cave stations, filtered cave comparison and span-extension qualification. |
-| **DW03: volumetric meshing and bounds** | Canonical all-tier meshing and render meshes in `src/luminumbra_common/world/FarVolumeMesher.cpp` and `src/luminumbra_client/rendering/FarVolumeRenderMesh.cpp`. | Complete native wall/ceiling, border, water, deep-volume and edited-world qualification. |
-| **DW04: scheduling and residency identity** | Canonical queue and bounded owner residency in `src/luminumbra_client/rendering/FarVolumeBuildQueue.cpp` and `src/luminumbra_client/rendering/FarVolumeResidency.cpp`. | Complete movement, world-swap, wanted-set and pressure qualification. |
-| **DW05: arrival and live ownership** | Residency/upload/render integration, valid-empty handling and water handoff infrastructure, with `test/rendering/FarVolumeResidency_test.cpp`. | Composed native fallback, overlap, tier-crossing and live-edge packets. |
-| **DW06: edit propagation and host baking** | Durable edit overlay and bake derivation in `src/luminumbra_common/world/FarAuthorityOverlay.cpp`. | Committed-generation edited-SDF producer and FW S8 consumer, save/evict/reload far views and edited-world traversal producer. |
-| **DW07: durable overlay and tombstones** | Overlay codec/writer and `test/common/FarAuthorityOverlay_test.cpp`, with saved-world refusal coverage. | Complete native overlay/refusal/recovery qualification and runtime consumption. |
-| **DW08: far rendering and independent coverage** | Default Ladder request, water/fog infrastructure, shadow exclusion and horizon diagnostics; `tools/gates/far_ladder_oracle.py` tooling. | Ladder horizon gate still refuses before launch; immutable fixture authority and complete native coverage remain required. |
-| **DW09: measured residency/upload budgets** | Bounded runtime accounting, GPU/upload infrastructure and v3 measurement tools. | Calibrated native budgets, authoritative fixed views, cave-walk/edited-world producers and complete profile/display packets. |
+| **DW01 · Tier identity** | `BuildFarVolumeTile` in `src/luminumbra_common/world/FarVolumeTile.cpp` builds sparse bricks on the five tier grids. | `SharedWorldBordersAndIndependentColdRebuildsAcrossEveryTier` in `test/common/FarVolumeTile_test.cpp` and `test/fixtures/far_volume/foundation-reference.json`. |
+| **DW02 · Vertical requests** | `CompilePristineFarVolumeSpan` in `src/luminumbra_common/world/FarVolumeWorld.cpp` compiles an explicit vertical span. | `ExplicitSpanPristineWrappersMatchDiscoveredCompilationAndPages` in `test/common/FarVolumeWorld_test.cpp`. |
+| **DW03 · Meshing and bounds** | `MeshFarVolumeTile` in `src/luminumbra_common/world/FarVolumeMesher.cpp` and `AdaptFarVolumeRenderMesh` in `src/luminumbra_client/rendering/FarVolumeRenderMesh.cpp` produce volumetric geometry for rendering. | `AllFiveTiersMeshAnalyticWallsAndCeilingsAtNegativeOrigins` in `test/common/FarVolumeMesher_test.cpp`. |
+| **DW04 · Scheduling and residency** | `FarVolumeBuildQueue::Pump` in `src/luminumbra_client/rendering/FarVolumeBuildQueue.cpp` and `FarVolumeResidency::AdvanceFrame` in `src/luminumbra_client/rendering/FarVolumeResidency.cpp` schedule bounded builds and uploads. | `BuildOrderIsDeterministicAndPreservesMembership` and `UploadOrderIsDeterministicAndPreservesDeferredReadyTile` in `test/rendering/FarVolumeResidency_test.cpp`. |
+| **DW05 · Arrival and ownership** | `UploadFarVolume` in `src/luminumbra_client/rendering/FarVolumeUpload.cpp` handles empty tiles and combined terrain/water uploads. `FarVolumeResidency::CoarseMayYield` in `src/luminumbra_client/rendering/FarVolumeResidency.cpp` checks finer coverage. | `CurrentEmptyCoversWithoutGpuAndSpanGrowthMakesItIneligible` and `CombinedWetAllocationByteDebitAndWaterFailurePreserveOldPair` in `test/rendering/FarVolumeUpload_test.cpp`. |
+| **DW06 · Edit baking** | `BakeFarEditedTiles` in `src/luminumbra_common/world/FarEditedBake.cpp` derives affected bricks across all tiers. `BakeFarEditedTilesFrozen` in `src/luminumbra_common/world/FarFrozenObservation.cpp` requires a durable input. | `ShuffledChangesAndSourceInventoryProduceIdenticalBytes` in `test/common/FarEditedBake_test.cpp` and `SessionRenderCannotReplaceDurableBakeEvenWithMatchingIdentity` in `test/common/FarFrozenObservation_test.cpp`. |
+| **DW07 · Overlay storage** | `EncodeFarOverlay`, `ReadFarOverlay` and `WriteFarOverlay` in `src/luminumbra_common/world/FarAuthorityOverlay.cpp` handle overlay files. Air and solid tombstones distinguish overrides from absence. | `InterruptedWriteKeepsPreviousFile` in `test/common/FarAuthorityOverlay_test.cpp` and `AirAndSolidTombstonesAcrossAllFiveTiersOverrideOppositePristineSign` in `test/common/FarEditedBake_test.cpp`. |
+| **DW08 · Rendering and coverage** | `FarWorldRenderer::Submit` in `src/luminumbra_client/rendering/FarWorldRenderer.cpp` submits draws. `wanted_tiles` and `validate_artifact` in `tools/gates/far_ladder_oracle.py` check independently expected coverage. | `test_wrong_mode_refusal_and_stale_binding_generation_or_camera` in `tools/gates/test_far_ladder_oracle.py`. |
+| **DW09 · Residency and streaming budgets** | `evaluate` and `qualify_receipt` in `tools/perf/far_budget.py` check measurements and approved evidence against a pinned matrix. | `test_single_failed_cell_blocks_acceptance` and `test_placeholder_identities_are_blocked_and_never_ready` in `tools/perf/test_far_budget.py`. |
 
-Sub-spacing edits may appear or disappear according to sampling phase. Neither
-durable overlays nor completed source fixtures waive this policy or the floor
-for both Quality and Performance profiles. Publication uses the scoped tag gate
-in the [acceptance record](v0.3-acceptance.md); other expanded acceptance is
-deferred to v0.3.1 and is not recorded as passed.
+Sampling phase determines whether sub-spacing edits survive at a tier. See
+`SamplingPhaseCanMissOrRetainSubSpacingFeatures` in `test/common/FarVolumeTile_test.cpp`.
+Water geometry, outer fog and cascade exclusion have separate coverage in
+`test/rendering/FarWorldWaterMesh_test.cpp` (`KnownDryCompletesEmptyAndWetCompletesPresentationMixed`),
+`test/rendering/FarWorldFog_test.cpp` (`BothCapsFroxelModesAndAltitudeCannotWeakenOuterGuarantee`)
+and `test/rendering/FarWorldShadow_test.cpp` (`UploadedLadderAllocationsNeverEnterProductionCascades`).
+
+## Saved-world Ladder binding
+
+`data/common/systems.json` requests Ladder by default. The client installs the
+session host for that request. An explicit false requests Legacy. The renderer
+reports a refusal and uses Legacy until an immutable target is admitted.
+See `test_reference_ladder_request_installs_session_authority_without_diagnostics`
+in `test/rendering/test_upload_budget_wiring.py` and
+`DefaultPresetAdmitsLadderWithinQualificationWarmup` in
+`test/rendering/FarWorldSessionController_test.cpp`.
+
+Legacy has a 3,000 m outer range (`kF2OuterRangeMeters` in
+`src/luminumbra_client/rendering/FarLodSystem.h`). `FarWorldPlane` in
+`src/luminumbra_client/rendering/FarWorldSelection.h` selects a 3,200 m
+Legacy or 17,408 m Ladder plane. See `LegacyPlaneIsUnchanged` and
+`PlaneEqualsOuterRadiusPlusMargin` in `test/common/FarHorizon_test.cpp`.
+
+**Saved-world authority.** [#249](https://github.com/d-addison/luminumbra/issues/249)
+recorded the original deferral of the committed-generation edited-SDF producer
+and far-world consumer (FW S8). That issue is closed. The renderer reads
+the saved session through the following interfaces.
+
+1. `WorldSaveService::AuthorityWindowReader::admit` and `read` in
+   `src/luminumbra_common/persistence/WorldSaveService.cpp` bound committed
+   reads. See `AuthorityWindowRefusesChangedCommitAndInvalidMemberGenerations`
+   in `test/persistence/world_save_service_test.cpp`.
+2. `GameSession::EnableFarWorldAuthorityProducer` and `PumpFarWorldAuthorityCapture`
+   in `src/luminumbra_common/world/GameSession.cpp` drive capture.
+   `FarWorldAuthorityProducer::pump_capture` and `copy_published` in
+   `src/luminumbra_common/world/FarWorldAuthorityProducer.cpp` combine committed
+   inputs with live and parked data. See `SourceChangeBetweenTileReadsRefusesAndKeepsTarget`
+   in `test/common/FarWorldAuthorityProducer_test.cpp`.
+3. `FarWorldSessionController::Attach` and `Pump` in
+   `src/luminumbra_client/rendering/FarWorldSessionController.cpp` support
+   effective Ladder. See `SavedBindingBecomesEffectiveLadder` in
+   `test/rendering/FarWorldSessionController_test.cpp`.
+
+**Remaining for v0.3.3.** Confirm native coverage and costs.
+Connect DW06 and DW07 to the host save and reload paths
+(#132). `SaveWorldStateToImpl` fences source reads and invalidates the saved
+source after commit. It does not publish all-tier overlays. Demonstrate edits
+after eviction and reload, byte-preserving refusals, recovery and pristine
+saves without overlays.
+
+For calibration, record `far_world.diagnostics_binding` separately from the
+requested/effective modes and submission refusals.
+`validate_far_world_reporting` in `tools/perf/perf.py` rejects diagnostics
+requests with no Ladder frames. See `test_requested_diagnostics_never_ladder_names_binding_refusal`
+in `tools/perf/test_perf.py`. The `command` builder in `tools/perf/run_far_budget.py`
+requests this opt-in only for `--calibration`. Production captures report
+`far_world.session_binding` and require inactive diagnostics. A diagnostic
+attachment cannot qualify production binding.
+
+## Outstanding creature implementation
+
+**What exists.** `src/luminumbra_common/ai/CreaturePersistence.cpp` implements
+`BuildCreatureSnapshot`, `SerializeCreatureSnapshot`, `LoadCreatureSnapshot`,
+`ValidateCreatureSnapshot`, `ApplyCreatureSnapshot` and `CreatureRegionProjection`.
+The codec covers persistent IDs, references, controller intent and coarse state.
+See `EveryComponentAndEveryFieldRoundTripsBitExactly` and
+`ForwardAndCyclicReferencesUseTwoPassRestore` in `test/persistence/creature_persistence_test.cpp`.
+`CreatureTickAdmission::Capture` in `src/luminumbra_common/ai/CreatureTickAdmission.h`
+records admission and elapsed ticks before movement. `CapturedOwnerSurvivesMovementAndHandleReuse`
+in `test/ai/creature_secondary_region_gates_test.cpp` checks that boundary.
+
+Stable IDs already drive some in-session behavior. See `RunMatingResolveOnTick`
+in `src/luminumbra_common/ai/CreatureReproductionSystem.h` and
+`SimultaneousBirthsAllocateSharedIdsInMotherOrder` in `test/ai/creature_identity_test.cpp`.
+
+The regional save transaction writes and restores `creature-entities.json`
+with persistent IDs and references. `GameSession` tracks creature ownership
+through idle eviction and reload. `test/common/CreatureContinuation_test.cpp`
+checks rollback, the last departure and continuation. The persistent ecology
+projection in `src/luminumbra_common/ai/EcologyHash.h` uses persistent IDs.
+`src/luminumbra_common/ai/DistantPolicy.cpp` validates species and population
+limits and binds the captured policy to session, peer and replay admission.
+The [coarse kernel](@ref creature-coarse) in
+`src/luminumbra_common/ai/CreatureCoarse.h` advances admitted distant
+creatures. `test/common/CreatureCoarse_test.cpp` checks the ecology hash
+across worker counts and reload. `test/ai/creature_region_gates_test.cpp`
+checks the captured tier for actors and neighbors.
+`test/common/GameSessionCreatures_test.cpp` covers session tier selection,
+controller reconstruction across reload, sealed corners in both movement
+lanes and the plant cadence, resume and uptake overrides.
+
+**Remaining work for v0.3.3.** [#137](https://github.com/d-addison/luminumbra/issues/137)
+and [#251](https://github.com/d-addison/luminumbra/issues/251) track the distant
+simulation work (DS S8).
+
+- Activate population and exercise deterministic promotion and demotion.
+- Exercise populated replay and a 30-minute
+  headless comparison of uninterrupted and save/load runs with matching
+  persistent IDs, references and hashes, recorded travel and promotion, and
+  failing controls for missing transitions, empty rosters and altered state.
+
+## Deferred native qualification
+
+[v0.3.4 — Distant-world verification and hardening](https://github.com/d-addison/luminumbra/milestone/12)
+requires one identified candidate. Keep the original denominators, budgets and
+deadlines. Missing, stale, fallback and unevaluated cells cannot pass.
+
+- **Horizon.** `Test-FarLodHorizon` in `tools/gates/validate-engine-frontier.ps1`
+  first checks the selected renderer against the explicit packaged setting.
+  With matching settings it invokes `farlod_horizon_smoke` without the
+  diagnostic opt-in. For Ladder it requires a checked v2 artifact and session
+  authority at every station. Legacy evidence cannot qualify.
+  `tools/gates/test_far_ladder_oracle.py` covers this distinction in
+  `test_default_renderer_requires_ladder_and_legacy_is_explicit`.
+- **Continuation.** The [acceptance matrix](v0.3-acceptance.md) records partial
+  coverage in `tools/ci/acceptance/rows/em.clock-ledger-pages.json`,
+  `tools/ci/acceptance/rows/em.edits-far-authority.json` and
+  `tools/ci/acceptance/rows/em.snapshot-commit.json`.
+  The [headless 20 km route](@ref far-world-drift) covers eviction, re-entry,
+  paired authority hashes and an altered-state control for
+  [#2228](https://github.com/d-addison/luminumbra/issues/2228).
+  Retain the 90-tick `Test-MovingResidency` smoke in the frontier script.
+  Also require N-save-load-K versus N+K with negative controls,
+  replay and lockstep checkpoint equality, and feature-off compatibility.
+- **Simulation budgets and diagnostics.** The 600-tick work limits for
+  default, mountains and archipelago remain pinned in
+  `tools/perf/baselines/sim-budgets.json`. See `load_budgets` in
+  `tools/perf/check_sim_budgets.py` and
+  `test_committed_baseline_is_complete_for_shipping_capture` in
+  `tools/perf/test_sim_budget_gate.py`. `EvaluateSimBudget` in
+  `src/luminumbra_common/simulation/SimBudgetProfile.cpp` distinguishes
+  unevaluated observations from cap violations. See
+  `MissingStageAndClassAreUnevaluatedWithoutViolation` in
+  `test/common/SimBudgetProfile_test.cpp`. Measured limits and region panel
+  qualification remain open (#129, #140) in
+  `tools/ci/acceptance/rows/contract.region-diagnostics.json`.
+- **Combined verdict.** `aggregate` in `tools/perf/run_qualification.py` sets
+  `expanded_qualified` to false even when the render floor passes.
+  `_check_budget` in `tools/ci/check_v03_receipt.py` checks the historical
+  v0.3.2 receipt against a separate approval and revision. Preserve that reader
+  and its `test_missing_budget_evidence_cannot_pass` regression in
+  `tools/ci/test_check_v03_receipt.py`. [#2229](https://github.com/d-addison/luminumbra/issues/2229)
+  needs a combined verdict for matching Ladder, render, approved far-budget
+  and production simulation-budget evidence.
+
+### Native checklist by work package
+
+These are acceptance requirements. The implementation map names the tests
+available today.
+
+| Package | Required executable and native acceptance |
+|---|---|
+| DW01 | `FarVolumeTile` fixtures independently enumerate all five dimensions, positive/negative tile origins, exact band boundaries, shared borders, deterministic cold rebuilds and valid empty volumes. Retain the five existing `FarTierTable` cases; do not use the producer's wanted set as the oracle. |
+| DW02 | Generate deep interiors below the initial span and tall requests above it; verify bounded extension and deterministic revisits. Compare V1/V2 density to the live router. Record V3–V5 aliasing/cost for both cave variants and the reviewed choice. Native stations cover long interiors, distant mouths beyond the noise-cave cutoff, arches and overhangs. |
+| DW03 | All-tier mesher cases cover wall/ceiling winding, analytic crossings, water, negative coordinates and bit-identical shared borders. Frustum tests include deep cave geometry and construction above pristine maxima. Rebuild independently with different work completion orders. |
+| DW04 | Wanted-set tests independently calculate every tier at each station and along a 20 km drift within the qualified extent. Delay, reorder and invalidate jobs during movement/world swaps; verify stale results cannot replace current authority. Record per-tier requested/building/ready/empty/failed states. |
+| DW05 | Delay finer builds and uploads, evict under pressure, and exercise valid empty parents/children. Inspect synchronized color/depth/coverage for uninterrupted coarse fallback, actual live ownership and one-brick overlaps on ground, walls, ceilings and water. Repeat at all tier radii and the live edge. |
+| DW06 | Use independent sampled expectations across edit sizes and phases, including region/tile edges, removals/fills and construction above pristine maxima. Save, evict, reload and view without a live authoritative chunk. The edited-world traversal includes edit, successful snapshot commit and all-tier bake within its measured window. |
+| DW07 | Distinguish absent override from homogeneous air/solid, preserve disk bytes on refusal, and verify no far files for an unedited world. Interrupt every publication rename and the bake. Retry must converge byte-identically, retain the prior complete generation, and reconstruct stale/missing overlays from durable chunks. |
+| DW08 | Run `farlod_horizon_smoke` with the v2 oracle on default, mountains, archipelago and cave-dense fixtures. At every station, complete independently expected per-tier coverage must settle within 90 s with below-horizon sky ≤2%, no tier seam band and no outer edge. Include valid empty tiles, cave openings, altitude fog and the 250 m cascade/V1 overlap. |
+| DW09 | Six fixed views and surface-flight, cave-walk and edited-world traversals for each profile/display, with cold-cache identity and streaming transients retained. Publish measured budget proposals before enforcing caps; then rerun and prove eviction protects the horizon. Record raw frame samples and actual source/tool/asset/GPU identities. |
+
+These packets support the original R04/R05 transition, R18 horizon, D20 mixed-LOD
+and G06 cave campaign groups. Each still requires its own composed result and
+visual approval; technical pass counts do not approve a scenario.
+
+### Performance and evidence boundary
+
+[#2227](https://github.com/d-addison/luminumbra/issues/2227) tracks the remaining
+workload and fixture gaps. The [v3 benchmark](render-benchmark.md) and two
+matrices serve different purposes.
+
+- **36 rendering cells.** `tools/perf/qualification/matrix.json` crosses six
+  fixed views and three traversals with both profiles and displays. Ground,
+  high altitude and cave air need native pose confirmation. Forest, shoreline
+  and mountain vista lack recorded poses. All three traversals have pinned scripts
+  and digests. The recording plan in `tools/perf/qualification/README.md`
+  includes all 36 cells and keeps unconfirmed poses pending.
+  See `run_cell` and `aggregate` in `tools/perf/run_qualification.py` and
+  `test_unconfirmed_authored_poses_are_reported_without_launch` in
+  `tools/perf/test_run_qualification.py`.
+- **32 far-budget cells.** `cells` and `dependencies` in `tools/perf/far_budget.py`
+  use `tools/perf/qualification/far-budgets.json` for settled and traversal
+  workloads across default, mountains, cave-dense and edited worlds, both
+  profiles and both displays. The headless world test checks preset identities,
+  traversal clearance and live terrain changes. `QualificationBake` checks
+  committed terrain readback and V1–V5 baking for the scripted edits. The [budget runner](far-streaming-budgets.md)
+  can propose limits and check reviewed caps offline. Native measurements,
+  owner review and requalification with the approved configuration remain pending.
+
+| Profile | Scale | Required floor, both output sizes | Reported target |
+|---|---:|---|---|
+| Quality | 1.0 | p99 ≤16.67 ms | p50 against 8.33 ms |
+| Performance | 0.67 | p99 ≤16.67 ms | p50 and p99 against 8.33 ms |
+
+Qualify 3840×1600 and 3440×1440 on the recorded primary GPU after rechecking the
+machine. Fixed views retain 400 warmup/240 measured frames; traversals retain
+the accepted 60-second scripted workloads. Keep raw samples, p50/p95/p99/max/MAD,
+CPU/present/whole-frame GPU metrics and unavailable timers. Undeclared overrides,
+incomplete timers, mismatched workload/adapter identity or failure to settle
+invalidate a capture. Report the 0.6 ms foliage draw target separately.
 
 ## Ground-object notification persistence
+
+See `GroundObjectStore::serialize` and `parse` in
+`src/luminumbra_common/world/GroundObjectStore.cpp`, `GameSession::CaptureGroundNotifications`
+in `src/luminumbra_common/world/GameSession.cpp`, and `save_ground_objects` and
+`load_ground_objects` in `src/luminumbra_common/persistence/WorldSaveService.cpp`.
+`NotificationsRoundTripWithoutChangingLegacyBytesOrHash` in
+`test/common/GroundObjectStore_test.cpp` and `EmptyGroundMetadataSavePreservesNotifications`
+in `test/common/GameSessionHeadlessWorld_test.cpp` exercise the compatibility rules.
 
 The `luminumbra.ground_objects.v1` JSON envelope has an `objects` array and an
 optional `notifications` object. Notifications contain `next_sequence` (the
@@ -116,58 +354,12 @@ omits notification state without invoking consumers, allowing recovery even
 with future events whose delivery ticks cannot be reached. Flag-off saves do
 not write this state.
 
-## Qualification deferred to v0.3.1
-
-The following cases preserve the outstanding qualification obligations. Source
-fixtures and supporting tests exist for subsets; the table is an acceptance
-contract, not a claim that every capture producer is available or that any
-current native packet has passed. Complete render qualification is deferred to
-v0.3.1, including the authoritative ground/high/cave-air poses, fixed-view
-workloads, cave-walk and edited-world traversal producers, and outstanding
-acceptance capture/pinning.
-
-| Package | Required executable and native acceptance |
-|---|---|
-| DW01 | `FarVolumeTile` fixtures independently enumerate all five dimensions, positive/negative tile origins, exact band boundaries, shared borders, deterministic cold rebuilds and valid empty volumes. Retain the five existing `FarTierTable` cases; do not use the producer's wanted set as the oracle. |
-| DW02 | Generate deep interiors below the initial span and tall requests above it; verify bounded extension and deterministic revisits. Compare V1/V2 density to the live router. Record V3–V5 aliasing/cost for both cave variants and the reviewed choice. Native stations cover long interiors, distant mouths beyond the noise-cave cutoff, arches and overhangs. |
-| DW03 | All-tier mesher cases cover wall/ceiling winding, analytic crossings, water, negative coordinates and bit-identical shared borders. Frustum tests include deep cave geometry and construction above pristine maxima. Rebuild independently with different work completion orders. |
-| DW04 | Wanted-set tests independently calculate every tier at each station and along a 20 km drift within the qualified extent. Delay, reorder and invalidate jobs during movement/world swaps; verify stale results cannot replace current authority. Record per-tier requested/building/ready/empty/failed states. |
-| DW05 | Delay finer builds and uploads, evict under pressure, and exercise valid empty parents/children. Inspect synchronized color/depth/coverage for uninterrupted coarse fallback, actual live ownership and one-brick overlaps on ground, walls, ceilings and water. Repeat at all tier radii and the live edge. |
-| DW06 | `edit_bake_all_tiers_test` uses independent sampled expectations across edit sizes and phases, including region/tile edges, removals/fills and construction above pristine maxima. Save, evict, reload and view without a live authoritative chunk. The edited-world traversal includes edit, successful snapshot commit and all-tier bake within its measured window. |
-| DW07 | `far_volume_store_test` and `world_open_refusal_test` distinguish absent override from homogeneous air/solid, preserve disk bytes on refusal, and verify no far files for an unedited world. `snapshot_commit_test` interrupts every publication rename and the bake; retry must converge byte-identically, retain the prior complete generation, and reconstruct stale/missing overlays from durable chunks. |
-| DW08 | `far_volume_horizon_smoke` v2 through `tools/gates/validate-engine-frontier.ps1` covers default, mountains, archipelago and cave-dense fixtures. At every station, complete independently expected per-tier coverage must settle within 90 s; below-horizon sky ≤2%, no tier seam band and no outer edge. Include valid empty tiles, cave openings, altitude fog and the 250 m cascade/V1 overlap. |
-| DW09 | Six fixed views and surface-flight, cave-walk and edited-world traversals for each profile/display, with cold-cache identity and streaming transients retained. Publish measured budget proposals before enforcing caps; then rerun and prove eviction protects the horizon. Record raw frame samples and actual source/tool/asset/GPU identities. |
-
-These packets support the original R04/R05 transition, R18 horizon, D20 mixed-LOD
-and G06 cave campaign groups. Each still requires its own composed result and
-visual approval; technical pass counts do not approve a scenario.
-
-## Performance and evidence boundary
-
-The existing [v3 benchmark](render-benchmark.md) records frame distributions,
-originating-frame GPU joins, real adapter strings and explicit workload/profile
-identities. The default remains v2. The surface-flight fixture exists; the cave
-walk and edited-world save/bake qualification are still missing. Measurement
-plumbing does not establish a 16 km frame-time result.
-
-| Profile | Scale | Required floor, both output sizes | Reported target |
-|---|---:|---|---|
-| Quality | 1.0 | p99 ≤16.67 ms | p50 against 8.33 ms |
-| Performance | 0.67 | p99 ≤16.67 ms | p50 and p99 against 8.33 ms |
-
-Qualify 3840×1600 and 3440×1440 on the recorded primary GPU after rechecking the
-machine. Fixed views retain 400 warmup/240 measured frames; traversals retain
-the accepted 60-second scripted workloads. Keep raw samples, p50/p95/p99/max/MAD,
-CPU/present/whole-frame GPU metrics and unavailable timers. Undeclared overrides,
-incomplete timers, mismatched workload/adapter identity or failure to settle
-invalidate a capture. The separate foliage 0.6 ms draw target remains separate.
+## Historical correctness evidence
 
 The [September 8 terrain guard comparison](terrain-coverage-diagnostics.md)
 retains its original `773f60d4b877` source, forward-depth images, diagnostic means
 and zero approvals. It provides no five-tier or current-source performance
 qualification.
-
-### Historical correctness evidence
 
 The September 13 source audit was pinned to
 `32f4e69977793267ef03ccbb9b73f50ebf17dc61`, including the prefab prerequisite
@@ -187,8 +379,13 @@ passes on Linux. Preservation of unsampled thin roofs is not established.
 Five additional software-rendered foliage correctness cases pass at the audited
 source. Those results and the earlier native attempt do not qualify the new
 source on native hardware, the five-tier runtime, the world performance matrix,
-or any visual approval. Complete native qualification and the outstanding DW01–DW09 closure packets
-are deferred to v0.3.1. Implemented source does not approve a visual scenario.
+or any visual approval.
+
+## Historical ground-object verification receipts
+
+The following reports retain their original build environments, test counts,
+limitations and follow-ups. References to “this clone” and “now” describe
+each investigation at the time it ran.
 
 ### Ground object authority and admission
 
@@ -306,45 +503,26 @@ The complete engine-linked headless/save tests, including the new integration
 cases and original flaky test, and pinned engine hash tests remain unexecuted.
 Acceptance contract documents and fixture bytes are unchanged.
 
-### Ground settling uses procedural height only
+### Ground settling on edited terrain
 
-Ground settling is a function of the persisted object state, the due tick and the
-seed-derived procedural heightfield. Both spawn-time and due-tick settling use
-`SHIELD_WorldSystem::GetTerrainHeightAt`; neither path reads chunks, parked data,
-the durable inventory or files. The world-system terrain preparation and probe
-APIs have been removed. Resident and reloaded terrain can contain different
-columns, and full SDF and coarse heightmap chunks can represent different surfaces;
-none of those representations chooses a ground object's permanent height.
+At spawn and on due ticks an unsettled object searches downwards from its
+millimetre position. A full edited slab replaces the seed-derived surface in
+its vertical interval. The first air-to-solid crossing supports the object.
+This includes cave floors and the tops of structures. An underside cannot
+support an object and a cut can remove the original surface entirely.
+Elsewhere the procedural heightfield is authoritative, including in columns
+with generated caves, generated structures or water-only records.
 
-The existing finite position and horizontal/vertical bounds still apply. A finite,
-in-range procedural surface at or below the requested position settles the object
-in millimetres. A surface above it leaves the object unsettled. Due-region heights
-remain keyed by object id; the store still settles first, ages next and despawns
-last in ascending id order.
+The owner publishes immutable edit lattices with the collision column index.
+Committed records can be read by chunk key from the saved generation. Missing
+or malformed authority fails the operation before a spawn or age change.
+The query never samples a streamed mesh or chooses a representation by LOD.
+Existing bounds, rounding, active-age and despawn order are unchanged.
 
-Terrain-edit-aware settling is a documented limitation: terrain edits, caves and
-structures do not affect settling. An object can therefore settle somewhere that
-differs from the visible or edited surface. Supporting those surfaces requires a
-separate deterministic simulation terrain contract.
-
-Headless regressions cover:
-
-- A persisted unsettled object outside the boot area has pristine resident terrain
-  in the original session and no resident, parked or durable column after reopening.
-  Five identical pinned-region ticks compare exact serialized ground stores, world
-  hashes, schedules and notifications. A second object despawns on its first tick
-  with the settled height in its notification. Subsequent spawns and final saved
-  ground-file bytes also match.
-- Fractional positions settle to the same procedural height with an absent column,
-  full generated SDF, a coarse heightmap, an edited column and a nearby edit.
-  Restored unsettled objects settle to that height on their next due tick.
-- Spawn publication uses the procedural height; quantization, position refusal and
-  generated cave/structure independence remain covered. An unavailable committed
-  terrain loader receives zero calls during spawn and due-tick settling.
-
-Tests solely for missing-band probing, batch probing and committed terrain
-acquisition were removed with those APIs. The completed-work, despawn/reopen,
-consumer-fault and storm-epoch regressions remain.
+Headless regressions compare the serialized object store and world hash after
+reopening an edited column with a suspended slab and a lower floor. They also
+cover generated full and coarse terrain, unavailable committed records,
+out-of-range positions, notification heights and despawn on the first due tick.
 
 The sibling sweep found these residency-dependent water paths, left unchanged:
 `SHIELD_WorldSystem::update` passes its streaming map to `WaterSystem::update`.

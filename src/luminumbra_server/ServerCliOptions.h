@@ -45,6 +45,8 @@ struct ServerCliOptions {
     // term (the PopulatedWorldReplay gate). DEFAULT off (empty roster -> neutral
     // ecology sub-hash -> additive `|ecology:` suffix only).
     bool ecology_roster = false;
+    bool populated_continuation = false;
+    std::string residency_route;
     //  --planted-roster spawns a deterministic 6-plant roster so the smoke
     // exercises the plant sub-hash + growth + persistence end-to-end (default off ->
     // empty/neutral).
@@ -74,6 +76,28 @@ struct ServerCliOptions {
     }
     Luminumbra::Server::RegionalCadenceSelection
         regional_cadence_workload{}; // --regional-cadence-workload implies smoke.
+    // Diagnostic only: 1 or 2 runs exactly one fresh smoke pass of the regional cadence workload
+    // in this process and writes a pass artifact. 0 (default) is the ordinary paired smoke.
+    int regional_cadence_pass = 0;
+    // Empty when the pass selection is acceptable. Checked before any world or artifact exists, so
+    // a single pass can never be mistaken for, or silently degrade into, a normal smoke.
+    [[nodiscard]] const char* RegionalCadencePassRefusal() const {
+        if (regional_cadence_pass == 0)
+            return "";
+        if (regional_cadence_pass != 1 && regional_cadence_pass != 2)
+            return "--regional-cadence-pass requires 1 or 2";
+        if (!regional_cadence_workload || !smoke || !sim_budget)
+            return "--regional-cadence-pass requires --regional-cadence-workload";
+        if (artifact_path.empty())
+            return "--regional-cadence-pass requires --artifact";
+        if (!SupportsRegionalCadenceWorkload())
+            return "--regional-cadence-pass requires fresh fixed inputs without other rosters";
+        if (!sim_budget_profile_path.empty() || sim_budget_profile)
+            return "--regional-cadence-pass cannot enforce a budget profile";
+        if (availability_trace || water_hash_trace)
+            return "--regional-cadence-pass cannot carry smoke traces";
+        return "";
+    }
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // --sim-budget-profile <path>: operator-supplied budget profile (implies --sim-budget and
     // --smoke). Parsed and validated before any world creation; never affects simulation output.
@@ -100,7 +124,7 @@ struct ServerCliOptions {
     std::string host = "127.0.0.1";
     std::uint16_t port = 27015;
     // Multi-client accept: host accepts client ids 1..clients. Each joiner passes
-    // --player-id K and connects to base_port + K - 1 for both TCP and GNS UDP.
+    // --player-id K in Hello. TCP shares one port. GNS UDP uses base_port + K - 1.
     int clients = 1;
     std::uint32_t player_id = 1;
     // Dedicated server runtime mode: --net-host --server-mode starts ticking
@@ -108,12 +132,12 @@ struct ServerCliOptions {
     bool server_mode = false;
     //   (-C1): MULTIPROCESS soak harness over real TCP.
     //   --net-soak          authoritative server: accepts up to --clients TCP peers
-    //                       (per-client port), ticks at 30 Hz for --ticks, RE-ARMS the
+    //                       (one shared port), ticks at 30 Hz for --ticks, RE-ARMS the
     //                       accept on a clean leave (disconnect/reconnect under load),
     //                       and ASSERTS the sustained tick-rate + per-connection
     //                       queue-depth/snapshot-age p95 + per-client bandwidth stay
     //                       within budget over the run (non-zero exit on a breach).
-    //   --net-soak-client   a driving avatar client: connects to its --player-id port,
+    //   --net-soak-client   a driving avatar client: connects to the shared port,
     //                       streams usercmds, then disconnects + RECONNECTS --soak-cycles
     //                       times to exercise the server's reconnect-under-load path.
     bool net_soak = false;
@@ -142,6 +166,8 @@ struct ServerCliOptions {
     //  heavy-mode oracle: tick N, save, load into a fresh session,
     // resimulate heavy_resim ticks on BOTH, compare full + sub hashes.
     bool heavy = false;
+    // --edited-terrain runs the heavy oracle with a fixed cross-chunk edit roster.
+    bool edited_terrain = false;
     std::uint64_t heavy_resim = 30;
     //  session replay (LREC1):
     //   --record <path>  record every tick (inputs + 30-tick hash checkpoints).

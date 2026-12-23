@@ -8,10 +8,12 @@
 #include "../persistence/WorkerBoundary.h"
 #include "../persistence/WorldSaveService.h"
 #include "../world/FarLodStore.h"
+#include "../world/FarVolumeMemory.h"
 #include "../world/HydraulicErosion.h" //
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
 #include "../world/WaterfallSites.h"
+#include "FarDensityRow.h"
 #include "RegionalWater.h"
 #include "WaterSystem.h"
 #include "core/Profiler.h"
@@ -47,6 +49,29 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace Luminumbra::Persistence {
+struct SimulationTerrainSource {
+    // Parser envelopes and retained source metadata share one hard 64 MiB domain.
+    std::shared_ptr<World::FarVolumeMemoryPool> memory =
+        std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u);
+    WorldSaveService::AuthorityReadLimits reads{64,
+                                                4096,
+                                                8192,
+                                                8192,
+                                                4u * 1024u * 1024u,
+                                                16u * 1024u * 1024u,
+                                                16u * 1024u * 1024u,
+                                                32u * 1024u * 1024u,
+                                                2u * 1024u * 1024u};
+    WorldSaveService::AuthorityWindowReader reader{memory};
+    world::SimulationTerrain terrain;
+    Systems::SHIELD_WorldSystem::SimulationTerrainWork work{};
+    std::unique_ptr<Systems::SHIELD_WorldSystem> sampler;
+    explicit SimulationTerrainSource(const world::SimulationTerrain::Limits& limits)
+        : terrain(limits) {}
+};
+} // namespace Luminumbra::Persistence
 
 constexpr int BASE_WORK_BUDGET_EQUIVALENT = 320;
 const int MAX_CHUNKS_TO_PROCESS_PER_FRAME =
@@ -299,12 +324,16 @@ float exp_smax(float a, float b, float k) {
     }
     // -k * log2(exp2(-a/k) + exp2(-b/k)) is the exp-smin; smax(a,b)=-smin(-a,-b).
     const float res = std::exp2(a / k) + std::exp2(b / k);
+    // Keep historical finite results exactly. Extreme smoothing widths may
+    // overflow or underflow both exponentials, so factor out the larger term.
+    if (!std::isfinite(res) || res == 0.0f)
+        return std::max(a, b) + k * std::log2(1.0f + std::exp2(-std::abs(a - b) / k));
     return k * std::log2(res);
 }
 
 //  apply: combine caves with the per-column cap, then CSG-subtract the
-// analytic sinkhole carve. max(F, -carve) opens the funnel (carve>0 -> -carve<0 ->
-// where terrain is solid/negative this can flip it positive == air). Order-free.
+// analytic sinkhole carve. Revision 3 carries a density delta that can make
+// solid ground positive (air). Older worlds retain the negated carve field.
 // When effective_cap==18 and feature_carve==0 and carve_smoothness<=0 this is
 // byte-identical to the original apply_cave_field.
 float apply_cave_field(float terrain_density,
@@ -318,6 +347,8 @@ float apply_cave_field(float terrain_density,
     if (feature_carve <= 0.0f) {
         return caves;
     }
+    if (params.surface_sampling_revision >= kClimateTerrainRevision)
+        return std::max(caves, terrain_density + feature_carve);
     return exp_smax(caves, -feature_carve, params.carve_smoothness);
 }
 
@@ -719,15 +750,21 @@ struct SHIELD_WorldSystem::SamplingCache {
 
 struct SHIELD_WorldSystem::WaterfallCrestCache {
     std::once_flag once;
+    std::vector<World::WaterfallSite> sites;
     std::vector<ChunkID> columns;
     std::atomic<std::uint64_t> scans{0};
 };
 
 const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const {
     const auto scope = acquire_worldgen_sample_scope();
+    (void)waterfall_sites_for_meshing();
+    return m_waterfall_crest_cache->columns;
+}
+
+const std::vector<World::WaterfallSite>& SHIELD_WorldSystem::waterfall_sites_for_meshing() const {
     auto& cache = *m_waterfall_crest_cache;
     std::call_once(cache.once, [this, &cache] {
-        const auto sites = World::DetectWaterfalls(*this);
+        auto sites = World::DetectWaterfalls(*this);
         // At most 2 * 385 * 385 candidates from the default lattice before clustering.
         std::vector<ChunkID> columns;
         columns.reserve(sites.size());
@@ -741,10 +778,11 @@ const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const 
         }
         std::sort(columns.begin(), columns.end());
         columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        cache.sites = std::move(sites);
         cache.columns = std::move(columns);
         cache.scans.fetch_add(1, std::memory_order_relaxed);
     });
-    return cache.columns;
+    return cache.sites;
 }
 
 std::uint64_t SHIELD_WorldSystem::waterfall_crest_scan_count() const {
@@ -799,6 +837,15 @@ std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed
     const auto scope = acquire_worldgen_sample_scope();
     return std::shared_ptr<const SHIELD_WorldSystem>(
         new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+}
+
+std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_save_sampler() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    auto sampler =
+        std::shared_ptr<SHIELD_WorldSystem>(new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+    sampler->m_biome_table = m_biome_table;
+    sampler->m_biomes_enabled = m_biomes_enabled;
+    return sampler;
 }
 
 SHIELD_WorldSystem::~SHIELD_WorldSystem() {
@@ -876,7 +923,9 @@ bool SHIELD_WorldSystem::publish_front_generation_batch(bool force) {
             if (chunk->get_state() == Luminumbra::ChunkState::Loading) {
                 set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
             }
-            if (m_far_world_changes) {
+            // Only an owner (e.g. a water-only backfill) can enter the
+            // published far source when Loading ends.
+            if (m_far_world_changes && chunk->has_simulation_authority()) {
                 m_far_world_changes->notify(chunk->get_coords(),
                                             World::FarWorldAuthorityChange::Membership);
             }
@@ -1198,7 +1247,7 @@ void SHIELD_WorldSystem::process_completed_promotion_jobs(bool force) {
                 // process_completed_meshing_jobs by ): pure
                 // generation output, not an edit — the dirty flag stays
                 // clear (matching GenerateChunkData's contract).
-                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                 const bool replaced_authority =
                     chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
                 chunk->sdf_data = std::move(chunk->pending_sdf_data);
@@ -1492,7 +1541,11 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
         auto river_fractal = NewWorldNoise<FastNoise::FractalRidged>();
         river_fractal->SetSource(NewWorldNoise<FastNoise::Simplex>());
         river_fractal->SetOctaveCount(2);
-        m_river_generator = river_fractal;
+        // A single meander field avoids doubling every course at ridged cusps.
+        if (m_params.surface_sampling_revision >= kClimateTerrainRevision)
+            m_river_generator = NewWorldNoise<FastNoise::Simplex>();
+        else
+            m_river_generator = river_fractal;
     } else {
         m_river_generator = {};
     }
@@ -1603,7 +1656,11 @@ std::optional<World::StructureSite> SHIELD_WorldSystem::LocateStructure(
     const std::string& type, int world_x, int world_z, int search_radius_cells) const {
     for (const World::StructureTemplatePool& pool : m_structure_pools) {
         if (pool.type == type) {
-            return World::LocateNearestSite(pool, m_seed, world_x, world_z, search_radius_cells);
+            const auto eligible = [&](const World::StructureSite& site) {
+                return !m_biome_table.has_cultures() || !AssembleSite(pool, site).empty();
+            };
+            return World::LocateNearestSite(
+                pool, m_seed, world_x, world_z, search_radius_cells, eligible);
         }
     }
     return std::nullopt;
@@ -1701,13 +1758,15 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
 
     const float base_level =
         EvaluateShapingSpline(m_params.continental_spline, noise.continentalness, 0.0f);
-    const float amplitude_multiplier =
+    float amplitude_multiplier =
         EvaluateShapingSpline(m_params.erosion_spline, noise.erosion, 1.0f);
     // Ridge term: peaks only where erosion is low (eroded land is flat).
     const float erosion_01 = std::clamp((noise.erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
     float ridge = EvaluateShapingSpline(m_params.peaks_spline, noise.peaks_valleys, 0.0f) *
                   m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
 
+    const bool climate_terrain = m_params.surface_sampling_revision >= kClimateTerrainRevision;
+    float basin = 0.0f;
     //  per-biome morphology: scale the ridge by the (continuous)
     // temperature field — cold ground (alpine) gets taller/rugged peaks, warm
     // lowlands gentler. Only the ridge term; smooth so no seams. Byte-identical
@@ -1719,12 +1778,33 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
                                                  m_seed + 8);
         const float cold01 = std::clamp(0.5f - 0.5f * temp, 0.0f, 1.0f);
         ridge *= 1.0f + m_params.biome_relief_strength * (2.0f * cold01 - 1.0f);
+        if (climate_terrain) {
+            // Continuous climate weights, independent of first-match palette edges.
+            // Wet, eroded lowlands settle towards water. Exposed cold uplands
+            // retain rock shoulders. Dry ground has subdued detail between benches.
+            const float humidity =
+                m_humidity_generator->GenSingle2D(world_x * m_params.humidity_frequency,
+                                                  world_z * m_params.humidity_frequency,
+                                                  m_seed + 9);
+            const float wet = smoothstep01(0.5f + humidity);
+            const float low = smoothstep01(0.65f - noise.continentalness);
+            const float strength = m_params.biome_relief_strength;
+            basin = strength * wet * low * erosion_01;
+            amplitude_multiplier *=
+                std::max(0.0f, 1.0f - strength * (0.45f * (1.0f - wet) + 0.6f * erosion_01));
+            ridge *= 1.0f - basin;
+        }
     }
 
+    // Limit the gradient contribution of high-amplitude FBM without clipping peaks.
+    if (climate_terrain)
+        amplitude_multiplier /= 1.0f + m_params.base_amplitude * m_params.base_frequency;
     sample.base_noise = noise.base_noise;
     float terrain_height = m_params.height_offset + base_level +
                            amplitude_multiplier * (sample.base_noise * m_params.base_amplitude) +
                            ridge;
+    if (climate_terrain)
+        terrain_height -= 14.0f * basin;
     //  cliffs: terrace the shaped height inside cliff zones (byte-identical
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
     if (complete_shaping) {
@@ -1736,7 +1816,8 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     if (m_params.island_mask_enabled) {
         sample.island_applied = true;
         sample.island_noise = noise.island_noise;
-        sample.island_mask = glm::smoothstep(0.1f, 0.25f, sample.island_noise);
+        sample.island_mask = climate_terrain ? glm::smoothstep(-0.25f, 0.55f, sample.island_noise)
+                                             : glm::smoothstep(0.1f, 0.25f, sample.island_noise);
         sample.final_height = glm::mix(m_params.height_offset, terrain_height, sample.island_mask);
     }
 
@@ -1845,7 +1926,8 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
                                                    zs.data(),
                                                    cells,
                                                    heights.data(),
-                                                   /*complete_shaping=*/false);
+                                                   m_params.surface_sampling_revision >=
+                                                       kClimateTerrainRevision);
         World::HydroErosionParams p;
         p.iterations = m_params.hydro_iterations;
         p.talus_height = m_params.hydro_talus_height;
@@ -2120,16 +2202,22 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
     const float a = h00 + (h10 - h00) * tx;
     const float b = h01 + (h11 - h01) * tx;
     const float surface = a + (b - a) * tz;
-    return surface - m_params.lake_bank_offset;
+    const float bank = surface - m_params.lake_bank_offset;
+    // WaterLevelAt also floors the lake at sea level. Deeper banks must
+    // not deepen a submerged basin after the water plane stops moving.
+    return m_params.surface_sampling_revision >= kClimateTerrainRevision ? std::max(SEA_LEVEL, bank)
+                                                                         : bank;
 }
 
-float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
+SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float world_x,
+                                                                        float world_z) const {
     // Initial surfaces only: finite hydrology never restores these levels after
     // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
     if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
         level = std::max(level, LakeSurfaceLevel(world_x, world_z));
     }
+    auto source = level > SEA_LEVEL ? WaterSource::Lake : WaterSource::Sea;
     const float influence = RiverInfluenceFromNoise(world_x, world_z);
     if (influence > 0.0f) {
         const auto shaped = ComputeShapedHeightSample(world_x, world_z);
@@ -2139,50 +2227,89 @@ float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
         const float bank_depth =
             std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
         const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
-        level = std::max(level, shaped.final_height + depth);
+        const float channel = shaped.final_height + depth;
+        if (channel > level) {
+            level = channel;
+            source = WaterSource::River;
+        }
     }
-    return level;
+    return {.source = source, .level = level};
+}
+
+float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
+    return GeneratedWaterAt(world_x, world_z).level;
+}
+
+bool SHIELD_WorldSystem::ValidWaterPosition(float x, float z) {
+    return std::isfinite(x) && std::isfinite(z) &&
+           std::abs(x) < World::kFarVolumeExactCoordinateLimitMeters &&
+           std::abs(z) < World::kFarVolumeExactCoordinateLimitMeters;
+}
+
+std::optional<SHIELD_WorldSystem::ResidentWater>
+SHIELD_WorldSystem::ResidentWaterAt(float world_x, float world_z) const {
+    if (!ValidWaterPosition(world_x, world_z))
+        return std::nullopt;
+    const auto coords = world_to_chunk_coords({world_x, 0, world_z});
+    const auto& columns = m_activation_index.columns();
+    const auto column = columns.find(horizontal_chunk_key(coords.x, coords.z));
+    if (column == columns.end())
+        return std::nullopt;
+
+    const auto sample = [&](const Chunk& chunk) -> std::optional<ResidentWater> {
+        if (!chunk.has_water_sim.load(std::memory_order_acquire))
+            return std::nullopt;
+        const int res = chunk.current_water_resolution.load(std::memory_order_acquire);
+        if (!IsBoundedWaterResolution(res))
+            return std::nullopt;
+        const auto cells = static_cast<std::size_t>(res * res);
+        if (chunk.water_bed_mm.size() != cells || chunk.water_depth_mm.size() != cells)
+            return std::nullopt;
+        const auto local = [res](float pos, int block, int size) {
+            const float offset = pos - static_cast<float>(block) * static_cast<float>(size);
+            const float cell = offset * static_cast<float>(res) / static_cast<float>(size);
+            return std::clamp(static_cast<int>(cell), 0, res - 1);
+        };
+        const int x = local(world_x, coords.x, CHUNK_SIZE_X);
+        const int z = local(world_z, coords.z, CHUNK_SIZE_Z);
+        const auto cell = static_cast<std::size_t>(z * res + x);
+        const std::int64_t bed = chunk.water_bed_mm[cell];
+        return ResidentWater{
+            .bed_mm = bed,
+            .level_mm = bed + chunk.water_depth_mm[cell],
+            .flow = chunk.water_flow_data.size() == cells ? chunk.water_flow_data[cell] : Vec2(0),
+            .revision = chunk.water_revision()};
+    };
+    // Match mesh ownership, using complete integer grids even before the float
+    // mirror is ready. A stale lower slab must never refill a drained owner.
+    const auto& layers = column->second.water_layers;
+    if (const auto zero = layers.find(0); zero != layers.end()) {
+        if (auto water = sample(*zero->second))
+            return water;
+    }
+    for (const auto& [y, layer] : layers) {
+        if (y != 0) {
+            if (auto water = sample(*layer))
+                return water;
+        }
+    }
+    return std::nullopt;
 }
 
 bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
-    if (!std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) || !std::isfinite(world_pos.z))
+    if (!ValidWaterPosition(world_pos.x, world_pos.z) || !std::isfinite(world_pos.y))
         return false;
-    const IVec3 column = world_to_chunk_coords(world_pos);
-    bool has_live_grid = false;
-    for (const auto& [id, chunk] : m_streaming_state.chunks) {
-        (void)id;
-        if (!chunk || !chunk->has_water_sim.load(std::memory_order_acquire))
-            continue;
-        const IVec3 coords = chunk->get_coords();
-        if (coords.x != column.x || coords.z != column.z)
-            continue;
-        const int res = chunk->current_water_resolution.load(std::memory_order_relaxed);
-        if (!IsBoundedWaterResolution(res))
-            continue;
-        const std::size_t side = static_cast<std::size_t>(res);
-        if (chunk->water_bed_mm.size() != side * side ||
-            chunk->water_depth_mm.size() != side * side)
-            continue;
-        has_live_grid = true;
-        const float lx = world_pos.x - static_cast<float>(coords.x * CHUNK_SIZE_X);
-        const float lz = world_pos.z - static_cast<float>(coords.z * CHUNK_SIZE_Z);
-        const int x =
-            std::clamp(static_cast<int>(lx * static_cast<float>(res) / CHUNK_SIZE_X), 0, res - 1);
-        const int z =
-            std::clamp(static_cast<int>(lz * static_cast<float>(res) / CHUNK_SIZE_Z), 0, res - 1);
-        const std::size_t cell = static_cast<std::size_t>(z) * side + static_cast<std::size_t>(x);
-        const float bed = static_cast<float>(chunk->water_bed_mm[cell]) / 1000.0f;
-        const float depth = static_cast<float>(chunk->water_depth_mm[cell]) / 1000.0f;
-        if (depth > 0.05f && world_pos.y >= bed && world_pos.y < bed + depth - 0.05f)
-            return true;
+    if (const auto live = ResidentWaterAt(world_pos.x, world_pos.z)) {
+        const float bed = static_cast<float>(live->bed_mm) / 1000.0f;
+        const float surface = static_cast<float>(live->level_mm - kImmersionMarginMm) / 1000.0f;
+        return world_pos.y >= bed && world_pos.y < surface;
     }
-    if (has_live_grid)
-        return false; // a dry/drained live cell overrides the worldgen rest level
+    constexpr float margin = static_cast<float>(kImmersionMarginMm) / 1000.0f;
     const float surface = WaterLevelAt(world_pos.x, world_pos.z);
-    if (world_pos.y >= surface - 0.05f)
+    if (world_pos.y >= surface - margin)
         return false;
     const float bed = GetTerrainHeightAt(world_pos.x, world_pos.z);
-    return world_pos.y >= bed && surface > bed + 0.05f;
+    return world_pos.y >= bed && surface > bed + margin;
 }
 
 float SHIELD_WorldSystem::LakeCarveAmount(float final_height,
@@ -2224,6 +2351,60 @@ float SHIELD_WorldSystem::CliffTerracedHeight(float world_x, float world_z, floa
     return height + (terraced - height) * mask;
 }
 
+namespace {
+float CombineCaveDensity(const TerrainGenParams& params,
+                         float terrain_density,
+                         float effective_cap,
+                         float feature_carve,
+                         float cheese,
+                         float sp,
+                         float w) {
+    float density = apply_cave_field(terrain_density, cheese, params, effective_cap, feature_carve);
+
+    // SPAGHETTI tunnels: |noise| small => near a tunnel centerline => air. Seed +20 keeps
+    // the tunnel field decorrelated from the cheese field (m_seed + 1).
+    const float thickness = std::max(1e-4f, params.spaghetti_thickness);
+    const float edge = thickness - std::abs(sp); // >0 inside the tunnel, peak at the centerline
+    if (edge > 0.0f) {
+        const float tunnel_density = (edge / thickness) * params.cave_carve_value;
+        // Respect the per-column surface cap exactly like the cheese field (no surface breaches).
+        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
+        const float capped = terrain_density + (tunnel_density - terrain_density) * cap_blend;
+        density = std::max(density, capped);
+    }
+
+    // WORLEY CHEESE caverns: big ROUNDED rooms at cell interiors. / (Index0Div1) is small
+    // at a cell centre -> carve an open room; ->1 at the cell wall -> stone. Low frequency =>
+    // dramatic chambers. Composed via the same surface cap + max as the cheese/spaghetti terms.
+
+    const float room = params.worley_threshold - w; // >0 inside a room (w below threshold)
+    if (room > 0.0f) {
+        const float room_density =
+            (room / std::max(1e-4f, params.worley_threshold)) * params.cave_carve_value;
+        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
+        const float capped = terrain_density + (room_density - terrain_density) * cap_blend;
+        density = std::max(density, capped);
+    }
+
+    if (params.surface_sampling_revision >= kCaveRoofTerrainRevision && feature_carve > 0) {
+        // The noise cap measures depth from the uncut heightmap. A shaft can
+        // reach through that cap. Keep two metres of solid on the rock side of
+        // the signed opening surface before allowing any noise channel to win.
+        constexpr float roof_m = 2.0f;
+        const float opening = terrain_density + feature_carve;
+        density = std::max(opening, std::min(density, -opening - roof_m));
+    }
+    return density;
+}
+
+void ValidateFarDensityPosition(const Vec3& wp, float surface_h) {
+    for (float component : {wp.x, wp.y, wp.z, surface_h})
+        if (!std::isfinite(component) ||
+            std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 64)
+            throw std::invalid_argument("Invalid pristine far density coordinate");
+}
+} // namespace
+
 //  shared surface-break sampler. Scans the fixed 3x3 doline-cell neighborhood
 // around world_pos, decodes each cell deterministically, and combines features with
 // order-free ops (min cap, max carve). For each feature it runs an
@@ -2244,6 +2425,8 @@ float SHIELD_WorldSystem::EvaluateCaveDensity(const Vec3& wp,
     if (cave_surface_blend(terrain_density, effective_cap) == 0.0f) {
         if (feature_carve <= 0.0f)
             return terrain_density;
+        if (m_params.surface_sampling_revision >= kClimateTerrainRevision)
+            return terrain_density + feature_carve;
         return exp_smax(terrain_density, -feature_carve, m_params.carve_smoothness);
     }
     // Cheese BODY field shared by scalar and batch samplers.
@@ -2254,46 +2437,25 @@ float SHIELD_WorldSystem::EvaluateCaveDensity(const Vec3& wp,
                                                              wp.y * m_params.cave_frequency,
                                                              wp.z * m_params.cave_frequency,
                                                              m_seed + 1);
-    float density =
-        apply_cave_field(terrain_density, cheese, m_params, effective_cap, feature_carve);
-
-    // SPAGHETTI tunnels: |noise| small => near a tunnel centerline => air. Seed +20 keeps
-    // the tunnel field decorrelated from the cheese field (m_seed + 1).
     const float sp = m_spaghetti_generator->GenSingle3D(wp.x * m_params.spaghetti_frequency,
                                                         wp.y * m_params.spaghetti_frequency,
                                                         wp.z * m_params.spaghetti_frequency,
                                                         m_seed + 20);
-    const float thickness = std::max(1e-4f, m_params.spaghetti_thickness);
-    const float edge = thickness - std::abs(sp); // >0 inside the tunnel, peak at the centerline
-    if (edge > 0.0f) {
-        const float tunnel_density = (edge / thickness) * m_params.cave_carve_value;
-        // Respect the per-column surface cap exactly like the cheese field (no surface breaches).
-        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
-        const float capped = terrain_density + (tunnel_density - terrain_density) * cap_blend;
-        density = std::max(density, capped);
-    }
-
-    // WORLEY CHEESE caverns: big ROUNDED rooms at cell interiors. / (Index0Div1) is small
-    // at a cell centre -> carve an open room; ->1 at the cell wall -> stone. Low frequency =>
-    // dramatic chambers. Composed via the same surface cap + max as the cheese/spaghetti terms.
-
     const float w = m_worley_generator->GenSingle3D(wp.x * m_params.worley_frequency,
                                                     wp.y * m_params.worley_frequency,
                                                     wp.z * m_params.worley_frequency,
                                                     m_seed + 21);
-    const float room = m_params.worley_threshold - w; // >0 inside a room (w below threshold)
-    if (room > 0.0f) {
-        const float room_density =
-            (room / std::max(1e-4f, m_params.worley_threshold)) * m_params.cave_carve_value;
-        const float cap_blend = cave_surface_blend(terrain_density, effective_cap);
-        const float capped = terrain_density + (room_density - terrain_density) * cap_blend;
-        density = std::max(density, capped);
-    }
-
-    return density;
+    return CombineCaveDensity(
+        m_params, terrain_density, effective_cap, feature_carve, cheese, sp, w);
 }
 
 float SHIELD_WorldSystem::AnalyticSurfaceOpeningDensity(const Vec3& wp, float surface_h) const {
+    bool inside;
+    return AnalyticOpeningAt(wp, surface_h, inside);
+}
+
+float SHIELD_WorldSystem::AnalyticOpeningAt(const Vec3& wp, float surface_h, bool& inside) const {
+    inside = false;
     for (float component : {wp.x, wp.y, wp.z, surface_h})
         if (!std::isfinite(component) ||
             std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 64)
@@ -2319,11 +2481,14 @@ float SHIELD_WorldSystem::AnalyticSurfaceOpeningDensity(const Vec3& wp, float su
             const float distance = std::sqrt(x * x + z * z);
             if (distance >= f.radius)
                 continue;
+            inside = true;
             const float depth = surface_h - wp.y;
             const float sd =
                 f.shaft ? sdVerticalCapsule(distance, depth, 0.0f, f.depth, f.radius * 0.45f)
                         : sdCappedCone(distance,
-                                       depth - f.depth * 0.5f,
+                                       m_params.surface_sampling_revision >= kClimateTerrainRevision
+                                           ? f.depth * 0.5f - depth
+                                           : depth - f.depth * 0.5f,
                                        0.0f,
                                        f.depth * 0.5f,
                                        f.radius * 0.15f,
@@ -2343,10 +2508,7 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     if ((spacing != 4 && spacing != 8 && spacing != 16 && spacing != 32 && spacing != 64) ||
         (mode != World::FarCaveMode::BandLimited && mode != World::FarCaveMode::BoxFiltered))
         throw std::invalid_argument("Invalid pristine far density sampling mode");
-    for (float component : {wp.x, wp.y, wp.z, surface_h})
-        if (!std::isfinite(component) ||
-            std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 64)
-            throw std::invalid_argument("Invalid pristine far density coordinate");
+    ValidateFarDensityPosition(wp, surface_h);
     if (spacing <= 8)
         return get_density_at_from_precalculated(wp, surface_h);
     const float terrain = wp.y - surface_h;
@@ -2370,6 +2532,138 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     });
     const float filtered = terrain + carve;
     return std::max(filtered, analytic);
+}
+
+void FarDensityRow::Sample(const World::FarVolumePosition& first,
+                           std::uint32_t spacing,
+                           World::FarCaveMode mode,
+                           std::size_t x,
+                           std::span<const float> heights,
+                           std::span<World::FarVolumeSample> output) {
+    if (output.size() > kBatch || heights.size() != output.size() ||
+        x > taps_.size() - output.size())
+        throw std::invalid_argument("Invalid far density row");
+    const auto& params = world_.get_params();
+    const bool filtered = spacing > 8;
+    const bool noise =
+        params.caves_enabled && (spacing <= 16 || mode == World::FarCaveMode::BoxFiltered);
+    const auto position = [&](std::size_t i) {
+        return Vec3(static_cast<float>(first.x + static_cast<std::int64_t>(i) * spacing),
+                    static_cast<float>(first.y),
+                    static_cast<float>(first.z));
+    };
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        const auto p = position(i);
+        const auto material = p.y < heights[i] - 4.0f
+                                  ? MaterialType::Stone
+                                  : world_.SurfaceVertexMaterial(p.x, p.z, heights[i]);
+        output[i].material = static_cast<std::uint8_t>(material);
+        ValidateFarDensityPosition(p, heights[i]);
+        if (!params.caves_enabled) {
+            output[i].density = p.y - heights[i];
+        } else if (filtered) {
+            auto& column = taps_[x + i];
+            // The opening SDF varies with Y. Its finite horizontal footprint
+            // does not. Reuse only a proven miss, never a sampled density.
+            output[i].density =
+                column.z == first.z && !column.inside_footprint
+                    ? p.y - heights[i]
+                    : world_.AnalyticOpeningAt(p, heights[i], column.inside_footprint);
+            if (!noise)
+                column.z = first.z;
+        }
+    }
+    if (!noise)
+        return;
+
+    // Use the very same scaled inputs and noise nodes as EvaluateCaveDensity.
+    // FastNoise may read a full vector at the tail of a partial row.
+    constexpr auto capacity = kBatch * 8;
+    std::array<Vec3, capacity> positions;
+    std::array<float, capacity> base, cap, carve;
+    const std::size_t width = filtered ? 8 : 1;
+    const auto count = width * output.size();
+    const float offset = static_cast<float>(spacing) * 0.25f;
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        const auto p = position(i);
+        auto& column = taps_[x + i];
+        if (!filtered) {
+            const auto feature =
+                column.z == first.z && !column.inside_footprint
+                    ? SHIELD_WorldSystem::SurfaceBreakSample{kCaveSurfaceCapDepth, 0.0f}
+                    : world_.sample_surface_breaks(p, heights[i]);
+            column.z = first.z;
+            column.inside_footprint = feature.inside_footprint;
+            positions[i] = p;
+            base[i] = p.y - heights[i];
+            cap[i] = feature.effective_cap;
+            carve[i] = feature.carve;
+            continue;
+        }
+        // Match BoxFilterFarVolumeCarve's Z, Y, X loop, including summation order.
+        for (std::size_t tap = 0; tap < 8; ++tap) {
+            const auto j = i * 8 + tap;
+            const auto q = p + Vec3(tap & 1 ? offset : -offset,
+                                    tap & 2 ? offset : -offset,
+                                    tap & 4 ? offset : -offset);
+            auto& sample = column.taps[(tap >> 2) * 2 + (tap & 1)];
+            if (column.z != first.z && !(tap & 2)) {
+                sample.height = world_.GetTerrainHeightAt(q.x, q.z);
+                sample.cap = world_.sample_surface_breaks(q, sample.height).effective_cap;
+            }
+            positions[j] = q;
+            base[j] = q.y - sample.height;
+            cap[j] = sample.cap;
+            carve[j] = 0.0f;
+        }
+        column.z = first.z;
+    }
+
+    using Buffer = std::array<float, capacity + kNoiseSimdWidth>;
+    Buffer xs{}, ys{}, zs{}, cheese, spaghetti, worley;
+    const auto generate = [&](const auto& node, float frequency, int seed, Buffer& values) {
+        for (std::size_t i = 0; i < count; ++i) {
+            xs[i] = positions[i].x * frequency;
+            ys[i] = positions[i].y * frequency;
+            zs[i] = positions[i].z * frequency;
+        }
+        node->GenPositionArray3D(values.data(),
+                                 static_cast<int>(count),
+                                 xs.data(),
+                                 ys.data(),
+                                 zs.data(),
+                                 0.0f,
+                                 0.0f,
+                                 0.0f,
+                                 seed);
+    };
+    generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
+    generate(
+        world_.m_spaghetti_generator, params.spaghetti_frequency, world_.m_seed + 20, spaghetti);
+    generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        double sum = 0;
+        for (std::size_t j = i * width; j < (i + 1) * width; ++j) {
+            const auto density =
+                cave_surface_blend(base[j], cap[j]) == 0.0f
+                    ? world_.EvaluateCaveDensity(positions[j], base[j], cap[j], carve[j])
+                    : CombineCaveDensity(
+                          params, base[j], cap[j], carve[j], cheese[j], spaghetti[j], worley[j]);
+            if (filtered) {
+                const float value = std::max(0.0f, density - base[j]);
+                if (!std::isfinite(value))
+                    throw std::invalid_argument("Invalid far-volume carve contribution");
+                sum += value;
+            } else {
+                output[i].density = density;
+            }
+        }
+        if (filtered) {
+            const float terrain = position(i).y - heights[i];
+            output[i].density =
+                std::max(terrain + static_cast<float>(sum * 0.125), output[i].density);
+        }
+    }
 }
 
 float SHIELD_WorldSystem::SurfaceBreakCellSize() const {
@@ -2459,6 +2753,7 @@ SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks
             if (dist2 >= f.radius * f.radius) {
                 continue; // outside this feature's finite support
             }
+            out.inside_footprint = true;
             const float dist = std::sqrt(dist2);
             const float t = 1.0f - (dist / f.radius); // 1 at center -> 0 at rim
 
@@ -2480,7 +2775,14 @@ SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks
                 const float cap_here =
                     kCaveSurfaceCapDepth +
                     (m_params.entrance_min_cap - kCaveSurfaceCapDepth) * smoothstep01(t);
-                min_cap = std::min(min_cap, cap_here);
+                const float proximity =
+                    m_params.surface_sampling_revision >= kClimateTerrainRevision
+                        ? smoothstep01((cave_val - m_params.cave_threshold) * 10.0f)
+                        : 1.0f;
+                min_cap = std::min(min_cap,
+                                   proximity == 1.0f
+                                       ? cap_here
+                                       : glm::mix(kCaveSurfaceCapDepth, cap_here, proximity));
             }
 
             // SINKHOLE carve (always, gated by footprint): a funnel/shaft whose mouth
@@ -2499,11 +2801,23 @@ SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks
                 // Inverted capped cone: wide at the surface (top), narrow at the floor.
                 // Cone center is at half-depth below the surface.
                 const float h = f.depth * 0.5f;
-                const float cone_y = ry - h; // shift so cone spans [0, depth]
+                const float cone_y = m_params.surface_sampling_revision >= kClimateTerrainRevision
+                                         ? h - ry
+                                         : ry - h; // shift so cone spans [0, depth]
                 sd = sdCappedCone(dist, cone_y, 0.0f, h, f.radius * 0.15f, f.radius);
             }
-            const float carve_here = std::max(0.0f, -sd);
-            max_carve = std::max(max_carve, carve_here);
+            if (m_params.surface_sampling_revision >= kClimateTerrainRevision) {
+                // Positive air, including at a hard (zero smoothing) mouth.
+                // Carry the increase over uncut terrain. Fade the signed field
+                // at its finite support and round only the intersection lip.
+                const float blend = smoothstep01(t * 5.0f);
+                const float width = m_params.carve_smoothness;
+                const float overlap = std::max(0.0f, width - std::abs(ry - sd));
+                const float round = width > 0.0f ? (overlap / width) * overlap * 0.25f : 0.0f;
+                max_carve = std::max(max_carve, blend * (std::max(0.0f, ry - sd) + round));
+            } else {
+                max_carve = std::max(max_carve, std::max(0.0f, -sd));
+            }
         }
     }
     out.effective_cap = min_cap;
@@ -2770,9 +3084,9 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
     }
 }
 
-SHIELD_WorldSystem::ClimateSample SHIELD_WorldSystem::ComputeClimateSample(float world_x,
-                                                                           float world_z) const {
-    ClimateSample climate;
+World::BiomeClimate SHIELD_WorldSystem::ComputeClimateSample(float world_x, float world_z) const {
+    World::BiomeClimate climate{};
+    auto& [continentalness, erosion, peaks_valleys, temperature, humidity] = climate;
 
     // continentalness/erosion REUSE the +3/+4 shaping noises sampled at the
     // unwarped column, and peaks/valleys reuses the +5 ridged noise at the
@@ -2790,22 +3104,21 @@ SHIELD_WorldSystem::ClimateSample SHIELD_WorldSystem::ComputeClimateSample(float
     const float sample_x = world_x + warp_x;
     const float sample_z = world_z + warp_z;
 
-    climate.continentalness =
+    continentalness =
         m_continentalness_generator->GenSingle2D(world_x * m_params.continentalness_frequency,
                                                  world_z * m_params.continentalness_frequency,
                                                  m_seed + 3);
-    climate.erosion = m_erosion_generator->GenSingle2D(
+    erosion = m_erosion_generator->GenSingle2D(
         world_x * m_params.erosion_frequency, world_z * m_params.erosion_frequency, m_seed + 4);
-    climate.peaks_valleys = m_peaks_generator->GenSingle2D(
+    peaks_valleys = m_peaks_generator->GenSingle2D(
         sample_x * m_params.peaks_frequency, sample_z * m_params.peaks_frequency, m_seed + 5);
 
     // Temperature (+8) and humidity (+9) are new 2D climate noises, sampled at
     // the unwarped column so the climate macro-structure is stable.
-    climate.temperature =
-        m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
-                                             world_z * m_params.temperature_frequency,
-                                             m_seed + 8);
-    climate.humidity = m_humidity_generator->GenSingle2D(
+    temperature = m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
+                                                       world_z * m_params.temperature_frequency,
+                                                       m_seed + 8);
+    humidity = m_humidity_generator->GenSingle2D(
         world_x * m_params.humidity_frequency, world_z * m_params.humidity_frequency, m_seed + 9);
     return climate;
 }
@@ -2814,12 +3127,40 @@ u8 SHIELD_WorldSystem::BiomeIdAt(float world_x, float world_z) const {
     if (!m_biomes_enabled || m_biome_table.empty()) {
         return World::kNoBiome;
     }
-    const ClimateSample climate = ComputeClimateSample(world_x, world_z);
-    return m_biome_table.lookup(climate.continentalness,
-                                climate.erosion,
-                                climate.peaks_valleys,
-                                climate.temperature,
-                                climate.humidity);
+    const auto c = ComputeClimateSample(world_x, world_z);
+    return m_biome_table.lookup(c[0], c[1], c[2], c[3], c[4]);
+}
+
+World::BiomeClimateSample SHIELD_WorldSystem::BiomeClimateAt(float x, float z) const {
+    if (!m_biomes_enabled || m_biome_table.empty()) {
+        return {};
+    }
+    World::BiomeClimateSample sample;
+    sample.values = ComputeClimateSample(x, z);
+    if (m_biome_table.blend_width_m() > 0) {
+        const auto east = ComputeClimateSample(x + 1, z);
+        const auto north = ComputeClimateSample(x, z + 1);
+        for (std::size_t i = 0; i < sample.values.size(); ++i) {
+            const float dx = east[i] - sample.values[i];
+            const float dz = north[i] - sample.values[i];
+            sample.rates[i] = std::sqrt(dx * dx + dz * dz);
+        }
+    }
+    return sample;
+}
+
+World::BiomeBlend SHIELD_WorldSystem::BiomeBlendAt(float x, float z) const {
+    if (!m_biomes_enabled) {
+        return {};
+    }
+    return m_biome_table.blend(BiomeClimateAt(x, z));
+}
+
+u8 SHIELD_WorldSystem::SurfaceBiomeIdAt(float x, float z) const {
+    if (m_biome_table.blend_width_m() == 0) {
+        return BiomeIdAt(x, z);
+    }
+    return m_biome_table.surface_biome(BiomeBlendAt(x, z), m_seed, x, z);
 }
 
 const World::BiomeReverb& SHIELD_WorldSystem::BiomeReverbAt(float world_x, float world_z) const {
@@ -2848,6 +3189,24 @@ float SHIELD_WorldSystem::RiverInfluenceFromNoise(float world_x, float world_z) 
     if (band <= 0.0f) {
         return 1.0f;
     }
+    if (m_params.surface_sampling_revision >= kClimateTerrainRevision) {
+        // A band starting at the fold has a single bed. A detached band has two
+        // banks. Fade streams across dry divides to leave connected crossings.
+        const float t = (pv - m_params.river_pv_min) / band;
+        // As the lower bank leaves the fold, widen it continuously from
+        // zero to half the band instead of jumping the bed to the midpoint.
+        const float center = std::min(0.5f, (m_params.river_pv_min + 1.0f) / band);
+        const float course = t < center ? t / center : (1.0f - t) / (1.0f - center);
+        const float wet =
+            m_humidity_generator && m_params.biome_relief_enabled
+                ? m_humidity_generator->GenSingle2D(world_x * m_params.humidity_frequency,
+                                                    world_z * m_params.humidity_frequency,
+                                                    m_seed + 9)
+                : m_erosion_generator->GenSingle2D(world_x * m_params.erosion_frequency,
+                                                   world_z * m_params.erosion_frequency,
+                                                   m_seed + 4);
+        return smoothstep01(course) * smoothstep01((wet + 0.24f) * 4.0f);
+    }
     // Triangular ramp peaking at the band center (channel thalweg).
     const float t = (pv - m_params.river_pv_min) / band; // 0..1 across the band
     const float influence = 1.0f - std::abs(2.0f * t - 1.0f);
@@ -2875,7 +3234,9 @@ MaterialType SHIELD_WorldSystem::SurfaceMaterialForColumn(float world_y,
     // same float-op sequence) but maps each band to the biome palette: the
     // waterline/sand band -> underwater, the surface skin -> top, the shallow
     // subsurface -> filler, the deep interior -> depth.
-    if (world_y < 34.0f && final_height < 36.0f) {
+    if (m_params.surface_sampling_revision >= kClimateTerrainRevision
+            ? final_height <= SEA_LEVEL
+            : world_y < 34.0f && final_height < 36.0f) {
         return static_cast<MaterialType>(palette.underwater);
     }
     const float depth = final_height - world_y;
@@ -2899,14 +3260,14 @@ MaterialType SHIELD_WorldSystem::SurfaceVertexMaterial(float world_x,
     //      at depth 0.35 m the surface-capped cave field never carves (cap
     //      blend == 0 below 18 m), so final_density < 0 -> the sample is solid
     //      and sample.material == SurfaceMaterialForColumn(y=terrain_height-0.35,
-    //      final_height, BiomeIdAt, RiverInfluence>0.25). For !rivers_enabled
+    //      final_height, SurfaceBiomeIdAt, RiverInfluence>0.25). For !rivers_enabled
     //      final_height == terrain_height (the cached heightmap value).
     //   2. if that material is not Air/Water, return it.
     //   3. otherwise reclassify at depth 0.1 m:
     //      SurfaceMaterialForColumn(y=terrain_height-0.1, final_height,...).
     // Reproducing those two SurfaceMaterialForColumn calls here skips the
     // redundant shaped-height recompute inside SampleWorldGenLayers.
-    const u8 biome_id = BiomeIdAt(world_x, world_z);
+    const u8 biome_id = SurfaceBiomeIdAt(world_x, world_z);
     const bool river_bank = RiverInfluenceFromNoise(world_x, world_z) > 0.25f;
     const MaterialType solid_material =
         SurfaceMaterialForColumn(terrain_height - 0.35f, terrain_height, biome_id, river_bank);
@@ -3116,7 +3477,8 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
     // Climate (temperature +8, humidity +9) for the biome lookup, when biomes
     // are enabled. Sampled at the unwarped column.
     std::vector<float> temperature, humidity;
-    if (m_biomes_enabled && !m_biome_table.empty()) {
+    const bool blend = m_biomes_enabled && m_biome_table.blend_width_m() > 0;
+    if (m_biomes_enabled && !m_biome_table.empty() && !blend) {
         temperature.resize(pad);
         humidity.resize(pad);
         std::vector<float> temp_x(pad), temp_y(pad), hum_x(pad), hum_y(pad);
@@ -3191,7 +3553,10 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
 
         // Biome id (batched climate + the reused +3/+4/+5 shaping noises).
         u8 biome_id = World::kNoBiome;
-        if (m_biomes_enabled && !m_biome_table.empty()) {
+        if (blend) {
+            // Share the scalar rate estimate and seeded draw at every mesh resolution.
+            biome_id = SurfaceBiomeIdAt(p.x, p.z);
+        } else if (m_biomes_enabled && !m_biome_table.empty()) {
             biome_id = m_biome_table.lookup(
                 continentalness[i], erosion[i], peaks_noise[i], temperature[i], humidity[i]);
         }
@@ -3581,11 +3946,6 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
         float distance_sq = 0.0f;
     };
 
-    std::vector<MeshingCandidate> meshing_candidates;
-    meshing_candidates.reserve(MAX_CHUNKS_TO_PROCESS_PER_FRAME * 2);
-    std::vector<MeshingWorkItem> chunks_to_mesh_jobs;
-    chunks_to_mesh_jobs.reserve(MAX_CHUNKS_TO_PROCESS_PER_FRAME);
-
     //  streaming elision GATE. Run the Step-2/3 meshing-candidate pass only when something
     // the pass cares about changed since it last fully drained. RUN signals are deterministic +
     // main-thread-observed (NO job-completion timing — the attempt-#1 trap): a dirty-generation
@@ -3603,9 +3963,13 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                    activation_ran_this_tick || !m_last_pass_drained;
     propagate_column_water_mesh_invalidations();
     const bool water_mesh_dirty = m_water_system && !m_water_system->mesh_invalidations().empty();
-    m_last_anchor_positions = anchor_positions;
+    if (anchor_changed)
+        m_last_anchor_positions = anchor_positions;
     m_last_chunk_count = m_streaming_state.chunks.size();
     if (full_meshing_scan || water_mesh_dirty || deferred_meshing_pending()) {
+        std::vector<MeshingCandidate> meshing_candidates;
+        meshing_candidates.reserve(MAX_CHUNKS_TO_PROCESS_PER_FRAME * 2);
+        std::vector<MeshingWorkItem> chunks_to_mesh_jobs;
         const auto required_transition_faces = [this](const Chunk& chunk, int lod_level) {
             return RequiredTransitionFaces(
                 m_activation_index, chunk, lod_level, get_lod_step_for_level(lod_level));
@@ -3622,7 +3986,17 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
             deferred_indices.emplace(m_deferred_meshing[index].chunk->get_id(), index);
         }
 
-        // Chunk state logging removed from hot path - too expensive
+        // Project each anchor once per pass. Keep the common single-anchor
+        // case allocation-free and defer its distance until the chunk is selected.
+        const bool single_anchor = anchor_positions.size() == 1;
+        const IVec3 single_chunk =
+            single_anchor ? world_to_chunk_coords(anchor_positions.front()) : IVec3(0);
+        std::vector<IVec3> anchor_chunks;
+        if (anchor_positions.size() > 1) {
+            anchor_chunks.reserve(anchor_positions.size());
+            for (const auto& anchor : anchor_positions)
+                anchor_chunks.push_back(world_to_chunk_coords(anchor));
+        }
 
         bool skipped_pending_lod_recheck = false;
         const auto collect_candidate = [&](const std::shared_ptr<Chunk>& chunk_ptr) {
@@ -3638,21 +4012,19 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 return;
             }
 
-            // Closest anchor to this chunk (multi-anchor LOD: the finest detail any anchor
-            // demands wins). One anchor -> that anchor, identical to the historical
-            // camera_position.
-            Vec3 closest_anchor = anchor_positions.empty() ? Vec3(0.0f) : anchor_positions[0];
-            if (anchor_positions.size() > 1) {
-                const IVec3 lod_chunk = chunk_ptr->get_coords();
-                float best = 1e30f;
-                for (const Vec3& a : anchor_positions) {
-                    const IVec3 d = lod_chunk - world_to_chunk_coords(a);
-                    const float ds =
-                        static_cast<float>(horizontal_distance_sq(d.x, d.z) + d.y * d.y);
-                    if (ds < best) {
-                        best = ds;
-                        closest_anchor = a;
-                    }
+            // LOD and queue priority use the same nearest chunk. Preserve the
+            // first exact anchor position on ties for continuous LOD hysteresis.
+            const auto distance_to = [&](const IVec3& anchor) {
+                const IVec3 d = chunk_ptr->get_coords() - anchor;
+                return static_cast<float>(horizontal_distance_sq(d.x, d.z) + d.y * d.y);
+            };
+            Vec3 closest_anchor = anchor_positions.empty() ? Vec3(0.0f) : anchor_positions.front();
+            float distance_sq = 1e30f;
+            for (std::size_t i = 0; i < anchor_chunks.size(); ++i) {
+                const float distance = distance_to(anchor_chunks[i]);
+                if (distance < distance_sq) {
+                    distance_sq = distance;
+                    closest_anchor = anchor_positions[i];
                 }
             }
 
@@ -3753,17 +4125,8 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 const int vertical_surface_distance =
                     chunk_y > span.max_y ? chunk_y - span.max_y
                                          : (chunk_y < span.min_y ? span.min_y - chunk_y : 0);
-                // Meshing priority by distance to the CLOSEST anchor (multi-anchor). One
-                // anchor -> identical to the historical camera-relative distance.
-                const IVec3 mc_coords = chunk_ptr->get_coords();
-                float distance_sq = 1e30f;
-                for (const Vec3& a : anchor_positions) {
-                    const IVec3 delta = mc_coords - world_to_chunk_coords(a);
-                    distance_sq =
-                        std::min(distance_sq,
-                                 static_cast<float>(horizontal_distance_sq(delta.x, delta.z) +
-                                                    delta.y * delta.y));
-                }
+                if (single_anchor)
+                    distance_sq = distance_to(single_chunk);
                 meshing_candidates.push_back({chunk_ptr,
                                               required_lod,
                                               state == Luminumbra::ChunkState::Ready &&
@@ -3933,6 +4296,7 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
             const std::size_t budget =
                 std::min(meshing_candidates.size(),
                          static_cast<std::size_t>(m_last_streaming_budget_stats.meshing_budget));
+            chunks_to_mesh_jobs.reserve(budget);
             for (std::size_t i = 0; i < budget; ++i) {
                 // The sort places hole-fill candidates (no active mesh) first,
                 // nearest surface band first, so the capped High prefix is
@@ -4004,23 +4368,35 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
         int collision_meshes_attempted_this_frame = 0;
         bool collision_refused = false;
         const auto& candidates = m_activation_index.collision_candidates();
+        std::array<Luminumbra::Chunk*, MAX_COLLISION_MESHES_PER_FRAME> batch_chunks{};
+        std::array<Luminumbra::Chunk*, MAX_COLLISION_MESHES_PER_FRAME> observed_chunks{};
+        std::size_t batch_count = 0;
+        std::size_t observed_count = 0;
         for (auto candidate = candidates.begin();
              candidate != candidates.end() &&
              collision_meshes_attempted_this_frame < MAX_COLLISION_MESHES_PER_FRAME;) {
             const auto id = *candidate;
-            ++candidate; // Publication below may erase the current candidate.
+            ++candidate;
             ++collision_meshes_attempted_this_frame;
             const auto& chunk_ptr = m_streaming_state.chunks.at(id);
+            observed_chunks[observed_count++] = chunk_ptr.get();
             if (chunk_ptr->get_state() == ChunkState::Ready && !chunk_ptr->has_collision.load()) {
                 // Only create collision once the chunk is sim-available at
                 // LOD0 ( : predicate centralized — collision is
                 // built from the HEIGHTMAP; sim_available_lod0 is the single
                 // place the availability definition lives).
                 if (sim_available_lod0(*chunk_ptr)) {
-                    collision_refused |= !replace_chunk_collision(*physics_system, *chunk_ptr);
+                    batch_chunks[batch_count++] = chunk_ptr.get();
                 }
             }
-            m_activation_index.observe_lifecycle(*chunk_ptr);
+        }
+        if (batch_count > 0) {
+            collision_refused = !refresh_chunk_collisions_batch(
+                *physics_system,
+                std::span<Luminumbra::Chunk* const>(batch_chunks.data(), batch_count));
+        }
+        for (std::size_t i = 0; i < observed_count; ++i) {
+            m_activation_index.observe_collision(*observed_chunks[i]);
         }
         // Both refused attempts and successful creations consume the frame budget.
         // Only draining the candidate index without refusals completes this pass.
@@ -4225,6 +4601,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
         // dedupes a chunk reached from multiple anchors and upgrades it to the CLOSEST
         // anchor's priority metrics; a chunk wanted by ANY anchor is enumerated.
         // One anchor -> the historical single-disc scan, unchanged.
+        std::unordered_set<u64> surface_centres;
+        std::size_t columns_per_disc = 0;
         for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
             const IVec3 camera_chunk = camera_chunks[ai];
             // Surface streaming alone never requests deeper cave chunks. Once the
@@ -4251,6 +4629,13 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                     }
                 }
             }
+            // Surface priority depends only on X/Z. Stacked anchors still
+            // contribute their own cave cubes above and exact generation LOD
+            // below, but another identical disc cannot change the wanted set.
+            const auto centre =
+                World::ActivationResidencyIndex::column_key(camera_chunk.x, camera_chunk.z);
+            if (anchors.size() > 1 && !surface_centres.insert(centre).second)
+                continue;
             for (int dz = -target_radius; dz <= target_radius; ++dz) {
                 for (int dx = -target_radius; dx <= target_radius; ++dx) {
                     const int horizontal_dist2 = horizontal_distance_sq(dx, dz);
@@ -4264,7 +4649,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                     const ColumnSurfaceSpan span = column_surface_span(chunk_x, chunk_z);
                     const int ring_distance = horizontal_ring_distance(dx, dz);
 
-                    ++m_last_streaming_budget_stats.target_surface_columns;
+                    if (ai == 0)
+                        ++columns_per_disc;
                     // Activate EVERY chunk-Y the column's isosurface passes through,
                     // at every ring. Beyond ring 12 the old code streamed exactly one
                     // chunk per column; any coarse cell whose surface lay in another
@@ -4315,7 +4701,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
         m_activation_index.replace_wanted(to_create);
         m_activation_plan_camera_chunks = camera_chunks;
         m_activation_plan_radius = target_radius;
-        m_activation_plan_surface_columns = m_last_streaming_budget_stats.target_surface_columns;
+        // Telemetry counts logical per-anchor demand, including overlapping discs.
+        m_activation_plan_surface_columns = columns_per_disc * anchors.size();
         m_activation_plan_valid = true;
     }
     const auto& to_create = m_activation_index.pending();
@@ -4573,7 +4960,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         // autosave.
                         if (dirty || !m_durable_chunks.contains(id)) {
                             ++m_parking_blocked_dirty;
-                            m_persistence_save_requested = true;
+                            request_persistence_save();
                         }
                         // Stays resident. Counted as deferred so activation elision cannot hide a
                         // later dirty transition (renewed pressure request) from the next pass.
@@ -4947,7 +5334,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                      chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited);
                 // Fresh Loading generation is private to owner-thread publication;
                 // keep those independent jobs parallel. Replacements own persistence.
-                std::optional<Persistence::WorldSaveService::SaveOwnership> ownership;
+                std::optional<Persistence::WorldSaveService::LiveSaveOwnership> ownership;
                 if (changes_authority) {
                     ownership.emplace();
                     // Generation can throw after changing buffers; invalidate first.
@@ -5116,20 +5503,24 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             std::memory_order_release);
     }
 
-    std::size_t collision_count = 0;
-    bool collision_refused = false;
+    std::vector<Luminumbra::Chunk*> collision_batch;
+    collision_batch.reserve(chunks_to_consider_for_collision.size());
     for (const SurfaceHorizonChunk& surface_chunk : chunks_to_consider_for_collision) {
         const auto& chunk = surface_chunk.chunk;
         const IVec2& offset = surface_chunk.offset;
         if (surface_chunk.lod == 0 && surface_chunk.vertical_rank == 0 &&
             std::abs(offset.x) <= collision_range && std::abs(offset.y) <= collision_range &&
             !chunk->has_collision.load()) {
-            if (replace_chunk_collision(*physics_system, *chunk)) {
-                ++collision_count;
-            } else {
-                collision_refused = true;
-            }
-            m_activation_index.observe_lifecycle(*chunk);
+            collision_batch.push_back(chunk.get());
+        }
+    }
+    std::size_t collision_count = 0;
+    bool collision_refused = false;
+    if (!collision_batch.empty()) {
+        collision_refused =
+            !refresh_chunk_collisions_batch(*physics_system, collision_batch, &collision_count);
+        for (Luminumbra::Chunk* chunk : collision_batch) {
+            m_activation_index.observe_collision(*chunk);
         }
     }
 
@@ -5689,6 +6080,303 @@ void SHIELD_WorldSystem::SetWaterSimWindowCursor(std::size_t cursor) {
         m_water_system->SetSimWindowCursor(cursor);
 }
 
+namespace {
+std::array<std::pair<i32, i32>, 4> FarLodAffectedRegions(const IVec3& coords) {
+    constexpr int span = World::kFarLodRegionSizeMeters / CHUNK_SIZE_X;
+    const auto region = [](int value) {
+        return value / span - (value % span < 0 ? 1 : 0);
+    };
+    const int home_x = region(coords.x);
+    const int home_z = region(coords.z);
+    const auto local_x =
+        static_cast<std::int64_t>(coords.x) - static_cast<std::int64_t>(home_x) * span;
+    const auto local_z =
+        static_cast<std::int64_t>(coords.z) - static_cast<std::int64_t>(home_z) * span;
+    const int other_x = home_x + (local_x == 0 ? -1 : (local_x == span - 1 ? 1 : 0));
+    const int other_z = home_z + (local_z == 0 ? -1 : (local_z == span - 1 ? 1 : 0));
+    return {{{home_x, home_z}, {other_x, home_z}, {home_x, other_z}, {other_x, other_z}}};
+}
+
+// Bound every copied resolved dependency before constructing the retained sampler. The
+// aggregate payload is at most 8 MiB; counts also bound all validation work below.
+bool SimulationDependenciesFit(const TerrainGenParams& params,
+                               const World::BiomeTable& biomes,
+                               const std::vector<World::StructureTemplatePool>& pools) {
+    if (params.continental_spline.size() > 256 || params.erosion_spline.size() > 256 ||
+        params.peaks_spline.size() > 256 || params.biome_table_path.size() > 32768 ||
+        params.structures_data_dir.size() > 32768 || biomes.size() > 256 || pools.size() > 64)
+        return false;
+    std::size_t remaining = 8u * 1024u * 1024u;
+    const auto charge = [&remaining](std::size_t count, std::size_t size) {
+        if (count > remaining / size)
+            return false;
+        remaining -= count * size;
+        return true;
+    };
+    const auto strings = [&charge](const auto& values) {
+        if (values.size() > 256 || !charge(values.size(), sizeof(std::string)))
+            return false;
+        for (const auto& value : values)
+            if (value.size() > 4096 || !charge(value.size() + 1, 1))
+                return false;
+        return true;
+    };
+    if (!charge(1, sizeof(TerrainGenParams) + sizeof(World::BiomeTable)) ||
+        !charge(params.continental_spline.size() + params.erosion_spline.size() +
+                    params.peaks_spline.size(),
+                sizeof(std::array<float, 2>)) ||
+        !charge(params.biome_table_path.size() + params.structures_data_dir.size() + 2, 1) ||
+        !charge(pools.size(), sizeof(World::StructureTemplatePool)) || !strings(biomes.errors()) ||
+        !strings(biomes.warnings()) || !charge(biomes.size(), sizeof(World::BiomeDefinition)))
+        return false;
+    for (const auto& biome : biomes.biomes())
+        if (biome.name.size() > 1024 || !charge(biome.name.size() + 1, 1) ||
+            biome.reverb.preset.size() > 1024 || !charge(biome.reverb.preset.size() + 1, 1) ||
+            !strings(biome.vegetation.scatter))
+            return false;
+    std::uint64_t remaining_work = 4u * World::kMaxStructureVoxels;
+    for (const auto& pool : pools) {
+        if (pool.type.size() > 1024 || pool.pieces.size() > World::kMaxStructurePieces ||
+            !charge(pool.type.size() + 1, 1) || !strings(pool.errors) || !strings(pool.warnings) ||
+            !charge(pool.pieces.size(), sizeof(World::StructurePiece)))
+            return false;
+        std::size_t expanded = 0;
+        for (const auto& piece : pool.pieces) {
+            if (piece.name.size() > 1024 || !charge(piece.name.size() + 1, 1) ||
+                piece.boxes.size() > World::kMaxStructureBoxes ||
+                piece.sockets.size() > World::kMaxStructureSockets ||
+                !charge(piece.boxes.size(), sizeof(World::StructureBox)) ||
+                !charge(piece.sockets.size(), sizeof(World::StructureSocket)))
+                return false;
+            for (const auto& box : piece.boxes) {
+                std::size_t volume = 1;
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (box.size[axis] <= 0 || static_cast<std::size_t>(box.size[axis]) >
+                                                   World::kMaxStructureVoxels / volume)
+                        return false;
+                    volume *= static_cast<std::size_t>(box.size[axis]);
+                }
+                if (volume > World::kMaxStructureVoxels - expanded)
+                    return false;
+                expanded += volume;
+            }
+            for (const auto& socket : piece.sockets)
+                if (socket.name.size() > 1024 || !charge(socket.name.size() + 1, 1))
+                    return false;
+        }
+        // Bound the compound site/assembly work, not merely each outer collection.
+        // A full chunk may visit at most this pool's conservative padded cell rectangle.
+        if (pool.spacing <= 0 || pool.footprint_radius < 0 ||
+            pool.footprint_radius > World::kMaxStructureCoordinate)
+            return false;
+        const auto side = static_cast<std::uint64_t>(2ll * pool.footprint_radius + 17) /
+                              static_cast<unsigned int>(pool.spacing) +
+                          2;
+        const auto per_site =
+            std::max<std::size_t>(1, expanded) * (World::kMaxStructureSockets + 1);
+        if (side > World::kMaxStructureSites / side || per_site > remaining_work / side / side)
+            return false;
+        remaining_work -= per_site * side * side;
+    }
+    return true;
+}
+} // namespace
+
+bool SHIELD_WorldSystem::EnableSimulationTerrain(const std::filesystem::path& saved_source,
+                                                 const world::SimulationTerrain::Limits& limits,
+                                                 std::string& error) {
+    using Terrain = world::SimulationTerrain;
+    if (m_simulation_terrain ||
+        !SimulationDependenciesFit(m_params, m_biome_table, m_structure_pools) ||
+        limits.lattices == 0 || limits.lattices > Terrain::kMaxLattices ||
+        limits.owned_bytes > Terrain::kMaxOwnedBytes) {
+        error = "invalid or already selected simulation terrain";
+        return false;
+    }
+    wait_for_streaming_jobs();
+    const auto scope = acquire_worldgen_sample_scope();
+    try {
+        auto candidate = std::make_unique<Persistence::SimulationTerrainSource>(limits);
+        if (!candidate->reader.admit(saved_source, candidate->reads, error))
+            return false;
+        // Copy already resolved content, including rejected/fallback decisions. Never reload
+        // biome or structure paths for this sampler, even when no preset snapshot was supplied.
+        candidate->sampler.reset(new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+        candidate->sampler->m_params.worldgen_dependencies.reset();
+        candidate->sampler->m_biome_table = m_biome_table;
+        candidate->sampler->m_biomes_enabled = m_biomes_enabled;
+        candidate->sampler->m_structure_pools = m_structure_pools;
+        candidate->sampler->m_structures_enabled = m_structures_enabled;
+        m_simulation_terrain = std::move(candidate);
+        return true;
+    } catch (const std::bad_alloc&) {
+        error = "simulation terrain allocation limit";
+        return false;
+    }
+}
+
+const world::SimulationTerrain* SHIELD_WorldSystem::simulation_terrain() const {
+    return m_simulation_terrain ? &m_simulation_terrain->terrain : nullptr;
+}
+
+SHIELD_WorldSystem::SimulationTerrainWork SHIELD_WorldSystem::simulation_terrain_work() const {
+    return m_simulation_terrain ? m_simulation_terrain->work : SimulationTerrainWork{};
+}
+
+world::SimulationTerrain::Admission
+SHIELD_WorldSystem::AdmitSimulationTerrain(std::span<const world::SimulationTerrain::Key> keys) {
+    using Terrain = world::SimulationTerrain;
+    using Admission = Terrain::Admission;
+    if (!m_simulation_terrain || keys.empty())
+        return Admission::Unavailable;
+    if (keys.size() > Terrain::kMaxBatch)
+        return Admission::WorkLimit;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const auto key = keys[i];
+        if (key.x < -2000 || key.x > 2000 || key.y < -2000 || key.y > 2000 || key.z < -2000 ||
+            key.z > 2000)
+            return Admission::Unavailable;
+        for (std::size_t j = 0; j < i; ++j)
+            if (keys[j] == key)
+                return Admission::Unavailable;
+    }
+    auto& source = *m_simulation_terrain;
+    if (std::all_of(keys.begin(), keys.end(), [&source](const auto key) {
+            return source.terrain.contains(key);
+        }))
+        return Admission::Accepted;
+    try {
+        // At most 128 full lattices (2.4 MiB) of temporary sample storage. The bounded
+        // reader releases each window before reading the next; no world-sized snapshots.
+        std::vector<std::array<float, Terrain::kLatticeSamples>> samples;
+        samples.reserve(keys.size());
+        std::array<Terrain::Lattice, Terrain::kMaxBatch> staged{};
+        std::size_t count = 0;
+        for (const auto key : keys) {
+            if (source.terrain.contains(key))
+                continue;
+            ++source.work.source_windows;
+            const auto result = source.reader.read({key.x, key.x, key.z, key.z}, source.reads);
+            if (result.membership ==
+                Persistence::WorldSaveService::AuthorityMembership::Unavailable)
+                return Admission::Unavailable;
+            const IVec3 coords(key.x, key.y, key.z);
+            const auto found =
+                std::find_if(result.chunks.begin(),
+                             result.chunks.end(),
+                             [coords](const auto& chunk) { return chunk->get_coords() == coords; });
+            samples.emplace_back();
+            auto& lattice = samples.back();
+            if (found != result.chunks.end()) {
+                if ((*found)->sdf_data.size() != Terrain::kLatticeSamples)
+                    return Admission::Unavailable;
+                std::copy((*found)->sdf_data.begin(), (*found)->sdf_data.end(), lattice.begin());
+            } else {
+                // A complete, current committed window proved the identity absent. Partial,
+                // stale and corrupt records refuse above; resident/far data never supplies truth.
+                Chunk generated(coords);
+                ++source.work.generated_lattices;
+                source.sampler->GenerateChunkData(generated, 1);
+                if (generated.sdf_data.size() != Terrain::kLatticeSamples)
+                    return Admission::Unavailable;
+                std::copy(generated.sdf_data.begin(), generated.sdf_data.end(), lattice.begin());
+            }
+            staged[count++] = {key, lattice};
+        }
+        return count == 0 ? Admission::Accepted
+                          : source.terrain.admit(std::span(staged.data(), count));
+    } catch (const std::bad_alloc&) {
+        return Admission::WorkLimit;
+    }
+}
+
+world::SimulationTerrain::Admission SHIELD_WorldSystem::PublishTerrainVoxelEdits(
+    std::span<const TerrainVoxelReplacement> replacements) {
+    using Terrain = world::SimulationTerrain;
+    using Admission = Terrain::Admission;
+    if (replacements.empty())
+        return Admission::Unavailable;
+    if (replacements.size() > Terrain::kMaxBatch)
+        return Admission::WorkLimit;
+    std::array<Terrain::Lattice, Terrain::kMaxBatch> lattices{};
+    // Material staging is bounded by 128*4913 bytes; no allocations after canonical admission.
+    std::array<std::vector<u8>, Terrain::kMaxBatch> materials;
+    std::array<std::vector<float>, Terrain::kMaxBatch> samples;
+    try {
+        for (std::size_t i = 0; i < replacements.size(); ++i) {
+            const auto& replacement = replacements[i];
+            const auto& chunk = replacement.chunk;
+            if (!chunk || find_streamed_chunk(chunk->get_coords()) != chunk ||
+                chunk->sdf_data.size() != Terrain::kLatticeSamples ||
+                replacement.samples.size() != Terrain::kLatticeSamples ||
+                (!replacement.materials.empty() &&
+                 replacement.materials.size() != Terrain::kLatticeSamples) ||
+                !std::all_of(replacement.samples.begin(),
+                             replacement.samples.end(),
+                             [](float value) { return std::isfinite(value); }))
+                return Admission::Unavailable;
+            const auto coords = chunk->get_coords();
+            samples[i].assign(replacement.samples.begin(), replacement.samples.end());
+            lattices[i] = {{coords.x, coords.y, coords.z}, samples[i]};
+            for (std::size_t j = 0; j < i; ++j)
+                if (lattices[j].key == lattices[i].key)
+                    return Admission::Unavailable;
+            if (m_simulation_terrain &&
+                !m_simulation_terrain->terrain.matches(lattices[i].key, chunk->sdf_data))
+                return Admission::Unavailable;
+            materials[i].assign(replacement.materials.begin(), replacement.materials.end());
+        }
+    } catch (const std::bad_alloc&) {
+        return Admission::WorkLimit;
+    }
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
+    // At most 512 region nodes. Allocate missing notification metadata privately so
+    // allocation refusal cannot follow canonical/live publication or bump a revision.
+    std::map<std::pair<i32, i32>, u64> regions;
+    try {
+        const std::lock_guard lock(m_far_lod_region_revision_mutex);
+        for (const auto& replacement : replacements)
+            for (const auto& region : FarLodAffectedRegions(replacement.chunk->get_coords()))
+                if (!m_far_lod_region_revisions.contains(region))
+                    regions.try_emplace(region, 0);
+    } catch (const std::bad_alloc&) {
+        return Admission::WorkLimit;
+    }
+    if (m_simulation_terrain) {
+        const auto admission =
+            m_simulation_terrain->terrain.admit(std::span(lattices.data(), replacements.size()));
+        if (admission != Admission::Accepted)
+            return admission;
+    }
+    {
+        const std::lock_guard lock(m_far_lod_region_revision_mutex);
+        m_far_lod_region_revisions.merge(regions);
+    }
+    // Each lattice receives the side effects of one single-chunk edit: the per-column
+    // changed-sample mask the collision cache revisits (bounded by 128 * 289 bytes), the
+    // collision edit revision and a terrain-changing far authority revision.
+    constexpr std::size_t kSideX = CHUNK_SIZE_X + 1;
+    constexpr std::size_t kSideY = CHUNK_SIZE_Y + 1;
+    std::array<std::array<bool, kCollisionSamples>, Terrain::kMaxBatch> changed_samples{};
+    for (std::size_t i = 0; i < replacements.size(); ++i) {
+        auto& chunk = *replacements[i].chunk;
+        for (std::size_t index = 0; index < samples[i].size(); ++index)
+            if (chunk.sdf_data[index] != samples[i][index])
+                changed_samples[i][(index / (kSideX * kSideY)) * kSideX + index % kSideX] = true;
+        std::copy(samples[i].begin(), samples[i].end(), chunk.sdf_data.begin());
+        chunk.material_data.swap(materials[i]);
+        chunk.mark_voxel_data_dirty();
+        chunk.current_lod.store(-1, std::memory_order_release);
+    }
+    for (std::size_t i = 0; i < replacements.size(); ++i) {
+        const auto coords = replacements[i].chunk->get_coords();
+        ++m_collision_edit_revision;
+        invalidate_collision_samples(coords, changed_samples[i]);
+        bump_far_lod_authority_revision(coords, true);
+    }
+    return Admission::Accepted;
+}
+
 bool SHIELD_WorldSystem::PrepareTerrainVoxelEdit(const Vec3& world_pos, float radius_m) {
     const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
     if (!std::isfinite(radius_m) || radius_m <= 0.0f || radius_m > 16.0f ||
@@ -5739,7 +6427,7 @@ bool SHIELD_WorldSystem::PrepareTerrainVoxelEdit(const Vec3& world_pos, float ra
                 if (!chunk)
                     return false;
                 if (chunk->sdf_data.empty()) {
-                    const Persistence::WorldSaveService::SaveOwnership ownership;
+                    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                     bump_far_lod_authority_revision(chunk->get_coords());
                     GenerateChunkData(*chunk, 1);
                     publish_generated_column_span(*chunk);
@@ -5769,10 +6457,181 @@ bool SHIELD_WorldSystem::PrepareTerrainVoxelEdit(const Vec3& world_pos, float ra
 // hashed + persisted directly (WorldPersistenceRoundtrip), and sqrt is IEEE-754
 // correctly-rounded — the same determinism contract the green persistence carve relies on.
 // Returns the number of chunks actually modified.
+void SHIELD_WorldSystem::RefreshEditedTerrainCollisions(const Vec3& world_pos,
+                                                        float radius_m,
+                                                        const IVec3& lo,
+                                                        const IVec3& hi,
+                                                        PhysicsSystem* physics_system) {
+    if (!physics_system)
+        return;
+    if (!physics_system->simulation_collisions_enabled()) {
+        // A fill can live entirely above the original surface slab. Refresh
+        // that slab's body even when its render mesh needed no rebuild.
+        for (int cz = lo.z; cz <= hi.z; ++cz) {
+            for (int cx = lo.x; cx <= hi.x; ++cx) {
+                const auto span = column_surface_span(cx, cz);
+                const auto owner = find_streamed_chunk({cx, span.center_y, cz});
+                if (owner) {
+                    (void)replace_chunk_collision(*physics_system, *owner);
+                    m_activation_index.observe_collision(*owner);
+                }
+            }
+        }
+    } else {
+        // Keep the brush queryable even in an anchor-only host. Preparation
+        // retains every participating owner and replaces only changed shapes.
+        (void)physics_system->refresh_simulation_collisions(world_pos);
+    }
+    physics_system->wake_terrain_bodies(world_pos, radius_m);
+}
+
+int SHIELD_WorldSystem::EditCanonicalTerrainVoxel(const Vec3& world_pos,
+                                                  float radius_m,
+                                                  bool fill,
+                                                  PhysicsSystem* physics_system) {
+    if (m_durable_read_failed || !std::isfinite(radius_m) || radius_m <= 0 || radius_m > 16 ||
+        !std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) || !std::isfinite(world_pos.z) ||
+        std::abs(world_pos.x) > 32000 || std::abs(world_pos.y) > 32000 ||
+        std::abs(world_pos.z) > 32000)
+        return 0;
+    const int rings = static_cast<int>(radius_m / static_cast<float>(CHUNK_SIZE_X)) + 2;
+    const auto center = world_to_chunk_coords(world_pos);
+    std::size_t remesh_chunks = 0;
+    for (int dz = -rings; dz <= rings; ++dz)
+        for (int dx = -rings; dx <= rings; ++dx) {
+            const auto span = column_surface_span(center.x + dx, center.z + dz);
+            if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, remesh_chunks))
+                return 0;
+        }
+    // The synchronous remesh may restore durable neighbours. Validate that bounded band
+    // before publishing any edit, using the same committed batch as the historical path.
+    const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
+    if (m_durable_residency)
+        for (int dz = -rings; dz <= rings; ++dz)
+            for (int dx = -rings; dx <= rings; ++dx) {
+                const auto span = column_surface_span(center.x + dx, center.z + dz);
+                for (int cy = span.min_y - 1; cy <= span.max_y + 1; ++cy) {
+                    const IVec3 coords(center.x + dx, cy, center.z + dz);
+                    if (!find_streamed_chunk(coords))
+                        restore_authoritative_chunk(coords);
+                    if (m_durable_read_failed)
+                        return 0;
+                }
+            }
+    const Vec3 minimum = world_pos - Vec3(radius_m);
+    auto lo = world_to_chunk_coords(minimum);
+    // Exact minimum faces also own the shared node on their negative-side neighbour.
+    // With radius <=16 this expands to at most 4^3=64 lattices, including edges/corners.
+    for (int axis = 0; axis < 3; ++axis)
+        if (minimum[axis] == static_cast<float>(lo[axis] * CHUNK_SIZE_X))
+            --lo[axis];
+    const auto hi = world_to_chunk_coords(world_pos + Vec3(radius_m));
+    constexpr int size_x = CHUNK_SIZE_X + 1;
+    constexpr int size_y = CHUNK_SIZE_Y + 1;
+    constexpr int size_z = CHUNK_SIZE_Z + 1;
+    constexpr auto expected = world::SimulationTerrain::kLatticeSamples;
+    struct StagedEdit {
+        std::shared_ptr<Chunk> chunk;
+        std::vector<float> samples;
+        std::vector<u8> materials;
+        bool changed = false;
+    };
+    // Only the selected service stages edits: at most 64 lattices and material channels.
+    std::vector<StagedEdit> staged;
+    {
+        try {
+            staged.reserve(64);
+            for (int cz = lo.z; cz <= hi.z; ++cz)
+                for (int cy = lo.y; cy <= hi.y; ++cy)
+                    for (int cx = lo.x; cx <= hi.x; ++cx) {
+                        auto chunk = find_streamed_chunk({cx, cy, cz});
+                        if (!chunk ||
+                            !m_simulation_terrain->terrain.matches({cx, cy, cz}, chunk->sdf_data) ||
+                            (!chunk->material_data.empty() &&
+                             chunk->material_data.size() != expected))
+                            return 0;
+                        staged.push_back({chunk, chunk->sdf_data, chunk->material_data, false});
+                    }
+        } catch (const std::bad_alloc&) {
+            return 0;
+        }
+    }
+    std::size_t staged_index = 0;
+    int edited = 0;
+    for (int cz = lo.z; cz <= hi.z; ++cz)
+        for (int cy = lo.y; cy <= hi.y; ++cy)
+            for (int cx = lo.x; cx <= hi.x; ++cx) {
+                const auto chunk = staged[staged_index].chunk;
+                {
+                    auto& pending = staged[staged_index++];
+                    const IVec3 edit_base =
+                        chunk->get_coords() * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+                    for (int z = 0; z < size_z; ++z)
+                        for (int y = 0; y < size_y; ++y)
+                            for (int x = 0; x < size_x; ++x) {
+                                const float dx = static_cast<float>(edit_base.x + x) - world_pos.x;
+                                const float dy = static_cast<float>(edit_base.y + y) - world_pos.y;
+                                const float dz = static_cast<float>(edit_base.z + z) - world_pos.z;
+                                const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                                if (distance > radius_m)
+                                    continue;
+                                const auto index =
+                                    static_cast<std::size_t>(x + size_x * y + size_x * size_y * z);
+                                const float magnitude = radius_m - distance;
+                                const float value =
+                                    fill ? std::min(pending.samples[index], -magnitude)
+                                         : std::max(pending.samples[index], magnitude);
+                                if (value == pending.samples[index])
+                                    continue;
+                                pending.samples[index] = value;
+                                if (!fill && !pending.materials.empty())
+                                    pending.materials[index] = 0u;
+                                pending.changed = true;
+                            }
+                    continue;
+                }
+            }
+    {
+        std::array<TerrainVoxelReplacement, 64> replacements{};
+        std::size_t count = 0;
+        for (const auto& pending : staged)
+            if (pending.changed)
+                replacements[count++] = {pending.chunk, pending.samples, pending.materials};
+        if (count != 0 && PublishTerrainVoxelEdits(std::span(replacements.data(), count)) !=
+                              world::SimulationTerrain::Admission::Accepted)
+            return 0;
+        edited = static_cast<int>(count);
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
+        for (std::size_t i = 0; i < count; ++i) {
+            m_activation_index.content_changed(replacements[i].chunk->get_coords());
+            ++m_dirty_generation;
+            if (m_voxelEditObserver)
+                m_voxelEditObserver(replacements[i].chunk->get_coords());
+        }
+    }
+    if (edited > 0) {
+        EnsureSurfaceReadyNear(world_pos, physics_system, rings, rings);
+        if (m_durable_read_failed)
+            return edited;
+        // The historical path refreshes the band that includes the preceding shared lattice.
+        RefreshEditedTerrainCollisions(world_pos,
+                                       radius_m,
+                                       world_to_chunk_coords(world_pos - Vec3(radius_m + 1.0f)),
+                                       world_to_chunk_coords(world_pos + Vec3(radius_m)),
+                                       physics_system);
+        EditTerrainBed(world_pos,
+                       static_cast<std::int32_t>((fill ? 1.0f : -1.0f) * radius_m * 1000.0f),
+                       radius_m);
+    }
+    return edited;
+}
+
 int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                                          float radius_m,
                                          bool fill,
                                          PhysicsSystem* physics_system) {
+    if (m_simulation_terrain)
+        return EditCanonicalTerrainVoxel(world_pos, radius_m, fill, physics_system);
     const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
     // The edit must fit its subsequent synchronous remesh before touching SDF.
     constexpr float max_edit_radius =
@@ -5839,7 +6698,7 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                 // Authority mutation owns persistence from the first byte through
                 // its revision bump. Never dispatch or wait for jobs under ownership;
                 // the lock order is save ownership, then region-revision mutex.
-                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                 bool changed = false;
                 std::array<bool, kCollisionSamples> changed_samples{};
                 for (int z = 0; z < size_z; ++z)
@@ -5901,27 +6760,7 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
         EnsureSurfaceReadyNear(world_pos, physics_system, rings, rings);
         if (m_durable_read_failed)
             return edited;
-        if (physics_system && !physics_system->simulation_collisions_enabled()) {
-            // A fill can live entirely above the original surface slab. Refresh
-            // that slab's body even when its render mesh needed no rebuild.
-            for (int cz = lo.z; cz <= hi.z; ++cz) {
-                for (int cx = lo.x; cx <= hi.x; ++cx) {
-                    const auto span = column_surface_span(cx, cz);
-                    const auto owner = find_streamed_chunk({cx, span.center_y, cz});
-                    if (owner) {
-                        (void)replace_chunk_collision(*physics_system, *owner);
-                        m_activation_index.observe_lifecycle(*owner);
-                    }
-                }
-            }
-        }
-        if (physics_system && physics_system->simulation_collisions_enabled()) {
-            // Keep the brush queryable even in an anchor-only host. Preparation
-            // retains every participating owner and replaces only changed shapes.
-            (void)physics_system->refresh_simulation_collisions(world_pos);
-        }
-        if (physics_system)
-            physics_system->wake_terrain_bodies(world_pos, radius_m);
+        RefreshEditedTerrainCollisions(world_pos, radius_m, lo, hi, physics_system);
         // Couple the water: a dig lowers the bed (drain), a fill raises it (dam). The bed
         // delta tracks the carve depth at the sphere center (~radius below the surface).
         const std::int32_t delta_mm =
@@ -5977,7 +6816,7 @@ WorldGenLayerSample SHIELD_WorldSystem::SampleWorldGenLayers(const Vec3& world_p
         // biome id is kNoBiome and SurfaceMaterialForColumn reproduces the
         // legacy classifier bit-for-bit. The column biome is resolved from the
         // surface (world_x/world_z), not the sample's depth.
-        const u8 biome_id = BiomeIdAt(world_pos.x, world_pos.z);
+        const u8 biome_id = SurfaceBiomeIdAt(world_pos.x, world_pos.z);
         // River banks: a column under meaningful river influence lays
         // its above-water skin as the biome filler. The threshold keeps the
         // bank a thin rim around the channel rather than the whole valley.
@@ -6224,10 +7063,14 @@ void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
             continue;
         }
         const auto column = m_activation_index.columns().find(key);
-        if (column == m_activation_index.columns().end()) {
+        if (column == m_activation_index.columns().end() || column->second.water_layers.empty()) {
             continue;
         }
-        const auto& selected = column_water_mesh_source(*resident->second);
+        // Match invalidate_column_water_mesh's canonical lowest-Y fallback when the
+        // column has no usable water source, so std::unordered_set bucket order
+        // across STLs never causes spurious own-column re-invalidations.
+        const auto& selected =
+            column_water_mesh_source(*column->second.water_layers.begin()->second);
         const auto source = m_streaming_state.chunks.find(selected.get_id());
         if (source == m_streaming_state.chunks.end() || source->second.get() != &selected) {
             continue;
@@ -6610,6 +7453,58 @@ SHIELD_WorldSystem::get_frustum_surface_coverage_stats(const Vec3& camera_positi
     return stats;
 }
 
+std::vector<World::StructureVoxel>
+SHIELD_WorldSystem::AssembleSite(const World::StructureTemplatePool& pool,
+                                 const World::StructureSite& site) const {
+    if (!m_biome_table.has_cultures()) {
+        return World::AssembleStructure(pool, site);
+    }
+    const auto at = [&](const IVec3& position) {
+        return CultureAt(static_cast<float>(position.x), static_cast<float>(position.z));
+    };
+    const auto* culture = at(site.origin);
+    if (culture && !culture->structures.contains(pool.type)) {
+        return {};
+    }
+    auto voxels = World::AssembleStructure(
+        pool, site, culture ? &culture->structures.at(pool.type) : nullptr);
+    // Test the complete footprint before clipping to any chunk. Reject a crossing
+    // as a unit so a neighbour never receives foreign pieces or a partial building.
+    auto previous = site.origin;
+    for (const auto& voxel : voxels) {
+        if (voxel.position.x != previous.x || voxel.position.z != previous.z) {
+            if (at(voxel.position) != culture) {
+                return {};
+            }
+            previous = voxel.position;
+        }
+    }
+    return voxels;
+}
+
+bool SHIELD_WorldSystem::StructureOccupiesSurfaceCell(int x, int z) const {
+    if (!m_structures_enabled)
+        return false;
+    // Scalar SDF queries precede structure stamping. Use the same padded site
+    // enumeration and sea-level exclusion as StampStructuresIntoChunk. The
+    // snapped floor only translates Y, so assembly at Y=0 gives the footprint.
+    for (const auto& pool : m_structure_pools) {
+        const int pad = std::max(0, pool.footprint_radius);
+        for (const auto& site :
+             World::SitesInArea(pool, m_seed, x - pad, z - pad, x + 2 + pad, z + 2 + pad)) {
+            if (GetTerrainHeightAt(static_cast<float>(site.origin.x),
+                                   static_cast<float>(site.origin.z)) < SEA_LEVEL)
+                continue;
+            for (const auto& voxel : AssembleSite(pool, site)) {
+                if (voxel.position.x >= x && voxel.position.x <= x + 1 && voxel.position.z >= z &&
+                    voxel.position.z <= z + 1)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 void SHIELD_WorldSystem::StampStructuresIntoChunk(Luminumbra::Chunk& chunk,
                                                   const IVec3& base_pos) const {
     // Guard: only the full-res path (sdf_data populated). The step>1 coarse path
@@ -6661,7 +7556,7 @@ void SHIELD_WorldSystem::StampStructuresIntoChunk(Luminumbra::Chunk& chunk,
 
             World::StructureSite site = enumerated;
             site.origin.y = floor_y;
-            const std::vector<World::StructureVoxel> voxels = World::AssembleStructure(pool, site);
+            const std::vector<World::StructureVoxel> voxels = AssembleSite(pool, site);
 
             for (const World::StructureVoxel& voxel : voxels) {
                 // Only write voxels that fall inside this chunk's lattice. The
@@ -6689,13 +7584,205 @@ void SHIELD_WorldSystem::StampStructuresIntoChunk(Luminumbra::Chunk& chunk,
     }
 }
 
-void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_step) const {
+bool SHIELD_WorldSystem::scan_column_surface_breaks(
+    i32 base_x,
+    i32 base_z,
+    std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+    SamplingCache& cache) const {
+    column_has_break.fill(false);
+    if (!m_params.caves_enabled || !m_params.surface_breaks_enabled ||
+        m_params.feature_cell_size <= 0.0f) {
+        return false;
+    }
+    constexpr int size_x = CHUNK_SIZE_X + 1;
+    constexpr int size_z = CHUNK_SIZE_Z + 1;
+    const float cs = m_params.feature_cell_size;
+    const int min_cx = static_cast<int>(std::floor(static_cast<float>(base_x) / cs)) - 1;
+    const int max_cx =
+        static_cast<int>(std::floor(static_cast<float>(base_x + CHUNK_SIZE_X) / cs)) + 1;
+    const int min_cz = static_cast<int>(std::floor(static_cast<float>(base_z) / cs)) - 1;
+    const int max_cz =
+        static_cast<int>(std::floor(static_cast<float>(base_z + CHUNK_SIZE_Z) / cs)) + 1;
+    bool any_break = false;
+    for (int cz = min_cz; cz <= max_cz; ++cz) {
+        for (int cx = min_cx; cx <= max_cx; ++cx) {
+            const SurfaceBreakFeature f = CachedSurfaceBreakCell(
+                m_seed, cx, cz, m_params, cache.features, cache.work.surface_break_cells);
+            if (!f.valid) {
+                continue;
+            }
+            const float r2 = f.radius * f.radius;
+            for (int z = 0; z < size_z; ++z) {
+                const float ddz = static_cast<float>(base_z + z) - f.center_z;
+                const float ddz2 = ddz * ddz;
+                if (ddz2 >= r2) {
+                    continue;
+                }
+                for (int x = 0; x < size_x; ++x) {
+                    const float ddx = static_cast<float>(base_x + x) - f.center_x;
+                    if (ddx * ddx + ddz2 < r2) {
+                        column_has_break[static_cast<std::size_t>(x) +
+                                         static_cast<std::size_t>(z) * size_x] = true;
+                        any_break = true;
+                    }
+                }
+            }
+        }
+    }
+    return any_break;
+}
+
+void SHIELD_WorldSystem::populate_chunk_sdf(
+    Luminumbra::Chunk& chunk,
+    std::span<const float> shaped_heights,
+    const std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)>& column_has_break,
+    bool any_surface_break,
+    float max_terrain_h,
+    SamplingCache& cache,
+    ChunkSdfScratch& scratch,
+    bool stamp_structures,
+    bool write_heightmap) const {
     const IVec3 coords = chunk.get_coords();
     const IVec3 base_pos = coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
     const int size_x = CHUNK_SIZE_X + 1;
     const int size_y = CHUNK_SIZE_Y + 1;
     const int size_z = CHUNK_SIZE_Z + 1;
     const size_t padded_volume = static_cast<size_t>(size_x) * size_y * size_z;
+
+    chunk.sdf_data.resize(padded_volume);
+    if (write_heightmap) {
+        chunk.heightmap_data.assign(shaped_heights.begin(), shaped_heights.end());
+    }
+
+    int deep_cave_y_count = 0;
+    if (m_params.caves_enabled) {
+        const float cutoff = max_terrain_h - kCaveSurfaceCapDepth;
+        if (static_cast<float>(base_pos.y) < cutoff) {
+            const int max_y = static_cast<int>(std::floor(cutoff)) - base_pos.y;
+            deep_cave_y_count = std::clamp(max_y + 1, 0, size_y);
+        }
+    }
+
+    if (deep_cave_y_count > 0) {
+        const size_t cave_volume =
+            static_cast<size_t>(size_x) * static_cast<size_t>(deep_cave_y_count) * size_z;
+        scratch.cave_noise.resize(cave_volume);
+        scratch.spaghetti_noise.resize(cave_volume);
+        scratch.worley_noise.resize(cave_volume);
+        m_cave_generator->GenUniformGrid3D(scratch.cave_noise.data(),
+                                           base_pos.x,
+                                           base_pos.y,
+                                           base_pos.z,
+                                           size_x,
+                                           deep_cave_y_count,
+                                           size_z,
+                                           m_params.cave_frequency,
+                                           m_seed + 1);
+        m_spaghetti_generator->GenUniformGrid3D(scratch.spaghetti_noise.data(),
+                                                base_pos.x,
+                                                base_pos.y,
+                                                base_pos.z,
+                                                size_x,
+                                                deep_cave_y_count,
+                                                size_z,
+                                                m_params.spaghetti_frequency,
+                                                m_seed + 20);
+        m_worley_generator->GenUniformGrid3D(scratch.worley_noise.data(),
+                                             base_pos.x,
+                                             base_pos.y,
+                                             base_pos.z,
+                                             size_x,
+                                             deep_cave_y_count,
+                                             size_z,
+                                             m_params.worley_frequency,
+                                             m_seed + 21);
+    }
+
+    const bool slab_has_any_caves =
+        m_params.caves_enabled && (deep_cave_y_count > 0 || any_surface_break);
+    if (!slab_has_any_caves) {
+        float* sdf_out = chunk.sdf_data.data();
+        for (int z = 0; z < size_z; ++z) {
+            const size_t z_offset = static_cast<size_t>(z) * size_x;
+            for (int y = 0; y < size_y; ++y) {
+                const float current_world_y = static_cast<float>(base_pos.y + y);
+                for (int x = 0; x < size_x; ++x) {
+                    *sdf_out++ =
+                        current_world_y - shaped_heights[static_cast<size_t>(x) + z_offset];
+                }
+            }
+        }
+    } else {
+        for (int z = 0; z < size_z; ++z) {
+            const size_t z_offset = static_cast<size_t>(z) * size_x;
+            const size_t sdf_z_offset = static_cast<size_t>(z) * size_x * size_y;
+            const size_t cave_z_offset =
+                static_cast<size_t>(z) * size_x * static_cast<size_t>(deep_cave_y_count);
+            for (int y = 0; y < size_y; ++y) {
+                const float current_world_y = static_cast<float>(base_pos.y + y);
+                const size_t yz_offset = static_cast<size_t>(y) * size_x + sdf_z_offset;
+                const bool in_deep_grid = y < deep_cave_y_count;
+                const size_t cave_yz_offset = static_cast<size_t>(y) * size_x + cave_z_offset;
+                for (int x = 0; x < size_x; ++x) {
+                    const size_t index_2d = static_cast<size_t>(x) + z_offset;
+                    const size_t sdf_idx = static_cast<size_t>(x) + yz_offset;
+                    const float terrain_h = shaped_heights[index_2d];
+                    float terrain_density = current_world_y - terrain_h;
+                    const bool has_break = column_has_break[index_2d];
+                    if (in_deep_grid) {
+                        const SurfaceBreakSample sb =
+                            has_break
+                                ? sample_surface_breaks(Vec3(static_cast<float>(base_pos.x + x),
+                                                             current_world_y,
+                                                             static_cast<float>(base_pos.z + z)),
+                                                        terrain_h,
+                                                        &cache)
+                                : SurfaceBreakSample{kCaveSurfaceCapDepth, 0.0f};
+                        if (cave_surface_blend(terrain_density, sb.effective_cap) == 0.0f) {
+                            if (sb.carve > 0.0f) {
+                                terrain_density =
+                                    m_params.surface_sampling_revision >= kClimateTerrainRevision
+                                        ? terrain_density + sb.carve
+                                        : exp_smax(terrain_density,
+                                                   -sb.carve,
+                                                   m_params.carve_smoothness);
+                            }
+                        } else {
+                            const size_t cave_idx = static_cast<size_t>(x) + cave_yz_offset;
+                            terrain_density = CombineCaveDensity(m_params,
+                                                                 terrain_density,
+                                                                 sb.effective_cap,
+                                                                 sb.carve,
+                                                                 scratch.cave_noise[cave_idx],
+                                                                 scratch.spaghetti_noise[cave_idx],
+                                                                 scratch.worley_noise[cave_idx]);
+                        }
+                    } else if (has_break) {
+                        const Vec3 wp(static_cast<float>(base_pos.x + x),
+                                      current_world_y,
+                                      static_cast<float>(base_pos.z + z));
+                        const SurfaceBreakSample sb = sample_surface_breaks(wp, terrain_h, &cache);
+                        terrain_density =
+                            EvaluateCaveDensity(wp, terrain_density, sb.effective_cap, sb.carve);
+                    }
+                    chunk.sdf_data[sdf_idx] = terrain_density;
+                }
+            }
+        }
+    }
+
+    if (stamp_structures) {
+        StampStructuresIntoChunk(chunk, base_pos);
+    }
+    chunk.mark_sdf_generated_current_params();
+    chunk.clear_voxel_data_dirty_after_generation();
+}
+
+void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_step) const {
+    const IVec3 coords = chunk.get_coords();
+    const IVec3 base_pos = coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+    const int size_x = CHUNK_SIZE_X + 1;
+    const int size_z = CHUNK_SIZE_Z + 1;
 
     //  SDF skip: chunks generated for a coarse meshing step (> 1) are
     // only ever meshed by GenerateCoarseHeightfieldTerrain (which samples
@@ -6722,107 +7809,20 @@ void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_
         return;
     }
 
-    // Generate the authoritative CPU SDF and matching heightmap.
-    chunk.sdf_data.resize(padded_volume);
-
     const size_t heightmap_size = static_cast<size_t>(size_x) * size_z;
-    chunk.heightmap_data.resize(heightmap_size);
-
-    // --- Step 1: Generate all noise data for the chunk in large, SIMD-accelerated batches ---
-    std::vector<float> cave_noise;
-    if (m_params.caves_enabled) {
-        cave_noise.resize(padded_volume);
-    }
-
-    // SIMD-batched heights share the scalar sampler's unconditional shaping.
-    std::vector<float> shaped_heights(heightmap_size);
+    std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> shaped_heights{};
     ComputeShapedHeightGrid(base_pos.x, base_pos.z, size_x, size_z, shaped_heights.data());
-
-    // FastNoise GenUniformGrid3D populates its buffer in [x][y][z] layout where x varies fastest
-    if (m_params.caves_enabled) {
-        m_cave_generator->GenUniformGrid3D(cave_noise.data(),
-                                           base_pos.x,
-                                           base_pos.y,
-                                           base_pos.z,
-                                           size_x,
-                                           size_y,
-                                           size_z,
-                                           m_params.cave_frequency,
-                                           m_seed + 1);
+    float max_terrain_h = shaped_heights[0];
+    for (size_t i = 1; i < heightmap_size; ++i) {
+        max_terrain_h = std::max(max_terrain_h, shaped_heights[i]);
     }
-
-    // --- Step 2: Combine the pre-generated noise to calculate the final SDF values ---
-    for (int z = 0; z < size_z; ++z) {
-        for (int y = 0; y < size_y; ++y) {
-            for (int x = 0; x < size_x; ++x) {
-                // For 2D noise buffers in [x][z] layout (x varies fastest):
-                size_t index_2d_read = static_cast<size_t>(x) + static_cast<size_t>(z) * size_x;
-
-                // Index for WRITING to our sdf_data and heightmap_data with bounds checking
-                size_t sdf_write_idx = static_cast<size_t>(x) + static_cast<size_t>(y) * size_x +
-                                       static_cast<size_t>(z) * size_x * size_y;
-                size_t heightmap_write_idx =
-                    static_cast<size_t>(x) + static_cast<size_t>(z) * size_x;
-
-                // Bounds checking
-                if (sdf_write_idx >= chunk.sdf_data.size()) {
-                    LUMINUMBRA_CORE_ERROR(
-                        "SDF index out of bounds: {} >= {}", sdf_write_idx, chunk.sdf_data.size());
-                    continue;
-                }
-                if (y == 0 && heightmap_write_idx >= chunk.heightmap_data.size()) {
-                    LUMINUMBRA_CORE_ERROR("Heightmap index out of bounds: {} >= {}",
-                                          heightmap_write_idx,
-                                          chunk.heightmap_data.size());
-                    continue;
-                }
-
-                // A. Calculate final terrain height for this (x,z) column
-                const float terrain_h = shaped_heights[index_2d_read];
-
-                // B. Calculate base terrain density
-                float current_world_y = static_cast<float>(base_pos.y + y);
-                float terrain_density = current_world_y - terrain_h;
-
-                // C. Carve caves using the 3D noise buffer
-                if (m_params.caves_enabled) {
-                    // For 3D noise buffer in [x][y][z] layout (x varies fastest):
-                    size_t cave_read_idx = static_cast<size_t>(x) +
-                                           static_cast<size_t>(y) * size_x +
-                                           static_cast<size_t>(z) * size_x * size_y;
-                    const Vec3 cave_world_pos(static_cast<float>(base_pos.x + x),
-                                              current_world_y,
-                                              static_cast<float>(base_pos.z + z));
-                    const SurfaceBreakSample sb = sample_surface_breaks(cave_world_pos, terrain_h);
-                    // Pass the precomputed batch cheese noise through the single composition point;
-                    // the hot path skips a re-sample while the noise router adds tunnels per voxel.
-                    terrain_density = EvaluateCaveDensity(cave_world_pos,
-                                                          terrain_density,
-                                                          sb.effective_cap,
-                                                          sb.carve,
-                                                          &cave_noise[cave_read_idx]);
-                }
-
-                if (y == 0) {
-                    chunk.heightmap_data[heightmap_write_idx] = terrain_h;
-                }
-
-                // D. Write final density to chunk data using our consistent internal layout.
-                // SDF debug logging removed to prevent segfault
-                chunk.sdf_data[sdf_write_idx] = terrain_density;
-            }
-        }
-    }
-
-    // stamp authored structure voxels into the populated SDF (solid
-    // density + per-voxel material) before the dirty flag is cleared. No-op when
-    // structures are disabled or sdf_data is empty (coarse step>1 path).
-    StampStructuresIntoChunk(chunk, base_pos);
-
-    // Generation produces the canonical voxel data; only post-generation edits
-    // count as unsaved dirty state.
-    chunk.mark_sdf_generated_current_params();
-    chunk.clear_voxel_data_dirty_after_generation();
+    SamplingCache cache;
+    ChunkSdfScratch scratch;
+    std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> column_has_break{};
+    const bool any_surface_break =
+        scan_column_surface_breaks(base_pos.x, base_pos.z, column_has_break, cache);
+    populate_chunk_sdf(
+        chunk, shaped_heights, column_has_break, any_surface_break, max_terrain_h, cache, scratch);
 }
 
 std::shared_ptr<HighWaterSeedInputs>
@@ -7469,13 +8469,15 @@ void SHIELD_WorldSystem::process_completed_meshing_jobs(bool force) {
 }
 
 void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {
+    if (m_simulation_terrain)
+        throw std::logic_error("simulation terrain pins generation dependencies");
     // the full sequenced drain — promotion stage-A jobs run
     // GenerateChunkData concurrently, so generator state must not be mutated
     // until the whole pipeline (including stage B) has settled.
     wait_for_streaming_jobs();
 
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             (void)id;
             chunk->invalidate_near_terrain_snapshot();
@@ -7488,10 +8490,12 @@ void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {
 }
 
 void SHIELD_WorldSystem::set_seed(int seed) {
+    if (m_simulation_terrain)
+        throw std::logic_error("simulation terrain pins generation dependencies");
     wait_for_streaming_jobs();
 
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             (void)id;
             chunk->invalidate_near_terrain_snapshot();
@@ -7585,7 +8589,7 @@ void SHIELD_WorldSystem::regenerate_all_chunks(PhysicsSystem* physics_system) {
         coords_to_regenerate.push_back(chunk->get_coords());
     }
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& coords : coords_to_regenerate)
             bump_far_lod_authority_revision(coords);
     }
@@ -7681,6 +8685,70 @@ bool SHIELD_WorldSystem::capture_resident_chunk_ids(std::vector<ChunkID>& ids,
     return true;
 }
 
+world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
+    std::int64_t x_mm, std::int64_t start_mm, std::int64_t z_mm, double procedural_mm) const {
+    using Terrain = world::SimulationTerrain;
+    constexpr auto side = Terrain::kChunkCells * 1000;
+    const auto column_coord = [](std::int64_t mm) {
+        return static_cast<i32>(mm / side - (mm % side < 0 ? 1 : 0));
+    };
+    const auto x = column_coord(x_mm);
+    const auto z = column_coord(z_mm);
+    Terrain::Result fallback{.status = Terrain::Status::NoSurface};
+    if (procedural_mm <= static_cast<double>(start_mm))
+        fallback = {Terrain::Status::Surface, std::llround(procedural_mm)};
+
+    // Merge the owner-published edit index with unresolved durable membership,
+    // descending from the supporting cell. Never consult the streaming map.
+    const auto found = m_collision_columns.find(World::ActivationResidencyIndex::column_key(x, z));
+    if (found == m_collision_columns.end())
+        return fallback;
+    const auto& column = found->second;
+    const auto first = column_coord(start_mm - 1);
+    auto live = column.slabs.upper_bound(first);
+    auto cold = column.pending.upper_bound(first);
+    while (live != column.slabs.begin() || cold != column.pending.begin()) {
+        const bool pending =
+            cold != column.pending.begin() &&
+            (live == column.slabs.begin() || *std::prev(cold) >= std::prev(live)->first);
+        const i32 y = pending ? *--cold : std::prev(live)->first;
+        const auto bottom = static_cast<std::int64_t>(y) * side;
+        const auto top = bottom + side;
+        if (fallback.status == Terrain::Status::Surface && procedural_mm > static_cast<double>(top))
+            break;
+
+        const CollisionSlab* slab = nullptr;
+        if (live != column.slabs.begin() && std::prev(live)->first == y)
+            slab = &(--live)->second;
+        const Terrain* edit = nullptr;
+        if (!pending && slab) {
+            if (!slab->valid)
+                return {};
+            if (!slab->active)
+                continue;
+            edit = slab->ground_edit.get();
+        }
+        Terrain saved(Terrain::Limits{.lattices = 1});
+        if (!edit) {
+            const auto chunk = read_committed_chunk({x, y, z}, false);
+            if (!chunk || !chunk->has_simulation_authority())
+                return {};
+            if (!chunk->has_terrain_authority())
+                continue; // A water-only record does not replace the procedural surface.
+            if (saved.admit({x, y, z}, chunk->sdf_data) != Terrain::Admission::Accepted)
+                return {};
+            edit = &saved;
+        }
+        const auto hit = edit->first_surface(x_mm, z_mm, std::min(start_mm, top), bottom);
+        if (hit.status != Terrain::Status::NoSurface)
+            return hit;
+        // A cut can remove the old surface entirely. Do not put it back in the cavity.
+        if (procedural_mm >= static_cast<double>(bottom))
+            fallback.status = Terrain::Status::NoSurface;
+    }
+    return fallback;
+}
+
 void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
                                                const std::shared_ptr<Chunk>& source,
                                                std::span<const bool> changed) const {
@@ -7733,6 +8801,19 @@ void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
     const bool prepared = candidate.active && candidate.valid;
     if (source && !source->has_terrain_authority())
         candidate.valid = true;
+    // An unsaved edit supersedes any prior committed lattice. Freeze it at
+    // publication so later LOD changes and parking cannot change the query.
+    // Clean durable records need no second retained copy of the SDF.
+    candidate.ground_edit.reset();
+    if (candidate.valid && candidate.active &&
+        (source->is_voxel_data_dirty() || !m_durable_chunks.contains(source->get_id()))) {
+        using Terrain = world::SimulationTerrain;
+        auto snapshot = std::make_shared<Terrain>(Terrain::Limits{.lattices = 1});
+        if (snapshot->admit({coords.x, coords.y, coords.z}, source->sdf_data) !=
+            Terrain::Admission::Accepted)
+            candidate.valid = false;
+        candidate.ground_edit = std::move(snapshot);
+    }
     // Malformed authority blocks publication; keep the last aggregate intact
     // until a complete valid replacement or retirement is supplied.
     column.invalid -= slab.valid ? 0u : 1u;
@@ -7818,8 +8899,16 @@ void SHIELD_WorldSystem::invalidate_collision_samples(const IVec3& coords,
     }
     if ((source && source->has_terrain_authority()) ||
         !m_durable_chunks.contains(Chunk::calculate_id(coords))) {
-        update_collision_slab(coords, source, changed);
         const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
+        // A pristine render slab neither contributes nor retires authority.
+        // Keep the collision cache warm across LOD changes and edit remeshing.
+        if (!source || !source->has_terrain_authority()) {
+            const auto prior = m_collision_columns.find(key);
+            if (prior == m_collision_columns.end() || (!prior->second.slabs.contains(coords.y) &&
+                                                       !prior->second.pending.contains(coords.y)))
+                return;
+        }
+        update_collision_slab(coords, source, changed);
         const auto existing = m_collision_columns.find(key);
         if (existing != m_collision_columns.end()) {
             auto& column = existing->second;
@@ -7839,37 +8928,13 @@ void SHIELD_WorldSystem::invalidate_collision_samples(const IVec3& coords,
 
 void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coords,
                                                          bool terrain_changed) {
-    const auto floor_div = [](int value, int divisor) {
-        const int quotient = value / divisor;
-        const int remainder = value % divisor;
-        return remainder < 0 ? quotient - 1 : quotient;
-    };
-    constexpr int kChunksPerRegion = World::kFarLodRegionSizeMeters / CHUNK_SIZE_X;
-    const int home_rx = floor_div(chunk_coords.x, kChunksPerRegion);
-    const int home_rz = floor_div(chunk_coords.z, kChunksPerRegion);
-    const int local_x = static_cast<int>(static_cast<std::int64_t>(chunk_coords.x) -
-                                         static_cast<std::int64_t>(home_rx) * kChunksPerRegion);
-    const int local_z = static_cast<int>(static_cast<std::int64_t>(chunk_coords.z) -
-                                         static_cast<std::int64_t>(home_rz) * kChunksPerRegion);
-
-    std::array<int, 2> affected_x{home_rx, home_rx};
-    std::array<int, 2> affected_z{home_rz, home_rz};
-    std::size_t x_count = 1;
-    std::size_t z_count = 1;
-    if (local_x == 0)
-        affected_x[x_count++] = home_rx - 1;
-    else if (local_x == kChunksPerRegion - 1)
-        affected_x[x_count++] = home_rx + 1;
-    if (local_z == 0)
-        affected_z[z_count++] = home_rz - 1;
-    else if (local_z == kChunksPerRegion - 1)
-        affected_z[z_count++] = home_rz + 1;
+    const auto affected = FarLodAffectedRegions(chunk_coords);
 
     // Serialize authority changes with the entire tile check/merge/publication.
     // Take ownership before the region mutex, matching the durable-save path.
     // Recursive ownership permits notification inside an existing session save;
     // no jobs are dispatched or awaited while these locks are held.
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     const auto terrain_revision = m_terrain_edit_revision.load(std::memory_order_relaxed);
     if (terrain_changed && terrain_revision != std::numeric_limits<u64>::max()) {
         m_terrain_edit_revision.store(terrain_revision + 1u, std::memory_order_release);
@@ -7879,11 +8944,8 @@ void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coor
                        lock,
                        m_far_lod_region_revision_mutex,
                        "Far region revision lock wait");
-    for (std::size_t z = 0; z < z_count; ++z) {
-        for (std::size_t x = 0; x < x_count; ++x) {
-            m_far_lod_region_revisions[{affected_x[x], affected_z[z]}] = revision;
-        }
-    }
+    for (const auto& region : affected)
+        m_far_lod_region_revisions[region] = revision;
 }
 
 u64 SHIELD_WorldSystem::far_lod_region_authority_revision(i32 rx, i32 rz) const {
@@ -8073,10 +9135,674 @@ std::size_t SHIELD_WorldSystem::simulation_collision_projection_bytes() const {
     return bytes;
 }
 
-bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
-                                                     i32 chunk_z,
-                                                     std::span<float> heights,
-                                                     std::span<const float> baseline) const {
+// The same bounded column cache serves the body view and Jolt. Build only on
+// misses. Generated render residency (including coarse placeholders) is never
+// an input, so promotion, eviction and worker order cannot change contacts.
+bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
+                                                 std::span<const float> heights,
+                                                 ::luminumbra::body::TerrainLayerPtr& layers,
+                                                 std::span<const std::shared_ptr<Chunk>> resolved,
+                                                 bool heights_are_generated) const {
+    using Layers = ::luminumbra::body::TerrainLayers;
+    if (cached.layers_ready && std::ranges::equal(cached.layer_heights, heights)) {
+        layers = cached.layers;
+        return true;
+    }
+    layers.reset();
+    if (!m_params.caves_enabled && !cached.sdf)
+        return true;
+
+    // Cover at least 64 m below the highest sample, allowing another three
+    // slabs for relief. The surface slab is included to capture cave mouths.
+    const auto [low, high] = std::minmax_element(heights.begin(), heights.end());
+    const auto slab = [](float h) {
+        return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
+    };
+    const i32 last = slab(*high);
+    const i32 first = std::max(
+        {Chunk::kPackedMinY, slab(*low) - 4, last + 1 - static_cast<i32>(Layers::kSlabBudget)});
+    std::array<std::shared_ptr<const Chunk>, Layers::kSlabBudget> slabs;
+    std::array<bool, Layers::kSlabBudget> generated_slab{};
+    std::size_t count = 0;
+    const auto key = World::ActivationResidencyIndex::column_key(cached.x, cached.z);
+    const auto column = m_collision_columns.find(key);
+    bool generated_column_ready = false;
+    std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> generated_heights{};
+    std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> column_has_break{};
+    bool any_surface_break = false;
+    float max_generated_h = 0.0f;
+    SamplingCache break_cache;
+    ChunkSdfScratch sdf_scratch;
+    for (i32 y = first; y <= last; ++y) {
+        const IVec3 coords(cached.x, y, cached.z);
+        bool authoritative = false;
+        if (column != m_collision_columns.end()) {
+            const auto found = column->second.slabs.find(y);
+            authoritative = found != column->second.slabs.end() && found->second.active;
+        }
+        if (authoritative) {
+            auto source = find_streamed_chunk(coords);
+            if (!source) {
+                const auto parked = m_parked.find(Chunk::calculate_id(coords));
+                if (parked != m_parked.end())
+                    source = parked->second.chunk;
+            }
+            if ((!source || !source->has_terrain_authority()) && !resolved.empty()) {
+                const auto& slab_source = resolved[static_cast<u32>(y) % resolved.size()];
+                if (slab_source && slab_source->get_coords() == coords)
+                    source = slab_source;
+            }
+            if (!source || !source->has_terrain_authority())
+                source = read_committed_chunk(coords);
+            if (!source || !source->has_terrain_authority() || source->sdf_data.empty())
+                return false;
+            slabs[count++] = std::move(source);
+        } else {
+            // A resident record without a lattice (heightmap-only authority)
+            // defines its surface through the samples. When the generator's
+            // lattice would contradict them, keep the heights.
+            auto resident = find_streamed_chunk(coords);
+            if (!resident) {
+                const auto parked = m_parked.find(Chunk::calculate_id(coords));
+                if (parked != m_parked.end())
+                    resident = parked->second.chunk;
+            }
+            if ((!resident || !resident->has_terrain_authority()) && !resolved.empty()) {
+                const auto& slab_source = resolved[static_cast<u32>(y) % resolved.size()];
+                if (slab_source && slab_source->get_coords() == coords)
+                    resident = slab_source;
+            }
+            const bool heights_only =
+                resident && resident->has_terrain_authority() && resident->sdf_data.empty();
+            // Pure generated full-resolution slabs are a deterministic function of
+            // (m_params, m_seed, coords); reusing an already-ready unmodified slab
+            // produces the exact same 17^3 lattice without re-running 3D noise.
+            constexpr std::size_t kFullSdfVolume = static_cast<std::size_t>(CHUNK_SIZE_X + 1) *
+                                                   (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+            if (!heights_only && resident && !resident->has_terrain_authority() &&
+                resident->get_state() == ChunkState::Ready &&
+                resident->sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
+                resident->sdf_data.size() == kFullSdfVolume) {
+                slabs[count++] = std::move(resident);
+                continue;
+            }
+            if (!generated_column_ready) {
+                const i32 base_x = cached.x * CHUNK_SIZE_X;
+                const i32 base_z = cached.z * CHUNK_SIZE_Z;
+                if (heights_are_generated && !heights_only &&
+                    heights.size() == generated_heights.size()) {
+                    std::copy(heights.begin(), heights.end(), generated_heights.begin());
+                } else {
+                    ComputeShapedHeightGrid(base_x,
+                                            base_z,
+                                            CHUNK_SIZE_X + 1,
+                                            CHUNK_SIZE_Z + 1,
+                                            generated_heights.data());
+                }
+                max_generated_h =
+                    *std::max_element(generated_heights.begin(), generated_heights.end());
+                any_surface_break =
+                    scan_column_surface_breaks(base_x, base_z, column_has_break, break_cache);
+                generated_column_ready = true;
+            }
+            if (heights_only && !std::ranges::equal(generated_heights, heights)) {
+                cached.layer_heights.assign(heights.begin(), heights.end());
+                cached.layers.reset();
+                cached.layers_ready = true;
+                return true;
+            }
+            auto generated = std::make_shared<Chunk>(coords);
+            populate_chunk_sdf(*generated,
+                               generated_heights,
+                               column_has_break,
+                               any_surface_break,
+                               max_generated_h,
+                               break_cache,
+                               sdf_scratch,
+                               /*stamp_structures=*/false,
+                               /*write_heightmap=*/false);
+            generated_slab[count] = true;
+            slabs[count++] = std::move(generated);
+        }
+    }
+    // Stamp structures once per column across all generated slabs rather than
+    // enumerating and assembling each site per slab.
+    if (m_structures_enabled && !m_structure_pools.empty()) {
+        const bool any_generated = std::any_of(
+            generated_slab.begin(), generated_slab.begin() + count, [](bool v) { return v; });
+        if (any_generated) {
+            const int min_x = cached.x * CHUNK_SIZE_X;
+            const int min_z = cached.z * CHUNK_SIZE_Z;
+            constexpr int size_x = CHUNK_SIZE_X + 1;
+            constexpr int size_y = CHUNK_SIZE_Y + 1;
+            constexpr int size_z = CHUNK_SIZE_Z + 1;
+            for (const World::StructureTemplatePool& pool : m_structure_pools) {
+                if (!pool.ok())
+                    continue;
+                const int pad = std::max(0, pool.footprint_radius);
+                const std::vector<World::StructureSite> sites =
+                    World::SitesInArea(pool,
+                                       m_seed,
+                                       min_x - pad,
+                                       min_z - pad,
+                                       min_x + CHUNK_SIZE_X + pad + 1,
+                                       min_z + CHUNK_SIZE_Z + pad + 1);
+                for (const World::StructureSite& enumerated : sites) {
+                    const float surface =
+                        GetTerrainHeightAt(static_cast<float>(enumerated.origin.x),
+                                           static_cast<float>(enumerated.origin.z));
+                    if (surface < SEA_LEVEL)
+                        continue;
+                    World::StructureSite site = enumerated;
+                    site.origin.y = static_cast<int>(std::floor(surface));
+                    const auto voxels = AssembleSite(pool, site);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (!generated_slab[i])
+                            continue;
+                        auto* chunk = const_cast<Chunk*>(slabs[i].get());
+                        const int min_y = chunk->get_coords().y * CHUNK_SIZE_Y;
+                        for (const World::StructureVoxel& voxel : voxels) {
+                            const int lx = voxel.position.x - min_x;
+                            const int ly = voxel.position.y - min_y;
+                            const int lz = voxel.position.z - min_z;
+                            if (lx < 0 || lx >= size_x || ly < 0 || ly >= size_y || lz < 0 ||
+                                lz >= size_z)
+                                continue;
+                            const size_t index = static_cast<size_t>(lx) +
+                                                 static_cast<size_t>(ly) * size_x +
+                                                 static_cast<size_t>(lz) * size_x * size_y;
+                            chunk->sdf_data[index] = -1.0f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::array<const Chunk*, Layers::kSlabBudget> sources;
+    for (std::size_t i = 0; i < count; ++i)
+        sources[i] = slabs[i].get();
+    if (!World::BuildTerrainLayers(std::span(sources).first(count), heights, layers))
+        return false;
+    cached.layer_heights.assign(heights.begin(), heights.end());
+    cached.layers = layers;
+    cached.layers_ready = true;
+    ++m_collision_layer_rebuilds;
+    return true;
+}
+
+bool SHIELD_WorldSystem::build_generated_collision_layers(
+    i32 chunk_x,
+    i32 chunk_z,
+    std::span<const float> heights,
+    bool heights_are_generated,
+    i32 first_y,
+    std::size_t slab_count,
+    std::array<std::shared_ptr<const Chunk>, ::luminumbra::body::TerrainLayers::kSlabBudget>& slabs,
+    ::luminumbra::body::TerrainLayerPtr& layers) const {
+    using Layers = ::luminumbra::body::TerrainLayers;
+    constexpr int size_x = CHUNK_SIZE_X + 1;
+    constexpr int size_y = CHUNK_SIZE_Y + 1;
+    constexpr int size_z = CHUNK_SIZE_Z + 1;
+    constexpr std::size_t padded_volume = static_cast<std::size_t>(size_x) * size_y * size_z;
+
+    std::array<bool, Layers::kSlabBudget> generated_slab{};
+    std::array<std::optional<Chunk>, Layers::kSlabBudget> local_chunks;
+    std::array<const Chunk*, Layers::kSlabBudget> sources{};
+
+    int min_missing_slab_y = std::numeric_limits<int>::max();
+    int max_missing_slab_y = std::numeric_limits<int>::min();
+    bool any_missing = false;
+    for (std::size_t i = 0; i < slab_count; ++i) {
+        if (slabs[i]) {
+            sources[i] = slabs[i].get();
+        } else {
+            const int sy = first_y + static_cast<int>(i);
+            min_missing_slab_y = std::min(min_missing_slab_y, sy);
+            max_missing_slab_y = std::max(max_missing_slab_y, sy);
+            any_missing = true;
+        }
+    }
+
+    thread_local ChunkSdfScratch sdf_scratch;
+    thread_local std::array<std::vector<float>, Layers::kSlabBudget> scratch_sdfs;
+
+    if (any_missing) {
+        const i32 base_x = chunk_x * CHUNK_SIZE_X;
+        const i32 base_z = chunk_z * CHUNK_SIZE_Z;
+        std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> generated_heights{};
+        if (heights_are_generated && heights.size() == generated_heights.size()) {
+            std::copy(heights.begin(), heights.end(), generated_heights.begin());
+        } else {
+            ComputeShapedHeightGrid(
+                base_x, base_z, CHUNK_SIZE_X + 1, CHUNK_SIZE_Z + 1, generated_heights.data());
+        }
+        const float max_generated_h =
+            *std::max_element(generated_heights.begin(), generated_heights.end());
+        SamplingCache break_cache;
+        std::array<bool, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> column_has_break{};
+        const bool any_surface_break =
+            scan_column_surface_breaks(base_x, base_z, column_has_break, break_cache);
+
+        // Compute 3D cave noise once across the entire column's active cave Y span
+        // instead of issuing three separate GenUniformGrid3D calls per missing slab.
+        const int col_y_min = min_missing_slab_y * CHUNK_SIZE_Y;
+        const int col_y_max = max_missing_slab_y * CHUNK_SIZE_Y + CHUNK_SIZE_Y;
+        int deep_y_count = 0;
+        if (m_params.caves_enabled) {
+            const float cutoff = max_generated_h - kCaveSurfaceCapDepth;
+            if (static_cast<float>(col_y_min) < cutoff) {
+                const int max_y = std::min(col_y_max, static_cast<int>(std::floor(cutoff)));
+                deep_y_count = std::max(0, max_y - col_y_min + 1);
+            }
+        }
+        if (deep_y_count > 0) {
+            const std::size_t cave_volume =
+                static_cast<std::size_t>(size_x) * static_cast<std::size_t>(deep_y_count) * size_z;
+            sdf_scratch.cave_noise.resize(cave_volume);
+            sdf_scratch.spaghetti_noise.resize(cave_volume);
+            sdf_scratch.worley_noise.resize(cave_volume);
+            m_cave_generator->GenUniformGrid3D(sdf_scratch.cave_noise.data(),
+                                               base_x,
+                                               col_y_min,
+                                               base_z,
+                                               size_x,
+                                               deep_y_count,
+                                               size_z,
+                                               m_params.cave_frequency,
+                                               m_seed + 1);
+            m_spaghetti_generator->GenUniformGrid3D(sdf_scratch.spaghetti_noise.data(),
+                                                    base_x,
+                                                    col_y_min,
+                                                    base_z,
+                                                    size_x,
+                                                    deep_y_count,
+                                                    size_z,
+                                                    m_params.spaghetti_frequency,
+                                                    m_seed + 20);
+            m_worley_generator->GenUniformGrid3D(sdf_scratch.worley_noise.data(),
+                                                 base_x,
+                                                 col_y_min,
+                                                 base_z,
+                                                 size_x,
+                                                 deep_y_count,
+                                                 size_z,
+                                                 m_params.worley_frequency,
+                                                 m_seed + 21);
+        }
+
+        const bool col_has_any_caves =
+            m_params.caves_enabled && (deep_y_count > 0 || any_surface_break);
+        for (std::size_t i = 0; i < slab_count; ++i) {
+            if (slabs[i])
+                continue;
+            const i32 slab_y = first_y + static_cast<i32>(i);
+            const int slab_base_y = slab_y * CHUNK_SIZE_Y;
+            auto& chunk = local_chunks[i].emplace(IVec3(chunk_x, slab_y, chunk_z));
+            chunk.sdf_data = std::move(scratch_sdfs[i]);
+            chunk.sdf_data.resize(padded_volume);
+            float* sdf_out = chunk.sdf_data.data();
+
+            if (!col_has_any_caves) {
+                for (int z = 0; z < size_z; ++z) {
+                    const std::size_t z_offset = static_cast<std::size_t>(z) * size_x;
+                    for (int y = 0; y < size_y; ++y) {
+                        const float current_world_y = static_cast<float>(slab_base_y + y);
+                        for (int x = 0; x < size_x; ++x) {
+                            *sdf_out++ = current_world_y -
+                                         generated_heights[z_offset + static_cast<std::size_t>(x)];
+                        }
+                    }
+                }
+            } else {
+                const int y_rel_base = slab_base_y - col_y_min;
+                for (int z = 0; z < size_z; ++z) {
+                    const std::size_t z_offset = static_cast<std::size_t>(z) * size_x;
+                    const std::size_t cave_z_offset = static_cast<std::size_t>(z) * size_x *
+                                                      static_cast<std::size_t>(deep_y_count);
+                    for (int y = 0; y < size_y; ++y) {
+                        const float current_world_y = static_cast<float>(slab_base_y + y);
+                        const int deep_y = y_rel_base + y;
+                        const bool in_deep_grid = deep_y >= 0 && deep_y < deep_y_count;
+                        const std::size_t cave_yz_offset =
+                            in_deep_grid ? static_cast<std::size_t>(deep_y) * size_x + cave_z_offset
+                                         : 0u;
+                        for (int x = 0; x < size_x; ++x) {
+                            const std::size_t index_2d = static_cast<std::size_t>(x) + z_offset;
+                            const float terrain_h = generated_heights[index_2d];
+                            float terrain_density = current_world_y - terrain_h;
+                            const bool has_break = column_has_break[index_2d];
+                            if (in_deep_grid) {
+                                const SurfaceBreakSample sb =
+                                    has_break ? sample_surface_breaks(
+                                                    Vec3(static_cast<float>(base_x + x),
+                                                         current_world_y,
+                                                         static_cast<float>(base_z + z)),
+                                                    terrain_h,
+                                                    &break_cache)
+                                              : SurfaceBreakSample{kCaveSurfaceCapDepth, 0.0f};
+                                if (cave_surface_blend(terrain_density, sb.effective_cap) == 0.0f) {
+                                    if (sb.carve > 0.0f) {
+                                        terrain_density = m_params.surface_sampling_revision >=
+                                                                  kClimateTerrainRevision
+                                                              ? terrain_density + sb.carve
+                                                              : exp_smax(terrain_density,
+                                                                         -sb.carve,
+                                                                         m_params.carve_smoothness);
+                                    }
+                                } else {
+                                    const std::size_t cave_idx =
+                                        static_cast<std::size_t>(x) + cave_yz_offset;
+                                    terrain_density =
+                                        CombineCaveDensity(m_params,
+                                                           terrain_density,
+                                                           sb.effective_cap,
+                                                           sb.carve,
+                                                           sdf_scratch.cave_noise[cave_idx],
+                                                           sdf_scratch.spaghetti_noise[cave_idx],
+                                                           sdf_scratch.worley_noise[cave_idx]);
+                                }
+                            } else if (has_break) {
+                                const Vec3 wp(static_cast<float>(base_x + x),
+                                              current_world_y,
+                                              static_cast<float>(base_z + z));
+                                const SurfaceBreakSample sb =
+                                    sample_surface_breaks(wp, terrain_h, &break_cache);
+                                terrain_density = EvaluateCaveDensity(
+                                    wp, terrain_density, sb.effective_cap, sb.carve);
+                            }
+                            *sdf_out++ = terrain_density;
+                        }
+                    }
+                }
+            }
+            generated_slab[i] = true;
+            sources[i] = &chunk;
+        }
+
+        if (m_structures_enabled && !m_structure_pools.empty()) {
+            const int min_x = base_x;
+            const int min_z = base_z;
+            for (const World::StructureTemplatePool& pool : m_structure_pools) {
+                if (!pool.ok())
+                    continue;
+                const int pad = std::max(0, pool.footprint_radius);
+                const std::vector<World::StructureSite> sites =
+                    World::SitesInArea(pool,
+                                       m_seed,
+                                       min_x - pad,
+                                       min_z - pad,
+                                       min_x + CHUNK_SIZE_X + pad + 1,
+                                       min_z + CHUNK_SIZE_Z + pad + 1);
+                for (const World::StructureSite& enumerated : sites) {
+                    const float surface =
+                        GetTerrainHeightAt(static_cast<float>(enumerated.origin.x),
+                                           static_cast<float>(enumerated.origin.z));
+                    if (surface < SEA_LEVEL)
+                        continue;
+                    World::StructureSite site = enumerated;
+                    site.origin.y = static_cast<int>(std::floor(surface));
+                    const auto voxels = AssembleSite(pool, site);
+                    for (std::size_t i = 0; i < slab_count; ++i) {
+                        if (!generated_slab[i])
+                            continue;
+                        Chunk& chunk = *local_chunks[i];
+                        const int min_y = chunk.get_coords().y * CHUNK_SIZE_Y;
+                        for (const World::StructureVoxel& voxel : voxels) {
+                            const int lx = voxel.position.x - min_x;
+                            const int ly = voxel.position.y - min_y;
+                            const int lz = voxel.position.z - min_z;
+                            if (lx < 0 || lx >= size_x || ly < 0 || ly >= size_y || lz < 0 ||
+                                lz >= size_z)
+                                continue;
+                            const std::size_t index =
+                                static_cast<std::size_t>(lx) +
+                                static_cast<std::size_t>(ly) * size_x +
+                                static_cast<std::size_t>(lz) * size_x * size_y;
+                            chunk.sdf_data[index] = -1.0f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const bool built =
+        World::BuildTerrainLayers(std::span(sources).first(slab_count), heights, layers);
+    for (std::size_t i = 0; i < slab_count; ++i) {
+        if (generated_slab[i]) {
+            scratch_sdfs[i] = std::move(local_chunks[i]->sdf_data);
+        }
+    }
+    return built;
+}
+
+bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
+                                                        std::span<Luminumbra::Chunk* const> chunks,
+                                                        std::size_t* succeeded_count) {
+    if (chunks.size() <= 1u || !m_job_system || physics_system.simulation_collisions_enabled() ||
+        !physics_system.has_body_interface()) {
+        bool all_ok = true;
+        for (Luminumbra::Chunk* chunk : chunks) {
+            if (replace_chunk_collision(physics_system, *chunk)) {
+                if (succeeded_count)
+                    ++(*succeeded_count);
+            } else {
+                all_ok = false;
+            }
+        }
+        return all_ok;
+    }
+
+    using Layers = ::luminumbra::body::TerrainLayers;
+    constexpr std::size_t kHeightmapSide = CHUNK_SIZE_X + 1;
+    constexpr std::size_t kFullSdfVolume =
+        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+    constexpr std::size_t kMaxSubBatch = 64u;
+
+    struct BatchItem {
+        Luminumbra::Chunk* chunk = nullptr;
+        ::luminumbra::body::ViewColumn column{};
+        std::array<std::shared_ptr<const Chunk>, Layers::kSlabBudget> slabs{};
+        i32 first_y = 0;
+        std::size_t slab_count = 0;
+        bool fallback = false;
+        bool out_of_band = false;
+        bool needs_layers = false;
+        bool heights_are_generated = false;
+        bool layers_ok = true;
+        JPH::ShapeSettings::ShapeResult shape_result;
+    };
+
+    bool all_ok = true;
+    std::vector<BatchItem> items;
+    std::vector<Luminumbra::Job> jobs;
+    for (std::size_t offset = 0; offset < chunks.size(); offset += kMaxSubBatch) {
+        const auto sub = chunks.subspan(offset, std::min(kMaxSubBatch, chunks.size() - offset));
+        items.clear();
+        items.resize(sub.size());
+        jobs.clear();
+        jobs.reserve(sub.size());
+
+        // Main thread: validate chunks, sample metadata/cache, and capture
+        // read-only resident slabs for parallel layer and shape preparation.
+        for (std::size_t i = 0; i < sub.size(); ++i) {
+            auto& item = items[i];
+            item.chunk = sub[i];
+            Luminumbra::Chunk& chunk = *item.chunk;
+            if (chunk.heightmap_data.size() != kHeightmapSide * kHeightmapSide) {
+                item.fallback = true;
+                continue;
+            }
+            const IVec3 cc = chunk.get_coords();
+            const float chunk_min_y = static_cast<float>(cc.y) * static_cast<float>(CHUNK_SIZE_Y);
+            const float chunk_max_y =
+                static_cast<float>(cc.y + 1) * static_cast<float>(CHUNK_SIZE_Y);
+            const int center_index =
+                (CHUNK_SIZE_Z / 2) * static_cast<int>(kHeightmapSide) + (CHUNK_SIZE_X / 2);
+            const float center_height =
+                chunk.heightmap_data[static_cast<std::size_t>(center_index)];
+            if (center_height < chunk_min_y || center_height >= chunk_max_y) {
+                item.out_of_band = true;
+                continue;
+            }
+            const auto col_key = World::ActivationResidencyIndex::column_key(cc.x, cc.z);
+            if (m_durable_residency || m_collision_columns.contains(col_key) ||
+                find_streamed_chunk(cc).get() != &chunk) {
+                item.fallback = true;
+                continue;
+            }
+            item.column.x = cc.x;
+            item.column.z = cc.z;
+            if (!sample_simulation_collision(
+                    cc.x, cc.z, item.column.heights, chunk.heightmap_data, nullptr)) {
+                item.layers_ok = false;
+                continue;
+            }
+            const CollisionSamples* cached = nullptr;
+            for (const auto& entry : m_collision_samples) {
+                if (entry.valid && entry.x == cc.x && entry.z == cc.z) {
+                    cached = &entry;
+                    break;
+                }
+            }
+            if (cached && cached->layers_ready &&
+                std::ranges::equal(cached->layer_heights, item.column.heights)) {
+                item.column.layers = cached->layers;
+                item.needs_layers = false;
+            } else if (!m_params.caves_enabled && (!cached || !cached->sdf)) {
+                item.column.layers.reset();
+                item.needs_layers = false;
+            } else {
+                const auto [low, high] =
+                    std::minmax_element(item.column.heights.begin(), item.column.heights.end());
+                const auto slab_of = [](float h) {
+                    return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
+                };
+                const i32 last = slab_of(*high);
+                const i32 first = std::max({Chunk::kPackedMinY,
+                                            slab_of(*low) - 4,
+                                            last + 1 - static_cast<i32>(Layers::kSlabBudget)});
+                bool any_special = false;
+                std::size_t count = 0;
+                for (i32 y = first; y <= last; ++y) {
+                    const IVec3 slab_coords(cc.x, y, cc.z);
+                    auto resident = find_streamed_chunk(slab_coords);
+                    if (!resident) {
+                        const auto parked = m_parked.find(Chunk::calculate_id(slab_coords));
+                        if (parked != m_parked.end())
+                            resident = parked->second.chunk;
+                    }
+                    if (resident && resident->has_terrain_authority()) {
+                        any_special = true;
+                        break;
+                    }
+                    if (resident && resident->get_state() == ChunkState::Ready &&
+                        resident->sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
+                        resident->sdf_data.size() == kFullSdfVolume) {
+                        item.slabs[count] = std::move(resident);
+                    }
+                    ++count;
+                }
+                if (any_special) {
+                    item.fallback = true;
+                    continue;
+                }
+                item.first_y = first;
+                item.slab_count = count;
+                item.needs_layers = true;
+                item.heights_are_generated =
+                    !chunk.has_terrain_authority() &&
+                    chunk.sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
+                    chunk.get_state() == ChunkState::Ready && (!cached || !cached->sdf) &&
+                    std::ranges::equal(chunk.heightmap_data, item.column.heights);
+            }
+
+            jobs.emplace_back([this, &item]() {
+                const auto worldgen_scope = acquire_worldgen_sample_scope();
+                if (item.needs_layers) {
+                    item.layers_ok = build_generated_collision_layers(item.column.x,
+                                                                      item.column.z,
+                                                                      item.column.heights,
+                                                                      item.heights_are_generated,
+                                                                      item.first_y,
+                                                                      item.slab_count,
+                                                                      item.slabs,
+                                                                      item.column.layers);
+                    if (!item.layers_ok)
+                        return;
+                }
+                item.shape_result = PhysicsSystem::build_terrain_shape(item.column);
+            });
+        }
+
+        // Worker threads: generate missing slabs, build TerrainLayers, and
+        // construct Jolt shapes in parallel.
+        if (!jobs.empty()) {
+            const JobHandle handle = m_job_system->dispatch_batch(jobs, JobPriority::High);
+            m_job_system->wait(handle);
+        }
+
+        // Main thread in exact input order: update layer cache and publish
+        // Jolt bodies so BodyID allocation order stays identical to serial builds.
+        for (auto& item : items) {
+            if (item.fallback) {
+                if (replace_chunk_collision(physics_system, *item.chunk)) {
+                    if (succeeded_count)
+                        ++(*succeeded_count);
+                } else {
+                    all_ok = false;
+                }
+                continue;
+            }
+            if (item.out_of_band) {
+                physics_system.remove_chunk_collision(item.chunk->get_id());
+                item.chunk->has_collision.store(true, std::memory_order_release);
+                if (succeeded_count)
+                    ++(*succeeded_count);
+                continue;
+            }
+            if (!item.layers_ok) {
+                all_ok = false;
+                continue;
+            }
+            if (item.needs_layers) {
+                for (auto& entry : m_collision_samples) {
+                    if (entry.valid && entry.x == item.column.x && entry.z == item.column.z) {
+                        entry.layer_heights.assign(item.column.heights.begin(),
+                                                   item.column.heights.end());
+                        entry.layers = item.column.layers;
+                        entry.layers_ready = true;
+                        break;
+                    }
+                }
+                ++m_collision_layer_rebuilds;
+            }
+            if (item.shape_result.HasError() || !item.shape_result.Get()) {
+                const IVec3 cc = item.chunk->get_coords();
+                LUMINUMBRA_CORE_ERROR(
+                    "Terrain shape creation failed for chunk ({},{},{})", cc.x, cc.y, cc.z);
+                all_ok = false;
+                continue;
+            }
+            if (physics_system.publish_chunk_collision(
+                    *item.chunk, item.shape_result.Get(), true)) {
+                item.chunk->has_collision.store(true, std::memory_order_release);
+                if (succeeded_count)
+                    ++(*succeeded_count);
+            } else {
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok;
+}
+
+bool SHIELD_WorldSystem::sample_simulation_collision(
+    i32 chunk_x,
+    i32 chunk_z,
+    std::span<float> heights,
+    std::span<const float> baseline,
+    ::luminumbra::body::TerrainLayerPtr* layers) const {
     constexpr std::size_t kSide = CHUNK_SIZE_X + 1;
     static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
     if (m_durable_read_failed || heights.size() != kSide * kSide ||
@@ -8128,6 +9854,8 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
         cached.saved = false;
         cached.sdf = false;
         cached.projected = false;
+        cached.layers_ready = false;
+        cached.layers.reset();
         cached.x = chunk_x;
         cached.z = chunk_z;
         cached.generation = generation;
@@ -8160,6 +9888,8 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
     if (expected && !resident_terrain) {
         if (cached.valid && cached.complete && cached.saved) {
             std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
+            if (layers && !sample_collision_layers(cached, heights, *layers))
+                return false;
             return true;
         }
         // A render or water-only placeholder cannot mask committed terrain.
@@ -8169,34 +9899,40 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
         // A required committed record needs known authority metadata.
         return false;
     }
-    if (chunk && chunk->has_terrain_authority()) {
+    bool heights_are_generated = false;
+    if (!baseline.empty()) {
+        std::copy(baseline.begin(), baseline.end(), heights.begin());
+        if (chunk && !chunk->has_terrain_authority() &&
+            chunk->sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
+            chunk->get_state() == ChunkState::Ready &&
+            std::ranges::equal(chunk->heightmap_data, baseline)) {
+            heights_are_generated = true;
+        }
+    } else if (chunk && chunk->has_terrain_authority()) {
         if (chunk->heightmap_data.size() != heights.size()) {
             return false;
         }
         std::copy(chunk->heightmap_data.begin(), chunk->heightmap_data.end(), heights.begin());
     } else {
         if (!cached.complete) {
-            // Scalar/grid parity is pinned by terrain tests. A miss visits at most
-            // the 17x17 lattice; the already sampled centre is reused.
-            for (int z = 0; z <= CHUNK_SIZE_Z; ++z) {
-                for (int x = 0; x <= CHUNK_SIZE_X; ++x) {
-                    const auto index =
-                        static_cast<std::size_t>(z) * kSide + static_cast<std::size_t>(x);
-                    if (x == CHUNK_SIZE_X / 2 && z == CHUNK_SIZE_Z / 2) {
-                        cached.heights[index] = centre;
-                    } else {
-                        ++m_collision_terrain_evaluations;
-                        cached.heights[index] =
-                            GetTerrainHeightAt(static_cast<float>(chunk_x * CHUNK_SIZE_X + x),
-                                               static_cast<float>(chunk_z * CHUNK_SIZE_Z + z));
-                    }
-                }
-            }
+            // Scalar/grid parity is pinned by terrain tests. ComputeShapedHeightGrid
+            // produces bit-identical heights to 289 scalar calls with shared noise caching.
+            ComputeShapedHeightGrid(chunk_x * CHUNK_SIZE_X,
+                                    chunk_z * CHUNK_SIZE_Z,
+                                    CHUNK_SIZE_X + 1,
+                                    CHUNK_SIZE_Z + 1,
+                                    cached.heights.data());
+            m_collision_terrain_evaluations += kSide * kSide - 1u;
         }
         std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
+        heights_are_generated = !cached.sdf;
     }
-    if (!baseline.empty())
-        std::copy(baseline.begin(), baseline.end(), heights.begin());
+    // Reuse cold reads from the scalar projection while constructing the mesh.
+    // A contiguous band of eight slabs has distinct slots even across Y = 0.
+    // Never retain full disk records in the long-lived projection cache.
+    std::array<std::shared_ptr<Chunk>, ::luminumbra::body::TerrainLayers::kSlabBudget> resolved;
+    if (layers && chunk && chunk->has_terrain_authority())
+        resolved[static_cast<u32>(coords.y) % resolved.size()] = chunk;
     if (cached.valid && cached.complete && cached.sdf) {
         std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
     } else if (!cached.projected) {
@@ -8226,6 +9962,8 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
                     (layer_expected && (!authority || !authority->has_simulation_authority())))
                     return false;
                 update_collision_slab(layer_coords, authority);
+                if (layers && authority && authority->has_terrain_authority())
+                    resolved[static_cast<u32>(slab_y) % resolved.size()] = authority;
                 // A partial/nonfinite SDF is retryable authority. Keep its
                 // membership pending so a corrected record can replace it.
                 const auto projected = column.slabs.find(slab_y);
@@ -8278,9 +10016,16 @@ bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
         cached.saved = true;
         cached.complete = true;
     } else if (valid && !(chunk && chunk->has_terrain_authority())) {
-        cached.complete = true;
+        if (heights_are_generated) {
+            std::copy(heights.begin(), heights.end(), cached.heights.begin());
+            cached.complete = true;
+        } else if (baseline.empty()) {
+            cached.complete = true;
+        }
     }
-    return valid;
+    return valid && (!layers ||
+                     sample_collision_layers(
+                         cached, heights, *layers, resolved, heights_are_generated && !cached.sdf));
 }
 
 std::shared_ptr<Luminumbra::Chunk>
@@ -8412,7 +10157,7 @@ bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
     }
     if (m_water_column_reservations.size() > limit ||
         additions.size() > limit - m_water_column_reservations.size()) {
-        m_persistence_save_requested = true;
+        request_persistence_save();
         return false;
     }
     // Nodes are allocated privately before publishing any reservation.
@@ -8516,7 +10261,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         throw std::invalid_argument("Regional water admission cap exceeded");
     }
 
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     const auto previous_bytes = parked == m_parked.end() ? 0 : parked->second.bytes;
     const auto retained_bytes = m_parked_bytes - previous_bytes;
     // Reserve the largest 32x32 grid and source scratch (40 KiB), plus full
@@ -8537,7 +10282,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         ((parked == m_parked.end() && m_parked.size() >= World::kMaxParkedChunks) ||
          (m_parked_bytes_limit > 0 && (retained_bytes > m_parked_bytes_limit ||
                                        bytes > m_parked_bytes_limit - retained_bytes)))) {
-        m_persistence_save_requested = true;
+        request_persistence_save();
         return nullptr;
     }
     if (generate) {
@@ -8595,7 +10340,7 @@ void SHIELD_WorldSystem::discard_unclaimed_water_columns(
         reservations.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water candidate cleanup cap exceeded");
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     for (const auto& chunk : candidates) {
         const auto parked = chunk ? m_parked.find(chunk->get_id()) : m_parked.end();
         const auto live =
@@ -9224,7 +10969,7 @@ bool SHIELD_WorldSystem::adopt_streamed_chunk(const std::shared_ptr<Luminumbra::
     if (!chunk) {
         return false;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     //   lifecycle rule (streaming-owned, NOT the persistence
     // codec's business): a save captured between generation-job completion and
     // the main-thread Loading→Idle publish (the save quiesce is deliberately

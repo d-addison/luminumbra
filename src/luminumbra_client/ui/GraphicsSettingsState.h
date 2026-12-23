@@ -53,7 +53,7 @@ ReduceGraphicsSettings(const luminumbra::core::GraphicsSettings& current,
             ResetGraphicsOverrides(candidate);
             break;
         case GraphicsEditKind::Override:
-            // A validated map has at most nine keys; allow one bounded candidate key.
+            // Allow one bounded candidate key before validating against the resolver.
             // The only string value is the four-byte blur enum.
             if (edit.key.size() > 32 || (std::holds_alternative<std::string>(edit.value) &&
                                          std::get<std::string>(edit.value).size() > 4)) {
@@ -150,6 +150,12 @@ public:
         return true;
     }
 
+    // Replay an admitted snapshot through the same render-thread apply path.
+    void Restore(const luminumbra::core::GraphicsSettings& saved) {
+        m_pending = saved;
+        m_status = "Restoring graphics";
+        m_apply_error.clear();
+    }
     const std::optional<luminumbra::core::GraphicsSettings>& Pending() const {
         return m_pending;
     }

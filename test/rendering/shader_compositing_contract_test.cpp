@@ -2,6 +2,7 @@
 
 #include "luminumbra_client/app/GroundCoverHull.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/rendering/SurfaceWeatherFrame.h"
 #include "luminumbra_client/rendering/TerrainAnchor.h"
 #include "luminumbra_client/rendering/WeatherOverlayModel.h"
 #include "luminumbra_client/rendering/WeatherRenderBridge.h"
@@ -400,6 +401,32 @@ TEST(WeatherFrameContract, CloudScrollDriftsDownwindFromTheSampledWind) {
     EXPECT_EQ(BuildCloudRenderState(sample, 100).scroll_offset, fallback);
 }
 
+TEST(WeatherFrameContract, DryWeatherKeepsResidualWaterAndWorldAlignedRegions) {
+    namespace R = Luminumbra::Rendering;
+    Luminumbra::Systems::SurfaceWeather history;
+    history.Advance(1, 0, 0, [](float x, float z) {
+        return Luminumbra::Systems::SurfaceClimate{.rain = x > 0 && z < 0 ? 1.0f : 0.0f};
+    });
+    history.global.pores = .6f;
+    const auto state = R::WeatherBridge::BuildWeatherRenderState({}, &history);
+    EXPECT_EQ(state.rain_intensity, 0);
+    EXPECT_EQ(state.wetness, .6f);
+    R::SurfaceWeatherFrame frame;
+    frame.Prepare(state.surface, state.wetness);
+    EXPECT_EQ(frame.history.y, .6f);
+    EXPECT_EQ(frame.history.x, 0);
+    EXPECT_GT(frame.film[0][3], 0);
+    EXPECT_EQ(frame.film[3][0], 0);
+    EXPECT_EQ(frame.grid.x, history.originX);
+    EXPECT_EQ(frame.grid.y, history.originZ);
+    EXPECT_EQ(frame.grid.z, 1 / history.spacing);
+
+    // Scenario overrides must not inherit the last live region.
+    frame.Prepare({}, .25f);
+    EXPECT_EQ(frame.grid.z, 0);
+    EXPECT_EQ(frame.history, glm::vec4(.25f, .25f, 0, 0));
+}
+
 TEST(WeatherFrameContract, LiveRainReachesSkyAndOverlayWithoutANearbyStorm) {
     namespace R = Luminumbra::Rendering;
     using Luminumbra::Systems::WeatherCategory;
@@ -588,6 +615,7 @@ TEST(WeatherFrameContract, ComparisonAtmosphereHasExplicitClearAndRainInputs) {
 
 TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     const auto main = ReadShader("src/luminumbra_client/main_client.cpp");
+    ExpectContains(main, "&live_weather->SurfaceState()");
     const auto live = main.find("renderPipeline.set_weather_state(weather_state);");
     const auto pins = main.find("scenario_runner->onPreRenderCapturePins();");
     ASSERT_NE(live, std::string::npos);
@@ -629,10 +657,14 @@ TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     ExpectContains(context, "ctx.weather_type = m_weather_type;");
     ExpectContains(context, "ctx.weather_intensity = m_weather_intensity;");
     const auto sky = ReadShader("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
-    EXPECT_EQ(CountOccurrences(sky, "ResolveWeatherOverlayState("), 2u);
+    // execute, the overlay draw and the cached dome key each resolve the frame once.
+    EXPECT_EQ(CountOccurrences(sky, "ResolveWeatherOverlayState("), 3u);
     ExpectContains(sky, "glm::clamp(ResolveWeatherOvercast(weather), 0.0f, 1.0f)");
     ExpectContains(sky, "setFloat(\"u_stormIntensity\", ResolveWeatherOvercast(weather))");
     ExpectContains(sky, "setFloat(\"u_fogDensity\", weather.fog_density)");
+    ExpectContains(context, "ctx.surface_weather = &m_surfaceWeather;");
+    ExpectContains(sky, "if (ctx.surface_weather)");
+    ExpectContains(sky, "setFloat(\"u_wetness\", 0.0f)");
     ExpectContains(sky, "setFloat(\"u_wetness\", weather.wetness)");
 }
 
@@ -727,12 +759,15 @@ TEST(FarWorldPositionContract, EffectiveFrameProjectionAndPostOverrideDistanceSe
     const auto context = ReadShader("src/luminumbra_client/rendering/RenderContext.h");
     ExpectContains(context, "selected_projection[2][0] += jitter.x;");
     ExpectContains(context, "selected_projection[2][1] += jitter.y;");
-    const char* passes[]{
-        "SsaoPass", "AerialPass", "LightingPass", "GroundDecalPass", "DebugViewPass"};
-    for (const char* pass : passes) {
-        const auto source =
-            ReadShader(std::filesystem::path("src/luminumbra_client/rendering/passes") /
-                       (std::string(pass) + ".cpp"));
+    const std::array<const char*, 5> pass_paths{
+        "src/luminumbra_client/rendering/passes/SsaoPass.cpp",
+        "src/luminumbra_client/rendering/passes/AerialPass.cpp",
+        "src/luminumbra_client/rendering/passes/LightingPass.cpp",
+        "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+        "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp",
+    };
+    for (const char* path : pass_paths) {
+        const auto source = ReadShader(path);
         ExpectContains(source, "ctx.far_world_ladder ? 1 : 0");
         ExpectContains(source, "ctx.gbuffer_inverse_projection");
     }
@@ -783,7 +818,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
     ExpectContains(source, "overcastGate * stormGate");
 }
 
-TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteForTheDisc) {
+TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeEncodingDisplayAsRadiance) {
     const auto source = ReadShader("res/shaders/skybox.frag");
     const auto main = ExtractBlock(source, "void main()");
     const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
@@ -798,17 +833,27 @@ TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteF
     ExpectContains(grade, "-luminance / chroma[channel]");
     ExpectContains(main, "skyColor = preserveSkyLuminance(skyColor, graded);");
     EXPECT_EQ(main.find("tintLuma"), std::string::npos);
+    // The dome grades and gamma-encodes its display colour, reserves white for
+    // the disc core, then writes the radiance post.frag maps back to that colour.
+    // Only the reduced dome keeps the display colour for its upsample.
     const auto powers = main.find("graded = pow(");
     const auto correction = main.find("skyColor = preserveSkyLuminance(");
     const auto gamma = main.find("skyColor = min(pow(skyColor,");
     const auto core = main.find("skyColor = mix(skyColor, vec3(1.0)");
+    const auto encoded = main.find("if (u_displayEncoded != 0)");
+    const auto radiance = main.find(
+        "FragColor = vec4(radianceForDisplay(skyColor) / max(u_displayExposure, 1e-4), 1.0)");
     ASSERT_NE(powers, std::string::npos);
     ASSERT_NE(correction, std::string::npos);
     ASSERT_NE(gamma, std::string::npos);
     ASSERT_NE(core, std::string::npos);
+    ASSERT_NE(encoded, std::string::npos);
+    ASSERT_NE(radiance, std::string::npos);
     EXPECT_LT(powers, correction);
     EXPECT_LT(correction, gamma);
     EXPECT_LT(gamma, core);
+    EXPECT_LT(core, encoded);
+    EXPECT_LT(encoded, radiance);
 }
 
 TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
@@ -888,8 +933,11 @@ TEST(GlassOitContract, UsesInternalExtentAndSharedLightingDepth) {
 
     ExpectContains(source, "ctx.internal_w()");
     ExpectContains(source, "ctx.internal_h()");
-    ExpectContains(source, "GL_RENDERBUFFER");
-    ExpectContains(source, "ctx.lit_scene_depth.id");
+    const auto adapter = ReadShader("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
+    ExpectContains(source, ".depth = scene.depth");
+    ExpectContains(adapter, "ctx.lit_scene_depth.id");
+    ExpectContains(adapter, "Resources::name(resources, scene.depth)");
+    ExpectContains(adapter, "GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, shared_depth");
     // Screen-size accessors must not leak into the internal-scene path.
     EXPECT_EQ(source.find("screen_width"), std::string::npos);
     EXPECT_EQ(source.find("screen_height"), std::string::npos);
@@ -940,20 +988,23 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     const auto registry = ReadShader("src/luminumbra_client/rendering/RenderResourceRegistry.cpp");
     const auto replacement =
         ExtractBlock(registry, "bool RenderResourceRegistry::replace_targets(");
-    const auto cleanup = ExtractBlock(replacement, "class Cleanup");
-    ExpectContains(cleanup, "m_registry.destroy_all_owned();");
-    const auto guard = replacement.find("const Cleanup cleanup{replacement};");
+    const auto cleanup =
+        ExtractBlock(registry, "RenderResourceRegistry::~RenderResourceRegistry()");
+    ExpectContains(cleanup, "destroy_all_owned();");
+    const auto guard = replacement.find("RenderResourceRegistry replacement;");
     const auto allocate = replacement.find("replacement.create_texture(");
-    const auto publish = replacement.find("std::swap(value, m_owned_renderbuffers.at(name));");
+    const auto publish =
+        replacement.find("publish(m_owned_renderbuffers, replacement.m_owned_renderbuffers);");
     ASSERT_NE(guard, std::string::npos);
     ASSERT_NE(allocate, std::string::npos);
     ASSERT_NE(publish, std::string::npos);
     EXPECT_LT(guard, allocate); // Partial allocation and FBO failure retain the cleanup guard.
     EXPECT_LT(allocate, publish);
-    ExpectContains(replacement, "!replacement.create_fbo(name, fbo.desc).id");
+    ExpectContains(replacement, "!replacement.create_fbo(name, fbo.desc)");
     // Success retires old targets through the same guard; rollback retires only
     // candidates. In either case every framebuffer precedes depth storage.
-    const auto retire = ExtractBlock(registry, "void RenderResourceRegistry::destroy_all_owned()");
+    const auto storage = ReadShader("src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp");
+    const auto retire = ExtractBlock(storage, "void RenderResourceRegistry::destroy_all_owned()");
     const auto delete_fbos = retire.find("glDeleteFramebuffers(");
     const auto delete_depth = retire.find("glDeleteRenderbuffers(");
     ASSERT_NE(delete_fbos, std::string::npos);

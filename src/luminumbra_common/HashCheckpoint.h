@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <initializer_list>
 #include <string>
 #include <string_view>
 
@@ -13,35 +12,22 @@ inline constexpr std::string_view kWaterCursorHashLabel = "|waterSimCursor:v1:";
 // The existing string slot carries either the legacy grids/cursor projection or
 // the revision-selected water envelope and its labelled schedule checksum.
 inline std::string_view WaterHashDifferenceSection(std::string_view a, std::string_view b) {
-    const auto envelope_shape = [](std::string_view value) {
-        if (value.size() != 32 + kWaterScheduleHashLabel.size() ||
-            value.substr(16, kWaterScheduleHashLabel.size()) != kWaterScheduleHashLabel) {
-            return false;
-        }
-        for (const auto digits :
-             {value.substr(0, 16), value.substr(16 + kWaterScheduleHashLabel.size())}) {
-            for (const char digit : digits) {
-                if (!((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f'))) {
-                    return false;
-                }
-            }
-        }
-        return true;
+    if (a == b || a.substr(0, 16) != b.substr(0, 16))
+        return "water";
+    const auto checksum = [](std::string_view value) {
+        return value.size() == 16 &&
+               value.find_first_not_of("0123456789abcdef") == std::string_view::npos;
     };
-    if (envelope_shape(a) && envelope_shape(b)) {
-        return a.substr(16 + kWaterScheduleHashLabel.size()) !=
-                       b.substr(16 + kWaterScheduleHashLabel.size())
-                   ? "water/schedule"
-                   : "water";
-    }
-    const auto known_shape = [](std::string_view value) {
-        return value.size() == 16 ||
-               (value.size() == 32 + kWaterCursorHashLabel.size() &&
-                value.substr(16, kWaterCursorHashLabel.size()) == kWaterCursorHashLabel);
+    const auto labelled = [&](std::string_view value, std::string_view label) {
+        return value.size() == 32 + label.size() && value.substr(16, label.size()) == label &&
+               checksum(value.substr(0, 16)) && checksum(value.substr(16 + label.size()));
     };
-    if (known_shape(a) && known_shape(b) && a != b && a.substr(0, 16) == b.substr(0, 16))
-        return "water/cursor";
-    return "water";
+    if (labelled(a, kWaterScheduleHashLabel) && labelled(b, kWaterScheduleHashLabel))
+        return "water/schedule";
+    const auto cursor = [&](std::string_view value) {
+        return checksum(value) || labelled(value, kWaterCursorHashLabel);
+    };
+    return cursor(a) && cursor(b) ? "water/cursor" : "water";
 }
 
 // Shared immutable value for network and replay checkpoints. Mesh is derived

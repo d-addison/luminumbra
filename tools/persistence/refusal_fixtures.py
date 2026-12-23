@@ -241,12 +241,16 @@ def _valid_save(save, version):
             "unexpected metadata world identifier")
     require(type(metadata.get("container_version")) is int and
             metadata["container_version"] == version, "metadata version mismatch")
+    _same(metadata.get("terrainGenerationRevision"), 1)
+    _same(metadata.get("authorityRulesRevision"), 25)
     require(_name(metadata.get("worldType")), "invalid metadata worldType")
     require(isinstance(_json(save / "preset.json"), dict), "preset must be an object")
     native_manifest = _json(save / WORLD_MANIFEST)
     _same(native_manifest, {
         "schema": "luminumbra.persistence.world_manifest.v1",
         "container": "LMR1", "container_version": version,
+        "terrainGenerationRevision": 1,
+        "authorityRulesRevision": 25,
     })
     for region in regions:
         _frame(save / region, version)

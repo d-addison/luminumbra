@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "RegionalHashes.h"
 #include "luminumbra_common/ai/ScentField.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/AmbientContinuation.h"
@@ -34,6 +35,8 @@ inline bool HeavyBootSettleContract(std::size_t water_chunks,
 struct HeavyHashes {
     std::string world_hash;
     Luminumbra::Persistence::WorldStreamingStateSubHashes sub;
+    RegionalHashes regional;
+    std::string ecology, plants;
     std::string scent_hash;
     std::vector<std::uint64_t> scent_bits;
     bool active_regions = false;
@@ -43,7 +46,7 @@ struct HeavyHashes {
     // Empty means no field-pages member; equality never relies on ambient hashes.
     std::string field_page_bytes;
     // All durable object fields, in ascending persistent-id order. Compare independently
-    // of world_hash: the composite also includes derived mesh state and is exempt below.
+    // of world_hash so even an omitted projection is detected.
     std::vector<world::GroundObject> ground_objects;
     std::string ground_notifications;
 };
@@ -133,15 +136,9 @@ inline std::string GroundObjectDifference(const HeavyHashes& a, const HeavyHashe
 // least one side. `mutate` changes exactly that field; it exists so the
 // comparison table can be exercised by tests.
 //
-// Why mesh is excluded from the heavy oracle's equality: mesh is a
-// deterministically-regenerated DERIVED render artifact. The async re-meshing of
-// chunks adopted across a save/load boundary legitimately reaches the same
-// geometry via a different in-memory pending-mesh/version snapshot than the
-// originating session held. The sub-hashes localize this precisely (only `mesh`
-// differs; terrain/water/entities are byte-identical), which is exactly the
-// desync-localization the sub-hashes exist to provide. The top-level world_hash
-// (which DOES include mesh) is reported but not asserted on across the
-// round-trip for this reason; it is still asserted run==replay in --smoke.
+// Mesh is derived render state. Regional world hashes use authority region
+// digests, independent of mesh publication. Require that composite as well as
+// its named components. Legacy saves still restart ambient time at tick zero.
 struct HeavySubsystem {
     const char* name;
     bool compared;
@@ -151,7 +148,7 @@ struct HeavySubsystem {
 };
 
 inline std::span<const HeavySubsystem> HeavySubsystemTable() {
-    static const std::array<HeavySubsystem, 17> kTable{{
+    static const auto kTable = std::to_array<HeavySubsystem>({
         {"terrain",
          true,
          false,
@@ -269,14 +266,56 @@ inline std::span<const HeavySubsystem> HeavySubsystemTable() {
          [](HeavyHashes& h) {
              h.scent_bits.push_back(1);
          }},
+        {"regions",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.regional.regions += "x";
+         }},
+        {"creatures",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.regional.creatures += "x";
+         }},
+        {"items",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.regional.items += "x";
+         }},
+        {"pages",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.regional.pages += "x";
+         }},
+        {"ecology",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.ecology += "x";
+         }},
+        {"plants",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.plants += "x";
+         }},
         {"world_hash",
-         false,
-         false,
-         "composite includes the mesh sub-hash; asserted run==replay in --smoke instead",
+         true,
+         true,
+         nullptr,
          [](HeavyHashes& h) {
              h.world_hash += "x";
          }},
-    }};
+    });
     return kTable;
 }
 
@@ -285,11 +324,13 @@ inline std::span<const HeavySubsystem> HeavySubsystemTable() {
 // ambient fields, scent and the clock must also agree at save and after continuation.
 inline bool AuthoritativeStateEqual(const HeavyHashes& a, const HeavyHashes& b) {
     if (a.active_regions || b.active_regions) {
-        if (a.active_regions != b.active_regions || a.clock_bytes != b.clock_bytes ||
-            a.ledger_bytes != b.ledger_bytes || a.sub.wind != b.sub.wind ||
-            a.sub.weather != b.sub.weather || a.sub.aether != b.sub.aether ||
-            a.sub.aether_state != b.sub.aether_state || a.scent_hash != b.scent_hash ||
-            a.scent_bits != b.scent_bits || a.field_page_bytes != b.field_page_bytes) {
+        if (a.active_regions != b.active_regions || a.world_hash != b.world_hash ||
+            a.regional != b.regional || a.ecology != b.ecology || a.plants != b.plants ||
+            a.clock_bytes != b.clock_bytes || a.ledger_bytes != b.ledger_bytes ||
+            a.sub.wind != b.sub.wind || a.sub.weather != b.sub.weather ||
+            a.sub.aether != b.sub.aether || a.sub.aether_state != b.sub.aether_state ||
+            a.scent_hash != b.scent_hash || a.scent_bits != b.scent_bits ||
+            a.field_page_bytes != b.field_page_bytes) {
             return false;
         }
     }

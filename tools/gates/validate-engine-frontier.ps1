@@ -3661,20 +3661,32 @@ function Test-FarLodHorizon {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $viewDir
         New-Item -ItemType Directory -Force -Path $viewDir | Out-Null
 
-        Invoke-Checked -FilePath $exe -ArgumentList @(
+        # Legacy remains the five-view compatibility run. Ladder validates the
+        # independently generated input, never a manifest rebuilt from captures.
+        $manifest = $null
+        $stationArgs = @()
+        if ($wantLadder) {
+            $manifest = Join-Path $viewDir "stations.json"
+            $python = Get-FarOraclePython
+            & $python -B (Join-Path $ScriptDir "far_horizon_manifest.py") --discovery "build/$BuildPreset/bin/luminumbra_station_discovery.exe" --preset $preset --out $manifest
+            if ($LASTEXITCODE -ne 0) { throw "FarLodHorizon ($preset) station discovery failed" }
+            $stationArgs = @("--station-manifest", $manifest)
+        }
+        Invoke-Checked -FilePath $exe -ArgumentList (@(
             "--scenario", "farlod_horizon_smoke",
             "--auto-create-world",
             "--auto-enter-world",
             "--timed-run", "$runSeconds",
             "--world-preset", $preset,
+            "--hidden-window",
             "--no-audio",
             "--no-ui",
             "--runtime-artifact-dir", $viewDir
-        ) -TimeoutSeconds ([Math]::Max(180, $runSeconds + 120))
+        ) + $stationArgs) -TimeoutSeconds ([Math]::Max(180, $runSeconds + 120))
 
         $oracle = Read-JsonArtifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Schema "luminumbra.farlod_horizon.v2"
         # Runs retained #199 aggregate checks plus the strict station/pose validator.
-        $oracleResult = Assert-FarHorizonV2Artifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Renderer ($FarWorldRenderer.ToLowerInvariant())
+        $oracleResult = Assert-FarHorizonV2Artifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Renderer ($FarWorldRenderer.ToLowerInvariant()) -Manifest $manifest
         if ($oracle.world_preset -ne $preset) { throw "farlod horizon ($preset) wrong v2 preset" }
         if ($wantLadder) {
             if ($oracleResult.Mode -cne "ladder" -or $oracleResult.LadderChecked -ne $true) {
@@ -3919,23 +3931,24 @@ function Test-IsolationLayer {
     foreach ($s in $shots) { Assert-PpmArtifact -Path $s.FullName -ArtifactDir $isoDir -Name "IsolationLayer" }
     Assert-CapturePinned -ArtifactDir $isoDir -Name "IsolationLayer (terrain/greenscreen)" -ScreenshotPaths @($shots | ForEach-Object { $_.FullName })
 
-    # Objective backdrop-fill + geometry-present check. numpy REQUIRED (a gate
-    # CI cannot run is not a gate); override with $env:VISUAL_SWEEP_PYTHON.
+    # Each PPM carries a same-frame .coverage.json summary of the exact lower
+    # third ROI. The checker refuses missing evidence and checks backdrop colour.
+    # Stdlib Python only; override with $env:VISUAL_SWEEP_PYTHON.
     $py = $null
     foreach ($cand in @($env:VISUAL_SWEEP_PYTHON, "python", "python3", "py")) {
         if ([string]::IsNullOrWhiteSpace($cand)) { continue }
         if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
-        & $cand -c "import numpy" 2>$null
+        & $cand -I -B -c "import json" 2>$null
         if ($LASTEXITCODE -eq 0) { $py = $cand; break }
     }
     if (-not $py) {
-        throw "isolation-layer gate cannot run: no python with numpy found. Install it or set VISUAL_SWEEP_PYTHON (a visual gate that cannot run is not a gate)."
+        throw "isolation-layer gate cannot run: no python found. Install it or set VISUAL_SWEEP_PYTHON (a visual gate that cannot run is not a gate)."
     }
 
     $checkScript = "tools/gates/check-isolation-backdrop.py"
     $outJson = Join-Path $isoDir "isolation-terrain-greenscreen.json"
     $ppmArgs = @($shots | ForEach-Object { $_.FullName })
-    & $py $checkScript "greenscreen" $outJson "true" @ppmArgs
+    & $py -I -B $checkScript "greenscreen" $outJson "true" @ppmArgs
     if ($LASTEXITCODE -ne 0) {
         $detail = if (Test-Path $outJson) { (Get-Content $outJson -Raw) } else { "(no decision JSON produced)" }
         throw "isolation-layer OBJECTIVE CHECK FAILED (backdrop override or layer suppression broke).`n$detail"
@@ -4144,6 +4157,19 @@ function Test-PopulatedWorldReplay {
     $expectedHash = "d281053b8de4b891"
     if ($analysis.world_hash -ne $expectedHash) {
         throw "populated world replay end hash $($analysis.world_hash) != pinned golden $expectedHash (the populated ecology world diverged / non-deterministic)"
+    }
+    # Separate regional continuation over 30 simulated minutes at 30 Hz.
+    $continuation = Join-Path $artifactDir "populated-continuation.json"
+    if (Test-Path $continuation) {
+        Remove-Item $continuation
+    }
+    & $serverExe --populated-continuation --ticks 54000 --artifact $continuation
+    if ($LASTEXITCODE -ne 0) {
+        throw "Populated continuation producer failed ($LASTEXITCODE)"
+    }
+    & python3 -B (Join-Path $ScriptDir "validate_populated_continuation.py") $continuation
+    if ($LASTEXITCODE -ne 0) {
+        throw "Populated continuation evidence failed ($LASTEXITCODE)"
     }
     Write-Host ("PopulatedWorldReplay gate passed: populated world_hash={0} == world_hash_replay (pinned golden), ecology sub-hash={1} run==replay, non-vacuous (entity_count {2} -> {3}), {4} ticks x 2 runs" -f `
         $analysis.world_hash, $analysis.sub_hashes.ecology, `

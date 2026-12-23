@@ -1,12 +1,16 @@
 {
   "id": "ci.asan-fast-lane",
   "source": "docs/development.md#continuous-integration",
-  "statement": "Ready pull requests needing native validation run the complete selector and offline-dependency Python suites before three ASan shards with 90-minute job deadlines. Fixture groups and each required parity and ambient receipt suite stay together; timing observations and CTest COST hints balance deterministic placement. Ordered qualification records cover all three producers with matching binary digests and exactly one ambient receipt. A failed fast lane skips all three shards and fails the required Linux / GCC ASan aggregate. Draft rejection, non-C++ path skips, required check names, main/devel pushes and manual dispatch routes are preserved.",
+  "statement": "Ready pull requests needing native validation run the complete selector and offline-dependency Python suites before five ASan shards with 90-minute job deadlines. Fixture groups and each required parity and ambient receipt suite stay together. Three independent render asset fixtures let the planner distribute GL work across runners. Deterministic placement uses timing observations and CTest COST hints to minimize the worst predicted wall time across two workers per shard. The plan reports the prediction and longest resource lock chain for each shard. Ordered qualification records cover all five producers with matching binary digests and exactly one ambient receipt. A failed fast lane skips all five shards and fails the required Linux / GCC ASan aggregate. Draft rejection, non-C++ path skips, required check names, main/devel pushes and manual dispatch routes are preserved.",
   "status": "covered",
   "evidence": [
     {
       "kind": "ctest",
       "ref": "AsanShardContract"
+    },
+    {
+      "kind": "ctest",
+      "ref": "CTestShardContractPart1"
     },
     {
       "kind": "ctest",

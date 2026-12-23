@@ -35,13 +35,17 @@ def read_source(path):
 
 
 def tracked_sources():
-    paths = subprocess.check_output(
-        ["git", "-C", str(ROOT), "ls-files", "-z", "--", "src", "test", "tools"])
+    # An unstaged source move leaves the old path in the index. Exclude only
+    # deletions reported by Git so a read error on a live source still fails.
+    listing = ["git", "-C", str(ROOT), "ls-files", "-z"]
+    roots = ["--", "src", "test", "tools"]
+    paths = subprocess.check_output([*listing, *roots])
+    deleted = set(subprocess.check_output([*listing, "--deleted", *roots]).split(b"\0"))
     generated = {"__pycache__", "CMakeFiles", "build", ".cache"}
     extensions = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
                   ".inc", ".inl", ".ipp", ".py", ".cmake", ".sh", ".ps1"}
     for name in sorted(paths.split(b"\0")):
-        if not name:
+        if not name or name in deleted:
             continue
         path = Path(os.fsdecode(name))
         if not generated.intersection(path.parts) and (
@@ -127,6 +131,11 @@ class NamedFnvBasisContract(unittest.TestCase):
                 source.write_bytes(basis)
                 with self.assertRaises(AssertionError):
                     self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
+                moved = source.rename(root / "src/moved.cpp")
+                self.assertEqual(list(tracked_sources()), [])
+                moved.rename(source)
+                with self.assertRaises(AssertionError):
+                    self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
 
     def test_named_digest_sites_do_not_reintroduce_the_truncated_literal(self):
         # Split the spelling so this guard does not itself introduce a forbidden hit.
@@ -149,6 +158,55 @@ class NamedFnvBasisContract(unittest.TestCase):
 
 
 class ReplaySourceContract(unittest.TestCase):
+    def assert_scheduled_workload_admission(self, recording, lockstep, stream):
+        record_preflight = recording.split("int RunRecord(", 1)[1].split(
+            "RunnerConfigFrom(options)", 1)[0]
+        lockstep_preflight = lockstep.split("int RunLockstepLoopback(", 1)[1].split(
+            "auto make_runner", 1)[0]
+        for preflight, prefix in ((record_preflight, "record"), (lockstep_preflight, "lockstep")):
+            self.assertRegex(preflight,
+                             r'if \(const auto refusal = ScheduledWorkloadRefusal\(options\);'
+                             r' !refusal.empty\(\)\)\s*\{\s*'
+                             r'LUMINUMBRA_CORE_ERROR\("' + prefix + r': \{\}", refusal\);'
+                             r'\s*return 1;\s*\}')
+        playback_preflight = recording.split("int RunReplay(", 1)[1].split(
+            "auto config = ReplayRunnerConfigFrom", 1)[0]
+        self.assertIn("ScheduledWorkloadRefusal(options, header)", playback_preflight)
+        capture = stream.split("ReplayHeader CaptureReplayHeader(", 1)[1].split(
+            "struct ReplayFinalization::State", 1)[0]
+        scheduled = capture.split("if (const auto* schedule = session.GetWeatherSchedule())", 1)[1]
+        refusal = scheduled.split("header.version = kLrec1WeatherVersion;", 1)[0]
+        self.assertIn("UnsupportedScheduledWorkload(workload)", refusal)
+        self.assertIn("!unsupported.empty()", refusal)
+        self.assertIn("throw std::invalid_argument(", refusal)
+
+    def test_scheduled_workload_refusals_precede_boot(self):
+        self.assert_scheduled_workload_admission(
+            read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
+            read_source("src/luminumbra_common/replay/ReplayStream.cpp"))
+
+    def test_scheduled_workload_contract_detects_each_missing_refusal(self):
+        sources = [read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
+                   read_source("src/luminumbra_common/replay/ReplayStream.cpp")]
+        for index, token in ((0, "ScheduledWorkloadRefusal(options)"),
+                             (0, "ScheduledWorkloadRefusal(options, header)"),
+                             (1, "ScheduledWorkloadRefusal(options)"),
+                             (2, "UnsupportedScheduledWorkload(workload)"),
+                             (2, "throw std::invalid_argument(")):
+            mutated = sources.copy()
+            # The capture also has an unrelated fresh-boot exception. Change only
+            # the scheduled branch when proving the workload throw is pinned.
+            if index == 2 and token == "throw std::invalid_argument(":
+                capture, scheduled = mutated[index].split(
+                    "if (const auto* schedule = session.GetWeatherSchedule())", 1)
+                mutated[index] = capture + "if (const auto* schedule = session.GetWeatherSchedule())" + \
+                    scheduled.replace(token, "removed(", 1)
+            else:
+                self.assertIn(token, mutated[index])
+                mutated[index] = mutated[index].replace(token, "removed", 1)
+            with self.subTest(index=index, token=token), self.assertRaises(AssertionError):
+                self.assert_scheduled_workload_admission(*mutated)
+
     def test_automatic_region_trace_uses_shared_encoder_and_pair_publication(self):
         stream = read_source("src/luminumbra_common/replay/ReplayStream.cpp")
         bounded = stream.split("bool BoundedReplayRecorder::Finalize(", 1)[1].split(
@@ -611,6 +669,7 @@ class ReplaySourceContract(unittest.TestCase):
             # A session that has not created a world still has legacy presentation
             # defaults when active regions are off; admission needs creation values.
             self.assertRegex(body, r'SystemConfigIdentity\(Luminumbra::world::WorldCalendar\{\}\)')
+            self.assertIn("DistantPolicy::LoadSessionPreset(", body)
         creation = read_source("src/luminumbra_common/world/GameSession.cpp").split(
             "GameSession::PrepareWorldCreation(", 1)[1].split(
                 "bool GameSession::LoadWorld(", 1)[0]
@@ -621,11 +680,12 @@ class ReplaySourceContract(unittest.TestCase):
                         creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("requiredPresetContentHash"),
                         creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
-        self.assertLess(creation.index("LoadTerrainPresetFromJson(resolved"),
+        self.assertLess(creation.index("DistantPolicy::LoadSessionPreset(resolved"),
                         creation.index("ResetWorldSystems();"))
         self.assertIn("m_savedPresetJson = std::move(saved_preset_json);", creation)
         native = read_source("test/common/EffectivePresetIdentity_test.cpp")
-        for name in ("ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff",
+        for name in ("JoinAndReplayResolveTheSameDistantPolicyAsTheHost",
+                     "ReplayAdmissionUsesTheCreatedCalendarWithActiveRegionsOnAndOff",
                      "TransientSnapshotsRetainTheEffectivePresetAndRenderCalendar"):
             self.assertIn(f"TEST_F(EffectivePresetIdentity, {name})", native)
 
@@ -991,6 +1051,9 @@ class ReplaySourceContract(unittest.TestCase):
         capture = "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"
         temporal = "../src/luminumbra_client/rendering/TemporalAudit.cpp"
         graph = TEST_SOURCES["test_targets"](ROOT, cmake)
+        owners = TEST_SOURCES["source_owners"](graph)
+        for source in (runtime, capture, temporal):
+            self.assertEqual(owners.get(source[3:]), {"capture_launch_test_support"}, source)
         closures = {name: TEST_SOURCES["source_closure"](graph, name) for name in targets}
         consumers = {name for name, sources in closures.items() if Path(runtime[3:]) in sources}
         self.assertEqual(consumers, {"capture_manifest_test", "capture_feature_profile_test",
@@ -1072,9 +1135,11 @@ class ReplaySourceContract(unittest.TestCase):
     def test_diagnostic_bundle_build_graph_rejects_missing_dependencies_and_duplicate_owner(self):
         cmake = read_source("test/CMakeLists.txt")
         for target, token in (
-            ("diagnostic_bundle_test", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
-            ("capture_profile_test_support", "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"),
-            ("capture_profile_test_support", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
+            ("diagnostic_bundle_test", "capture_launch_test_support"),
+            ("capture_manifest_test", "capture_launch_test_support"),
+            ("capture_profile_test_support", "capture_launch_test_support"),
+            ("capture_launch_test_support", "../src/luminumbra_client/rendering/DiagnosticCapture.cpp"),
+            ("capture_launch_test_support", "../src/luminumbra_client/rendering/TemporalAudit.cpp"),
             ("capture_profile_test_support", "../src/luminumbra_client/rendering/CaptureFeatureProfile.cpp"),
             ("capture_launch_test_support", "../src/luminumbra_client/core/RuntimeScenarioConfig.cpp"),
             ("capture_manifest_test", "rendering/temporal_audit_test.cpp"),
@@ -1169,7 +1234,8 @@ class ReplaySourceContract(unittest.TestCase):
                          "ParseRuntimePathOptions(",
                          "EXPECT_FALSE(fs::exists(save_root));"):
             with self.subTest(helper=original), self.assertRaises(AssertionError):
-                self.assert_runtime_surface_owner(cmake, native.replace(original, "", 1))
+                # Remove every copy: several cases share the same assertion.
+                self.assert_runtime_surface_owner(cmake, native.replace(original, ""))
 
 
 def compact_capture_source(source):
@@ -1597,13 +1663,13 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       read_source("src/luminumbra_common/persistence/SaveTransaction.h"))
 
     def assert_receipt_removal_retains_unknown_volume(self, source):
-        completion = self.function(source, "CompleteReceipts", "")
+        completion = self.function(source, "CompleteReceiptsImpl", "")
         guard = completion.index('if (!removal.receipt->completion.stable_volume.known())')
         retained = completion.index('return detail::NamespaceRetirementOutcome::Retained;', guard)
         self.assertLess(guard, retained)
         self.assertLess(retained, completion.index('WorldSaveService::artifact_identity('))
         self.assertLess(retained, completion.index('RecordReceipts('))
-        finish = self.function(source, "FinishJournal", "")
+        finish = self.function(source, "FinishJournalImpl", "")
         guard = finish.index('if (file_outcome == detail::NamespaceRetirementOutcome::Retained)')
         self.assertLess(finish.index('return IsolateRetainedJournal(save_dir, document, errors);', guard),
                         finish.index('CompleteReceipts(save_dir, document, directory_removals'))
@@ -1751,7 +1817,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       self.function(source, "ParseJournal", ""))
         self.assertIn('record.current_schema != out.current_schema', stream)
         self.assertIn('journal receipt transition invalid', stream)
-        completion = self.function(source, "CompleteReceipts", "")
+        completion = self.function(source, "CompleteReceiptsImpl", "")
         self.assertIn('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)', completion)
         self.assertIn('if (!receipt.completion.stable_volume.known())', completion)
         self.assertIn('FlushReceiptCarrier(RecoveryControl(save_dir, document), control)', completion)
@@ -1776,7 +1842,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('serial == actual.front()', flush)
         self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)
         self.assertIn('if (!::CloseHandle(file))', flush)
-        finish = self.function(source, "FinishJournal", "")
+        finish = self.function(source, "FinishJournalImpl", "")
         self.assertLess(finish.index('PrepareReceipts('), finish.index('WorldSaveService::publish_restoration('))
         self.assertLess(finish.index('document.external_control = true;'), finish.index('bool all_retired'))
         self.assertLess(finish.index('if (!all_retired)'), finish.index('"crash-before-receipt-retirement"'))
@@ -2418,12 +2484,15 @@ class SessionUsabilitySourceContract(unittest.TestCase):
 
     def test_every_plant_reader_admits_and_reads_the_same_regular_file_handle(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
-        reader = self.function(source, "load_plant_entities", "WorldSaveService::")
-        self.assertIn("const SavedInputFile input(path);", reader)
+        entry = self.function(source, "load_plant_entities", "WorldSaveService::")
+        self.assertIn("ReadPlantMember(out, save_dir, errors, stop, true)", entry)
+        reader = self.function(source, "ReadPlantMember", "bool ")
+        self.assertIn("const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));",
+                      reader)
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("LoadEntityRegistrySnapshotJson(bytes,"))
+                        reader.index("DecodePlantSnapshot(bytes, candidate, error)"))
         admission = (self.function(source, "SavedInputFile", "SavedInputFile::") +
                      read_source("src/luminumbra_common/persistence/SavedInputFile.h"))
         self.assertIn("O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC", admission)
@@ -2439,8 +2508,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("size - offset", admission)
         self.assertLess(admission.index("size > maximum"),
                         admission.index("std::string candidate("))
-        self.assertLess(reader.index("AdmitPlantComponentBytes(bytes)"),
-                        reader.index("LoadEntityRegistrySnapshotJson(bytes,"))
+        codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
+        decoder = self.function(codec, "DecodePlantSnapshot", "inline bool ")
+        self.assertLess(decoder.index("AdmitPlantComponentBytes(bytes)"),
+                        decoder.index("admission.Read(bytes)"))
         for name in ("read_exact", "at_end"):
             body = self.function(admission, name, "bool ")
             self.assertIn("detail::ReadSavedInputRetryingInterrupt(", body)
@@ -2462,7 +2533,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         load = self.function(source, "load_world", "WorldSaveService::")
         inspect = self.function(source, "inspect_save", "WorldSaveService::")
         validate = self.function(source, "validate_save", "WorldSaveService::")
-        self.assertRegex(load, r"return load_world_impl\([\s\S]*,\s*false\);")
+        self.assertRegex(load, r"return load_world_impl\([\s\S]*decoded_chunk_count,\s*false,\s*nullptr,\s*creatures,\s*pending\);")
         self.assertRegex(inspect, r"load_world_impl\([\s\S]*nullptr,\s*nullptr,\s*true,\s*payloads_verified\);")
         self.assertIn(".load_world(", validate)
         self.assertNotIn("load_world_impl", validate)
@@ -2552,10 +2623,14 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         source = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         bump = self.function(source, "bump_far_lod_authority_revision", "SHIELD_WorldSystem::")
         self.assertEqual(source.count("m_far_lod_authority_revision.fetch_add("), 1)
-        self.assertEqual(bump.count("SaveOwnership ownership;"), 1)
-        self.assertLess(bump.index("SaveOwnership ownership;"),
+        service = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        guard = self.function(service, "SaveOwnership", "WorldSaveService::SaveOwnership::")
+        self.assertIn("if (DetachedWriterDepth() == 0)", guard)
+        self.assertIn("m_live.emplace()", guard)
+        self.assertEqual(bump.count("LiveSaveOwnership ownership;"), 1)
+        self.assertLess(bump.index("LiveSaveOwnership ownership;"),
                         bump.index("m_far_lod_authority_revision.fetch_add("))
-        self.assertLess(bump.index("SaveOwnership ownership;"),
+        self.assertLess(bump.index("LiveSaveOwnership ownership;"),
                         bump.index("m_far_lod_region_revision_mutex"))
         native = read_source("test/rendering/far_lod_persistence_test.cpp")
         self.assertIn("TEST(FarLodPersistence, AuthorityBumpCannotCrossTilePublication)", native)
@@ -2568,22 +2643,22 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def test_every_visible_authority_mutation_owns_persistence_before_changing_bytes(self):
         source = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         edit = self.function(source, "EditTerrainVoxel", "SHIELD_WorldSystem::")
-        self.assertLess(edit.index("SaveOwnership ownership;"),
+        self.assertLess(edit.index("LiveSaveOwnership ownership;"),
                         edit.index("chunk->sdf_data[idx] ="))
         self.assertLess(edit.index("chunk->sdf_data[idx] ="),
                         edit.index("bump_far_lod_authority_revision(chunk->get_coords())"))
         adopt = self.function(source, "adopt_streamed_chunk", "SHIELD_WorldSystem::")
-        self.assertLess(adopt.index("SaveOwnership ownership;"),
+        self.assertLess(adopt.index("LiveSaveOwnership ownership;"),
                         adopt.index("m_streaming_state.chunks.emplace("))
         self.assertLess(adopt.index("m_streaming_state.chunks.emplace("),
                         adopt.index("bump_far_lod_authority_revision("))
         promotion = source.split("if (ready && !failed && !chunk->pending_sdf_data.empty() &&", 1)[1]
-        self.assertLess(promotion.index("SaveOwnership ownership;"),
+        self.assertLess(promotion.index("LiveSaveOwnership ownership;"),
                         promotion.index("chunk->sdf_data ="))
         self.assertLess(promotion.index("chunk->sdf_data ="),
                         promotion.index("bump_far_lod_authority_revision("))
         brush = self.function(source, "PrepareTerrainVoxelEdit", "SHIELD_WorldSystem::")
-        self.assertLess(brush.index("SaveOwnership ownership;"),
+        self.assertLess(brush.index("LiveSaveOwnership ownership;"),
                         brush.index("GenerateChunkData(*chunk, 1)"))
         self.assertLess(brush.index("bump_far_lod_authority_revision("),
                         brush.index("GenerateChunkData(*chunk, 1)"))
@@ -2600,7 +2675,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("catch (...) {\n                        bump_far_lod_authority_revision", edit)
         for name in ("set_params", "set_seed", "regenerate_all_chunks"):
             replacement = self.function(source, name, "SHIELD_WorldSystem::")
-            self.assertLess(replacement.index("SaveOwnership ownership;"),
+            self.assertLess(replacement.index("LiveSaveOwnership ownership;"),
                             replacement.index("bump_far_lod_authority_revision("))
             self.assertLess(replacement.index("bump_far_lod_authority_revision("),
                             replacement.index("clear_world(" if name == "regenerate_all_chunks"
@@ -2634,7 +2709,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         decode = self.function(energy, "DeserializeRecord", "EnergyFieldState::")
         self.assertLess(decode.index("AdmitRecord(record)"), decode.index("std::istringstream"))
         session = read_source("src/luminumbra_common/world/GameSession.cpp")
-        save = self.function(session, "SaveWorldStateToImpl")
+        save = self.function(session, "SaveSnapshot::Write")
         for admission in ("PrepareWorldMetadataTo(", "prepared_plants.prepare(",
                           "prepared_chunks.prepare(", "PrepareSessionEnergy(" ):
             self.assertLess(save.index(admission), save.index("prepared_chunks.publish("))
@@ -2653,16 +2728,16 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('error.find("Saved-input admission refused:") == 0', reader)
         self.assertNotIn('error.find("oversized")', reader)
         metadata_admission = self.function(source, "admit_metadata_bytes", "WorldSaveService::")
-        self.assertLess(metadata_admission.index("Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata)"),
+        self.assertLess(metadata_admission.index("Persistence::WorldClockAuthority::WriteMetadata(clock, metadata)"),
                         metadata_admission.index("BoundedJsonDump("))
         pair = self.function(source, "save_metadata_and_active_regions", "WorldSaveService::")
         self.assertLess(pair.index("admit_metadata_bytes(bytes"), pair.index("save_active_regions("))
 
     def test_clean_generated_chunk_omission_is_incremental_only(self):
         session = read_source("src/luminumbra_common/world/GameSession.cpp")
-        save = self.function(session, "SaveWorldStateToImpl")
+        save = self.function(session, "CaptureSave")
         selection = save.split("WorldStreamingState state;", 1)[1].split(
-            "result.chunks_total = state.size();", 1)[0]
+            "snapshot.chunks_total = state.size();", 1)[0]
         self.assertRegex(
             selection,
             r"if\s*\(m_activeRegionsEnabled\s*&&\s*!full_snapshot\s*&&\s*chunk\s*&&\s*"
@@ -2713,8 +2788,14 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         loader.index("entity.components.push_back("))
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         writer = self.function(source, "prepare_plant_entities", "WorldSaveService::")
-        self.assertLess(writer.index("AdmitJsonValueDepth(component.data,"),
-                        writer.index('values.push_back({{"type", component.type}'))
+        self.assertIn("EncodePlantSnapshot(snapshot, bytes, error)", writer)
+        codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
+        encoder = codec.split("inline bool EncodePlantSnapshot(", 1)[1]
+        self.assertLess(encoder.index("BoundedJsonDump(component.data,"),
+                        encoder.index("total += encoded.size()"))
+        dump = self.function(admission, "BoundedJsonDump", "inline bool ")
+        self.assertLess(dump.index("AdmitJsonValueDepth(value,"),
+                        dump.index("LimitedJsonBuffer buffer(maximum)"))
 
     def test_metadata_writer_and_catalog_share_one_limit_and_creation_is_session_owned(self):
         limits = read_source("src/luminumbra_common/persistence/SavedInputLimits.h")
@@ -2779,7 +2860,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("WriteFileDurably(path, m_bytes, staging, errors)", publish)
         self.assertNotIn("prepare_plant_entities", publish)
         session = self.function(read_source("src/luminumbra_common/world/GameSession.cpp"),
-                                "SaveWorldStateToImpl")
+                                "SaveSnapshot::Write")
         self.assertIn("prepared_plants.publish(save_dir, &errors)", session)
         self.assertNotIn("save_plant_entities(", session)
         self.assertEqual(session.count("PrepareSessionEnergy("), 1)
@@ -2857,7 +2938,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertLess(failure.index("return false;"),
                         failure.index("AdoptWorldStateFrom(save_dir, state);"))
         self.assertEqual(snapshot.count("m_worldSystem->clear_world("), 1)
-        self.assertIn("if (!state.input_refused)", failure)
+        self.assertIn("if (!state.input_refused", failure)
         for name in ("LoadWorld", "LoadWorldFrom"):
             candidate = self.function(source, name)
             preparation = candidate.split("ResetWorldSystems();", 1)[0]
@@ -2889,11 +2970,15 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertNotIn("m_renderCalendar =", reader)
         self.assertNotIn("RestoreWorldClock(", reader)
         self.assertNotIn("m_worldUsable = true;", snapshot)
-        saving = self.function(source, "SaveWorldStateToImpl")
-        self.assertLess(saving.index("ValidatePlantEntitySnapshot(plant_snapshot)"),
-                        saving.index("prepared_chunks.publish("))
-        self.assertLess(saving.index("ValidatePlantEntitySnapshot(plant_snapshot)"),
-                        saving.index("prepared_plants.publish("))
+        dispatch = self.function(source, "SaveWorldStateToImpl")
+        self.assertLess(dispatch.index("CaptureSave("), dispatch.index("snapshot.Write("))
+        saving = self.function(source, "CaptureSave") + self.function(source, "SaveSnapshot::Write")
+        saving = "".join(saving.split())
+        validation = ("ValidatePlantEntitySnapshot(plant_snapshot,"
+                      "m_activeRegionLedger,m_groundObjects,plant_error)")
+        self.assertIn(validation, saving)
+        self.assertLess(saving.rindex(validation), saving.index("prepared_chunks.publish("))
+        self.assertLess(saving.rindex(validation), saving.index("prepared_plants.publish("))
         runner = read_source("src/luminumbra_server/ServerWorldRunner.cpp")
         full_snapshot = runner.split("ServerWorldRunner::SaveFullSnapshot()", 1)[1].split(
             "ServerWorldRunner::StreamedChunkCount()", 1)[0]
@@ -2955,8 +3040,8 @@ class FarVolumeAdmissionSourceContract(unittest.TestCase):
                     pump = self.method(
                         path, "FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(",
                         "bool FarVolumeHandoff::StageTarget(")
-                    self.assertIn("while (result.work < budget && pending.tile < pending.count)",
-                                  pump)
+                    self.assertIn("while (result.work < budget && pending.tile < pending.count && "
+                                  "!pending.limits.ShouldYield())", pump)
                     self.assertLess(pump.index("++result.work"),
                                     pump.index("AdmissionStep(pending)"))
                     self.assertNotIn("PrepareTarget(", pump)
@@ -3022,7 +3107,7 @@ class ServerArtifactWriterContract(unittest.TestCase):
         for path in modes:
             with self.subTest(mode=path.stem):
                 self.assertNotRegex(read_source(path.relative_to(ROOT)), r"<<\s*\w+\.dump\(")
-        for mode in ("AetherBench", "WindBench", "WeatherBench"):
+        for mode in ("AetherBench", "WindBench", "WeatherBench", "Heavy"):
             with self.subTest(mode=mode):
                 source = read_source(f"{MODES}{mode}.cpp")
                 self.assertIn('#include "JsonArtifact.h"', source)

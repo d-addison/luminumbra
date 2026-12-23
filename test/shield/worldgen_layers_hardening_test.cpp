@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -994,6 +995,91 @@ TEST(WorldgenHardening, BiomeIdAtIsStableAtExactBoundaryCoord) {
     const u8 a = world.BiomeIdAt(bx, 0.0f);
     const u8 b = world.BiomeIdAt(bx, 0.0f);
     EXPECT_EQ(a, b);
+}
+
+namespace {
+World::BiomeTable BorderTable(const std::string& width) {
+    return World::BiomeTable::Load("border.json", [&](const auto&, std::string& bytes) {
+        bytes = "{" + width + R"("biomes":[
+            {"id":17,"climate":{"temperature":[-1,0]},"surface":{"top":"Stone"},
+             "vegetation":{"density":0.2}},
+            {"id":3,"surface":{"top":"Grass"},"vegetation":{"density":0.8}}
+        ]})";
+        return true;
+    });
+}
+} // namespace
+
+TEST(WorldgenHardening, BorderWidthPreservesZeroHashAndScalesWithClimateGradient) {
+    const auto legacy = BorderTable("");
+    const auto zero = BorderTable(R"("blend_width_m":0,)");
+    const auto band = BorderTable(R"("blend_width_m":16,)");
+    ASSERT_TRUE(legacy.ok() && zero.ok() && band.ok());
+    EXPECT_TRUE(band.warnings().empty());
+    EXPECT_EQ(legacy.content_hash(), zero.content_hash());
+    EXPECT_NE(band.content_hash(), zero.content_hash());
+    EXPECT_NE(band.content_hash(), BorderTable(R"("blend_width_m":8,)").content_hash());
+    EXPECT_FALSE(BorderTable(R"("blend_width_m":-1,)").ok());
+    EXPECT_FALSE(BorderTable(R"("blend_width_m":"16",)").ok());
+    for (const float rate : {0.01f, 0.025f}) {
+        World::BiomeClimateSample sample;
+        sample.rates[3] = rate;
+        for (int x = -12; x <= 12; ++x) {
+            sample.values[3] = rate * static_cast<float>(x);
+            const auto mix = band.blend(sample);
+            EXPECT_EQ(mix.primary, x < 0 ? 17 : 3);
+            EXPECT_FLOAT_EQ(zero.blend(sample).density, x < 0 ? 0.2f : 0.8f);
+            const float t = std::clamp(0.5f + static_cast<float>(x) / 16, 0.0f, 1.0f);
+            EXPECT_NEAR(mix.density, 0.2f + 0.6f * t, 1e-6f);
+            EXPECT_NEAR(mix.neighbor_weight, std::min(t, 1 - t), 1e-6f);
+        }
+    }
+}
+
+TEST(WorldgenHardening, SeededBorderPaletteAgreesAcrossSolidCoarseAndBatchedSamples) {
+    auto dependencies = std::make_shared<World::WorldgenDependencySnapshot>();
+    dependencies->biome_table = BorderTable(R"("blend_width_m":32,)");
+    auto params = FlatParams(48);
+    params.surface_sampling_revision = kSurfaceSamplingRevision;
+    params.biomes_enabled = true;
+    params.worldgen_dependencies = dependencies;
+    params.temperature_frequency = 0.01f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, kSeed);
+    ASSERT_TRUE(world.biomes_enabled());
+    std::vector<Vec3> vertices;
+    for (int z = -32; z <= 32; z += 2) {
+        for (int x = -32; x <= 32; x += 2) {
+            const float wx = static_cast<float>(x);
+            const float wz = static_cast<float>(z);
+            vertices.emplace_back(wx, world.GetTerrainHeightAt(wx, wz), wz);
+        }
+    }
+    std::vector<u32> materials(vertices.size());
+    world.ClassifyVertexMaterials(vertices.data(), vertices.size(), materials.data());
+    int changed = 0;
+    int retained = 0;
+    int reseeded = 0;
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        const auto& p = vertices[i];
+        const auto mix = world.BiomeBlendAt(p.x, p.z);
+        const auto chosen = world.SurfaceBiomeIdAt(p.x, p.z);
+        EXPECT_EQ(mix.primary, world.BiomeIdAt(p.x, p.z));
+        EXPECT_EQ(chosen, world.SurfaceBiomeIdAt(p.x, p.z));
+        if (mix.neighbor_weight > 0) {
+            changed += chosen != mix.primary;
+            retained += chosen == mix.primary;
+            reseeded += chosen != world.biome_table().surface_biome(mix, kSeed + 1, p.x, p.z);
+        } else {
+            EXPECT_EQ(chosen, mix.primary);
+        }
+        const auto expected = chosen == 17 ? MaterialType::Stone : MaterialType::Grass;
+        EXPECT_EQ(world.SurfaceVertexMaterial(p.x, p.z, p.y), expected);
+        EXPECT_EQ(world.SampleWorldGenLayers(p - Vec3(0, 0.25f, 0)).material, expected);
+        EXPECT_EQ(materials[i], static_cast<u32>(expected));
+    }
+    EXPECT_GT(changed, 0);
+    EXPECT_GT(retained, 0);
+    EXPECT_GT(reseeded, 0);
 }
 
 TEST(WorldgenHardening, RiverInfluenceIsStableAndBounded) {

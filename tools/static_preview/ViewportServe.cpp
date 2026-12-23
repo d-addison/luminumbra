@@ -4,6 +4,7 @@
 #include "authoring/PrefabDigest.h"
 #include "core/Environment.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -355,11 +356,26 @@ int Serve(int argc, char** argv) {
                      {"texture_uploads_total", 0},
                      {"generation_loads", 0},
                      {"record_chain_sha256", std::string(64, '0')}};
-        for (const char* name : {"static_asset.vert",
-                                 "static_asset.frag",
-                                 "lighting_pass.vert",
-                                 "lighting_pass.frag",
-                                 "config_constants.gen.glsl"}) {
+        constexpr auto shaders = std::to_array<const char*>({"static_asset.vert",
+                                                             "static_asset.frag",
+                                                             "lighting_pass.vert",
+                                                             "lighting_pass.frag",
+                                                             "glass_oit.vert",
+                                                             "glass_oit.frag",
+                                                             "glass_motion.glsl",
+                                                             "lod_fade.glsl",
+                                                             "volumetric_lighting.vert",
+                                                             "glass_oit_resolve.frag",
+                                                             "prop_variation.glsl",
+                                                             "static_wear.glsl",
+                                                             "surface_weather.glsl",
+                                                             "far_world_position.glsl",
+                                                             "gbuffer_finish.glsl",
+                                                             "specular_aa.glsl",
+                                                             "ssao.vert",
+                                                             "post.frag",
+                                                             "config_constants.gen.glsl"});
+        for (const char* name : shaders) {
             const auto path = resources / "res/shaders" / name;
             inputs[path] = Hash(Read(path, 2 * 1024 * 1024));
             receipt["resources"][name] = inputs.at(path);

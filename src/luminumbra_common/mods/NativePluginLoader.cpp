@@ -1,12 +1,18 @@
 #include "NativePluginLoader.h"
 
+#include <luminumbra/abi/body_feature.h>
+
 #include "authoring/PrefabDigest.h"
+#include "body/FeatureRegistry.h"
 #include "core/FilesystemPath.h"
 #include "core/NativeFileOwner.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
@@ -62,10 +68,12 @@ bool LockParents(const std::filesystem::path& path, std::vector<NativeFileOwner>
     auto parent = spelling.substr(0, std::max(root_length, spelling.find_last_of(L'\\')));
     // A pathological directory chain is refused before more than 256 opens.
     for (std::size_t depth = 0; depth < 256; ++depth) {
+        // Directory data access makes denied delete sharing effective. Allow
+        // child writes while keeping every ancestor's own name fixed.
         NativeFileOwner directory(
             CreateFileW(parent.c_str(),
-                        FILE_READ_ATTRIBUTES,
-                        FILE_SHARE_READ,
+                        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
                         nullptr,
                         OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -88,6 +96,307 @@ bool LockParents(const std::filesystem::path& path, std::vector<NativeFileOwner>
 #endif
 } // namespace
 
+namespace {
+namespace body = luminumbra::body;
+
+static_assert(LUM_BODY_FEATURE_MAX_ID == body::kFeatureIdLengthCeiling,
+              "the ABI ID bound is the absolute ID ceiling");
+
+// Shared between a loaded plugin and its feature adapters. `live` turns false
+// before the plugin's shutdown runs; adapters then never call the table again.
+struct FeatureLink {
+    std::atomic<bool> live{true};
+};
+
+body::FeatureStatus FromAbi(LumBodyStatus status) noexcept {
+    switch (status) {
+        case LUM_BODY_OK:
+            return body::FeatureStatus::Ok;
+        case LUM_BODY_REFUSED:
+            return body::FeatureStatus::Refused;
+        default:
+            return body::FeatureStatus::Fault;
+    }
+}
+
+// The bridge handed to a plugin's propose. Only the bridge of the call in
+// progress on this thread accepts casts; a retained copy is refused.
+struct QueryBridge {
+    body::QueryGate* gate = nullptr;
+};
+const QueryBridge*& ActiveBridge() noexcept {
+    static thread_local const QueryBridge* bridge = nullptr;
+    return bridge;
+}
+
+LumBodyStatus LUM_CALL CastThunk(void* gate,
+                                 const LumBodyQuery* query,
+                                 LumBodyHit* out_hit) noexcept {
+    if (gate == nullptr || gate != ActiveBridge() || query == nullptr || out_hit == nullptr) {
+        return LUM_BODY_REFUSED;
+    }
+    body::WorldQuery request;
+    std::copy_n(query->origin_mm, 3, request.origin_mm.begin());
+    std::copy_n(query->direction_mm, 3, request.direction_mm.begin());
+    body::WorldHit hit;
+    const auto status = ActiveBridge()->gate->Cast(request, hit);
+    out_hit->hit = hit.hit ? 1U : 0U;
+    out_hit->distance_mm = hit.distance_mm;
+    out_hit->material = hit.material;
+    return status == body::FeatureStatus::Ok ? LUM_BODY_OK : LUM_BODY_REFUSED;
+}
+
+LumBodyBuffer ToAbi(const body::StateBuffer& buffer) noexcept {
+    return LumBodyBuffer{buffer.data, buffer.capacity, buffer.size};
+}
+
+LumBodyView ToAbi(const body::StateView& view) noexcept {
+    return LumBodyView{view.data, view.size};
+}
+
+// A trusted native feature: forwards body::Feature callbacks to the copied
+// procedure table with sized POD buffers only.
+class NativeBodyFeature final : public body::Feature {
+public:
+    NativeBodyFeature(const LumBodyFeatureTable& table, std::shared_ptr<FeatureLink> link)
+        : table_(table)
+        , id_(table.desc.id)
+        , link_(std::move(link)) {
+        table_.desc.id = id_.c_str();
+    }
+
+    [[nodiscard]] body::FeatureDesc describe() const override {
+        body::FeatureDesc desc;
+        desc.id = id_;
+        desc.module = table_.desc.module;
+        desc.api_major = table_.desc.api_major;
+        desc.api_minor = table_.desc.api_minor;
+        desc.state_schema = table_.desc.state_schema;
+        desc.state_bytes = table_.desc.state_bytes;
+        desc.residency = table_.desc.residency == LUM_BODY_RESIDENCY_AUTHORITY
+                             ? body::FeatureResidency::Authority
+                             : body::FeatureResidency::Cosmetic;
+        desc.phase = table_.desc.phase;
+        desc.writes = table_.desc.writes;
+        return desc;
+    }
+
+    body::FeatureStatus validate(const body::ResolvedFeature& declared,
+                                 const body::RigGeometry& rig) const override {
+        if (!live()) {
+            return body::FeatureStatus::Fault;
+        }
+        LumBodyFeatureDesc desc{};
+        desc.struct_size = sizeof(desc);
+        desc.api_major = declared.api_major;
+        desc.api_minor = declared.api_minor;
+        desc.id = declared.id.c_str();
+        desc.module = declared.module;
+        desc.state_schema = declared.state_schema;
+        desc.state_bytes = declared.state_bytes;
+        desc.residency = static_cast<std::uint8_t>(declared.residency);
+        desc.phase = declared.phase;
+        desc.writes = declared.writes;
+        std::vector<LumBodyParam> params;
+        params.reserve(declared.params.size());
+        for (const auto& param : declared.params) {
+            params.push_back(LumBodyParam{param.name.c_str(), param.value});
+        }
+        const LumBodyDeclared view{&desc,
+                                   params.data(),
+                                   static_cast<std::uint32_t>(params.size()),
+                                   static_cast<std::uint32_t>(rig.plan),
+                                   rig.capabilities};
+        return FromAbi(table_.validate(table_.ctx, &view));
+    }
+
+    body::FeatureStatus initialize(const body::SpawnView& spawn,
+                                   body::StateBuffer& state) const override {
+        if (!live()) {
+            return body::FeatureStatus::Fault;
+        }
+        const LumBodySpawn view{spawn.tick, spawn.seed};
+        LumBodyBuffer out = ToAbi(state);
+        const auto status = FromAbi(table_.initialize(table_.ctx, &view, &out));
+        state.size = out.size;
+        return status;
+    }
+
+    body::FeatureStatus propose(const body::TickView& tick,
+                                const body::StateView& state,
+                                body::QueryGate& queries,
+                                body::FeatureProposal& proposal) const override {
+        if (!live()) {
+            return body::FeatureStatus::Fault;
+        }
+        const LumBodyTick tick_view{tick.tick, tick.module_verb, tick.verbs_down};
+        const LumBodyView state_view = ToAbi(state);
+        const QueryBridge bridge{&queries};
+        const LumBodyQueries gate{const_cast<QueryBridge*>(&bridge), &CastThunk};
+        LumBodyProposal out{};
+        const QueryBridge* const outer = ActiveBridge();
+        ActiveBridge() = &bridge;
+        const auto status =
+            FromAbi(table_.propose(table_.ctx, &tick_view, &state_view, &gate, &out));
+        ActiveBridge() = outer;
+        proposal.writes = out.writes;
+        proposal.root_priority = out.root_priority;
+        std::copy_n(out.root_velocity_mm_s, 3, proposal.root_velocity_mm_s.begin());
+        std::copy_n(out.additive_mm_s2, 3, proposal.additive_mm_s2.begin());
+        proposal.speed_cap_mm_s = out.speed_cap_mm_s;
+        proposal.cost = out.cost;
+        return status;
+    }
+
+    body::FeatureStatus settle(const body::ResultView& result,
+                               const body::StateView& state,
+                               body::StateBuffer& next,
+                               body::EventBuffer& events) const override {
+        if (!live()) {
+            return body::FeatureStatus::Fault;
+        }
+        LumBodyResult result_view{};
+        result_view.tick = result.tick;
+        result_view.proposed = result.proposed ? 1U : 0U;
+        result_view.accepted = result.accepted ? 1U : 0U;
+        std::copy_n(
+            result.resolved.root_velocity_mm_s.begin(), 3, result_view.resolved.root_velocity_mm_s);
+        std::copy_n(result.resolved.additive_mm_s2.begin(), 3, result_view.resolved.additive_mm_s2);
+        result_view.resolved.speed_cap_mm_s = result.resolved.speed_cap_mm_s;
+        result_view.resolved.root_module = result.resolved.root_module;
+        result_view.resolved.cost = result.resolved.cost;
+        const LumBodyView state_view = ToAbi(state);
+        LumBodyBuffer out = ToAbi(next);
+        std::array<LumBodyEvent, body::kFeatureEventsCeiling> buffer{};
+        const auto capacity =
+            static_cast<std::uint16_t>(std::min<std::size_t>(events.capacity, buffer.size()));
+        LumBodyEvents out_events{buffer.data(), capacity, 0};
+        const auto status =
+            FromAbi(table_.settle(table_.ctx, &result_view, &state_view, &out, &out_events));
+        next.size = out.size;
+        // An overflowing count reaches the registry unchanged and faults the tick.
+        events.count = out_events.count;
+        const std::uint16_t copied = std::min(out_events.count, capacity);
+        for (std::uint16_t e = 0; e < copied; ++e) {
+            events.data[e] = body::FeatureEvent{buffer[e].code, buffer[e].value};
+        }
+        return status;
+    }
+
+    body::FeatureStatus encode(const body::StateView& state,
+                               body::StateBuffer& canonical) const override {
+        if (!live()) {
+            return body::FeatureStatus::Fault;
+        }
+        const LumBodyView view = ToAbi(state);
+        LumBodyBuffer out = ToAbi(canonical);
+        const auto status = FromAbi(table_.encode(table_.ctx, &view, &out));
+        canonical.size = out.size;
+        return status;
+    }
+
+    body::FeatureStatus restore(const body::StateView& canonical,
+                                body::StateBuffer& scratch,
+                                std::uint16_t& consumed) const override {
+        if (!live()) {
+            return body::FeatureStatus::Fault;
+        }
+        const LumBodyView view = ToAbi(canonical);
+        LumBodyBuffer out = ToAbi(scratch);
+        std::uint16_t used = 0;
+        const auto status = FromAbi(table_.restore(table_.ctx, &view, &out, &used));
+        scratch.size = out.size;
+        consumed = used;
+        return status;
+    }
+
+private:
+    [[nodiscard]] bool live() const noexcept {
+        return link_->live.load(std::memory_order_acquire);
+    }
+
+    LumBodyFeatureTable table_;
+    std::string id_;
+    std::shared_ptr<FeatureLink> link_;
+};
+
+// Registrations collected while one plugin's init runs on this thread.
+struct Registration {
+    std::uint8_t residency = 0;
+    body::FeatureCaps caps;
+    std::shared_ptr<FeatureLink> link;
+    std::vector<std::shared_ptr<const body::Feature>> features;
+    std::vector<std::string> ids;
+    std::vector<std::uint16_t> modules;
+    bool failed = false;
+};
+Registration*& ActiveRegistration() noexcept {
+    static thread_local Registration* registration = nullptr;
+    return registration;
+}
+
+bool Admissible(const Registration& registration, const LumBodyFeatureTable* table) noexcept {
+    if (table == nullptr || table->struct_size < sizeof(LumBodyFeatureTable)) {
+        return false; // a short table
+    }
+    const LumBodyFeatureDesc& desc = table->desc;
+    if (desc.struct_size < sizeof(LumBodyFeatureDesc) ||
+        desc.api_major != LUM_BODY_FEATURE_API_MAJOR ||
+        desc.api_minor > LUM_BODY_FEATURE_API_MINOR) {
+        return false;
+    }
+    if (table->validate == nullptr || table->initialize == nullptr || table->propose == nullptr ||
+        table->settle == nullptr || table->encode == nullptr || table->restore == nullptr) {
+        return false;
+    }
+    if (desc.id == nullptr) {
+        return false;
+    }
+    const std::size_t length = ::strnlen(desc.id, LUM_BODY_FEATURE_MAX_ID + 1U);
+    if (length == 0 || length > registration.caps.id_length) {
+        return false;
+    }
+    if (desc.residency > LUM_BODY_RESIDENCY_AUTHORITY ||
+        desc.phase >= body::kFeaturePhases.size() ||
+        desc.state_bytes > registration.caps.state_bytes) {
+        return false;
+    }
+    // A client plugin cannot contribute authoritative behaviour.
+    if (desc.residency == LUM_BODY_RESIDENCY_AUTHORITY && registration.residency != 1U) {
+        return false;
+    }
+    if (registration.features.size() >= registration.caps.plugin_features) {
+        return false;
+    }
+    const std::string_view id(desc.id, length);
+    return std::find(registration.ids.begin(), registration.ids.end(), id) ==
+               registration.ids.end() &&
+           std::find(registration.modules.begin(), registration.modules.end(), desc.module) ==
+               registration.modules.end();
+}
+
+LumStatus LUM_CALL RegisterBodyFeature(const LumBodyFeatureTable* table) noexcept {
+    Registration* const registration = ActiveRegistration();
+    if (registration == nullptr) {
+        return LUM_STATUS_ERROR; // only inside init
+    }
+    try {
+        if (!Admissible(*registration, table)) {
+            registration->failed = true;
+            return LUM_STATUS_ERROR;
+        }
+        registration->features.push_back(
+            std::make_shared<const NativeBodyFeature>(*table, registration->link));
+        registration->ids.emplace_back(table->desc.id);
+        registration->modules.push_back(table->desc.module);
+    } catch (...) {
+        registration->failed = true;
+        return LUM_STATUS_ERROR;
+    }
+    return LUM_STATUS_OK;
+}
+} // namespace
+
 struct NativePluginLoader::State {
     std::optional<NativeFileOwner> image;
 #if defined(_WIN32)
@@ -100,6 +409,8 @@ struct NativePluginLoader::State {
     LumPluginShutdownFn stop = nullptr;
     void* context = nullptr;
     bool initialized = false;
+    std::shared_ptr<FeatureLink> link = std::make_shared<FeatureLink>();
+    std::vector<std::shared_ptr<const body::Feature>> features;
 
     ~State() {
         shutdown();
@@ -113,6 +424,8 @@ struct NativePluginLoader::State {
     }
 
     void shutdown() noexcept {
+        // Revoke the feature adapters first: no table callback runs from here on.
+        link->live.store(false, std::memory_order_release);
         if (initialized) {
             initialized = false;
             stop(context);
@@ -218,7 +531,8 @@ NativePluginLoader::~NativePluginLoader() = default;
 NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
                                             std::string_view expected_sha256,
                                             bool trust_granted,
-                                            const LumHostApi& host) {
+                                            const LumHostApi& host,
+                                            const NativePluginPolicy& policy) {
     if (!trust_granted) {
         return NativePluginResult::Untrusted;
     }
@@ -234,6 +548,9 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
             return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
         })) {
         return NativePluginResult::InvalidPin;
+    }
+    if (!body::FeatureCapsProblem(policy.caps).empty()) {
+        return NativePluginResult::InvalidPolicy;
     }
     auto candidate = std::make_unique<State>();
     const auto result = candidate->open(path, expected_sha256);
@@ -255,8 +572,22 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
         info.min_abi_minor > LUM_ABI_MINOR) {
         return NativePluginResult::IncompatibleAbi;
     }
+    if (info.rules_revision != policy.rules_revision) {
+        return NativePluginResult::IncompatibleRules;
+    }
+    if (info.residency != policy.residency) {
+        return NativePluginResult::IncompatibleResidency;
+    }
     candidate->host = host;
-    if (start(&candidate->host, &candidate->context) != LUM_STATUS_OK) {
+    Registration registration;
+    registration.residency = info.residency;
+    registration.caps = policy.caps;
+    registration.link = candidate->link;
+    ActiveRegistration() = &registration;
+    const LumStatus started = start(&candidate->host, &candidate->context);
+    ActiveRegistration() = nullptr;
+    if (started != LUM_STATUS_OK) {
+        candidate->link->live.store(false, std::memory_order_release);
         if (candidate->context != nullptr) {
             candidate->stop(candidate->context);
             candidate->context = nullptr;
@@ -264,8 +595,28 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
         return NativePluginResult::InitFailed;
     }
     candidate->initialized = true;
+    if (registration.failed) {
+        // Fails closed even when the plugin ignored the refusal.
+        candidate->shutdown();
+        return NativePluginResult::FeatureRefused;
+    }
+    candidate->features = std::move(registration.features);
     m_state = std::move(candidate);
     return NativePluginResult::Loaded;
+}
+
+std::vector<std::shared_ptr<const body::Feature>> NativePluginLoader::body_features() const {
+    if (!m_state) {
+        return {};
+    }
+    return m_state->features;
+}
+
+LumProc NativePluginLoader::host_proc(const char* name) noexcept {
+    if (name != nullptr && std::strcmp(name, LUM_BODY_FEATURE_REGISTER_PROC) == 0) {
+        return reinterpret_cast<LumProc>(&RegisterBodyFeature);
+    }
+    return nullptr;
 }
 
 void NativePluginLoader::shutdown() noexcept {

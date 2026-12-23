@@ -75,6 +75,7 @@ TEST(WaterCursorHash, CanonicalEncodingAndZeroLegacyBytes) {
         EXPECT_EQ(P::ComputeWorldStreamingStateHash(state, 0), legacy_hash);
         EXPECT_EQ(P::ComputeWorldStreamingStateSubHashes(state, 0).water, legacy_sub.water);
         if (!populated) {
+            EXPECT_EQ(legacy_hash, "6301549f9c94d118");
             // Independent legacy water projection, including exact whitespace.
             const nlohmann::json water{{"section", "water"},
                                        {"order_contract", "chunk_id_ascending"},
@@ -164,13 +165,48 @@ TEST(WaterCursorHash, UnknownAndPartialCheckpointComponentsRemainWaterDifference
     const std::string base = "0123456789abcdef";
     const auto cursor = base + "|waterSimCursor:v1:0123456789abcdef";
     EXPECT_EQ(WaterHashDifferenceSection(base, base), "water");
-    for (const std::string_view invalid :
-         {"", "0", "0123456789abcdef|", "0123456789abcdef|unknown:v1:0123456789abcdef"}) {
+    for (const std::string_view invalid : {"",
+                                           "0",
+                                           "0123456789abcdef|",
+                                           "0123456789abcdef|unknown:v1:0123456789abcdef",
+                                           "0123456789abcdef|waterSimCursor:v1:0123456789abcdeg",
+                                           "0123456789abcdef|waterSimCursor:v1:0123456789abcdeF"}) {
         EXPECT_EQ(WaterHashDifferenceSection(cursor, invalid), "water");
         EXPECT_EQ(WaterHashDifferenceSection(invalid, cursor), "water");
     }
     EXPECT_EQ(WaterHashDifferenceSection(cursor, "1123456789abcdef"), "water");
     EXPECT_EQ(WaterHashDifferenceSection(cursor, cursor.substr(0, cursor.size() - 1)), "water");
+}
+
+TEST(WaterCursorHash, EnvelopeDifferencesIdentifyScheduleOnlyWhenWaterMatches) {
+    const std::string first = "0123456789abcdef|waterSchedule:v1:0123456789abcdef";
+    const std::string schedule = "0123456789abcdef|waterSchedule:v1:1123456789abcdef";
+    const std::string water = "1123456789abcdef|waterSchedule:v1:0123456789abcdef";
+    const std::string both = "1123456789abcdef|waterSchedule:v1:1123456789abcdef";
+    EXPECT_EQ(WaterHashDifferenceSection(first, first), "water");
+    EXPECT_EQ(WaterHashDifferenceSection(first, schedule), "water/schedule");
+    EXPECT_EQ(WaterHashDifferenceSection(schedule, first), "water/schedule");
+    for (const auto& changed : {water, both}) {
+        EXPECT_EQ(WaterHashDifferenceSection(first, changed), "water");
+        EXPECT_EQ(WaterHashDifferenceSection(changed, first), "water");
+    }
+    for (const std::string_view malformed :
+         {"",
+          "0",
+          "0123456789abcdef",
+          "0123456789abcdef|waterSchedule:v1:",
+          "0123456789abcdef|waterSchedule:v1:1123456789abcde",
+          "0123456789abcdef|waterSchedule:v1:1123456789abcdef0",
+          "0123456789abcdef|waterSchedule:v2:1123456789abcdef",
+          "0123456789abcdeg|waterSchedule:v1:1123456789abcdef",
+          "0123456789abcdeF|waterSchedule:v1:1123456789abcdef",
+          "0123456789abcdef|waterSchedule:v1:1123456789abcdeg",
+          "0123456789abcdef|waterSchedule:v1:1123456789abcdeF",
+          "0123456789abcdef|waterSimCursor:v1:1123456789abcdef"}) {
+        SCOPED_TRACE(malformed);
+        EXPECT_EQ(WaterHashDifferenceSection(first, malformed), "water");
+        EXPECT_EQ(WaterHashDifferenceSection(malformed, first), "water");
+    }
 }
 
 TEST(WaterCursorHash, SavedMetadataAndLoadedChunksReproduceTheSameHash) {
@@ -185,6 +221,8 @@ TEST(WaterCursorHash, SavedMetadataAndLoadedChunksReproduceTheSameHash) {
     ASSERT_TRUE(service.save_world(original, save, &errors));
     ASSERT_TRUE(service.save_metadata(
         nlohmann::json{{"container_version", P::WorldSaveService::kContainerVersion},
+                       {"terrainGenerationRevision", 1},
+                       {"authorityRulesRevision", 25},
                        {"waterSimCursor", cursor}}
             .dump(),
         save,

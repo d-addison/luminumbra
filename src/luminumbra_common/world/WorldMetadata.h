@@ -20,6 +20,9 @@ struct WorldMetadata {
     // Zero means both seed fields were absent on disk: retain legacy conversion.
     std::uint32_t seedConversionVersion = 0;
     std::uint32_t resolvedSeed = 0;
+    // Terrain mesher revision recorded on disk; zero when the field is absent (a save
+    // that predates it). Sessions always write the current World::MarchingCubes revision.
+    std::uint32_t terrainMesherRevision = 0;
 };
 
 inline constexpr std::uint32_t kSeedConversionVersion = 1;
@@ -41,5 +44,13 @@ WorldSeedFromWindowsCommandLine(const wchar_t* command_line, int argument_count,
 // Validate the optional seedConversionVersion/resolvedSeed pair without changing
 // metadata or resolving an absent legacy seed. An empty result means admission.
 std::string ValidateWorldSeedMetadata(const nlohmann::json& metadata);
+
+// Validate the optional terrainMesherRevision: absent, or an integer in uint32 range.
+// An empty result means admission.
+std::string ValidateTerrainMesherRevisionMetadata(const nlohmann::json& metadata);
+
+// The recorded terrain mesher revision. Absent or invalid values read as 0, which
+// never matches a current revision, so a damaged field can only cost a rebuild.
+std::uint32_t ReadTerrainMesherRevision(const nlohmann::json& metadata);
 
 } // namespace Luminumbra::world

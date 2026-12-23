@@ -274,6 +274,8 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         def.title = title;
         def.category = category;
         def.description = description;
+        def.service = id;
+        def.icon = passive ? "~" : action_only ? ">" : "+";
         def.default_visible = visible;
         def.default_binding = key < 0 ? std::nullopt : std::optional<KeyChord>(KeyChord{key, 0});
         def.persistence_key = id;
@@ -372,6 +374,13 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         false,
         -1,
         false);
+    add("world.regions",
+        "Region ledger",
+        "Inspection",
+        "Inspect active, reduced and frozen regions, field pages and water cursors",
+        false,
+        -1,
+        false);
     add("world.creature_labels",
         "Creature labels",
         "Inspection",
@@ -388,6 +397,48 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         -1,
         false);
     add("console.help", "Help", "Console", "Command syntax and resolved hotkeys", false, -1, false);
+    add("assets.models",
+        "Models and prefabs",
+        "Assets",
+        "Inspect static geometry and preview a pinned prefab",
+        false,
+        -1,
+        false);
+    add("assets.animations",
+        "Animation",
+        "Assets",
+        "Sample clips and inspect skeleton poses",
+        false,
+        -1,
+        false);
+    add("assets.materials",
+        "Materials and textures",
+        "Assets",
+        "Inspect surface properties and texture bindings",
+        false,
+        -1,
+        false);
+    add("assets.kits",
+        "Kit browser",
+        "Assets",
+        "Preview pinned parts, LODs and finish classes in the current world",
+        false,
+        -1,
+        false);
+    add("render.environment",
+        "Lighting, sky and weather",
+        "Rendering",
+        "Preview daylight and weather without changing the simulation",
+        false,
+        -1,
+        false);
+    add("system.config",
+        "System configuration",
+        "Runtime",
+        "Stage system flags and parameters for review and restart",
+        false,
+        -1,
+        false);
     return result;
 }
 DeveloperWidgetRegistry::DeveloperWidgetRegistry(DeveloperBindings& bindings)
@@ -397,6 +448,29 @@ bool DeveloperWidgetRegistry::Register(WidgetDef def) {
         return false;
     if (def.persistence_key.empty())
         def.persistence_key = def.id;
+    if (def.title.empty())
+        def.title = def.id;
+    if (def.description.empty())
+        def.description = def.title;
+    if (def.category.empty())
+        def.category = "General";
+    if (def.available) {
+        def.available = [query = std::move(def.available),
+                         service = def.service.empty() ? def.id : def.service] {
+            auto state = query();
+            if (!state.available && state.reason.empty())
+                state.reason = service + " service unavailable";
+            return state;
+        };
+    }
+    std::vector<std::string> ids;
+    for (const auto& field : def.parameters) {
+        if (field.id.empty() || field.minimum > field.maximum || field.step <= 0 ||
+            field.Parse(UI::Format(field.initial)) != field.initial ||
+            std::find(ids.begin(), ids.end(), field.id) != ids.end())
+            return false;
+        ids.push_back(field.id);
+    }
     const auto bindings = def.BindingDefinitions();
     auto candidate = m_bindings;
     for (const auto& binding : bindings)
@@ -425,6 +499,8 @@ void DeveloperWidgetRegistry::Shutdown() {
     m_interactions.clear();
     m_visible.clear();
     m_layouts.clear();
+    m_edits.clear();
+    m_filters.clear();
     m_deferred.clear();
 }
 const std::vector<WidgetDef>& DeveloperWidgetRegistry::List() const {

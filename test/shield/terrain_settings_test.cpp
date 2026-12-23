@@ -1,0 +1,426 @@
+#include "diagnostics/TerrainAnalysis.h"
+#include "world/KnobLayer.h"
+#include "world/TerrainSettings.h"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <numeric>
+
+namespace {
+using namespace Luminumbra;
+using namespace Luminumbra::world;
+using namespace Luminumbra::World::Analysis;
+using Json = nlohmann::json;
+using Metric = TerrainMetric;
+const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+
+Json Base() {
+    std::ifstream in(root / "worlds/atlas/presets/default.json");
+    return Json::parse(in);
+}
+Json::json_pointer Key(std::string_view path) {
+    std::string key(path);
+    std::replace(key.begin(), key.end(), '.', '/');
+    return Json::json_pointer("/generation_params/" + key);
+}
+
+TEST(TerrainSettings, RefusesInvalidValuesBeforeAdoptingDependencies) {
+    const auto base = Base();
+    auto reject = [&](std::string_view path, const Json& value) {
+        auto preset = base;
+        preset[Key(path)] = value;
+        const auto result = LoadTerrainPresetFromJson(preset, root / "data");
+        EXPECT_FALSE(result.ok) << path;
+        EXPECT_TRUE(result.preset_content_hash.empty());
+        EXPECT_FALSE(result.params.worldgen_dependencies);
+        ASSERT_FALSE(result.errors.empty());
+        EXPECT_NE(result.errors.front().find(path.substr(path.find_last_of('.') + 1)),
+                  std::string::npos)
+            << result.errors.front();
+    };
+    for (const auto& spec : terrainSettings) {
+        SCOPED_TRACE(spec.path);
+        if (spec.kind == SettingKind::Flag || spec.kind == SettingKind::Table) {
+            reject(spec.path, 2);
+        } else if (spec.kind == SettingKind::Spline) {
+            reject(spec.path, {{1, 0}, {-1, 0}});
+            reject(spec.path, {{0, 0}, {0, 1}});
+            reject(spec.path, {{0, 0}, {1, spec.high + 1}});
+            reject(spec.path, {{0, 0}, {1, spec.low - 1}});
+            reject(spec.path, {{0, 0}, {1, std::numeric_limits<double>::quiet_NaN()}});
+            reject(spec.path, {{0, 0}, {1}});
+        } else {
+            reject(spec.path, spec.low - 1);
+            reject(spec.path, spec.high + 1);
+            reject(spec.path, std::numeric_limits<double>::infinity());
+            reject(spec.path, std::numeric_limits<double>::quiet_NaN());
+            if (spec.kind == SettingKind::Integer)
+                reject(spec.path, 2.5);
+        }
+    }
+    reject("features.river_pv_min", 0.2);
+    reject("features.feature_cell_size", 16);
+    reject("terrain.shaping", false);
+    for (std::size_t i = 0; i < kKnobCount; ++i) {
+        const auto path = std::string("knob_layer.knobs.") + KnobId(static_cast<Knob>(i));
+        reject(path, -0.1);
+        reject(path, 1.1);
+        auto knobs = NeutralKnobVector();
+        for (float value : {-0.1f,
+                            1.1f,
+                            std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity()}) {
+            knobs[i] = value;
+            EXPECT_THROW((void)ApplyKnobLayer(base, knobs), std::invalid_argument);
+        }
+    }
+}
+
+TEST(TerrainSettings, ClimateAndDensityErrorsDoNotCreateCatchAllBiomes) {
+    auto data = Json::parse(std::ifstream(root / "data/common/atlas_biomes.json"));
+    const auto load = [&](const Json& fixture) {
+        return World::BiomeTable::Load("fixture.json", [&](const auto&, std::string& bytes) {
+            bytes = fixture.dump();
+            return true;
+        });
+    };
+    ASSERT_TRUE(load(data).ok());
+    for (auto field : {"erosion", "continentalness", "peaks_valleys", "temperature", "humidity"}) {
+        for (const auto& range :
+             {Json{-.5, -.5}, Json{.5, -.5}, Json{0, 2}, Json{-2, .1}, Json{0}}) {
+            auto broken = data;
+            broken["biomes"][0]["climate"][field] = range;
+            const auto result = load(broken);
+            EXPECT_FALSE(result.ok());
+            ASSERT_FALSE(result.errors().empty());
+            EXPECT_NE(result.errors().front().find(field), std::string::npos);
+        }
+    }
+    data["biomes"][0]["vegetation"]["density"] = 1.1;
+    EXPECT_FALSE(load(data).ok());
+}
+
+TEST(TerrainSettings, HardAndNarrowMouthsOpenSolidGroundWithoutOverflow) {
+    auto base = Base();
+    auto& features = base["generation_params"]["features"];
+    features["surface_break_density"] = 1;
+    features["cave_threshold"] = 1.0;
+    for (double width : {0., 1e-20, 3.}) {
+        features["carve_smoothness"] = width;
+        const auto loaded = LoadTerrainPresetFromJson(base, root / "data");
+        ASSERT_TRUE(loaded.ok);
+        Generator generator(nullptr, nullptr, loaded.params, seeds.front());
+        for (int i = -3; i <= 3; ++i) {
+            const auto opening = generator.SurfaceBreakInCell(i, 0);
+            ASSERT_TRUE(opening.found);
+            const auto h = generator.GetTerrainHeightAt(opening.x, opening.z);
+            const auto d = generator.get_density_at({opening.x, h - 0.5f, opening.z});
+            EXPECT_TRUE(std::isfinite(d));
+            EXPECT_GT(d, 0);
+        }
+    }
+}
+
+TEST(TerrainSettings, EveryPresetPreservesItsOwnNeutralControls) {
+    for (const auto& file : std::filesystem::directory_iterator(root / "worlds/atlas/presets")) {
+        if (file.path().extension() != ".json")
+            continue;
+        SCOPED_TRACE(file.path().filename().string());
+        const auto baseline = Json::parse(std::ifstream(file.path()));
+        EXPECT_EQ(ApplyKnobLayer(baseline, NeutralKnobVector()),
+                  ResolveTerrainPresetDefaults(baseline));
+        for (std::size_t i = 0; i < kKnobCount; ++i) {
+            for (float t : {0.f, .25f, .49f, .51f, .75f, 1.f}) {
+                auto vector = NeutralKnobVector();
+                vector[i] = t;
+                auto applied = ApplyKnobLayer(baseline, vector);
+                if (!baseline.at(Key("features.caves_enabled")).get<bool>()) {
+                    EXPECT_EQ(applied.at(Key("features.cave_frequency")),
+                              baseline.at(Key("features.cave_frequency")));
+                }
+                auto result = LoadTerrainPresetFromJson(applied, root / "data");
+                ASSERT_TRUE(result.ok)
+                    << semanticSettings[i].path << " " << t << " " << result.errors.front();
+            }
+        }
+    }
+}
+
+// Fixed fixtures isolate the response from downstream clipping, saturated
+// masks and unrelated fields. Only the selected path changes within a sweep.
+Json Fixture(const TerrainSetting& spec) {
+    Json base = Base();
+    auto& g = base["generation_params"];
+    auto& t = g["terrain"];
+    auto& f = g["features"];
+    t["hydro"]["enabled"] = spec.path.starts_with("terrain.hydro.");
+    if (spec.metric == Metric::Revision) {
+        t["height_offset"] = 45;
+        f["cliff_threshold"] = -0.8;
+    }
+    if (spec.metric == Metric::Spread || spec.metric == Metric::Detail) {
+        t["height_offset"] = 0;
+        t["island_mask_enabled"] = false;
+        t["shaping"] = Json::object();
+        t["shaping"]["domain_warp_amplitude"] = 0;
+        g["biomes"]["relief_enabled"] = false;
+        for (auto name :
+             {"rivers_enabled", "lakes_enabled", "cliffs_enabled", "surface_breaks_enabled"})
+            f[name] = false;
+    }
+    if (spec.path.starts_with("features.lake")) {
+        f["lake_threshold"] = -0.15;
+        f["rivers_enabled"] = false;
+    }
+    if (spec.path.starts_with("features.river")) {
+        f["river_pv_max"] = spec.path == "features.river_pv_min" ? 1.0 : -0.6;
+        f["lakes_enabled"] = false;
+    }
+    if (spec.path.starts_with("features.cliff"))
+        f["cliff_threshold"] = 0;
+    if (spec.path.starts_with("terrain.hydro.")) {
+        t["island_mask_enabled"] = false;
+        t["hydro"]["talus_height"] = 0.5;
+        t["hydro"]["rain_per_sweep"] = 0.06;
+    }
+    if (spec.metric == Metric::Opening || spec.metric == Metric::Sites ||
+        spec.metric == Metric::Radius) {
+        f["feature_cell_size"] = 96;
+        f["max_feature_radius"] = 12;
+        f["surface_break_density"] = 0.8;
+        f["cave_threshold"] = 0.25;
+    }
+    return base;
+}
+
+using Observations = std::vector<double>;
+Observations Observe(const Json& preset, Metric metric, int seed) {
+    const auto data = root / "data";
+    const auto loaded = metric == Metric::Culture
+                            ? LoadTerrainPresetFromJson(
+                                  preset,
+                                  data,
+                                  "terrain_settings",
+                                  World::ReadWorldgenSymlinkStatus,
+                                  [&](const std::filesystem::path& path, std::string& bytes) {
+                                      if (path.lexically_relative(data) == "common/cultures.json") {
+                                          bytes = R"({
+                            "schema": "luminumbra.culture_table.v1",
+                            "cultures": [{"key": "atlas", "structures": {}, "props": [], "items": []}],
+                            "bindings": [
+                              {"biome": "alpine", "culture": "atlas"},
+                              {"biome": "desert", "culture": "atlas"},
+                              {"biome": "wetland", "culture": "atlas"},
+                              {"biome": "tundra", "culture": "atlas"},
+                              {"biome": "badlands", "culture": "atlas"},
+                              {"biome": "highlands", "culture": "atlas"},
+                              {"biome": "woodland", "culture": "atlas"},
+                              {"biome": "strand", "culture": "atlas"},
+                              {"biome": "plains", "culture": "atlas"}
+                            ]
+                          })";
+                                          return true;
+                                      }
+                                      return World::ReadWorldgenFile(path, bytes);
+                                  })
+                            : LoadTerrainPresetFromJson(preset, data);
+    if (!loaded.ok)
+        throw std::runtime_error(loaded.errors.at(0));
+    Generator w(nullptr, nullptr, loaded.params, seed);
+    Observations samples;
+    if (metric == Metric::Structures) {
+        std::size_t count = 0;
+        for (const auto& pool : w.structure_pools())
+            count += World::SitesInArea(pool, seed, -512, -512, 512, 512).size();
+        return {static_cast<double>(count)};
+    }
+    if (metric == Metric::Sites || metric == Metric::Radius || metric == Metric::Opening) {
+        const int span = static_cast<int>(1024.0f / loaded.params.feature_cell_size);
+        for (int i = -span; i < span; ++i)
+            for (int j = -span; j < span; ++j) {
+                const auto cell = w.SurfaceBreakInCell(i, j);
+                if (!cell.found)
+                    continue;
+                if (metric == Metric::Opening) {
+                    const float h = w.GetTerrainHeightAt(cell.x, cell.z);
+                    for (float depth : {0.5f, 5.0f, 12.0f})
+                        samples.push_back(w.get_density_at({cell.x, h - depth, cell.z}));
+                } else
+                    samples.push_back(cell.radius);
+            }
+        if (metric == Metric::Sites)
+            return {static_cast<double>(samples.size())};
+        return samples;
+    }
+    std::vector<Vec3> points;
+    for (int i = 0; i < 32; ++i)
+        for (int j = 0; j < 32; ++j) {
+            const float x = static_cast<float>(i * 13 + 1), z = static_cast<float>(j * 15 + 2);
+            const float h = w.GetTerrainHeightAt(x, z);
+            if (!std::isfinite(h))
+                throw std::domain_error("invalid height");
+            switch (metric) {
+                case Metric::Spread:
+                    samples.push_back(h * h);
+                    break;
+                case Metric::Detail:
+                    samples.push_back(std::abs(2 * h - w.GetTerrainHeightAt(x - 1, z) -
+                                               w.GetTerrainHeightAt(x + 1, z)));
+                    break;
+                case Metric::Climate:
+                    samples.push_back(w.BiomeIdAt(x, z));
+                    break;
+                case Metric::Culture:
+                    samples.push_back(w.CultureAt(x, z) != nullptr ? 1.0 : 0.0);
+                    break;
+                case Metric::Mask:
+                    samples.push_back(w.SampleWorldGenLayers({x, h, z}).island_mask);
+                    break;
+                case Metric::River:
+                    samples.push_back(w.RiverInfluenceAt(x, z) > 0);
+                    break;
+                case Metric::Water:
+                    samples.push_back(std::max(0.0f, w.WaterLevelAt(x, z) - h));
+                    break;
+                case Metric::Air:
+                case Metric::Cave: {
+                    const float d = w.get_density_at({x, h - 40, z});
+                    if (!std::isfinite(d))
+                        throw std::domain_error("invalid density");
+                    samples.push_back(metric == Metric::Air ? static_cast<double>(d > 0)
+                                                            : std::max(0.0f, d));
+                    break;
+                }
+                case Metric::Erosion: {
+                    float raw = 0;
+                    w.ComputeShapedHeightsAtPositions(&x, &z, 1, &raw, false);
+                    samples.push_back(std::abs(h - raw));
+                    break;
+                }
+                case Metric::Revision:
+                    points.push_back({x, 44.0f, z});
+                    break;
+                case Metric::Height:
+                    samples.push_back(h);
+                    break;
+                default:
+                    throw std::logic_error("unmeasured setting");
+            }
+        }
+    if (metric == Metric::Revision) {
+        std::vector<u32> materials(points.size());
+        w.ClassifyVertexMaterials(points.data(), points.size(), materials.data());
+        samples.assign(materials.begin(), materials.end());
+    }
+    return samples;
+}
+
+double Mean(const Observations& values) {
+    return std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(values.size());
+}
+
+bool Responds(const std::vector<Observations>& sweep, Response direction) {
+    for (const auto& row : sweep)
+        if (row.empty() ||
+            !std::all_of(row.begin(), row.end(), [](double v) { return std::isfinite(v); }))
+            return false;
+    const double sign = direction == Response::Down ? -1 : 1;
+    for (std::size_t i = 1; i < sweep.size(); ++i) {
+        const auto& prev = sweep[i - 1];
+        const auto& next = sweep[i];
+        if (direction == Response::Distribution) {
+            if (prev.size() != next.size())
+                return false;
+            double delta = 0;
+            for (std::size_t j = 0; j < prev.size(); ++j)
+                delta += std::abs(prev[j] - next[j]);
+            if (delta < 1e-5)
+                return false;
+        } else if (sign * (Mean(next) - Mean(prev)) < -1e-5)
+            return false;
+    }
+    return direction == Response::Distribution ||
+           sign * (Mean(sweep.back()) - Mean(sweep.front())) > 1e-5;
+}
+
+TEST(TerrainSettings, DetectsDeadInvertedAndNonFiniteResponses) {
+    EXPECT_FALSE(Responds({{1}, {1}}, Response::Distribution));
+    EXPECT_FALSE(Responds({{1}, {1}}, Response::Up));
+    EXPECT_FALSE(Responds({{2}, {1}}, Response::Up));
+    EXPECT_FALSE(Responds({{1}, {2}}, Response::Down));
+    EXPECT_FALSE(Responds({{1}, {std::numeric_limits<double>::infinity()}}, Response::Up));
+    EXPECT_TRUE(Responds({{1}, {2}}, Response::Up));
+}
+
+TEST(TerrainSettings, AllRawControlsMoveGeneratedFields) {
+    for (auto spec : terrainSettings) {
+        SCOPED_TRACE(spec.path);
+        const auto base = Fixture(spec);
+        if (spec.path == "features.river_pv_min")
+            spec.high = .99;
+        if (spec.path == "features.river_pv_max")
+            spec.low = -0.99;
+        std::vector<Observations> sweep;
+        for (int step = 0; step <= 2; ++step) {
+            if (step == 1 && (spec.kind == SettingKind::Flag || spec.kind == SettingKind::Table))
+                continue;
+            auto preset = base;
+            auto& field = preset[Key(spec.path)];
+            const double v = std::lerp(spec.low, spec.high, step * 0.5);
+            switch (spec.kind) {
+                case SettingKind::Table:
+                    field = step
+                                ? (spec.path == "biomes.culture_table" ? "common/cultures.json"
+                                                                       : "common/atlas_biomes.json")
+                                : "";
+                    break;
+                case SettingKind::Integer:
+                    field = static_cast<int>(v);
+                    break;
+                case SettingKind::Real:
+                    field = v;
+                    break;
+                case SettingKind::Flag:
+                    field = step != 0;
+                    break;
+                case SettingKind::Spline:
+                    field = {{-1, v}, {1, v}};
+                    break;
+            }
+            auto& row = sweep.emplace_back();
+            for (int seed : seeds) {
+                const auto obs = Observe(preset, spec.metric, seed);
+                row.insert(row.end(), obs.begin(), obs.end());
+            }
+        }
+        EXPECT_TRUE(Responds(sweep, spec.direction))
+            << Mean(sweep.front()) << " -> " << Mean(sweep[1]) << " -> " << Mean(sweep.back());
+    }
+}
+
+TEST(TerrainSettings, SemanticControlsPreserveNeutralAndMoveGeneratedFields) {
+    const auto base = Base();
+    EXPECT_EQ(ApplyKnobLayer(base, NeutralKnobVector()), base);
+    static_assert(std::size(semanticSettings) == kKnobCount);
+    for (std::size_t i = 0; i < kKnobCount; ++i) {
+        SCOPED_TRACE(KnobId(static_cast<Knob>(i)));
+        const auto& spec = semanticSettings[i];
+        EXPECT_EQ(spec.path, KnobId(static_cast<Knob>(i)));
+        std::vector<Observations> sweep;
+        for (float v : {0.0f, 0.5f, 1.0f}) {
+            auto knobs = NeutralKnobVector();
+            knobs[i] = v;
+            const auto preset = ApplyKnobLayer(base, knobs);
+            auto& row = sweep.emplace_back();
+            for (int seed : seeds) {
+                auto obs = Observe(preset, spec.metric, seed);
+                row.insert(row.end(), obs.begin(), obs.end());
+            }
+        }
+        EXPECT_TRUE(Responds(sweep, spec.direction))
+            << Mean(sweep[0]) << " " << Mean(sweep[1]) << " " << Mean(sweep[2]);
+    }
+}
+} // namespace

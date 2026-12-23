@@ -732,7 +732,10 @@ def _heading_items(text: str) -> tuple[tuple[int, str], ...]:
             continue
         match = re.match(r"^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
         if match:
-            stem = heading_slug(match.group(1))
+            # An explicit id (`## Title {#some-id}`) is the anchor the API
+            # docs publish, so it is the heading's only slug.
+            explicit = re.fullmatch(r"(.*?)\s*\{#([A-Za-z0-9_-]+)\}", match.group(1))
+            stem = explicit.group(2) if explicit else heading_slug(match.group(1))
             slug, suffix = stem, 0
             while slug in used:
                 suffix += 1

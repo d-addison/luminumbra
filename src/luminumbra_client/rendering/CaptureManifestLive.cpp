@@ -1,6 +1,7 @@
 #include "CaptureManifestLive.h"
 
 #include "RenderPipeline.h"
+#include "WeatherOverlayModel.h"
 #include "core/EngineVersion.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -80,6 +81,7 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
         {"water_caustics_resolution", std::int64_t(values.water_caustics_resolution)},
         {"analytic_aerial", values.analytic_aerial},
         {"taau", pipeline.taau_enabled()},
+        {"lod_crossfade_all", pipeline.lod_crossfade_all()},
         {"taau_history_valid", pipeline.taau_history_valid()},
         {"taau_jitter_ndc_x", double(pipeline.taau_jitter_ndc().x)},
         {"taau_jitter_ndc_y", double(pipeline.taau_jitter_ndc().y)},
@@ -92,6 +94,8 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
         {"moon_illumination", double(pipeline.get_moon_illumination())},
         {"weather_type", std::int64_t(pipeline.get_weather_type())},
         {"weather_intensity", double(pipeline.get_weather_intensity())},
+        {"precipitation_particles", std::uint64_t(pipeline.live_precipitation_particle_count())},
+        {"terrain_culling", pipeline.terrain_culling_enabled()},
         {"wireframe", wireframe},
         {"ui_overlay", ui_overlay},
         {"ui_msaa_samples", std::int64_t(values.ui_msaa_samples)},
@@ -108,13 +112,23 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
     input.render_settings.emplace("aerial_max_distance", double(atmosphere.aerial_max_distance));
     input.render_settings.emplace("inscatter_strength", double(atmosphere.inscatter_strength));
     input.render_settings.emplace("atmosphere_warmth", double(atmosphere.warmth));
-    const auto& weather = pipeline.get_weather_state();
+    // A direct scene pin leaves the previous simulation payload available for
+    // restoration. Record the weather seen by the overlay and capture verdict.
+    const auto weather = ResolveWeatherOverlayState(pipeline.get_weather_state(),
+                                                    pipeline.get_weather_type(),
+                                                    pipeline.get_weather_intensity());
     input.render_settings.emplace("weather_driven", weather.driven);
     input.render_settings.emplace("rain_intensity", double(weather.rain_intensity));
     input.render_settings.emplace("snow_intensity", double(weather.snow_intensity));
     input.render_settings.emplace("fog_density", double(weather.fog_density));
     input.render_settings.emplace("storm_intensity", double(weather.storm_intensity));
     input.render_settings.emplace("wetness", double(weather.wetness));
+    const auto tint = pipeline.biome_tint();
+    if (tint != glm::vec3(1.f)) {
+        input.render_settings.emplace("biome_tint_r", double(tint.r));
+        input.render_settings.emplace("biome_tint_g", double(tint.g));
+        input.render_settings.emplace("biome_tint_b", double(tint.b));
+    }
     input.render_settings.emplace("wind_strength", double(weather.wind_strength));
     input.render_settings.emplace("wind_direction_x", double(weather.wind_direction.x));
     input.render_settings.emplace("wind_direction_y", double(weather.wind_direction.y));
@@ -140,7 +154,7 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
                                   std::int64_t(pipeline.isolation_config().backdrop));
     input.render_settings.emplace("tree_impostor_enabled", pipeline.tree_impostor_enabled());
     const auto& atlas = pipeline.tree_impostor_coverage();
-    input.render_settings.emplace("tree_impostor_atlas", std::string(kTreeImpostorAtlasName));
+    input.render_settings.emplace("tree_impostor_atlas", TreeImpostorAtlasName());
     input.render_settings.emplace("tree_impostor_alpha_coverage", atlas.coverage);
     input.render_settings.emplace("tree_impostor_alpha_refused", atlas.refused());
     input.render_settings.emplace("tree_impostor_alpha_status", std::string(atlas.status()));

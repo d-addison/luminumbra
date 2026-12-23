@@ -39,12 +39,19 @@ class UiLayoutContract(unittest.TestCase):
             r"nullptr,\s*screen,\s*width,\s*height\)")
         self.assertLess(menu.index("uiManager->Render();"),
                         menu.index("if (!WriteUiScreenshot("))
-        self.assertIn("glReadBuffer(GL_BACK);", menu)
+        writer = menu.split("bool WritePixelBufferPpm(", 1)[1].split("bool WriteUiScreenshot(", 1)[0]
+        self.assertRegex(
+            writer,
+            r"if \(!Rhi::read_pixels\(\s*Rhi::WindowBackBuffer\{extent\},\s*"
+            r"\{0, 0, extent\},\s*Rhi::PixelFormat::RGB8,\s*pixels\)\)\s*return false;")
+        adapter = source("src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp")
+        self.assertIn("GLenum buffer = GL_BACK;", adapter)
+        self.assertIn("const Gl::ScopedReadBuffer read(framebuffer, buffer);", adapter)
 
         client = source("src/luminumbra_client/main_client.cpp")
         stages = [client.index(token) for token in (
             "ImGui::NewFrame();", "RenderMenuScreens(g_app,", "ImGui::Render();",
-            "ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());")]
+            "ImGuiBackend::render(ImGui::GetDrawData());")]
         self.assertEqual(stages, sorted(stages))
         self.assertEqual(client.count("RenderMenuScreens(g_app,"), 1)
         self.assertNotIn("UI::CollectUiLayout(", client)

@@ -1,10 +1,42 @@
 #pragma once
 
+#include "RenderResourceHandles.h"
+
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <luminumbra/rendering/PropVariation.h>
 
 namespace Luminumbra::Rendering {
+
+class RenderResourceRegistry;
+namespace Rhi {
+struct ImpostorImages {
+    TextureHandle albedo, normal;
+    void retire(RenderResourceRegistry& resources);
+};
+} // namespace Rhi
+
+// Dense stands may exceed a single upload. Keep the three streams in
+// lockstep with the allocation and split larger groups without truncation.
+inline constexpr std::size_t kStaticInstanceCapacity = 131072;
+// Divisor-one attributes 7, 9, 10 and 11 share one stream and base-instance offset.
+struct StaticInstanceSurface {
+    glm::vec3 tint{1};
+    PropVariation variation{};
+    Props::StoryState story{};
+};
+static_assert(sizeof(StaticInstanceSurface) == 32 &&
+              offsetof(StaticInstanceSurface, variation) == 12 &&
+              offsetof(StaticInstanceSurface, story) == 24 &&
+              offsetof(Props::StoryState, flood_line) == 3);
+
+struct ImpostorInstance {
+    glm::mat4 model;
+    glm::vec4 tint;
+};
+static_assert(sizeof(ImpostorInstance) == 80 && offsetof(ImpostorInstance, tint) == 64);
 
 // Existing batches begin before traversal; batches inserted during traversal
 // must also begin before selecting an ID or appending either instance stream.

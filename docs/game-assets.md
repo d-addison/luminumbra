@@ -35,6 +35,38 @@ Use `--repair` to replace a corrupt installation; the previous directory is
 preserved with a `.corrupt-` suffix. A failed transfer or extraction does not
 replace installed content. These directories and the cache are excluded from Git.
 
+## Optional foliage profiles {#optional-foliage-profiles}
+
+The engine supplies a synthetic annual, a perennial and a matching scatter
+palette under `data/common/foliage/`. The optional `foliage-profiles` pack
+replaces the whole palette and species directory together. The client verifies
+the version, member sizes and SHA-256 pins before use. An incomplete or modified
+installation blocks world entry. Menu previews fall back to the engine data.
+The separate tree mesh requirement still applies.
+
+The v1.0.0 archive is published as the `foliage-profiles-v1.0.0` release of the
+game repository and pinned in `config/game-asset-packs.json`. Install it with
+
+```sh
+python3 -I -B tools/assets/acquire.py --pack foliage-profiles
+```
+
+The game repository holds `content/foliage/scatter_set.json`, the six
+original profiles in `content/foliage/species/`, the release manifest
+`assets/foliage/runtime-manifest.json` and `tools/validators/foliage.py`.
+The validator registers the scatter schema and species file pattern and
+checks the captured bytes against the release manifest. Archive members
+use the runtime prefix `data/common/foliage/` inside the install directory
+that the pin names (`game-assets/foliage/1.0.0/` for v1.0.0).
+
+To install a local archive without network access, for example while reviewing a
+new pack version, pass `--offline --archive <path-to-archive>`. To rebuild the
+archive from an engine checkout containing the pre-split history, run
+`python3 -I -B tools/assets/stage_foliage.py <new handoff directory>`, then
+install it offline to verify it against the pin.
+
+## Tree materials
+
 The tree is Poly Haven's **Tree Small 02** by Rico Cilliers, distributed under CC0.
 The game repository's source manifest records upstream identities and license
 provenance. Its conversion tool verifies those source files, exports separate

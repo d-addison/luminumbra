@@ -279,8 +279,35 @@ TEST(ForwardPresenceJoin, BoundsAndInvalidSubmissionsRefuseWithoutAliasingDraws)
 }
 
 std::string ReadSource(std::string_view relative) {
-    std::ifstream input(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / relative, std::ios::binary);
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    const auto full = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / relative;
+    std::ifstream input(full, std::ios::binary);
+    std::string raw{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (!relative.starts_with("res/shaders/"))
+        return raw;
+    std::string expanded;
+    const auto dir = std::filesystem::path(relative).parent_path();
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        const auto eol = raw.find('\n', pos);
+        const bool has_nl = eol != std::string::npos;
+        const auto line_end = has_nl ? eol : raw.size();
+        std::string_view line(raw.data() + pos, line_end - pos);
+        if (has_nl && line.ends_with('\r'))
+            line.remove_suffix(1);
+        constexpr std::string_view inc = "#include \"";
+        if (line.starts_with(inc) && line.size() > inc.size() + 1 && line.ends_with('"')) {
+            const std::string name(line.substr(inc.size(), line.size() - inc.size() - 1));
+            expanded += ReadSource((dir / name).generic_string());
+            if (has_nl && !expanded.ends_with('\n'))
+                expanded.push_back('\n');
+        } else {
+            expanded.append(raw, pos, line_end - pos);
+            if (has_nl)
+                expanded.push_back('\n');
+        }
+        pos = has_nl ? eol + 1 : raw.size();
+    }
+    return expanded;
 }
 
 std::string WhitespaceFree(std::string source) {
@@ -289,8 +316,8 @@ std::string WhitespaceFree(std::string source) {
 }
 
 TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
-    const auto targets = ReadSource("src/luminumbra_client/rendering/GBufferTargets.cpp");
-    const auto waterfall = ReadSource("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
+    const auto targets = ReadSource("src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp");
+    const auto waterfall = ReadSource("src/luminumbra_client/rendering/rhi/gl/WaterfallDraw.cpp");
     EXPECT_NE(targets.find("state_->forward_presence->submit(submission, id)"), std::string::npos);
     EXPECT_NE(targets.find("state_->forward_presence->unavailable()"), std::string::npos);
     EXPECT_NE(targets.find("!forward_presence->fresh()"), std::string::npos);
@@ -299,8 +326,14 @@ TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
               std::string::npos);
     EXPECT_NE(targets.find("!state_->forward_presence->can_sample()"), std::string::npos);
     EXPECT_NE(waterfall.find("for (GLint part = 0; part < 2; ++part)"), std::string::npos);
-    EXPECT_NE(waterfall.find("mesh_key += \"/pool\""), std::string::npos);
+    EXPECT_NE(waterfall.find("suffix = \"/pool\""), std::string::npos);
+    EXPECT_NE(WhitespaceFree(waterfall).find(
+                  "if(part==1)tail=std::copy(suffix.begin(),suffix.end(),tail);"),
+              std::string::npos);
     EXPECT_NE(WhitespaceFree(waterfall).find("+part*6,6)"), std::string::npos);
+    EXPECT_NE(targets.find("const Rhi::Gl::ScopedPack restore;"), std::string::npos);
+    const auto pack = ReadSource("src/luminumbra_client/rendering/rhi/gl/ReadPixels.h") +
+                      ReadSource("src/luminumbra_client/rendering/rhi/gl/ReadPixels.cpp");
     for (const auto token : {"GL_PACK_ALIGNMENT",
                              "GL_PACK_ROW_LENGTH",
                              "GL_PACK_IMAGE_HEIGHT",
@@ -310,7 +343,7 @@ TEST(ForwardPresenceJoin, OriginalSubmissionAndStageReadbackRemainWired) {
                              "GL_PACK_SWAP_BYTES",
                              "GL_PACK_LSB_FIRST",
                              "GL_PIXEL_PACK_BUFFER_BINDING"}) {
-        EXPECT_NE(targets.find(token), std::string::npos);
+        EXPECT_NE(pack.find(token), std::string::npos);
     }
 }
 
@@ -382,17 +415,21 @@ protected:
             "out vec3 FragPos; out vec3 Normal;",
             "out VS_OUT { vec2 texCoord; vec4 color; flat float atlasLayer; flat uint ambientMote; "
             "float distanceToCamera; "
-            "float viewDepth; vec3 worldPos; flat float streakAspect; } v;",
+            "float viewDepth; vec3 worldPos; flat float streakAspect; flat float particleSize; "
+            "flat float particleAngle; vec4 currClip; vec4 prevClip; flat uint hasMotion; } v;",
             "out VS_OUT { vec2 texCoord; vec4 color; float fade; float heightT; vec3 worldPos; "
-            "vec3 worldNormal; } v;"};
+            "vec3 worldNormal; vec4 currClip; vec4 prevClip; } v;"};
         const std::array<std::string_view, 4> assignments{
             "v.world_pos=vec3(0,1,0); v.world_normal=vec3(0,1,0);",
             "FragPos=vec3(0,0.5,0); Normal=vec3(0,0,1);",
             "v.texCoord=vec2(0.5); v.color=vec4(1); v.atlasLayer=0; v.ambientMote=0u; "
             "v.distanceToCamera=1; "
-            "v.viewDepth=1; v.worldPos=vec3(0); v.streakAspect=1;",
+            "v.viewDepth=1; v.worldPos=vec3(0); v.streakAspect=1; v.particleSize=1; "
+            "v.particleAngle=0; v.currClip=vec4(0,0,0,1); v.prevClip=vec4(0,0,0,1); "
+            "v.hasMotion=0u;",
             "v.texCoord=vec2(0.5); v.color=vec4(1); v.fade=1; v.heightT=0.5; "
-            "v.worldPos=vec3(0); v.worldNormal=vec3(0,1,0);"};
+            "v.worldPos=vec3(0); v.worldNormal=vec3(0,1,0); v.currClip=vec4(0,0,0,1); "
+            "v.prevClip=vec4(0,0,0,1);"};
         return "#version 450 core\n" + std::string(outputs[producer]) +
                "\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); "
                "gl_Position=vec4(p*2.0-1.0,0,1); " +

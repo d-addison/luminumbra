@@ -38,6 +38,8 @@ class TransactionOwnership;
 struct BoundPublicationStage;
 
 namespace detail {
+class RegionWriteWatch;
+
 // Reuse only completed flushes of strict save-root ancestors while writer
 // ownership is held. Entries within the save root can change at every phase.
 class AncestorFlushBatch {
@@ -123,6 +125,8 @@ struct SnapshotIndex {
 };
 
 inline constexpr const char* kSnapshotIndexSchema = "luminumbra.snapshot.v1";
+// Only snapshots carrying derived FSV1 members require the extended allow-list.
+inline constexpr const char* kFarSnapshotIndexSchema = "luminumbra.snapshot.v2";
 inline constexpr const char* kJournalSchema = "luminumbra.journal.v6";
 inline constexpr std::size_t kMaxSnapshotMembers = 1'048'576;
 inline constexpr std::size_t kMaxSnapshotIndexBytes = 16u * 1024u * 1024u;
@@ -135,8 +139,11 @@ std::filesystem::path journal_directory(const std::filesystem::path& save_dir);
 
 // Allow-list for relative member paths: world_info.json, aether_state.efs and
 // chunks/region/{world-manifest.json, plant-entities.json, plant-identities.json,
-// ground-objects.json, field-pages.fpg, active-regions.arl, r.<int>.<int>.lmr}. Rejects empty,
-// absolute, drive/UNC, backslash and any ".." component. snapshot.json itself is not a member.
+// ground-objects.json, creature-entities.json, container-state.ctn, trace-field.trc,
+// field-pages.fpg, active-regions.arl, simulation-pending.spn, r.<int>.<int>.lmr} and
+// canonical far/v<tier>.<tx>.<tz>.lmr overlays.
+// Rejects empty, absolute, drive/UNC, backslash and any ".." component.
+// snapshot.json itself is not a member.
 bool member_path_allowed(std::string_view relative_path);
 
 // Canonical deterministic JSON encoding / strict decoding. decode enforces the schema, sorted
@@ -252,12 +259,16 @@ public:
                                   std::vector<std::string>* errors);
     // A writer may supply a digest of its admitted output, bound to the installed native
     // version. Commit reuses it only for the standard member validator and an unchanged file.
-    // A version whose timestamps are not safely older than the moment of recording (the coarse
-    // timestamp clock cannot tell a later same-tick write apart) is not remembered, so commit
-    // re-reads and re-hashes that file.
+    // Capture `validation_started` before validating or writing the bytes. Fresh output
+    // additionally requires a watch on the writer's file through publication and commit.
+    // The observation revision alone cannot detect an external same-tick overwrite.
+    static std::int64_t written_digest_validation_start();
     void remember_written_digest(const std::filesystem::path& destination,
                                  const MemberDigest& digest,
-                                 const std::array<std::uint64_t, 8>& version);
+                                 const std::array<std::uint64_t, 8>& version,
+                                 std::int64_t validation_started,
+                                 std::optional<std::uint64_t> publication_revision = std::nullopt,
+                                 std::shared_ptr<const detail::RegionWriteWatch> watch = {});
     // Commits: validates every protected member, publishes the new
     // index (durable commit point), then deletes the journal. Failure before the commit point rolls
     // back.
@@ -342,9 +353,11 @@ private:
     std::uint64_t m_tick = 0;
     std::vector<std::array<float, 3>> m_anchors;
     MemberDigestFn m_digest_fn = nullptr;
+    const std::int64_t m_digest_validation_started_at_ns;
     CreatedWorldArtifacts* m_artifacts = nullptr;
     State m_state = State::Idle;
     SnapshotIndex m_previous;
+    std::uint64_t m_plantCursor = 1;
     std::uint64_t m_txn_id = 0;
     std::uint64_t m_new_generation = 0;
     std::vector<Entry> m_entries;
@@ -356,6 +369,8 @@ private:
     struct WrittenDigest {
         MemberDigest digest;
         std::array<std::uint64_t, 8> version;
+        std::optional<std::uint64_t> publication_revision;
+        std::shared_ptr<const detail::RegionWriteWatch> watch;
     };
     std::unordered_map<std::string, WrittenDigest> m_written_digests;
     std::vector<std::function<void()>> m_committed_actions;
@@ -373,6 +388,9 @@ private:
 // "retirement-quarantined", "crash-before-restoration-completion",
 // "crash-before-namespace-completion", "crash-receipt-carrier-published",
 // "crash-before-receipt-retirement").
+// The hook fires on ENTRY to a step, so it can place a cut but cannot attest that the
+// step succeeded. Completed barriers, with their actual result, member role and stable
+// volume, are observed through detail::RecoveryBarrierProbe in RecoveryDurability.h.
 using SnapshotStepHook = void (*)(const char* step, const std::filesystem::path& path);
 void set_snapshot_step_hook_for_testing(SnapshotStepHook hook);
 void report_snapshot_step(const char* step, const std::filesystem::path& path);

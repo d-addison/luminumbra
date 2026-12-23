@@ -55,6 +55,36 @@
 namespace replay = Luminumbra::Replay;
 namespace fs = std::filesystem;
 
+TEST(ReplayStreamScheduledWorkload, ReportsFirstNonDefaultWorkloadAndIgnoresIdentity) {
+    Luminumbra::world::AuthorityBootDescriptor workload;
+    EXPECT_TRUE(replay::UnsupportedScheduledWorkload(workload).empty());
+    workload.resolved_world_seed = 424242;
+    workload.system_config_identity = "identity";
+    workload.day_length_ticks = 1;
+    EXPECT_TRUE(replay::UnsupportedScheduledWorkload(workload).empty());
+    workload.avatar_count = 2;
+    workload.ecology_roster = true;
+    workload.planted_roster = true;
+    workload.moving_anchor = true;
+    workload.water_smoke = true;
+    workload.parked_bytes_limit = 0;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "avatars");
+    workload.avatar_count = 0;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "ecology roster");
+    workload.ecology_roster = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "planted roster");
+    workload.planted_roster = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "moving anchor");
+    workload.moving_anchor = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "water smoke");
+    workload.water_smoke = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "parked bytes limit");
+    workload.parked_bytes_limit = (std::numeric_limits<std::uint64_t>::max)();
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "parked bytes limit");
+    workload.parked_bytes_limit = Luminumbra::world::AuthorityBootDescriptor{}.parked_bytes_limit;
+    EXPECT_TRUE(replay::UnsupportedScheduledWorkload(workload).empty());
+}
+
 namespace {
 
 void ExpectRefusedCropParent(const entt::registry& registry, entt::entity parent, bool perennial) {
@@ -3300,8 +3330,8 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::vector<std::uint8_t> bytes;
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
-    ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 14, 0, 0, 0, 0x98,
+    ASSERT_EQ(bytes.size(), AuthorityBoot::kLegacyMaxEncodedBytes);
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 25, 0, 0, 0, 0x98,
                                            0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
@@ -3365,7 +3395,7 @@ TEST(AuthorityBootDescriptor, RefusesEveryTruncationAndMalformedFieldWithoutPubl
     auto trailing = bytes;
     trailing.push_back(0);
     refuse(trailing);
-    refuse(std::vector<std::uint8_t>(AuthorityBoot::kMaxEncodedBytes + 1, 0));
+    refuse(std::vector<std::uint8_t>(AuthorityBoot::kLegacyMaxEncodedBytes + 1, 0));
 }
 
 TEST(AuthorityBootDescriptor, AdmitsSupportedBoundaryValues) {
@@ -3748,7 +3778,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, 14u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, regions ? 25u : 20u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3786,7 +3816,8 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
 
 TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
     // Parsing remains historical inspection; both region modes reject older
-    // rules before consuming input, including revision 13's terrain arithmetic.
+    // rules before consuming input, including revision 13's terrain arithmetic and revision
+    // 14's colocated disease pressure and soil recovery.
     struct PreviousAuthority {
         std::uint32_t enabled_revision;
         std::uint32_t disabled_revision;
@@ -3798,6 +3829,11 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
         {9, 8, "bf48b15682a969bd", "bafe22eabc5fc385"},
         {9, 8, "c1cfd4e42aa58f8d", "bafe22eabc5fc385"},
         {13, 13, "d927d41f80a63381", "f3262c50214c5f40"},
+        {14, 14, "458db7209241a996", "c9bde1ac55e9be1f"},
+        {15, 15, "342142f30fc7d753", "50ee4cebf51212de"},
+        {16, 16, "2f9b14f07886cb10", "5fd11664db9fcaad"},
+        {17, 17, "76ed4b4f10779f45", "55226f4e073e8f0c"},
+        {18, 17, "c77b015c7d1db61a", "55226f4e073e8f0c"},
     };
     for (const bool regions : {false, true}) {
         for (const auto& profile : profiles) {
@@ -3855,7 +3891,8 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
                 if (matching.authority_boot) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 14u);
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision,
+                              regions ? 25u : 20u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));
@@ -4748,4 +4785,274 @@ TEST_F(ReplayStreamTest, RealCursorOnlyCheckpointPreservesWaterLocalizationThrou
                 "water/cursor");
         }
     }
+}
+
+namespace {
+void CheckBodyTickAdmission(const replay::BodyReplayBoot& bodies,
+                            const replay::BodyTickRecord& record,
+                            const std::vector<std::uint8_t>& bytes) {
+    namespace body = luminumbra::body;
+    // A source cannot smuggle a command, a receipt or a stale grant through
+    // a change of controller. Only new late decisions are part of a consumed tick.
+    auto malformed = record;
+    malformed.sources.back().commands.emplace_back();
+    EXPECT_TRUE(replay::EncodeBodyTick(malformed).empty()) << "AI injection";
+    malformed = record;
+    malformed.sources.front().commands.resize(4);
+    EXPECT_TRUE(replay::EncodeBodyTick(malformed).empty()) << "command count";
+    malformed = record;
+    malformed.sources.front().late_receipts.resize(49);
+    EXPECT_TRUE(replay::EncodeBodyTick(malformed).empty()) << "receipt count";
+    EXPECT_FALSE(replay::DecodeBodyTick(std::vector<std::uint8_t>(replay::kMaxBodyTickBytes + 1),
+                                        malformed));
+    {
+        replay::BodyTickCursor grants(bodies);
+        std::string error;
+        ASSERT_TRUE(grants.Accept(1, bytes, error));
+        auto next = record;
+        next.tick = 2;
+        auto& source = next.sources.front();
+        source.control_epoch = 2;
+        body::BodyIntentV1 command;
+        command.key = source.key;
+        command.control_epoch = 2;
+        command.session_epoch = 1;
+        command.tick = 1;
+        command.command_sequence = 1;
+        auto& edge = command.edges.emplace_back();
+        edge.verb_namespace = body::verbs::kHandling;
+        edge.verb = body::verbs::kGuard;
+        edge.sequence = 1;
+        source.commands.push_back(command);
+        source.late_receipts.push_back(
+            {1, body::EdgeStatus::Pending, body::EdgeReason::None, 0, 1, 6});
+        EXPECT_FALSE(grants.Accept(2, replay::EncodeBodyTick(next), error))
+            << "late edge predates grant";
+        EXPECT_EQ(error, "body control or policy epoch");
+    }
+    replay::BodyTickCursor cursor(bodies);
+    std::string reason;
+    ASSERT_TRUE(cursor.Accept(1, bytes, reason)) << reason;
+    EXPECT_EQ(cursor.work().sources, (body::WorkCounter{2, 2, 0, 2}));
+    auto over_limit = bytes;
+    over_limit[13] = 65;
+    EXPECT_FALSE(cursor.Accept(2, over_limit, reason));
+    EXPECT_EQ(cursor.work().sources, (body::WorkCounter{65, 0, 65, 2}));
+    auto bad_grant = record;
+    bad_grant.tick = 2;
+    bad_grant.sources.front().gap_run = 2;
+    bad_grant.sources.front().control_epoch = 3;
+    EXPECT_FALSE(cursor.Accept(2, replay::EncodeBodyTick(bad_grant), reason));
+    EXPECT_EQ(reason, "body control or policy epoch");
+    bad_grant.sources.front().control_epoch = 1;
+    bad_grant.sources.front().late_receipts.push_back(
+        {1, body::EdgeStatus::Started, body::EdgeReason::None, 0, 2, 2});
+    EXPECT_FALSE(cursor.Accept(2, replay::EncodeBodyTick(bad_grant), reason));
+    EXPECT_EQ(reason, "body late edge decision or command");
+    bad_grant.sources.front().late_receipts.clear();
+    ASSERT_TRUE(cursor.Accept(2, replay::EncodeBodyTick(bad_grant), reason)) << reason;
+    replay::BodyTickRecord decoded;
+    ASSERT_TRUE(replay::DecodeBodyTick(bytes, decoded));
+    EXPECT_EQ(decoded, record);
+    for (std::size_t length = 0; length < bytes.size(); ++length)
+        EXPECT_FALSE(replay::DecodeBodyTick(std::span(bytes).first(length), decoded));
+    EXPECT_EQ(decoded, record);
+    std::ranges::reverse(decoded.sources);
+    EXPECT_TRUE(replay::EncodeBodyTick(decoded).empty());
+    decoded.sources.resize(replay::kBodyReplayOwners + 1);
+    EXPECT_TRUE(replay::EncodeBodyTick(decoded).empty()) << "source count";
+}
+} // namespace
+
+TEST(BodyReplayCheckpoints, Format) {
+    namespace body = luminumbra::body;
+    const Luminumbra::TestSupport::ScopedTempFile file("body_format_", ".lrec1");
+    const auto path = file.Path().string();
+    replay::ReplayHeader header;
+    header.version = replay::kLrec1BodyVersion;
+    header.tick_rate_hz = 30;
+    header.system_config_identity = "body";
+    header.preset_content_hash = "preset";
+    auto& boot =
+        header.authority_boot.emplace(PopulatedAuthorityBoot(header.system_config_identity));
+    header.seed = replay::kResolvedSeedTag | boot.resolved_world_seed;
+    const body::BodyKey avatar{body::BodyKind::Avatar, 7, 2};
+    const body::BodyKey creature{body::BodyKind::Creature, 7, 2};
+    const auto& bodies = boot.bodies.emplace(
+        replay::MakeBodyReplayBoot(boot.authority_rules_revision,
+                                   {{42, creature, true, {}, avatar}, {9, avatar, false, {}, {}}}));
+    const auto descriptor = replay::EncodeBodyBoot(bodies);
+    ASSERT_FALSE(descriptor.empty());
+    EXPECT_EQ(AuthorityBoot::kVersion, 2);
+    EXPECT_EQ(AuthorityBoot::kLegacyVersion, 1);
+    {
+        auto largest = PopulatedAuthorityBoot(std::string(AuthorityBoot::kIdentityBytes, 'i'));
+        largest.avatar_count = 0;
+        std::vector<replay::BodySpawn> roster;
+        for (std::uint32_t id = 1; id <= replay::kBodyReplayOwners; ++id) {
+            replay::BodySpawn spawn;
+            spawn.source = id;
+            spawn.key = {body::BodyKind::Avatar, id, 1};
+            if (!roster.empty())
+                spawn.parent = roster.front().key;
+            roster.push_back(spawn);
+        }
+        largest.bodies = replay::MakeBodyReplayBoot(largest.authority_rules_revision, roster);
+        std::string error;
+        std::vector<std::uint8_t> encoded;
+        ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(largest, encoded, error))
+            << error;
+        EXPECT_EQ(encoded.size(), AuthorityBoot::kMaxEncodedBytes) << "v2 maximum boot size";
+        EXPECT_EQ(encoded[4], 2);
+        AuthorityBoot decoded;
+        ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(encoded, decoded, error))
+            << error;
+        EXPECT_EQ(decoded, largest);
+        encoded[4] = 1;
+        EXPECT_FALSE(Luminumbra::world::DecodeAuthorityBootDescriptor(encoded, decoded, error));
+        EXPECT_EQ(decoded, largest);
+    }
+    EXPECT_TRUE(replay::ConfigurationMatches(header, "body", "preset"));
+    auto incompatible = header;
+    incompatible.tick_rate_hz = 60;
+    EXPECT_FALSE(replay::ConfigurationMatches(incompatible, "body", "preset")) << "body tick rate";
+    incompatible = header;
+    incompatible.seed ^= 1;
+    EXPECT_FALSE(replay::ConfigurationMatches(incompatible, "body", "preset")) << "body seed";
+    incompatible = header;
+    incompatible.authority_boot.emplace(boot).avatar_count = replay::kBodyReplayOwners;
+    EXPECT_FALSE(replay::ConfigurationMatches(incompatible, "body", "preset"))
+        << "combined owner budget";
+    auto unpinned = bodies;
+    unpinned.identity.rig_digest[1] = '0';
+    EXPECT_TRUE(replay::EncodeBodyBoot(unpinned).empty());
+    auto cycle = bodies.roster;
+    cycle.front().parent = creature;
+    EXPECT_TRUE(
+        replay::EncodeBodyBoot(replay::MakeBodyReplayBoot(boot.authority_rules_revision, cycle))
+            .empty());
+    for (std::size_t length = 0; length < descriptor.size(); ++length) {
+        replay::BodyReplayBoot unchanged;
+        EXPECT_FALSE(replay::DecodeBodyBoot(std::span(descriptor).first(length), unchanged));
+        EXPECT_TRUE(unchanged.roster.empty());
+    }
+    auto suffix = header;
+    suffix.version = replay::kLrec1BodyElidedVersion;
+    EXPECT_TRUE(replay::ElidedVersion(suffix.version));
+    EXPECT_FALSE(replay::PlaybackVersion(suffix.version)) << "diagnostic suffix";
+    EXPECT_FALSE(replay::ConfigurationMatches(suffix, "body", "preset"));
+
+    replay::BodyTickRecord record{
+        1, 1, {{9, avatar, 1, 1, {}, {}, 0}, {42, creature, 1, 0, {}, {}, 123}}};
+    const auto bytes = replay::EncodeBodyTick(record);
+    ASSERT_FALSE(bytes.empty());
+    CheckBodyTickAdmission(bodies, record, bytes);
+
+    const replay::CheckpointRecord checkpoint{1, "world", "terrain", "water", "entities"};
+    replay::ReplayWriter writer;
+    EXPECT_FALSE(writer.Open(path, suffix));
+    ASSERT_TRUE(writer.Open(path, header));
+    writer.RecordInput(1, bytes);
+    writer.RecordCheckpoint(checkpoint);
+    ASSERT_TRUE(writer.Finalize(1));
+    const auto read = replay::ReadReplay(path);
+    if (!read.has_value())
+        FAIL() << "valid complete recording";
+    EXPECT_EQ(read->header.authority_boot, header.authority_boot);
+    std::ifstream stream(path, std::ios::binary);
+    const std::string original{std::istreambuf_iterator<char>(stream), {}};
+    stream.close();
+    const auto position = [&](const auto& block) {
+        return original.find(std::string(block.begin(), block.end()));
+    };
+    const auto roster_at = position(descriptor);
+    const auto tick_at = position(bytes);
+    ASSERT_NE(roster_at, std::string::npos);
+    ASSERT_NE(tick_at, std::string::npos);
+    auto refused = [](const std::string& data, const std::string& field) {
+        std::istringstream input(data);
+        std::string error;
+        EXPECT_FALSE(replay::ReadReplay(input, {}, error).has_value()) << field;
+        EXPECT_NE(error.find(field), std::string::npos) << error;
+    };
+    auto corrupt = original;
+    corrupt[6] = 11;
+    refused(corrupt, "unsupported LREC1 version");
+    corrupt[6] = 10;
+    refused(corrupt, "body prefix");
+    corrupt = original;
+    corrupt[roster_at + descriptor.size() - 1] ^= 1;
+    refused(corrupt, "stale roster digest");
+    corrupt = original;
+    corrupt[tick_at - 16] = 2; // outer frame skips tick one
+    refused(corrupt, "body tick sequence");
+    corrupt = original;
+    corrupt[tick_at + 13] = static_cast<char>(replay::kBodyReplayOwners + 1);
+    refused(corrupt, "body tick sequence or encoding");
+    corrupt = original;
+    corrupt[tick_at + 14 + 4 + 13 + 4] = 2;
+    refused(corrupt, "body resolved gap");
+    corrupt = original;
+    corrupt[tick_at + 9] = 3;
+    refused(corrupt, "body control or policy epoch");
+    corrupt = original;
+    corrupt[tick_at] = 2;
+    refused(corrupt, "body tick sequence or encoding");
+    corrupt = original;
+    corrupt[tick_at + bytes.size() + 1] = 2;
+    refused(corrupt, "body checkpoint cadence or field");
+    corrupt = original;
+    corrupt[tick_at - 17] = 4;
+    refused(corrupt, "malformed or truncated");
+    refused(original.substr(0, original.size() - 1), "malformed or truncated");
+    for (const auto& data :
+         {original.substr(0, tick_at), original.substr(0, original.size() - 1), original + "x"}) {
+        std::istringstream truncated(data);
+        EXPECT_FALSE(replay::ReadReplay(truncated).has_value());
+    }
+
+    replay::QueuedReplayRecorder queue;
+    ASSERT_TRUE(queue.Configure(512, 60));
+    ASSERT_TRUE(queue.Open(path, header)) << queue.OpenRefusal();
+    EXPECT_FALSE(
+        queue.RecordTick(2, std::make_shared<const std::vector<std::uint8_t>>(bytes), nullptr, 0))
+        << "missing tick one";
+    queue.Close();
+
+    ASSERT_TRUE(queue.Open(path, header)) << queue.OpenRefusal();
+    auto blank = std::make_shared<replay::CheckpointRecord>(checkpoint);
+    blank->water.clear();
+    EXPECT_FALSE(
+        queue.RecordTick(1, std::make_shared<const std::vector<std::uint8_t>>(bytes), blank, 0))
+        << "blank checkpoint queued";
+    queue.Close();
+
+    // Exercise actual pruning and the separate suffix stamp, including a
+    // partial first checkpoint interval and an off-cadence terminal tick.
+    replay::BoundedReplayRecorder recorder;
+    ASSERT_TRUE(recorder.Configure(512, 60));
+    ASSERT_TRUE(recorder.Open(path, header)) << recorder.OpenRefusal();
+    const std::array<std::string_view, 4> hashes{"world", "terrain", "water", "entities"};
+    constexpr auto last = 2 * replay::BoundedReplayRecorder::kSegmentTicks + 1;
+    for (std::uint64_t tick = 1; tick <= last; ++tick) {
+        record.tick = tick;
+        record.sources.front().gap_run =
+            static_cast<std::uint8_t>(std::min<std::uint64_t>(tick, body::kMaxGapRun));
+        ASSERT_TRUE(recorder.RecordTick(tick,
+                                        replay::EncodeBodyTick(record),
+                                        tick % 30 == 0 || tick == last ? &hashes : nullptr,
+                                        tick - 1))
+            << tick;
+    }
+    ASSERT_TRUE(recorder.Finalize(path, last, last));
+    const auto diagnostic = replay::ReadReplay(path);
+    if (!diagnostic.has_value())
+        FAIL() << "suffix should remain readable for diagnostics";
+    EXPECT_EQ(diagnostic->header.version, 10);
+    EXPECT_EQ(diagnostic->elided_through_tick, replay::BoundedReplayRecorder::kSegmentTicks);
+    EXPECT_FALSE(replay::ConfigurationMatches(diagnostic->header, "body", "preset"));
+    std::ifstream suffix_stream(path, std::ios::binary);
+    std::string relabelled{std::istreambuf_iterator<char>(suffix_stream), {}};
+    relabelled[6] = replay::kLrec1BodyVersion;
+    refused(relabelled, "malformed or truncated");
 }

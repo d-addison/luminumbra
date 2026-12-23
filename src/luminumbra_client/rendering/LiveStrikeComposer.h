@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,6 +19,7 @@ struct ProjectedLiveStrike {
     std::vector<std::vector<ProjectedBoltPoint>> branches;
     glm::vec2 strike_ndc = kLiveBoltPenUp;
     float pulse = 0.0f;
+    std::optional<GroundedStrike> source = std::nullopt;
 };
 
 struct ComposedLiveStrikes {
@@ -262,7 +264,7 @@ inline ComposedLiveStrikes ComposeLiveStrikes(std::span<const ProjectedLiveStrik
         const bool onscreen = !IsLiveBoltPenUp(strike.strike_ndc) &&
                               std::abs(strike.strike_ndc.x) <= 1.0f &&
                               std::abs(strike.strike_ndc.y) <= 1.0f;
-        out.flashes.entries[i] = {strike.strike_ndc, strike.pulse, onscreen};
+        out.flashes.entries[i] = {strike.strike_ndc, strike.pulse, onscreen, strike.source};
     }
     if (out.flashes.count > 0) {
         out.pulse = out.flashes.entries[0].pulse;

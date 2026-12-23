@@ -7,6 +7,7 @@
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
+#include "core/scenarios/StormCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" //  species base_color -> creature tint
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -25,6 +26,7 @@
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "rendering/Camera.h"
 #include "rendering/LightningBolt.h"
+#include "rendering/ModelDetailJson.h"
 #include "rendering/SkyBandMetrics.h"
 #include "rendering/SkyDeckMetrics.h"
 #include "rendering/TemporalSweep.h"
@@ -86,6 +88,7 @@ struct SweepCell {
     std::uint64_t water_indices_drawn = 0;
     bool lightning_active = false;
     double cloud_coverage = 0.0;
+    Luminumbra::Rendering::ModelDetailFrame model_detail;
     Luminumbra::Rendering::SkyDeckMetrics deck;
     Luminumbra::Rendering::HorizonRowStepMetrics horizon_step;
     Luminumbra::Rendering::AuroraColumnMetrics aurora_step;
@@ -170,27 +173,10 @@ BuildSweepFoliageScatter(Luminumbra::Systems::SHIELD_WorldSystem* world_system) 
         if (chunk == nullptr) {
             continue;
         }
-        const Luminumbra::IVec3 c = chunk->get_coords();
-        const float origin_x = static_cast<float>(c.x * Luminumbra::CHUNK_SIZE_X);
-        const float origin_z = static_cast<float>(c.z * Luminumbra::CHUNK_SIZE_Z);
-        const float center_x = origin_x + Luminumbra::CHUNK_SIZE_X * 0.5f;
-        const float center_z = origin_z + Luminumbra::CHUNK_SIZE_Z * 0.5f;
-        const float surf_h = world_system->GetTerrainHeightAt(center_x, center_z);
-        const float chunk_y0 = static_cast<float>(c.y * Luminumbra::CHUNK_SIZE_Y);
-        if (surf_h < chunk_y0 || surf_h >= chunk_y0 + Luminumbra::CHUNK_SIZE_Y) {
-            continue;
+        if (const auto column =
+                Luminumbra::Rendering::FoliageScatterColumn(*world_system, chunk->get_coords())) {
+            chunk_scatter.push_back(*column);
         }
-        const Luminumbra::u8 biome_id = world_system->BiomeIdAt(center_x, center_z);
-        const float density = world_system->biomes_enabled()
-                                  ? world_system->biome_table().vegetation_for(biome_id).density
-                                  : 0.3f;
-        Luminumbra::Rendering::FoliagePass::ChunkScatter cs;
-        cs.chunk_xz = glm::ivec2(c.x, c.z);
-        cs.origin = glm::vec3(origin_x, 0.0f, origin_z);
-        cs.extent_m = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
-        cs.biome_id = biome_id;
-        cs.density = density;
-        chunk_scatter.push_back(cs);
     }
     return chunk_scatter;
 }
@@ -263,8 +249,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     FoliagePass* foliage = pipeline->foliage();
     if (foliage != nullptr) {
         foliage->set_enabled(true);
-        foliage_ready =
-            foliage->load_scatter_set(deps.root_dir / "data/common/foliage/scatter_set.json");
+        foliage_ready = Luminumbra::Rendering::LoadWorldFoliage(
+            *foliage,
+            deps.root_dir / "data",
+            *world_system,
+            glm::vec2(game_session->GetMetadata().spawnPoint.x,
+                      game_session->GetMetadata().spawnPoint.z));
         //  (defect 1): tighten the fade so foliage is a
         // NEAR-FIELD ground cover only. The old (60,120) ring let distant cards sit
         // out near the horizon, where a card's tip can poke ABOVE the terrain
@@ -480,15 +470,16 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             lstate.bolt_glow_ndc = 0.034f;
             const glm::vec3 strike_xz = glm::vec3(anchor) + glm::vec3(150.0f, 0.0f, 0.0f);
             const float ground_y = world_system->GetTerrainHeightAt(strike_xz.x, strike_xz.z);
-            const auto bolt =
-                BuildLightningBolt(strike_xz.x, ground_y, strike_xz.z, 0.9f, 0x5A5A1357ull);
+            const auto bolt = BuildCaptureBolt(strike_xz, ground_y);
             const int proj_w = std::max(1, fb_w);
             const int proj_h = std::max(1, fb_h);
             const glm::mat4 viewproj =
                 camera->GetProjectionMatrix(proj_w, proj_h) * camera->GetViewMatrix();
             const auto projected = ProjectLightningBolt(bolt, viewproj, lstate.pulse_intensity);
-            const auto margin = LiveBoltViewMargin(
-                lstate.bolt_width_ndc, lstate.bolt_glow_ndc, static_cast<float>(proj_w) / proj_h);
+            const auto margin =
+                LiveBoltViewMargin(lstate.bolt_width_ndc,
+                                   lstate.bolt_glow_ndc,
+                                   static_cast<float>(proj_w) / static_cast<float>(proj_h));
             auto composed =
                 ComposeLiveStrikes(std::span(&projected, 1), kMaxBoltSegmentPoints, margin);
             lstate.bolt_points_ndc = std::move(composed.points);
@@ -581,6 +572,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
                     if (ok && fb_w > 0 && fb_h > 0) {
                         const RenderPipeline::RenderPassFrameStats& stats =
                             pipeline->get_last_render_pass_stats();
+                        cell.model_detail = stats.model_detail;
                         cell.foliage_draws = stats.foliage_draws;
                         cell.foliage_instances = stats.foliage_instances_drawn;
                         cell.particle_draws = stats.particle_draws;
@@ -646,6 +638,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     // The gate guards PRODUCTION + PRESENCE; real visual quality is judged by the
     // orchestrator from the montages. Required, per the matrix design:
     //   * every expected cell PPM produced + non-black,
+    //   * camera model submissions within budget independently for opaque and glass,
     //   * foliage_draws > 0 in the down-pitched DAYTIME cells,
     //   * particle_draws > 0 AND lightning active in the STORM cells,
     //   * cloud coverage > 0 in the up-pitched STORM cells,
@@ -687,6 +680,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
         }
         if (c.water_aimed && (c.water_draws == 0 || c.water_indices_drawn == 0)) {
             failures.push_back("no_water_geometry:" + c.file);
+        }
+        if (c.produced && c.model_detail.gbuffer.over_budget()) {
+            failures.push_back("triangles_per_visible_instance:gbuffer:" + c.file);
+        }
+        if (c.produced && c.model_detail.glass.over_budget()) {
+            failures.push_back("triangles_per_visible_instance:glass:" + c.file);
         }
         if (c.deck.streaks()) {
             failures.push_back("sky_deck_streaks:" + c.file);
@@ -745,6 +744,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             {"produced", c.produced},
             {"non_black", c.non_black},
             {"mean_luminance", c.mean_luminance},
+            {"model_detail", c.model_detail},
             {"foliage_draws", c.foliage_draws},
             {"foliage_instances", c.foliage_instances},
             {"particle_draws", c.particle_draws},

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -171,6 +172,8 @@ struct HostFaultObservation {
     bool complete_fault_report = false;
     bool partial_report = false;
     std::shared_ptr<PreparationReads> preparation;
+    // Runs after the last tick and before the shutdown save.
+    std::function<void(GameSession&)> before_shutdown;
 };
 
 // GTest runs these cases sequentially within this executable. Each fixture
@@ -246,9 +249,10 @@ public:
     }
 
     void ComputeWorldHashAndSubHashes(std::string& hash,
-                                      Persistence::WorldStreamingStateSubHashes& sub) {
+                                      Persistence::WorldStreamingStateSubHashes& sub,
+                                      ServerTickTiming* timing = nullptr) {
         ++HostObservation()->hash_captures;
-        ServerWorldRunner::ComputeWorldHashAndSubHashes(hash, sub);
+        ServerWorldRunner::ComputeWorldHashAndSubHashes(hash, sub, timing);
     }
 
     std::size_t SaveFullSnapshot() {
@@ -256,18 +260,22 @@ public:
         return ServerWorldRunner::SaveFullSnapshot();
     }
 
-    void Shutdown(world::WorldStateSaveReport* requested_report = nullptr) {
+    ServerShutdownResult Shutdown(world::WorldStateSaveReport* requested_report = nullptr) {
         // Capture before the destructor can save: removing RunServer's explicit
         // Shutdown must fail even though the real runner also saves on destruction.
         HostObservation()->explicit_shutdown = true;
+        if (HostObservation()->before_shutdown) {
+            HostObservation()->before_shutdown(*Session());
+        }
         world::WorldStateSaveReport report;
-        ServerWorldRunner::Shutdown(&report);
+        const ServerShutdownResult result = ServerWorldRunner::Shutdown(&report);
         if (requested_report) {
             *requested_report = report;
         }
         HostObservation()->recovery_saved = report.saved;
         HostObservation()->metadata_at_shutdown =
             ReadHostFile(HostObservation()->save_dir / "world_info.json");
+        return result;
     }
 };
 } // namespace Luminumbra::Server
@@ -683,6 +691,39 @@ TEST_F(HostSchedulerFault, ServerSavesTheFaultedWorldBeforeReturningExitThree) {
     EXPECT_EQ(metadata.at("name"), "Headless Server World");
     ASSERT_NO_FATAL_FAILURE(ExpectRecoveryWorld(
         observation.save_dir, observation.expected_contents, observation.expected_fields));
+}
+
+TEST_F(HostSchedulerFault, ServerReportsAFailedShutdownSave) {
+    observation.inject_fault = false;
+    observation.before_shutdown = [](GameSession& session) {
+        DirtyHostChunk(session);
+        WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+    };
+    auto server_options = Options();
+    server_options.ticks = 2;
+    EXPECT_EQ(RunSchedulerFaultServer(server_options), 1);
+    EXPECT_EQ(observation.ticks, server_options.ticks);
+    EXPECT_TRUE(observation.explicit_shutdown);
+    EXPECT_FALSE(observation.recovery_saved);
+    EXPECT_NE(log_output.str().find("could not save the world at shutdown"), std::string::npos);
+}
+
+TEST_F(HostSchedulerFault, ServerExitsThreeWhenTheFirstFaultComesAfterTheLastTick) {
+    observation.inject_fault = false;
+    observation.before_shutdown = [](GameSession& session) {
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        // A remembered durable chunk without a region file refuses the hash capture.
+        auto* world = session.GetWorldSystem();
+        world->set_durable_residency(true);
+        world->remember_durable_chunks({{4096, 0, 4096}});
+        (void)session.ComputeChunkStateHash();
+        ASSERT_TRUE(session.GetRegionSchedulerFault());
+    };
+    auto server_options = Options();
+    server_options.ticks = 2;
+    EXPECT_EQ(RunSchedulerFaultServer(server_options), 3);
+    EXPECT_EQ(observation.ticks, server_options.ticks);
+    EXPECT_TRUE(observation.explicit_shutdown);
 }
 
 TEST_F(HostSchedulerFault, RecordFaultAbortsWithoutPublishingReplayOrRegionTrace) {

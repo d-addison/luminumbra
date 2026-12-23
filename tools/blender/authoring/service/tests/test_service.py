@@ -28,6 +28,9 @@ from luminumbra_author.formats import mesh_info, clip_info, validate_glb
 from luminumbra_author.locking import ProjectLock, WindowsFileLock
 from luminumbra_author.service import BuildService, TERMINAL
 from package import build as package_build
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from fault_paths import same_path
+from hang_guard import HANG_GUARD_SECONDS
 
 
 def glb(document=None):
@@ -107,9 +110,9 @@ class Locking(unittest.TestCase):
             except Exception as error:
                 errors.append(error)
         thread = threading.Thread(target=close, daemon=True)
-        self.addCleanup(thread.join, 5)
+        self.addCleanup(thread.join, HANG_GUARD_SECONDS)
         thread.start()
-        thread.join(timeout=5)
+        thread.join(timeout=HANG_GUARD_SECONDS)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         marker.close()
@@ -171,7 +174,7 @@ class Locking(unittest.TestCase):
         ready = threading.Barrier(count + 1)
         def close():
             try:
-                ready.wait(timeout=5)
+                ready.wait(timeout=HANG_GUARD_SECONDS)
                 lock.close()
             except Exception as error:
                 errors.append(error)
@@ -181,14 +184,14 @@ class Locking(unittest.TestCase):
             for thread in threads:
                 thread.start()
                 started.append(thread)
-            ready.wait(timeout=5)
+            ready.wait(timeout=HANG_GUARD_SECONDS)
             released = True
         finally:
             if not released:
                 ready.abort()
             with ExitStack() as cleanup:
                 def join(thread):
-                    thread.join(timeout=5)
+                    thread.join(timeout=HANG_GUARD_SECONDS)
                     self.assertFalse(thread.is_alive())
                 for thread in started:
                     cleanup.callback(join, thread)
@@ -303,7 +306,7 @@ lock.close()
 """
         command = [sys.executable, "-I", "-B", "-c", script,
                    str(Path(__file__).resolve().parents[1]), str(self.project)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 2, result.stderr)
         legacy_script = """
 import ctypes
@@ -331,19 +334,19 @@ kernel.CloseHandle(handle)
 sys.exit(2 if error == 183 else 0)
 """
         legacy_command = [sys.executable, "-I", "-B", "-c", legacy_script, command[-2], command[-1]]
-        result = subprocess.run(legacy_command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(legacy_command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 2, result.stderr)
         lock.close()
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = subprocess.run(legacy_command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(legacy_command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         # Hold the exact older service mutex and probe from a new process.
         marker = locking_module.WindowsMigrationLock(self.project)
         handle = marker.kernel.CreateMutexW(None, True, marker.name)
         self.assertTrue(handle)
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 2, result.stderr)
         finally:
             marker.kernel.ReleaseMutex.argtypes = [locking_module.wintypes.HANDLE]
@@ -366,7 +369,7 @@ os._exit(7)
 """
         result = subprocess.run([sys.executable, "-I", "-B", "-c", script,
                                  str(Path(__file__).resolve().parents[1]), str(self.project)],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.open(WindowsFileLock(self.project))
 
@@ -375,7 +378,7 @@ class Project(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.project = self.root / "project"
         self.project.mkdir()
         self.tools = self.root / "installed"
@@ -400,7 +403,7 @@ class Project(unittest.TestCase):
         (outputs / "asset.lmesh").write_bytes(triangle())
 
     def wait(self, service, job):
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while time.monotonic() < deadline:
             result = service.status(job["job_id"])
             if result["status"] in TERMINAL:
@@ -504,7 +507,7 @@ class Project(unittest.TestCase):
                 with ExitStack() as cleanup:
                     if os.name == 'nt': cleanup.callback(worker._handle.Close)
                     cleanup.callback(worker.stdin.close)
-                    cleanup.callback(worker.wait, timeout=5)
+                    cleanup.callback(worker.wait, timeout=HANG_GUARD_SECONDS)
                     if worker.poll() is None:
                         worker.kill()
 
@@ -582,7 +585,7 @@ class Project(unittest.TestCase):
         def reap(*, timeout):
             self.assertTrue(worker.stdin.closed)
             waiting.set()
-            self.assertTrue(release.wait(5))
+            self.assertTrue(release.wait(HANG_GUARD_SECONDS))
             worker.returncode = 0
             return 0
 
@@ -609,9 +612,9 @@ class Project(unittest.TestCase):
              patch.object(service.executor, "shutdown", side_effect=stop_executor):
             try:
                 job = service.submit("asset.json", 1)
-                self.assertTrue(waiting.wait(5), "Supervisor cleanup never acquired ownership")
+                self.assertTrue(waiting.wait(HANG_GUARD_SECONDS), "Supervisor cleanup never acquired ownership")
                 closer.start()
-                self.assertTrue(shutdown.wait(5))
+                self.assertTrue(shutdown.wait(HANG_GUARD_SECONDS))
                 self.assertTrue(closer.is_alive())
                 self.assertFalse(service.project_lock.closed)
                 self.assertIsNone(worker.returncode)
@@ -621,7 +624,7 @@ class Project(unittest.TestCase):
             finally:
                 release.set()
                 if closer.ident is not None:
-                    closer.join(timeout=5)
+                    closer.join(timeout=HANG_GUARD_SECONDS)
                 service.close()
         self.assertFalse(closer.is_alive())
         self.assertEqual(errors, [])
@@ -737,6 +740,7 @@ class Project(unittest.TestCase):
         self.assertEqual((external_outputs / "asset.lmesh").read_bytes(), triangle(65))
         self.assertEqual((service.root / "current.json").read_bytes(), pointer)
         self.assertEqual({path.name: path.read_bytes() for path in generation.iterdir()}, retained)
+        return service
 
     def directory_symlink(self, link, target):
         try:
@@ -815,28 +819,29 @@ class Project(unittest.TestCase):
                 self.assertEqual({path.name: path.read_bytes() for path in generation.iterdir()}, retained)
 
     def test_budget_cleanup_junction_or_reparse_attribute_preserves_outside_canary(self):
-        # Exercise a real junction whenever this host can create one. All other
-        # hosts still exercise the Windows reparse-attribute refusal, never skip.
+        # Exercise a real junction whenever this host can create one, and always
+        # exercise the mocked Windows reparse-attribute refusal seam as well.
         target = self.root / "junction-target"
         target.mkdir()
         probe = self.root / "junction-probe"
+        service = None
         if os.name == "nt":
             result = subprocess.run(["cmd", "/c", "mklink", "/J", str(probe), str(target)],
-                                    capture_output=True, timeout=10)
+                                    capture_output=True, timeout=HANG_GUARD_SECONDS)
             if result.returncode == 0:
                 probe.rmdir()
 
                 def junction(link, destination):
                     result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(destination)],
-                                            capture_output=True, timeout=10)
+                                            capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
 
-                self.assert_cleanup_link_refusal("job", junction)
-                return
+                service = self.assert_cleanup_link_refusal("job", junction)
 
-        service = self.open()
-        external = target / "outputs"
-        external.mkdir()
+        if service is None:
+            service = self.open()
+        external = self.root / "reparse-target" / "outputs"
+        external.mkdir(parents=True)
         canary = external / "canary"
         canary.write_bytes(b"outside must survive")
         self.asset["settings"] = {"max_tris": 64}
@@ -850,7 +855,7 @@ class Project(unittest.TestCase):
 
             def reparse(path, *args, **kwargs):
                 info = lstat(path, *args, **kwargs)
-                if path == job_path:
+                if same_path(path, job_path):
                     observed.append(path)
                     return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
                                            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -1175,13 +1180,13 @@ class Project(unittest.TestCase):
             original = getattr(service, phase)
             def blocked(*args, **kwargs):
                 entered.set()
-                self.assertTrue(release.wait(5))
+                self.assertTrue(release.wait(HANG_GUARD_SECONDS))
                 if phase == "_compile":
                     return self.compile_valid(*args, **kwargs)
                 return original(*args, **kwargs)
             with patch.object(service, phase, side_effect=blocked):
                 job = service.submit("asset.json", 1)
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
                 service.cancel(job["job_id"])
                 release.set()
                 result = self.wait(service, job)
@@ -1249,11 +1254,11 @@ class Project(unittest.TestCase):
             change(job_id, **values)
             if values.get("status") == "publishing":
                 ready.set()
-                self.assertTrue(release.wait(5))
+                self.assertTrue(release.wait(HANG_GUARD_SECONDS))
         with patch.object(service, "_change", side_effect=pause), \
              patch.object(service, "_compile", side_effect=self.compile_valid):
             job = service.submit("asset.json", 1)
-            self.assertTrue(ready.wait(5))
+            self.assertTrue(ready.wait(HANG_GUARD_SECONDS))
             service.cancel(job["job_id"])
             release.set()
             result = self.wait(service, job)
@@ -1304,7 +1309,7 @@ class Project(unittest.TestCase):
                 error.winerror = code
                 attempts, sleeps = [], []
                 def move(path, target):
-                    if path == directory:
+                    if same_path(path, directory):
                         attempts.append(target)
                         if len(attempts) <= 2:
                             if receipt:
@@ -1343,7 +1348,7 @@ class Project(unittest.TestCase):
         error = PermissionError(errno.EACCES, "Supervisor directory remains pinned")
         error.winerror = 32
         def move(path, target):
-            if path == directory:
+            if same_path(path, directory):
                 raise error
             return rename(path, target)
         def sleep(delay):
@@ -1380,7 +1385,7 @@ class Project(unittest.TestCase):
                 if code is not None:
                     error.winerror = code
                 def move(path, target):
-                    if path == directory:
+                    if same_path(path, directory):
                         raise error
                     return rename(path, target)
                 with patch.object(Path, "rename", move), \
@@ -1401,7 +1406,7 @@ class Project(unittest.TestCase):
         error = PermissionError(errno.EACCES, "Supervisor directory remains pinned")
         error.winerror = 32
         def move(path, target):
-            if path in directories:
+            if any(same_path(path, directory) for directory in directories):
                 if not moved and clock[0] >= 6:
                     moved.append((path, target))
                 else:
@@ -1553,27 +1558,27 @@ class Project(unittest.TestCase):
                 error = OSError("Injected quarantine failure")
 
                 def save(path, value):
-                    if path == intent and phase == "intent_before":
+                    if same_path(path, intent) and phase == "intent_before":
                         raise error
-                    if path == directory / "receipt.json" and phase == "save_during":
+                    if same_path(path, directory / "receipt.json") and phase == "save_during":
                         # Fail after writing and flushing the complete temporary receipt.
                         with patch("os.fsync", side_effect=error):
                             write(path, value)
                     write(path, value)
-                    if ((path == intent and phase == "intent_after")
-                            or (path == directory / "receipt.json" and phase == "save_after")):
+                    if ((same_path(path, intent) and phase == "intent_after")
+                            or (same_path(path, directory / "receipt.json") and phase == "save_after")):
                         raise error
 
                 def move(path, target):
-                    if path == directory and phase == "move_before":
+                    if same_path(path, directory) and phase == "move_before":
                         raise error
                     result = rename(path, target)
-                    if path == directory and phase == "move_after":
+                    if same_path(path, directory) and phase == "move_after":
                         raise error
                     return result
 
                 def create(path, *args, **kwargs):
-                    recreating = path == directory and kwargs.get("exist_ok") is True
+                    recreating = same_path(path, directory) and kwargs.get("exist_ok") is True
                     if recreating and phase == "mkdir_before":
                         raise error
                     result = mkdir(path, *args, **kwargs)
@@ -1582,10 +1587,10 @@ class Project(unittest.TestCase):
                     return result
 
                 def remove(path, *args, **kwargs):
-                    if path == intent and phase == "intent_remove_before":
+                    if same_path(path, intent) and phase == "intent_remove_before":
                         raise error
                     result = unlink(path, *args, **kwargs)
-                    if path == intent and phase == "intent_remove_after":
+                    if same_path(path, intent) and phase == "intent_remove_after":
                         raise error
                     return result
 
@@ -1626,7 +1631,7 @@ class Project(unittest.TestCase):
         write = service_module.atomic_json
 
         def fail_save(path, value):
-            if path == directory / "receipt.json":
+            if same_path(path, directory / "receipt.json"):
                 raise OSError("Injected receipt failure")
             write(path, value)
 
@@ -1775,7 +1780,7 @@ class Project(unittest.TestCase):
         env.pop("PYTHONPATH", None)
         command = [sys.executable, str(archive), "--project", str(self.project), "--toolchain", str(self.toolchain)]
         result = subprocess.run(command + ["capabilities"], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         capabilities = json.loads(result.stdout)["result"]
         self.assertTrue(capabilities["engine_compilation"])
@@ -1786,13 +1791,13 @@ class Project(unittest.TestCase):
                 document["settings"] = settings
             atomic_json(self.project / "asset.json", document)
             result = subprocess.run(command + ["validate", "asset.json"], cwd=self.root, env=env,
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
             with self.subTest(settings=settings):
                 self.assertEqual(result.returncode, 1 if settings == {"max_tris": True} else 0, result.stderr)
                 if result.returncode:
                     self.assertEqual(json.loads(result.stdout)["findings"][0]["rule_id"], "settings.invalid")
         result = subprocess.run(command + ["validate", "missing.json"], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(json.loads(result.stdout)["ok"])
 
@@ -1808,7 +1813,7 @@ class Project(unittest.TestCase):
                    "--toolchain", str(self.toolchain), "serve"]
         result = subprocess.run(command, input="\n".join(json.dumps(r) for r in requests) + "\n",
                                 env={**os.environ, "LUMINUMBRA_AUTHOR_TOKEN": token},
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([r["ok"] for r in rows], [False, True, False])
@@ -1818,6 +1823,35 @@ class Project(unittest.TestCase):
 
 
 class Formats(unittest.TestCase):
+    def test_static_kit_material_extent_and_bounds(self):
+        geometry = b"LMS4" + triangle()[4:]
+        def material(mode=2, intensity=3):
+            return struct.pack("<I9f", mode, 1, 0, 1, .5, .5, 1, .25, 0, intensity)
+
+        self.assertEqual(mesh_info(geometry + material())["format"], "LMS4")
+        for tail in (b"", material() + b"x", material(3), material(1, 9), material(0, float("nan"))):
+            with self.assertRaises(Refusal):
+                mesh_info(geometry + tail)
+
+    def test_lms4_glass_trailer_is_bounded_and_exact(self):
+        mesh = b"LMS4" + triangle()[4:] + struct.pack("<I9f", 2, 1, 1, 1, 1, .5, 0, 0, 0, 0)
+        def glass(ior=1.5, distance=1, width=.25):
+            return struct.pack("<4s8f5I", b"GLS1", .8, ior, width, distance, .1, 1, 1, .4, 0, 0, 0, 1, 0)
+
+        self.assertEqual(mesh_info(mesh + glass())["format"], "LMS4")
+        bindings = struct.pack("<4s3I", b"KTX1", 5, 3, 4)
+        for optics in (b"", glass()):
+            self.assertEqual(mesh_info(mesh + bindings + optics)["format"], "LMS4")
+            for bad in (bindings[:-1], b"BAD!" + bindings[4:], bindings[:8] + bytes(8),
+                        struct.pack("<4s3I", b"KTX1", 5, 4, 0),
+                        struct.pack("<4s3I", b"KTX1", 5, 1, 5)):
+                with self.assertRaises(Refusal):
+                    mesh_info(mesh + bad + optics)
+        for tail in (glass()[:-1], glass() + b"x", glass(ior=.5), glass(distance=-1),
+                     glass(width=3), glass(width=float("nan")), b"GLS2" + glass()[4:]):
+            with self.assertRaises(Refusal):
+                mesh_info(mesh + tail)
+
     def test_known_mesh_and_invalid_extents_indices_attributes(self):
         expected = triangle()
         self.assertEqual(mesh_info(expected)["vertices"], 3)
@@ -1827,6 +1861,16 @@ class Formats(unittest.TestCase):
         for offset, value in ((4, 0xffffffff), (124, 3), (28, 0x7fc00000)):
             data = bytearray(expected)
             struct.pack_into("<I", data, offset, value)
+            with self.assertRaises(Refusal):
+                mesh_info(data)
+
+    def test_baked_wear_mesh_adds_four_bytes_per_vertex_and_nothing_else(self):
+        plain = triangle()
+        baked = b"LMS3" + plain[4:] + bytes((255, 0, 255, 128)) * 3
+        self.assertEqual(mesh_info(baked)["format"], "LMS3")
+        self.assertEqual(mesh_info(baked)["vertices"], 3)
+        self.assertEqual(mesh_info(baked)["triangles"], 1)
+        for data in (baked[:-1], baked + b"x", plain.replace(b"LMSH", b"LMS3", 1)):
             with self.assertRaises(Refusal):
                 mesh_info(data)
 
@@ -1956,7 +2000,7 @@ class Supervisor(unittest.TestCase):
                      patch.object(process_module.subprocess, "Popen") as spawn, \
                      patch.object(process_module.threading, "Event", side_effect=failure):
                     with self.assertRaises(RuntimeError) as caught:
-                        process_module.run_owned(["unused"], b"", timeout=1, cancel=Mock())
+                        process_module.run_owned(["unused"], b"", timeout=HANG_GUARD_SECONDS, cancel=Mock())
                 self.assertIs(caught.exception, failure)
                 spawn.assert_not_called()
                 command.assert_not_called()
@@ -1979,7 +2023,7 @@ class Supervisor(unittest.TestCase):
              patch.object(process_module.subprocess, "Popen", return_value=worker), \
              patch.object(process_module, "ProcessTree") as tree:
             with self.assertRaises(OSError) as caught:
-                process_module.run_owned(["unused"], b"", timeout=1)
+                process_module.run_owned(["unused"], b"", timeout=HANG_GUARD_SECONDS)
         self.assertIs(caught.exception, failure)
         self.assertEqual(closed, [11, 12])
         tree.assert_not_called()
@@ -2008,7 +2052,7 @@ class Supervisor(unittest.TestCase):
             self.test_thread_start_error_survives_all_compiler_cleanup_failures()
             self.test_supervisor_cleanup_failure_still_reaps_joins_and_closes()
 
-    def run_child(self, script, timeout=5, cancel=False):
+    def run_child(self, script, timeout=HANG_GUARD_SECONDS, cancel=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / "result.json"
@@ -2016,7 +2060,7 @@ class Supervisor(unittest.TestCase):
             fixture = ("from pathlib import Path; Path(" + repr(str(ready)) + ").touch(); " + script)
             # Trigger TimeoutExpired only after the real compiler has entered
             # the fixture. Startup throughput cannot consume a 100 ms budget.
-            bootstrap = """import subprocess,sys,time
+            bootstrap = f"""import subprocess,sys,time
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from luminumbra_author import process
@@ -2024,7 +2068,7 @@ original = subprocess.Popen
 class Child(original):
     def wait(self, timeout=None):
         if sys.argv[4] == 'expire' and timeout == .1:
-            until = time.monotonic()+5
+            until = time.monotonic()+{HANG_GUARD_SECONDS}
             while not Path(sys.argv[3]).exists():
                 if time.monotonic() >= until:
                     raise AssertionError('Compiler readiness was not observed')
@@ -2041,12 +2085,12 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
                                      stderr=subprocess.PIPE, close_fds=True)
             try:
                 if cancel:
-                    until = time.monotonic() + 5
+                    until = time.monotonic() + HANG_GUARD_SECONDS
                     while not ready.exists():
                         self.assertLess(time.monotonic(), until, "Compiler did not enter fixture")
                         time.sleep(.005)
                     child.stdin.close()
-                child.wait(timeout=10)
+                child.wait(timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(child.returncode, 0, child.stderr.read().decode())
                 return read_json(output)
             finally:
@@ -2061,10 +2105,10 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
                     finally:
                         if child.poll() is None:
                             try:
-                                child.wait(timeout=10)
+                                child.wait(timeout=HANG_GUARD_SECONDS)
                             except subprocess.TimeoutExpired:
                                 child.kill()
-                                child.wait(timeout=10)
+                                child.wait(timeout=HANG_GUARD_SECONDS)
 
     def test_logs_are_drained_and_bounded(self):
         result = self.run_child("print('x' * 200000)")
@@ -2074,7 +2118,7 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
         self.assertGreater(result["log_bytes"], 200000)
 
     def test_timeout_kills_compiler(self):
-        result = self.run_child("import time; time.sleep(60)", timeout=0.1)
+        result = self.run_child("import time; time.sleep(60)", timeout=0.1)  # short-wait: the child sleeps 60 s and must be killed at the 0.1 s timeout under test
         self.assertTrue(result["timed_out"])
         self.assertNotEqual(result["returncode"], 0)
 

@@ -1,0 +1,25 @@
+{
+  "schema": "luminumbra.thunder_profile.v1",
+  "id": "distant_storm",
+  "tier": "client_cosmetic",
+  "description": "Synthetic thunder propagation and ducking profile fixture.",
+  "bus": "events",
+  "speed_of_sound_mps": 343.0,
+  "attenuation_distance_m": 600.0,
+  "duck_ambient_floor": 0.5,
+  "max_delay_seconds": 30.0,
+  "distance_lowpass_min_hz": 300.0,
+  "distance_lowpass_max_hz": 12000.0,
+  "variants": [
+    {
+      "id": "thunder_far",
+      "asset": "samples/tone_thunder.wav",
+      "gain": 0.7,
+      "min_distance_m": 200.0,
+      "max_distance_m": 6000.0,
+      "weight": 1.0,
+      "pitch_variation": 0.08,
+      "acoustic_profile_id": "clearing"
+    }
+  ]
+}

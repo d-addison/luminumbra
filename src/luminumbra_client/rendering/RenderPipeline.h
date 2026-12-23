@@ -8,10 +8,10 @@
 #include "DiagnosticCapture.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
+#include "luminumbra_common/world/BiomeAtmosphere.h"
 #include "luminumbra_common/world/WorldClock.h"
 #include <optional>
 
-#include "../../include/luminumbra/core/Types.h"
 #include "FarWorldRenderer.h"
 #include "FarWorldReplay.h"
 #include "FarWorldSessionLimits.h"
@@ -19,6 +19,7 @@
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorCoverage.h"
+#include "Landmarks.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -31,21 +32,28 @@
 #include "ShadowMap.h"              // ShadowMap (extracted)
 #include "SkyAtmosphereLut.h"       //  Hillaire 2020 scattering LUTs
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
+#include "StormLighting.h"
+#include "SurfaceWeatherFrame.h"
 #include "TerrainStreamRing.h"
-#include "TerrainSubmit.h"       // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TerrainSubmit.h" // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TexturePool.h"
 #include "TransientTargetPool.h" // transient render-target plan + diagnostic
+#include "TreeAtlas.h"
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
 #include "core/IsolationConfig.h" // isolation/layer render mode (backdrop + spawn-suppression)
+#include "luminumbra/core/Types.h"
 #include "luminumbra_common/components/LightingComponents.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "passes/ChunkGeometryPool.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
+#include "rhi/ReadPixels.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <map>
@@ -64,11 +72,24 @@ namespace Luminumbra {
 class Chunk;
 class JobSystem;
 } // namespace Luminumbra
+namespace Luminumbra::Client::App {
+struct WorldContentKit;
+}
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 struct TerrainGenParams;
 } // namespace Luminumbra::Systems
+namespace Luminumbra::Materials {
+class DecalManifest;
+enum class DecalQuality : std::uint8_t;
+} // namespace Luminumbra::Materials
+
 namespace Luminumbra::Rendering {
+enum class BodyPass;
+struct BodyViewFrame;
+struct Canopy;
+struct CanopySource;
+struct TreeAtlasBake;
 struct StaticDrawSnapshot;
 class DiagnosticFrameCapture;
 
@@ -87,6 +108,8 @@ struct GpuPassTimer;
 class PlantProcgenPass;
 class FarLodSystem;
 class GroundDecalPass;
+class DecalBoxPass;
+struct DecalWorldInstance;
 class DebugViewPass;
 class PostPass;
 class AerialPass;
@@ -96,6 +119,7 @@ class GlassOitPass;
 class FroxelPass;
 class LuminanceMeterPass;
 struct ScentFieldRenderMirror;
+class TraceFieldRenderMirror;
 } // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering {
@@ -141,27 +165,6 @@ struct ChunkRenderData {
         upload.valid_allocation = pool.valid_allocation(pool_handle, element_count);
     }
 };
-
-class GBufferDiagnosticCapture;
-
-struct DiagnosticTerrainDraw {
-    std::array<std::int32_t, 3> chunk{};
-    int lod = -1;
-    std::uint32_t mesh_version = 0;
-    std::uint64_t geometry_generation = 0;
-};
-
-// Capture-only submission of one pool bucket, including its unattributed tail.
-// The caller binds the bucket VAO, origin buffer and original indirect buffer.
-// draws is in command order, bounded by 65,536 records; first is its buffer index.
-// A refusal clears the current identity and disables attribution in later buckets.
-void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
-                                   std::span<const DiagnosticTerrainDraw> draws,
-                                   std::size_t first,
-                                   std::size_t command_stride,
-                                   bool ladder,
-                                   ChunkGeometryPool& pool,
-                                   u32 bucket);
 
 struct WaterRenderData {
     u32 vao_id = 0;
@@ -279,6 +282,8 @@ public:
     };
 
     struct RenderPassFrameStats {
+        HeldItemStats held_items{};
+        ModelDetailFrame model_detail;
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;
@@ -292,6 +297,10 @@ public:
         // Skinned (animated) meshes drawn in the G-buffer pass.
         size_t skinned_draws = 0;
         size_t skinned_indices_drawn = 0;
+        // Camera submissions, including atlas quads and runtime glass.
+        size_t static_prop_draws = 0;
+        size_t static_prop_glass_draws = 0; // Forward subset of static_prop_draws.
+        std::uint64_t static_prop_triangles = 0;
         size_t authored_draws = 0;
         size_t authored_indices_drawn = 0;
         std::array<size_t, ShadowMap::CASCADE_COUNT> shadow_cascade_visible_chunks{};
@@ -301,6 +310,8 @@ public:
         size_t ssao_draws = 0;
         size_t ssao_blur_draws = 0;
         size_t lighting_draws = 0;
+        size_t point_lights = 0;
+        size_t strike_lights = 0;
         size_t water_draws = 0;
         size_t water_indices_drawn = 0;
         size_t skybox_draws = 0;
@@ -373,9 +384,15 @@ public:
         // CPU-submit-bound, so this localizes WHERE the CPU time goes — the GPU
         // pass-timer sum cannot. cpu_gbuffer includes chunks+props+farlod+foliage
         // geometry; cpu_static_prop is the static-mesh sub-cost within it.
-        double cpu_prepare_ms = 0.0;     // snapshots + GPU resource mgmt + culling + farlod
-        double cpu_shadow_ms = 0.0;      // shadow pass CPU submit
-        double cpu_gbuffer_ms = 0.0;     // g-buffer pass CPU submit (chunks + props + geo)
+        double cpu_far_session_ms = 0.0; // before prepare_frame, including wait and pump
+        double cpu_far_wait_ms = 0.0;
+        double cpu_far_pump_ms = 0.0;
+        double cpu_far_submit_ms = 0.0; // inside G-buffer
+        std::size_t far_mdi_commands = 0, far_mdi_indices = 0;
+        double cpu_prepare_ms = 0.0; // snapshots + GPU resource mgmt + culling + farlod
+        double cpu_shadow_ms = 0.0;  // shadow pass CPU submit
+        double cpu_gbuffer_ms = 0.0; // g-buffer pass CPU submit (chunks + props + geo)
+        InstanceSubmissionStats instances{};
         double cpu_static_prop_ms = 0.0; // static-mesh submit within the g-buffer pass
         double cpu_post_ms = 0.0;        // ssao + lighting + skybox + water + particles + final
     };
@@ -412,6 +429,7 @@ public:
         size_t static_model_texture_bytes = 0;
         size_t tree_impostor_texture_bytes = 0;
         size_t estimated_vram_bytes = 0;
+        TexturePoolMeter texture_pool{};
         bool started = false;
         bool geometry_shader_ok = false;
         bool lighting_shader_ok = false;
@@ -496,8 +514,8 @@ public:
     void set_snow_cover(float cover01) {
         m_snowCover = std::clamp(cover01, 0.0f, 1.0f);
     }
-    // Reallocates ALL screen-sized render targets (G-buffer, SSAO, lighting/post
-    // chain) to the new framebuffer size, preserving formats; the far-LOD path
+    // Resize scene and output targets, retaining the motion and history names
+    // and preserving formats. The far-LOD path
     // and passes consume the new sizes through the shared state. A no-op when the
     // size is unchanged or degenerate (0). Each real reallocation bumps
     // resize_generation so callers (the WindowModeStress gate) can assert
@@ -512,7 +530,7 @@ public:
     // TAAU/backbuffer targets are untouched -- only the internal extent moved).
     void set_benchmark_gpu_queries(BenchmarkGpuQueries* queries);
     void set_gpu_stage_attribution(bool enabled);
-    void set_gpu_pass_timing(bool enabled);
+    void set_gpu_pass_timing(bool enabled, std::string_view renderer_report);
     // Call before any renders belonging to a presentation, and immediately before its swap.
     void begin_gpu_pass_timing_presentation();
     void discard_gpu_pass_timing_presentation();
@@ -524,6 +542,12 @@ public:
     bool apply_graphics(const luminumbra::core::ResolvedGraphics& resolved);
     // Narrow const diagnostic of the values the passes actually receive.
     GraphicsRuntimeConfig graphics_runtime_config() const;
+    void set_texture_memory(std::uint64_t capacity, bool nvx, bool low_model = false);
+    TexturePoolMeter texture_pool_meter() const;
+    LodView lod_view(const Camera& camera) const;
+    // Select the presented body for this view. A null frame clears the selection.
+    void
+    select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
 
     //   (ADDITIVE offscreen render-target redirect for the
     // create-world live preview diorama). When an offscreen target is set, the
@@ -593,9 +617,25 @@ public:
     const FarReplayCamera* capture_camera() const {
         return m_frame_prepared.valid ? &m_frame_prepared.replay_camera : nullptr;
     }
+    void set_lod_crossfade_all(bool enabled) {
+        m_lod_crossfade_all = enabled;
+    }
+    bool lod_crossfade_all() const {
+        return m_lod_crossfade_all;
+    }
     void set_taau_enabled(bool e);
     bool taau_enabled() const {
         return m_taau_enabled;
+    }
+    // Opt in before startup. The camera-only skinned shader needs no retained poses.
+    bool set_palette_history_cap(u32 cap) {
+        if (m_started)
+            return false;
+        m_palette_history_cap = cap;
+        return true;
+    }
+    HistoryStorage history_storage() const {
+        return m_render_registry.history_storage();
     }
     bool taau_history_valid() const; // render.taau (client wires from SystemConfig)
     //  route sky-view LUT (init + refresh) through GPU compute. render.sky_lut_gpu, enabled by
@@ -718,16 +758,14 @@ public:
     int volumetric_quality() const {
         return m_volumetric_quality;
     }
-    // Creates, ahead of the first frame that needs them, the GL programs and volumes that
-    // passes otherwise build lazily on first use (a first-encounter hitch). Call it on the
-    // GL owner thread with the context current, during staged world loading. Each pass
-    // keeps its own lazy-init gates (quality, frozen replay, latched failure), so this is
-    // idempotent and never changes what a later frame renders. Extend this function, not
-    // the call site, when another pass gains a prewarm step. Currently prewarms: Froxel
-    // (both compute programs and both fixed-size volumes, when volumetric quality > 0),
-    // the glass OIT shaders (its targets stay lazy), the lightning overlay shader, and
-    // the luminance meter program and SSBO (its readback ring stays lazy).
+    // Run the shader variant manifest on the GL owner thread at startup and
+    // staged world entry. Passes retain their quality, replay and failure gates.
     void prewarm_lazy_programs();
+    // Successful GL program allocations inside render_frame since startup,
+    // including binary loads. Explicit reloads between frames are excluded.
+    std::uint64_t mid_frame_program_creations() const {
+        return m_mid_frame_program_creations;
+    }
     RenderHealthSnapshot get_render_health_snapshot(bool drain_gl_errors = false) const;
     // Owner-thread lifetime allocation count for light/snapshot/upload/submission
     // scratch and exact terrain membership. Upload payloads and captures are separate.
@@ -740,6 +778,9 @@ public:
     }
     std::span<const glm::vec4> terrain_origins() const {
         return {m_mdi_origin_scratch.data(), m_mdi_origin_scratch.size()};
+    }
+    std::span<const Landmark> prepared_landmarks() const {
+        return m_landmarks;
     }
     std::span<const PointLight> prepared_point_lights() const {
         return m_point_lights_this_frame;
@@ -768,12 +809,17 @@ public:
     std::string_view diagnostic_capture_refusal() const;
     // Detach, then evaluate diagnostic_capture_refusal() before publication.
     bool diagnostic_capture_ready();
-    bool diagnostic_capture_destination_available(const std::filesystem::path& capture) const;
-    // Owns the destination across image, manifest and bundle publication.
+    // Sidecars are capture-specific outputs beside the image (see
+    // FrameScanCaptureSidecars); each must be vacant for the destination to admit.
+    bool diagnostic_capture_destination_available(
+        const std::filesystem::path& capture,
+        std::span<const std::filesystem::path> sidecars = {}) const;
+    // Owns the destination across image, manifest, bundle and sidecar publication.
     class CaptureDestinationReservation {
     public:
         CaptureDestinationReservation(const RenderPipeline& pipeline,
-                                      const std::filesystem::path& capture);
+                                      const std::filesystem::path& capture,
+                                      std::span<const std::filesystem::path> sidecars = {});
         ~CaptureDestinationReservation();
         CaptureDestinationReservation(const CaptureDestinationReservation&) = delete;
         CaptureDestinationReservation& operator=(const CaptureDestinationReservation&) = delete;
@@ -869,9 +915,9 @@ public:
     // Writes upscale_seam_{reference,scale1,scale067}.ppm and
     // upscale_seam_parity.json under out_dir. TAAU must be disabled.
     bool capture_upscale_seam_parity(const Camera& camera, const std::filesystem::path& out_dir);
-    // Generated caustics texture id (0 when unavailable). Exposed for the
-    // runtime scenario harness caustics-animation probe.
+    // Native inventory for draw accounting and a generation-checked capture source.
     u32 water_caustics_texture() const;
+    Rhi::TextureSlice water_caustics_slice() const;
     void set_time_of_day(float normalized_time);
     // Current normalized day phase [0,1) (the value last pushed via set_time_of_day /
     // advanced by update_time_of_day)., read-only: exposed for the
@@ -956,6 +1002,12 @@ public:
     // warmer (R>B) toward summer, cooler (B>R) toward winter. Render-only.
     glm::vec3 get_season_palette_tint() const {
         return m_seasonPaletteTint;
+    }
+    void set_biome_atmosphere(const World::BiomeAtmosphere& atmosphere) {
+        m_biomeAtmosphere = atmosphere;
+    }
+    glm::vec3 biome_tint() const {
+        return m_biomeAtmosphere.tint(m_skyDayFactor);
     }
     // Long-period season cycle length in ticks (a full "year"). The phase wraps
     // on this; integer epoch math keeps it a pure tick function.
@@ -1075,6 +1127,13 @@ public:
     const Client::ScenarioHarness::IsolationConfig& isolation_config() const {
         return m_isolation_config;
     }
+    // Only live terrain uses this hierarchy, for both camera and shadow submissions.
+    void set_terrain_culling(bool enabled) {
+        m_hierarchicalCuller.enabled = enabled;
+    }
+    bool terrain_culling_enabled() const {
+        return m_hierarchicalCuller.enabled;
+    }
 
     // --- Far-LOD region rendering ---
     // Far tile and foliage ground builds use the attached JobSystem's Normal
@@ -1101,12 +1160,15 @@ public:
                        std::string&,
                        std::shared_ptr<World::FarWorldAuthorityProducer>&,
                        std::shared_ptr<const Systems::SHIELD_WorldSystem>&) = nullptr;
-        bool (*prepare)(void*) = nullptr;
+        // Refresh authority and report any required pre-copy worker drain.
+        bool (*prepare)(void*, bool& stream_wait_requested) = nullptr;
         void (*fence)(void*, bool) = nullptr;
+        std::function<bool()> benchmark_warmup;
+        bool defer_loading_warmup = false;
     };
-    // Explicit --far-ladder-diagnostics only. No controller, producer, storage
-    // or capture pumps exist without this call.
-    void enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host);
+    // Installed only for a Ladder request. Binding waits for the saved world's
+    // publication boundary, and is renewed after each world swap.
+    void enable_far_world_session(JobSystem& jobs, const FarSessionHost& host);
     const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
         return m_far_ladder_binding;
     }
@@ -1135,14 +1197,18 @@ public:
                 state.coverage_settled && diagnostic.frame == m_far_world_frame;
             return state;
         }
-        return {.selection = m_far_world->Selection(FarWorldPurpose::World),
+        return {.selection =
+                    m_far_ladder_binding.Resolve(m_far_world->Selection(FarWorldPurpose::World)),
                 .submission_refusal = terrain_submission
                                           ? FarWorldSubmissionRefusal::None
                                           : FarWorldSubmissionRefusal::IsolationSuppressed,
                 .coverage_settled = false};
     }
-    void set_far_world_submission(bool submit) {
+    // The horizon station validates every uploaded pair on its ON frame,
+    // before it requests the matching OFF replay.
+    void set_far_world_submission(bool submit, bool require_full_manifest = false) {
         m_far_world_submission = submit;
+        m_far_world_full_manifest = require_full_manifest;
     }
     // Same prepared frame; no frame increment, scheduler, live publication or epilogue.
     // TAAU reads frozen ON history into scratch; all entry state is restored.
@@ -1198,6 +1264,13 @@ public:
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
+    void UpdateGroundTraces(const TraceFieldRenderMirror& mirror);
+    // Render-only instanced box decals (docs/decals.md, {#decals}). The caller derives the
+    // instances from retained part state each frame; nothing here is saved or replicated.
+    // Defined in the .cpp (DecalBoxPass is forward-declared here). An empty list, or a quality of
+    // Off, issues no GL call, so scenes without decals render byte-identically.
+    void SetDecalInstances(std::vector<DecalWorldInstance> instances);
+    void SetDecalQuality(Materials::DecalQuality quality);
     // Render-only G-buffer debug visualizer (DebugViewPass::Mode; 0 = off, normal render).
     // Diagnostic only: never touches sim state or world_hash. Default-OFF.
     void set_debug_view(int mode);
@@ -1349,6 +1422,8 @@ private:
                                    const Camera& camera,
                                    UploadPresentation presentation,
                                    double preparation_ms = 0);
+
+    class ParityDispatch;
 
     // build the SSAO pass contract from pipeline state.
     // Shared by the render_frame call site and capture_ssao_parity so the gated
@@ -1512,13 +1587,12 @@ private:
         Count,
     };
     static constexpr size_t kGpuTimerPassCount = static_cast<size_t>(GpuTimerPass::Count);
-    // Ring of 3 frame slots so frame N polls the queries issued at frame
-    // without ever stalling on GL_QUERY_RESULT_AVAILABLE.
+    // Frame N polls the timestamps issued at N-2 without waiting.
     static constexpr size_t kGpuTimerFrameRing = 3;
 
     struct GpuTimerFrameSlot {
-        std::array<GLuint, kGpuTimerPassCount> begin_queries{};
-        std::array<GLuint, kGpuTimerPassCount> end_queries{};
+        std::array<Rhi::TimestampHandle, kGpuTimerPassCount> begin_queries{};
+        std::array<Rhi::TimestampHandle, kGpuTimerPassCount> end_queries{};
         std::array<bool, kGpuTimerPassCount> issued{};
     };
 
@@ -1533,7 +1607,7 @@ private:
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
-    std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
+    std::unique_ptr<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
     bool m_pass_timing_csv_failed = false;
     void drain_gpu_pass_timing();
@@ -1592,6 +1666,9 @@ private:
     // graphics configures the scale; at 1.0 m_internal_* == m_screen_*.
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
+    u32 m_palette_history_cap = 0;
+    LodPolicy m_lod_policy{};
+    bool m_lod_crossfade_all = false;
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
     u32 m_internal_width = 0;
     u32 m_internal_height = 0;
@@ -1602,7 +1679,9 @@ private:
     // screen-space motion vectors (current screen pos - reprojected previous screen pos).
     // Advanced at render_frame end; identity on frame 0 (the shader's w<=0 guard => zero motion).
     glm::mat4 m_prev_view_proj = glm::mat4(1.0f);
+    bool m_prev_view_proj_valid = false;
     float m_prev_time = 0.0f; //  TAAU: prev-frame wind wall-clock (instanced vert prev-pos)
+    bool m_prev_motion_valid = false;
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
     u64 m_resize_generation = 0;
@@ -1644,6 +1723,7 @@ private:
     // of the clamped m_sun.intensity (which saturates to 1 while the sun is still low,
     // leaving the dusk dome stuck at full midday and the night dome bright).
     float m_skyDayFactor = 1.0f;
+    World::BiomeAtmosphere m_biomeAtmosphere;
     //  rendering: deterministic time-of-day exposure (eye adaptation),
     // computed in update_time_of_day as a pure function of the sun elevation and fed to
     // the lighting pass via RenderContext.exposure. DAY == the prior static LUMIN_GRADE
@@ -1684,6 +1764,9 @@ private:
     float m_weather_intensity = 0.0f;
     // SIM-DRIVEN weather render state (one-way from WeatherSystem).
     WeatherRenderState m_weather_state;
+    SurfaceWeatherFrame m_surfaceWeather;
+    void prepare_surface_weather(const Camera& camera);
+    void load_surface_profiles();
     // render-only cloud layer state + the wind-advection scroll
     // phase. Live scroll integrates negative wind velocity; captures replace it
     // using m_cloud_phase from the presentation clock. Both are render-only
@@ -1719,19 +1802,23 @@ private:
     // Inventory includes compatibility stores retained across selection changes,
     // using values published by the Legacy branch rather than Ladder reading its counters.
     std::size_t m_legacy_far_resident_bytes = 0, m_legacy_far_vertex_arrays = 0;
-    struct FarSessionDiagnostics;
-    void prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem& world_system,
-                                         const Camera& camera);
+    struct FarSessionState;
+    void prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
+                                   const Camera& camera,
+                                   UploadPresentation presentation);
     std::unique_ptr<FarWorldRenderer> m_far_world;
-    std::unique_ptr<FarSessionDiagnostics> m_far_session_diagnostics;
+    std::unique_ptr<FarSessionState> m_far_session;
     FarLadderBindingReport m_far_ladder_binding;
     FarWorldSelection m_frame_far_selection;
     std::uint64_t m_far_world_frame = 0;
     bool m_far_world_preview = false;
+    bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
     glm::mat4 m_far_world_pair_prev_view_proj{1.0f};
+    bool m_far_world_pair_prev_view_proj_valid = false;
     float m_far_world_pair_prev_time = 0;
+    bool m_far_world_pair_prev_motion_valid = false;
     std::unique_ptr<GBufferPass> m_gbuffer_pass;
     std::unique_ptr<ShadowPass> m_shadow_pass;
     std::unique_ptr<SsaoPass> m_ssao_pass;
@@ -1744,16 +1831,21 @@ private:
     std::unique_ptr<FoliagePass> m_foliage_pass;            //
     std::unique_ptr<PlantProcgenPass> m_plant_procgen_pass; //  (flag-gated)
     std::unique_ptr<GroundDecalPass> m_ground_decal_pass; //   pheromone trail (enabled by default)
+    std::unique_ptr<DecalBoxPass> m_decal_box_pass;       // instanced box decals (docs/decals.md)
+    std::unique_ptr<Materials::DecalManifest>
+        m_decal_manifest; // pass borrows it; outlives the pass
     std::unique_ptr<DebugViewPass>
         m_debug_view_pass; // render-only G-buffer debug overlay (default-OFF)
     std::unique_ptr<PostPass> m_post_pass;
     bool m_post_lut_enabled = false;
+    int m_bloom_quality = 0;
     // The aerial/god-rays/TAAU post-passes take a RenderContext& (frame state
     // from ctx; only the pass-owned shaders + TAAU history stay members) so
     // they sit on the same seam as the other pass classes.
     std::unique_ptr<AerialPass> m_aerial_pass;
     std::unique_ptr<GodRaysPass> m_god_rays_pass;
     std::unique_ptr<TaauPass> m_taau_pass;
+    Rhi::TransparencyMasks m_transparency{};
     std::unique_ptr<GlassOitPass> m_glass_oit_pass;
     std::unique_ptr<FroxelPass> m_froxel_pass;
     std::unique_ptr<WaterfallPass> m_waterfall_pass;
@@ -1815,37 +1907,16 @@ private:
     // The G-buffer and shadow passes both submit live terrain through draw_chunks_mdi.
     ChunkGeometryPool m_chunk_geometry_pool;
 
-    struct DrawElementsIndirectCommand {
-        GLuint count;         // index count
-        GLuint instanceCount; // 1
-        GLuint firstIndex;    // index_offset
-        GLuint baseVertex;    // vertex_offset
-        GLuint baseInstance;  // gl_DrawID fallback / origin index
-    };
-
-    struct MdiFrameBuffers {
-        GLuint indirect_buffer = 0; // GL_DRAW_INDIRECT_BUFFER
-        // Per-draw chunk origin (vec4), consumed as an instanced vertex
-        // attribute (binding 1, divisor 1) indexed by each command's
-        // baseInstance. A plain array buffer, not an SSBO -- this makes
-        // per-draw origin selection work without GLSL 4.6 gl_BaseInstance.
-        GLuint origin_buffer = 0;
-        std::size_t command_capacity = 0; // commands the buffers can hold
-        GLsync completion = nullptr;      // last consumer; null requires orphaning after first use
-    };
-    std::array<MdiFrameBuffers, TerrainStreamRing::kSlotCount> m_mdi_frames;
-    TerrainStreamRing m_mdi_stream;
+    Rhi::TerrainStream m_mdi_stream;
+    using DrawElementsIndirectCommand = Rhi::TerrainStream::Command;
+    using TerrainResident = ChunkGeometryPool::AllocationHandle;
     // Reusable CPU scratch so the per-frame submit allocates nothing steady-state.
     ScratchVector<DrawElementsIndirectCommand> m_mdi_command_scratch{
         RenderScratchAllocator<DrawElementsIndirectCommand>(m_preparation_scratch_allocations)};
     ScratchVector<glm::vec4> m_mdi_origin_scratch{
         RenderScratchAllocator<glm::vec4>(m_preparation_scratch_allocations)};
-
-    void init_mdi_buffers();
-    void destroy_mdi_buffers();
-    void ensure_mdi_capacity(MdiFrameBuffers& frame, std::size_t commands, bool orphan);
-    // draw_chunks_mdi is declared after ChunkCullEntry (it takes a vector of
-    // those), further down in this class.
+    ScratchVector<TerrainResident> m_mdi_resident_scratch{
+        RenderScratchAllocator<TerrainResident>(m_preparation_scratch_allocations)};
 
     MeshUploadFrameStats m_last_mesh_upload_stats;
     RenderPassFrameStats m_last_render_pass_stats;
@@ -1894,6 +1965,11 @@ private:
     // compute programs and volumes and reads this value through RenderContext.
     int m_volumetric_quality = kDefaultVolumetricQuality;
 
+    std::uint64_t m_texture_capacity = 0;
+    std::uint64_t m_texture_available = 0;
+    int m_texture_pool_mib = 0;
+    TexturePoolConfig m_texture_pool;
+    unsigned m_terrain_first_mip = 0;
     u32 m_terrainTextureArray = 0;
     // Per-material triplanar normal-map array. Same layer order as the
     // albedo array; layer indices come from the material LUT normal_layer
@@ -1925,14 +2001,6 @@ private:
     // render-only snow ground cover (0 = byte-identical default).
     float m_snowCover = 0.0f;
     size_t m_terrain_texture_fallback_layers = 0;
-    // Resolution the terrain albedo/normal arrays are allocated at.: raised
-    // 256 -> 1024. The repo already ships full AmbientCG 2K CC0 PBR sets per material
-    // (Rock028/Ground048/Grass003/Ground087/Gravel040) but the runtime had been
-    // loading 256px.ltex plates that threw away the near-ground micro-detail the
-    // visual-fidelity  fidelity floor wants. The 1024.ltex are regenerated from the 2K Color/
-    // NormalGL PNGs (16x the texels). VRAM: 1024^2 x 5 layers x 4 B x 2 arrays = 42 MB
-    // (trivial on the 16 GB RTX 5070 Ti target).
-    static constexpr int kTerrainTextureResolution = 1024;
 
     // Emissive intensity LUT scale. The RGBA8 material LUT stores
     // emissive_intensity normalized by this ceiling; the lighting pass rescales.
@@ -1999,21 +2067,24 @@ private:
     void init_static_model_texture_array();
 
 public:
-    // Far-field tree impostors (default ON; LUMIN_TREE_IMPOSTORS=0 disables). The atlas is
-    // baked once at init (BakeTreeImpostorAtlasToTextures) and the GBuffer LOD3 path draws one
-    // camera-facing quad per far tree sampling it. Read-only accessors for GBufferPass.
+    // Far-field tree impostors (default ON, LUMIN_TREE_IMPOSTORS=0 disables).
+    // One binding covers the species placed under the tree pack's three role keys.
+    // Optional authored replacement, supplied by the content owner before startup.
+    void set_canopy(Canopy tree);
+    void set_canopy_variants(const Client::App::WorldContentKit& kit,
+                             const std::string& anchor,
+                             std::vector<Canopy> trees);
+    float tree_height_bound() const;
+    CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
         return m_treeImpostorsEnabled && m_treeImpostorCoverage.usable();
+    }
+    bool tree_impostor_evicted() const {
+        return m_treeAtlasPlan.first && !m_treeAtlasPlan.sets;
     }
     // Last bake's immutable alpha diagnostic, including refused atlases.
     const ImpostorCoverage& tree_impostor_coverage() const {
         return m_treeImpostorCoverage;
-    }
-    u32 tree_impostor_albedo() const {
-        return m_treeImpostorAlbedo;
-    }
-    u32 tree_impostor_normal() const {
-        return m_treeImpostorNormal;
     }
     int tree_impostor_grid() const {
         return m_treeImpostorGrid;
@@ -2026,12 +2097,18 @@ public:
     }
 
 private:
+    std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
+    std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
+    TreeAtlasPlan m_treeAtlasPlan;
+    bool m_sharedTreeImpostors = false;
+    bool m_treeAtlasAlternate = false;
+    float m_treeImpostorRange = 0;
+    std::vector<Rhi::ImpostorImages> m_treeVariantImages;
     bool m_treeImpostorsEnabled = false;
     ImpostorCoverage m_treeImpostorCoverage;
-    u32 m_treeImpostorAlbedo = 0;
-    u32 m_treeImpostorNormal = 0;
+    Rhi::ImpostorImages m_treeImpostorImages;
     int m_treeImpostorGrid = 0;
-    int m_treeImpostorAtlasSize = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
     // Loads albedo+normal.ltex into the next free layer pair; returns false +
@@ -2151,17 +2228,14 @@ private:
     // false on any header/size error.
     static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
 
-    struct LightCandidate {
-        PointLight light;
-        float d2 = 0;
-    };
-    ScratchVector<LightCandidate> m_light_candidate_scratch{
-        RenderScratchAllocator<LightCandidate>(m_preparation_scratch_allocations)};
+    ScratchVector<PointLightCandidate> m_light_candidate_scratch{
+        RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
-    const int MAX_POINT_LIGHTS = 32;
+    std::vector<Landmark> m_landmarks;
 
-    void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
+    std::size_t gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 
+    std::uint64_t m_mid_frame_program_creations = 0;
     bool m_started = false;
 
     // Hierarchical frustum culling system
@@ -2194,6 +2268,7 @@ private:
 
     class HierarchicalCuller {
     public:
+        bool enabled = true;
         void BuildHierarchy(const std::vector<ChunkMeshSnapshot>& chunks);
         void CullRecursive(const glm::vec4 frustum_planes[6],
                            CullingNode* node,
@@ -2214,6 +2289,7 @@ private:
     };
 
     HierarchicalCuller m_hierarchicalCuller;
+    std::uint64_t m_shadow_terrain_revision = 0;
     // Render-thread submissions are sequential; capacity follows visible residency.
     std::vector<const ChunkCullEntry*> m_visible_chunk_scratch;
 
@@ -2223,8 +2299,6 @@ private:
     // vertex shader through the instanced aOrigin attribute (binding 1) indexed
     // by each command's baseInstance; the caller's shader must declare that
     // attribute and set u_useInstanceOrigin = 1. Returns draw + index totals.
-    // Declared here (not with the other MDI helpers above) because it takes a
-    // vector of ChunkCullEntry, which is defined just above.
     void draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& visible_chunks,
                          std::size_t& out_draws,
                          std::size_t& out_indices);

@@ -33,6 +33,15 @@ def with_wall(wall_values):
 
 
 class RenderBudgetTests(unittest.TestCase):
+    def test_floor_requires_hardware_even_when_frame_times_pass(self):
+        data = base.artifact()
+        data['gl_renderer']['software'] = True
+        with self.assertRaisesRegex(budget.BudgetInputError, 'software'):
+            budget.evaluate(data)
+        del data['gl_renderer']
+        with self.assertRaisesRegex(budget.BudgetInputError, 'missing gl_renderer'):
+            budget.evaluate(data)
+
     def test_floor_pass_at_exact_limit(self):
         data = with_wall([16.67, 16.67, 16.67, 16.67])
         verdict = budget.evaluate(data)

@@ -1,0 +1,25 @@
+{
+  "schema": "luminumbra.ambient_layer.v1",
+  "id": "meadow_bed",
+  "tier": "client_cosmetic",
+  "description": "Synthetic meadow ambient layer fixture.",
+  "bus": "ambient",
+  "asset": "samples/tone_440.wav",
+  "gain": 0.35,
+  "loop": true,
+  "fade_in_seconds": 1.5,
+  "fade_out_seconds": 2.0,
+  "spatial": {
+    "is_3d": true,
+    "min_distance_m": 2.0,
+    "max_distance_m": 40.0,
+    "attenuation_model": "linear"
+  },
+  "day_night_curve": {
+    "day_gain": 1.0,
+    "night_gain": 0.25,
+    "twilight_blend_seconds": 2.5
+  },
+  "season_weights": [0.9, 1.0, 0.75, 0.4],
+  "acoustic_profile_id": "clearing"
+}

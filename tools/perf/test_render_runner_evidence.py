@@ -2,7 +2,7 @@
 """Device-free run_client controls with real and injected process timeouts."""
 import argparse
 import copy
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 import hashlib
 import importlib.util
 import io
@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_render_contract as contract_fixtures
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from fault_paths import same_path
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 parser = argparse.ArgumentParser(add_help=False)
@@ -211,6 +212,45 @@ class RenderRunnerVisibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'hidden-window'):
                     runner.contract.validate(data, data['adapter']['renderer'])
 
+    def test_software_fixture_checks_contract_and_preserves_refusal(self):
+        case = runner.RenderRunnerTests('test_traversal_twice')
+        data = self.hidden_capture(runner.contract.SCHEMA)
+        data['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+        data['gl_renderer'] = dict(data['adapter'], software=True)
+        original = copy.deepcopy(data)
+        self.assertEqual(case.validate_contract_fixture(data)['verdict'], 'PASS')
+        self.assertEqual(data, original)
+        with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+            runner.contract.validate(data, data['adapter']['renderer'])
+
+    def test_software_fixture_refuses_unresolved_pass_timers(self):
+        case = runner.RenderRunnerTests('test_v4_save_load_success')
+        unresolved = ('final_blit', 'foliage_emit', 'particle', 'taau_resolve')
+        for explicit_diag in (True, False):
+            data = self.hidden_capture(runner.contract.SCHEMA)
+            data['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+            data['gl_renderer'] = dict(data['adapter'], software=True)
+            for row in data['frame_samples']:
+                for name in runner.contract.GPU_STAGES:
+                    row['passes'][name] = {'issued': True, 'ms': 0.01}
+                row['gpu_pass_sum_ms'] += 0.08
+            for name in runner.contract.GPU_STAGES:
+                data['avg_ms'][name] = 0.01
+            contract_fixtures.refresh_pass_statistics(data)
+            row = data['frame_samples'][0]
+            for name in unresolved:
+                row['passes'][name] = {'issued': True, 'ms': None}
+            row['gpu_pass_sum_ms'] = None
+            row['gpu_timer_unavailable'] = (
+                {name: 'unsupported_or_unresolved' for name in unresolved}
+                if explicit_diag else {}
+            )
+            pattern = ('final_blit=unsupported_or_unresolved.*taau_resolve=unsupported_or_unresolved'
+                       if explicit_diag else 'GPU timer diagnostic')
+            with self.subTest(explicit_diag=explicit_diag):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    case.validate_contract_fixture(data)
+
     def test_invalid_visibility_is_not_repaired(self):
         case = runner.RenderRunnerTests('test_traversal_twice')
         for mode, visible in (('headless', False), ('unknown', False), ('windowed', True),
@@ -318,6 +358,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
     def run_child(self, command, **kwargs):
         self.calls.append((command, kwargs.copy()))
         self.assertIn('--hidden-window', command)
+        self.assertIn('--allow-software-renderer', command)
         self.assertEqual(command[command.index('--window-mode') + 1], 'windowed')
         self.assertEqual(kwargs['timeout'], 180)
         self.assertFalse(kwargs['check'])
@@ -377,7 +418,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
                     self.process_exception = error
                     self.process_exception_attributes = (error.cmd, error.timeout)
                     raise
-        return self.original_run(child_command, **dict(kwargs, timeout=5))
+        return self.original_run(child_command, **dict(kwargs, timeout=HANG_GUARD_SECONDS))
 
     def run_ready_child(self, command, ready, **kwargs):
         ready.unlink(missing_ok=True)
@@ -696,13 +737,19 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
         self.assertIsNone(self.receipt()['binary_sha256'])
         self.assertIsNone(self.receipt()['elapsed_seconds'])
 
+    @contextmanager
     def write_failure(self, fail_receipt=False):
         original = runner._atomic_write
+        target = self.paths()[1 if fail_receipt else 0]
+        hits = []
         def write(path, payload):
-            if (path == self.paths()[1]) == fail_receipt:
+            if same_path(path, target):
+                hits.append(path)
                 raise OSError('fixture evidence write refused')
             original(path, payload)
-        return mock.patch.object(runner, '_atomic_write', side_effect=write)
+        with mock.patch.object(runner, '_atomic_write', side_effect=write):
+            yield
+        self.assertTrue(hits, f'evidence write fault never fired for {target}')
 
     def test_capture_write_failure_cannot_mask_timeout(self):
         with self.write_failure(), redirect_stderr(io.StringIO()):
@@ -723,7 +770,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
     def test_capture_read_failure_cannot_mask_timeout(self):
         read_bytes = Path.read_bytes
         def read(path):
-            if path == self.runtime / 'capture.json':
+            if same_path(path, self.runtime / 'capture.json'):
                 raise OSError('fixture capture read refused')
             return read_bytes(path)
         with mock.patch.object(Path, 'read_bytes', read), redirect_stderr(io.StringIO()):
@@ -1005,7 +1052,7 @@ class RenderRunnerRegistrationTests(unittest.TestCase):
         start = source.index('set(LUMINUMBRA_GTEST_TARGETS\n')
         end = source.index('\nendforeach()', source.index('foreach(_lum_gtest_target'))
         native = source[start:end + len('\nendforeach()')]
-        integrations = source[source.index('add_test(NAME RenderBenchmarkAssets'):]
+        integrations = source[source.index('# Ordinary test lanes need no downloaded game art.'):]
         manual = source[source.index('add_test(NAME ShieldRtTracerProfileGpu'):
                         source.index('#  per-flag fixtures')]
         cpu = source[source.index('add_test(NAME ShieldRtSpike'):
@@ -1066,7 +1113,7 @@ add_executable(luminumbra_client_app IMPORTED)
 set_target_properties(luminumbra_client_app PROPERTIES
     IMPORTED_LOCATION [=[{Path(sys.executable).as_posix()}]=])
 function(gtest_discover_tests target)
-    cmake_parse_arguments(discovery "NO_PRETTY_VALUES" "DISCOVERY_TIMEOUT;TEST_LIST" "PROPERTIES" ${{ARGN}})
+    cmake_parse_arguments(discovery "NO_PRETTY_VALUES" "DISCOVERY_TIMEOUT;TEST_LIST;TEST_FILTER" "PROPERTIES" ${{ARGN}})
     if(NOT discovery_DISCOVERY_TIMEOUT EQUAL 120 OR discovery_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "Unexpected discovery arguments")
     endif()
@@ -1112,11 +1159,15 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/gl-targets.txt" "${{LUMINUMBRA_GL_GTEST_TARGET
                         'render_smoke_test', 'render_capture_test',
                         'async_readback_ring_test', 'dual_backend_flip_test',
                         'registry_ownership_test', 'environment_brdf_test',
-                        'pass_context_test', 'reversed_z_depth_test',
+                        'pass_context_test', 'canopy_render_test',
+                        'reversed_z_depth_test', 'decal_box_gl_test',
                         'shader_reflection_test', 'waterfall_visual_test',
-                        'particle_determinism_test', 'far_lod_worker_test',
+                        'particle_determinism_test', 'particle_motion_test',
+                        'far_lod_worker_test',
                         'ui_smoke_test', 'ui_page_load_test', 'worldgen_preview_test',
                         'runtime_world_visual_validation_test',
+                        'gamepad_player_controller_test',
+                        'input_capture_one_shot_test',
                     }
                     # Membership includes optional targets even when discovery omits them.
                     expected_gl = required_gl_targets | optional_targets

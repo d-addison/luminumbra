@@ -17,7 +17,9 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timelapse
 import timelapse_critique as tc
+import test_frame_defects as tfd
 
 
 def manifest(elevation, tick=0, **settings):
@@ -122,7 +124,23 @@ def worst_case_native_verdict():
 
 def blank_record():
     """A strict-complete frame record: every band input null and both coverage flags false."""
-    return dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), horizon_band_unsupported=False, horizon_band_unjudged=False)
+    return dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), horizon_band_unsupported=False, horizon_band_unjudged=False,
+                simulation_tick=0, sun_elevation_degrees=0.0, mean_display_luma=80.0,
+                moon_illumination=1.0, cloud_coverage=0.2, storm_intensity=0.0,
+                rain_intensity=0.0, wind_strength=0.3, wind_direction_degrees=0.0,
+                weather_intensity=0.0)
+
+
+def capture_records(pairs):
+    records = []
+    for pixels, metadata in pairs:
+        metrics = tc.analyze_frame(pixels, metadata)
+        entry = blank_record()
+        entry.update({key: metrics[key] for key in entry.keys() & metrics.keys()})
+        entry.update(sun_elevation_degrees=metrics['sun_elevation'],
+                     mean_display_luma=metrics['mean_luma'])
+        records.append(entry)
+    return records
 
 
 def band_parity_mismatches(fixture, owed_fn):
@@ -141,15 +159,99 @@ def horizon_band_parity_fixture():
 
 
 class TemporalTests(unittest.TestCase):
+    def test_season_requires_a_leaf_shift_even_with_moving_background(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root/'report.json'
+            for i in (0, 1):
+                (root/f'frame_{i:04}.manifest.json').write_text(
+                    json.dumps(manifest(30, i*60)), encoding='utf-8')
+                # The remaining material is grass, deliberately the old shared ID.
+                (root/f'frame_{i:04}.season.pgm').write_bytes(
+                    b'P5\n12 10\n255\n' + bytes([201])*24 + bytes([3])*96)
+
+            def write_frame(i, leaf, grass):
+                (root/f'frame_{i:04}.ppm').write_bytes(
+                    b'P6\n12 10\n255\n' + bytes(leaf)*24 + bytes(grass)*96)
+
+            def run(*args):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tc.main(['analyze', str(root), '--strict', '--json', str(result), *args])
+
+            green, amber = (70, 130, 64), (145, 95, 56)
+            write_frame(0, green, green)
+            write_frame(1, green, green)
+            self.assertEqual(run(), 1)
+            self.assertIn('NO_AUTUMN_SHIFT', json.loads(result.read_text(encoding='utf-8'))['flags'])
+            write_frame(1, green, amber)
+            self.assertEqual(run('--season'), 1)
+            write_frame(1, (95, 130, 64), green)  # +25/130 falls short of 0.20.
+            self.assertEqual(run('--season'), 1)
+            write_frame(1, (97, 130, 64), green)
+            self.assertEqual(run('--season'), 0)
+            write_frame(1, amber, green)
+            self.assertEqual(run('--season'), 0)
+            report = json.loads(result.read_text(encoding='utf-8'))
+            self.assertAlmostEqual(report['leaf_rg_increase'], 145/95 - 70/130)
+            self.assertEqual(report['frames'][0]['leaf_pixels'], 24)
+            (root/'frame_0001.season.pgm').write_bytes(b'P5\n12 10\n255\n' + bytes([3])*120)
+            self.assertEqual(run(), 2)
+            (root/'frame_0001.season.pgm').unlink()
+            self.assertEqual(run('--season'), 2)
+
+    def test_fixed_daystep_ground_continuity_and_civil_twilight_balance(self):
+        # Same cadence as the showcase. Only change the bottom 40% so whole-frame
+        # and +/- endpoint ratios cannot stand in for a ground continuity check.
+        def measure(ground, sky=120, skip=None):
+            pairs = []
+            for index, value in enumerate(ground):
+                if index == skip:
+                    continue
+                angle = (22 + index)*math.tau/96
+                elevation = math.degrees(math.asin(math.cos(angle)/math.sqrt(1.04)))
+                pixels = image(sky)
+                pixels[-4:] = value
+                pairs.append((pixels, manifest(elevation, index*60)))
+            return tc.analyze_frames(pairs)
+
+        step = "TWILIGHT_GROUND_STEP"
+        dark = "TWILIGHT_DARK_GROUND"
+        stepped = [85, 80, 75, 40, 35, 30, 25, 20]
+        report = measure(stepped)
+        self.assertIn(step, report["flags"])
+        self.assertNotIn(dark, report["flags"])
+        passage, = report["twilight_continuity"]
+        self.assertAlmostEqual(passage["max_step"], 35)
+        self.assertAlmostEqual(passage["median_step"], 5)
+        self.assertEqual(passage["step_frame"], 3)
+        self.assertIn("| 35.00 | 3 | 5.00 |", tc.md(report))
+        dawn, = tc.twilight_continuity(report["frames"][::-1])
+        self.assertEqual(dawn["flags"], [step])
+        self.assertEqual(dawn["step_frame"], 5)
+        dim = measure([30, 25, 20, 15, 10, 5, 0, 0])
+        self.assertIn(dark, dim["flags"])
+        self.assertNotIn(step, dim["flags"])
+        self.assertAlmostEqual(dim["twilight_continuity"][0]["min_ground_sky"], .125)
+        smooth = measure([85, 75, 65, 55, 45, 35, 25, 15])
+        self.assertFalse({step, dark}.intersection(smooth["flags"]))
+        self.assertTrue({step, dark} <= tc.HARD_FLAGS)
+        self.assertEqual(measure(stepped, skip=2)["twilight_continuity"], [])
+        report["frames"][2]["rain_intensity"] = 1
+        self.assertEqual(tc.twilight_continuity(report["frames"]), [])
+        self.assertIn(step, measure([60]*4 + [30]*4)["flags"])
+        self.assertNotIn(step, measure([60]*8)["flags"])
+
     def test_strict_requires_complete_native_frame_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
             (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_1.ppm')
+            (root/'frame_1.manifest.json').write_text(json.dumps(manifest(0, 1800)), encoding='utf-8')
             verdict, output = root/'native.json', root/'report.json'
             record = blank_record()
             complete = dict(schema='luminumbra.verdict.v1', verdict='pass', frames=2,
-                            frame_records=[dict(record), dict(record)], checks=[
+                            frame_records=[dict(record), dict(record, simulation_tick=1800)], checks=[
                                 dict(id=identifier, status='pass')
                                 for identifier in tc.MANDATORY_CHECKS['timelapse']])
 
@@ -163,13 +265,13 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(run(complete, True), (0, ''))
             for frames in (1, tc.MAX_FRAMES):
                 with self.subTest(valid_frames=frames):
-                    self.assertEqual(run(dict(complete, frames=frames,
-                                              frame_records=[dict(record) for _ in range(frames)]), True),
-                                     (0, ''))
+                    verdict.write_text(json.dumps(dict(complete, frames=frames,
+                        frame_records=[dict(record) for _ in range(frames)])), encoding='utf-8')
+                    self.assertIsNone(tc.read_native_verdict(verdict, strict=True)['flags'])
             for value in (0, 0.0):
                 with self.subTest(valid_step=value):
                     measured = dict(complete, frame_records=[dict(record),
-                                    dict(record, horizon_row_step_excess=value)],
+                                    dict(record, simulation_tick=1800, horizon_row_step_excess=value)],
                                     checks=complete['checks'] + [dict(id=identifier, status='pass') for identifier in
                                                                   ('night_horizon_row_step', 'night_horizon_bright_band')])
                     self.assertEqual(run(measured, True), (0, ''))
@@ -387,14 +489,14 @@ class TemporalTests(unittest.TestCase):
             for key in ('horizon_band_unsupported', 'horizon_band_unjudged'):
                 for value in (1, 0, 'true', 'false', None, 1.0, [], {}):
                     with self.subTest(key=key, value=value):
-                        self.assertEqual(run({'sun_elevation_degrees': -30.0, key: value}), 2)
+                        self.assertEqual(run({key: value}), 2)
                         with self.assertRaisesRegex(ValueError, 'coverage flags must be booleans'):
                             tc.read_native_verdict(verdict)
                 with self.subTest(key=key, value=False):
-                    self.assertEqual(run({'sun_elevation_degrees': -30.0, key: False}), 0)
+                    self.assertEqual(run({key: False}), 0)
             # A real true owes the band checks, which this list lacks.
-            self.assertEqual(run({'sun_elevation_degrees': -30.0, 'horizon_band_unsupported': True}), 1)
-            self.assertEqual(run({'sun_elevation_degrees': -30.0}), 0)
+            self.assertEqual(run({'horizon_band_unsupported': True}), 1)
+            self.assertEqual(run({}), 0)
             self.assertEqual(tc.BAND_COVERAGE_FLAGS, ('horizon_band_unsupported', 'horizon_band_unjudged'))
 
     def test_strict_requires_both_band_coverage_flags(self):
@@ -441,6 +543,14 @@ class TemporalTests(unittest.TestCase):
             def run(native, *args):
                 complete = native_verdict(verdict='pass', **native)
                 complete['frames'] = len(complete['frame_records'])
+                for index, entry in enumerate(complete['frame_records']):
+                    entry['simulation_tick'] = index * 1800
+                if complete['frames'] == 2:
+                    Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_1.ppm')
+                    (root/'frame_1.manifest.json').write_text(json.dumps(manifest(0, 1800)), encoding='utf-8')
+                else:
+                    (root/'frame_1.ppm').unlink(missing_ok=True)
+                    (root/'frame_1.manifest.json').unlink(missing_ok=True)
                 verdict.write_text(json.dumps(complete),
                                    encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -779,7 +889,8 @@ class TemporalTests(unittest.TestCase):
             for status, expected in (('fail', 1), ('pass', 0)):
                 twilight = dict(id='twilight_cliff', status=status, measured=.5,
                                 ground_band_ratio=.2, weather_eligible=True)
-                native = native_verdict(verdict=status, weather_pin='clear',
+                native = native_verdict(verdict=status, weather_pin='clear', frames=4,
+                              frame_records=capture_records(sequence()),
                               checks=[twilight] + [dict(id=identifier, status='pass')
                                                    for identifier in tc.MANDATORY_CHECKS['timelapse'][1:]])
                 verdict.write_text(json.dumps(native), encoding='utf-8')
@@ -794,16 +905,23 @@ class TemporalTests(unittest.TestCase):
                 self.assertEqual('NATIVE_TWILIGHT_CLIFF' in report['flags'], status == 'fail')
             # A native pass preserves the independent pixel gate; weather softness stays non-hard.
             Image.fromarray(image(20).astype(np.uint8)).save(root/'frame_2.ppm')
+            self.assertEqual(run('--strict'), 2)
+            native['frame_records'] = capture_records(tc.load_pairs(root))
+            verdict.write_text(json.dumps(native), encoding='utf-8')
             self.assertEqual(run('--strict'), 1)
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600, cloud_coverage=.7)), encoding='utf-8')
+            native['frame_records'] = capture_records(tc.load_pairs(root))
+            verdict.write_text(json.dumps(native), encoding='utf-8')
             self.assertEqual(run('--strict'), 0)
             self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', json.loads(output.read_text(encoding="utf-8"))['flags'])
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600)), encoding='utf-8')
             Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
+            native['frame_records'] = capture_records(tc.load_pairs(root))
             self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
             # Incomplete native verdicts carry no measurements, and strict mode fails closed on them.
             for native in (native_verdict(), native_verdict(checks=[dict(id='twilight_cliff')]),
                            native_verdict(checks=[dict(id='weather_churn')])):
+                native.update(frames=4, frame_records=capture_records(tc.load_pairs(root)))
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run(), 0)
                 self.assertEqual(run('--strict'), 1)
@@ -1002,6 +1120,170 @@ class TemporalTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     with tc.regular_file(fifo):
                         self.fail('FIFO accepted')
+
+
+class MoonCameraTests(unittest.TestCase):
+    def moon_frames(self):
+        # Native sun travel points toward the moon, including the season's tilt.
+        # At this pitch the disc centre is one third of the way down the frame.
+        m = manifest(-60, time_of_day=.5, cloud_coverage=0, timelapse_camera="moon")
+        pitch = math.radians(60) - math.atan(math.tan(math.radians(45)/2)/3)
+        m["camera"] = dict(forward=[math.cos(pitch), math.sin(pitch), 0],
+                           vertical_fov_degrees=45)
+        sky = np.full((90, 120, 3), (40, 48, 75), dtype=np.uint8)
+        yy, xx = np.indices(sky.shape[:2])
+        disc = sky.copy()
+        disc[(xx-60)**2 + (yy-30)**2 <= 4**2] = (224, 222, 211)
+        return m, sky, disc
+
+    def test_moon_camera_requires_a_disc_at_the_projected_position(self):
+        m, sky, disc = self.moon_frames()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'report.json'
+            (root / 'frame_0000.manifest.json').write_text(json.dumps(m), encoding='utf-8')
+            for pixels, count in ((sky, 0), (disc, 49)):
+                with self.subTest(count=count), contextlib.redirect_stdout(io.StringIO()):
+                    Image.fromarray(pixels).save(root / 'frame_0000.ppm')
+                    status = tc.main(['analyze', directory, '--strict', '--json', str(output)])
+                    self.assertEqual(status, 1 if count == 0 else 0)
+                    report = json.loads(output.read_text(encoding='utf-8'))
+                    self.assertEqual(report["flags"], ["MOON_DISC_MISSING"] if count == 0 else [])
+                    self.assertEqual(report["frames"][0]["moon_disc_pixels"], count)
+        # A framing regression must not turn the moon check into a skipped check.
+        m["camera"]["forward"] = [-1, 0, 0]
+        self.assertIn("MOON_DISC_MISSING", tc.analyze_frame(disc, m)["flags"])
+        del m["render_settings"]["timelapse_camera"]
+        self.assertEqual(tc.analyze_frame(sky, m)["flags"], [])
+
+    def test_midnight_showcase_captures_and_checks_all_three_views(self):
+        def capture(command, *, env, check, stdout, stderr):
+            self.assertTrue(check)
+            self.assertEqual(stderr, timelapse.subprocess.STDOUT)
+            stdout.write("Far world: requested=ladder effective=ladder refusal=None\n")
+            self.assertEqual(env["LUMIN_MOON"], "1")
+            for flag in ("--hidden-window", "--no-audio", "--no-ui"):
+                self.assertIn(flag, command)
+            for option, value in (("--timelapse-frames", "1"), ("--timelapse-tod", "0.5"),
+                                  ("--timelapse-weather", "clear"), ("--world-preset", "default")):
+                self.assertEqual(command[command.index(option)+1], value)
+            frames = Path(command[command.index("--timelapse-dir")+1])
+            saves = Path(command[command.index("--save-root")+1])
+            frames.mkdir()
+            saves.mkdir()
+            self.assertEqual("--timelapse-vista" in command, frames.name == "vista")
+            self.assertEqual("--timelapse-moon" in command, frames.name == "moon")
+            m, sky, disc = self.moon_frames()
+            if frames.name != "moon" or case == "untagged":
+                del m["render_settings"]["timelapse_camera"]
+            sky[:] = {"grove": 50, "vista": 60, "moon": 70}[frames.name]
+            pixels = disc if frames.name == "moon" and case == "pass" else sky
+            Image.fromarray(pixels).save(frames / "frame_0000.ppm")
+            (frames / "frame_0000.manifest.json").write_text(json.dumps(m), encoding="utf-8")
+
+        for case in ("missing", "untagged", "pass"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(timelapse.subprocess, "run", side_effect=capture) as run:
+                root = Path(directory) / "showcase"
+                gif = root / "midnight.gif"
+                args = [str(root), "--midnight-showcase", "capture-stub", "-o", str(gif)]
+                if case == "pass":
+                    self.assertEqual(timelapse.main(args), 0)
+                    with Image.open(gif) as result:
+                        self.assertEqual(result.n_frames, 3)
+                else:
+                    error = "MOON_DISC_MISSING" if case == "missing" else "camera tag"
+                    with self.assertRaisesRegex(SystemExit, error):
+                        timelapse.main(args)
+                    self.assertFalse(gif.exists())
+                self.assertEqual(run.call_count, 3)
+
+
+class PixelDefectTests(unittest.TestCase):
+    """Issue #1873: per-frame pixel detectors run on every time-lapse frame, so frames
+    without a native verdict.json are still judged (red on the defect, quiet when clean)."""
+
+    def series(self, frames, elevation, **settings):
+        return [(a, manifest(elevation, i*1800, **settings)) for i, a in enumerate(frames)]
+
+    def flags(self, frames, elevation, **settings):
+        return tc.analyze_frames(self.series(frames, elevation, **settings))
+
+    def test_edge_black_wedge_is_flagged_on_the_frame_that_has_it(self):
+        clean = tfd.clean_scene()
+        report = self.flags([clean, tfd.with_edge_wedge(clean), clean], 30)
+        self.assertIn('EDGE_BLACK_WEDGE', report['flags'])
+        self.assertEqual([('EDGE_BLACK_WEDGE' in f['flags']) for f in report['frames']], [False, True, False])
+        self.assertIsNone(report['frames'][0]['edge_black_bbox'])
+        x0, y0, x1, y1 = report['frames'][1]['edge_black_bbox']
+        self.assertEqual((x1, y0, y1), (tfd.W - 1, 100, 180))
+        self.assertNotIn('EDGE_BLACK_WEDGE', self.flags([clean]*3, 30)['flags'])
+        self.assertIn('EDGE_BLACK_WEDGE', tc.HARD_FLAGS)
+
+    def test_floating_dots_only_in_dry_weather(self):
+        dots = tfd.with_specks(tfd.clean_scene())
+        self.assertIn('BRIGHT_SPECKS', self.flags([dots], 30)['flags'])
+        self.assertGreaterEqual(self.flags([dots], 30)['frames'][0]['bright_speck_per_megapixel'], 80)
+        self.assertNotIn('BRIGHT_SPECKS', self.flags([dots], 30, rain_intensity=0.5)['flags'])
+        self.assertNotIn('BRIGHT_SPECKS', self.flags([dots], 30, weather_intensity=0.4)['flags'])
+        # Weather can clear while the last precipitation particles are still visible.
+        clearing = self.flags([dots], 30, precipitation_particles=12)
+        self.assertNotIn('BRIGHT_SPECKS', clearing['flags'])
+        self.assertIsNone(clearing['frames'][0]['bright_speck_per_megapixel'])
+        self.assertIn('BRIGHT_SPECKS', self.flags([dots], 30, precipitation_particles=0)['flags'])
+        self.assertNotIn('BRIGHT_SPECKS', self.flags([tfd.clean_scene()], 30)['flags'])
+        self.assertIn('BRIGHT_SPECKS', tc.HARD_FLAGS)
+
+    def test_invalid_particle_count_cannot_silence_speck_check(self):
+        for value in (-1, 0.5, True, None, "0"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "precipitation_particles"):
+                self.flags([image(120)], 30, precipitation_particles=value)
+
+    def test_snow_streaks_need_snow_weather_without_rain(self):
+        streaks = tfd.with_streaks(tfd.clean_scene())
+        snow = dict(weather_type=2, weather_intensity=0.8)
+        report = self.flags([streaks], 30, **snow)
+        self.assertIn('SNOW_RAIN_STREAKS', report['flags'])
+        self.assertGreater(report['frames'][0]['snow_streaks_per_megapixel'], 100)
+        self.assertNotIn('SNOW_RAIN_STREAKS', self.flags([tfd.with_snowflakes(tfd.clean_scene())], 30, **snow)['flags'])
+        # rain_intensity > 0 is real rain: streaks are expected, not a snow defect
+        self.assertNotIn('SNOW_RAIN_STREAKS', self.flags([streaks], 30, rain_intensity=0.6, **snow)['flags'])
+        self.assertNotIn('SNOW_RAIN_STREAKS', self.flags([streaks], 30, weather_type=1, weather_intensity=0.8)['flags'])
+        self.assertIsNone(self.flags([streaks], 30)['frames'][0]['snow_streaks_per_megapixel'])
+        self.assertIn('SNOW_RAIN_STREAKS', tc.HARD_FLAGS)
+
+    def test_dusk_fog_wedge_needs_low_sun(self):
+        wedge = tfd.with_fog_wedge(tfd.fog_scene())
+        report = self.flags([wedge], 3)
+        self.assertIn('DUSK_FOG_WEDGE', report['flags'])
+        self.assertIsNotNone(report['frames'][0]['dusk_fog_wedge']['bbox'])
+        self.assertNotIn('DUSK_FOG_WEDGE', self.flags([wedge], 40)['flags'])
+        self.assertNotIn('DUSK_FOG_WEDGE', self.flags([tfd.fog_scene()], 3)['flags'])
+        self.assertIn('DUSK_FOG_WEDGE', tc.HARD_FLAGS)
+
+    def test_orange_canopy_shadow_needs_high_sun(self):
+        shaded = tfd.shaded_scene((72, 44, 20))
+        report = self.flags([shaded], 45)
+        self.assertIn('CANOPY_SHADOW_ORANGE', report['flags'])
+        self.assertTrue(report['frames'][0]['canopy_shadow']['detected'])
+        self.assertNotIn('CANOPY_SHADOW_ORANGE', self.flags([shaded], 4)['flags'])
+        self.assertNotIn('CANOPY_SHADOW_ORANGE', self.flags([tfd.shaded_scene((46, 58, 66))], 45)['flags'])
+        self.assertIn('CANOPY_SHADOW_ORANGE', tc.HARD_FLAGS)
+
+    def test_cli_strict_blocks_a_defect_series_and_passes_the_clean_one(self):
+        def run(root, *args):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return tc.main(['analyze', str(root), *args])
+        for name, frames, expected in (('clean', [tfd.clean_scene()]*3, 0),
+                                       ('wedge', [tfd.clean_scene(), tfd.with_edge_wedge(tfd.clean_scene())], 1)):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root/'report.json'
+                for i, (a, m) in enumerate(self.series(frames, 30)):
+                    Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).save(root/f'frame_{i:04}.ppm')
+                    (root/f'frame_{i:04}.manifest.json').write_text(json.dumps(m), encoding='utf-8')
+                self.assertEqual(run(root, '--strict', '--json', str(output)), expected, name)
+                self.assertEqual('EDGE_BLACK_WEDGE' in json.loads(output.read_text(encoding='utf-8'))['flags'], bool(expected))
 
 
 if __name__ == '__main__':
