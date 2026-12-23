@@ -5497,8 +5497,6 @@ int main(int argc, char* argv[]) {
         }
     }
     while (!glfwWindowShouldClose(window)) {
-        if (!startup.accepts(boot.generation))
-            break;
         // Cover event polling, scenario driving and nested sweep renders. Scope
         // exit restores live input on completion, early exit and exceptions.
         const UiInputRouter::GameplayInputHold sweep_input_hold(
@@ -5507,6 +5505,8 @@ int main(int argc, char* argv[]) {
         // Release weather before any frame writer, including menu previews.
         authoringPreview.Restore(renderPipeline);
         g_app.hud.photoWeather.Restore(renderPipeline);
+        if (!startup.accepts(boot.generation))
+            break;
         if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
             LUMINUMBRA_CORE_ERROR("Benchmark content reference escapes inventoried trees");
             exit_code = 2;

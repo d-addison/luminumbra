@@ -5711,7 +5711,7 @@ class ParticleContributorTests(unittest.TestCase):
         self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
                       draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "50d6bfb52ab9080c8ace37e639860eb1a189cce7fda222e310bef64b196125ca")
+                         "15195bd15ca0a09d8310cadd63a1ff4d71b71e28b4c9aa0e0ca16045307f9dc1")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -5815,7 +5815,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_weather_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "bb2dc6c44e19422155eb2f4f12b406785a0b425e4e9228ab183140d405231974")
+                         "0b78c55fbdfb2f6749556d3b5b00abe46706f2daf69736fec130b711adeadd8c")
 
     def test_inactive_weather_and_missing_resources_skip_before_capture_setup(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -5832,7 +5832,9 @@ class WeatherOverlayContributorTests(unittest.TestCase):
                     self.assertEqual(skipped, weather_type == 0 or intensity <= 0.0)
         draw = self.draw()
         guards = re.findall(r"if \((.*?)\)\s*(?:\{\s*)?return;", draw.split("Shader* draw_shader")[0], re.S)
-        self.assertEqual(len(guards), 2)
+        self.assertEqual(len(guards), 3)
+        for registry in (False, True):
+            self.assertEqual(cpp_expression(guards[1], **{"ctx.registry": registry}), not registry)
         for present in (False, True):
             for valid in (False, True):
                 skipped = cpp_expression(guards[0], **{
@@ -5841,13 +5843,13 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         for scene in (0, 1):
             for opaque in (0, 1):
                 for quad in (0, 1):
-                    skipped = cpp_expression(guards[1], **{
+                    skipped = cpp_expression(guards[2], **{
                         "registry.valid(scene.target)": scene, "registry.valid(scene.opaque)": opaque,
                         "registry.valid(quad)": quad, "depth": True, "registry.valid(depth)": True,
                         "inputs.normal": True, "registry.valid(inputs.normal)": True,
                         "inputs.position": True, "registry.valid(inputs.position)": True})
                     self.assertEqual(skipped, not (scene and opaque and quad))
-        self.assertLess(draw.index(guards[1]), draw.index("GBufferDiagnosticCapture::Current()"))
+        self.assertLess(draw.index(guards[2]), draw.index("GBufferDiagnosticCapture::Current()"))
 
     def test_capture_restores_program_and_attachment_state_including_unwind(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -6823,7 +6825,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
 
     def test_authored_glow_bloom_knee_preserves_binary16_steps(self):
         storage = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
-        self.assertIn("&GBuffer::authored_texture, AttachmentAspect::Color5, StorageFormat::RGBA16F}",
+        self.assertIn('{"gbuffer_authored", "gbuffer.authored_emission", AttachmentAspect::Color5, '
+                      'StorageFormat::RGBA16F}',
                       compact(storage))
         backend = read(CLIENT / "rendering/rhi/gl/ResourceStorage.cpp")
         self.assertIn("case StorageFormat::RGBA16F: return {GL_RGBA16F, GL_RGBA, GL_FLOAT};",

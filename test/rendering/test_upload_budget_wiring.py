@@ -1642,7 +1642,11 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("chunk->near_terrain_snapshot.load(std::memory_order_acquire)", snapshots)
         self.assertIn("snapshot.near_terrain_snapshot.reset();",
                       body(snapshots, "if (version_after_metadata != snapshot.mesh_version)"))
-        self.assertEqual(self.header.count("std::shared_ptr<const World::NearTerrainMeshSnapshot>"), 2)
+        # The chunk snapshot keeps one reference; the backend upload payload keeps the other.
+        storage = read(RENDERING / "rhi/SceneStorage.h")
+        for owner in (self.header, storage):
+            self.assertEqual(
+                owner.count("std::shared_ptr<const World::NearTerrainMeshSnapshot>"), 1)
 
     def test_near_terrain_frame_capture_defers_dependency_validation(self):
         snapshots = body(self.pipeline, "RenderPipeline::build_chunk_snapshots(")
