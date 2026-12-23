@@ -3778,6 +3778,140 @@ TEST(RenderSmokeTest, ReversedDepthCloudMaskPreservesDistantGeometry) {
     glDeleteProgram(program);
 }
 
+// A flat leaf card has one normal, so nothing in its triangle shows that a distant
+// pixel also covers other leaves. The surface must turn matte with distance.
+TEST(RenderSmokeTest, DistantLeafCardsLoseTheirMirrorShine) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program = LinkProgram({"instanced_mesh", "instanced_mesh.vert", "g_buffer.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    const GLenum outputs[] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
+    glDrawBuffers(3, outputs);
+    glViewport(0, 0, FullscreenFloatProbe::width, FullscreenFloatProbe::width);
+    // The probe supplies positions. Every other mesh attribute is constant.
+    glDisableVertexAttribArray(1);
+    glVertexAttrib3f(1, 0, 0, 1);
+    glVertexAttrib2f(2, 0.5f, 0.5f);
+    glVertexAttrib3f(7, 1, 1, 1);
+    for (GLuint attribute = 8; attribute < 12; ++attribute)
+        glVertexAttrib4f(attribute, 0, 0, 0, 0);
+    constexpr float glossy = 0.3f;
+    std::array<GLuint, 3> textures{};
+    glGenTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    const std::array<glm::vec4, 4> lut{};
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 4, 0, GL_RGBA, GL_FLOAT, lut.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    const std::array<glm::vec4, 2> layers{glm::vec4(0.2f, 0.4f, 0.1f, 1.0f),
+                                          glm::vec4(1.0f, glossy, 0.0f, 1.0f)};
+    for (const std::size_t layer : {0u, 1u}) {
+        glActiveTexture(layer == 0 ? GL_TEXTURE1 : GL_TEXTURE6);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, textures[layer + 1]);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                     0,
+                     GL_RGBA32F,
+                     1,
+                     1,
+                     1,
+                     0,
+                     GL_RGBA,
+                     GL_FLOAT,
+                     glm::value_ptr(layers[layer]));
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    glUseProgram(program);
+    SetMat4Identity(program, "view");
+    SetMat3Identity(program, "u_normalViewMatrix");
+    glUniform1i(glGetUniformLocation(program, "u_materialId"), 3);
+    glUniform1i(glGetUniformLocation(program, "u_skinnedAlbedoLayer"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_staticSurfaceLayer"), 0);
+    for (const char* name :
+         {"u_terrainTextures", "u_terrainNormals", "u_terrainRoughness", "u_skinnedTextures"})
+        glUniform1i(glGetUniformLocation(program, name), 1);
+    glDisable(GL_CULL_FACE);
+    // The same 32-pixel view spans `metres`, so one pixel covers metres / 32.
+    const auto roughness = [&](float metres, int alpha_test) {
+        const glm::mat4 model = glm::scale(glm::mat4(1.0f), glm::vec3(metres * 0.5f));
+        const glm::mat4 projection = glm::scale(glm::mat4(1.0f), glm::vec3(2.0f / metres));
+        for (GLuint column = 0; column < 4; ++column)
+            glVertexAttrib4fv(3 + column, glm::value_ptr(model[static_cast<int>(column)]));
+        glUniformMatrix4fv(
+            glGetUniformLocation(program, "projection"), 1, GL_FALSE, glm::value_ptr(projection));
+        glUniform1i(glGetUniformLocation(program, "u_alphaTest"), alpha_test);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const auto pixels = probe.draw();
+        EXPECT_NEAR(pixels[9].g, 0.4f, 1e-3f) << "the filter must not change leaf colour";
+        return pixels[9].a;
+    };
+    EXPECT_NEAR(roughness(0.02f, 3), glossy, 0.01f) << "a close leaf keeps its shine";
+    EXPECT_GT(roughness(1.0f, 3), glossy + 0.2f) << "a distant leaf still acts as a mirror";
+    EXPECT_NEAR(roughness(1.0f, 0), glossy, 1e-3f) << "bark is not a field of leaves";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    glDeleteProgram(program);
+}
+
+// A distant-tree atlas texel stores one normal for several leaves. Where the
+// surrounding texels disagree, the glossy leaf must widen or low sun leaves white dots.
+TEST(RenderSmokeTest, TreeImpostorRoughensWhereNeighbouringLeavesDisagree) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program =
+        LinkProgram({"tree_impostor", "tree_impostor.vert", "tree_impostor.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    constexpr int size = FullscreenFloatProbe::width;
+    // One atlas tile fills the view, one texel per pixel. The probe reads its lowest row.
+    glViewport(0, 0, size, size);
+    const GLenum outputs[] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
+    glDrawBuffers(3, outputs);
+    const glm::mat4 identity(1.0f);
+    for (GLuint column = 0; column < 4; ++column) {
+        glDisableVertexAttribArray(column);
+        glVertexAttrib4fv(column, glm::value_ptr(identity[static_cast<int>(column)]));
+    }
+    glDisableVertexAttribArray(4);
+    glVertexAttrib4f(4, 1, 1, 1, 1);
+    glUseProgram(program);
+    for (const char* matrix : {"u_view", "u_proj", "u_prev_view_proj"})
+        glUniformMatrix4fv(
+            glGetUniformLocation(program, matrix), 1, GL_FALSE, glm::value_ptr(identity));
+    glUniform3f(glGetUniformLocation(program, "u_cameraPos"), 0, 0, 5);
+    glUniform1f(glGetUniformLocation(program, "u_radius"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_grid"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_albedo"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_normal"), 1);
+    // Columns 0-9 share one direction, 10-19 alternate 45 degrees left and right,
+    // and column 26 stands alone in empty background.
+    constexpr float glossy = 0.3f;
+    std::vector<glm::vec4> albedo, normal;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const bool covered = x < 20 || x == 26;
+            const float lean = x < 10 || x >= 20 ? 0.5f : (x % 2 == 0 ? 0.25f : 0.75f);
+            albedo.push_back(covered ? glm::vec4(0.2f, 0.4f, 0.1f, 1.0f) : glm::vec4(0.0f));
+            normal.push_back(covered ? glm::vec4(lean, 0.5f, glossy, 1.0f) : glm::vec4(0.0f));
+        }
+    }
+    probe.texture(0, albedo, size);
+    probe.texture(1, normal, size);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const auto pixels = probe.draw();
+    for (const std::size_t agreeing : {2u, 4u, 7u, 26u})
+        EXPECT_NEAR(pixels[agreeing].a, glossy, 1e-3f) << agreeing;
+    for (const std::size_t mixed : {12u, 13u, 16u, 17u})
+        EXPECT_GT(pixels[mixed].a, glossy + 0.2f) << mixed;
+    // The filter changes only the shine, never the leaf colour.
+    EXPECT_NEAR(pixels[13].g, 0.4f, 1e-3f);
+    EXPECT_FLOAT_EQ(pixels[23].a, 0.0f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
