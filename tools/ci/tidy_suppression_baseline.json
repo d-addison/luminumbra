@@ -96,7 +96,7 @@
         "readability-function-cognitive-complexity"
       ],
       "scope": [],
-      "target": "static bool CaptureTimelapseFrame ( ClientAppContext & g_app , GLFWwindow * window , GameState currentState , bool presentation_ready , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , const luminumbra : : core : : ResolvedGraphics & graphics , ProcgenPlantState & g_procgen ) {"
+      "target": "static bool CaptureTimelapseFrame ( ClientAppContext & g_app , const Rhi : : WindowHost & window_host , GLFWwindow * window , GameState currentState , bool presentation_ready , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , const luminumbra : : core : : ResolvedGraphics & graphics , ProcgenPlantState & g_procgen ) {"
     },
     {
       "path": "src/luminumbra_client/main_client.cpp",
@@ -552,7 +552,8 @@
         "cppcoreguidelines-avoid-non-const-global-variables"
       ],
       "scope": [],
-      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"    }
+      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"
+    }
   ],
   "tracked_global_tus": []
 }
