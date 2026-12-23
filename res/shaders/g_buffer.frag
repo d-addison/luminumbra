@@ -944,6 +944,16 @@ void main()
     float material_id_normalized = float(fs_in.MaterialID) / 255.0;
     gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, 0.0, material_id_normalized);
 
+    // A cutout leaf is one flat card about 4 cm wide. Neither its normal map nor the
+    // derivatives inside its triangle see the other leaves sharing a distant pixel, so
+    // low sun leaves white dots. Those leaves face any way on this side, and directions
+    // spread over a hemisphere average to half length. Close leaves keep their shine.
+    if (u_alphaTest == 3) {
+        const float leafWidth = 0.04;
+        float pixel = min(length(worldDx), length(worldDy));
+        normalLength *= 1.0 - 0.5 * clamp(pixel / leafWidth, 0.0, 1.0);
+        normalMapped = true;
+    }
     // Specular AA: widen normal-mapped roughness by the in-pixel normal variance.
     roughness = filteredRoughness(roughness, worldN, normalLength, normalMapped);
     vec3 variation = propWear(fs_in.PropVariation, fs_in.PropStory);

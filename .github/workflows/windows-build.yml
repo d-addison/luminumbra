@@ -101,7 +101,9 @@ jobs:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 4G
+      # About nine full builds. At 4G the directory held under two, so each
+      # build evicted entries it still needed (up to 211 cleanups per build).
+      CCACHE_MAXSIZE: 20G
       # Only the main configure opts in via command-line launchers. Captures
       # and packaging must not inherit a launcher from the environment.
       CMAKE_C_COMPILER_LAUNCHER: ""
@@ -340,6 +342,11 @@ jobs:
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers
           cmake --build --preset release --parallel 4
+          # Print hits, size and evictions now: a job cancelled in its tests
+          # still shows what its compile cost. Statistics never fail the job.
+          if ($compilerLaunchers.Count -ne 0) {
+            try { ccache -s -v } catch { Write-Host "ccache statistics unavailable: $_" }
+          }
           # Require the file-only production writer/oracle integration even
           # when optional PowerShell discovery would omit it from the suite.
           ctest --preset release --no-tests=error `

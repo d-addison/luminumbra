@@ -4604,7 +4604,10 @@ class AerialIlluminationTests(unittest.TestCase):
         self.assertEqual(mist, 'const vec3 weights = vec3(0.2126, 0.7152, 0.0722); '
                          'vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35); '
                          'float illumination = max(dot(inscatter, weights), 0.0); '
-                         'return pale * min(1.0, illumination / max(dot(pale, weights), 1e-4));')
+                         'return pale * min(MIST_RADIANCE, illumination / max(dot(pale, weights), 1e-4));')
+        self.assertIn('const float MIST_RADIANCE = 0.35;', shader)
+        self.assertIn('kMistRadiance = 0.35f;', mirror)
+        self.assertIn('std::min(kMistRadiance, illumination', mirror)
         self.assertEqual(compact(body(shader, 'float aerialLitOpacity(')),
                          'return smoothstep(0.01, 0.08, skyLuminance);')
         self.assertIn('illumination / std::max(glm::dot(pale, weights), 1e-4f)', mirror)

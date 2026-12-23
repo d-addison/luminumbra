@@ -2897,6 +2897,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             const auto parameters = [&](Rhi::ProgramHandle) {
                 impostor_program->setInt("u_lodFade", atlas.fade);
                 impostor_program->setMat4("u_proj", static_proj);
+                SetSpecularAntialiasing(*impostor_program, m_specular_aa);
                 UploadImpostorParameters(*impostor_program,
                                          ctx,
                                          input,
