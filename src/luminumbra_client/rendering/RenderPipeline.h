@@ -612,6 +612,10 @@ public:
     void set_authored_static_draws(std::shared_ptr<const StaticDrawSnapshot> draws) {
         m_authored_draws = std::move(draws);
     }
+    // Set before startup when the world places kits, so the authored program is prewarmed.
+    void set_world_static_draws(bool enabled) {
+        m_world_static_draws = enabled;
+    }
     // Const diagnostic of the camera that produced the prepared frame. The live
     // camera may already have moved when CLI capture runs after rendering.
     const FarReplayCamera* capture_camera() const {
@@ -1870,6 +1874,7 @@ private:
     // runs and the lighting color blits through unchanged (byte-identical default render).
     bool m_taau_enabled = true;
     std::shared_ptr<const StaticDrawSnapshot> m_authored_draws;
+    bool m_world_static_draws = false;
     std::unique_ptr<RenderView> m_authored_view;
     glm::vec2 m_taau_jitter_ndc =
         glm::vec2(0.0f); // current-frame sub-pixel projection jitter (NDC); (0,0) when OFF

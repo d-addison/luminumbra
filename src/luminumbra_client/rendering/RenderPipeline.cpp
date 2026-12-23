@@ -1348,7 +1348,9 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
-    ctx.render_view = m_authored_view.get();
+    // With temporal resolve or render scale, lighting reads the depth and jitter of the
+    // whole scene through the camera, as it does without authored draws.
+    ctx.render_view = m_taau_enabled || m_render_scale != 1.0f ? nullptr : m_authored_view.get();
     if (m_gbuffer_pass->gbuffer().authored_texture)
         ctx.authored_surface = GlResources::legacy_texture(
             m_render_registry, "gbuffer_authored", m_gbuffer_pass->gbuffer().authored_texture);
@@ -3975,9 +3977,6 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         }
         m_authored_view.reset();
         if (m_authored_draws && !m_authored_draws->draws.empty()) {
-            if (m_taau_enabled || m_render_scale != 1.0f)
-                throw std::invalid_argument(
-                    "Authored static draws require scale 1 and TAAU disabled");
             RenderViewDescription description;
             const glm::mat4 view = camera.GetViewMatrix();
             const glm::mat4 projection =
@@ -3989,8 +3988,17 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 description.view[i] = glm::value_ptr(view)[i];
                 description.projection[i] = glm::value_ptr(projection)[i];
             }
-            description.width = m_screen_width;
-            description.height = m_screen_height;
+            // The validated view culls and measures without jitter. The raster projection
+            // below is the one every other G-buffer writer uses.
+            description.projection[8] = 0;
+            description.projection[9] = 0;
+            description.width = gbuffer_ctx.internal_w();
+            description.height = gbuffer_ctx.internal_h();
+            // Render scale rounds each axis, so match the validated aspect to that extent.
+            const bool own_raster = m_taau_enabled || m_render_scale != 1.0f;
+            if (own_raster)
+                description.projection[0] =
+                    description.projection[5] * description.height / description.width;
             description.near_plane = camera.GetNearPlane();
             description.far_plane = camera.GetFarPlane();
             description.revision =
@@ -3998,6 +4006,20 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             m_authored_view = std::make_unique<RenderView>(RenderView::Validate(description));
             gbuffer_input.authored_draws = m_authored_draws;
             gbuffer_input.authored_view = m_authored_view.get();
+            gbuffer_input.authored_frustum_cull = true;
+            if (own_raster) {
+                const auto jitter = gbuffer_ctx.taau_jitter_ndc;
+                auto raster = projection;
+                if (!gbuffer_ctx.far_world_ladder) {
+                    raster[2][0] += jitter.x;
+                    raster[2][1] += jitter.y;
+                }
+                // The ladder adds its jitter with the opposite raster sign. See g_buffer.frag.
+                gbuffer_input.authored_temporal =
+                    StaticTemporalView{raster,
+                                       gbuffer_ctx.prev_view_proj,
+                                       gbuffer_ctx.far_world_ladder ? -jitter : jitter};
+            }
         }
         // G-buffer submission also records the successful live draws supporting props.
         // Shadow submission keeps the same cull/draw sequence without publishing support.
@@ -4626,6 +4648,11 @@ void RenderPipeline::prewarm_lazy_programs() {
         {"instance_cull,hiz_pyramid",
          [](RenderPipeline& pipeline, const RenderContext&) {
              pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
+         }},
+        {"static_asset",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             if (pipeline.m_world_static_draws)
+                 pipeline.m_gbuffer_pass->prewarm_world_draws(pipeline.m_root_path);
          }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {
