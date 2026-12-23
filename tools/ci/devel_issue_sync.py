@@ -25,8 +25,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # Each run reconciles merges from the last 48 hours, so a run dropped by the
 # one-pending concurrency group or a late hourly schedule is covered by the next.
 # Devel peaked at 55 merges in 48 hours (172 in seven days, 2026-11-30); discovery
-# scans at most 10 * 100 pulls and allows 300 merges. Each merge names at most 20
-# issues; naming more fails the run after the first 20 are reconciled. One listing
+# scans at most 10 * 100 pulls and allows 300 merges. Each merge names at most 100
+# issues (a batch landing has named 36); naming more fails the run after the first
+# 100 are reconciled. One listing
 # of all issue states in creation order (at most 40 pages) tells the run which
 # named issues can still need work, so already-closed issues cost no request.
 # Each open issue costs one GET and up to 10 comment-page GETs. Without a landing
@@ -80,7 +81,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 MAX_EVENT_BYTES = 25 * 1024 * 1024
 MAX_BODY_CHARS = 65536
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
-MAX_ISSUES = 20
+MAX_ISSUES = 100
 MAX_PULLS = 300
 MAX_PULL_PAGES = 10
 MAX_COMMENT_PAGES = 10
