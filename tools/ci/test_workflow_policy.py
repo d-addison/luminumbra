@@ -1078,7 +1078,8 @@ def aggregate_invalid_expression(producer):
                        "(needs.anomaly-sweep.result != 'success' && "
                        "(needs.anomaly-sweep.result != 'skipped' || needs.changes.outputs.needs_cpp != 'false'))")
     if producer == "windows-msvc":
-        expression += " || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')"
+        for dependency in ("windows-msvc-hosted-build", "windows-msvc-hosted-tests", "windows-msvc-python-contracts"):
+            expression += f" || (needs.{dependency}.result != 'success' && needs.{dependency}.result != 'skipped')"
     if producer == "asan-shard":
         expression += " || (needs.fast-lane.result != 'success' && needs.fast-lane.result != 'skipped')"
     return expression
@@ -1109,6 +1110,10 @@ def evaluate_condition(expression, dependencies, *, cancelled=False, failed=None
     return bool((count or status["success"]) and
                 eval(expression, {"__builtins__": {}, "contains": lambda items, item:
                                   item.lower() in [entry.lower() for entry in items]}, {}))
+
+
+MSVC_COMPANIONS = {name: "success" for name in (
+    "windows-msvc-hosted-build", "windows-msvc-hosted-tests", "windows-msvc-python-contracts")}
 
 
 def native_jobs(workflows):
@@ -1691,7 +1696,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         daily = (ROOT / ".github/workflows/windows-daily.yml").read_text(encoding="utf-8")
         reusable = self.workflows["windows-build.yml"]
         ci = jobs(self.workflows["ci.yml"])
-        moved = {"windows-msvc", "windows-msvc-python-contracts", "windows-ucrt64", "windows-msvc-result", "windows-ucrt64-result"}
+        moved = {"windows-msvc", "windows-msvc-objects", "windows-msvc-hosted-build", "windows-msvc-hosted-tests",
+                 "windows-msvc-python-contracts", "windows-ucrt64", "windows-msvc-result", "windows-ucrt64-result"}
         self.assertTrue(moved.isdisjoint(ci))
         for job in ci.values():
             self.assertTrue(moved.isdisjoint(re.findall(r"[\w-]+", value(job, "needs", 4) or "")))
@@ -1716,14 +1722,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(report, "GH_TOKEN", 10), "${{ github.token }}")
         self.assertEqual(value(report, "BUILD_RESULT", 10), "${{ needs.build.result }}")
         self.assertIn("windows_daily_report.py", report)
-        hosted_shard = jobs(daily)["hosted-msvc-shard"]
+        hosted_shard = jobs(reusable)["windows-msvc-hosted-build"]
         self.assertEqual(value(hosted_shard, "runs-on", 4), "windows-2025")
-        self.assertIsNone(value(hosted_shard, "needs", 4))
-        self.assertEqual(value(hosted_shard, "name", 4), "Windows / Hosted MSVC compile shard ${{ matrix.shard }}/3")
+        # It must not wait for the self-hosted runner.
+        self.assertEqual(value(hosted_shard, "needs", 4), "changes")
+        self.assertEqual(value(hosted_shard, "name", 4), "Windows / Hosted MSVC compile shard ${{ matrix.shard }}/4")
+        self.assertIn("name: hosted-msvc-shard-${{ matrix.shard }}-${{ needs.changes.outputs.head_sha }}"
+                      "-${{ github.run_id }}-${{ github.run_attempt }}", hosted_shard)
         job_header = hosted_shard.split("\n    steps:\n", 1)[0]
         self.assertNotIn("runner.", job_header)
-        self.assertIn("github.event_name == 'schedule' && 'devel'", hosted_shard)
-        self.assertIn("github.event.pull_request.head.sha", hosted_shard)
+        # The routing job resolved the candidate once for every lane.
+        self.assertEqual(value(steps(hosted_shard)[0], "ref", 10), "${{ needs.changes.outputs.head_sha }}")
         self.assertIn('cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl', hosted_shard)
         self.assertIn("cmake --build --preset release --parallel 4", hosted_shard)
         self.assertNotIn("ctest", hosted_shard.lower())
@@ -1732,7 +1741,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn(">> $env:GITHUB_STEP_SUMMARY", hosted_shard)
         hosted = jobs(daily)["hosted-msvc"]
         self.assertEqual(value(hosted, "runs-on", 4), "windows-2025")
-        self.assertEqual(value(hosted, "needs", 4), "[hosted-msvc-shard]")
+        # Needing the whole build would delay release evidence behind self-hosted jobs.
+        self.assertIsNone(value(hosted, "needs", 4))
+        self.assertEqual(value(hosted, "actions", 6), "read")
+        self.assertNotIn("write", hosted.split("\n    steps:\n", 1)[0])
+        self.assertIn("tools/ci/windows_handoff.py identity", hosted)
         self.assertEqual(value(hosted, "name", 4), "Windows / Hosted MSVC compile")
         self.assertIn("github.event_name == 'schedule' && 'devel'", hosted)
         self.assertIn("github.event.pull_request.head.sha", hosted)
@@ -1781,7 +1794,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 condition = value(job, "if", 4)
                 self.assertIn("(" + WINDOWS_GUARD + ")", condition, job_id)
                 if workflow == reusable:
-                    if job_id == "windows-msvc-python-contracts":
+                    if job_id in ("windows-msvc-hosted-build", "windows-msvc-hosted-tests"):
+                        self.assertEqual(value(job, "runs-on", 4), "windows-2025")
+                    elif job_id in ("changes", "windows-msvc-python-contracts"):
                         self.assertEqual(
                             value(job, "runs-on", 4),
                             "${{ fromJSON(inputs.python_runner != '' && inputs.python_runner || inputs.runner) }}",
@@ -1819,8 +1834,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                 if workflow == daily and event == "pull_request" and action == "labeled":
                                     # Only adding windows-proof itself admits a label event.
                                     expected = expected and label == "windows-proof"
-                                if job_id in ("windows-msvc", "windows-ucrt64", "windows-msvc-python-contracts"):
+                                if job_id in ("windows-msvc", "windows-msvc-objects", "windows-msvc-hosted-build",
+                                              "windows-msvc-hosted-tests", "windows-ucrt64", "windows-msvc-python-contracts"):
                                     expected = expected and classification == "success" and bool(head_sha)
+                                if job_id in ("windows-msvc-objects", "windows-msvc-hosted-tests"):
+                                    # Qualification keeps the whole suite on the self-hosted lane.
+                                    expected = expected and event != "workflow_dispatch"
                                 if job_id == "report" and event == "pull_request":
                                     expected = False
                                 with self.subTest(job=job_id, event=event, head=head_repo, labels=labels, action=action,
@@ -1938,8 +1957,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     self.assertIn(output, job)
                 continue
             checkout = next(step for step in steps(job) if "uses: actions/checkout@" in step)
-            self.assertEqual(value(checkout, "clean", 10), "true")
             self.assertEqual(value(checkout, "ref", 10), "${{ needs.changes.outputs.head_sha }}")
+            if job_id in ("windows-msvc-hosted-build", "windows-msvc-hosted-tests"):
+                # A fresh hosted machine has no reused workspace or local compiler cache.
+                self.assertNotIn("$env:LOCALAPPDATA", job)
+                self.assertNotIn("ccache", job.lower())
+                continue
+            self.assertEqual(value(checkout, "clean", 10), "true")
             preflight = next(step for step in steps(job) if "--lane host-" in step or "--lane aggregate" in step)
             self.assertIsNone(value(preflight, "continue-on-error", 8))
             self.assertIsNone(value(preflight, "if", 8))
@@ -1953,6 +1977,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertIn("$env:LOCALAPPDATA", job)
                 # A full MSVC build stores more than 4G once revisions differ; UCRT64 holds about 2G.
                 self.assertEqual(value(job, "CCACHE_MAXSIZE", 6), "4G" if job_id == "windows-ucrt64" else "20G")
+                if job_id == "windows-msvc-objects":
+                    self.assertNotIn("Stage software OpenGL", job)
+                    continue
                 self.assertLess(job.index(preflight), job.index("      - name: Stage software OpenGL"))
                 self.assertIn("try { Remove-Item -Recurse -Force $mesaRoot -ErrorAction Stop }", job)
         ucrt = jobs(reusable)["windows-ucrt64"]
@@ -2723,7 +2750,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         msvc, = [step for step in steps(windows["windows-msvc"])
                  if step.startswith("      - name: Configure, build, and test\n")]
         run = value(msvc, "run", 8)
-        configure = run[run.index("cmake --preset release "):run.index("\ncmake --build")]
+        configure = run[run.index("cmake --preset release "):run.index("\nif (${{ matrix.shard }} -eq 0) {\n  cmake --build")]
         self.assertEqual(configure,
                          'cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl '
                          '"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `\n'
@@ -2863,13 +2890,18 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_relocated_windows_job_definitions_are_pinned(self):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
-            "changes": "cde04fe1b54c923676238583c77a569680b84c25fc8066a8e546eb3b94209a34",
+            "changes": "7539f2dfee8a7b6603e712ed3df06a848fd0a69eb2b31c6e3d65d347ade81e91",
+            # MSVC tests are split between hosted and self-hosted shards. The self-hosted jobs keep a 20G
+            # compiler cache and report its use after the build.
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job; updated for #2419.
-            "windows-msvc": "62f5629fa610b955eccd632e4e280574c1b5e671df72190516d7ab1a4fa4a2fb",
+            "windows-msvc": "1aa0a373296c48fb819ea9d3501656924a578b6df1b83f876b1da5c24742f7f3",
+            "windows-msvc-objects": "72baf0ae742ff3120986ee6b19e20304d9237b4cc185f4e97dee026fe12c735c",
+            "windows-msvc-hosted-build": "1de24113f0d2c71ffe336d46a64131799081fddc2a23b859119631fa71aef558",
+            "windows-msvc-hosted-tests": "216a5afc2367b49485651d9a34336a988965105f75ed72dd2b1fa0e4a278a016",
             "windows-msvc-python-contracts": "e4efb33eae204a9d047a9067107fbe27a0a43f9a19c70de2d4acdfe97b38ffde",
             "windows-ucrt64": "575c2cafa6fc952f00a7affee28b3cdab6bb2b73e62c5c192ccb3648e3e9074f",
-            "windows-msvc-result": "fd6e257b35ce7f37dd847e43230e35bc3d5cd886260e414508c618ffb87b1a3f",
+            "windows-msvc-result": "00fc4ba40f0ce853556ba3052c26e7a9313095ae64c2ba60fe3b4d1cef1f3dc1",
             "windows-ucrt64-result": "32c46a2ac2c306ea76d9e94208b48fe24ca0df41f1ccd8e29987aac6102bc87e",
         }
         actual = jobs(self.workflows["windows-build.yml"])
@@ -3098,7 +3130,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(value(ci[job_id], "needs", 4), "changes")
                 self.assertEqual(value(ci[job_id], "if", 4),
                                  ci_event_condition(f"!cancelled() && needs.changes.outputs.{route} != 'false' && (" + READY + ")"))
-        self.assertEqual(value(ci["windows-msvc"], "needs", 4), "changes")
+        self.assertEqual(value(ci["windows-msvc"], "needs", 4), "[changes, windows-msvc-objects]")
+        # The cache warm-up only saves time: the shards do not read its result.
+        self.assertNotIn("needs.windows-msvc-objects.", self.workflows["windows-build.yml"])
         self.assertEqual(value(ci["windows-msvc"], "if", 4), "${{ (" + WINDOWS_GUARD + ") && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (" + READY + ")) }}")
         self.assertEqual(value(ci["tidy"], "needs", 4), "[changes, tidy-shard]")
         self.assertEqual(value(ci["tidy"], "if", 4), ci_event_condition("(!cancelled() || " + aggregate_invalid_expression("tidy-shard") + ") && (" + READY + ")"))
@@ -3500,7 +3534,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                  "${{ (!cancelled() || " + aggregate_invalid_expression(job_id) + ") }}" if job_id.startswith("windows-") else
                                  ci_event_condition("!cancelled() || " + aggregate_invalid_expression(job_id)))
                 self.assertEqual(value(aggregate, "needs", 4), "[changes, linux, python-contracts, anomaly-sweep]" if job_id == "linux" else
-                                 "[changes, windows-msvc, windows-msvc-python-contracts]" if job_id == "windows-msvc" else f"[changes, {job_id}]")
+                                 "[changes, windows-msvc, windows-msvc-hosted-build, windows-msvc-hosted-tests, windows-msvc-python-contracts]" if job_id == "windows-msvc" else f"[changes, {job_id}]")
                 self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
                 self.assertEqual(self.workflows["windows-build.yml" if job_id.startswith("windows-") else "ci.yml"].count("    name: " + title + "\n"), 1)
                 self.assertIsNone(value(producer, "continue-on-error", 4))
@@ -3557,6 +3591,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(value(merge, "run", 8).count("check_ctest_junit.py"), 1)
                 if profile == "gcc":
                     self.assertNotIn("--full", merge)
+                elif profile == "msvc":
+                    # Qualification merges its one full shard; every other run merges both lanes.
+                    script = value(merge, "run", 8)
+                    qualification, split = script.split("\nelse\n", 1)
+                    split = split.split("\nfi\n", 1)[0]
+                    self.assertIn('if [ "$CI_QUALIFICATION" = true ]; then\n', qualification)
+                    self.assertRegex(qualification, r"ctest_shards\.py merge --profile msvc [^;]*--full")
+                    self.assertNotIn("windows_split.py", qualification)
+                    self.assertNotIn("ctest_shards.py", split)
+                    self.assertIn("windows_split.py merge --self-hosted build/msvc-shards "
+                                  "--hosted build/msvc-hosted-shards", split)
                 else:
                     self.assertIn('if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi', merge)
                     self.assertIn('"${full[@]}"', merge)
@@ -3786,7 +3831,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             ("windows-msvc", "Configure, build, and test"): (
                 1, "pwsh", "${{ needs.changes.outputs.needs_cpp != 'false' }}"),
             ("windows-msvc", "Validate dormant and enabled Windows packaging"): (
-                2, "pwsh", "${{ needs.changes.outputs.needs_cpp != 'false' && "
+                2, "pwsh", "${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard != 2 && "
                 "(github.ref_name == 'main' || github.base_ref == 'main') }}"),
             ("windows-ucrt64", "Configure"): (1, "msys2 {0}", None),
         }
@@ -4266,7 +4311,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                         dependencies["python-contracts"] = "success"
                         dependencies["anomaly-sweep"] = "success"
                     if producer == "windows-msvc":
-                        dependencies["windows-msvc-python-contracts"] = "success"
+                        dependencies.update(MSVC_COMPANIONS)
                     if producer == "asan-shard":
                         dependencies["fast-lane"] = "success"
                     invalid = classification != "success" or result not in ("success", "skipped")
@@ -4294,7 +4339,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     dependencies["python-contracts"] = "success"
                     dependencies["anomaly-sweep"] = "success"
                 if producer == "windows-msvc":
-                    dependencies["windows-msvc-python-contracts"] = "success"
+                    dependencies.update(MSVC_COMPANIONS)
                 if producer == "asan-shard":
                     dependencies["fast-lane"] = "success"
                 self.assertTrue(evaluate_condition(condition, dependencies))
@@ -4558,7 +4603,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
             self.assertEqual(value(aggregate, "needs", 4),
                              "[changes, fast-lane, asan-shard]" if shard_id == "asan-shard"
                              else "[changes, linux, python-contracts, anomaly-sweep]" if shard_id == "linux"
-                             else "[changes, windows-msvc, windows-msvc-python-contracts]" if shard_id == "windows-msvc"
+                             else "[changes, windows-msvc, windows-msvc-hosted-build, windows-msvc-hosted-tests, windows-msvc-python-contracts]" if shard_id == "windows-msvc"
                              else f"[changes, {shard_id}]")
             self.assertIsNone(value(aggregate, "continue-on-error", 4))
             refusal = next(step for step in steps(aggregate)
@@ -4604,6 +4649,8 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
                           ("needs.anomaly-sweep.result", "success"), ("needs.changes.outputs.needs_cpp", "true"),
                           ("needs.changes.outputs.needs_native", "true"),
                           ("needs.windows-msvc-python-contracts.result", "success"),
+                          ("needs.windows-msvc-hosted-build.result", "success"),
+                          ("needs.windows-msvc-hosted-tests.result", "success"),
                           ("github.event_name", event), ("github.event.pull_request.draft", False)):
             rendered = rendered.replace(key, repr(item))
         rendered = re.sub(r"!(?!=)", "not ", rendered.replace("false", "False"))
@@ -4929,7 +4976,7 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
         self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests --jobs 2")
         aggregate = ci["windows-msvc-result"]
         self.assertEqual(value(aggregate, "name", 4), "Windows / MSVC")
-        self.assertEqual(value(aggregate, "needs", 4), "[changes, windows-msvc, windows-msvc-python-contracts]")
+        self.assertEqual(value(aggregate, "needs", 4), "[changes, windows-msvc, windows-msvc-hosted-build, windows-msvc-hosted-tests, windows-msvc-python-contracts]")
         refusal = next(step for step in steps(aggregate) if "name: Reject invalid dependencies" in step)
         gate = next(step for step in steps(aggregate) if "name: Require expected Python contracts" in step)
         self.assertIsNone(value(gate, "if", 8))
@@ -4943,7 +4990,8 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
         for result, cpp, python, cancelled in product(
                 ("success", "failure", "cancelled", "skipped", "", "unknown"),
                 ("true", "false", "", "unknown"), ("true", "false", "", "unknown"), (False, True)):
-            dependencies = {"changes": "success", "windows-msvc": "success", "windows-msvc-python-contracts": result}
+            dependencies = {"changes": "success", "windows-msvc": "success", **MSVC_COMPANIONS,
+                            "windows-msvc-python-contracts": result}
             invalid = result not in ("success", "skipped")
             with self.subTest(result=result, cpp=cpp, python=python, cancelled=cancelled):
                 self.assertEqual(evaluate_condition(windows_condition(value(aggregate, "if", 4)), dependencies,
@@ -6276,7 +6324,7 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
         events = "\n".join(line for line in triggers.splitlines() if not line.lstrip().startswith("#"))
         self.assertEqual(events.strip(),
                          "workflow_run:\n"
-                         "    workflows: [CI, AddressSanitizer, Performance observations, Daily Windows]\n"
+                         "    workflows: [CI, AddressSanitizer, Performance observations]\n"
                          "    types: [completed]")
         self.assertEqual(value(self.workflow, "group", 2), "cache-cleanup")
         self.assertEqual(value(self.workflow, "cancel-in-progress", 2), "false")
@@ -6294,7 +6342,7 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
             )
             if saves or package_cache:
                 writers.add(value(workflow, "name", 0))
-        self.assertEqual(writers, {"CI", "AddressSanitizer", "Performance observations", "Daily Windows"})
+        self.assertEqual(writers, {"CI", "AddressSanitizer", "Performance observations"})
         completions = value(self.workflow, "workflows", 4).strip("[]").split(", ")
         self.assertEqual(set(completions), writers)
 
@@ -9039,7 +9087,7 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
     def test_windows_proof_runs_only_for_its_label_and_never_cancels_on_other_events(self):
         daily = self.workflows["windows-daily.yml"]
         group, cancel = value(daily, "group", 2), value(daily, "cancel-in-progress", 2)
-        build, hosted_shard, hosted = jobs(daily)["build"], jobs(daily)["hosted-msvc-shard"], jobs(daily)["hosted-msvc"]
+        build, hosted = jobs(daily)["build"], jobs(daily)["hosted-msvc"]
         for event, head_repo, labels, action, label in product(
                 ("schedule", "workflow_dispatch", "pull_request"), ("owner/repo", "fork/repo"),
                 ((), ("windows-proof",), ("windows-proof", "other"), ("other",)),
@@ -9050,7 +9098,7 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
             with self.subTest(event=event, head=head_repo, labels=labels, action=action, label=label):
                 self.assertEqual(actions_eval(group, context),
                                  "windows-daily-pr-42" if proof else "windows-daily-run-99")
-                for job in (build, hosted_shard, hosted):
+                for job in (build, hosted):
                     self.assertEqual(bool(actions_eval(value(job, "if", 4), context)),
                                      event != "pull_request" or proof)
         self.assertEqual(cancel, "${{ github.event_name == 'pull_request' }}")

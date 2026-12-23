@@ -88,6 +88,8 @@ PYTHON_TESTS = (
     "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
+    "tools/ci/test_windows_split.py",
+    "tools/ci/test_windows_handoff.py",
     "tools/ci/test_ctest_headroom.py",
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
