@@ -135,51 +135,6 @@
       "target": "int main ( int argc , char * argv [ ] ) {"
     },
     {
-      "path": "src/luminumbra_client/rendering/CaptureHooks.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "patterns": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "scope": [
-        "namespace Luminumbra : : Rendering",
-        "namespace"
-      ],
-      "target": "void * g_injected_renderdoc_api = nullptr ;"
-    },
-    {
-      "path": "src/luminumbra_client/rendering/CaptureHooks.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "patterns": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "scope": [
-        "namespace Luminumbra : : Rendering",
-        "namespace"
-      ],
-      "target": "void * g_injected_pix_api = nullptr ;"
-    },
-    {
-      "path": "src/luminumbra_client/rendering/CaptureHooks.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "patterns": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "scope": [
-        "namespace Luminumbra : : Rendering",
-        "namespace"
-      ],
-      "target": "void * g_injected_nsight_api = nullptr ;"
-    },
-    {
       "path": "src/luminumbra_common/core/CrashReport.cpp",
       "directive": "NOLINTNEXTLINE",
       "checks": [
@@ -552,7 +507,8 @@
         "cppcoreguidelines-avoid-non-const-global-variables"
       ],
       "scope": [],
-      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"    }
+      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"
+    }
   ],
   "tracked_global_tus": []
 }
