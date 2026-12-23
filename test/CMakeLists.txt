@@ -360,6 +360,10 @@ target_compile_definitions(net_sockets_transport_test PRIVATE LUMINUMBRA_ENABLE_
 target_link_libraries(net_sockets_transport_test PRIVATE gtest_main spdlog::spdlog)
 luminumbra_configure_first_party_target(net_sockets_transport_test)
 
+add_executable(server_discovery_directory_test net/server_discovery_directory_test.cpp)
+target_link_libraries(server_discovery_directory_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(server_discovery_directory_test)
+
 # Sole definition of the alternate authority-profile constructor, for tests only.
 set(_authority_profile_test_seam common/GameSessionAuthorityProfileTestSeam.cpp)
 
@@ -3797,6 +3801,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     common_tests
     creature_continuation_test
     net_sockets_transport_test
+    server_discovery_directory_test
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test

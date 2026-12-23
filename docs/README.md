@@ -70,6 +70,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Destruction](@ref destructible-props) | Fracture sets, sidecars, and structural breakup |
 | [Surface Weather](@ref surface-weather) | Wetness, snow, and weather surface state |
 | [Deterministic Work Budgets](deterministic-work-budgets.md) | Bounded per-tick work and payload profiles ([Telemetry](sim-budget-telemetry.md)) |
+| [LAN Discovery and Public Directory](@ref server-discovery) | Beacon limits, host leases and standalone directory deployment |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
 | [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |
