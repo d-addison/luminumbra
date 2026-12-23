@@ -2,13 +2,10 @@
 
 #include "ai/CreaturePersistence.h"
 #include "ai/DistantPolicy.h"
-#include "components/DecayComponents.h"
 #include "components/InstinctComponents.h"
-#include "components/MortalComponents.h"
 #include "components/SimulationIdentityComponent.h"
-#include "components/ThirstComponents.h"
-#include "game/RegionPopulator.h"
 #include "systems/PhysicsSystem.h"
+#include "world/RegionPopulator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,27 +45,6 @@ void Demote(C::CreatureCoarseComponent& coarse, const Vec3& position) {
     coarse.y_mm = Millimetres(position.y);
     coarse.z_mm = Millimetres(position.z);
 }
-
-void InstallFounder(entt::registry& registry,
-                    entt::entity entity,
-                    const luminumbra::game::RegionPopulator::Founder& founder,
-                    RegionKey key,
-                    std::uint64_t id,
-                    std::uint64_t tick) {
-    registry.emplace<C::SimulationIdentityComponent>(entity, id);
-    registry.emplace<C::CreatureRegionComponent>(entity, id, key.x, key.z, tick);
-    registry.emplace<C::TransformComponent>(entity).position = founder.position;
-    auto& creature = registry.emplace<C::CreatureComponent>(entity);
-    creature.species_id = founder.species;
-    creature.is_predator = founder.predator;
-    registry.emplace<C::CreatureGenomeComponent>(entity).female = founder.female;
-    registry.emplace<C::MortalComponent>(entity);
-    registry.emplace<C::DecayComponent>(entity);
-    registry.emplace<C::ThirstComponent>(entity);
-    registry.emplace<C::CreatureControllerComponent>(entity, true);
-    registry.emplace<C::CreatureLocomotionStateComponent>(entity);
-    registry.emplace<C::CreatureCoarseComponent>(entity);
-}
 } // namespace
 
 void GameSession::PopulateActiveRegions() {
@@ -100,13 +76,19 @@ void GameSession::PopulateActiveRegions() {
     const auto tick = ledger.tick();
     m_regionCompletedWork.reserve(m_regionCompletedWork.size() + activations.size());
     m_creatureOwners.reserve(m_creatureOwners.size() + activations.size());
+    const auto lives_in = [this](std::uint16_t id, const std::string& biome) {
+        const auto* species = m_speciesTable->Find(id);
+        if (!species)
+            throw std::invalid_argument("Missing regional founder species");
+        return species->lives_in(biome);
+    };
     auto payload = payloads.begin();
     for (const auto key : activations) {
         const bool first = !ledger.population_decided(key);
-        std::vector<luminumbra::game::RegionPopulator::Founder> founders;
+        std::vector<RegionPopulator::Founder> founders;
         if (first) {
-            founders = luminumbra::game::RegionPopulator::Plan(
-                m_numericSeed, key, *m_distantPolicy, *m_speciesTable, *m_worldSystem, counts);
+            founders = RegionPopulator::Plan(
+                m_numericSeed, key, *m_distantPolicy, lives_in, *m_worldSystem, counts);
         }
         auto next = ledger.next_persistent_id();
         if (founders.size() > ActiveRegionLedger::kPersistentIdLimit - next)
@@ -116,7 +98,18 @@ void GameSession::PopulateActiveRegions() {
         try {
             for (const auto& founder : founders) {
                 created.push_back(m_registry.create());
-                InstallFounder(m_registry, created.back(), founder, key, next++, tick);
+                const auto* species = m_speciesTable->Find(founder.species);
+                if (!species)
+                    throw std::invalid_argument("Missing regional founder species");
+                luminumbra::ai::InstallFounderCreature(m_registry,
+                                                       created.back(),
+                                                       {.persistent_id = next++,
+                                                        .region = key,
+                                                        .tick = tick,
+                                                        .position = founder.position,
+                                                        .species = founder.species,
+                                                        .predator = species->predator,
+                                                        .female = founder.female});
                 // Use the promotion radius on first entry. The current owner stamp
                 // prevents a founder consuming a cadence before its first full tick.
                 EnterCoarseSimulation(created.back());

@@ -1,26 +1,23 @@
 #include "RegionPopulator.h"
 
-#include "../ai/CreatureSpeciesRegistry.h"
 #include "../systems/SHIELD_WorldSystem.h"
-#include "../world/RegionRng.h"
+#include "RegionRng.h"
 
 #include <cmath>
 #include <stdexcept>
 
-namespace luminumbra::game {
+namespace Luminumbra::world {
 
 std::vector<RegionPopulator::Founder>
 RegionPopulator::Plan(std::uint64_t seed,
-                      Luminumbra::world::RegionKey key,
+                      RegionKey key,
                       const luminumbra::ai::DistantPolicy& policy,
-                      const luminumbra::ai::CreatureSpeciesRegistry& species,
+                      const Habitat& lives_in,
                       const Luminumbra::Systems::SHIELD_WorldSystem& terrain,
                       luminumbra::ai::DistantPopulation& counts) {
     std::vector<Founder> plan;
     if (!policy.Founders())
         return plan;
-    using Luminumbra::world::RegionRng;
-    using Luminumbra::world::RegionRngTag;
     // Tick zero fixes the layout for the lifetime of the world. Each slot consumes
     // three draws even if its species is filtered out or the roster is full.
     const RegionRng rng(seed, key, RegionRngTag::Population, 0);
@@ -33,11 +30,7 @@ RegionPopulator::Plan(std::uint64_t seed,
         const float x = coordinate(key.x);
         const float z = coordinate(key.z);
         const bool female = (rng.draw(draw++) & 1u) != 0;
-        const auto* entry = species.Find(id);
-        if (!entry)
-            throw std::invalid_argument("Missing regional founder species");
-        if (!entry->biomes.empty() &&
-            !entry->lives_in(terrain.biome_table().name_for(terrain.SurfaceBiomeIdAt(x, z))))
+        if (!lives_in(id, terrain.biome_table().name_for(terrain.SurfaceBiomeIdAt(x, z))))
             continue;
         // Test generated terrain and water only. Resident water depends on streaming.
         const float ground = terrain.GetTerrainHeightAt(x, z);
@@ -48,9 +41,9 @@ RegionPopulator::Plan(std::uint64_t seed,
         const float y = ground + 1.2f;
         if (!std::isfinite(y) || y < -1048576 || y >= 1048576)
             throw std::invalid_argument("Invalid regional founder terrain height");
-        plan.push_back({{x, y, z}, id, entry->predator, female});
+        plan.push_back({{x, y, z}, id, female});
     }
     return plan;
 }
 
-} // namespace luminumbra::game
+} // namespace Luminumbra::world

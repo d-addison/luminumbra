@@ -205,6 +205,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
@@ -214,7 +215,6 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/AuthorityHashState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/RegionPopulator.cpp
     #  semantic-knob -> generation_params response table + persisted layer.
     ${CMAKE_CURRENT_LIST_DIR}/world/KnobLayer.cpp
     #  constrained fixed-topology layer graph (compiles bit-exact to params).

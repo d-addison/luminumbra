@@ -363,6 +363,12 @@ projections, cyclic references, allocator state and observed ownership and tier
 changes against the uninterrupted run. CTest runs the same producer for 16 ticks
 and checks rejected evidence, including a changed state with a valid checksum.
 
+When the root's distant policy authors founders, the same server mode drops its
+fixed pair and uses the regional population. The host alternates between two
+regions every 900 ticks. `PopulatedContinuationContract` runs this for 1,200
+ticks with `test/fixtures/regional_population/distant_policy.json` and requires
+travel, promotion, demotion and an identical result after a reload.
+
 With `sim.active_regions` false, GameSession does not project, write,
 remove or restore creature records, sample their controllers, or include their
 new metadata in region digests. Existing disabled-path save/hash/artifact bytes
