@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import os
 import struct
 import sys
 import unittest
@@ -383,9 +384,13 @@ class ShardDriverTests(unittest.TestCase):
                 "import sys\nargs = sys.argv\n"
                 f"open(args[args.index('--out') + 1], 'wb').write({np_.canonical_bytes(report)!r})\n"
                 "sys.exit(1)\n", encoding="utf-8")
-            wrapper = root / "tool"
-            wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{tool}' \"$@\"\n", encoding="utf-8")
-            wrapper.chmod(0o755)
+            if os.name == "nt":
+                wrapper = root / "tool.cmd"
+                wrapper.write_text(f'@"{sys.executable}" "{tool}" %*\r\n', encoding="utf-8")
+            else:
+                wrapper = root / "tool"
+                wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{tool}' \"$@\"\n", encoding="utf-8")
+                wrapper.chmod(0o755)
             out = root / "out"
             out.mkdir()
             code = sw.main(["shard", "--tool", str(wrapper),

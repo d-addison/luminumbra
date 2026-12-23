@@ -785,6 +785,16 @@ def compiler_cache_budget_violations(sources):
                 problems.append(f"{path}: {name}: cache save has no condition")
                 continue
             terms = set(condition_conjuncts(condition))
+            if path == ".github/workflows/windows-daily.yml" and "ccache" in step:
+                trusted_daily = (
+                    "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+                )
+                trusted_branch = "(github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main')"
+                if trusted_daily not in terms or trusted_branch not in terms:
+                    problems.append(
+                        f"{path}: {name}: daily cache save is not gated to trusted schedule/dispatch on devel/main"
+                    )
+                continue
             required = {_PUSH_ONLY} if "ccache" in step else _NOT_PULL_REQUEST
             if not terms & required:
                 problems.append(f"{path}: {name}: cache save is not gated to "

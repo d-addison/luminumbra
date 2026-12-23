@@ -264,7 +264,7 @@ def compare_runs(receipts, versions, report):
                 report["parity"][key] = "failed" if issues else "semantic"
 
 
-def check_glb(path, output, lod, receipt, run, processor, root, errors):
+def check_glb(path, output, lod, receipt, run, processor, root, errors, compiled_cache=None):
     data = read_bounded(path, MAX_OUTPUT)
     measured = {"path": path.name, "bytes": len(data), "sha256": digest(data)}
     run["outputs"].append(measured)
@@ -301,7 +301,13 @@ def check_glb(path, output, lod, receipt, run, processor, root, errors):
             claim = lod_skin(claim, lod["level"] if lod else None)
         errors.extend(differences(value, claim, field, read_glb=True))
     if lod and lod["level"] == 0:
-        run["compiled"] = compile_lod0(root, processor, data, validator, receipt, parents, world)
+        if compiled_cache is not None:
+            run["compiled"] = compile_lod0(
+                root, processor, data, validator, receipt, parents, world,
+                compiled_cache=compiled_cache,
+            )
+        else:
+            run["compiled"] = compile_lod0(root, processor, data, validator, receipt, parents, world)
 
 
 def blender_json_issues(directory, receipt):
@@ -313,7 +319,7 @@ def blender_json_issues(directory, receipt):
         yield from differences(receipt[field], data.get(field), f"blender.json.{field}")
 
 
-def check_run(root, key, processor, receipt, report):
+def check_run(root, key, processor, receipt, report, compiled_cache=None):
     directory = root / key
     outputs = {row["path"]: row for row in receipt["outputs"]}
     run = {"asset_id": receipt["asset_id"], "outputs": []}
@@ -329,7 +335,8 @@ def check_run(root, key, processor, receipt, report):
     for name, output in outputs.items():
         errors = []
         try:
-            check_glb(directory / name, output, lods.get(name), receipt, run, processor, root, errors)
+            check_glb(directory / name, output, lods.get(name), receipt, run, processor, root, errors,
+                      compiled_cache=compiled_cache)
         except DATA_ERRORS as error:
             errors.append(f"readback failed: {error}")
         issues.extend(f"{name}: {error}" for error in errors)
@@ -338,6 +345,7 @@ def check_run(root, key, processor, receipt, report):
 
 def check(root: Path, processor: Path, versions=QUALIFIED_VERSIONS, pins=PINNED_PROFILES):
     errors, receipts, files, broken = [], {}, set(), []
+    compiled_cache = {}
     report = {"schema": "luminumbra.export_qualification.v1", "versions": list(versions),
               "errors": errors, "profiles": {}, "runs": {}, "repeatability": {}, "parity": {}}
     manifest = load_manifest(root, report)
@@ -370,7 +378,7 @@ def check(root: Path, processor: Path, versions=QUALIFIED_VERSIONS, pins=PINNED_
                                  (*RUN_FILES, *(row["path"] for row in receipt["outputs"])))
                     errors.extend(f"{key}: {issue}" for issue in
                                   provenance(receipt, version, asset, report["profiles"], pins))
-                    check_run(root, key, processor, receipt, report)
+                    check_run(root, key, processor, receipt, report, compiled_cache=compiled_cache)
                 except FileNotFoundError:
                     errors.append(f"{key}: missing run or receipt.json")
                     broken.append(key)

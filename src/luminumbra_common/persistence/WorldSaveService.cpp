@@ -929,6 +929,7 @@ public:
     };
     enum class Mode {
         Inspect,
+        ReadVersion,
         Complete,
         Create,
         Deferred,
@@ -946,12 +947,15 @@ public:
         const auto native = Filesystem::NativeFilePath(m_path, m_open_error);
         if (m_open_error)
             return;
-        const DWORD access = mode == Mode::Directory ? FILE_READ_ATTRIBUTES
+        const DWORD access = mode == Mode::Directory     ? FILE_READ_ATTRIBUTES
+                             : mode == Mode::ReadVersion ? GENERIC_READ
                              : mode == Mode::Create || mode == Mode::Complete
                                  ? GENERIC_READ | GENERIC_WRITE
                                  : GENERIC_READ | DELETE;
         // Completion holds the verified name against rename/removal and excludes writers
-        // until its flush finishes. Inspection/publication retain their existing sharing.
+        // until its flush finishes. ReadVersion verifies occupant metadata without
+        // requesting DELETE so rollback can inspect files held open by external readers.
+        // Inspection/publication retain their existing sharing.
         const DWORD sharing = mode == Mode::Complete ? FILE_SHARE_READ
                               : mode == Mode::Create || mode == Mode::Directory
                                   ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
@@ -8170,7 +8174,7 @@ bool WorldSaveService::artifact_version(const std::filesystem::path& path,
                                         bool& missing) {
     version = {};
     missing = false;
-    const StagingFile bound(path, StagingFile::Mode::Inspect);
+    const StagingFile bound(path, StagingFile::Mode::ReadVersion);
     if (bound.version(version))
         return true;
     std::error_code error;
@@ -10229,6 +10233,58 @@ WorldSaveService::AuthorityWindowReader::read(const AuthorityWindow& window,
                 std::numeric_limits<std::size_t>::max() / sizeof(AuthorityMemberEvidence) / depth)
             throw std::runtime_error("authority member or probe limit exceeded");
         m_impl->verify_envelope(budget);
+        // Enumerate existing region filenames once when no per-file read observer is active
+        // so absent regions inside large far-horizon windows avoid thousands of redundant
+        // per-file open/ancestor syscalls while still reading every present or expected file.
+        bool can_skip_absent = false;
+        std::vector<std::pair<int, int>> present_region_files;
+        if (detail::ReadObserverForTesting().load(std::memory_order_acquire) == nullptr) {
+            const auto chunks_path = m_impl->root / kChunksDirectoryName;
+            const auto chunks_dir = InspectPersistenceDirectory(chunks_path, m_impl->root);
+            if (chunks_dir == PersistenceDirectory::Missing) {
+                can_skip_absent = true;
+            } else if (chunks_dir == PersistenceDirectory::Present) {
+                const auto region_path = chunks_path / kRegionDirectoryName;
+                const auto region_dir = InspectPersistenceDirectory(region_path, m_impl->root);
+                if (region_dir == PersistenceDirectory::Missing) {
+                    can_skip_absent = true;
+                } else if (region_dir == PersistenceDirectory::Present) {
+                    std::error_code list_error;
+                    auto it = PublicationFilesystem::DirectoryEntries(region_path, list_error);
+                    std::size_t scanned = 0;
+                    bool scan_ok = !list_error;
+                    for (const PublicationFilesystem::DirectoryIterator end;
+                         scan_ok && !list_error && it != end;
+                         it.increment(list_error)) {
+                        if (++scanned > limits.members) {
+                            scan_ok = false;
+                            break;
+                        }
+                        const auto entry_path = PublicationFilesystem::EntryPath(region_path, *it);
+                        std::string lowered =
+                            Filesystem::GenericUtf8PathString(entry_path.filename());
+                        for (char& ch : lowered) {
+                            if (ch >= 'A' && ch <= 'Z')
+                                ch = static_cast<char>(ch - 'A' + 'a');
+                        }
+                        int entry_rx = 0, entry_rz = 0;
+                        if (ParseRegionFileName(
+                                std::filesystem::path(lowered), entry_rx, entry_rz)) {
+                            present_region_files.emplace_back(entry_rx, entry_rz);
+                        } else if (lowered.size() >= 4 &&
+                                   lowered.compare(lowered.size() - 4, 4, kRegionFileExtension) ==
+                                       0) {
+                            scan_ok = false;
+                            break;
+                        }
+                    }
+                    can_skip_absent = scan_ok && !list_error;
+                    if (can_skip_absent) {
+                        std::sort(present_region_files.begin(), present_region_files.end());
+                    }
+                }
+            }
+        }
         // The checked rectangle bounds both traversal and evidence storage, including misses.
         result.members.reserve(static_cast<std::size_t>(width * depth));
         for (int rx = min_rx; rx <= max_rx; ++rx) {
@@ -10241,6 +10297,16 @@ WorldSaveService::AuthorityWindowReader::read(const AuthorityWindow& window,
                     found == m_impl->members.end() ? m_impl->generation
                                                    : found->second.expected.generation,
                     AuthorityMembership::Unavailable});
+                if (can_skip_absent && found == m_impl->members.end() &&
+                    !std::binary_search(present_region_files.begin(),
+                                        present_region_files.end(),
+                                        std::pair<int, int>{rx, rz})) {
+                    if (!AuthorityReadBudget::Charge(1, budget.limits.probes, budget.probes))
+                        throw std::runtime_error("authority probe limit exceeded");
+                    RegionReadCounter().fetch_add(1, std::memory_order_relaxed);
+                    result.members.back().membership = AuthorityMembership::ProvenAbsent;
+                    continue;
+                }
                 const auto records = m_impl->read_member(rx, rz, budget);
                 if (records.size() > result.chunks.max_size() - result.chunks.size())
                     throw std::runtime_error("authority output capacity exceeded");
