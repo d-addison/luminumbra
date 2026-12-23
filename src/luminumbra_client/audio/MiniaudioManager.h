@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <miniaudio.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -307,6 +308,10 @@ public:
     }
 
 private:
+    friend class HeadlessAudioHarness;
+    bool InitEngine(EngineInitializer initialize_engine, ma_engine_config capture_config);
+    void UpdateGraph(std::optional<float> block_seconds);
+
     ma_result LoadSoundResource(const std::string& path, ma_sound* sound, uint32_t flags);
     const AudioEventDefinition* GetEventDefinition(const AudioEventID& eventID);
     void ApplyEnvironmentalEffects(ma_sound* sound);
@@ -400,7 +405,7 @@ private:
     float m_windStrength = 0.0f;
 
     // Reverb/Echo effects (would need custom implementation)
-    ma_delay m_echoDelay;
+    ma_delay m_echoDelay{};
     bool m_echoInitialized = false;
 
     struct ReverbNode;

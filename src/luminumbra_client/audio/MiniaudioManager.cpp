@@ -138,6 +138,14 @@ ma_result InitSoundFromFile(ma_engine* engine,
     return result;
 }
 
+// Keep invalid decoder output out of feedback histories and the final mix.
+void SilenceNonFinite(float* samples, ma_uint64 count) {
+    for (ma_uint64 i = 0; i < count; ++i) {
+        if (!std::isfinite(samples[i]))
+            samples[i] = 0.0f;
+    }
+}
+
 template<class Node>
 bool InitStereoNode(ma_engine* engine, Node& node) {
     static_assert(std::is_standard_layout_v<Node> && offsetof(Node, node) == 0);
@@ -172,6 +180,7 @@ struct MiniaudioManager::SpatialVoice {
         static void
         Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
             auto& delay = *static_cast<EarDelay*>(node);
+            SilenceNonFinite(output[0], 2ULL * *frames);
             const float side = ma_sound_get_direction_to_listener(delay.sound).x;
             if (std::isfinite(side)) {
                 const std::size_t ear = side > 0 ? 1u : 0u;
@@ -349,6 +358,7 @@ struct MiniaudioManager::ReverbNode {
     static void
     Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
         auto& room = *static_cast<ReverbNode*>(node);
+        SilenceNonFinite(output[0], 2ULL * *frames);
         const AudioModel::ReverbProxyParams params{
             .wet = room.wet.load(std::memory_order_relaxed),
             .dry = room.dry.load(std::memory_order_relaxed),
@@ -392,9 +402,17 @@ bool MiniaudioManager::Init() {
 }
 
 bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
+    return InitEngine(initialize_engine, ma_engine_config_init());
+}
+
+bool MiniaudioManager::InitEngine(EngineInitializer initialize_engine,
+                                  ma_engine_config capture_config) {
     m_engine = std::make_unique<ma_engine>();
-    ma_engine_config capture_config = ma_engine_config_init();
     capture_config.channels = 2;
+    capture_config.pProcessUserData = m_engine.get();
+    capture_config.onProcess = [](void* data, float* samples, ma_uint64 frames) {
+        SilenceNonFinite(samples, frames * ma_engine_get_channels(static_cast<ma_engine*>(data)));
+    };
     capture_config.sampleRate = kSampleRate;
     capture_config.periodSizeInFrames = kPeriodFrames;
     const bool capture = Filesystem::capture_content_paths().active();
@@ -467,6 +485,10 @@ void MiniaudioManager::ApplyAmbientBusGain() {
 }
 
 void MiniaudioManager::Update() {
+    UpdateGraph(std::nullopt);
+}
+
+void MiniaudioManager::UpdateGraph(std::optional<float> block_seconds) {
     if (!m_engine)
         return;
 
@@ -477,7 +499,7 @@ void MiniaudioManager::Update() {
         glm::vec3 listener_pos(ma_listener_pos.x, ma_listener_pos.y, ma_listener_pos.z);
 
         // Update spatial clustering (this handles batched occlusion calculations)
-        m_spatial_cluster->Update(listener_pos, 1.0f / 60.0f); // Assume 60 FPS for delta time
+        m_spatial_cluster->Update(listener_pos, block_seconds.value_or(1.0f / 60.0f));
     }
 
     for (auto it = m_activeSounds.begin(); it != m_activeSounds.end();) {
@@ -525,40 +547,33 @@ void MiniaudioManager::Update() {
         }
     }
 
-    //  sidechain ducking: advance the envelope with WALL-CLOCK dt (client
-    // audio presentation only — never sim time) and fold the duck gain into the
-    // ambient bus (and the music bed, only when a music floor < 1 is configured).
-    {
+    // The client uses wall time and offline pulls use the exact block duration.
+    float dt = block_seconds.value_or(0.0f);
+    if (!block_seconds) {
         const auto now = std::chrono::steady_clock::now();
-        float dt = 0.0f;
         if (m_hasLastUpdateTime) {
             dt = std::chrono::duration<float>(now - m_lastUpdateTime).count();
-            // Clamp a hitch/debugger pause so the envelope just saturates sanely.
-            if (dt > 0.25f)
-                dt = 0.25f;
-            if (dt < 0.0f)
-                dt = 0.0f;
+            dt = std::clamp(dt, 0.0f, 0.25f);
         }
         m_lastUpdateTime = now;
         m_hasLastUpdateTime = true;
+    }
+    m_ducker.Advance(dt);
+    ApplyAmbientBusGain();
 
-        m_ducker.Advance(dt);
-        ApplyAmbientBusGain();
-
-        // Optional music duck (DuckParams::music_floor_gain < 1). Off by default:
-        // MusicGain is exactly 1.0 then, and the first pass through here caches
-        // it, so the music path is never re-scaled unless ducking music is enabled.
-        const float music_duck = m_ducker.MusicGain();
-        if (music_duck != m_lastAppliedMusicDuckGain) {
-            m_lastAppliedMusicDuckGain = music_duck;
-            if (m_currentMusic && m_ducker.params().music_floor_gain < 1.0f) {
-                const AudioEventDefinition* def = nullptr;
-                auto dit = m_eventDefinitions.find(m_currentMusicID);
-                if (dit != m_eventDefinitions.end())
-                    def = &dit->second;
-                ma_sound_set_volume(m_currentMusic.get(),
-                                    (def ? def->volume : 1.0f) * m_musicVolume * music_duck);
-            }
+    // Optional music duck (DuckParams::music_floor_gain < 1). Off by default:
+    // MusicGain is exactly 1.0 then, and the first pass through here caches
+    // it, so the music path is never re-scaled unless ducking music is enabled.
+    const float music_duck = m_ducker.MusicGain();
+    if (music_duck != m_lastAppliedMusicDuckGain) {
+        m_lastAppliedMusicDuckGain = music_duck;
+        if (m_currentMusic && m_ducker.params().music_floor_gain < 1.0f) {
+            const AudioEventDefinition* def = nullptr;
+            auto dit = m_eventDefinitions.find(m_currentMusicID);
+            if (dit != m_eventDefinitions.end())
+                def = &dit->second;
+            ma_sound_set_volume(m_currentMusic.get(),
+                                (def ? def->volume : 1.0f) * m_musicVolume * music_duck);
         }
     }
 
@@ -644,15 +659,12 @@ void MiniaudioManager::Shutdown() {
         m_occlusionSolver->Clear();
     }
     if (m_engine) {
-        if (m_currentMusic) {
-            ma_sound_uninit(m_currentMusic.get());
-            m_currentMusic.reset();
-        }
+        StopMusic();
         m_partSites.clear();
         m_spatialVoices.clear();
-        for (auto& [handle, sound_ptr] : m_activeSounds) {
-            m_spatial_cluster->RemoveAudioSource(handle);
-            ma_sound_uninit(sound_ptr.get());
+        m_spatial_cluster->ClearSources();
+        for (auto& entry : m_activeSounds) {
+            ma_sound_uninit(entry.second.get());
         }
         m_activeSounds.clear();
         for (auto& voice : m_oneShotSounds) {
@@ -678,6 +690,10 @@ void MiniaudioManager::Shutdown() {
         // the reverb-proxy delay node dies AFTER the groups (its only
         // input was the ambient group, already detached above), BEFORE the engine.
         m_reverbNode.reset();
+        if (m_echoInitialized) {
+            ma_delay_uninit(&m_echoDelay, &m_engine->allocationCallbacks);
+            m_echoInitialized = false;
+        }
         m_ducker.Reset();
         ma_engine_uninit(m_engine.get());
         m_engine = nullptr;
@@ -1159,13 +1175,14 @@ void MiniaudioManager::SetEnvironment(const AudioEnvironment& environment) {
 
     // Initialize echo delay if not done
     if (!m_echoInitialized && m_engine) {
-        ma_delay_config delayConfig =
-            ma_delay_config_init(2, 48000, (ma_uint32)(environment.echo_delay * 48000), 0.3f);
+        ma_delay_config delayConfig = ma_delay_config_init(
+            2, kSampleRate, static_cast<ma_uint32>(environment.echo_delay * kSampleRate), 0.3f);
         delayConfig.decay = environment.echo_decay;
         delayConfig.wet = 0.3f;
         delayConfig.dry = 0.7f;
 
-        if (ma_delay_init(&delayConfig, nullptr, &m_echoDelay) == MA_SUCCESS) {
+        if (ma_delay_init(&delayConfig, &m_engine->allocationCallbacks, &m_echoDelay) ==
+            MA_SUCCESS) {
             m_echoInitialized = true;
             LUMINUMBRA_CORE_INFO("Audio environment set: Echo initialized");
         }

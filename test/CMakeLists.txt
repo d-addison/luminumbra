@@ -763,9 +763,8 @@ target_link_libraries(acoustic_occlusion_test_support PUBLIC
     glm)
 luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
 
-# The audio manager and its spatial cluster compile once for every test that needs
-# a device-free manager (constructor only; Init() never opens a device).
-add_library(audio_manager_test_support STATIC
+# Share the production graph across the device-free audio tests.
+add_library(audio_manager_test_support OBJECT
     ../src/luminumbra_client/audio/MiniaudioManager.cpp
     ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
 target_include_directories(audio_manager_test_support PUBLIC
@@ -780,6 +779,13 @@ target_link_libraries(audio_manager_test_support PUBLIC
     nlohmann_json
     glm
     spdlog::spdlog)
+luminumbra_configure_first_party_target(audio_manager_test_support)
+
+add_executable(headless_audio_harness_test
+    audio/headless_audio_harness_test.cpp
+    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp)
+target_link_libraries(headless_audio_harness_test PRIVATE gtest_main audio_manager_test_support)
+luminumbra_configure_first_party_target(headless_audio_harness_test)
 
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
@@ -3879,6 +3885,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     surface_query_test
     audio_occlusion_test
     acoustic_occlusion_test
+    headless_audio_harness_test
     acoustic_environment_estimator_test
     audio_propagation_metrics_test
     audio_prune_guard_test
@@ -4015,7 +4022,8 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
-    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test)
+    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test OR
+           _lum_gtest_target STREQUAL headless_audio_harness_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES LABELS "audio" TIMEOUT 30
             TEST_LIST ${_lum_gtest_target}_TESTS)
