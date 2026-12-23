@@ -210,6 +210,69 @@ temporary validation buffers, metadata, driver allocations and draws retained
 by the host after placement. The `KitBrowserModel` test exercises the
 seventeenth request, byte boundaries and reload with identical pins.
 
+## Kits in the playable world {#parts-world-kits}
+
+A kit reaches the normal game as an installed asset pack. The client reads no other
+location for it. At startup it lists the packs of `config/game-asset-packs.json` whose
+`install_dir` is `game-assets/kits/<name>/<version>` and checks every file against its pin.
+
+- A pack that is not installed is skipped. Generated plants, trees and rocks stay.
+- A damaged pack, an unlisted file or content that does not match refuses world entry. The
+  message names the pack and the fault, or the repair command.
+- The world hash, saves and the simulation never see a kit. Kit rocks have no collision,
+  like the generated dressing rocks they replace.
+
+A pack holds:
+
+| Path | Content |
+|---|---|
+| `kit.json` | What the pack places. See below. |
+| `library/` | `pins.json`, `bundles.json` and the fetched bundles, as in the parts library. |
+| `installed/`, `cache/` | Compiled LODs from `prepare_kit_browser.py --world`. |
+| Tree directories | One `canopy.json` with its meshes for each tree. See @ref parts-canopy. |
+
+```json
+{
+  "schema": "luminumbra.world_kit.v1",
+  "cover": {"bundle": "atlas-v2"},
+  "canopy": {"bundle": "atlas-v2", "anchor": "raincomb",
+             "trees": [{"directory": "trees/raincomb", "sha256": "<canopy.json sha256>"}]},
+  "rocks": {"bundle": "rocks-v1", "parts": ["boulder", "geode"], "glow": []}
+}
+```
+
+Every role is optional, but a pack must name at least one. An unknown role is refused, so
+that content for a later engine cannot vanish silently. Cave parts, ruins and cairns will
+add roles here together with their placement rules.
+
+**Cover.** The bundle must have the `kit_id` that `data/common/atlas_content.json` names,
+because the biome, density and slope rules select its anchors by id. A missing anchor keeps
+its generated plant. The cards show every species variant. Near the camera, a share of the
+cards also gets the part's real mesh. That needs a last LOD of at most 800 triangles, the
+average budget of `ModelDetail.h`. A part without one stays on cards and logs a notice.
+`_WIND` may be absent, and near meshes do not sway even when it is present.
+
+**Canopy.** One tree, or three to five variants of one species. `anchor` names the species
+group in the bundle. The generated tree species keep their placement rules. The sound fields
+are optional: leave out both for a silent tree.
+
+**Rocks.** Prop parts that replace one in four generated dressing rocks. They keep glass,
+emission, subsurface and other finish classes, material library slots, LODs and variation.
+The last LOD must have at most 800 triangles, or the pack is refused. An entry in `glow` is
+a `luminumbra.emission.v1` profile without `masks` or `hum`. It turns the part's one
+emissive texture into an authored light.
+
+Prepare the compiled LODs before the pack is archived and pinned:
+
+```sh
+python3 -B tools/assets/prepare_kit_browser.py --world --library <pack>/library \
+  --installed <pack>/installed --cache <pack>/cache --processor <asset_processor>
+```
+
+Each GLB takes about five files in the pack, and `acquire.py` accepts 256 files per pack.
+`test/fixtures/world_content/world_kit.py` builds a complete small pack from code, and
+`WorldKits` in CTest loads and places it.
+
 ## Fetch and test
 
 From the checkout with a configured release tree, run

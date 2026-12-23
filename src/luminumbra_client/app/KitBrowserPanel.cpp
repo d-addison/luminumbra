@@ -1,12 +1,14 @@
 #include "app/KitBrowserPanel.h"
 
 #include "core/Environment.h"
+#include "core/Log.h"
 #include "rendering/Camera.h"
 #include "rendering/RenderPipeline.h"
 
 #include <cinttypes>
 #include <cmath>
 #include <imgui.h>
+#include <utility>
 
 namespace Luminumbra::Client::App {
 namespace {
@@ -221,15 +223,22 @@ void KitBrowserPanel::BeginFrame(
 
 void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                              const Rendering::Camera& camera,
-                             std::shared_ptr<const Rendering::StaticDrawSnapshot> current) {
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> world) {
     ground.Import(std::move(current));
+    const auto width = renderer.screen_width();
+    const auto height = renderer.screen_height();
+    if (world && (width > 4096 || height > 4096)) {
+        if (!std::exchange(oversized, true))
+            LUMINUMBRA_CORE_WARN("World kit parts are hidden: the viewport exceeds 4096 per axis.");
+        world.reset();
+    }
     if (!browser.Active() && !ground.HasParts()) {
         Restore(renderer);
+        renderer.set_authored_static_draws(std::move(world));
         return;
     }
     try {
-        const auto width = renderer.screen_width();
-        const auto height = renderer.screen_height();
         if (width == 0 || height == 0 || width > 4096 || height > 4096)
             throw std::invalid_argument("Static preview requires a viewport up to 4096 per axis.");
         const glm::dmat4 view = camera.GetViewMatrix();
@@ -241,6 +250,11 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
             auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*placed);
             combined->draws.insert(
                 combined->draws.end(), frame.draws->draws.begin(), frame.draws->draws.end());
+            draws = std::move(combined);
+        }
+        if (world) {
+            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*world);
+            combined->draws.insert(combined->draws.end(), draws->draws.begin(), draws->draws.end());
             draws = std::move(combined);
         }
         if (draws->draws.size() > 65536)
