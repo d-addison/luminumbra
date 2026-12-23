@@ -2,8 +2,8 @@
 
 Record the API that actually submitted the frame, the adapter and the driver.
 The shipping client runs OpenGL. The other recipes require a build that submits
-the same scene through that API. The headless Vulkan device check alone cannot
-produce a comparable frame. See the [backend plan](rendering-backend-spec.md).
+the same scene through that API. The headless Vulkan device check alone cannot produce a comparable frame. See
+the rendering backend documentation in `docs/` for backend bring-up status.
 
 Use one capture tool at a time. The ready marker
 `luminumbra.capture.ready:<scenario>:<tool>` identifies a capture opportunity.
