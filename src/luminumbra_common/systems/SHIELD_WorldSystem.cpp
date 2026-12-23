@@ -7063,10 +7063,14 @@ void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
             continue;
         }
         const auto column = m_activation_index.columns().find(key);
-        if (column == m_activation_index.columns().end()) {
+        if (column == m_activation_index.columns().end() || column->second.water_layers.empty()) {
             continue;
         }
-        const auto& selected = column_water_mesh_source(*resident->second);
+        // Match invalidate_column_water_mesh's canonical lowest-Y fallback when the
+        // column has no usable water source, so std::unordered_set bucket order
+        // across STLs never causes spurious own-column re-invalidations.
+        const auto& selected =
+            column_water_mesh_source(*column->second.water_layers.begin()->second);
         const auto source = m_streaming_state.chunks.find(selected.get_id());
         if (source == m_streaming_state.chunks.end() || source->second.get() != &selected) {
             continue;

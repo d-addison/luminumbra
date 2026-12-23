@@ -4379,14 +4379,21 @@ TEST(PassContext, DeferredOnlyDiagnosticPolicyOmitsUnsupportedDrawsForOneAdmitte
     };
     const float supported_depth = read_depth();
     ASSERT_GT(supported_depth, 0.0f);
-    pipeline.render_frame(registry,
-                          world,
-                          camera,
-                          0.0f,
-                          false,
-                          UploadPresentation::Settled,
-                          Policy::DeferredOnlyFixedSite);
-    ASSERT_TRUE(pipeline.diagnostic_capture_ready());
+    // Settled frames draw only after every requested static-prop LOD probe resolves.
+    for (int frame = 0; frame < kStaticPropLodCount; ++frame) {
+        pipeline.render_frame(registry,
+                              world,
+                              camera,
+                              0.0f,
+                              false,
+                              UploadPresentation::Settled,
+                              Policy::DeferredOnlyFixedSite);
+        if (pipeline.render_uploads_settled()) {
+            break;
+        }
+    }
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    ASSERT_TRUE(pipeline.diagnostic_capture_ready()) << pipeline.diagnostic_capture_refusal();
     EXPECT_FLOAT_EQ(read_depth(), supported_depth);
 
     Camera mismatched_camera = camera;
@@ -4435,14 +4442,21 @@ TEST(PassContext, DeferredOnlyDiagnosticPolicyOmitsUnsupportedDrawsForOneAdmitte
         EXPECT_EQ(pipeline.plant_procgen()->index_count(), 3u);
     }
     // The default call must retain the refusal after an explicit policy call.
-    pipeline.render_frame(registry,
-                          world,
-                          camera,
-                          0.0f,
-                          false,
-                          UploadPresentation::Settled,
-                          Policy::DeferredOnlyFixedSite);
-    ASSERT_TRUE(pipeline.diagnostic_capture_ready());
+    // Settled frames draw only after every requested static-prop LOD probe resolves.
+    for (int frame = 0; frame < kStaticPropLodCount; ++frame) {
+        pipeline.render_frame(registry,
+                              world,
+                              camera,
+                              0.0f,
+                              false,
+                              UploadPresentation::Settled,
+                              Policy::DeferredOnlyFixedSite);
+        if (pipeline.render_uploads_settled()) {
+            break;
+        }
+    }
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    ASSERT_TRUE(pipeline.diagnostic_capture_ready()) << pipeline.diagnostic_capture_refusal();
     pipeline.render_frame(registry, world, camera, 0.0f);
     EXPECT_FALSE(pipeline.diagnostic_capture_ready());
     EXPECT_FALSE(pipeline.diagnostic_capture_manifest().render_settings.contains("capture_policy"));

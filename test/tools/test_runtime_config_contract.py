@@ -2070,7 +2070,7 @@ class RegionalEnergySourceContract(unittest.TestCase):
                         legacy.index("m_pages=std::move(normalized.m_pages)"))
         regional = source[source.index("std::stringEnergyFieldState::SerializeRegionalRecord()const"):
                           source.index("boolEnergyFieldState::RegionalRecordFits(")]
-        self.assertIn('out<<"EFS1"<<m_channels<<"0\\n";', regional)
+        self.assertIn('out+="EFS1";AppendRegionalInteger(out,m_channels);out+="0\\n";', regional)
         self.assertNotIn("NormalizeAllPages", regional)
         decode = source[source.index("boolEnergyFieldState::DeserializeRegionalRecord("):
                         source.index("boolEnergyFieldState::ValidateRegionalOwners(")]

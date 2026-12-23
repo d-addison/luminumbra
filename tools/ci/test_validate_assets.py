@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -43,7 +44,9 @@ class InventoryTests(unittest.TestCase):
         self.assertLessEqual(counts[1], 2)
 
     def test_published_bytes_and_unusual_names(self):
-        assets = {"data/space name.txt": b"line\n", "data/tab\tunicode-\u00e9.bin": b"\0\n\xff\r\n",
+        # NTFS forbids ASCII control characters (including tab) in working-tree paths.
+        unusual = "data/semi;unicode-\u00e9.bin" if os.name == "nt" else "data/tab\tunicode-\u00e9.bin"
+        assets = {"data/space name.txt": b"line\n", unusual: b"\0\n\xff\r\n",
                   "data/empty": b"", "data/large": bytes(range(256)) * 1024}
         for name, data in assets.items():
             self.stage(name, data)

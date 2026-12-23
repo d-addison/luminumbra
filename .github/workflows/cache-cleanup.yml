@@ -4,7 +4,7 @@ on:
   # These pushes trigger repository-wide cleanup. Completion-only cleanup avoids pending
   # push runs being replaced by completions in GitHub's concurrency queue.
   workflow_run:
-    workflows: [CI, AddressSanitizer, Performance observations]
+    workflows: [CI, AddressSanitizer, Performance observations, Daily Windows]
     types: [completed]
 
 permissions:
@@ -45,7 +45,8 @@ jobs:
 
           PREFIXES = (
               'linux-x64-gcc-ccache-', 'diligent-rhi-linux-x64-gcc-ccache-',
-              'linux-x64-gcc-asan-ccache-', 'windows-x64-msvc-ccache-',
+              'linux-x64-gcc-asan-ccache-', 'windows-x64-msvc-ccache-shard-1-',
+              'windows-x64-msvc-ccache-shard-2-', 'windows-x64-msvc-ccache-',
               'windows-x64-ucrt64-gcc-ccache-', 'perf-linux-x64-gcc-ccache-',
               'perf-paired-linux-x64-gcc-', 'qualification-server-linux-x64-gcc-',
               'tidy-cache-', 'sources-v1-Linux-core-',
