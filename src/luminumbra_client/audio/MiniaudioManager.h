@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/AcousticEnvironmentEstimator.h"
+#include "audio/AcousticMaterialTable.h"
 #include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
@@ -185,6 +186,10 @@ public:
                      BusId bus = BusId::Sfx) override;
     bool
     PlayOneShot2D(const AudioEventID& eventID, BusId bus = BusId::Sfx, float gain = 1.0f) override;
+    bool ScheduleThunder(const Systems::StrikeEvent& strike,
+                         float ground_y,
+                         const glm::vec3& listener,
+                         double elapsed_seconds) override;
     void PlayMusic(const AudioEventID& musicEventID) override;
     void StopMusic() override;
 
@@ -230,6 +235,7 @@ public:
     // World-replacement boundary: unbind so Update() cannot touch a freed PhysicsSystem.
     void DetachPhysicsSystem() override {
         SetPhysicsSystem(nullptr);
+        ClearThunder();
     }
     // Number of times the spatial-cluster physics binding actually changed (the
     // per-frame re-issue is not a change). Diagnostic; used by the regression test.
@@ -357,6 +363,11 @@ private:
         BusId bus = BusId::Sfx;
     };
     std::vector<OneShotVoice> m_oneShotSounds;
+
+    void ClearThunder();
+    struct ThunderSound;
+    std::vector<std::unique_ptr<ThunderSound>> m_thunderSounds;
+    Audio::AcousticMaterialTable m_thunderMaterials;
 
     struct PropSound {
         ma_audio_buffer buffer{};
