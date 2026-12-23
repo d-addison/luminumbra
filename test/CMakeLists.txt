@@ -513,6 +513,7 @@ add_executable(common_tests
     common/ReplayStream_test.cpp
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
+    common/SessionModule_test.cpp
     common/BodyIntentLedger_test.cpp
     persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp

@@ -147,7 +147,9 @@ Use `Submit` for text or `Dispatch` for a name and separate argument strings.
 Both return a status and message. The host supplies the entry point, authority
 and permission. A read-only caller can run only read-only local definitions.
 Local handlers own presentation state and must leave simulation state untouched.
-The client uses `Seal()`, which disables authoritative execution.
+The client's own registry uses `Seal()`, which disables authoritative execution.
+Lines that name no local command go to the current session instead. A local name
+always wins over a session name.
 
 A simulation host can call `SealForTicks(completed_tick)` instead. With matching
 authority and modify permission, a valid change returns `Queued` and its target
@@ -158,6 +160,29 @@ boundary and returns final results in submission order. Keep these entries for
 replay and dispatch the same names and arguments before the same ticks. Treat
 the entry point as diagnostic metadata. The rolling dispatch history retains
 only the last 128 recognized submissions and their admission results.
+
+`GameSession` owns one tick queue for authoritative commands. Submit through
+`GameSession::SubmitCommand`, or `ServerWorldRunner::SubmitCommand` on a server.
+The embedding host authenticates the caller and supplies the permission. Commands
+run at the start of the next fixed tick, before regional activation.
+`TakeCommandResults` returns the final results, and a server also reports them in
+`ServerTickReport::command_results`. The console prints the target tick on
+admission and the result after the tick. A client that mirrors a server refuses
+session commands, because a local change would fork its world. The session does
+not write accepted commands to replay files. A host that records replays must keep
+the submitted lines with their ticks.
+
+### Module commands
+
+A module registers its commands as one batch with `RegisterForModule(module, ...)`,
+before or after sealing. An existing owner, a taken name or one invalid definition
+refuses the whole batch. `UnregisterModule(module)` removes every definition of that
+owner. Its queued commands stay in order and finish as `Unavailable`. A refusal
+means a command callback is running and the module must stay loaded.
+
+Modules that act on a session use `GameSession::RegisterModule` and
+`GameSession::UnregisterModule`, which also cover [scheduled tasks](engine-guide.md#module-tasks).
+Loading or closing a world cancels queued commands but keeps the registrations.
 
 ## Focus and persistence
 

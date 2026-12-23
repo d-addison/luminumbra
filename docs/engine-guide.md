@@ -404,6 +404,32 @@ one owner steps the solver before regional activation.
 | Publication | Drain events against the live registry, after committing staged foliage when present |
 | Completion | Regional water, carcass cleanup, completed work, field publication, creature synchronization, traces and terrain destruction |
 
+#### Module tasks
+
+A game module adds tasks to the same schedule with
+`GameSession::RegisterModule(owner, SessionModule)`. Call it on the host thread
+between ticks. Tasks and commands register together, and any refusal leaves the
+session unchanged. `SessionModuleResult` names the reason.
+
+Each task has a unique id, a phase and optional `after` and `before` task ids. The
+ids can name core tasks or tasks of other modules. A dependency can cross into an
+earlier phase and a `before` rule can cross into a later one. Ready tasks in one
+phase run in ascending ASCII order of their ids. Modules can use `Activation`,
+`Admission`, `Agents`, `Creatures`, `Fields`, `Growth`, `Ecology`, `Wildlife`,
+`Behaviour`, `Publication` and `Completion`.
+
+A task receives the session, the registry of its phase, the tick and the fixed step.
+With active regions, `Growth`, `Ecology` and `Wildlife` use a staged registry, so a
+task must not keep the reference. Tasks must be deterministic.
+
+`UnregisterModule(owner)` removes the tasks and commands. It refuses during a tick,
+and while another module still orders its tasks around this owner. Keep the module
+loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
+
+`GetSimulationScheduleTraceHash` covers the order of all tasks.
+`GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
+the ecology stages and the crop stage.
+
 `GetSimulationScheduleTraceHash()` accumulates dispatched phase and task IDs
 for the session lifetime, including visits with no participants. The diagnostic
 stays outside save and replay identities. The populated compatibility fixtures

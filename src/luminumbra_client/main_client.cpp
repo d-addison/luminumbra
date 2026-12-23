@@ -4229,6 +4229,26 @@ int main(int argc, char* argv[]) {
         return help + "Loading presentation follows world loading; Escape pauses; F11 fullscreen; "
                       "Alt+Enter window mode.\n";
     };
+    developerHost.session_commands = [&]() -> const Luminumbra::Commands::Registry* {
+        return gameSession ? &gameSession->GetSimulationCommands() : nullptr;
+    };
+    developerHost.submit_session = [&](const std::string& line) -> Luminumbra::Commands::Result {
+        namespace Commands = Luminumbra::Commands;
+        if (!gameSession)
+            return {Commands::Status::Unavailable, "Requires a loaded world"};
+        // A lockstep client mirrors the server. A local change would fork its world.
+        if (scenario_config.networked_session_smoke()) {
+            std::vector<std::string> tokens;
+            const auto parsed = Commands::Registry::Tokenize(line, tokens);
+            if (parsed.status != Commands::Status::Ok || tokens.empty())
+                return parsed;
+            if (gameSession->GetSimulationCommands().Help(tokens.front(), false).empty())
+                return {Commands::Status::UnknownCommand, "Unknown command: " + tokens.front()};
+            return {Commands::Status::Denied, "The server owns simulation commands"};
+        }
+        return gameSession->SubmitCommand(
+            line, {Commands::EntryPoint::Console, Commands::Authority::Authoritative});
+    };
     DeveloperWidgetServices widgetServices;
     const auto worldAvailable = [&] {
         const bool available =
@@ -6593,6 +6613,7 @@ int main(int argc, char* argv[]) {
                                 }
                             }
                         } // Paused captures still render and stream without simulation steps.
+                        developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
                         Luminumbra::Client::SaveSessionWhenDue(gameSession.get(),
