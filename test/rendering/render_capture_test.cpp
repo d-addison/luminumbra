@@ -1909,6 +1909,21 @@ TEST(CelestialBodyModel, SunMoonSeamBitExactAgainstPrimitives) {
     }
 }
 
+TEST(RenderGraph, MotionWritersFollowForwardPassOrderAndPruning) {
+    auto graph = Luminumbra::Rendering::BuildLuminumbraFrameGraph();
+    constexpr auto motion = "gbuffer.motion_vectors";
+    EXPECT_EQ(graph.latest_writer_of(motion, "glass_oit_accum"), "water");
+    EXPECT_EQ(graph.latest_writer_of(motion, "taau_resolve"), "foliage");
+    EXPECT_EQ(graph.latest_writer_of(motion, "debug_view"), "particles");
+
+    graph.prune("foliage");
+    EXPECT_EQ(graph.latest_writer_of(motion, "taau_resolve"), "water");
+    graph.prune("water");
+    EXPECT_EQ(graph.latest_writer_of(motion, "glass_oit_accum"), "gbuffer");
+    EXPECT_EQ(graph.latest_writer_of(motion, "taau_resolve"), "gbuffer");
+    EXPECT_TRUE(graph.validate().empty());
+}
+
 // Ray-source colors are captured after transparent resolve and before grass, independently
 // of weather. Grass alpha-occludes the rays before the separate weather snapshot/grade.
 TEST(RenderGraph, GodRaysReadLatestOpaqueSnapshotUnderBothBranches) {

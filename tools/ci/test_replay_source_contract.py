@@ -2623,10 +2623,14 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         source = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         bump = self.function(source, "bump_far_lod_authority_revision", "SHIELD_WorldSystem::")
         self.assertEqual(source.count("m_far_lod_authority_revision.fetch_add("), 1)
-        self.assertEqual(bump.count("SaveOwnership ownership;"), 1)
-        self.assertLess(bump.index("SaveOwnership ownership;"),
+        service = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        guard = self.function(service, "SaveOwnership", "WorldSaveService::SaveOwnership::")
+        self.assertIn("if (DetachedWriterDepth() == 0)", guard)
+        self.assertIn("m_live.emplace()", guard)
+        self.assertEqual(bump.count("LiveSaveOwnership ownership;"), 1)
+        self.assertLess(bump.index("LiveSaveOwnership ownership;"),
                         bump.index("m_far_lod_authority_revision.fetch_add("))
-        self.assertLess(bump.index("SaveOwnership ownership;"),
+        self.assertLess(bump.index("LiveSaveOwnership ownership;"),
                         bump.index("m_far_lod_region_revision_mutex"))
         native = read_source("test/rendering/far_lod_persistence_test.cpp")
         self.assertIn("TEST(FarLodPersistence, AuthorityBumpCannotCrossTilePublication)", native)
@@ -2639,22 +2643,22 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def test_every_visible_authority_mutation_owns_persistence_before_changing_bytes(self):
         source = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         edit = self.function(source, "EditTerrainVoxel", "SHIELD_WorldSystem::")
-        self.assertLess(edit.index("SaveOwnership ownership;"),
+        self.assertLess(edit.index("LiveSaveOwnership ownership;"),
                         edit.index("chunk->sdf_data[idx] ="))
         self.assertLess(edit.index("chunk->sdf_data[idx] ="),
                         edit.index("bump_far_lod_authority_revision(chunk->get_coords())"))
         adopt = self.function(source, "adopt_streamed_chunk", "SHIELD_WorldSystem::")
-        self.assertLess(adopt.index("SaveOwnership ownership;"),
+        self.assertLess(adopt.index("LiveSaveOwnership ownership;"),
                         adopt.index("m_streaming_state.chunks.emplace("))
         self.assertLess(adopt.index("m_streaming_state.chunks.emplace("),
                         adopt.index("bump_far_lod_authority_revision("))
         promotion = source.split("if (ready && !failed && !chunk->pending_sdf_data.empty() &&", 1)[1]
-        self.assertLess(promotion.index("SaveOwnership ownership;"),
+        self.assertLess(promotion.index("LiveSaveOwnership ownership;"),
                         promotion.index("chunk->sdf_data ="))
         self.assertLess(promotion.index("chunk->sdf_data ="),
                         promotion.index("bump_far_lod_authority_revision("))
         brush = self.function(source, "PrepareTerrainVoxelEdit", "SHIELD_WorldSystem::")
-        self.assertLess(brush.index("SaveOwnership ownership;"),
+        self.assertLess(brush.index("LiveSaveOwnership ownership;"),
                         brush.index("GenerateChunkData(*chunk, 1)"))
         self.assertLess(brush.index("bump_far_lod_authority_revision("),
                         brush.index("GenerateChunkData(*chunk, 1)"))
@@ -2671,7 +2675,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("catch (...) {\n                        bump_far_lod_authority_revision", edit)
         for name in ("set_params", "set_seed", "regenerate_all_chunks"):
             replacement = self.function(source, name, "SHIELD_WorldSystem::")
-            self.assertLess(replacement.index("SaveOwnership ownership;"),
+            self.assertLess(replacement.index("LiveSaveOwnership ownership;"),
                             replacement.index("bump_far_lod_authority_revision("))
             self.assertLess(replacement.index("bump_far_lod_authority_revision("),
                             replacement.index("clear_world(" if name == "regenerate_all_chunks"
@@ -2705,7 +2709,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         decode = self.function(energy, "DeserializeRecord", "EnergyFieldState::")
         self.assertLess(decode.index("AdmitRecord(record)"), decode.index("std::istringstream"))
         session = read_source("src/luminumbra_common/world/GameSession.cpp")
-        save = self.function(session, "SaveWorldStateToImpl")
+        save = self.function(session, "SaveSnapshot::Write")
         for admission in ("PrepareWorldMetadataTo(", "prepared_plants.prepare(",
                           "prepared_chunks.prepare(", "PrepareSessionEnergy(" ):
             self.assertLess(save.index(admission), save.index("prepared_chunks.publish("))
@@ -2731,9 +2735,9 @@ class SessionUsabilitySourceContract(unittest.TestCase):
 
     def test_clean_generated_chunk_omission_is_incremental_only(self):
         session = read_source("src/luminumbra_common/world/GameSession.cpp")
-        save = self.function(session, "SaveWorldStateToImpl")
+        save = self.function(session, "CaptureSave")
         selection = save.split("WorldStreamingState state;", 1)[1].split(
-            "result.chunks_total = state.size();", 1)[0]
+            "snapshot.chunks_total = state.size();", 1)[0]
         self.assertRegex(
             selection,
             r"if\s*\(m_activeRegionsEnabled\s*&&\s*!full_snapshot\s*&&\s*chunk\s*&&\s*"
@@ -2856,7 +2860,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("WriteFileDurably(path, m_bytes, staging, errors)", publish)
         self.assertNotIn("prepare_plant_entities", publish)
         session = self.function(read_source("src/luminumbra_common/world/GameSession.cpp"),
-                                "SaveWorldStateToImpl")
+                                "SaveSnapshot::Write")
         self.assertIn("prepared_plants.publish(save_dir, &errors)", session)
         self.assertNotIn("save_plant_entities(", session)
         self.assertEqual(session.count("PrepareSessionEnergy("), 1)
@@ -2966,7 +2970,9 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertNotIn("m_renderCalendar =", reader)
         self.assertNotIn("RestoreWorldClock(", reader)
         self.assertNotIn("m_worldUsable = true;", snapshot)
-        saving = self.function(source, "SaveWorldStateToImpl")
+        dispatch = self.function(source, "SaveWorldStateToImpl")
+        self.assertLess(dispatch.index("CaptureSave("), dispatch.index("snapshot.Write("))
+        saving = self.function(source, "CaptureSave") + self.function(source, "SaveSnapshot::Write")
         saving = "".join(saving.split())
         validation = ("ValidatePlantEntitySnapshot(plant_snapshot,"
                       "m_activeRegionLedger,m_groundObjects,plant_error)")

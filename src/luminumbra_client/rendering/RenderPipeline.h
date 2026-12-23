@@ -48,6 +48,7 @@
 #include "passes/ChunkGeometryPool.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
+#include "rhi/ReadPixels.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -916,9 +917,9 @@ public:
     // Writes upscale_seam_{reference,scale1,scale067}.ppm and
     // upscale_seam_parity.json under out_dir. TAAU must be disabled.
     bool capture_upscale_seam_parity(const Camera& camera, const std::filesystem::path& out_dir);
-    // Generated caustics texture id (0 when unavailable). Exposed for the
-    // runtime scenario harness caustics-animation probe.
+    // Native inventory for draw accounting and a generation-checked capture source.
     u32 water_caustics_texture() const;
+    Rhi::TextureSlice water_caustics_slice() const;
     void set_time_of_day(float normalized_time);
     // Current normalized day phase [0,1) (the value last pushed via set_time_of_day /
     // advanced by update_time_of_day)., read-only: exposed for the
@@ -1424,6 +1425,8 @@ private:
                                    UploadPresentation presentation,
                                    double preparation_ms = 0);
 
+    class ParityDispatch;
+
     // build the SSAO pass contract from pipeline state.
     // Shared by the render_frame call site and capture_ssao_parity so the gated
     // ctx is exactly the production ctx.
@@ -1683,7 +1686,9 @@ private:
     // Publish the unjittered camera with the completed poses. A zero matrix
     // gives w = 0 and suppresses motion before the first valid frame.
     glm::mat4 m_prev_view_proj = glm::mat4(0.0f);
+    bool m_prev_view_proj_valid = false;
     float m_prev_time = 0.0f; //  TAAU: prev-frame wind wall-clock (instanced vert prev-pos)
+    bool m_prev_motion_valid = false;
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
     u64 m_resize_generation = 0;
@@ -1818,7 +1823,9 @@ private:
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
     glm::mat4 m_far_world_pair_prev_view_proj{0.0f};
+    bool m_far_world_pair_prev_view_proj_valid = false;
     float m_far_world_pair_prev_time = 0;
+    bool m_far_world_pair_prev_motion_valid = false;
     std::unique_ptr<GBufferPass> m_gbuffer_pass;
     std::unique_ptr<ShadowPass> m_shadow_pass;
     std::unique_ptr<SsaoPass> m_ssao_pass;
@@ -1845,6 +1852,7 @@ private:
     std::unique_ptr<AerialPass> m_aerial_pass;
     std::unique_ptr<GodRaysPass> m_god_rays_pass;
     std::unique_ptr<TaauPass> m_taau_pass;
+    Rhi::TransparencyMasks m_transparency{};
     std::unique_ptr<GlassOitPass> m_glass_oit_pass;
     std::unique_ptr<FroxelPass> m_froxel_pass;
     std::unique_ptr<WaterfallPass> m_waterfall_pass;

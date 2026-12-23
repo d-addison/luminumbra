@@ -165,6 +165,7 @@ void viewport(Extent e) {
 using Bindings = std::array<Gl::TextureBinding, kCapabilities.fragment_texture_slots>;
 struct ResolvedDraw {
     GLuint target, geometry;
+    GLuint disocclusion = 0;
     Bindings textures{};
     GLuint output = 0, copy_to = 0, depth_source = 0, second_color = 0, snapshot = 0, retained = 0;
 };
@@ -230,6 +231,8 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
         !valid_extent({draw.width, draw.height}))
         return false;
 
+    if (!Gl::MaskOutputs::valid(registry, draw.transparency, {draw.width, draw.height}))
+        return false;
     const auto* layout = declared_layout(draw.program);
     if (!resolve_textures(registry, layout, draw.textures, r.textures))
         return false;
@@ -243,6 +246,21 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
                 Resources::sampled_name(registry, state->depth_history, ViewDimension::Image2D);
             if (!r.second_color || r.second_color == r.output)
                 return false;
+        }
+        if (state->disocclusion) {
+            r.disocclusion =
+                Resources::sampled_name(registry, state->disocclusion, ViewDimension::Image2D);
+            if (!r.disocclusion || draw.textures.size() != 8 ||
+                draw.textures.back().name != "u_disocclusion" ||
+                draw.textures.back().texture != state->disocclusion)
+                return false;
+            const TransparencyMasks masks{
+                draw.textures[5].texture, draw.textures[6].texture, state->disocclusion};
+            if (!Gl::MaskOutputs::valid(registry, masks, state->copy_extent))
+                return false;
+            for (const auto& binding : draw.textures.first(draw.textures.size() - 1))
+                if (binding.texture == state->disocclusion)
+                    return false;
         }
         for (const auto& b : r.textures)
             if (r.output == b.image || (r.second_color && r.second_color == b.image))
@@ -355,7 +373,10 @@ void encode(const Draw& draw, const ResolvedDraw& r, Blend blend) {
         glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
     else
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-    submit(draw, r, draw.program);
+    {
+        Gl::MaskOutputs masks(draw.resources, draw.transparency);
+        submit(draw, r, draw.program);
+    }
     if (!enabled)
         glDisable(GL_BLEND);
     if (depth)
@@ -376,6 +397,24 @@ void encode(const Draw& draw, const ResolvedDraw& r, ClearColor state) {
 void encode(const Draw& draw, const ResolvedDraw& r, Resolve state) {
     glBindFramebuffer(GL_FRAMEBUFFER, r.target);
     PreserveReplayObject(ReplayObjectKind::Framebuffer, r.target);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    const auto depth = glIsEnabled(GL_DEPTH_TEST);
+    const auto blend = glIsEnabled(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    if (r.disocclusion) {
+        // Generate correspondence at render resolution even when upscaling.
+        // Unbind the last input until the attachment has been replaced.
+        auto mask = r;
+        mask.textures[draw.textures.size() - 1].image = 0;
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.disocclusion, 0);
+        viewport(state.copy_extent);
+        bind_program(draw.program);
+        set_uniform(draw.program, "u_resolveMode", 1);
+        submit(draw, mask, draw.program);
+        set_uniform(draw.program, "u_resolveMode", 0);
+    }
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.output, 0);
     if (r.second_color) {
         glFramebufferTexture2D(
@@ -383,15 +422,14 @@ void encode(const Draw& draw, const ResolvedDraw& r, Resolve state) {
         constexpr auto outputs =
             std::to_array<GLenum>({GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
         glDrawBuffers(static_cast<GLsizei>(outputs.size()), outputs.data());
-    } else {
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
     }
     viewport({draw.width, draw.height});
-    const auto depth = glIsEnabled(GL_DEPTH_TEST);
-    const auto blend = glIsEnabled(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
     submit(draw, r, draw.program);
+    if (r.second_color) {
+        // The feedback copy and the private alpha pass must leave depth intact.
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0);
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, r.target);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.copy_to);
@@ -407,6 +445,18 @@ void encode(const Draw& draw, const ResolvedDraw& r, Resolve state) {
                       size(state.copy_extent.height),
                       GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
+    if (r.disocclusion) {
+        // Scene alpha has reached its consumer. Only the private history alpha
+        // can now carry the depth and composition sign into the next frame.
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.target);
+        std::array<GLboolean, 4> mask{};
+        glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask.data());
+        glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        set_uniform(draw.program, "u_resolveMode", 2);
+        submit(draw, r, draw.program);
+        set_uniform(draw.program, "u_resolveMode", 0);
+        glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
+    }
     if (depth)
         glEnable(GL_DEPTH_TEST);
     if (blend)
@@ -501,7 +551,10 @@ void encode(const Draw& draw, const ResolvedDraw& r, Overlay) {
     std::array<GLboolean, 4> mask{};
     glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask.data());
     glColorMaski(0, mask[0], mask[1], mask[2], GL_FALSE);
-    submit(draw, r, draw.program);
+    {
+        Gl::MaskOutputs masks(draw.resources, draw.transparency);
+        submit(draw, r, draw.program);
+    }
     glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
     glEnable(GL_DEPTH_TEST);
     if (r.snapshot)
@@ -595,7 +648,20 @@ private:
             !resolve_textures(
                 command.resources, declared_layout(command.program), command.textures, bindings))
             return {};
-        return Gl::draw_water(command, std::span(bindings).first(command.textures.size()));
+        Bindings motion_bindings{};
+        std::span<const Gl::TextureBinding> motion_inputs{};
+        if (command.motion.program || command.motion.motion_vectors) {
+            if (!command.motion.program || !command.motion.target ||
+                !command.motion.motion_vectors ||
+                !resolve_textures(command.resources,
+                                  declared_layout(command.motion.program),
+                                  command.motion.textures,
+                                  motion_bindings))
+                return {};
+            motion_inputs = std::span(motion_bindings).first(command.motion.textures.size());
+        }
+        return Gl::draw_water(
+            command, std::span(bindings).first(command.textures.size()), motion_inputs);
     }
     BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
         return Gl::bake_atlas(command, error);

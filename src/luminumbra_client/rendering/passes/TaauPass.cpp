@@ -8,6 +8,7 @@
 
 #include "rendering/Shader.h"
 
+#include <array>
 #include <limits>
 
 namespace Luminumbra::Rendering {
@@ -112,6 +113,9 @@ void TaauPass::destroy(RenderResourceRegistry& registry) {
     m_images = {};
     m_depths = {};
     // The history textures are registry-owned.
+    registry.destroy_owned("reactive");
+    registry.destroy_owned("transparency_composition");
+    registry.destroy_owned("disocclusion");
     registry.destroy_owned("taau_history_0");
     registry.destroy_owned("taau_history_1");
     registry.destroy_owned("taau_depth_0");
@@ -152,30 +156,42 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
     const auto& [scene, depth, quad] = inputs.shared;
     const auto read = static_cast<std::size_t>(1 - input.write_index);
     const auto write = static_cast<std::size_t>(input.write_index);
+    const auto masks = ctx.transparency;
+    const bool masked = static_cast<bool>(masks);
     // Bind current inputs on a cold start. Even speculative fetches cannot
     // touch a retired plane or a bank that has never been written.
-    const Rhi::SampledTexture textures[] = {
+    const auto textures = std::to_array<Rhi::SampledTexture>({
         {"u_current", scene.color},
         {"u_history", plan.history_valid ? m_images[read] : scene.color},
         {"u_motion", inputs.motion},
         {"u_sceneDepth", depth},
-        {"u_historyDepth", plan.history_valid ? m_depths[read] : depth}};
+        {"u_historyDepth", plan.history_valid ? m_depths[read] : depth},
+        {"u_reactive", masks.reactive, Rhi::ViewDimension::Image2D, !masked},
+        {"u_composition", masks.composition, Rhi::ViewDimension::Image2D, !masked},
+        {"u_disocclusion", masks.disocclusion, Rhi::ViewDimension::Image2D, !masked},
+    });
+    // A missing mask allocation must never fall back to unguarded temporal blending.
+    const bool valid = plan.history_valid && (masked || !ctx.temporal_resolve);
     const auto previous_clip =
         ctx.prev_view_proj == glm::mat4(0.0f)
             ? glm::mat4(1.0f)
             : ctx.prev_view_proj * glm::inverse(ctx.view) * ctx.gbuffer_inverse_projection;
-    const Rhi::Parameter parameters[] = {{"u_texel",
-                                          Vec2(1.0f / static_cast<float>(ctx.internal_w()),
-                                               1.0f / static_cast<float>(ctx.internal_h()))},
-                                         {"u_previousClip", previous_clip},
-                                         {"u_blend", 0.9f},
-                                         {"u_sharpness", 0.4f},
-                                         {"u_history_valid", plan.history_valid ? 1 : 0}};
+    const auto parameters = std::to_array<Rhi::Parameter>({
+        {"u_texel",
+         Vec2(1.0f / static_cast<float>(ctx.internal_w()),
+              1.0f / static_cast<float>(ctx.internal_h()))},
+        {"u_previousClip", previous_clip},
+        {"u_blend", 0.9f},
+        {"u_sharpness", 0.4f},
+        {"u_history_valid", valid ? 1 : 0},
+        {"u_masked", masked ? 1 : 0},
+    });
     // Validate the write attachment and feedback copy together. A rejected
     // resolve must not advance history or publish a partial replay.
     const Rhi::Resolve resolve{frozen ? m_scratch : m_images[write],
                                scene.target,
                                {ctx.internal_w(), ctx.internal_h()},
+                               masks.disocclusion,
                                frozen ? Rhi::TextureHandle{} : m_depths[write]};
     if ((!frozen && !m_depths[write]) ||
         !Rhi::current_device().graphics().draw_fullscreen({.program = m_shader->handle(),
@@ -192,7 +208,14 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
             invalidate_history();
         return;
     }
-    if (plan.commit_history && m_history.publish(input.pending, ResolveWrites())) {
+    if (!plan.commit_history)
+        return;
+    if (ctx.temporal_resolve && !masked) {
+        // Missing coverage metadata makes this frame unsafe as a future source.
+        invalidate_history();
+        return;
+    }
+    if (m_history.publish(input.pending, ResolveWrites())) {
         m_replay_input = input;
         m_history_write = 1 - input.write_index;
     }

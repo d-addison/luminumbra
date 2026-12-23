@@ -46,7 +46,12 @@ uniform vec3 u_tint;       // unit-thickness transmission (GlassTintModel)
 uniform float u_thickness;
 uniform float u_refractionStrength; // screen-space offset scale (pixels-ish)
 
+uniform float u_opacity = 0.85;
+
+#include "glass_motion.glsl"
+
 vec3 sceneAt(vec2 uv, vec2 offset) {
+    checkRefraction(uv, offset);
     return texture(u_opaqueScene, clamp(uv + offset, vec2(0.001), vec2(0.999))).rgb;
 }
 
@@ -103,6 +108,7 @@ vec3 slabColor(vec2 uv, vec3 N, vec3 V, vec3 stain) {
     float f = (ior - 1.0) / (ior + 1.0);
     float grazing = 1.0 - clamp(-dot(viewNormal, incident), 0.0, 1.0);
     float reflection = mix(f * f, 1.0, pow(grazing, 5.0));
+    checkRefraction(uv, offset);
     vec3 refracted = filteredScene(uv, offset, roughness) * stain * absorption;
     // Standalone meshes return the untransmitted fraction as surface light.
     // Kit transmission maps retain their existing absorption-mask semantics.
@@ -115,7 +121,7 @@ void main() {
     vec3 V = normalize(vWorldPos - u_cameraPos);
     vec3 N = normalize(vWorldNormal);
     if (dot(N, V) > 0.0) { N = -N; }
-    float alpha = 0.85;
+    float alpha = clamp(u_opacity, 0.0, 1.0);
     vec3 tint;
     vec3 emission = vec3(0.0);
     if (u_mesh) {
@@ -148,7 +154,9 @@ void main() {
     float d = max(vViewDepth, 1e-2) / 200.0;
     float w = clamp(0.03 / (1e-5 + d * d * d * d), 1e-2, 3e3) * alpha;
 
+    if (alpha <= 0.0) discard;
     if (lodMasked()) discard;
+    outDivergence = glassDivergence(uv);
     outAccum = vec4(color * alpha * w, alpha * w);
     outReveal = vec4(0.0, 0.0, 0.0, alpha); // ZERO/ONE_MINUS_SRC_ALPHA -> product
 #ifdef LUMIN_DIAG_IDS

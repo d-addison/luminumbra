@@ -19,16 +19,6 @@ int RunNetHost(const ServerCliOptions& options) {
     if (config.avatar_count < required_avatars) {
         config.avatar_count = required_avatars; // avatar ids 1..N are controlled by remote clients
     }
-    LUMINUMBRA_CORE_INFO("Net HOST: preset={} seed={} avatars={} ticks={} clients={} -- accepting "
-                         "{} client(s) on ONE TCP port {}",
-                         options.preset,
-                         options.seed,
-                         config.avatar_count,
-                         options.ticks,
-                         expected_clients,
-                         expected_clients,
-                         options.port);
-
     // ONE listen socket fans N client connections into distinct AddClient
     // slots. Bind+listen BEFORE runner.Boot (world-gen is ~15s) so a client that dials in
     // during boot lands in the listen backlog (its Hello buffered on the socket) and is accepted
@@ -39,6 +29,16 @@ int RunNetHost(const ServerCliOptions& options) {
                               options.port);
         return 1;
     }
+
+    LUMINUMBRA_CORE_INFO("Net HOST: preset={} seed={} avatars={} ticks={} clients={} -- accepting "
+                         "{} client(s) on ONE TCP port {}",
+                         options.preset,
+                         options.seed,
+                         config.avatar_count,
+                         options.ticks,
+                         expected_clients,
+                         expected_clients,
+                         listener.port());
 
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
@@ -63,13 +63,13 @@ int RunNetHost(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_INFO("net-host: waiting for client {}/{} over TCP on port {}...",
                              accepted + 1,
                              expected_clients,
-                             options.port);
+                             listener.port());
         std::unique_ptr<Luminumbra::Net::TcpTransport> transport =
             listener.AcceptOneBlocking(/*timeout_ms=*/30000);
         if (!transport) {
             LUMINUMBRA_CORE_ERROR("net-host: accept failed on port {} after {} of {} client(s) "
                                   "(timed out waiting for a client?)",
-                                  options.port,
+                                  listener.port(),
                                   accepted,
                                   expected_clients);
             for (auto& t : transports)
@@ -105,7 +105,7 @@ int RunNetHost(const ServerCliOptions& options) {
         if (!got_hello) {
             LUMINUMBRA_CORE_ERROR(
                 "net-host: never received a Hello from an accepted client on port {}",
-                options.port);
+                listener.port());
             for (auto& t : transports)
                 t->Close();
             transport->Close();
@@ -166,7 +166,7 @@ int RunNetHost(const ServerCliOptions& options) {
         transports.push_back(std::move(transport));
         LUMINUMBRA_CORE_INFO("net-host: client id {} joined on port {} ({}/{}).",
                              client_id,
-                             options.port,
+                             listener.port(),
                              accepted + 1,
                              expected_clients);
     }
@@ -307,7 +307,7 @@ int RunNetJoin(const ServerCliOptions& options) {
         }
         if (last_seq >= options.ticks)
             break;
-        if (!transport.IsPeerConnected() && last_seq > 0)
+        if (!transport.IsPeerConnected())
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -47,18 +48,26 @@ void UpdateListenerEnvironment(GameState currentState,
         // geometry between a sound and the listener muffles it (real raycasts, not the
         // distance-only fallback). Re-set each frame -> correct across world (re)load/unload;
         // nullptr when there is no physics -> occlusion falls back to distance-only.
+        auto* physics = gameSession ? gameSession->GetPhysicsSystem() : nullptr;
         if (auto* mam = dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager)) {
-            mam->SetPhysicsSystem(gameSession ? gameSession->GetPhysicsSystem() : nullptr);
+            mam->SetPhysicsSystem(physics);
         }
         // feed the sun elevation (sin; the sun vector points AWAY from
         // the sun — same convention as the dawn/dusk cues below) + tick the
-        // day/night bed crossfade (internally throttled to 10 Hz).
-        envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
-        envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+        // day/night bed crossfade (internally throttled to 10 Hz) and the
+        // amortised acoustic environment estimator.
+        if (envAudio) {
+            envAudio->SetPhysicsSystem(physics);
+            envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
+            envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+        }
     } else if (audioManager) {
         // Outside IN_GAME nothing rebinds the physics world, and GameSession may destroy it
         // (load/reset). Never leave the cluster holding a dangling PhysicsSystem*.
         audioManager->DetachPhysicsSystem();
+        if (envAudio) {
+            envAudio->SetPhysicsSystem(nullptr);
+        }
     }
 }
 
@@ -83,9 +92,12 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
             auto* fws = gameSession->GetWorldSystem();
             const float fth = fws->GetTerrainHeightAt(fp.x, fp.z);
             const auto support = fws->SurfaceVertexMaterial(fp.x, fp.z, fth);
-            // A drained live cell overrides its generated water level.
-            const glm::vec3 contact(fp.x, fth, fp.z);
-            const char* fev = FrameAudioState::FootstepEvent(support, fws->IsUnderwater(contact));
+            // Shallow films wet the support even inside the camera's surface margin.
+            const auto live = fws->ResidentWaterAt(fp.x, fp.z);
+            const float bed = live ? static_cast<float>(live->bed_mm) / 1000.0f : fth;
+            const glm::vec3 contact(fp.x, bed, fp.z);
+            const bool wet = fp.y >= bed && (live ? live->wet() : fws->IsUnderwater(contact));
+            const char* fev = FrameAudioState::FootstepEvent(support, wet);
             audioManager->PlayOneShot(fev, contact);
             audio.traversalCue = .35f;
         }
@@ -233,11 +245,26 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 const float swell = 0.5f + std::min(windMag / 6.0f, 1.0f) * 1.1f;
                 audioManager->SetAmbientVolume("ambient_wind", swell);
             }
-            // biome reverb base (idempotent), then the weather reverb
-            // shift — order matters: UpdateAtmosphere layers on the last base.
+            // Authored biome reverb overrides win over the acoustic environment
+            // estimator; non-override biomes let the live probe estimator drive
+            // reverb when physics is bound (falling back to biome defaults when
+            // no physics world exists). Weather reverb shift layers on top.
             if (world) {
                 const auto& br = world->BiomeReverbAt(pc.x, pc.z);
-                envAudio->ApplyBiomeReverb(br.preset, br.wet, br.dry, br.decay);
+                if (br.override_estimate) {
+                    envAudio->SetBiomeReverbOverride(
+                        Luminumbra::Client::Audio::AcousticReverbOverride{
+                            .label = br.preset,
+                            .wet = br.wet,
+                            .dry = br.dry,
+                            .decay = br.decay,
+                        });
+                } else {
+                    envAudio->SetBiomeReverbOverride(std::nullopt);
+                }
+                if (!gameSession->GetPhysicsSystem()) {
+                    envAudio->ApplyBiomeReverb(br.preset, br.wet, br.dry, br.decay);
+                }
             }
             if (rain) {
                 // WeatherSample.wind is a Vec2 in the world XZ plane:.y -> z.

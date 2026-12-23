@@ -654,13 +654,14 @@ def check_zones():
         require(f'LUMIN_PROFILE_THREAD("{thread}")' in source, f"Unnamed {thread}")
         require(f'LUMIN_PROFILE_WAIT("{wait}"' in source, f"Missing wait zone: {wait}")
     tcp = read("src/luminumbra_server/modes/RuntimeTcpSlot.cpp")
-    require(not re.search(r"\b(?:LUMIN_PROFILE_THREAD|SetThreadName(?:WithHint)?)\s*\(", tcp),
-            "Disposable TCP attempts must not retain process-lifetime thread names")
-    accept = function_body(tcp, "void StartRuntimeTcpAccept(")
-    require('LUMIN_PROFILE_ZONE_N("TCP accept worker job");' in accept,
-            "Disposable TCP attempts must retain their job zone")
-    for wait in ("TCP accept future poll", "TCP accept future get", "TCP accept future wait"):
-        require(f'LUMIN_PROFILE_WAIT("{wait}"' in tcp, f"Missing wait zone: {wait}")
+    admission = function_body(tcp, "RuntimeTcpHost::Poll(")
+    require(admission.lstrip().startswith('LUMIN_PROFILE_ZONE_N("TCP admission poll");'),
+            "TCP admission must profile the whole poll including Hello processing")
+    require("m_listener.AcceptOne(" in admission and "TryReceiveFrame(" in admission,
+            "TCP admission zone must cover nonblocking accept and receive")
+    require(not re.search(r"\b(?:std::async|AcceptOneBlocking|LUMIN_PROFILE_THREAD|"
+                          r"SetThreadName(?:WithHint)?)\s*\(", tcp),
+            "TCP admission must remain on the polling thread without blocking accepts")
     # Enumerate sibling shaders so additions cannot silently skip profiling.
     for source in (ROOT / "src").rglob("*.cpp"):
         text = source.read_text(encoding="utf-8")

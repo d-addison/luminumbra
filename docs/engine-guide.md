@@ -55,11 +55,11 @@ controls whether saved meshes can be reused.
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 24 with
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 25 with
 active regions and `kNonRegionalAuthorityRulesRevision` 20 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 24. Missing and older markers require a new world.
+`authorityRulesRevision` 25. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -161,7 +161,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 24](@ref simulation-authority-compatibility),
+Under [authority rules revision 25](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).
@@ -940,6 +940,15 @@ and physics-backed occlusion tests. These tests do not establish the fidelity of
 external recordings, device playback or a complete reverb implementation.
 Environmental audio authoring packs use the `client_cosmetic` JSON schemas and
 validator documented in [audio-authoring-schemas.md](audio-authoring-schemas.md).
+
+`Luminumbra::Client::Audio::AcousticEnvironmentEstimator` estimates surrounding
+enclosure openness, characteristic room size, and three-band surface absorption
+(from `data/common/physical_materials.json`) using a bounded spherical probe
+ring amortised under a fixed per-frame ray budget. It maps those metrics to
+reverb parameters with spatial and output hysteresis so small listener motion
+does not oscillate the reverb stage. Authored overrides per zone or per biome
+(`reverb.override: true` in `biomes.json`) replace the estimate so stylised
+spaces keep explicit tuning.
 
 ## Headless server
 

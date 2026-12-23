@@ -22,6 +22,7 @@ struct GraphicsProgramDesc {
     std::span<const std::string> feedback_varyings;
     const std::string& label;
     const std::string& debug_name;
+    std::string_view geometry = {};
 };
 
 // Move-only ownership of a device registry entry. Commands borrow the handle,

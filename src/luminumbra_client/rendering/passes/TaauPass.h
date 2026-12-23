@@ -2,6 +2,7 @@
 
 #include "../FarWorldReplay.h"
 #include "../RenderContext.h"
+#include "../RenderHistory.h"
 
 #include <array>
 #include <filesystem>
@@ -31,7 +32,7 @@ public:
     void reset_shader();
     void invalidate_history(HistoryReset reason = HistoryReset::ResolveChange);
     void invalidate_history(HistoryResource resource, HistoryReset reason);
-    bool history_valid() const {
+    bool history_valid() const noexcept {
         return history_state().valid();
     }
     const RenderHistory& history() const {

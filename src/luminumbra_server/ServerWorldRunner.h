@@ -248,6 +248,7 @@ struct ServerTickReport {
     std::uint64_t frames_executed = 0;
     bool region_fault = false;
     std::string region_fault_message;
+    // Counts completions collected in this batch, including explicit drains into it.
     std::uint64_t autosave_passes = 0;
     std::uint64_t autosave_writes = 0;
     double simulated_seconds = 0.0;
@@ -388,6 +389,9 @@ public:
     // and pending state; dirty chunks are acknowledged only after metadata, plants and energy.
     std::size_t SaveFullSnapshot();
 
+    // Owner boundary for callers that need a durable checkpoint or final counters.
+    void DrainAutosave(ServerTickReport& report);
+
     std::size_t StreamedChunkCount();
     std::size_t LoadedChunkCount() const;
     [[nodiscard]] std::uint64_t TickCount() const;
@@ -495,6 +499,8 @@ public:
     ServerShutdownResult Shutdown(world::WorldStateSaveReport* shutdown_save_report = nullptr);
 
 private:
+    void CollectAutosave(ServerTickReport& report, bool wait);
+    void ServiceAutosave(ServerTickReport& report, std::uint64_t tick);
     bool PrepareBodyPlan();
     bool SpawnBody(const World::PlayerAvatar& avatar);
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
@@ -529,8 +535,10 @@ private:
     bool m_booted = false;
     bool m_shutdown = false;
     ServerShutdownResult m_shutdownResult;
-    // Ticks until a failed scheduled autosave is retried; 0 when none is pending.
-    std::uint64_t m_autosave_retry_countdown = 0;
+    // Measure retry distance from capture even when collection happens several ticks later.
+    std::uint64_t m_autosave_tick = 0;
+    bool m_autosave_scheduled = false;
+    bool m_autosave_retry = false;
     BootSettleStats m_boot_settle; //  settle-exit stats (see getter)
 };
 

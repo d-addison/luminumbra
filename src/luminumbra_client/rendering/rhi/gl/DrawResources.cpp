@@ -189,6 +189,10 @@ TextureHandle create_color(RenderResourceRegistry& registry,
     d.height = extent.height;
     d.depth = depth;
     switch (format) {
+        case ColorFormat::R8Unorm:
+            d.internal_format = GL_R8;
+            d.format = GL_RED;
+            break;
         case ColorFormat::R16:
             d.internal_format = GL_R16F;
             d.format = GL_RED;
@@ -211,6 +215,8 @@ TextureHandle create_color(RenderResourceRegistry& registry,
             break;
     }
     d.type = format == ColorFormat::RG16 ? GL_HALF_FLOAT : GL_FLOAT;
+    if (format == ColorFormat::R8Unorm)
+        d.type = GL_UNSIGNED_BYTE;
     d.min_filter = d.mag_filter =
         (sampling == Sampling::LinearClamp || sampling == Sampling::Linear) ? GL_LINEAR
                                                                             : GL_NEAREST;
@@ -227,6 +233,97 @@ TextureHandle create_color(RenderResourceRegistry& registry,
         d.expected_layout = "sampled";
     d.debug_label = label;
     return registry.create_texture(key, d);
+}
+
+bool Gl::MaskOutputs::valid(const RenderResourceRegistry& registry,
+                            TransparencyMasks masks,
+                            Extent extent) {
+    if (!masks.reactive && !masks.composition && !masks.disocclusion)
+        return true;
+    const auto matches = [&](const char* key, TextureHandle handle) {
+        const auto* desc = registry.owned_texture_desc(key);
+        return desc && desc->internal_format == GL_R8 && desc->width == extent.width &&
+               desc->height == extent.height && registry.texture(key) == handle;
+    };
+    return masks && matches("reactive", masks.reactive) &&
+           matches("transparency_composition", masks.composition) &&
+           matches("disocclusion", masks.disocclusion);
+}
+
+Gl::MaskOutputs::MaskOutputs(const RenderResourceRegistry& registry, TransparencyMasks masks)
+    : active_(static_cast<bool>(masks)) {
+    if (!active_)
+        return;
+    for (GLuint i = 0; i < buffers_.size(); ++i) {
+        GLint buffer = 0;
+        glGetIntegerv(GL_DRAW_BUFFER0 + i, &buffer);
+        buffers_[i] = static_cast<GLenum>(buffer);
+    }
+    auto outputs = buffers_;
+    GLuint slot = 1;
+    for (const auto image : std::to_array({masks.reactive, masks.composition})) {
+        auto& state = blend_[slot - 1];
+        state.enabled = glIsEnabledi(GL_BLEND, slot) == GL_TRUE;
+        glGetIntegeri_v(GL_BLEND_SRC_RGB, slot, &state.src);
+        glGetIntegeri_v(GL_BLEND_DST_RGB, slot, &state.dst);
+        glGetIntegeri_v(GL_BLEND_SRC_ALPHA, slot, &state.src_alpha);
+        glGetIntegeri_v(GL_BLEND_DST_ALPHA, slot, &state.dst_alpha);
+        outputs[slot] = GL_COLOR_ATTACHMENT0 + slot;
+        glFramebufferTexture2D(
+            GL_DRAW_FRAMEBUFFER, outputs[slot], GL_TEXTURE_2D, Resources::name(registry, image), 0);
+        glEnablei(GL_BLEND, slot);
+        // Union of successive coverages. A full rejection stays latched.
+        glBlendFunci(slot, GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+        ++slot;
+    }
+    glDrawBuffers(static_cast<GLsizei>(outputs.size()), outputs.data());
+}
+
+Gl::MaskOutputs::~MaskOutputs() {
+    if (!active_)
+        return;
+    glDrawBuffers(static_cast<GLsizei>(buffers_.size()), buffers_.data());
+    GLuint slot = 1;
+    for (const auto& state : blend_) {
+        glFramebufferTexture2D(
+            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + slot, GL_TEXTURE_2D, 0, 0);
+        glBlendFuncSeparatei(slot,
+                             static_cast<GLenum>(state.src),
+                             static_cast<GLenum>(state.dst),
+                             static_cast<GLenum>(state.src_alpha),
+                             static_cast<GLenum>(state.dst_alpha));
+        if (!state.enabled)
+            glDisablei(GL_BLEND, slot);
+        ++slot;
+    }
+}
+
+TransparencyMasks
+prepare_transparency_masks(RenderResourceRegistry& registry, Extent extent, bool frozen) {
+    const auto prepare = [&](const char* key) -> TextureHandle {
+        const auto* desc = registry.owned_texture_desc(key);
+        if (!desc) {
+            if (frozen)
+                return {};
+            return create_color(
+                registry, key, extent, ColorFormat::R8Unorm, Sampling::Nearest, key);
+        }
+        if (desc->internal_format != GL_R8)
+            return {};
+        if ((desc->width != extent.width || desc->height != extent.height) &&
+            (frozen || !registry.resize_texture(key, extent.width, extent.height)))
+            return {};
+        return registry.texture(key);
+    };
+    TransparencyMasks masks{
+        prepare("reactive"), prepare("transparency_composition"), prepare("disocclusion")};
+    if (!masks)
+        return {};
+    // Clear even on frames where the scheduler prunes both OIT stages.
+    constexpr GLubyte zero = 0;
+    for (auto handle : std::to_array({masks.reactive, masks.composition}))
+        glClearTexImage(Gl::Resources::name(registry, handle), 0, GL_RED, GL_UNSIGNED_BYTE, &zero);
+    return masks;
 }
 
 TargetHandle create_color_target(RenderResourceRegistry& registry,

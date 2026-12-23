@@ -1678,6 +1678,19 @@ int main(int argc, char* argv[]) {
     try {
         path_options = ParseRuntimePathOptions(argc, argv);
         root_dir = ResolveRuntimeRoot(argc > 0 ? argv[0] : nullptr, path_options.runtime_root);
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+        using luminumbra::core::SystemConfig;
+        if (path_options.save_root.empty())
+            path_options.save_root = SystemConfig::DefaultUserSaveRoot();
+        if (path_options.save_root.empty()) {
+            LUMINUMBRA_CORE_ERROR("No user data directory. Supply an absolute --save-root.");
+            return 2;
+        }
+        if (!Luminumbra::Filesystem::IsAbsolutePath(SystemConfig::DefaultUserOverlayPath())) {
+            LUMINUMBRA_CORE_ERROR("No absolute user configuration directory.");
+            return 2;
+        }
+#endif
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_ERROR("{}", error.what());
         return 2;
@@ -2813,6 +2826,7 @@ int main(int argc, char* argv[]) {
         dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager.get()));
     envAudio->ConfigureDayNightBeds("ambient_birds", "ambient_night");
     envAudio->LoadSoundscape(root_dir / "data/audio/soundscape.json");
+    envAudio->LoadPhysicalMaterials(root_dir / "data/common/physical_materials.json");
 
     // UI hot reload: watches data/ui and reloads the active document on.rml/.rcss edits
     // (opt-in via --ui-hot-reload, so the 1s filesystem poll is off during normal/gate runs).

@@ -66,6 +66,7 @@
 #include "luminumbra_client/rendering/passes/TaauPass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
+#include "luminumbra_client/rendering/rhi/ParityTargets.h"
 #include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
@@ -78,6 +79,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
+#include "rhi_8_fixture.h"
 #include "gtest/gtest.h"
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -914,6 +916,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"post", "ssao.vert", "post.frag"},
         {"ssao_blur", "ssao.vert", "ssao_blur.frag"},
         {"water", "water.vert", "water.frag"},
+        {"water_motion", "water_motion.vert", "water_motion.frag"},
         {"rml_ui", "rml.vert", "rml.frag"},
         {"loading_hologram", "loading_hologram.vert", "loading_hologram.frag"},
         {"loading_visual", "loading_visual.vert", "loading_visual.frag"},
@@ -2117,7 +2120,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 75u);
+    EXPECT_EQ(linked, 76u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -12693,6 +12696,10 @@ void CheckPassLayoutAdoptionWith(const fs::path& root,
                 if (name == "weather_overlay")
                     shader = pass.weather_shader().get();
             }
+            if constexpr (requires { pass.motion_shader(); }) {
+                if (name == "water_motion")
+                    shader = pass.motion_shader().get();
+            }
             EXPECT_EQ(shader && shader->IsValid(), !rejects);
         }
         if constexpr (requires { pass.ssao(); }) {
@@ -14281,6 +14288,7 @@ TEST(RenderSmokeTest, PassesDiscardLayoutMismatchesAndKeepCompatiblePrograms) {
     CheckPassLayoutAdoption(root, "skybox", &SkyboxPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "weather_overlay", &SkyboxPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "water", &WaterPass::init_shader, 1);
+    CheckPassLayoutAdoption(root, "water_motion", &WaterPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "aerial_perspective", &AerialPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "god_rays", &GodRaysPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "magical_particles", &ParticlePass::init_shader, 1);
@@ -15587,6 +15595,177 @@ TEST(RenderSmokeTest, PostShaderStartupFailureReleasesAllRegistryResources) {
     }
 }
 
+TEST(RhiMigration, ParityTargetUnwind) {
+    using Luminumbra::TestSupport::DiagnosticScene;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr Rhi::Extent full{17, 11};
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(full.width, full.height, SourceRoot()));
+    pipeline.set_render_scale(.67f);
+    const Rhi::Extent reduced{pipeline.internal_width(), pipeline.internal_height()};
+    ASSERT_EQ(reduced.width, 11u);
+    ASSERT_EQ(reduced.height, 7u);
+    ASSERT_NE(pipeline.gbuffer().owner, nullptr);
+    auto& resources = *pipeline.gbuffer().owner;
+    const auto blur = resources.fbo("ssao_blur_fbo");
+    const auto blur_fbo = Rhi::Gl::Resources::name(resources, blur);
+    const auto image = Rhi::Gl::Resources::texture_name(resources, "ssao_blur");
+    ASSERT_NE(blur_fbo, 0u);
+    ASSERT_NE(image, 0u);
+    DiagnosticScene scene;
+    ASSERT_TRUE(scene.shader->IsValid()) << scene.shader->Diagnostic();
+    std::vector<float> expected_ao(reduced.width * reduced.height);
+    for (std::size_t i = 0; i < expected_ao.size(); ++i)
+        expected_ao[i] = static_cast<float>(i + 1) / 128.f;
+    glTextureSubImage2D(image, 0, 0, 0, 11, 7, GL_RED, GL_FLOAT, expected_ao.data());
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, pipeline.gbuffer().fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, blur_fbo);
+    glReadBuffer(GL_NONE);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, image);
+    glViewport(1, 2, 5, 4);
+    GLuint buffer = 0;
+    glCreateBuffers(1, &buffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
+    glPixelStorei(GL_PACK_ALIGNMENT, 8);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 21);
+    glPixelStorei(GL_PACK_SWAP_BYTES, 1);
+    const auto baseline = resources.allocated_bytes();
+    const auto restored = [&] {
+        EXPECT_EQ(resources.allocated_bytes(), baseline);
+        for (const auto* key : {"parity_a", "parity_b", "parity_c"}) {
+            EXPECT_FALSE(resources.owns_fbo(key));
+            EXPECT_FALSE(resources.owns_texture(key));
+        }
+        EXPECT_EQ(DiagnosticScene::state(GL_DRAW_FRAMEBUFFER_BINDING),
+                  static_cast<GLint>(pipeline.gbuffer().fbo_id));
+        EXPECT_EQ(DiagnosticScene::state(GL_READ_FRAMEBUFFER_BINDING),
+                  static_cast<GLint>(blur_fbo));
+        EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_NONE);
+        EXPECT_EQ(DiagnosticScene::state(GL_ACTIVE_TEXTURE), GL_TEXTURE3);
+        EXPECT_EQ(DiagnosticScene::state(GL_TEXTURE_BINDING_2D), static_cast<GLint>(image));
+        EXPECT_EQ(DiagnosticScene::state(GL_PIXEL_UNPACK_BUFFER_BINDING),
+                  static_cast<GLint>(buffer));
+        EXPECT_EQ(DiagnosticScene::state(GL_PIXEL_PACK_BUFFER_BINDING), static_cast<GLint>(buffer));
+        EXPECT_EQ(DiagnosticScene::state(GL_PACK_ALIGNMENT), 8);
+        EXPECT_EQ(DiagnosticScene::state(GL_PACK_ROW_LENGTH), 21);
+        EXPECT_EQ(DiagnosticScene::state(GL_PACK_SWAP_BYTES), 1);
+        std::array<GLint, 4> viewport{};
+        glGetIntegerv(GL_VIEWPORT, viewport.data());
+        EXPECT_EQ(viewport, (std::array<GLint, 4>{1, 2, 5, 4}));
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+
+    Rhi::TargetHandle retired, presentation;
+    GLuint first_fbo = 0, first_texture = 0;
+    const auto fail_second = [&] {
+        Rhi::ParityTargets targets(resources);
+        retired = targets.create_rgba(full);
+        first_fbo = targets.framebuffer(retired);
+        first_texture = Rhi::Gl::Resources::texture_name(resources, "parity_a");
+        EXPECT_TRUE(glIsFramebuffer(first_fbo));
+        EXPECT_TRUE(glIsTexture(first_texture));
+        EXPECT_GT(resources.allocated_bytes(), baseline);
+        presentation = Rhi::Gl::Resources::import_target(resources, "presentation", first_fbo);
+        EXPECT_TRUE(resources.valid(presentation));
+        return static_cast<bool>(targets.create_rgba({0, full.height}));
+    };
+    ASSERT_FALSE(fail_second());
+    EXPECT_FALSE(resources.valid(retired));
+    EXPECT_FALSE(resources.valid(presentation));
+    EXPECT_FALSE(glIsFramebuffer(first_fbo));
+    EXPECT_FALSE(glIsTexture(first_texture));
+    restored();
+
+    {
+        Rhi::ParityTargets targets(resources);
+        const auto native = targets.create_rgba(full);
+        const auto small = targets.create_rgba(reduced);
+        const auto upscaled = targets.create_rgba(full);
+        ASSERT_TRUE(native);
+        ASSERT_TRUE(small);
+        ASSERT_TRUE(upscaled);
+        EXPECT_EQ(targets.framebuffer(retired), 0u);
+        scene.draw(targets.framebuffer(native), full.width, full.height, *scene.shader);
+        scene.draw(targets.framebuffer(small), reduced.width, reduced.height, *scene.shader);
+        glBlitNamedFramebuffer(targets.framebuffer(small),
+                               targets.framebuffer(upscaled),
+                               0,
+                               0,
+                               11,
+                               7,
+                               0,
+                               0,
+                               17,
+                               11,
+                               GL_COLOR_BUFFER_BIT,
+                               GL_NEAREST);
+        // Read the source textures independently, then challenge attachment
+        // selection with a different bound framebuffer and non-tight pack state.
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        const auto reference = [&](const char* key, Rhi::Extent extent) {
+            std::vector<std::uint8_t> pixels(extent.width * extent.height * 4u);
+            glGetTextureImage(Rhi::Gl::Resources::texture_name(resources, key),
+                              0,
+                              GL_RGBA,
+                              GL_UNSIGNED_BYTE,
+                              static_cast<GLsizei>(pixels.size()),
+                              pixels.data());
+            return pixels;
+        };
+        const auto a = reference("parity_a", full);
+        const auto b = reference("parity_b", reduced);
+        const auto c = reference("parity_c", full);
+        ASSERT_NE(a, c);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
+        glPixelStorei(GL_PACK_ALIGNMENT, 8);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 21);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, blur_fbo);
+        glActiveTexture(GL_TEXTURE0);
+        std::vector<std::uint8_t> pixels(a.size());
+        EXPECT_FALSE(targets.read_rgba(retired, full, pixels));
+        EXPECT_FALSE(targets.read_rgba(native, reduced, pixels));
+        EXPECT_FALSE(targets.read_rgba(small, full, pixels));
+        const auto compare = [&](Rhi::TargetHandle target,
+                                 Rhi::Extent extent,
+                                 const auto& expected,
+                                 const char* label) {
+            pixels.resize(expected.size());
+            ASSERT_TRUE(targets.read_rgba(target, extent, pixels));
+            EXPECT_EQ(pixels, expected);
+            scene.capture.plane(label,
+                                extent.width,
+                                extent.height,
+                                "rgba8",
+                                extent.width * 4u,
+                                std::as_bytes(std::span(pixels)));
+        };
+        compare(native, full, a, "native");
+        compare(small, reduced, b, "reduced");
+        compare(upscaled, full, c, "upscaled");
+        std::vector<float> ao(expected_ao.size());
+        EXPECT_FALSE(targets.read_ao(small, reduced, ao));
+        ASSERT_TRUE(targets.read_ao(blur, reduced, ao));
+        EXPECT_EQ(ao, expected_ao);
+        scene.capture.plane("ao",
+                            reduced.width,
+                            reduced.height,
+                            "r32f",
+                            reduced.width * sizeof(float),
+                            std::as_bytes(std::span(ao)));
+        EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_NONE);
+    }
+    restored();
+    glDeleteBuffers(1, &buffer);
+    scene.capture.finish(scene.draws, 0, "split bindings and pack state restored", glGetError());
+}
+
 TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -16431,8 +16610,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         ExpectProjectionPlane(ReadMatrixUniform(passes.lighting.shader()->Id(), "u_projection"),
                               expected);
         passes.water.execute(ctx, {}, camera);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"),
-                              expected);
+        ExpectProjectionPlane(
+            ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"), expected, jitter);
         const auto inverse = ReadMatrixUniform(passes.water.shader()->Id(), "u_inverse_projection");
         const auto reconstructed_far = inverse * glm::vec4(0, 0, 0, 1);
         EXPECT_NEAR(reconstructed_far.z / reconstructed_far.w, -expected, .002);
@@ -16446,8 +16625,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         ASSERT_GT(passes.particles.execute(ctx, camera), 0u);
         EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_farPlane"), expected);
         EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_nearPlane"), .1f);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"),
-                              expected);
+        ExpectProjectionPlane(
+            ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"), expected, jitter);
         passes.debug_depth.execute(ctx);
         GLint debug_program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &debug_program);

@@ -4,6 +4,8 @@
 layout (location = 0)
 #endif
 out vec4 FragColor;
+layout (location = 1) out float outReactive;
+layout (location = 2) out float outComposition;
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 6) out uvec4 gDiagnosticIds;
@@ -143,6 +145,7 @@ vec3 renderFog(vec3 sceneColor, vec2 screenUV, vec3 worldPos) {
     float sunScatter = pow(max(0.0, sunDot), 8.0) * u_sunIntensity;
     fogColor += u_sunColor * sunScatter * 0.3;
 
+    outComposition = fogFactor;
     return mix(sceneColor, fogColor, fogFactor);
 }
 
@@ -176,6 +179,7 @@ vec3 renderWetness(vec3 sceneColor, vec2 screenUV, vec3 worldPos) {
 }
 
 void main() {
+    outComposition = 0.0;
     vec2 screenUV = TexCoords;
 
     // Get scene data
@@ -218,6 +222,9 @@ void main() {
     }
 
     FragColor = vec4(finalColor, 1.0);
+    float storm = u_stormIntensity > 0.05 ? clamp(u_stormIntensity, 0.0, 1.0) : 0.0;
+    outComposition = 1.0 - (1.0 - outComposition) * (1.0 - storm);
+    outReactive = max(u_rainIntensity, u_snowIntensity) > 0.0 ? 1.0 : outComposition;
 
 #ifdef LUMIN_DIAG_IDS
     // Use the production output alpha after all weather composition. The current

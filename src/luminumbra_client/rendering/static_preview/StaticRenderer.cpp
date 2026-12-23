@@ -2,50 +2,28 @@
 #include "../RenderContext.h"
 #include "../RenderResourceRegistry.h"
 #include "../Shader.h"
+#include "../kit/KitTexture.h"
 #include "../passes/DebugViewPass.h"
 #include "../passes/GlassOitPass.h"
 #include "../passes/LightingPass.h"
-#include "../passes/PassGlHelpers.h"
 #include "../passes/PostPass.h"
 #include "../passes/StaticDrawPass.h"
+#include "../rhi/DrawResources.h"
 #include "../rhi/ReadPixels.h"
-#include "../rhi/gl/KitTexture.h"
-#include "../rhi/gl/Resources.h"
-#include <glad/glad.h>
-#include <glm/gtc/type_ptr.hpp>
-#include <luminumbra/rendering/StaticRenderer.h>
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
-#include <algorithm>
-#include <atomic>
+#include "../rhi/StaticPreview.h"
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <glm/gtc/type_ptr.hpp>
 #include <limits>
+#include <luminumbra/rendering/StaticRenderer.h>
 #include <span>
 #include <stdexcept>
 #include <thread>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
+#include <utility>
 
 namespace Luminumbra::Rendering {
 namespace {
-std::atomic<bool>& ActiveFlag() {
-    static std::atomic<bool> flag{false};
-    return flag;
-}
-std::string GlText(GLenum name) {
-    const auto* value = glGetString(name);
-    if (!value)
-        throw std::runtime_error("Missing graphics adapter identity");
-    return reinterpret_cast<const char*>(value);
-}
 std::filesystem::path Utf8Path(const std::string& text) {
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
@@ -88,8 +66,7 @@ StaticMaterialPlanes ReadMaterialPlanes(const RenderResourceRegistry& resources,
 }
 } // namespace
 struct StaticRenderer::Impl {
-    GLFWwindow* window = nullptr;
-    bool initialized = false;
+    Rhi::StaticPreview host;
     const std::thread::id owner = std::this_thread::get_id();
     RenderResourceRegistry resources;
     GBuffer gbuffer;
@@ -99,63 +76,12 @@ struct StaticRenderer::Impl {
     std::unique_ptr<StaticDrawPass> geometry;
     GlassOitPass glass;
     std::filesystem::path resource_root;
-    GLuint quad = 0, quad_buffer = 0;
     std::uint32_t width = 0, height = 0;
     std::uint64_t sequence = 0;
-    std::string vendor, renderer, version;
     Impl(const std::string& root, bool software)
-        : resource_root(Utf8Path(root)) {
-        bool expected = false;
-        if (!ActiveFlag().compare_exchange_strong(expected, true))
-            throw std::runtime_error(
-                "Static inspection currently supports one owning view/context");
+        : host(software)
+        , resource_root(Utf8Path(root)) {
         try {
-            if (!glfwInit())
-                throw std::runtime_error("Static preview could not initialize GLFW");
-            initialized = true;
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
-            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-            glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_FALSE);
-            glfwWindowHint(GLFW_SRGB_CAPABLE, GLFW_FALSE);
-            window = glfwCreateWindow(64, 64, "Luminumbra static inspection", nullptr, nullptr);
-            if (!window)
-                throw std::runtime_error("Static preview requires an OpenGL 4.5 core context");
-            glfwMakeContextCurrent(window);
-            if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)))
-                throw std::runtime_error("Static preview could not load OpenGL functions");
-            vendor = GlText(GL_VENDOR);
-            renderer = GlText(GL_RENDERER);
-            version = GlText(GL_VERSION);
-            if (software && renderer.find("llvmpipe") == std::string::npos)
-                throw std::runtime_error(
-                    "Software qualification requires the actual llvmpipe renderer");
-            glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
-            glDisable(GL_FRAMEBUFFER_SRGB);
-            glDisable(GL_BLEND);
-            glDisable(GL_DITHER);
-            glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            const float vertices[]{-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1};
-            glGenVertexArrays(1, &quad);
-            glBindVertexArray(quad);
-            Luminumbra::Rendering::PassGl::label_gl_object(
-                GL_VERTEX_ARRAY, quad, "static_renderer.quad");
-            glGenBuffers(1, &quad_buffer);
-            glBindBuffer(GL_ARRAY_BUFFER, quad_buffer);
-            Luminumbra::Rendering::PassGl::label_gl_object(
-                GL_BUFFER, quad_buffer, "static_renderer.quad_buffer");
-            glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1,
-                                  2,
-                                  GL_FLOAT,
-                                  GL_FALSE,
-                                  4 * sizeof(float),
-                                  reinterpret_cast<void*>(2 * sizeof(float)));
             lighting = std::make_unique<LightingPass>();
             lighting->init_shader(resource_root);
             lighting->init_environment_brdf(resources);
@@ -163,33 +89,19 @@ struct StaticRenderer::Impl {
             if (!lighting->shader() || !lighting->shader()->IsValid())
                 throw std::runtime_error("Production lighting shader failed to compile/link");
             geometry = std::make_unique<StaticDrawPass>(resource_root);
-            if (glGetError() != GL_NO_ERROR)
-                throw std::runtime_error("Static preview graphics initialization failed");
+            host.check_initialization();
         } catch (...) {
             Cleanup();
             throw;
         }
     }
     void Cleanup() noexcept {
-        if (window) {
-            glfwMakeContextCurrent(window);
-            glass.destroy();
-            geometry.reset();
-            post.destroy(resources);
-            lighting.reset();
-            resources.destroy_all_owned();
-            if (quad)
-                glDeleteVertexArrays(1, &quad);
-            if (quad_buffer)
-                glDeleteBuffers(1, &quad_buffer);
-            glfwDestroyWindow(window);
-            window = nullptr;
-        }
-        if (initialized) {
-            glfwTerminate();
-            initialized = false;
-        }
-        ActiveFlag() = false;
+        host.make_current();
+        glass.destroy();
+        geometry.reset();
+        post.destroy(resources);
+        lighting.reset();
+        resources.destroy_all_owned();
     }
     ~Impl() {
         Cleanup();
@@ -211,7 +123,8 @@ struct StaticRenderer::Impl {
                           "studio.display");
         display = Rhi::create_color_target(
             resources, "studio.display", "studio.display", "studio.display");
-        if (!gbuffer.fbo_id || !lighting->lighting_fbo().fbo_id || !display)
+        if (!resources.valid(gbuffer.target) || !resources.valid(resources.lit_scene().target) ||
+            !resources.valid(display))
             throw std::runtime_error("Static preview framebuffer allocation failed");
         width = w;
         height = h;
@@ -221,27 +134,7 @@ StaticRenderer::StaticRenderer(const std::string& root, bool software)
     : m_impl(std::make_unique<Impl>(root, software)) {}
 StaticRenderer::~StaticRenderer() = default;
 std::string StaticRenderer::ModulePath() {
-#ifdef _WIN32
-    HMODULE module = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&ActiveFlag),
-                            &module))
-        throw std::runtime_error("Cannot locate renderer module");
-    std::wstring path(32768, L'\0');
-    const DWORD capacity = static_cast<DWORD>(path.size());
-    const DWORD length = GetModuleFileNameW(module, path.data(), capacity);
-    if (!length || length >= capacity)
-        throw std::runtime_error("Cannot locate renderer module path");
-    path.resize(length);
-    const auto utf8 = std::filesystem::path(path).u8string();
-    return {utf8.begin(), utf8.end()};
-#else
-    Dl_info info{};
-    if (!dladdr(reinterpret_cast<const void*>(&ActiveFlag), &info) || !info.dli_fname)
-        throw std::runtime_error("Cannot locate renderer module path");
-    return std::filesystem::canonical(info.dli_fname).string();
-#endif
+    return Rhi::StaticPreview::module_path();
 }
 void StaticRenderer::LoadKitTextures(StaticMaterial& material,
                                      const std::string& mesh,
@@ -249,11 +142,12 @@ void StaticRenderer::LoadKitTextures(StaticMaterial& material,
                                      bool force_uncompressed) {
     if (std::this_thread::get_id() != m_impl->owner)
         throw std::runtime_error("Static renderer must be used on its owning thread");
-    glfwMakeContextCurrent(m_impl->window);
+    m_impl->host.make_current();
     Kit::LoadTextures(material,
                       Utf8Path(mesh),
                       material_index,
-                      force_uncompressed ? Kit::TextureSupport{} : Rhi::Gl::KitTextureSupport());
+                      force_uncompressed ? Kit::TextureSupport{}
+                                         : m_impl->host.kit_texture_support());
 }
 
 StaticFrame StaticRenderer::Render(const RenderView& view,
@@ -266,34 +160,16 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     if (!scene || impl.sequence == std::numeric_limits<std::uint64_t>::max())
         throw std::invalid_argument("Missing scene or exhausted frame sequence");
     const auto started = std::chrono::steady_clock::now();
-    glfwMakeContextCurrent(impl.window);
+    impl.host.make_current();
     impl.Resize(view.description().width, view.description().height);
-    glDisable(GL_FRAMEBUFFER_SRGB);
-    glDisable(GL_BLEND);
-    glDisable(GL_DITHER);
-    // RenderView bounds both dimensions to 4096 before this GLsizei conversion.
-    const auto gl_width = static_cast<GLsizei>(impl.width);
-    const auto gl_height = static_cast<GLsizei>(impl.height);
-    glViewport(0, 0, gl_width, gl_height);
-    glBindFramebuffer(GL_FRAMEBUFFER, impl.gbuffer.fbo_id);
-    glClearColor(0, 0, 0, 0);
-    glClearDepth(0);
-    glDepthMask(GL_TRUE);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    const auto stats = impl.geometry->Render(view, scene, impl.gbuffer);
     RenderContext context;
     context.render_view = &view;
     context.static_studio = true;
     context.screen_width = impl.width;
     context.screen_height = impl.height;
     context.registry = &impl.resources;
-    context.screen_quad_vao = impl.quad;
-    context.gbuffer_position = adopt_texture(impl.gbuffer.position_texture);
-    context.gbuffer_normal = adopt_texture(impl.gbuffer.normal_texture);
-    context.gbuffer_albedo = adopt_texture(impl.gbuffer.albedo_texture);
-    context.gbuffer_material = adopt_texture(impl.gbuffer.material_texture);
-    context.gbuffer_depth = adopt_texture(impl.gbuffer.depth_texture);
-    context.authored_surface = adopt_texture(impl.gbuffer.authored_texture);
+    impl.host.begin_frame(context, impl.gbuffer);
+    const auto stats = impl.geometry->Render(view, scene, impl.gbuffer);
     const auto& rig = options.rig;
     const auto vector = [](const std::array<float, 3>& value) {
         return glm::vec3(value[0], value[1], value[2]);
@@ -333,12 +209,7 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         controls.enabled = true;
         controls.view = DebugViewPass::Specular;
         impl.lighting->execute(context);
-        if (!controls.contribution_texture || controls.contribution_view != controls.view)
-            throw std::runtime_error("Missing specular contribution");
-        auto& specular = inspection->specular_rgba;
-        specular.resize(static_cast<size_t>(impl.width) * impl.height * 4);
-        if (!Rhi::Gl::read_texture_rgba32f(controls.contribution_texture, specular))
-            throw std::runtime_error("Specular contribution readback failed");
+        impl.host.read_specular(*inspection, {impl.width, impl.height});
     } else {
         impl.lighting->execute(context);
     }
@@ -374,43 +245,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     frame.actual_view = view.view();
     frame.actual_projection = view.projection();
     const size_t pixels = static_cast<size_t>(impl.width) * impl.height;
-    frame.rgba8.resize(pixels * 4);
-    frame.depth32f.resize(pixels);
+    impl.host.read_frame(impl.gbuffer, impl.display, frame, inspection);
     frame.coverage8.resize(pixels);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, Rhi::Gl::Resources::name(impl.resources, impl.display));
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, gl_width, gl_height, GL_RGBA, GL_UNSIGNED_BYTE, frame.rgba8.data());
-    if (inspection) {
-        // The lighting attachment is floating point. Conversion to RGBA8 alone
-        // could silently turn NaN into a valid-looking channel.
-        std::vector<float> color(pixels * 4);
-        if (!Rhi::Gl::read_attachment(impl.lighting->lighting_fbo().fbo_id,
-                                      0,
-                                      impl.width,
-                                      impl.height,
-                                      Rhi::Gl::AttachmentFormat::RGBA32F,
-                                      color.data(),
-                                      color.size() * sizeof(float)))
-            throw std::runtime_error("Lighting float readback failed");
-        for (const auto* channels : {&color, &inspection->specular_rgba})
-            if (!std::ranges::all_of(*channels, [](float v) { return std::isfinite(v); }))
-                throw std::runtime_error("non-finite lighting pixel");
-    }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, impl.gbuffer.fbo_id);
-    if (inspection) {
-        inspection->albedo_roughness.resize(pixels * 4);
-        if (!Rhi::Gl::read_attachment(impl.gbuffer.fbo_id,
-                                      2,
-                                      impl.width,
-                                      impl.height,
-                                      Rhi::Gl::AttachmentFormat::RGBA8,
-                                      inspection->albedo_roughness.data(),
-                                      inspection->albedo_roughness.size()))
-            throw std::runtime_error("Albedo/roughness readback failed");
-    }
-    glReadPixels(0, 0, gl_width, gl_height, GL_DEPTH_COMPONENT, GL_FLOAT, frame.depth32f.data());
-    if (glGetError() != GL_NO_ERROR)
-        throw std::runtime_error("Static frame readback failed");
     if (options.read_material_planes)
         frame.material = ReadMaterialPlanes(impl.resources, impl.gbuffer, impl.width, impl.height);
     for (size_t i = 0; i < pixels; ++i) {
@@ -427,9 +263,6 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
     frame.uploaded_meshes = stats.uploaded_meshes;
     frame.uploaded_textures = stats.uploaded_textures;
     frame.updated_instances = stats.updated_instances;
-    frame.vendor = impl.vendor;
-    frame.renderer = impl.renderer;
-    frame.version = impl.version;
     frame.synchronous_render_readback_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
             .count();

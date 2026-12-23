@@ -18,6 +18,7 @@ EXPECTED_CASES = frozenset({
     ("StaticPreviewRendererProfile", "NativeRequiresExactPinsAndRefusesSoftwareIdentities"),
 } | {
     ("StaticPreviewRender", name) for name in (
+        "AdapterRoundTrip",
         "ProductionBackgroundDepthCoverageAndShaderBindingsAgree",
         "OrthographicDepthKeepsApparentSizeAndNearestSurfaceWins",
         "OrthographicPanZoomAndResizeChangeActualCoverage",

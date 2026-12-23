@@ -47,8 +47,11 @@ in VS_OUT {
     float heightT;   // 0 root.. 1 tip
     vec3  worldPos;
     vec3  worldNormal;
+    vec4  currClip;
+    vec4  prevClip;
 } fs_in;
 
+uniform vec2  u_renderSize;
 uniform vec3  u_sunDirection;  // direction the sunlight travels
 uniform vec3  u_sunColor;      // CPU-side: already scaled by sun intensity/transmittance
 uniform float u_sunIntensity;  // [0,1] sun-up factor (0 at night)
@@ -70,7 +73,8 @@ uniform float u_cloudPlaneHeight;     // world Y of the cloud sheet
 uniform float u_cloudShadowStrength;  // [0,1] max darkening under a cloud core
 uniform vec3  u_cloudSunDir;          // sun TRAVEL direction (== u_sunDirection)
 
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec2 gMotionVector;
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 6) out uvec4 gDiagnosticIds;
@@ -283,6 +287,10 @@ void main() {
     // Scene-linear radiance: the lighting target this pass blends into is linear
     // HDR, and post.frag owns the display transform and the black floor.
     FragColor = vec4(color, alpha);
+    vec2 currNdc = fs_in.currClip.w > 1e-5 ? fs_in.currClip.xy / fs_in.currClip.w : vec2(0.0);
+    gMotionVector = (fs_in.currClip.w > 1e-5 && fs_in.prevClip.w > 1e-5)
+        ? (fs_in.prevClip.xy / fs_in.prevClip.w - currNdc) * vec2(0.5, -0.5) * u_renderSize
+        : vec2(0.0);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
 #endif

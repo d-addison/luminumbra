@@ -123,6 +123,22 @@ class PathGateTests(unittest.TestCase):
                       '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
         self.assertIn('set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)', cmake)
 
+    def test_packaging_policy_inputs_select_the_contract(self):
+        suite = "tools/release/test_packaging_policy.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "tools/release/packaging_policy.json", "CMakeLists.txt",
+                     "docs/v1-compatibility-charter.md", "docs/v1-release-candidate-process.md",
+                     "docs/index.md", ".github/workflows/release.yml",
+                     ".github/workflows/verify-release.yml", "tools/release/verify_release.py",
+                     "src/luminumbra_common/core/SystemConfig.cpp",
+                     "src/luminumbra_common/world/GameSession.cpp",
+                     "src/luminumbra_client/rendering/ProgramBinaryCache.cpp"):
+            self.assertTrue(gate.needs_python(path), path)
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('NAME PackagingPolicyContract COMMAND "${Python3_EXECUTABLE}" -I -B '
+                      '"${CMAKE_CURRENT_SOURCE_DIR}/release/test_packaging_policy.py")',
+                      " ".join(cmake.split()))
+
     def test_previously_unregistered_suites_have_standalone_commands(self):
         for path in ("test/static_preview/test_runtime_closure.py",
                      "test/tools/test_region_authority_wiring.py",
@@ -308,6 +324,19 @@ class PathGateTests(unittest.TestCase):
         test_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn('add_test(NAME FrameDefectDetectors', test_cmake)
         self.assertIn('${CMAKE_SOURCE_DIR}/' + suite, test_cmake)
+
+    def test_release_determinism_contract_is_scheduled_once(self):
+        suite = "tools/release/test_cross_platform_determinism.py"
+        script = "tools/release/cross_platform_determinism.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        self.assertIn(script, gate.CI_ENTRYPOINTS)
+        for source in (suite, script, "tools/release/v1_determinism.json",
+                       "tools/gates/validate-determinism-matrix.ps1"):
+            with self.subTest(source=source):
+                self.assertTrue(gate.needs_python(source))
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertEqual(cmake.count("NAME CrossPlatformDeterminismContract\n"), 1)
+        self.assertIn("${CMAKE_CURRENT_SOURCE_DIR}/release/test_cross_platform_determinism.py", cmake)
 
     def test_every_tracked_python_test_file_has_a_runner(self):
         # A test_*.py that no runner names never runs, so it passes silently forever.

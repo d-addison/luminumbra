@@ -15,6 +15,11 @@ uniform sampler2D u_motion;     // RG16F previous minus current, right/down rend
 uniform sampler2D u_sceneDepth; // reversed-Z: cleared depth has no geometry motion
 uniform sampler2D u_historyDepth;
 uniform mat4 u_previousClip = mat4(1.0);
+uniform sampler2D u_reactive;
+uniform sampler2D u_composition;
+uniform sampler2D u_disocclusion;
+uniform int u_masked;
+uniform int u_resolveMode; // 0 color, 1 render-sized correspondence, 2 private history alpha
 uniform vec2 u_texel;           // 1 / screen size
 uniform float u_blend;          // history weight when stable (e.g. 0.9); first frame forced to 0
 uniform float u_sharpness;      // post-resolve unsharp strength (recovers temporal-blur softness)
@@ -46,22 +51,64 @@ vec3 sharpenLuma(vec3 color, vec3 mean, vec3 lower, vec3 upper) {
     return color * (1.0 + clamp(fraction, 0.0, 1.0) * (gain - 1.0));
 }
 
+// Motion is previous minus current in right/down pixels. GL UVs increase upward.
+vec2 motionUv(vec2 motion) {
+    return motion * u_texel * vec2(1.0, -1.0);
+}
+
+ivec2 historyTexel(vec2 uv, ivec2 extent) {
+    // The top-left convention includes y=1 and excludes y=0 in GL.
+    return ivec2(uv.x * float(extent.x), ceil(uv.y * float(extent.y)) - 1.0);
+}
+
 void main() {
+    // Keep the actual surface even when reactive coverage rejects color history.
+    ivec2 size = textureSize(u_sceneDepth, 0);
+    ivec2 surface = ivec2(TexCoords * vec2(size));
+    HistoryDepth = texelFetch(u_sceneDepth, surface, 0).r;
+    if (u_resolveMode != 0) {
+        bool covered = texelFetch(u_composition, surface, 0).r > 0.0;
+        if (u_resolveMode == 2) {
+            float metadata = unpackHalf2x16(packHalf2x16(vec2(HistoryDepth, 0.0))).x;
+            FragColor = vec4(0.0, 0.0, 0.0, covered ? -metadata : metadata);
+            return;
+        }
+        vec2 prev = TexCoords + motionUv(texelFetch(u_motion, surface, 0).rg);
+        bool reject = u_history_valid == 0 || HistoryDepth <= 0.0 ||
+                      !(prev.x >= 0.0 && prev.x < 1.0 && prev.y > 0.0 && prev.y <= 1.0);
+        if (!reject) {
+            // Compare signed metadata in the prior camera's depth space. A change
+            // of sign marks a silhouette entering or leaving the composition.
+            vec4 clip = u_previousClip * vec4(TexCoords * 2.0 - 1.0, HistoryDepth, 1.0);
+            float z = clip.w > 0.0 ? clip.z / clip.w : 0.0;
+            float rounded = unpackHalf2x16(packHalf2x16(vec2(z, 0.0))).x;
+            ivec2 prior = historyTexel(prev, textureSize(u_history, 0));
+            reject = !(rounded > 0.0 && z <= 1.0) ||
+                     texelFetch(u_history, prior, 0).a != (covered ? -rounded : rounded);
+        }
+        FragColor = vec4(reject ? 1.0 : 0.0);
+        return;
+    }
     vec3 curr = texture(u_current, currentUv(TexCoords)).rgb;
     // The feedback blit copies all four channels. Keep the current frame's
     // water coverage at the nearest texel, independent of history and filtering.
     ivec2 texel = ivec2(currentUv(TexCoords) * vec2(textureSize(u_current, 0)));
     float domeMask = texelFetch(u_current, texel, 0).a;
 
+    float reactive = 0.0;
+    if (u_masked != 0) {
+        reactive = max(texelFetch(u_reactive, texel, 0).r,
+                       texelFetch(u_composition, texel, 0).r);
+        if (reactive >= 1.0 || texelFetch(u_disocclusion, texel, 0).r > 0.0) {
+            FragColor = vec4(curr, domeMask);
+            return;
+        }
+    }
+
     // The sky is drawn after the G-buffer and has no motion vectors. Reusing
     // zero-motion history smears moving clouds/camera turns; sharpening that
     // stale color independently per channel creates cyan cloud fringes.
     // Keep temporal edge coverage when jitter puts a silhouette pixel on sky.
-    // Store the actual surface on every path, including sky and reset frames.
-    // Only the sky coverage decision uses the neighbourhood maximum.
-    ivec2 size = textureSize(u_sceneDepth, 0);
-    ivec2 surface = ivec2(TexCoords * vec2(size));
-    HistoryDepth = texelFetch(u_sceneDepth, surface, 0).r;
     float skyDepth = HistoryDepth;
     if (skyDepth <= 0.0) {
         // Clamp the fixed 3x3 scan at image borders instead of wrapping.
@@ -80,7 +127,7 @@ void main() {
 
     // GL texture coordinates increase upward. The vector's Y axis points down.
     vec2 motion = texture(u_motion, currentUv(TexCoords)).rg;
-    vec2 deltaUV = motion * u_texel * vec2(1.0, -1.0);
+    vec2 deltaUV = motionUv(motion);
     vec2 histUV = TexCoords + deltaUV;
 
     // Disoccluded / off-screen history: no reliable sample -> keep the current pixel (no ghosting).
@@ -96,9 +143,7 @@ void main() {
     float expected = 0.0;
     if (HistoryDepth > 0.0)
         expected = prior.w > 0.0 ? prior.z / prior.w : -1.0;
-    ivec2 extent = textureSize(u_historyDepth, 0);
-    // The top-left convention includes y=1 and excludes y=0 in GL.
-    ivec2 previous = ivec2(histUV.x * float(extent.x), ceil(histUV.y * float(extent.y)) - 1.0);
+    ivec2 previous = historyTexel(histUV, textureSize(u_historyDepth, 0));
     float stored = texelFetch(u_historyDepth, previous, 0).r;
     // Relative tolerance keeps clear distinct from even very distant geometry.
     float tolerance = max(expected, stored) / 1024.0;
@@ -126,15 +171,26 @@ void main() {
             nsum += c;
         }
     }
-    hist = clamp(hist, nmin, nmax);
-
     // Blend more toward history where motion is small (stable -> accumulate AA); fall toward the
     // current frame under fast motion so reprojection error / smearing stays bounded.
     float speed = 2.0 * length(deltaUV);
     float blend = u_blend * (1.0 - clamp(speed * 8.0, 0.0, 1.0) * 0.6);
+    if (u_masked != 0) {
+        // Large radiance changes on stationary receivers include moving tint
+        // shadows. Reject these before clamping obscures their magnitude.
+        const float excursion = 16.0 / 255.0;
+        if (speed == 0.0 && any(greaterThan(abs(hist - curr), vec3(excursion))))
+            reactive = 1.0;
+        nmin = max(nmin, curr - excursion);
+        nmax = min(nmax, curr + excursion);
+        blend = (1.0 - reactive) * 0.5;
+    }
+    hist = clamp(hist, nmin, nmax);
     vec3 resolved = mix(curr, hist, blend);
 
+    // Never sharpen a rejected sample, a composite or a moving silhouette.
     vec3 mean = nsum * (1.0 / 9.0);
-    resolved = sharpenLuma(resolved, mean, nmin, nmax);
+    if (u_masked == 0 || (reactive == 0.0 && speed == 0.0))
+        resolved = sharpenLuma(resolved, mean, nmin, nmax);
     FragColor = vec4(resolved, domeMask);
 }

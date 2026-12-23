@@ -974,7 +974,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("LoadLayered(Luminumbra::Filesystem::GenericPathString(", source)
         self.assertIn("std::ifstreamfile(path,std::ios::binary);", source)
         self.assertIn("std::ifstreamoverlay(overlay_path,std::ios::binary);", source)
-        self.assertIn("::GetEnvironmentVariableW(L\"APPDATA\"", source)
+        self.assertIn('UserDirectory(L"APPDATA")', source)
+        self.assertIn("::GetEnvironmentVariableW(name,value.data(),required)", source)
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
             encoding="utf-8")
         self.assertNotIn(".string()", service)
@@ -1668,7 +1669,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("constautosave=", save)
         self.assertLess(save.index("quiesce_streaming_jobs_for_save();"),
                         save.index("constautosave="))
-        self.assertIn("ClockConfigurationCompatible(save_dir)", cpp_block(save, "constautosave="))
+        work = cpp_block(save, "constautosave=")
+        self.assertLess(work.index("CaptureSave(snapshot,completion,false)"),
+                        work.index("snapshot.Write(report,this,&completion)"))
+        writer = cpp_block(session, "GameSession::SaveSnapshot::Write(")
+        self.assertIn("ClockConfigurationCompatible(save_dir,m_activeRegionsEnabled)", writer)
         self.assertIn("return save();".replace(" ", ""),
                       cpp_block(save, "if(Persistence::SaveTransaction::active_for(save_dir))"))
         self.assertIn("RunWorkerBoundary(m_jobSystem,\"world-save\",[&]{saved=save();});", save)
@@ -1676,26 +1681,40 @@ class RuntimeConfigSourceContract(unittest.TestCase):
     def test_session_save_owns_validation_payloads_metadata_and_acknowledgement(self):
         session = compact_cpp((ROOT / "src/luminumbra_common/world/GameSession.cpp")
                               .read_text(encoding="utf-8"))
-        start = session.index("boolGameSession::SaveWorldStateToImpl(")
-        sequence = session[start:session.index("boolGameSession::LoadWorldState()", start)]
-        guard = "constPersistence::WorldSaveService::SaveOwnershipsave_ownership;"
-        self.assertIn(guard, sequence)
-        ownership = sequence.index(guard)
-        # The worker callback keeps ownership across all phases and early returns.
-        self.assertEqual(sequence[:ownership].count("{") - sequence[:ownership].count("}"), 2)
-        for capture in ("quiesce_streaming_jobs_for_save();", "BuildPlantEntitySnapshot(m_registry,plant_snapshot,plant_error)",
-                        "state.dirty_chunk_ids()"):
-            self.assertLess(sequence.index(capture), ownership)
-        for operation in ("ClockConfigurationCompatible(save_dir)",
-                          "validate_save(save_dir)",
-                          "SavedPresetCompatible(save_dir)", "prepared_chunks.prepare(",
-                          "PrepareSessionEnergy(", "prepared_chunks.publish(",
-                          "prepared_plants.publish(",
+        capture = cpp_block(session, "GameSession::CaptureSave(")
+        guard = "constPersistence::WorldSaveService::SaveOwnershipownership;"
+        sync = cpp_block(session, "GameSession::SaveWorldStateToImpl(")
+        start = cpp_block(session, "GameSession::StartAutosave(")
+        for caller in (sync, start):
+            self.assertLess(caller.rindex("quiesce_streaming_jobs_for_save();"), caller.index(guard))
+            self.assertLess(caller.index(guard), caller.index("CaptureSave("))
+        for operation in ("BuildPlantEntitySnapshot(m_registry,plant_snapshot,plant_error)",
+                          "state.dirty_chunk_ids()", "chunk->capture_save_snapshot()",
+                          "chunk_save_acknowledgement(chunks)", "m_activeRegionLedger.mark_saved("):
+            self.assertIn(operation, capture)
+
+        writer = cpp_block(session, "GameSession::SaveSnapshot::Write(")
+        ownership = writer.index("constPersistence::WorldSaveService::SaveOwnershipsave_ownership;")
+        self.assertEqual(writer[:ownership].count("{") - writer[:ownership].count("}"), 1)
+        for operation in ("WorldReadScopechunk_reads;", "SaveFactsScopesave_facts(save_dir)",
+                          "ClockConfigurationCompatible(save_dir,m_activeRegionsEnabled)",
+                          "validate_save(save_dir)", "SavedPresetCompatible(save_dir,m_savedPresetJson)",
+                          "prepared_chunks.prepare(", "PrepareSessionEnergy(",
+                          "prepared_chunks.publish(", "prepared_plants.publish(",
                           "write_file_durably(energy_path,prepared_energy.bytes)",
                           "SaveWorldMetadataTo(", "ReconcileWorldStateMetadataTo(",
-                          "saved_ledger.mark_saved(",
-                          "transaction->defer_until_commit(acknowledge)"):
-            self.assertLess(ownership, sequence.index(operation))
+                          "transaction->defer_until_commit(completion->acknowledge)", "outer->Commit()"):
+            self.assertLess(ownership, writer.index(operation))
+
+        self.assertLess(start.index("CaptureSave(*snapshot,pending->completion,true)"),
+                        start.index("std::async("))
+        worker = cpp_block(start, "std::async(")
+        self.assertIn("DetachedWriterScopedetached;", worker)
+        self.assertIn("inputs->Write(&result.report)", worker)
+        self.assertNotIn("this", worker)
+        collect = cpp_block(session, "GameSession::CollectAutosave(")
+        self.assertLess(collect.index("pending->writer.get()"),
+                        collect.index("pending->completion.acknowledge()"))
 
     def test_writers_hold_shared_ownership_through_cleanup_and_publication(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -1743,9 +1762,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
     def test_energy_empty_and_nonempty_saves_share_owned_cleanup(self):
         session = compact_cpp((ROOT / "src/luminumbra_common/world/GameSession.cpp")
                               .read_text(encoding="utf-8"))
-        start = session.index("boolGameSession::SaveWorldStateToImpl(")
-        end = session.index("boolGameSession::LoadWorldState()", start)
-        energy = session[start:end]
+        energy = cpp_block(session, "GameSession::SaveSnapshot::Write(")
         self.assertIn('WorldSaveService::remove_file_and_staging(energy_path)',
                       energy)
         self.assertIn('WorldSaveService::write_file_durably(energy_path,prepared_energy.bytes)',

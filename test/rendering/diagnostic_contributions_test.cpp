@@ -10,12 +10,12 @@
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/LightingPass.h"
 #include "rendering/passes/PassGlHelpers.h"
+#include "rhi_8_fixture.h"
 #include <glad/glad.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/vec2.hpp>
 
-#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
 #include <luminumbra/rendering/RenderView.h>
@@ -988,8 +988,8 @@ TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSampling
     EXPECT_NE(shader.find("u_contributionReady != 0"), std::string::npos);
     EXPECT_NE(shader.find("contribution.a == 1.0"), std::string::npos);
     EXPECT_NE(shader.find("texelFetch(gContribution, pixel, 0)"), std::string::npos);
-    const auto pass = Source("src/luminumbra_client/rendering/passes/DebugViewPass.cpp");
-    for (const auto* check : {"control.contribution_view == mode()",
+    const auto pass = Source("src/luminumbra_client/rendering/rhi/gl/DebugView.cpp");
+    for (const auto* check : {"control.contribution_view == view",
                               "!ctx.frozen_replay",
                               "control.contribution_size.width == ctx.internal_w()",
                               "control.contribution_size.height == ctx.internal_h()"}) {
@@ -1778,6 +1778,13 @@ TEST_F(DiagnosticContributionsGl, OverlayUsesHatchingForUnsupportedMissingResize
     ctx.frozen_replay = false;
     control.contribution_texture = 0;
     EXPECT_EQ(draw(), hatch);
+    GLuint mismatched = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &mismatched);
+    glTextureStorage2D(mismatched, 1, GL_RGBA16F, 2, 2);
+    glClearTexImage(mismatched, 0, GL_RGBA, GL_FLOAT, material.data());
+    control.contribution_texture = mismatched;
+    EXPECT_EQ(draw(), hatch);
+    glDeleteTextures(1, &mismatched);
     control.contribution_texture = textures[1];
     auto unsupported = material;
     unsupported[3] = 0;
@@ -2437,7 +2444,7 @@ TEST(DiagnosticContributions, SurfaceFiniteChecksPrecedeStorageAndCoverEveryMate
 }
 
 TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonMode) {
-    const auto pass = Source("src/luminumbra_client/rendering/passes/DebugViewPass.cpp");
+    const auto pass = Source("src/luminumbra_client/rendering/rhi/gl/DebugView.cpp");
     constexpr std::string_view fill = "glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)";
     // Each draw call must follow a fill-mode force inside its own function.
     std::size_t draws = 0;
@@ -2451,13 +2458,13 @@ TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonM
             << "draw at byte " << draw << " is not preceded by a fill-mode force";
     }
     EXPECT_EQ(draws, 2U);
-    const auto begin = pass.find("void DebugViewPass::execute(const RenderContext& ctx) {");
-    const auto end = pass.find("void DebugViewPass::bind_sources(", begin);
+    const auto begin = pass.find("void DebugView::execute(const RenderContext& ctx, int view) {");
+    const auto end = pass.find("void DebugView::bind_sources(", begin);
     ASSERT_NE(begin, std::string::npos);
     ASSERT_NE(end, std::string::npos);
     const auto execute = pass.substr(begin, end - begin);
     const auto guard = execute.find("const bool force_fill = identity_view || contribution_view || "
-                                    "replay_mode(mode());");
+                                    "Pass::replay_mode(view);");
     ASSERT_NE(guard, std::string::npos);
     const auto save = execute.find("glGetIntegerv(GL_POLYGON_MODE", guard);
     const auto force = execute.find(fill, guard);
@@ -2501,13 +2508,14 @@ TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonM
 
 TEST(DiagnosticContributions,
      SurfaceOffGuardPrecedesAllGlWorkAndPreservesSubmissionAndAttachmentContracts) {
-    const auto pass = Source("src/luminumbra_client/rendering/passes/DebugViewPass.cpp");
-    const auto begin = pass.find("DebugViewPass::SurfaceFrame::SurfaceFrame(");
+    const auto pass = Source("src/luminumbra_client/rendering/rhi/gl/DebugView.cpp");
+    const auto begin = pass.find("DebugView::SurfaceFrame::SurfaceFrame(");
     ASSERT_NE(begin, std::string::npos);
-    const auto end = pass.find("DebugViewPass::SurfaceFrame::~SurfaceFrame", begin);
+    const auto end = pass.find("DebugView::SurfaceFrame::~SurfaceFrame", begin);
     ASSERT_NE(end, std::string::npos);
     const auto body = pass.substr(begin, end - begin);
-    EXPECT_LT(body.find("!geometry_requested()"), body.find("std::make_unique<SurfaceState>"));
+    EXPECT_LT(body.find("!Pass::geometry_requested()"),
+              body.find("std::make_unique<SurfaceState>"));
     EXPECT_LT(body.find("ctx.frozen_replay"), body.find("->attach(ctx, gbuffer)"));
     EXPECT_LT(body.find("GBufferDiagnosticCapture::Current()"),
               body.find("->attach(ctx, gbuffer)"));
@@ -2517,7 +2525,7 @@ TEST(DiagnosticContributions,
                                  "glDrawBuffers(buffer_count, buffers.data())",
                                  "glColorMaski(6, mask[0]",
                                  "std::uncaught_exceptions() > exceptions_",
-                                 "m_surface->view == mode()",
+                                 "m_surface->view == view",
                                  "m_surface->extent.width == ctx.internal_w()",
                                  "m_surface->extent.height == ctx.internal_h()",
                                  "if (identity_view || contribution_view) {"}) {
@@ -3253,7 +3261,7 @@ TEST(DiagnosticContributions, CascadeAndReplayContractsUseProductionInputsAndBou
         std::string::npos);
     EXPECT_NE(lighting.find("diagnosticCascade = vec3(insideAny ? -1.0 : -3.0);"),
               std::string::npos);
-    const auto implementation = Source("src/luminumbra_client/rendering/passes/DebugViewPass.cpp");
+    const auto implementation = Source("src/luminumbra_client/rendering/rhi/gl/DebugView.cpp");
     EXPECT_NE(implementation.find("view == Wireframe ? RawFinite : view"), std::string::npos);
     EXPECT_NE(implementation.find("outputs.fill(GL_NONE)"), std::string::npos);
     EXPECT_NE(implementation.find("glDepthMask(GL_FALSE);"), std::string::npos);
@@ -3536,4 +3544,178 @@ TEST_F(DiagnosticContributionsGl, ReplayRestoresRasterBlendBindingsAndAttachment
     glDeleteVertexArrays(1, &vao);
     glDeleteTextures(1, &color);
     glDeleteFramebuffers(1, &gbuffer.fbo_id);
+}
+
+TEST(RhiMigration, DebugSurfaceAndViews) {
+    using Luminumbra::TestSupport::DiagnosticScene;
+    using Luminumbra::TestSupport::ScopedTempFile;
+    luminumbra_shieldrt::HiddenGlContext context("Debug surface replay");
+    ASSERT_TRUE(context.ready()) << context.error();
+    DiagnosticScene scene;
+    ASSERT_TRUE(scene.shader->IsValid());
+    RenderResourceRegistry resources;
+    GBuffer gb;
+    CreateGBufferTargets(gb, resources, 8, 8);
+    ASSERT_NE(gb.fbo_id, 0u);
+    RenderContext ctx;
+    ctx.internal_width = ctx.internal_height = 8;
+    ctx.screen_width = ctx.screen_height = 16;
+    ctx.gbuffer_position = {gb.position_texture};
+    ctx.gbuffer_normal = {gb.normal_texture};
+    ctx.gbuffer_albedo = {gb.albedo_texture};
+    ctx.gbuffer_depth = {gb.depth_texture};
+    ctx.motion_vectors = {gb.motion_vector_texture};
+    auto& control = Pass::controls();
+    control = {};
+    Pass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_buffers();
+    scene.draw(gb.fbo_id, 8, 8, *scene.shader);
+
+    using Color = std::array<float, 4>;
+    GLuint target = 0, output = 0, query = 0;
+    glCreateFramebuffers(1, &target);
+    glCreateTextures(GL_TEXTURE_2D, 1, &output);
+    glTextureStorage2D(output, 1, GL_RGBA32F, 8, 8);
+    glNamedFramebufferTexture(target, GL_COLOR_ATTACHMENT0, output, 0);
+    ASSERT_EQ(glCheckNamedFramebufferStatus(target, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glGenQueries(1, &query);
+    const auto display = [&](const std::string& label) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target);
+        glClearTexImage(output, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        pass.execute(ctx);
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        GLuint primitives = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &primitives);
+        EXPECT_EQ(primitives, pass.mode() == Pass::None ? 0u : 1u);
+        scene.draws += primitives;
+        std::array<Color, 64> pixels{};
+        glGetTextureImage(output, 0, GL_RGBA, GL_FLOAT, sizeof(pixels), pixels.data());
+        scene.capture.plane(
+            label, 8, 8, "RGBA32F", 8 * sizeof(Color), std::as_bytes(std::span(pixels)));
+        return pixels;
+    };
+    EXPECT_EQ(display("off"), (std::array<Color, 64>{}));
+    pass.set_mode(Pass::Albedo);
+    const auto albedo = display("albedo");
+    glActiveTexture(GL_TEXTURE2);
+    EXPECT_EQ(static_cast<GLuint>(DiagnosticScene::state(GL_TEXTURE_BINDING_2D)),
+              gb.albedo_texture);
+    for (std::size_t i = 0; i < albedo.size(); ++i) {
+        EXPECT_NEAR(albedo[i][0], static_cast<float>(i % 8) / 32, 0.002f);
+        EXPECT_NEAR(albedo[i][1], static_cast<float>(i / 8) / 16, 0.002f);
+        EXPECT_EQ(albedo[i][2], 1.0f);
+        EXPECT_EQ(albedo[i][3], 1.0f);
+    }
+    control.enabled = true;
+    control.view = control.contribution_view = Pass::Roughness;
+    control.contribution_size = {8, 8};
+    const auto hatch = display("missing");
+    EXPECT_EQ(hatch.front(), (Color{1, 0, 1, 1}));
+    EXPECT_EQ(hatch[6], (Color{0.15f, 0, 0.15f, 1}));
+    const Color term{0.25f, 0.5f, 0.75f, 1};
+    GLuint contribution = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &contribution);
+    glTextureStorage2D(contribution, 1, GL_RGBA16F, 8, 8);
+    glClearTexImage(contribution, 0, GL_RGBA, GL_FLOAT, term.data());
+    control.contribution_texture = contribution;
+    for (const auto& pixel : display("roughness"))
+        EXPECT_EQ(pixel, term);
+    EXPECT_TRUE(control.status.starts_with(Pass::contribution_legend(Pass::Roughness)));
+
+    // Seed a matching depth and one nonfinite motion texel in the raw inspection path.
+    const float depth = 0.5f;
+    glClearTexImage(gb.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    glClearTexImage(gb.motion_vector_texture, 0, GL_RG, GL_FLOAT, nullptr);
+    const std::array<float, 2> overflow{0, std::numeric_limits<float>::infinity()};
+    glTextureSubImage2D(gb.motion_vector_texture, 0, 2, 3, 1, 1, GL_RG, GL_FLOAT, overflow.data());
+    control.view = Pass::RawFinite;
+    EXPECT_FALSE(pass.begin_frame(ctx));
+    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo_id);
+    {
+        Pass::SurfaceFrame surface(ctx, gb);
+        ASSERT_TRUE(surface.ready());
+        const Color finite{0, 0, 0, depth};
+        glClearBufferfv(GL_COLOR, 6, finite.data());
+    }
+    const auto raw = display("raw");
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        EXPECT_EQ(raw[i], i == 26 ? (Color{1, 0, 1, 1}) : (Color{0, 0, 0, 1}));
+
+    ScopedTempFile vertex("wire-", ".vert"), fragment("wire-", ".frag");
+    std::ofstream(vertex.Path()) << R"(#version 450 core
+void main() {
+    vec2 p = vec2(gl_VertexID == 1 ? 0.75 : -0.75, gl_VertexID == 2 ? 0.75 : -0.75);
+    gl_Position = vec4(p, 0.0, 1.0);
+})";
+    std::ofstream(fragment.Path()) << R"(#version 450 core
+layout(location=0) out vec4 production;
+#ifdef LUMIN_DIAG_SURFACE
+layout(location=6) out vec4 surface;
+uniform int u_surfaceMode;
+#endif
+void main() {
+    production = vec4(0);
+    gl_FragDepth = 0.5;
+#if defined(LUMIN_DIAG_SURFACE) && defined(LUMINUMBRA_FAR_WORLD_LADDER)
+    surface = vec4(0, 0, 0, u_surfaceMode == 33 ? 0.5 : 0.0);
+#endif
+})";
+    Shader base(vertex.Path().string().c_str(), fragment.Path().string().c_str());
+    ASSERT_TRUE(base.IsValid()) << base.Diagnostic();
+    ctx.far_world_ladder = true;
+    control.view = Pass::Wireframe;
+    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo_id);
+    glDepthFunc(GL_GREATER);
+    glDepthMask(GL_TRUE);
+    EXPECT_FALSE(pass.begin_frame(ctx));
+    GLint mask = 0;
+    {
+        Pass::SurfaceFrame replay(ctx, gb, true);
+        ASSERT_TRUE(replay.ready());
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
+                                              GL_COLOR_ATTACHMENT6,
+                                              GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                                              &mask);
+        ASSERT_GT(mask, 0);
+        auto* variant = Pass::surface_variant(&base, true);
+        ASSERT_NE(variant, nullptr);
+        ASSERT_NE(variant, &base);
+        glDepthFunc(GL_GREATER);
+        glDepthMask(GL_TRUE);
+        Pass::replay_depth_policy();
+        EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_FUNC), GL_GEQUAL);
+        EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_WRITEMASK), GL_FALSE);
+        scene.draw(gb.fbo_id, 8, 8, *variant);
+    }
+    EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_FUNC), GL_GREATER);
+    EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_WRITEMASK), GL_TRUE);
+    std::array<Color, 64> coverage{};
+    glGetTextureImage(
+        static_cast<GLuint>(mask), 0, GL_RGBA, GL_FLOAT, sizeof(coverage), coverage.data());
+    scene.capture.plane(
+        "coverage", 8, 8, "RGBA32F", 8 * sizeof(Color), std::as_bytes(std::span(coverage)));
+    const auto lines = display("ladder");
+    for (std::size_t i = 0; i < lines.size(); ++i)
+        EXPECT_EQ(lines[i][1] > 0.8f, coverage[i][3] == depth);
+    const auto edges = std::count_if(
+        lines.begin(), lines.end(), [](const Color& pixel) { return pixel[1] > 0.8f; });
+    EXPECT_GT(edges, 0);
+    EXPECT_LT(edges, 64);
+    std::array<float, 64> retained{};
+    glGetTextureImage(
+        gb.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, sizeof(retained), retained.data());
+    for (const float value : retained)
+        EXPECT_EQ(value, depth);
+    scene.capture.plane(
+        "depth", 8, 8, "D32F", 8 * sizeof(float), std::as_bytes(std::span(retained)));
+    pass.destroy_buffers();
+    control = {};
+    glDeleteQueries(1, &query);
+    glDeleteFramebuffers(1, &target);
+    glDeleteTextures(1, &output);
+    glDeleteTextures(1, &contribution);
+    DestroyGBufferTargets(gb, resources);
+    scene.capture.finish(scene.draws, 0, "depth-restored", glGetError());
 }

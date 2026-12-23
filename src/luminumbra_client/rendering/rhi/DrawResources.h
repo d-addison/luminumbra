@@ -45,7 +45,10 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>&,
                     TargetHandle,
                     Extent);
 
+TransparencyMasks prepare_transparency_masks(RenderResourceRegistry&, Extent, bool frozen);
+
 enum class ColorFormat {
+    R8Unorm,
     R16,
     R32,
     RG16,

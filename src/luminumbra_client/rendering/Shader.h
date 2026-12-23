@@ -39,6 +39,10 @@ public:
            const char* fragmentPath,
            std::vector<std::string> feedback_varyings = {},
            std::vector<std::string> defines = {});
+    static std::unique_ptr<Shader> WithGeometry(const char* vertexPath,
+                                                const char* geometryPath,
+                                                const char* fragmentPath,
+                                                std::vector<std::string> defines = {});
     ~Shader();
 
     void use() const;
@@ -113,10 +117,18 @@ public:
     void setMat4(std::string_view name, const glm::mat4& mat) const;
 
 private:
+    struct GeometryTag {};
+    Shader(GeometryTag,
+           const char* vertexPath,
+           const char* geometryPath,
+           const char* fragmentPath,
+           std::vector<std::string> defines);
     std::vector<std::string> m_feedback_varyings;
     std::vector<std::string> m_defines;
     std::uint64_t m_program_generation = 0;
-    Rhi::Program buildProgram(const char* vertexPath, const char* fragmentPath);
+    Rhi::Program buildProgram(const char* vertexPath,
+                              const char* fragmentPath,
+                              const char* geometryPath = nullptr);
 
     Rhi::Program m_program{};
     // A pass can declare its contract even when the initial compile failed.
@@ -125,6 +137,7 @@ private:
     std::string m_debug_name;
     std::string m_diagnostic;
     std::string m_vertex_path;
+    std::string m_geometry_path;
     std::string m_fragment_path;
 };
 
