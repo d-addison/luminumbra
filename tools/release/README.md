@@ -795,6 +795,8 @@ exact qualified commit, using the real GPU driver. All capture commands include
 timelapse covers a full solar day with 97 frames, daystep 1/96, initial time 0,
 60 ticks per frame, clear weather and full moon through `LUMIN_MOON=1`. Survey
 measures frame health. Both create and enter a default world with isolated saves.
+Each client starts with an empty per-user settings folder, so a saved field of
+view or graphics choice on the capture account cannot change the judged frames.
 The frame count, sampling, world choice, 120-second readiness timeout and
 1800-second capture deadlines remain unverified until a native dry run.
 

@@ -1951,7 +1951,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertNotIn("Stage software OpenGL", job)
             else:
                 self.assertIn("$env:LOCALAPPDATA", job)
-                self.assertEqual(value(job, "CCACHE_MAXSIZE", 6), "4G")
+                self.assertEqual(value(job, "CCACHE_MAXSIZE", 6), "4G" if job_id == "windows-ucrt64" else "20G")
                 self.assertLess(job.index(preflight), job.index("      - name: Stage software OpenGL"))
                 self.assertIn("try { Remove-Item -Recurse -Force $mesaRoot -ErrorAction Stop }", job)
         ucrt = jobs(reusable)["windows-ucrt64"]
@@ -2865,7 +2865,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "changes": "cde04fe1b54c923676238583c77a569680b84c25fc8066a8e546eb3b94209a34",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job; updated for #2419.
-            "windows-msvc": "0b7f59cf77e3884785ac4b06103f57f01eed60110ddc3ac3ed74742cb4767003",
+            "windows-msvc": "62f5629fa610b955eccd632e4e280574c1b5e671df72190516d7ab1a4fa4a2fb",
             "windows-msvc-python-contracts": "e4efb33eae204a9d047a9067107fbe27a0a43f9a19c70de2d4acdfe97b38ffde",
             "windows-ucrt64": "575c2cafa6fc952f00a7affee28b3cdab6bb2b73e62c5c192ccb3648e3e9074f",
             "windows-msvc-result": "fd6e257b35ce7f37dd847e43230e35bc3d5cd886260e414508c618ffb87b1a3f",
