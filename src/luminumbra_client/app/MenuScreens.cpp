@@ -1,6 +1,5 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "app/ClientAppContext.h"
 #include "app/FrameAttribution.h"
@@ -18,6 +17,7 @@
 #include "rendering/Camera.h"
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
+#include "rendering/rhi/ReadPixels.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/UiLayout.h"
 #include "world/WorldgenOverride.h"
@@ -38,7 +38,6 @@ namespace Luminumbra::Client::App {
 using namespace Luminumbra::Client::ScenarioHarness;
 
 namespace {
-using Luminumbra::Rendering::WritePixelBufferPpm;
 
 // The rebuild key and candidate must use the same resolved seed.
 std::pair<std::string, int> PreviewCandidateKey(const Rml_UIManager::PreviewState& pv) {
@@ -81,6 +80,8 @@ MenuCameraRevision::State MenuCameraState(const Luminumbra::Rendering::Camera& c
             camera.Zoom};
 }
 
+} // namespace
+
 // Readback overload for the menu capture paths; the shared four-argument writer
 // owns PPM validation and I/O error reporting.
 bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int height) {
@@ -90,9 +91,12 @@ bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int heigh
     try {
         // One tightly packed RGB8 image, bounded by the checked RGBA8 size.
         std::vector<unsigned char> pixels((*rgba_bytes / 4) * 3);
-        glReadBuffer(GL_BACK);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        namespace Rhi = Rendering::Rhi;
+        const Rhi::Extent extent{static_cast<u32>(width), static_cast<u32>(height)};
+        if (!Rhi::read_pixels(
+                Rhi::WindowBackBuffer{extent}, {0, 0, extent}, Rhi::PixelFormat::RGB8, pixels))
+            return false;
+        using Rendering::WritePixelBufferPpm;
         return WritePixelBufferPpm(shot, width, height, pixels);
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_ERROR("Menu capture output failed: {}", error.what());
@@ -100,6 +104,7 @@ bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int heigh
     }
 }
 
+namespace {
 bool WriteUiScreenshot(const std::filesystem::path& shot,
                        GLFWwindow* window,
                        Luminumbra::Client::Rml_UIManager* uiManager,

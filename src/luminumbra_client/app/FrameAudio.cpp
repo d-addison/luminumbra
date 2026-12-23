@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -47,20 +48,29 @@ void UpdateListenerEnvironment(GameState currentState,
         // geometry between a sound and the listener muffles it (real raycasts, not the
         // distance-only fallback). Re-set each frame -> correct across world (re)load/unload;
         // nullptr when there is no physics -> occlusion falls back to distance-only.
+        auto* physics = gameSession ? gameSession->GetPhysicsSystem() : nullptr;
         if (auto* mam = dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager)) {
-            mam->SetPhysicsSystem(gameSession ? gameSession->GetPhysicsSystem() : nullptr);
+            mam->SetPhysicsSystem(physics);
         }
         // feed the sun elevation (sin; the sun vector points AWAY from
         // the sun — same convention as the dawn/dusk cues below) + tick the
-        // day/night bed crossfade (internally throttled to 10 Hz).
-        envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
-        envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+        // day/night bed crossfade (internally throttled to 10 Hz) and the
+        // amortised acoustic environment estimator.
+        if (envAudio) {
+            envAudio->SetPhysicsSystem(physics);
+            envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
+            envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+        }
     } else if (audioManager) {
         // Outside IN_GAME nothing rebinds the physics world, and GameSession may destroy it
         // (load/reset). Never leave the cluster holding a dangling PhysicsSystem*.
         audioManager->DetachPhysicsSystem();
-        if (envAudio && envAudio->CurrentAtmosphere().applied)
-            envAudio->ResetAtmosphere();
+        if (envAudio) {
+            envAudio->SetPhysicsSystem(nullptr);
+            if (envAudio->CurrentAtmosphere().applied) {
+                envAudio->ResetAtmosphere();
+            }
+        }
     }
 }
 
@@ -100,14 +110,26 @@ float UpdateListenerWeather(EnvironmentalAudioSystem& environment,
                             const Systems::SHIELD_WorldSystem* world,
                             const Systems::WeatherSystem* weather,
                             const glm::vec3& listener,
-                            bool poll) {
+                            bool poll,
+                            bool has_physics) {
     if (!weather && environment.CurrentAtmosphere().applied)
         environment.ResetAtmosphere();
     if (!poll && (!weather || environment.CurrentAtmosphere().applied))
         return 0.f;
     if (world) {
         const auto& base = world->BiomeReverbAt(listener.x, listener.z);
-        environment.ApplyBiomeReverb(base.preset, base.wet, base.dry, base.decay);
+        if (base.override_estimate) {
+            environment.SetBiomeReverbOverride(Luminumbra::Client::Audio::AcousticReverbOverride{
+                .label = base.preset,
+                .wet = base.wet,
+                .dry = base.dry,
+                .decay = base.decay,
+            });
+        } else {
+            environment.SetBiomeReverbOverride(std::nullopt);
+        }
+        if (!has_physics)
+            environment.ApplyBiomeReverb(base.preset, base.wet, base.dry, base.decay);
     }
     if (!weather)
         return 0.f;
@@ -144,7 +166,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         else
             audio.AdvanceTimers(deltaTime);
         const bool poll = audio.envTimer >= 0.5f;
-        const float precip = UpdateListenerWeather(*envAudio, world, rain, pc, poll);
+        const float precip = UpdateListenerWeather(
+            *envAudio, world, rain, pc, poll, gameSession->GetPhysicsSystem() != nullptr);
         if (scripted) {
             if (poll)
                 audio.envTimer = 0.f;

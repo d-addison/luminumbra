@@ -11,13 +11,89 @@
     "kit_id": {"$ref": "#/$defs/id"},
     "tier": {"enum": ["sim_data", "client_cosmetic"]},
     "ecotopes": {
-      "type": "array", "minItems": 1, "maxItems": 64,
+      "description": "At least one ecotope or landmark is required per file.",
+      "type": "array", "minItems": 0, "maxItems": 64,
       "items": {"$ref": "#/$defs/ecotope"}
+    },
+    "landmarks": {
+      "description": "Optional landmark protect, frame and attract volumes evaluated by placement passes (authored pass 0 takes precedence).",
+      "type": "array", "maxItems": 64,
+      "items": {"$ref": "#/$defs/landmark"}
     }
   },
   "$defs": {
     "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
-    "field": {"enum": ["near:road", "near:log", "near:water", "near:structure", "trodden"]},
+    "point2": {
+      "description": "World XZ coordinate in metres.",
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {"type": "number", "minimum": -999999, "maximum": 999999}
+    },
+    "write_field": {"enum": ["near:road", "near:log", "near:water", "near:structure", "trodden"]},
+    "field": {"enum": ["near:road", "near:log", "near:water", "near:structure", "trodden", "attract:landmark"]},
+    "protect_radius": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["center", "radius_m", "max_height_m"],
+      "properties": {
+        "center": {"$ref": "#/$defs/point2"},
+        "radius_m": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
+        "max_height_m": {"type": "number", "minimum": 0, "maximum": 1000}
+      }
+    },
+    "protect_cone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eye", "landmark", "slope", "max_height_m"],
+      "properties": {
+        "eye": {"$ref": "#/$defs/point2"},
+        "landmark": {"$ref": "#/$defs/point2"},
+        "slope": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+        "max_height_m": {"type": "number", "minimum": 0, "maximum": 1000}
+      }
+    },
+    "frame_cone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eye", "landmark", "slope"],
+      "properties": {
+        "eye": {"$ref": "#/$defs/point2"},
+        "landmark": {"$ref": "#/$defs/point2"},
+        "slope": {"type": "number", "exclusiveMinimum": 0, "maximum": 10}
+      }
+    },
+    "attract_spline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spline", "distance_m"],
+      "properties": {
+        "spline": {
+          "description": "Ordered XZ waypoints toward the landmark with distinct consecutive points.",
+          "type": "array", "minItems": 2, "maxItems": 64,
+          "items": {"$ref": "#/$defs/point2"}
+        },
+        "distance_m": {"type": "number", "exclusiveMinimum": 0, "maximum": 120}
+      }
+    },
+    "landmark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "protect", "frame", "attract"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "protect": {
+          "type": "array", "maxItems": 64,
+          "items": {"oneOf": [{"$ref": "#/$defs/protect_radius"}, {"$ref": "#/$defs/protect_cone"}]}
+        },
+        "frame": {
+          "type": "array", "maxItems": 64,
+          "items": {"$ref": "#/$defs/frame_cone"}
+        },
+        "attract": {
+          "type": "array", "maxItems": 64,
+          "items": {"$ref": "#/$defs/attract_spline"}
+        }
+      }
+    },
     "ecotope": {
       "type": "object",
       "additionalProperties": false,
@@ -46,8 +122,14 @@
       "required": ["field", "radius_m"],
       "properties": {
         "field": {"$ref": "#/$defs/field"},
-        "radius_m": {"type": "integer", "minimum": 1, "maximum": 120}
-      }
+        "radius_m": {"type": "integer", "minimum": 1, "maximum": 120},
+        "landmark": {
+          "description": "Optional landmark ID filter, permitted only when field is attract:landmark.",
+          "$ref": "#/$defs/id"
+        }
+      },
+      "if": {"required": ["landmark"]},
+      "then": {"properties": {"field": {"const": "attract:landmark"}}}
     },
     "halo": {
       "type": "object",
@@ -88,7 +170,7 @@
         },
         "writes": {
           "type": "array", "uniqueItems": true, "maxItems": 5,
-          "items": {"$ref": "#/$defs/field"}
+          "items": {"$ref": "#/$defs/write_field"}
         }
       },
       "if": {"properties": {"pass": {"const": 0}}},
