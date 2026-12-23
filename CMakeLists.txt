@@ -100,6 +100,7 @@ endif()
 
 include(cmake/performance_manifest.cmake)
 include(cmake/runtime_isa.cmake)
+include(cmake/fast_local_link.cmake)
 
 function(luminumbra_enable_frame_pointers TARGET_NAME)
   if(NOT LUMINUMBRA_ENABLE_FRAME_POINTERS OR NOT TARGET ${TARGET_NAME})
