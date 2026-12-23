@@ -1776,6 +1776,8 @@ add_executable(pass_context_test
     # Hi-Z depth pyramid: CPU reference unit tests and the GPU-vs-CPU bit-exact check.
     rendering/hiz_pyramid_test.cpp
     rendering/instance_submission_test.cpp
+    # Clip choice, facing, newborns, the dead and the ant trail of normal play.
+    rendering/wildlife_presentation_test.cpp
 )
 
 add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)

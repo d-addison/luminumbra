@@ -3022,7 +3022,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         }
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
-        model *= glm::mat4_cast(transform.rotation);
+        model *= glm::mat4_cast(transform.rotation) * mesh_info.drawOffset;
         model = glm::scale(model, transform.scale);
         if (body) {
             model = m_bodyFrame->model;

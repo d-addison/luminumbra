@@ -14,6 +14,7 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
+#include "app/GaitRig.h"
 #include "app/PhotoEnvironment.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -307,6 +308,7 @@ struct ForagerRenderState {
     std::unordered_map<std::uint32_t, float> cellHeight;
     float forageLog = 0.0f;
     std::uint32_t lastDeliveries = 0;
+    double antTime = 0.0; // drawn walk clock; stops while the game is paused
     bool scentDecalInitialized = false;
     bool scentDecal = true;
     Luminumbra::Rendering::ScentFieldRenderMirror scentMirror;
@@ -329,8 +331,7 @@ struct ProfileFlyState {
 // One-time live-world dressing state. Skeleton and clip addresses remain
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
-    luminumbra::animation::Skeleton wildlifeSkeleton;
-    luminumbra::animation::AnimationClip wildlifeIdle;
+    GaitRig wildlife; // empty until the ambient animals of normal play are loaded
     bool dispatched = false;
 };
 

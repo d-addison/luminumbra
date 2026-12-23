@@ -379,17 +379,24 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 228,
+      "bytes": 236,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.idle.lanim",
-      "sha256": "b902c9063c1bc8defcab1b4f1f44d99fd65d7fba3a8408e022b07899d50da254",
+      "sha256": "5bf3a44cabc900d68d13bd51cf7bf48827b73089cf44f456239d72f5420ab711",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 596,
+      "bytes": 7332,
+      "license": "MIT",
+      "path": "data/models/creatures/grovestrider/grovestrider.lmesh",
+      "sha256": "cf0d164a3800b0defa1b8b0321b4f832a504215fac0277a60b1a40a48b56d8eb",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 616,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.walk.lanim",
-      "sha256": "9844a51a9eba5e1f24abbc8af3407ea02cf6e566d3e9bb8b20f5af0185de39ef",
+      "sha256": "16cb8fcaa7d4d8f11aa44e38f22d1d9752c9b6aab24ad9b828a5146ada824380",
       "source": "Luminumbra first-party runtime data"
     },
     {

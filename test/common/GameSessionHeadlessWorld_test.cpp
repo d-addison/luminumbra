@@ -20910,6 +20910,16 @@ TEST_F(CreatureAttachmentTest, CreatureAttachmentCursorResetsAfterShrinkAndClear
     EXPECT_TRUE(registry.all_of<CreaturePhysicsComponent>(newborn));
 }
 
+TEST_F(CreatureAttachmentTest, CreatureAttachmentLeavesRegionOwnedCreaturesToTheirRegion) {
+    const auto owned = AddCreature();
+    const auto ambient = AddCreature();
+    registry.emplace<Luminumbra::Components::CreatureRegionComponent>(owned);
+    AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_FALSE(registry.all_of<CreaturePhysicsComponent>(owned));
+    EXPECT_TRUE(registry.all_of<CreaturePhysicsComponent>(ambient));
+    EXPECT_EQ(physics.avatar_character_slot_count(), 1u);
+}
+
 TEST_F(CreatureAttachmentTest, CreatureAttachmentDefaultCreationBudgetIsFour) {
     std::array<entt::entity, 6> entities{};
     for (auto& entity : entities) {
