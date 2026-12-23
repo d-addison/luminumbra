@@ -101,6 +101,11 @@ vec3 sunTransmittance(float cosZenith) {
     return texture(u_transmittanceLut, vec2(u, 0.0)).rgb;
 }
 
+// Largest channel gain the warm sun-path tint may apply to the in-scatter.
+const float WARM_TINT_MAX_GAIN = 1.5;
+// Scene-linear radiance of fully lit mist, before the display curve.
+const float MIST_RADIANCE = 0.35;
+
 // The mist may desaturate the veil, but cannot add illumination.
 // Preserve the authored day colour whenever the sky can actually light it.
 vec3 litValleyMist(vec3 inscatter, vec3 hue) {
@@ -248,7 +253,13 @@ void main() {
     vec3 aHue = pow(clamp(aerialTrans / max(aNorm, 1e-4), vec3(0.0), vec3(1.0)),
                     vec3(1.0, 1.4, 2.4));
     float aLuma = max(dot(aHue, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
-    inscatter *= aHue / aLuma;               // warm hue, luminance preserved
+    // Warm hue, luminance preserved. A low sun leaves almost pure red, whose
+    // luminance-preserving scale reaches 1/0.2126 and turned dusk haze neon in
+    // linear light, so blend the tint towards neutral above the gain limit.
+    vec3 warmTint = aHue / aLuma;
+    float warmPeak = max(warmTint.r, max(warmTint.g, warmTint.b));
+    warmTint = mix(vec3(1.0), warmTint, min(1.0, (WARM_TINT_MAX_GAIN - 1.0) / max(warmPeak - 1.0, 1e-4)));
+    inscatter *= warmTint;
     inscatter.b = min(inscatter.b, inscatter.g);   // warmed: never blue-dominant
 
     //  controllable atmosphere: blend between the raw sky-view in-scatter
@@ -263,9 +274,11 @@ void main() {
 
     // Mist shares the sky in-scatter luminance rather than adding a constant pale
     // light source as the ground darkens. Its pale hue remains palette-coherent.
-    float mistAmt = clamp(groundFog / 0.9, 0.0, 1.0);
+    // Where mist supplies the opacity it also supplies all of the colour: HDR sky
+    // radiance behind a 0.9 veil would outshine the ground it is meant to cover.
     vec3 mistColor = litValleyMist(inscatter, aHue);
-    inscatter = mix(inscatter, mistColor, mistAmt * 0.7);
+    float mistShare = clamp(groundFog / max(fog, 1e-4), 0.0, 1.0);
+    inscatter = mix(inscatter, mistColor * MIST_RADIANCE, mistShare);
     // This veil is composited after the weather overlay. A storm deck blocks
     // the low sun's tint. Preserve the lit mist's luma and opacity.
     if (u_stormIntensity > 0.0) {

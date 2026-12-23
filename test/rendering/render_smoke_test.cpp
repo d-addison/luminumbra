@@ -6225,6 +6225,58 @@ TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyCle
     glDeleteProgram(program);
 }
 
+// A low sun leaves almost pure red. Scaling that hue to keep the luminance of HDR
+// sky light, behind mist that may hide 90% of the ground, painted dusk neon yellow.
+TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    const GLuint program = LinkProgram({"aerial", "ssao.vert", "volumetric_lighting.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "gDepth"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 2);
+    glUniform1i(glGetUniformLocation(program, "u_froxelIntegrated"), 3);
+    SetMat4Identity(program, "u_inverseView");
+    const auto projection =
+        Luminumbra::Rendering::ReversedZPerspective(glm::radians(60.0f), 1.0f, 0.1f, 3200.0f);
+    const auto inverse = glm::inverse(projection);
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_inverseProjection"), 1, GL_FALSE, &inverse[0][0]);
+    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0.995f, 0.1f, 0);
+    glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), 0.1f);
+    glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_groundFogDensity"), 0.02f);
+    glUniform1f(glGetUniformLocation(program, "u_fogHeight"), 60.0f);
+    glUniform1f(glGetUniformLocation(program, "u_fogThickness"), 30.0f);
+    probe.texture(1, {glm::vec4(0.05f)}); // radiance 3 at the default strength
+    const auto clip = projection * glm::vec4(0, 0, -400.0f, 1);
+    probe.texture(0, {glm::vec4(clip.z / clip.w)});
+    for (const auto& sun_path : {glm::vec4(1.0f, 0.75f, 0.35f, 1.0f),
+                                 glm::vec4(1.0f, 0.3f, 0.02f, 1.0f),
+                                 glm::vec4(1.0f, 0.02f, 0.0f, 1.0f)}) {
+        probe.texture(2, {sun_path});
+        const auto veil = probe.draw()[16];
+        const float luma = glm::dot(glm::vec3(veil), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+        const float peak = std::max({veil.r, veil.g, veil.b});
+        EXPECT_GT(veil.a, 0.8f) << "the scene must exercise dense valley mist";
+        EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
+        EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g;
+        EXPECT_LT(peak, luma * 1.8f) << "mist is oversaturated, sun path green " << sun_path.g;
+    }
+    // Beyond the mist the thin aerial veil keeps HDR radiance but a bounded hue.
+    glUniform1f(glGetUniformLocation(program, "u_groundFogDensity"), 0.0f);
+    const auto aerial = probe.draw()[16];
+    const float aerial_luma = glm::dot(glm::vec3(aerial), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+    EXPECT_GT(aerial_luma, 1.0f) << "distant haze must still meet the bright horizon";
+    EXPECT_LT(std::max({aerial.r, aerial.g, aerial.b}), aerial_luma * 1.8f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, GodRaysUseSkyOcclusionAndRemainVisibleInAir) {
     HiddenGlContext context;
     if (!context.ready())
