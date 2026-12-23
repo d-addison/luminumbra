@@ -1,33 +1,63 @@
 """Source checks for independent mesh publication and pending work."""
 
+from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"
+_LITERALS_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|' + r"'(?:\\.|[^'\\\n])*'",
+    flags=re.S,
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_BRACE_RE = re.compile(r"[{}]")
 
 
+@lru_cache(maxsize=64)
+def _mask_literals(source):
+    return _LITERALS_RE.sub(lambda match: " " * len(match.group()), source)
+
+
+@lru_cache(maxsize=256)
 def function(source, name):
     # Mask comments and literals before balancing production C++ braces.
-    literals = (r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"'
-                r"|'(?:\\.|[^'\\\n])'")
-    masked = re.sub(literals,
-                    lambda match: " " * len(match.group()), source, flags=re.S)
+    masked = _mask_literals(source)
     start = masked.index("{", source.index(name))
     depth = 1
-    for index in range(start + 1, len(masked)):
-        depth += (masked[index] == "{") - (masked[index] == "}")
+    for match in _BRACE_RE.finditer(masked, start + 1):
+        depth += 1 if match.group() == "{" else -1
         if depth == 0:
-            body = re.sub(literals,
-                          lambda match: " " if match.group().startswith(("//", "/*"))
-                          else match.group(),
-                          source[start + 1:index], flags=re.S)
-            return re.sub(r"\s+", " ", body).strip()
+            body = _LITERALS_RE.sub(
+                lambda m: " " if m.group().startswith(("//", "/*"))
+                else m.group(),
+                source[start + 1:match.start()],
+            )
+            return _WHITESPACE_RE.sub(" ", body).strip()
     raise AssertionError(f"Unclosed function {name}")
 
 
 class RegionAuthorityWiring(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        orig_read_text = Path.read_text
+        cache = {}
+
+        def cached_read_text(path, encoding="utf-8", errors=None):
+            key = (str(path), encoding, errors)
+            text = cache.get(key)
+            if text is None:
+                text = orig_read_text(path, encoding=encoding, errors=errors)
+                cache[key] = text
+            return text
+
+        patcher = patch.object(Path, "read_text", cached_read_text)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+
     def test_water_admission_uses_one_derived_five_by_five_cap(self):
         header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
             encoding="utf-8")
@@ -433,10 +463,15 @@ class RegionAuthorityWiring(unittest.TestCase):
         seam = (ROOT / "test/common" / seam_name).read_text(encoding="utf-8")
         self.assertIn("AuthorityProfileTestOnly /*test_only*/)", seam)
         self.assertIn(": GameSession(authority_profile, AuthorityProfileTag{}) {}", seam)
-        for path in sorted(ROOT.rglob("CMakeLists.txt")) + sorted(ROOT.rglob("*.cmake")):
+        cmake_files = []
+        pruned = {"build", ".git", "vendor", "_deps", "scratch", ".claude"}
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = sorted(d for d in dirnames if d not in pruned)
+            for fname in sorted(filenames):
+                if fname == "CMakeLists.txt" or fname.endswith(".cmake"):
+                    cmake_files.append(Path(dirpath) / fname)
+        for path in cmake_files:
             rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith(("build/", ".git/", "vendor/", "_deps/")) or "/_deps/" in rel:
-                continue
             text = path.read_text(encoding="utf-8", errors="replace")
             expected = 1 if rel == "test/CMakeLists.txt" else 0
             self.assertEqual(text.count(seam_name), expected, rel)

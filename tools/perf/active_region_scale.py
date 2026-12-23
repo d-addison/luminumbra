@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -172,10 +173,14 @@ def unique_object(pairs):
 def measurement_identity(root, binary):
     # Generated reports from concurrent tests are not measurement inputs. Bind
     # source state, executable bytes and resolved runtime content instead.
+    # Use the environment's git (matching any pre-CTest index refresh under MSYS2)
+    # with GIT_OPTIONAL_LOCKS=0 so concurrent tests never contend on index.lock.
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     return {"revision": subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True, env=git_env).strip(),
             "source_dirty": source_dirty(
-                lambda *options: subprocess.check_output(["git", *options], cwd=root, text=True)),
+                lambda *options: subprocess.check_output(
+                    ["git", *options], cwd=root, text=True, env=git_env)),
             "binary_sha256": file_digest(binary),
             "fixture_hash": resolved_fixture_hash(root), "recipe": RECIPE}
 

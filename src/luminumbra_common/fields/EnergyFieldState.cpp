@@ -677,9 +677,15 @@ std::pair<int, int> RegionalCellRange(std::int32_t region) noexcept {
             static_cast<int>(-RegionalFloorDiv(-(start + 512), 24))};
 }
 template<typename Integer>
-bool ParseRegionalInteger(const std::string& token, Integer& value) {
+bool ParseRegionalInteger(std::string_view token, Integer& value) {
     const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
     return result.ec == std::errc{} && result.ptr == token.data() + token.size();
+}
+template<typename Integer>
+void AppendRegionalInteger(std::string& out, Integer value) {
+    std::array<char, 32> buffer{};
+    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    out.append(buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data()));
 }
 } // namespace
 
@@ -939,52 +945,79 @@ std::string EnergyFieldState::RegionBytes(const RegionKey& owner) const {
 }
 
 std::string EnergyFieldState::CanonicalRegionalBytes() const {
-    std::ostringstream bytes;
-    bytes.imbue(std::locale::classic());
+    std::string bytes;
     bool any = false;
     for (const auto& [key, page] : m_pages) {
         if (page.all_zero())
             continue;
         if (!any) {
-            bytes << "aether_state:v1:" << m_channels << ':';
+            bytes += "aether_state:v1:";
+            AppendRegionalInteger(bytes, m_channels);
+            bytes.push_back(':');
             any = true;
         }
         int px = 0, pz = 0;
         UnpackCellKey(key, px, pz);
-        bytes << 'P' << px << ',' << pz << ",0:";
+        bytes.push_back('P');
+        AppendRegionalInteger(bytes, px);
+        bytes.push_back(',');
+        AppendRegionalInteger(bytes, pz);
+        bytes += ",0:";
         for (std::size_t i = 0; i < page.values.size(); ++i)
-            if (page.values[i] != 0)
-                bytes << i << '=' << page.values[i] << ';';
+            if (page.values[i] != 0) {
+                AppendRegionalInteger(bytes, i);
+                bytes.push_back('=');
+                AppendRegionalInteger(bytes, page.values[i]);
+                bytes.push_back(';');
+            }
     }
     // A nondefault channel count changes future deposits and is saved as EFS2, so
     // an empty layer must not hash like an absent one.
-    if (!any && m_channels != 2)
-        bytes << "aether_state:v1:" << m_channels << ':';
-    return bytes.str();
+    if (!any && m_channels != 2) {
+        bytes += "aether_state:v1:";
+        AppendRegionalInteger(bytes, m_channels);
+        bytes.push_back(':');
+    }
+    return bytes;
 }
 
 std::string EnergyFieldState::SerializeRegionalRecord() const {
     if (!RegionalRecordFits())
         throw std::length_error("Regional energy record exceeds its capacity.");
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
+    std::size_t expected_bytes = 0;
     bool any = false;
     for (const auto& [key, page] : m_pages) {
         if (page.all_zero())
             continue;
-        if (!any) {
-            out << "EFS1 " << m_channels << " 0\n";
-            any = true;
-        }
+        any = true;
+        expected_bytes += page.regional_facts(key, m_channels).record_bytes;
+    }
+    if (!any)
+        return {};
+    std::string out;
+    out.reserve(expected_bytes + 16);
+    out += "EFS1 ";
+    AppendRegionalInteger(out, m_channels);
+    out += " 0\n";
+    for (const auto& [key, page] : m_pages) {
+        if (page.all_zero())
+            continue;
         int px = 0, pz = 0;
         UnpackCellKey(key, px, pz);
-        out << "P " << px << ' ' << pz;
+        out += "P ";
+        AppendRegionalInteger(out, px);
+        out.push_back(' ');
+        AppendRegionalInteger(out, pz);
         for (std::size_t i = 0; i < page.values.size(); ++i)
-            if (page.values[i] != 0)
-                out << ' ' << i << ':' << page.values[i];
-        out << '\n';
+            if (page.values[i] != 0) {
+                out.push_back(' ');
+                AppendRegionalInteger(out, i);
+                out.push_back(':');
+                AppendRegionalInteger(out, page.values[i]);
+            }
+        out.push_back('\n');
     }
-    return out.str();
+    return out;
 }
 
 bool EnergyFieldState::RegionalRecordFits(const EnergyFieldState* replacements) const {
@@ -1045,17 +1078,45 @@ bool EnergyFieldState::RegionalRecordFits(const EnergyFieldState* replacements) 
 bool EnergyFieldState::DeserializeRegionalRecord(const std::string& record) {
     if (record.empty() || record.size() > kMaxRegionalRecordBytes)
         return false;
-    std::istringstream in(record);
-    in.imbue(std::locale::classic());
-    std::string line;
-    if (!std::getline(in, line))
+    const auto next_token = [](std::string_view& line, std::string_view& token) -> bool {
+        while (!line.empty() &&
+               (line.front() == ' ' || line.front() == '\t' || line.front() == '\r' ||
+                line.front() == '\v' || line.front() == '\f')) {
+            line.remove_prefix(1);
+        }
+        if (line.empty())
+            return false;
+        std::size_t end = 0;
+        while (end < line.size() && line[end] != ' ' && line[end] != '\t' && line[end] != '\r' &&
+               line[end] != '\v' && line[end] != '\f') {
+            ++end;
+        }
+        token = line.substr(0, end);
+        line.remove_prefix(end);
+        return true;
+    };
+    std::string_view remaining(record);
+    const auto next_line = [&](std::string_view& line) -> bool {
+        if (remaining.empty())
+            return false;
+        const auto newline = remaining.find('\n');
+        if (newline == std::string_view::npos) {
+            line = remaining;
+            remaining = {};
+        } else {
+            line = remaining.substr(0, newline);
+            remaining.remove_prefix(newline + 1);
+        }
+        return true;
+    };
+    std::string_view header;
+    if (!next_line(header))
         return false;
-    std::istringstream header(line);
-    header.imbue(std::locale::classic());
-    std::string magic, count_token, phase_token, extra;
+    std::string_view magic, count_token, phase_token, extra;
     int channels = 0;
     std::uint64_t phase = 0;
-    if (!(header >> magic >> count_token >> phase_token) || (header >> extra) ||
+    if (!next_token(header, magic) || !next_token(header, count_token) ||
+        !next_token(header, phase_token) || next_token(header, extra) ||
         (magic != "EFS1" && magic != "EFS2") || !ParseRegionalInteger(count_token, channels) ||
         channels < 1 || channels > 64 || !ParseRegionalInteger(phase_token, phase) || phase != 0)
         return false;
@@ -1069,15 +1130,14 @@ bool EnergyFieldState::DeserializeRegionalRecord(const std::string& record) {
         std::size_t{kEnergyPageCells} * kEnergyPageCells * static_cast<std::size_t>(channels);
     const auto max_pages = kMaxRegionalValueBytes / (values_per_page * sizeof(std::uint16_t));
     std::optional<std::int64_t> previous;
-    while (std::getline(in, line)) {
+    std::string_view row;
+    while (next_line(row)) {
         if (empty_channels || staged.m_pages.size() == max_pages)
             return false;
-        std::istringstream row(line);
-        row.imbue(std::locale::classic());
-        std::string tag, x_token, z_token;
+        std::string_view tag, x_token, z_token;
         int px = 0, pz = 0;
-        if (!(row >> tag >> x_token >> z_token) || tag != "P" ||
-            !ParseRegionalInteger(x_token, px) || !ParseRegionalInteger(z_token, pz))
+        if (!next_token(row, tag) || !next_token(row, x_token) || !next_token(row, z_token) ||
+            tag != "P" || !ParseRegionalInteger(x_token, px) || !ParseRegionalInteger(z_token, pz))
             return false;
         // All physical pages containing legal cell centres lie in this bound.
         // Check before page-to-cell multiplication/allocation.
@@ -1089,12 +1149,12 @@ bool EnergyFieldState::DeserializeRegionalRecord(const std::string& record) {
         Page page;
         page.values.assign(values_per_page, 0);
         std::optional<std::size_t> prior_cell;
-        std::string token;
-        while (row >> token) {
+        std::string_view token;
+        while (next_token(row, token)) {
             const auto colon = token.find(':');
             std::size_t index = 0;
             unsigned value = 0;
-            if (colon == std::string::npos ||
+            if (colon == std::string_view::npos ||
                 !ParseRegionalInteger(token.substr(0, colon), index) ||
                 !ParseRegionalInteger(token.substr(colon + 1), value) || index >= values_per_page ||
                 value == 0 || value > 65535 || (prior_cell && index <= *prior_cell))

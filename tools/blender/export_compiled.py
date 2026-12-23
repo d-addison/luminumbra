@@ -173,18 +173,28 @@ def compile_mesh(directory, processor, stem, source):
     glb = directory / f"{stem}.glb"
     mesh = directory / f"{stem}.lmesh"
     glb.write_bytes(source)
-    result = subprocess.run([processor, glb, mesh], capture_output=True, check=False)
+    try:
+        result = subprocess.run([processor, glb, mesh], capture_output=True, check=False)
+    except OSError as error:
+        raise ValueError(f"failed to run {processor}: {error}") from error
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"asset_processor {stem} exited {result.returncode}: {detail}")
     return read_bounded(mesh, MAX_OUTPUT)
 
 
-def compile_lod0(root, processor, data, validator, receipt, parents, world):
+def compile_lod0(root, processor, data, validator, receipt, parents, world, *, compiled_cache=None):
     doc = validator.document
     with tempfile.TemporaryDirectory(dir=root) as scratch:
         directory = Path(scratch)
-        mesh = compile_mesh(directory, processor, "lod0", data)
+        if compiled_cache is not None:
+            mesh_key = ("lod0", digest(data))
+            mesh = compiled_cache.get(mesh_key)
+            if mesh is None:
+                mesh = compile_mesh(directory, processor, "lod0", data)
+                compiled_cache[mesh_key] = mesh
+        else:
+            mesh = compile_mesh(directory, processor, "lod0", data)
         info = mesh_info(mesh)
         if info["format"] not in (("LMS2",) if receipt["skin"] else ("LMSH", "LMS3", "LMS4")):
             raise ValueError("compiled mesh profile differs")
@@ -193,6 +203,14 @@ def compile_lod0(root, processor, data, validator, receipt, parents, world):
         check_vertices(mesh, info, validator, parents, world)
         if receipt["skin"]:
             check_joints(mesh, info, doc, parents, world)
-        probe = compile_mesh(directory, processor, "placements", placement_probe(doc))
+        probe_source = placement_probe(doc)
+        if compiled_cache is not None:
+            probe_key = ("placements", digest(probe_source))
+            probe = compiled_cache.get(probe_key)
+            if probe is None:
+                probe = compile_mesh(directory, processor, "placements", probe_source)
+                compiled_cache[probe_key] = probe
+        else:
+            probe = compile_mesh(directory, processor, "placements", probe_source)
         check_probe(probe, doc, receipt)
         return {**info, "sha256": digest(mesh), "nodes": len(world), "sockets": len(receipt["sockets"])}
