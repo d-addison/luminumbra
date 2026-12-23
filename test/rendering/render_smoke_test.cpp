@@ -914,6 +914,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"post", "ssao.vert", "post.frag"},
         {"ssao_blur", "ssao.vert", "ssao_blur.frag"},
         {"water", "water.vert", "water.frag"},
+        {"water_motion", "water_motion.vert", "water_motion.frag"},
         {"rml_ui", "rml.vert", "rml.frag"},
         {"loading_hologram", "loading_hologram.vert", "loading_hologram.frag"},
         {"loading_visual", "loading_visual.vert", "loading_visual.frag"},
@@ -2121,7 +2122,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 75u);
+    EXPECT_EQ(linked, 76u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -12685,6 +12686,10 @@ void CheckPassLayoutAdoptionWith(const fs::path& root,
                 if (name == "weather_overlay")
                     shader = pass.weather_shader().get();
             }
+            if constexpr (requires { pass.motion_shader(); }) {
+                if (name == "water_motion")
+                    shader = pass.motion_shader().get();
+            }
             EXPECT_EQ(shader && shader->IsValid(), !rejects);
         }
         if constexpr (requires { pass.ssao(); }) {
@@ -14312,6 +14317,7 @@ TEST(RenderSmokeTest, PassesDiscardLayoutMismatchesAndKeepCompatiblePrograms) {
     CheckPassLayoutAdoption(root, "skybox", &SkyboxPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "weather_overlay", &SkyboxPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "water", &WaterPass::init_shader, 1);
+    CheckPassLayoutAdoption(root, "water_motion", &WaterPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "aerial_perspective", &AerialPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "god_rays", &GodRaysPass::init_shader, 1);
     CheckPassLayoutAdoption(root, "magical_particles", &ParticlePass::init_shader, 1);
@@ -16458,8 +16464,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         ExpectProjectionPlane(ReadMatrixUniform(passes.lighting.shader()->Id(), "u_projection"),
                               expected);
         passes.water.execute(ctx, {}, camera);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"),
-                              expected);
+        ExpectProjectionPlane(
+            ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"), expected, jitter);
         const auto inverse = ReadMatrixUniform(passes.water.shader()->Id(), "u_inverse_projection");
         const auto reconstructed_far = inverse * glm::vec4(0, 0, 0, 1);
         EXPECT_NEAR(reconstructed_far.z / reconstructed_far.w, -expected, .002);
@@ -16473,8 +16479,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         ASSERT_GT(passes.particles.execute(ctx, camera), 0u);
         EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_farPlane"), expected);
         EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_nearPlane"), .1f);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"),
-                              expected);
+        ExpectProjectionPlane(
+            ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"), expected, jitter);
         passes.debug_depth.execute(ctx);
         GLint debug_program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &debug_program);

@@ -888,17 +888,23 @@ private:
     // context-free fixture pattern. One fixed-capacity mapping serves both rings;
     // update writes only one ring at a time and these tests never submit a draw.
     std::vector<ParticlePass::InstanceRecord> m_instances;
+    std::vector<ParticlePass::HistoryRecord> m_history;
     static void* GLAPIENTRY MapInstances(GLenum, GLintptr offset, GLsizeiptr bytes, GLbitfield) {
         EXPECT_EQ(offset, 0);
-        EXPECT_EQ(bytes,
-                  static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
-                                          sizeof(ParticlePass::InstanceRecord)));
-        if (offset != 0 || bytes != static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
-                                                            sizeof(ParticlePass::InstanceRecord))) {
-            return nullptr;
+        constexpr auto kInstanceBytes = static_cast<GLsizeiptr>(
+            ParticlePass::kMaxInstances * sizeof(ParticlePass::InstanceRecord));
+        constexpr auto kHistoryBytes = static_cast<GLsizeiptr>(ParticlePass::kMaxInstances *
+                                                               sizeof(ParticlePass::HistoryRecord));
+        if (offset == 0 && bytes == kInstanceBytes) {
+            Active()->m_instances.resize(ParticlePass::kMaxInstances);
+            return Active()->m_instances.data();
         }
-        Active()->m_instances.resize(ParticlePass::kMaxInstances);
-        return Active()->m_instances.data();
+        if (offset == 0 && bytes == kHistoryBytes) {
+            Active()->m_history.resize(ParticlePass::kMaxInstances);
+            return Active()->m_history.data();
+        }
+        ADD_FAILURE() << "unexpected particle mapping size: " << bytes;
+        return nullptr;
     }
     static void GLAPIENTRY Gen(GLsizei count, GLuint* names) {
         for (GLsizei index = 0; index < count; ++index)

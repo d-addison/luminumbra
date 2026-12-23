@@ -1849,12 +1849,19 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         m_evidence_queries->queries.begin_pass(8); // Foliage pass timestamp index.
     }
 
-    const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
-                                                      static_cast<float>(ctx.screen_width) /
-                                                          static_cast<float>(ctx.screen_height),
-                                                      camera.GetNearPlane(),
-                                                      camera.GetFarPlane());
+    glm::mat4 projection = ctx.gbuffer_projection;
+    if (!ctx.far_world_ladder) {
+        projection = ReversedZPerspective(glm::radians(camera.Zoom),
+                                          static_cast<float>(ctx.screen_width) /
+                                              static_cast<float>(ctx.screen_height),
+                                          camera.GetNearPlane(),
+                                          camera.GetFarPlane());
+        projection[2][0] += ctx.taau_jitter_ndc.x;
+        projection[2][1] += ctx.taau_jitter_ndc.y;
+    }
     const glm::mat4 view = camera.GetViewMatrix();
+    const float draw_time = m_qualification.frozen_inputs ? 1.0f : ctx.time_seconds;
+    const float prev_time = m_qualification.frozen_inputs ? draw_time : ctx.prev_time;
     auto& resources = ctx.registry ? *ctx.registry : m_external;
     Rhi::FoliageDraw draw{.resources = resources,
                           .inputs = Rhi::foliage_inputs(ctx, resources),
@@ -1864,7 +1871,7 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .view = view,
                           .projection = projection,
                           .camera = camera.Position,
-                          .time = m_qualification.frozen_inputs ? 1.0f : ctx.time_seconds,
+                          .time = draw_time,
                           .sway_amplitude = m_sway_amplitude,
                           .sway_speed = m_sway_speed,
                           .fade_start = m_fade_start_m,
@@ -1873,7 +1880,11 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .instance_limit = m_draw_instance_limit,
                           .surface_weather = ctx.surface_weather,
                           .season_phase = ctx.season_phase,
-                          .packed_ramps = m_cover->packedRamps};
+                          .packed_ramps = m_cover->packedRamps,
+                          .prev_view_proj = ctx.prev_view_proj,
+                          .jitter_ndc = ctx.taau_jitter_ndc,
+                          .prev_time = prev_time,
+                          .sway_motion_enabled = m_sway_motion_enabled};
     if (m_gpu_active) {
         draw.indirect = Rhi::FoliageIndirect{
             m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};

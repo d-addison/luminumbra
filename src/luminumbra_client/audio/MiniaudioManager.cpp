@@ -6,12 +6,13 @@
 #include "audio/PropAudio.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <type_traits>
@@ -164,22 +165,47 @@ struct MiniaudioManager::SpatialVoice {
         static constexpr std::size_t kHistory = 32;
         std::array<std::array<float, 2>, kHistory> history{};
         std::size_t cursor = 0;
+        std::atomic<float> low_pass_hz{Audio::kMaxLowPassHz};
+        std::array<float, 2> lpf_stage1{};
+        std::array<float, 2> lpf_stage2{};
 
         static void
         Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
             auto& delay = *static_cast<EarDelay*>(node);
             const float side = ma_sound_get_direction_to_listener(delay.sound).x;
-            if (!std::isfinite(side))
-                return;
-            const std::size_t ear = side > 0 ? 1u : 0u;
-            const auto lag =
-                static_cast<std::size_t>(std::min(std::abs(side), 1.0f) * 30.0f + 0.5f);
-            // MA_NODE_FLAG_PASSTHROUGH presents the input in the output buffer.
-            auto* samples = output[0];
-            for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
-                delay.history[delay.cursor] = {samples[0], samples[1]};
-                samples[ear] = delay.history[(delay.cursor + kHistory - lag) % kHistory][ear];
-                delay.cursor = (delay.cursor + 1) % kHistory;
+            if (std::isfinite(side)) {
+                const std::size_t ear = side > 0 ? 1u : 0u;
+                const auto lag =
+                    static_cast<std::size_t>(std::min(std::abs(side), 1.0f) * 30.0f + 0.5f);
+                // MA_NODE_FLAG_PASSTHROUGH presents the input in the output buffer.
+                auto* samples = output[0];
+                for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
+                    delay.history[delay.cursor] = {samples[0], samples[1]};
+                    samples[ear] = delay.history[(delay.cursor + kHistory - lag) % kHistory][ear];
+                    delay.cursor = (delay.cursor + 1) % kHistory;
+                }
+            }
+
+            const float cutoff = delay.low_pass_hz.load(std::memory_order_relaxed);
+            if (std::isfinite(cutoff) && cutoff < Audio::kLowPassBypassHz) {
+                const float clamped =
+                    std::clamp(cutoff, Audio::kMinLowPassHz, Audio::kLowPassBypassHz);
+                constexpr float kTwoPiOverRate =
+                    2.0f * 3.14159265358979323846f / static_cast<float>(kSampleRate);
+                constexpr float kTwoStageScale = 1.553773974f; // 1 / sqrt(sqrt(2) - 1)
+                const float alpha = 1.0f - std::exp(-kTwoPiOverRate * clamped * kTwoStageScale);
+                auto* lpf_samples = output[0];
+                for (ma_uint32 i = 0; i < *frames; ++i, lpf_samples += 2) {
+                    for (std::size_t ch = 0; ch < 2; ++ch) {
+                        delay.lpf_stage1[ch] += alpha * (lpf_samples[ch] - delay.lpf_stage1[ch]);
+                        delay.lpf_stage2[ch] +=
+                            alpha * (delay.lpf_stage1[ch] - delay.lpf_stage2[ch]);
+                        lpf_samples[ch] = delay.lpf_stage2[ch];
+                    }
+                }
+            } else {
+                delay.lpf_stage1 = {0.0f, 0.0f};
+                delay.lpf_stage2 = {0.0f, 0.0f};
             }
         }
     } delay;
@@ -241,7 +267,11 @@ void MiniaudioManager::SelectSpatialVoices() {
         if (voice->rendered && !voice->selected) {
             ma_node_detach_output_bus(&voice->delay.node, 0);
             voice->rendered = false;
+            voice->delay.low_pass_hz.store(Audio::kMaxLowPassHz, std::memory_order_relaxed);
             m_spatial_cluster->RemoveAudioSource(handle);
+            if (m_occlusionSolver) {
+                m_occlusionSolver->RemoveSource(handle);
+            }
             if (voice->bus == BusId::Events)
                 m_ducker.OnEventEnd();
         }
@@ -259,6 +289,9 @@ void MiniaudioManager::SelectSpatialVoices() {
                                                   voice.base,
                                                   ma_sound_get_min_distance(sound),
                                                   ma_sound_get_max_distance(sound));
+                if (m_occlusionSolver) {
+                    m_occlusionSolver->UpsertSource(voice.handle, {pos.x, pos.y, pos.z});
+                }
             }
             if (voice.bus == BusId::Events)
                 m_ducker.OnEventStart();
@@ -267,6 +300,9 @@ void MiniaudioManager::SelectSpatialVoices() {
 }
 
 void MiniaudioManager::RemoveSpatialVoice(AudioEventHandle handle) {
+    if (m_occlusionSolver) {
+        m_occlusionSolver->RemoveSource(handle);
+    }
     const auto it = m_spatialVoices.find(handle);
     if (it == m_spatialVoices.end())
         return;
@@ -339,8 +375,13 @@ MiniaudioManager::MiniaudioManager(const std::string& root_path)
     : m_rootPath(root_path)
     , m_engine(nullptr)
     , m_rng(std::random_device{}()) {
-    // Initialize spatial clustering system
+    // Initialize spatial clustering and bounded acoustic occlusion systems.
+    // The bounded AcousticOcclusionSolver owns occlusion raycasts for live voices,
+    // so disable unbudgeted cluster occlusion raycasts inside the manager.
     m_spatial_cluster = std::make_unique<AudioSpatialCluster>();
+    m_spatial_cluster->SetOcclusionEnabled(false);
+    m_acousticMaterials = std::make_unique<Audio::AcousticOcclusionMaterialTable>();
+    m_occlusionSolver = std::make_unique<Audio::AcousticOcclusionSolver>();
 }
 MiniaudioManager::~MiniaudioManager() {
     Shutdown();
@@ -391,6 +432,7 @@ bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
     m_hasLastUpdateTime = false;
     m_lastAppliedAmbientGain = -1.0f;
     m_lastAppliedMusicDuckGain = -1.0f;
+    TryLoadAcousticMaterialsFromDisk();
 
     LUMINUMBRA_CORE_INFO("Miniaudio Manager Initialized.");
     return true;
@@ -458,33 +500,12 @@ void MiniaudioManager::Update() {
 
     SelectSpatialVoices();
 
-    //  read-back: make the occlusion the spatial cluster computed AUDIBLE.
-    // For every active 3D voice we captured a base volume for, ask the cluster how
-    // blocked its source->listener path is (physics raycast through world geometry;
-    // 0 when there is no physics system or the line of sight is clear) and fold
-    // that into the voice's volume via the pure ComputeFinalVolume helper. base is
-    // the authored, pre-occlusion gain, so re-deriving from it every frame is
-    // idempotent (never compounds). busGain/spatialAttenuation = 1: the bus group
-    // node already carries the user SFX gain and miniaudio's spatializer already
-    // applies the distance falloff, so passing 1 here avoids double-applying them.
-    // occlusion 0 => volume == base => byte-identical to the pre- mix.
-    if (m_spatial_clustering_enabled && m_spatial_cluster && !m_spatialVoices.empty()) {
+    // Feed bounded library occlusion, transmission, and doorway diffraction
+    // into every active 3D voice (both linear level gain and DSP low-pass cutoff).
+    if (m_spatial_clustering_enabled && !m_spatialVoices.empty()) {
         const ma_vec3f ma_listener = ma_engine_listener_get_position(m_engine.get(), 0);
         const glm::vec3 listener_pos(ma_listener.x, ma_listener.y, ma_listener.z);
-        for (const auto& [handle, voice] : m_spatialVoices) {
-            if (!voice->rendered)
-                continue;
-            const auto base = voice->base;
-            auto* sound = voice->delay.sound;
-            const ma_vec3f ma_src = ma_sound_get_position(sound);
-            const glm::vec3 source_pos(ma_src.x, ma_src.y, ma_src.z);
-            const float occlusion = m_spatial_cluster->QueryOcclusion(source_pos, listener_pos);
-            const float volume = ComputeFinalVolume(base, 1.0f, 1.0f, occlusion);
-            // Skip redundant identical writes (the common occlusion==0 steady state).
-            if (ma_sound_get_volume(sound) != volume) {
-                ma_sound_set_volume(sound, volume);
-            }
-        }
+        ApplySpatialOcclusionAndTransmission(listener_pos);
     }
 
     // A scheduled voice may not yet be playing. Reap only at the end.
@@ -619,6 +640,9 @@ void MiniaudioManager::PlayPropVoices(std::span<const PropVoice> voices) {
 
 void MiniaudioManager::Shutdown() {
     ClearPropVoices();
+    if (m_occlusionSolver) {
+        m_occlusionSolver->Clear();
+    }
     if (m_engine) {
         if (m_currentMusic) {
             ma_sound_uninit(m_currentMusic.get());
@@ -1197,6 +1221,9 @@ void MiniaudioManager::UpdateAudioOcclusion(AudioEventHandle handle, float occlu
 }
 
 void MiniaudioManager::SetGlobalReverb(float wet, float dry, float decay) {
+    m_reverbParameters.wet = std::clamp(wet, 0.0f, 1.0f);
+    m_reverbParameters.dry = std::clamp(dry, 0.0f, 1.0f);
+    m_reverbParameters.decay = std::max(0.0f, decay);
     if (!m_engine || !m_ambientGroup)
         return;
     const auto params = AudioModel::ReverbProxyFromParams(wet, dry, decay);
@@ -1216,6 +1243,11 @@ void MiniaudioManager::SetGlobalReverb(float wet, float dry, float decay) {
     if (ma_node_attach_output_bus(&room->node, 0, downstream, 0) == MA_SUCCESS &&
         ma_node_attach_output_bus(m_ambientGroup.get(), 0, &room->node, 0) == MA_SUCCESS)
         m_reverbNode = std::move(room);
+}
+
+void MiniaudioManager::SetGlobalReverb(const Audio::AcousticReverbParameters& params) {
+    m_reverbParameters = params;
+    SetGlobalReverb(params.wet, params.dry, params.decay);
 }
 
 void MiniaudioManager::PlayAmbientLoop(const AudioEventID& eventID,
@@ -1320,6 +1352,106 @@ float MiniaudioManager::CalculateOcclusion(const glm::vec3& source, const glm::v
     }
 
     return 0.0f;
+}
+
+void MiniaudioManager::TryLoadAcousticMaterialsFromDisk() {
+    if (!m_acousticMaterials || Filesystem::capture_content_paths().active()) {
+        return;
+    }
+    const auto path = std::filesystem::path(m_rootPath) / "data/common/physical_materials.json";
+    Filesystem::ContentInput input(path, std::ios::binary);
+    if (!input.is_open()) {
+        return;
+    }
+    try {
+        std::string bytes{std::istreambuf_iterator<char>(input), {}};
+        if (bytes.empty() || bytes.size() > Materials::kMaxPhysicalMaterialBytes) {
+            return;
+        }
+        const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        *m_acousticMaterials = Audio::AcousticOcclusionMaterialTable::FromRegistry(registry);
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_WARN("Falling back to default acoustic material table: {}", error.what());
+    }
+}
+
+void MiniaudioManager::ApplySpatialOcclusionAndTransmission(const glm::vec3& listener_pos) {
+    if (!m_occlusionSolver || m_spatialVoices.empty()) {
+        return;
+    }
+    for (const auto& [handle, voice] : m_spatialVoices) {
+        if (!voice->rendered) {
+            continue;
+        }
+        const ma_vec3f ma_src = ma_sound_get_position(voice->delay.sound);
+        m_occlusionSolver->UpsertSource(handle, {ma_src.x, ma_src.y, ma_src.z});
+    }
+
+    Audio::AcousticRaycastFn raycast = m_acousticRaycastOverride;
+    if (!raycast && m_cluster_physics_system && m_acousticMaterials) {
+        raycast =
+            Audio::MakePhysicsAcousticRaycast(*m_cluster_physics_system, *m_acousticMaterials);
+    }
+
+    m_occlusionSolver->Update(listener_pos, 1.0f / 60.0f, raycast);
+
+    for (const auto& [handle, voice] : m_spatialVoices) {
+        if (!voice->rendered) {
+            continue;
+        }
+        auto* sound = voice->delay.sound;
+        const auto state = m_occlusionSolver->GetSourceState(handle);
+        const float level_gain = state ? state->level_gain : 1.0f;
+        const float low_pass_hz = state ? state->low_pass_hz : Audio::kMaxLowPassHz;
+        const float base = std::max(0.0f, voice->base);
+        const float volume = std::clamp(base * level_gain, 0.0f, base);
+        if (ma_sound_get_volume(sound) != volume) {
+            ma_sound_set_volume(sound, volume);
+        }
+        voice->delay.low_pass_hz.store(low_pass_hz, std::memory_order_relaxed);
+    }
+}
+
+void MiniaudioManager::SetAcousticOcclusionEnabled(bool enabled) {
+    if (m_occlusionSolver) {
+        m_occlusionSolver->SetEnabled(enabled);
+    }
+}
+
+bool MiniaudioManager::IsAcousticOcclusionEnabled() const {
+    return m_occlusionSolver ? m_occlusionSolver->IsEnabled() : false;
+}
+
+void MiniaudioManager::SetAcousticOcclusionConfig(const Audio::AcousticOcclusionConfig& config) {
+    if (m_occlusionSolver) {
+        m_occlusionSolver->SetConfig(config);
+    }
+}
+
+Audio::AcousticOcclusionConfig MiniaudioManager::AcousticOcclusionConfig() const {
+    return m_occlusionSolver ? m_occlusionSolver->Config() : Audio::AcousticOcclusionConfig{};
+}
+
+void MiniaudioManager::SetAcousticMaterials(Audio::AcousticOcclusionMaterialTable materials) {
+    if (!m_acousticMaterials) {
+        m_acousticMaterials =
+            std::make_unique<Audio::AcousticOcclusionMaterialTable>(std::move(materials));
+    } else {
+        *m_acousticMaterials = std::move(materials);
+    }
+}
+
+void MiniaudioManager::SetAcousticRaycastOverride(Audio::AcousticRaycastFn raycast) {
+    m_acousticRaycastOverride = std::move(raycast);
+}
+
+std::optional<Audio::AcousticOcclusionState>
+MiniaudioManager::GetVoiceOcclusionState(AudioEventHandle handle) const {
+    return m_occlusionSolver ? m_occlusionSolver->GetSourceState(handle) : std::nullopt;
+}
+
+std::uint32_t MiniaudioManager::LastOcclusionRayCount() const {
+    return m_occlusionSolver ? m_occlusionSolver->LastFrameRayCount() : 0u;
 }
 
 void MiniaudioManager::SetPhysicsSystem(::Luminumbra::Systems::PhysicsSystem* physics_system) {

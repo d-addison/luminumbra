@@ -39,7 +39,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
     # Audio
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticEnvironmentEstimator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp

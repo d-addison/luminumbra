@@ -98,6 +98,27 @@ and slot updates. The software-GL `HistoryStorageGl` tests check the counters,
 actual formats and sizes, target reuse and temporary allocation detection.
 Frame-time deltas are record-only evidence for v0.8.0. No timing threshold applies.
 
+## Particle motion vectors
+
+`ParticlePass` pairs each 24-byte `Rhi::ParticleInstance` with a 16-byte
+`Rhi::ParticleMotionHistory` record (`prev_pos` and validity flag) in a
+double-buffered persistent-mapped ring owned by `Rhi::ParticleBuffers`. Both
+history rings are reserved once at `init_buffers()` (`2 × 65,536 × 16` bytes)
+and reused in place across frames with zero per-frame heap or GPU allocations.
+Ring slot reuse and newly spawned particles clear their history flag so
+previous positions never leak across generations.
+
+Both the instanced billboard path (`Rhi::ParticleTopology::BillboardStrip`,
+`magical_particles.vert` + `magical_particles.frag`) and the geometry-expanded
+magical particles path (`Rhi::ParticleTopology::GeometryPoints`,
+`magical_particles.vert` + `magical_particles.geom` + `magical_particles.frag`)
+compute unjittered current and previous clip positions per corner and write
+v1 render-pixel motion vectors (`previous - current`, top-left right/down) to
+the render-sized `RG16F` motion attachment with blending disabled on that
+attachment. Build `particle_motion_test` and run `^ParticleMotionGl[.]` under
+software GL to verify vector accuracy against the `particles` burst reference,
+ghosting trail thresholds, Halton jitter invariance, and flat allocation counters.
+
 ## Reconstruction inputs
 
 The JSON Schema in `docs/schemas/motion-vectors.v1.schema.json` uses a single
@@ -132,6 +153,38 @@ offsets, exposure and validity travel with each frame.
 
 DLSS, FSR and XeSS adapters can map units, signs, masks and jitter at the
 wrapper boundary. This contract makes no claim of SDK or device qualification.
+
+## Water motion vectors and reject-history fallback
+
+`WaterPass` emits render-resolution RG16F motion vectors for live chunk water
+directly through `Rhi::WaterMotionDraw` (`res/shaders/water_motion.vert` and
+`res/shaders/water_motion.frag`) into the existing `gbuffer_motion` attachment,
+adding no extra history texture allocation.
+
+- **Wave displacement and flow.** `water_motion.vert` evaluates the same three
+  Gerstner swells as `water.vert` at `u_time` and `u_prev_time` (mirrored in
+  `WaterMotion.h`). `water_motion.frag` applies the flow-map advection
+  (`u_flow_map`, matching `water.frag`'s `0.35` ripple drift scale) and any
+  explicit world-space surface velocity, then projects current and previous
+  world points through the unjittered view-projection matrices so Halton jitter
+  cancels to exact zero on calm stationary water. Submerged triangles under dry
+  terrain execute the same depth discard as `water.frag`, and depth testing
+  against the shared reversed-Z depth buffer protects foreground occluders.
+- **Documented reject-history rule (never a silent default).** Whenever a water
+  surface cannot be served with valid correspondence, it writes the finite
+  binary16 sentinel `kWaterRejectHistoryNdc = (4.0, 4.0)` in NDC motion space
+  (`curr_ndc - prev_ndc`) rather than leaving the underlying bed's vector or
+  emitting `(0, 0)`. In `taau_resolve.frag` that maps `histUV = TexCoords -
+  (2.0, 2.0)` strictly below zero, and in the v1 pixel wrapper contract
+  `PreviousUv` lands outside `[0, 1)^2`, forcing unconditional history
+  rejection without producing non-finite texels. `EvaluateWaterMotionPolicy`
+  triggers reject-history on first visibility or any history reset, invalid or
+  zero previous view-projection, non-finite/negative/`> 1.0 s` time steps,
+  non-finite transforms or flow parameters, points behind the camera
+  (`w <= 1e-5`), and surfaces explicitly marked unservable (such as turbulent
+  waterfall veils that have no single-point surface correspondence). Distant
+  far-world water sheets remain flat static surfaces handled by G-buffer camera
+  reprojection.
 
 ## Glass and transparent overlays
 
@@ -223,9 +276,22 @@ nonempty `reason` for review. Keep the initial calibration fixed. The ratchet
 replays the changes and checks the effective values, so an earlier explanation
 cannot authorize a later increase.
 
+## Foliage sway motion
+
+Instanced foliage scatter (`FoliagePass`, `Rhi::FoliageDraw`) consolidates wind
+displacement into `foliageSway()` in `res/shaders/foliage.vert` (mirrored by
+`FoliageSway.h`). Both current and previous positions are evaluated from the
+same undisplaced vertex at `u_time` and `u_prevTime`, subpixel NDC jitter is
+removed from the current clip position, and `res/shaders/foliage.frag` emits
+the jitter-free screen motion vector at location 1 (`gMotionVector`) into the
+shared RG16F `gbuffer_motion` plane without alpha blending. Stationary roots,
+non-swaying clutter and calm blades emit exact zero across the Halton jitter
+cycle; disabling the sway vector (`sway_motion_enabled = false`) breaks both
+the 1/16 pixel reference check and the committed `foliage` ghosting limit.
+
 Build `motion_history_test` and run CTest with the filters `^HistoryStorage[.]`
-and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|MotionThresholdRatchet|TransparencyMotionPlan)`.
-Build `pass_context_test` and select `^HistoryStorageGl[.]` under software GL.
+and `^(RenderHistory|MotionVectors|MotionFixtures|GhostingMetrics|FoliageSway|MotionThresholdRatchet|FoliageMotionWiring|TransparencyMotionPlan)`.
+Build `pass_context_test` and select `^(HistoryStorageGl|FoliageMotionGl)[.]` under software GL.
 Build `glass_motion_test` and select `^glass-(over-moving-object|history-rejection)$`
 under software GL. The first test replays the seven glass frames through WBOIT
 and TAAU, checks mask bytes and underlying motion and depth, and requires the
