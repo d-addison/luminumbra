@@ -205,7 +205,7 @@ void KitBrowserPanel::BeginFrame(
     }
     if (!visible && !capture && browser.Active())
         Stop();
-    if (!browser.Active() && !placed) {
+    if (!browser.Active() && !placed && !caves) {
         Restore(renderer);
     }
     if (sceneCapture && !capture) {
@@ -223,7 +223,7 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                              const Rendering::Camera& camera,
                              std::shared_ptr<const Rendering::StaticDrawSnapshot> current) {
     ground.Import(std::move(current));
-    if (!browser.Active() && !ground.HasParts()) {
+    if (!browser.Active() && !ground.HasParts() && !caves) {
         Restore(renderer);
         return;
     }
@@ -242,6 +242,13 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
             combined->draws.insert(
                 combined->draws.end(), frame.draws->draws.begin(), frame.draws->draws.end());
             draws = std::move(combined);
+        }
+        if (caves && draws) {
+            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*draws);
+            combined->draws.insert(combined->draws.end(), caves->draws.begin(), caves->draws.end());
+            draws = std::move(combined);
+        } else if (caves) {
+            draws = caves;
         }
         if (draws->draws.size() > 65536)
             throw std::invalid_argument("Kit draws exceed the static draw budget.");
@@ -264,6 +271,7 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                            view);
     } catch (const std::exception& error) {
         Stop();
+        caves.reset();
         Restore(renderer);
         if (capture)
             throw;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/CaveDressing.h"
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
@@ -70,6 +71,7 @@ struct FrameAudioState {
     }
     PropAudio::Queue props;
     Rendering::LandmarkHum hum;
+    CavePresentation caves;
     float traversalCue = 0;
     std::vector<PendingThunder> pendingThunder;
     bool waterfallRoarOn = false;
@@ -123,6 +125,7 @@ struct FrameAudioState {
         if (audioManager) {
             UpdateBiomeBeds(*audioManager, {}, {});
             hum.update(*audioManager, {}, false);
+            caves.Silence(*audioManager);
             audioManager->ClearPropVoices();
             if (canopyHandle)
                 audioManager->StopEvent(canopyHandle);

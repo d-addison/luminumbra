@@ -1275,8 +1275,9 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     glClearBufferfv(GL_COLOR, 1, riser);
     glDisable(GL_SCISSOR_TEST);
     const std::vector<PointLight> lights{{{0, 2, -2.85f}, 6, {.7f, .9f, 1.f}, 5}};
-    context.point_lights = &lights;
+    const auto pendant = CaveGlow().admit();
     for (bool cave : {false, true}) {
+        context.point_lights = &lights;
         context.sky_ambient_color = glm::vec3(cave ? .01f : .12f);
         const auto route = [&](float reflectance) {
             const GLfloat stone[]{reflectance, reflectance, reflectance, .8f};
@@ -1293,6 +1294,23 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
         const auto pairs = route(.2f);
         EXPECT_TRUE(Readable(pairs))
             << cave << " " << int(pairs[0].step[0]) << " " << int(pairs[0].ground[0]);
+        // Replay the same marked patches with the admitted pendant selected
+        // from authored draws at each level. Preserve the independent lamp control.
+        for (std::size_t lod = 0; lod < pendant.levels.size(); ++lod) {
+            StaticDrawSnapshot draws;
+            auto& draw = draws.draws.emplace_back();
+            draw.key.instance_id = "cave_pendant";
+            draw.model[13] = 2;
+            draw.model[14] = -2.85;
+            draw.material = std::make_shared<StaticMaterial>(pendant.material(lod, 0));
+            std::vector<Landmark> sites;
+            OfferAuthoredLights(sites, draws, glm::vec3(0));
+            ASSERT_EQ(sites.size(), 1u);
+            const std::vector<PointLight> selected{sites.front().light};
+            context.point_lights = &selected;
+            EXPECT_TRUE(Readable(route(.2f))) << "cave " << cave << " LOD " << lod;
+            context.point_lights = &lights;
+        }
         auto clipped = pairs;
         for (std::size_t i = 0; i < 4; ++i)
             clipped[i].ground = {255, 255, 255, 255};

@@ -6000,6 +6000,11 @@ int main(int argc, char* argv[]) {
                                                             : gameStateManager.GetCurrentState();
 
         try {
+            if (currentState != GameState::IN_GAME && kitBrowser.HasCaveDraws()) {
+                g_app.audio.caves.Silence(*audioManager);
+                g_app.audio.hum.update(*audioManager, {}, false);
+                kitBrowser.SetCaveDraws({});
+            }
             kitBrowser.BeginFrame(
                 renderPipeline,
                 currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
@@ -7479,8 +7484,16 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
+                    const bool updateCaveAudio =
+                        g_app.audio.caves.fitted || kitBrowser.HasCaveDraws();
                     try {
                         // Simulation may settle or remove a member after BeginFrame.
+                        if (updateCaveAudio)
+                            kitBrowser.SetCaveDraws(
+                                g_app.audio.caves.Frame(gameSession->GetWorldSystem(),
+                                                        *audioManager,
+                                                        g_camera->Position,
+                                                        observedFrame));
                         kitBrowser.Submit(renderPipeline,
                                           *g_camera,
                                           kitGround.Snapshot(&gameSession->GetGroundObjects()));
@@ -7506,6 +7519,15 @@ int main(int argc, char* argv[]) {
                         sky_publication);
                     resource_scope.reset();
                     finish_budget_frame(scene_budget_begin);
+                    if (updateCaveAudio) {
+                        if (!kitBrowser.HasCaveDraws())
+                            g_app.audio.caves.Silence(*audioManager);
+                        // The ordinary listener update precedes simulation edits. Reconcile
+                        // the selected hum with the newly submitted sites before the next tick.
+                        g_app.audio.hum.update(*audioManager,
+                                               renderPipeline.prepared_landmarks(),
+                                               g_app.audio.traversalCue > 0);
+                    }
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;
                         // never scan the resident world store per temporal step.

@@ -110,6 +110,17 @@ TEST(BiomeEnvironment, ListenerCrossfadesWithoutRestartingOrStoppingGlobalBeds) 
     EXPECT_TRUE(frame.biomeBeds.empty());
 }
 
+TEST(FrameAudioState, CaveBedsAndHumStopOnceOnWorldReset) {
+    FrameAudioState frame;
+    RecordingAudio backend;
+    frame.caves.handles = {10, 11};
+    frame.hum.event = "quiet";
+    frame.Reset(&backend);
+    frame.Reset(&backend);
+    EXPECT_EQ(backend.retired, (std::vector<AudioEventHandle>{10, 11}));
+    EXPECT_EQ(backend.stopped, (std::vector<std::string>{"quiet"}));
+}
+
 TEST(FrameAudioState, PropRecordingChoicePreservesFallbackAndWorldLifetime) {
     using namespace Luminumbra::Client::PropAudio;
     FrameAudioState frame;

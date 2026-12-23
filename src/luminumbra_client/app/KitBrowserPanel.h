@@ -5,6 +5,8 @@
 #include "app/RegisterDeveloperWidgets.h"
 #include "rendering/ClusterLod.h"
 
+#include <utility>
+
 namespace Luminumbra::Rendering {
 class Camera;
 class RenderPipeline;
@@ -20,6 +22,13 @@ public:
                     bool visible,
                     bool sceneCapture,
                     const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
+    // Already fitted and swept. A ground proxy would lose the per-site emission binding.
+    void SetCaveDraws(std::shared_ptr<const Rendering::StaticDrawSnapshot> draws) {
+        caves = std::move(draws);
+    }
+    bool HasCaveDraws() const {
+        return caves != nullptr;
+    }
     void Submit(Rendering::RenderPipeline& renderer,
                 const Rendering::Camera& camera,
                 std::shared_ptr<const Rendering::StaticDrawSnapshot> current);
@@ -35,6 +44,7 @@ private:
     EcotopePreviewPanel region;
     bool worldPreview = false;
     Rendering::ClusterLod ground;
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> caves;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;
