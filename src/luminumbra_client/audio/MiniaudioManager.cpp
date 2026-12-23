@@ -3,6 +3,7 @@
 #include "AudioSpatialCluster.h"
 #include "app/WorldContentKit.h"
 #include "audio/DiffuseReverb.h"
+#include "audio/EnvironmentalAudioModel.h"
 #include "audio/PropAudio.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
