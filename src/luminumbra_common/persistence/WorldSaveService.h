@@ -1,5 +1,6 @@
 #pragma once
 #include "FarOverlaySave.h"
+#include "SaveFormatRegistry.h"
 #include "SaveWorkCounts.h"
 
 #include "SaveTransaction.h"
@@ -292,8 +293,7 @@ public:
                                           std::vector<std::string>* errors = nullptr,
                                           CreatedWorldArtifacts* artifacts = nullptr);
     static constexpr const char* kObsoleteWorldMessage =
-        "This world predates the v0.3.0 format and cannot be opened. Create a new world; migration "
-        "is not supported.";
+        FormatGate{}.stable() ? kPreStableSaveMessage : kLegacyObsoleteMessage;
 
     static constexpr const char* kObsoleteTerrainMessage =
         "This world predates the current terrain generation and cannot be opened. Create a new "

@@ -73,6 +73,44 @@ Pre-1.0 identity constants such as `kContainerVersion` (`2`),
 [engine-guide.md](engine-guide.md) and establish the baseline frozen or
 cleanly advanced at `v1.0.0`.
 
+### Frozen 1.0 headers
+
+The engine's numeric release version selects the policy. A 0.x build keeps
+the [existing codecs and refusal](engine-guide.md#world-format-compatibility).
+Starting with 1.0, a recognized legacy header or a zero format major produces
+this diagnostic verbatim.
+
+> This world predates the v1.0.0 format and cannot be opened. Create a new world; migration is not supported.
+
+The save version starts at major 1, minor 0. It advances independently of
+game releases, terrain revisions, authority rules and individual codec revisions.
+A reader refuses a future major or minor before publishing any state.
+
+| Artifact | Frozen representation |
+| --- | --- |
+| Region | `LMR1`, then the binary prefix fields below, then the existing little-endian `u16` record count, 18-byte directory entries and LZ4 blocks |
+| Far-LOD tile | `FSD2`, then the same prefix fields, then the existing tile body starting with the tier byte, including descriptor and brick checksums |
+| World manifest | Existing unindexed v1 or indexed v2 schema with integer `format_major`, `format_minor` and `format_crc32` |
+| World metadata | Both integer version fields on every present `world_info.json`, including metadata-only worlds |
+
+Immediately after the four magic bytes, each binary file stores the discriminator
+`0xffff` (u16), major (u16), minor (u16) and IEEE CRC-32 (u32), all little-endian.
+The checksum covers every byte after this 14-byte header. The discriminator
+occupies the old codec revision slot so legacy readers reject a stable save.
+
+The manifest is UTF-8 JSON with sorted keys, four-space indentation and one
+final LF. Its checksum is the unsigned IEEE CRC-32 of compact, sorted UTF-8
+JSON with `format_crc32` omitted and no trailing newline. The 2 MiB limit
+includes the checksum and final LF. Readers enforce the canonical bytes.
+
+For a later minor, register each consecutive step with
+`SaveFormatRegistry::RegisterMigration`. The registry checks the entire
+route, validates the input, runs each step on a private copy and validates
+the resulting version and payload before continuing. Only the final bytes
+are released to the caller. Publication remains the save transaction's job.
+The fixed 1.0 examples and corruption corpus are in
+[`save_format_v1_freeze_test.cpp`](../test/persistence/save_format_v1_freeze_test.cpp).
+
 ## Modding surfaces
 
 Starting at `v1.0.0`, the documented modding surfaces follow SemVer 2.0

@@ -3,6 +3,8 @@
 #include "HydraulicErosion.h"
 #include "MarchingCubes.h"
 #include "core/Crc32.h"
+#include "persistence/SaveFormatRegistry.h"
+#include "persistence/SavedInputLimits.h"
 #include "persistence/WorldSaveService.h"
 #include "systems/SHIELD_WorldSystem.h"
 
@@ -16,6 +18,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -48,7 +51,8 @@ void FnvMixValue(u64& hash, const T& value) {
 }
 
 void AppendBytes(std::string& buffer, const void* data, std::size_t size) {
-    buffer.append(static_cast<const char*>(data), size);
+    if (size != 0)
+        buffer.append(static_cast<const char*>(data), size);
 }
 
 template<typename T>
@@ -57,8 +61,8 @@ void AppendValue(std::string& buffer, const T& value) {
 }
 
 template<typename T>
-bool ReadValue(const std::string& buffer, std::size_t& offset, T& out) {
-    if (offset + sizeof(T) > buffer.size()) {
+bool ReadValue(std::string_view buffer, std::size_t& offset, T& out) {
+    if (offset > buffer.size() || sizeof(T) > buffer.size() - offset) {
         return false;
     }
     std::memcpy(&out, buffer.data() + offset, sizeof(T));
@@ -67,8 +71,8 @@ bool ReadValue(const std::string& buffer, std::size_t& offset, T& out) {
 }
 
 constexpr u8 kTileRecordFlagEdited = 0x01;
-constexpr char kFarLodPayloadMagic[] = {'F', 'S', 'D', '2'};
-constexpr u16 kFarLodPayloadVersion = 3;
+constexpr auto kFarLodPayloadMagic = Persistence::FormatGate::kFarMagic;
+constexpr u16 kFarLodPayloadVersion = Persistence::FormatGate::kFarRevision;
 constexpr u8 kFarLodMaterialAnalytic = 0xff;
 
 int FloorDiv(int value, int divisor) {
@@ -77,7 +81,7 @@ int FloorDiv(int value, int divisor) {
     return (remainder != 0 && ((remainder < 0) != (divisor < 0))) ? quotient - 1 : quotient;
 }
 
-bool ReadBytes(const std::string& buffer, std::size_t& offset, void* out, std::size_t size) {
+bool ReadBytes(std::string_view buffer, std::size_t& offset, void* out, std::size_t size) {
     if (offset > buffer.size() || size > buffer.size() - offset) {
         return false;
     }
@@ -339,7 +343,7 @@ u64 ComputeFarLodTileHash(const FarLodTile& tile) {
     }
 
     // v0.3.0 retires the zero-brick shortcut: FSD3 metadata always participates.
-    FnvMix(hash, kFarLodPayloadMagic, sizeof(kFarLodPayloadMagic));
+    FnvMix(hash, kFarLodPayloadMagic.data(), kFarLodPayloadMagic.size());
     FnvMixValue(hash, kFarLodPayloadVersion);
     FnvMixValue(hash, tile.params_hash);
     FnvMixValue(hash, static_cast<u8>(tile.edited));
@@ -568,15 +572,12 @@ u64 FarLodStore::tile_record_id(FarLodTier tier, i32 rx, i32 rz) {
     return Chunk::calculate_id(IVec3(rx, static_cast<int>(tier), rz));
 }
 
-bool FarLodStore::save_tile(const FarLodTile& tile,
-                            std::vector<std::string>* errors,
-                            const Systems::SHIELD_WorldSystem* authority,
-                            u64 authority_revision) const {
-    const Persistence::WorldSaveService::SaveOwnership ownership;
-    if (authority && authority->far_lod_authority_revision() != authority_revision)
-        return false;
-    if (!Persistence::WorldSaveService::validate_save(m_save_dir, errors))
-        return false;
+namespace {
+
+bool EncodeTile(const FarLodTile& tile,
+                Persistence::FormatGate gate,
+                std::string& bytes,
+                std::vector<std::string>* errors) {
     std::string validation_error;
     if (!ValidateTileStreams(tile, &validation_error)) {
         PushError(errors, validation_error);
@@ -584,11 +585,11 @@ bool FarLodStore::save_tile(const FarLodTile& tile,
     }
     const std::size_t count = tile.sample_count();
     const std::size_t samples_per_brick = FarLodSdfBrickSampleCount(tile.tier);
-    constexpr std::size_t kHeaderBytes = 72;
+    const std::size_t header_bytes = gate.prefix_size() + 66;
     // Match the LMR1 decoder's maximum uncompressed record size.
-    constexpr std::size_t kMaxPayloadBytes = std::size_t{64} * 1024 * 1024;
+    constexpr std::size_t kMaxPayloadBytes = Persistence::SavedInputLimits::kRegionRecordBytes;
     const std::size_t per_brick_bytes = 16 + samples_per_brick * 3;
-    const std::size_t base_bytes = kHeaderBytes + count * 4;
+    const std::size_t base_bytes = header_bytes + count * 4;
     if (tile.sdf_bricks.size() > std::numeric_limits<u32>::max() ||
         tile.sdf_density_q.size() > std::numeric_limits<u32>::max() / sizeof(i16) ||
         tile.sdf_material.size() > std::numeric_limits<u32>::max() ||
@@ -597,15 +598,9 @@ bool FarLodStore::save_tile(const FarLodTile& tile,
         return false;
     }
 
-    Persistence::WorldSaveService::ContainerRecord record;
-    record.id = tile_record_id(tile.tier, tile.rx, tile.rz);
-    record.lod_level = static_cast<u8>(tile.tier);
-    record.flags = tile.edited ? kTileRecordFlagEdited : 0u;
-
-    std::string& payload = record.payload;
+    std::string payload;
     payload.reserve(base_bytes + tile.sdf_bricks.size() * per_brick_bytes);
-    AppendBytes(payload, kFarLodPayloadMagic, sizeof(kFarLodPayloadMagic));
-    AppendValue(payload, kFarLodPayloadVersion);
+    payload.resize(gate.prefix_size());
     AppendValue(payload, static_cast<u8>(tile.tier));
     AppendValue(payload, tile.rx);
     AppendValue(payload, tile.rz);
@@ -638,46 +633,63 @@ bool FarLodStore::save_tile(const FarLodTile& tile,
     AppendValue(payload, static_cast<u32>(tile.sdf_material.size()));
     AppendBytes(payload, tile.sdf_material.data(), tile.sdf_material.size());
 
-    const std::filesystem::path region_file =
-        Persistence::WorldSaveService::region_file_path(m_save_dir, tile.rx, tile.rz);
-    return Persistence::WorldSaveService::upsert_container_records(
-        ownership, region_file, {record}, errors);
+    Core::Crc32Accumulator crc;
+    if (gate.stable())
+        crc.Update(payload.data() + gate.prefix_size(), payload.size() - gate.prefix_size());
+    payload.replace(
+        0, gate.prefix_size(), gate.Prefix(Persistence::SaveArtifact::FarOverlay, crc.Value()));
+    bytes = std::move(payload);
+    return true;
 }
 
-bool FarLodStore::decode_payload(const std::string& payload,
-                                 FarLodTier tier,
-                                 i32 rx,
-                                 i32 rz,
-                                 u8 record_flags,
-                                 FarLodTile& out_tile,
-                                 std::vector<std::string>* errors) {
-    out_tile = {};
+struct FarTileLocation {
+    FarLodTier tier;
+    i32 rx;
+    i32 rz;
+    u8 flags;
+};
+
+bool DecodeTile(std::string_view payload,
+                Persistence::FormatGate gate,
+                const FarTileLocation* expected,
+                FarLodTile& out_tile,
+                std::vector<std::string>* errors) {
     FarLodTile tile;
-    std::size_t offset = 4;
-    u16 version = 0;
+    std::size_t offset = gate.prefix_size();
     u8 tier_byte = 0, edited_byte = 0;
-    if (payload.size() < 4 || std::memcmp(payload.data(), kFarLodPayloadMagic, 4) != 0) {
-        // Recognize the retired unversioned payload by its tier and exact size only;
-        // no height-only decoding or migration remains.
-        const auto count =
-            static_cast<std::size_t>(FarLodSamplesPerSide(tier)) * FarLodSamplesPerSide(tier);
-        if (payload.size() == 22u + count * 4u &&
-            static_cast<u8>(payload[0]) == static_cast<u8>(tier))
-            PushError(errors, Persistence::WorldSaveService::kObsoleteWorldMessage);
-        else
-            PushError(errors, "corrupt or unknown far-LOD payload magic");
+    if (!payload.starts_with(kFarLodPayloadMagic)) {
+        // The retired unversioned heightfield has a unique tier and exact size.
+        for (const auto tier : {FarLodTier::F1, FarLodTier::F2}) {
+            const auto count =
+                static_cast<std::size_t>(FarLodSamplesPerSide(tier)) * FarLodSamplesPerSide(tier);
+            if ((!expected || expected->tier == tier) && payload.size() == 22u + count * 4u &&
+                static_cast<u8>(payload.front()) == static_cast<u8>(tier)) {
+                PushError(errors,
+                          gate.stable() ? Persistence::kPreStableSaveMessage
+                                        : Persistence::WorldSaveService::kObsoleteWorldMessage);
+                return false;
+            }
+        }
+        PushError(errors, "corrupt or unknown far-LOD payload magic");
         return false;
     }
-    if (!ReadValue(payload, offset, version)) {
-        PushError(errors, "corrupt far-LOD payload: truncated version");
+    std::uint32_t checksum = 0;
+    const auto error = gate.ReadPrefix(Persistence::SaveArtifact::FarOverlay, payload, checksum);
+    if (!error.empty()) {
+        PushError(errors, error);
         return false;
     }
-    if (version != kFarLodPayloadVersion) {
-        PushError(errors,
-                  version < kFarLodPayloadVersion
-                      ? Persistence::WorldSaveService::kObsoleteWorldMessage
-                      : "unsupported future far-LOD payload version " + std::to_string(version));
-        return false;
+    if (gate.stable()) {
+        if (payload.size() > Persistence::SavedInputLimits::kRegionRecordBytes) {
+            PushError(errors, "far-LOD payload exceeds compatibility limit");
+            return false;
+        }
+        Core::Crc32Accumulator crc;
+        crc.Update(payload.data() + offset, payload.size() - offset);
+        if (crc.Value() != checksum) {
+            PushError(errors, "FSD2 payload CRC mismatch");
+            return false;
+        }
     }
     u32 height_count = 0, height_bytes = 0;
     u32 material_count = 0, material_bytes = 0;
@@ -696,9 +708,12 @@ bool FarLodStore::decode_payload(const std::string& payload,
     }
     tile.tier = static_cast<FarLodTier>(tier_byte);
     tile.edited = edited_byte != 0;
-    if (tile.tier != tier || tile.rx != rx || tile.rz != rz ||
-        tile.samples_per_side != FarLodSamplesPerSide(tier) || (edited_byte > 1u) ||
-        tile.edited != ((record_flags & kTileRecordFlagEdited) != 0u)) {
+    const auto tier = tile.tier;
+    if (!IsValidFarLodTier(tier) || tile.samples_per_side != FarLodSamplesPerSide(tier) ||
+        (edited_byte > 1u) ||
+        (expected &&
+         (tier != expected->tier || tile.rx != expected->rx || tile.rz != expected->rz ||
+          tile.edited != ((expected->flags & kTileRecordFlagEdited) != 0u)))) {
         return fail_v2("far-LOD FSD2 payload header mismatch");
     }
     const std::size_t count = tile.sample_count();
@@ -726,7 +741,7 @@ bool FarLodStore::decode_payload(const std::string& payload,
     }
     const std::size_t samples_per_brick = FarLodSdfBrickSampleCount(tier);
     if (brick_count > std::numeric_limits<std::size_t>::max() / samples_per_brick ||
-        brick_count > (payload.size() - offset) / 16u) {
+        brick_count > (payload.size() - offset) / (16u + samples_per_brick * 3u)) {
         return fail_v2("far-LOD FSD2 brick count overflows payload");
     }
     tile.sdf_bricks.resize(brick_count);
@@ -774,13 +789,52 @@ bool FarLodStore::decode_payload(const std::string& payload,
     return true;
 }
 
+} // namespace
+
+bool FarLodStore::save_tile(const FarLodTile& tile,
+                            std::vector<std::string>* errors,
+                            const Systems::SHIELD_WorldSystem* authority,
+                            u64 authority_revision) const {
+    const Persistence::WorldSaveService::SaveOwnership ownership;
+    if (authority && authority->far_lod_authority_revision() != authority_revision)
+        return false;
+    if (!Persistence::WorldSaveService::validate_save(m_save_dir, errors))
+        return false;
+    Persistence::WorldSaveService::ContainerRecord record;
+    record.id = tile_record_id(tile.tier, tile.rx, tile.rz);
+    record.lod_level = static_cast<u8>(tile.tier);
+    record.flags = tile.edited ? kTileRecordFlagEdited : 0u;
+
+    if (!EncodeTile(tile, Persistence::FormatGate{}, record.payload, errors))
+        return false;
+
+    const std::filesystem::path region_file =
+        Persistence::WorldSaveService::region_file_path(m_save_dir, tile.rx, tile.rz);
+    return Persistence::WorldSaveService::upsert_container_records(
+        ownership, region_file, {record}, errors);
+}
+
+bool FarLodStore::decode_payload(const std::string& payload,
+                                 FarLodTier tier,
+                                 i32 rx,
+                                 i32 rz,
+                                 u8 record_flags,
+                                 FarLodTile& out_tile,
+                                 std::vector<std::string>* errors) {
+    if constexpr (!Persistence::FormatGate{}.stable())
+        out_tile = {};
+    const FarTileLocation expected{tier, rx, rz, record_flags};
+    return DecodeTile(payload, Persistence::FormatGate{}, &expected, out_tile, errors);
+}
+
 bool FarLodStore::load_tile(FarLodTier tier,
                             i32 rx,
                             i32 rz,
                             u64 expected_params_hash,
                             FarLodTile& out_tile,
                             std::vector<std::string>* errors) const {
-    out_tile = {};
+    if constexpr (!Persistence::FormatGate{}.stable())
+        out_tile = {};
     if (!IsValidFarLodTier(tier)) {
         PushError(errors, "far-LOD load requested an invalid tier");
         return false;
@@ -901,3 +955,23 @@ void AsyncFarLodStore::run() {
 }
 
 } // namespace Luminumbra::World
+
+namespace Luminumbra::Persistence {
+
+std::string SaveFormatRegistry::EncodeFar(const World::FarLodTile& tile, std::string& bytes) const {
+    if (auto error = gate_.CheckVersion(gate_.version); !error.empty())
+        return error;
+    std::vector<std::string> errors;
+    if (!World::EncodeTile(tile, gate_, bytes, &errors))
+        return errors.front();
+    return {};
+}
+
+std::string SaveFormatRegistry::DecodeFar(std::string_view bytes, World::FarLodTile& tile) const {
+    std::vector<std::string> errors;
+    if (!World::DecodeTile(bytes, gate_, nullptr, tile, &errors))
+        return errors.front();
+    return {};
+}
+
+} // namespace Luminumbra::Persistence

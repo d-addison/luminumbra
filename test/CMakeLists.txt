@@ -2864,6 +2864,10 @@ target_link_libraries(frontier_gates_test PRIVATE
     luminumbra_common
 )
 
+add_executable(save_format_v1_freeze_test persistence/save_format_v1_freeze_test.cpp)
+target_link_libraries(save_format_v1_freeze_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(save_format_v1_freeze_test)
+
 # Exercise the shipping server runner and the client's GameSession open paths.
 add_executable(world_open_refusal_test
     ${_authority_profile_test_seam}
@@ -3981,6 +3985,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     replication_delta_allocation_test
     shader_uniform_lookup_test
     native_file_ownership_test
+    save_format_v1_freeze_test
     world_open_refusal_test
     runtime_surface_options_test
     jolt_tunneling_test
