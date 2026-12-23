@@ -12,6 +12,12 @@ class PreviewImage;
 namespace ImGuiBackend {
 inline constexpr HistoryClass history_class = HistoryClass::Other;
 
+// Separate ownership for attempts which may fail between the two backends.
+bool initialize_platform(GLFWwindow* window);
+bool initialize_renderer();
+void shutdown_renderer();
+void shutdown_platform();
+
 // A null window selects renderer-only setup for an existing platform host.
 bool initialize(GLFWwindow* window = nullptr);
 void new_frame();

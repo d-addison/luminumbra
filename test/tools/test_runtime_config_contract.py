@@ -298,6 +298,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
     def setUpClass(cls):
         cls.client = compact_cpp((ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8"))
         backend = ROOT / "src/luminumbra_client/rendering/rhi/gl"
+        cls.startup = compact_cpp((backend.parent / "Startup.cpp").read_text(encoding="utf-8"))
         cls.host = compact_cpp((backend / "WindowHost.cpp").read_text(encoding="utf-8"))
         cls.imgui = compact_cpp((backend / "ImGuiBackend.cpp").read_text(encoding="utf-8"))
         cls.runner = compact_cpp((ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8"))
@@ -636,22 +637,41 @@ class RuntimeConfigSourceContract(unittest.TestCase):
     def test_pipeline_failure_destroys_ui_and_pass_owners_before_context(self):
         failure = cpp_block(self.client, "if(!graphics_ready||!renderPipeline.startup(")
         self.assertIn('runtime_state_recorder.capture("render_pipeline_startup_failed",', failure)
-        self.assertIn("teardown_client(ignore_shutdown,[&]{gameSession.reset();"
-                      "jobSystem.shutdown();});return", failure)
-        teardown = cpp_block(self.client, "constautoteardown_client=")
-        stages = ("window_host.make_current();", "g_uiManager->Shutdown();",
-                  "g_uiManager.reset();", "g_loading_visualizer->Shutdown();",
-                  "g_loading_visualizer.reset();", "audioManager->Shutdown();",
-                  "menuPreviewState.scene_image.release_scene_image();",
-                  "worldgenPreview.reset();", "render_pipeline_owner->shutdown();",
-                  "render_pipeline_owner.reset();", "developerConsole.Shutdown();",
-                  "worldGenViewer.reset();", "ImGuiBackend::shutdown(window);",
-                  "ImGui::DestroyContext();", "finish_shutdown();", "window_host.shutdown();")
-        shutdown = cpp_block(self.imgui, "voidshutdown(GLFWwindow*window)")
-        self.assertLess(shutdown.index("ImGui_ImplOpenGL3_Shutdown();"),
-                        shutdown.index("ImGui_ImplGlfw_Shutdown();"))
+        self.assertIn("return!temporal_weather_ready||", failure)
+        teardown = cpp_block(self.startup, "voidStartup::teardown_client(")
+        # Check the actual dispatch order, independently of factory declaration order.
+        stages = ("stop_submissions();", "m_factory.make_current();", "m_factory.release_ui();",
+                  "m_factory.release_loading();", "m_factory.release_audio();",
+                  "m_factory.retire_views();", "m_factory.release_menu();",
+                  "m_factory.release_preview();", "m_factory.discard_samples();",
+                  "m_factory.shutdown_renderer();", "m_factory.release_tools();",
+                  "m_factory.detach_callbacks();", "m_factory.stop_imgui_renderer();",
+                  "m_factory.stop_platform();", "m_factory.destroy_imgui();",
+                  "finish_shutdown();", "m_factory.destroy_window();", "m_factory.terminate();")
         positions = [teardown.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(positions))
+        for hook, operation in (
+                ("make_current", "window_host.make_current();"),
+                ("release_ui", "g_uiManager->Shutdown();g_uiManager.reset();"),
+                ("release_loading", "g_loading_visualizer->Shutdown();g_loading_visualizer.reset();"),
+                ("release_audio", "audioManager->Shutdown();"),
+                ("retire_views", "render_pipeline_owner->clear_offscreen_target();"),
+                ("release_menu", "menuPreviewState.scene_image.release_scene_image();"),
+                ("release_preview", "worldgenPreview.reset();"),
+                ("discard_samples", "render_pipeline_owner->discard_gpu_pass_timing_presentation();"),
+                ("shutdown_renderer", "render_pipeline_owner->shutdown();render_pipeline_owner.reset();"),
+                ("release_tools", "developerConsole.Shutdown();worldGenViewer.reset();"),
+                ("destroy_imgui", "ImGui::DestroyContext();"),
+                ("release_session", "gameSession.reset();jobSystem.shutdown();"),
+                ("destroy_window", "window_host.destroy_window();window=nullptr;"),
+                ("terminate", "window_host.shutdown();")):
+            self.assertIn(operation, cpp_block(self.client, "factory." + hook + "="))
+        self.assertIn("factory.stop_imgui_renderer=Rhi::ImGuiBackend::shutdown_renderer;", self.client)
+        self.assertIn("factory.stop_platform=Rhi::ImGuiBackend::shutdown_platform;", self.client)
+        self.assertIn("ImGui_ImplOpenGL3_Shutdown();", cpp_block(self.imgui, "voidshutdown_renderer()"))
+        self.assertIn("ImGui_ImplGlfw_Shutdown();", cpp_block(self.imgui, "voidshutdown_platform()"))
+        shutdown = cpp_block(self.imgui, "voidshutdown(GLFWwindow*window)")
+        self.assertLess(shutdown.index("shutdown_renderer();"), shutdown.index("shutdown_platform();"))
         self.assertIn("render_pipeline_owner=std::make_unique<"
                       "Luminumbra::Rendering::RenderPipeline>();"
                       "auto&renderPipeline=*render_pipeline_owner;", self.client)
@@ -677,36 +697,47 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("DestroyFramebuffers();", layer_destructor)
 
     def test_partial_startup_and_repeated_cleanup_are_guarded(self):
-        teardown = cpp_block(self.client, "constautoteardown_client=")
-        self.assertTrue(teardown.startswith("{if(!window_host.initialized()){return;}"))
-        for guard, release in (("if(g_uiManager)", "g_uiManager.reset();"),
-                               ("if(g_loading_visualizer)", "g_loading_visualizer.reset();"),
-                               ("if(audioManager)", "audioManager->Shutdown();"),
-                               ("if(render_pipeline_owner)", "render_pipeline_owner.reset();"),
-                               ("if(imgui_started)", "imgui_started=false;")):
-            self.assertIn(release, cpp_block(teardown, guard))
-        self.assertIn("window_host.shutdown();window=nullptr;", teardown)
+        teardown = cpp_block(self.startup, "voidStartup::teardown_client(")
+        self.assertTrue(teardown.startswith("{if(!m_owners.initialized)return;"))
+        self.assertLess(teardown.index("std::exchange(m_owners,Owners{})"),
+                        teardown.index("m_factory.make_current();"))
+        for owner, release in (("ui", "release_ui"), ("loading", "release_loading"),
+                               ("session", "release_audio"), ("renderer", "shutdown_renderer"),
+                               ("window", "detach_callbacks"), ("imgui_renderer", "stop_imgui_renderer"),
+                               ("platform", "stop_platform"), ("imgui", "destroy_imgui")):
+            guard = "if(owners." + owner + ")"
+            call = "m_factory." + release + "();"
+            self.assertIn(guard, teardown)
+            if guard + "{" in teardown:
+                self.assertIn(call, cpp_block(teardown, guard))
+            else:
+                self.assertIn(guard + call, teardown)
+        destroy = cpp_block(self.host, "WindowHost::destroy_window()")
+        self.assertIn("if(m_window){glfwDestroyWindow(m_window);m_window=nullptr;}", destroy)
         shutdown = cpp_block(self.host, "WindowHost::shutdown()")
-        self.assertIn("if(m_window){glfwDestroyWindow(m_window);m_window=nullptr;}"
-                      "if(m_initialized)glfwTerminate();m_initialized=false;", shutdown)
-        self.assertIn("GLFWwindow*window=nullptr;boolimgui_started=false;", self.client)
-        failure = cpp_block(self.client, "if(!Rhi::ImGuiBackend::initialize(window))")
-        self.assertIn("ImGui::DestroyContext();teardown_client(ignore_shutdown,[]{});", failure)
-        self.assertIn(failure + "imgui_started=true;", self.client)
-        self.assertIn("window_host.make_current();", teardown)
+        self.assertIn("destroy_window();if(m_initialized)glfwTerminate();m_initialized=false;", shutdown)
         self.assertIn("if(m_window)glfwMakeContextCurrent(m_window);",
                       cpp_block(self.host, "WindowHost::make_current()"))
         self.assertIn("gladLoadGLLoader(", cpp_block(self.host, "WindowHost::load_graphics()"))
-        self.assertIn("if(window){glfwSetWindowCloseCallback(window,nullptr);", teardown)
-        for creation in ("g_uiManager=std::make_unique<", "render_pipeline_owner=std::make_unique<"):
-            self.assertGreater(self.client.index(creation),
-                               self.client.index("if(!window_host.load_graphics())"))
-        mismatch = cpp_block(self.client, "if(!capture_size.empty()&&")
-        self.assertIn("teardown_client(ignore_shutdown,[]{});return2;", mismatch)
-        self.assertLess(self.client.index('ImGuiBackend::initialize(window)'),
-                        self.client.index("if(!capture_size.empty()&&"))
-        self.assertLess(self.client.index("if(!capture_size.empty()&&"),
-                        self.client.index("g_uiManager=std::make_unique<"))
+        detach = cpp_block(self.client, "factory.detach_callbacks=")
+        for name in ("WindowClose", "Key", "Char", "MouseButton", "CursorPos", "Scroll",
+                     "WindowFocus", "FramebufferSize", "WindowContentScale", "CursorEnter"):
+            self.assertIn("glfwSet" + name + "Callback(window,nullptr);", detach)
+        self.assertIn("glfwSetWindowUserPointer(window,nullptr);", detach)
+        attempt = cpp_block(self.startup, "voidStartup::attempt(")
+        stages = ("m_factory.load_graphics()", "m_factory.create_imgui()", "m_factory.start_platform()",
+                  "m_owners.platform=true;", "m_factory.start_imgui_renderer()",
+                  "m_owners.imgui_renderer=true;", "m_factory.prepare_session()",
+                  "m_factory.start_ui()", "m_factory.start_renderer()", "m_factory.restore_input()")
+        positions = [attempt.index(stage) for stage in stages]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("if(!g_uiManager->GetContext())returnfalse;",
+                      cpp_block(self.client, "factory.start_ui="))
+        self.assertIn("if(g_uiManager&&g_uiManager->GetContext())g_uiManager->Shutdown();",
+                      cpp_block(self.client, "factory.release_ui="))
+        prepare = cpp_block(self.client, "factory.prepare_session=")
+        self.assertIn("return2;", cpp_block(prepare, "if(!capture_size.empty()&&"))
+        self.assertLess(prepare.index("if(!capture_size.empty()&&"), prepare.index("jobSystem.startup();"))
 
     def test_failed_shutdown_records_fail_the_exit_only_in_evidence_mode(self):
         progress = cpp_block(self.client, "if(incremental_shutdown_record&&"
@@ -724,19 +755,23 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("if(exit_code==0)exit_code=1;", final)
 
     def test_all_initialization_refusals_share_normal_teardown(self):
-        for anchor, code in (("if(!window)", "-1"),
-                             ("if(!window_host.load_graphics())", "-1"),
-                             ("if(!Rhi::ImGuiBackend::initialize(window))", "-1"),
-                             ('LUMINUMBRA_CORE_ERROR("--capture-size', "2")):
-            self.assertIn(anchor, self.client)
-            start = self.client.index(anchor)
-            refusal = self.client[start:self.client.index("return" + code + ";", start)]
-            self.assertIn("teardown_client(ignore_shutdown,[]{});", refusal)
+        self.assertIn("startup.start(Rhi::Backend::Gl);", self.client)
+        self.assertNotIn("SelectedBackendFromEnv(", self.client)
+        self.assertIn("returnfailure.exit_code;", cpp_block(self.client, "if(!boot.effective)"))
+        attempt = cpp_block(self.startup, "voidStartup::attempt(")
+        for hook in ("select(adapter)", "initialize()", "create_window()", "load_graphics()",
+                     "create_imgui()", "start_platform()", "start_imgui_renderer()", "start_ui()"):
+            self.assertIn("if(!m_factory." + hook + ")returnfail(adapter,", attempt)
+        for hook in ("inspect_adapter", "prepare_session", "start_renderer"):
+            self.assertIn("if(constintcode=m_factory." + hook + "())returnfail(adapter,", attempt)
+        self.assertIn("teardown_client();", cpp_block(self.startup, "voidStartup::fail("))
+        # A contradictory capture size is refused before the factory acquires anything.
+        capture = cpp_block(self.client, "if(scenario_config.active()||capture_verdict){")
+        self.assertIn("--capture-size", capture)
+        self.assertIn("returncode;", capture)
+        self.assertLess(self.client.index(capture), self.client.index("startup.start("))
         surface = cpp_block(self.client, "if(!gameSession->GetWorldSystem()->EnsureSurfaceReadyNear(")
-        self.assertIn("prepare_world_entry();teardown_client(ignore_shutdown,"
-                      "release_capture_session);return2;", surface)
-        self.assertIn("constautorelease_capture_session=[&]{gameSession.reset();"
-                      "jobSystem.shutdown();};", self.client)
+        self.assertIn("prepare_world_entry();startup.teardown_client();return2;", surface)
         normal = cpp_block(self.client, "teardown_client(mark_shutdown,")
         self.assertLess(normal.index("DrainWorldDressing("), normal.index("gameSession.reset();"))
         self.assertLess(normal.index("gameSession.reset();"), normal.index("jobSystem.shutdown();"))
@@ -745,7 +780,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertEqual(self.client.count("window_host.shutdown();"), 1)
         self.assertEqual(self.host.count("glfwDestroyWindow(m_window);"), 1)
         self.assertEqual(self.host.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("teardown_client("), 10)
+        self.assertEqual(self.client.count("startup.teardown_client("), 2)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("

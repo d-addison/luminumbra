@@ -10,6 +10,9 @@ add_subdirectory(luminumbra_common)
 # client build configuration, including Release and the QA client.
 include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_client/sources.cmake")
 
+add_library(luminumbra_rhi_startup STATIC ${CLIENT_RHI_STARTUP_SOURCES})
+luminumbra_configure_first_party_target(luminumbra_rhi_startup)
+
 # Create the library from the first-party client source manifest.
 add_library(luminumbra_client STATIC
     ${CLIENT_INTERNAL_SOURCES}
@@ -59,6 +62,7 @@ target_link_libraries(luminumbra_client PUBLIC
     imgui
     stb_headers
     PRIVATE
+    luminumbra_rhi_startup
     kit_texture
     lod_deviation
 )

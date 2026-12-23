@@ -65,8 +65,9 @@ class FrameAudioOwnershipContract(unittest.TestCase):
 
     def test_world_lifecycle_and_sole_frame_caller_share_owner(self):
         source = read(ROOT / "src/luminumbra_client/main_client.cpp")
-        self.assertRegex(source, r"auto gameSession = std::make_unique<Luminumbra::world::GameSession>\(\);"
-                                r"\s*g_app.audio.Reset\(\);")
+        self.assertRegex(body(source, "factory.prepare_session ="),
+                         r"gameSession = std::make_unique<Luminumbra::world::GameSession>\(\);"
+                         r"\s*g_app.audio.Reset\(\);")
         self.assertRegex(source, r"UpdateFrameAudio\(g_app,\s*g_app.audio,")
         release = body(source, "auto release_player_controller =")
         self.assertLess(release.index("g_app.audio.Reset(audioManager.get());"),

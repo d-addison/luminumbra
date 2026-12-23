@@ -49,6 +49,8 @@ GLFWwindow* WindowHost::create(Options options) {
     const char* title = m_preview ? "Luminumbra static inspection" : "Luminumbra";
     m_window = glfwCreateWindow(options.width, options.height, title, nullptr, nullptr);
     make_current();
+    if (m_window && glfwGetCurrentContext() != m_window)
+        destroy_window();
     return m_window;
 }
 
@@ -63,17 +65,25 @@ bool WindowHost::load_graphics() {
     return m_loaded;
 }
 
-void WindowHost::shutdown() noexcept {
+void WindowHost::stop_submissions() noexcept {
+    m_loaded = false;
+    m_frame = {};
+}
+
+void WindowHost::destroy_window() noexcept {
+    stop_submissions();
     if (m_window) {
         glfwDestroyWindow(m_window);
         m_window = nullptr;
     }
+    m_interval = -1;
+}
+
+void WindowHost::shutdown() noexcept {
+    destroy_window();
     if (m_initialized)
         glfwTerminate();
     m_initialized = false;
-    m_loaded = false;
-    m_frame = {};
-    m_interval = -1;
 }
 
 void WindowHost::apply_swap_interval(int interval) {
@@ -88,10 +98,14 @@ void WindowHost::set_swap_interval(int interval) {
 }
 
 void WindowHost::clear() const {
+    if (!m_loaded || glfwGetCurrentContext() != m_window)
+        return;
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
 void WindowHost::clear(std::array<float, 4> color) const {
+    if (!m_loaded || glfwGetCurrentContext() != m_window)
+        return;
     glClearColor(color[0], color[1], color[2], color[3]);
     clear();
 }
