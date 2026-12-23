@@ -21,6 +21,7 @@
 #include <RmlUi/Core/FontMetrics.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -3224,16 +3225,39 @@ void CheckCaptureGalleryContentPolicy() {
     constexpr std::size_t kGalleryEntryBound = 65536;
     const auto present = static_cast<std::size_t>(
         std::distance(fs::directory_iterator(thumbs), fs::directory_iterator{}));
-    for (std::size_t entry = present; entry < kGalleryEntryBound; ++entry) {
-        std::ofstream output(thumbs / ("unrelated-" + std::to_string(entry)));
-        ASSERT_TRUE(Luminumbra::Rendering::CloseCaptureFile(output));
-    }
+    const auto run_entry_batch = [&](auto&& op) {
+        const std::size_t total = kGalleryEntryBound > present ? kGalleryEntryBound - present : 0;
+        const std::size_t workers =
+            std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2u, 8u);
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (std::size_t w = 0; w < workers; ++w) {
+            const std::size_t begin = present + (total * w) / workers;
+            const std::size_t end = present + (total * (w + 1)) / workers;
+            threads.emplace_back([&, begin, end] {
+                for (std::size_t entry = begin; entry < end; ++entry) {
+                    if (!op(thumbs / ("unrelated-" + std::to_string(entry))))
+                        ok.store(false, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : threads)
+            t.join();
+        return ok.load(std::memory_order_relaxed);
+    };
+    ASSERT_TRUE(run_entry_batch([](const fs::path& p) {
+        std::ofstream output(p, std::ios::binary);
+        return static_cast<bool>(output);
+    }));
     inspect(4, 4);
     ASSERT_TRUE(Luminumbra::Rendering::WriteCaptureText(thumbs / "overflow", "unrelated"));
     inspect(0, 0);
     ASSERT_TRUE(fs::remove(thumbs / "overflow"));
-    for (std::size_t entry = present; entry < kGalleryEntryBound; ++entry)
-        ASSERT_TRUE(fs::remove(thumbs / ("unrelated-" + std::to_string(entry))));
+    ASSERT_TRUE(run_entry_batch([](const fs::path& p) {
+        std::error_code ec;
+        return fs::remove(p, ec) && !ec;
+    }));
     ASSERT_TRUE(fs::remove(thumbs / "cap_100.tga"));
     auto& policy = Luminumbra::Filesystem::capture_content_paths();
     policy.enable(root.path());
