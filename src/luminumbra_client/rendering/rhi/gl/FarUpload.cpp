@@ -99,9 +99,11 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
     glVertexArrayVertexBuffer(
         created->vao, 0, created->vertex_buffer, 0, static_cast<GLsizei>(sizeof(FarTileVertex)));
     glVertexArrayElementBuffer(created->vao, created->index_buffer);
+    // D3D12 has no three-component 16-bit format, so layered drivers would convert the
+    // whole pool for each draw. The shader ignores w, which overlaps the normal.
     glVertexArrayAttribFormat(created->vao,
                               0,
-                              3,
+                              4,
                               GL_UNSIGNED_SHORT,
                               GL_FALSE,
                               static_cast<GLuint>(offsetof(FarTileVertex, position)));
@@ -227,7 +229,7 @@ void FarVolumeGlDriver::SetAttribute(FarVolumeVertexAttribute attribute,
         glVertexAttribIPointer(location, 1, GL_UNSIGNED_INT, static_cast<GLsizei>(stride), pointer);
     else if (attribute == FarVolumeVertexAttribute::Position)
         glVertexAttribPointer(
-            location, 3, GL_UNSIGNED_SHORT, GL_FALSE, static_cast<GLsizei>(stride), pointer);
+            location, 4, GL_UNSIGNED_SHORT, GL_FALSE, static_cast<GLsizei>(stride), pointer);
     else
         glVertexAttribPointer(location, 2, GL_BYTE, GL_TRUE, static_cast<GLsizei>(stride), pointer);
 }
