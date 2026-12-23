@@ -261,14 +261,19 @@ void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandl
 
 } // namespace
 
-GlassInputs glass_inputs(const RenderContext& ctx, RenderResourceRegistry& registry, u32 pane) {
+GlassInputs glass_inputs(const RenderContext& ctx,
+                         RenderResourceRegistry& registry,
+                         u32 legacy_pane,
+                         GeometryHandle pane) {
     auto inputs = draw_inputs(ctx, registry);
     auto& shared = inputs.shared;
     if (!ctx.fullscreen.quad && !ctx.fullscreen.scene.target && ctx.lit_scene_depth &&
         Resources::name(registry, shared.scene.depth) != ctx.lit_scene_depth.id)
         shared.scene.depth =
             Resources::import_depth(registry, "glass.depth", ctx.lit_scene_depth.id);
-    return {shared, Resources::import_geometry(registry, "glass.pane", pane), inputs.motion};
+    if (!pane)
+        pane = Resources::import_geometry(registry, "glass.pane", legacy_pane);
+    return {shared, pane, inputs.motion};
 }
 
 bool GlassStorage::create_targets(GLuint shared_depth, GLuint offered) {

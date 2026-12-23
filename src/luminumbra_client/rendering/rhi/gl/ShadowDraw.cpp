@@ -302,6 +302,8 @@ void destroy_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
 }
 
 GeometryHandle shadow_quad(RenderResourceRegistry& registry, const ShadowPassInput& input) {
+    if (input.pane)
+        return input.pane;
     const auto current = Resources::imported_geometry(registry, quad_key);
     if (current && Resources::name(registry, current) == input.glass_vao)
         return current;
@@ -339,7 +341,8 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
     const auto quad = Resources::name(draw.resources, draw.quad);
     if ((any_caster && !caster_program) ||
         (panes && (!tint_program || !quad ||
-                   draw.quad != Resources::imported_geometry(draw.resources, quad_key))) ||
+                   (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
+                    draw.quad != Resources::imported_geometry(draw.resources, quad_key)))) ||
         (!panes && (draw.quad || draw.tint)))
         return false;
 

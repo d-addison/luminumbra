@@ -119,6 +119,12 @@ void destroy_dome(RenderResourceRegistry& registry, PositionMesh& mesh) {
     mesh = {};
 }
 
+TargetHandle presentation_target(RenderResourceRegistry& registry, u32 framebuffer) {
+    // Retire the last import even if the new offscreen request is invalid.
+    const auto live = framebuffer && glIsFramebuffer(framebuffer) ? framebuffer : 0u;
+    return Gl::Resources::import_target(registry, "presentation", live);
+}
+
 TargetHandle create_dynamic_target(RenderResourceRegistry& registry, const char* label) {
     GLuint target = 0;
     glCreateFramebuffers(1, &target);

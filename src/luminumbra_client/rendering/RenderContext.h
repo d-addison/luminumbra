@@ -98,6 +98,8 @@ struct RenderContext {
     // Offscreen-target state (  preview path). When active the
     // final image is written to offscreen_fbo at offscreen_w/h instead of the
     // default framebuffer.
+    // An empty presentation handle is a window only when offscreen_active is false.
+    Rhi::TargetHandle presentation{};
     bool offscreen_active = false;
     u32 offscreen_fbo = 0;
     u32 offscreen_w = 0;

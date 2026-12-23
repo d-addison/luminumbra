@@ -763,9 +763,9 @@ TEST(DiagnosticAttribution, TerrainCaptureStagesOnlyAttachedDeferredDrawsAndBoun
 }
 
 TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommitsAfterUpload) {
-    const auto header = Read("src/luminumbra_client/rendering/RenderPipeline.h");
-    Contains(Body(header, "struct ChunkRenderData"), "int diagnostic_lod = -1;");
-    Contains(Body(header, "struct ChunkMeshPayload"), "int diagnostic_lod = -1;");
+    const auto storage_header = Read("src/luminumbra_client/rendering/rhi/SceneStorage.h");
+    Contains(Body(storage_header, "struct ChunkRenderData"), "int diagnostic_lod = -1;");
+    Contains(Body(storage_header, "struct ChunkMeshPayload"), "int diagnostic_lod = -1;");
     const auto pipeline = Read("src/luminumbra_client/rendering/RenderPipeline.cpp");
     const auto copy = Body(pipeline, "bool RenderPipeline::copy_terrain_mesh_payload(");
     Before(copy, "if (version_before != chunk.mesh_version)", "payload.diagnostic_lod =");
@@ -776,9 +776,10 @@ TEST(DiagnosticAttribution, TerrainSnapshotsLodInsideVersionValidationAndCommits
     Contains(invalid, "payload.vertices.clear()");
     Contains(invalid, "payload.indices.clear()");
     Contains(invalid, "return false;");
-    const auto upload = Body(pipeline, "void RenderPipeline::upload_chunk_mesh(");
+    const auto upload = Body(Read("src/luminumbra_client/rendering/rhi/gl/SceneStorage.cpp"),
+                             "bool SceneStorage::upload_chunk_mesh(");
     const auto failed = Body(upload, "if (new_handle == ChunkRenderData::kInvalidPoolHandle)");
-    Contains(failed, "return;");
+    Contains(failed, "return false;");
     EXPECT_EQ(failed.find("diagnostic_lod"), std::string::npos);
     Before(upload,
            "if (new_handle == ChunkRenderData::kInvalidPoolHandle)",
@@ -4109,9 +4110,10 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(attach, "if (attachment_type == GL_TEXTURE)");
     Contains(attach, "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
     Contains(draw, ".attribute = GBufferDiagnosticCapture::Current() ? +attribute : nullptr");
-    Contains(execute, "result.stats = submit(draw.items, model_location, draw.attribute);");
+    Contains(execute,
+             "result.stats = submit(draw.resources, draw.items, model_location, draw.attribute);");
     Contains(Body(adapter, "WaterVisibilityMask capture_visibility("),
-             "submit(draw.items, model_location, nullptr);");
+             "submit(draw.resources, draw.items, model_location, nullptr);");
     Contains(submit, "for (const auto& item : items)");
     Before(submit, "glUniformMatrix4fv(model_location", "attribute(item);");
     Before(submit, "attribute(item);", "AttributedGl::Submit(");
@@ -4925,6 +4927,7 @@ TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOrigi
     water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
     ASSERT_TRUE(water.shader()->IsValid());
     const GLuint vao = MakeWaterVao();
+    const auto geometry = Rhi::Gl::Resources::import_geometry(*ctx_.registry, "water", vao);
     const glm::mat4 exact(1.0f);
     struct Refusal {
         const char* reason;
@@ -4944,8 +4947,8 @@ TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOrigi
         auto capture = BeginCapture();
         WaterPassInput input;
         // The accepted item leaves a nonzero identity behind for the refused one to inherit.
-        input.draw_items.push_back({exact, vao, 6});
-        input.draw_items.push_back({refusal.model, vao, 6});
+        input.draw_items.push_back({exact, geometry, 6});
+        input.draw_items.push_back({refusal.model, geometry, 6});
         SetEntryState(true);
         BindTarget();
         WaterDrawStats stats;
@@ -4969,7 +4972,7 @@ TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOrigi
     // An exact chunk translation is not refused and leaves a real identity for its draw.
     auto capture = BeginCapture();
     WaterPassInput input;
-    input.draw_items.push_back({exact, vao, 6});
+    input.draw_items.push_back({exact, geometry, 6});
     BindTarget();
     EXPECT_EQ(water.execute(ctx_, input, camera_).water_draws, 1u);
     EXPECT_NE(BoundIdentity(), DiagnosticId{});
@@ -4985,8 +4988,9 @@ TEST_F(ForwardRefusalGl, WaterMissingProgramRefusesWithoutThrowingOrLeavingBlend
     water.reset_shader();
     ASSERT_FALSE(water.shader());
     const GLuint vao = MakeWaterVao();
+    const auto geometry = Rhi::Gl::Resources::import_geometry(*ctx_.registry, "water", vao);
     WaterPassInput input;
-    input.draw_items.push_back({glm::mat4(1.0f), vao, 6});
+    input.draw_items.push_back({glm::mat4(1.0f), geometry, 6});
     auto capture = BeginCapture();
     SetEntryState(true);
     BindTarget();

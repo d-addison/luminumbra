@@ -32,7 +32,7 @@
 namespace Luminumbra::Rendering {
 struct TextureFileTestPeer {
     static void AllocateTreeArrays(RenderPipeline& pipeline) {
-        pipeline.init_static_model_texture_array();
+        pipeline.m_scene_textures.init_static_model_texture_array();
     }
     static void BindFixtureMaterials(RenderPipeline& pipeline) {
         AllocateTreeArrays(pipeline);

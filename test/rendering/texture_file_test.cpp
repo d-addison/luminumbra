@@ -1,4 +1,4 @@
-#include "luminumbra_client/rendering/RenderPipeline.h"
+#include "luminumbra_client/rendering/rhi/SceneTextures.h"
 
 #include "../support/UniqueTempPath.h"
 
@@ -9,8 +9,8 @@
 namespace Luminumbra::Rendering {
 struct TextureFileTestPeer {
     static bool Load(const std::filesystem::path& path) {
-        RenderPipeline::LtexCpuImage image;
-        return RenderPipeline::load_ltex_cpu_image(path, image);
+        Rhi::SceneTextures::LtexCpuImage image;
+        return Rhi::SceneTextures::load_ltex_cpu_image(path, image);
     }
 };
 } // namespace Luminumbra::Rendering

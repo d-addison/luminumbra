@@ -39,9 +39,15 @@
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
+#include "luminumbra_client/rendering/passes/WaterPass.h"
+#include "luminumbra_client/rendering/rhi/GlassDraw.h"
+#include "luminumbra_client/rendering/rhi/Program.h"
 #include "luminumbra_client/rendering/rhi/Replay.h"
+#include "luminumbra_client/rendering/rhi/SceneStorage.h"
+#include "luminumbra_client/rendering/rhi/ShadowDraw.h"
 #include "luminumbra_client/rendering/rhi/Timestamps.h"
 #include "luminumbra_client/rendering/rhi/gl/Compute.h"
+#include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
@@ -57,6 +63,7 @@
 
 #define GLFW_INCLUDE_NONE
 #include "luminumbra_client/rendering/Shader.h"
+#include "rhi_migration_capture.h"
 #include <GLFW/glfw3.h>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +81,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -6598,3 +6606,282 @@ TEST(HistoryStorageGl, IncompleteResizeLeavesTheOriginalMotionAttachmentLive) {
     EXPECT_EQ(registry.history_storage().texture_bytes, 0u);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
+
+namespace {
+// Drop a real element store after its vertex store succeeded. The driver
+// reports no error, so only validating the allocated size catches the loss.
+struct SceneUploadProbe {
+    static inline PFNGLBUFFERDATAPROC allocate;
+    static inline PFNGLBUFFERSUBDATAPROC overwrite;
+    static inline PFNGLDRAWELEMENTSPROC elements;
+    static inline PFNGLDRAWARRAYSPROC arrays;
+    static inline unsigned stores, writes, draws, array_draws;
+    static inline bool drop_indices;
+    static inline GLint failed_vertex, failed_index, failed_vao;
+    static void APIENTRY store(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
+        ++stores;
+        if (drop_indices && target == GL_ELEMENT_ARRAY_BUFFER) {
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &failed_vertex);
+            glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &failed_index);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &failed_vao);
+            GLint64 bytes = 0;
+            glGetNamedBufferParameteri64v(
+                static_cast<GLuint>(failed_vertex), GL_BUFFER_SIZE, &bytes);
+            EXPECT_GT(bytes, 0);
+            drop_indices = false;
+            return;
+        }
+        allocate(target, size, data, usage);
+    }
+    static void APIENTRY write(GLenum target, GLintptr offset, GLsizeiptr size, const void* data) {
+        ++writes;
+        overwrite(target, offset, size, data);
+    }
+    static void APIENTRY indexed(GLenum mode, GLsizei count, GLenum type, const void* data) {
+        ++draws;
+        elements(mode, count, type, data);
+    }
+    static void APIENTRY nonindexed(GLenum mode, GLint first, GLsizei count) {
+        ++array_draws;
+        arrays(mode, first, count);
+    }
+    SceneUploadProbe() {
+        stores = writes = draws = array_draws = 0;
+        drop_indices = false;
+        allocate = glBufferData;
+        overwrite = glBufferSubData;
+        elements = glDrawElements;
+        arrays = glDrawArrays;
+        glBufferData = store;
+        glBufferSubData = write;
+        glDrawElements = indexed;
+        glDrawArrays = nonindexed;
+    }
+    ~SceneUploadProbe() {
+        glBufferData = allocate;
+        glBufferSubData = overwrite;
+        glDrawElements = elements;
+        glDrawArrays = arrays;
+    }
+    SceneUploadProbe(const SceneUploadProbe&) = delete;
+    SceneUploadProbe& operator=(const SceneUploadProbe&) = delete;
+};
+
+void CheckSceneQuads(Luminumbra::Rendering::RenderResourceRegistry& registry,
+                     const Luminumbra::Rendering::Rhi::SceneStorage& scene,
+                     Luminumbra::TestSupport::MigrationCapture& capture) {
+    using namespace Luminumbra::Rendering;
+    const std::string vertex = R"(#version 450 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec2 uv;
+out vec2 coord;
+void main() { coord = uv; gl_Position = vec4(position, 1); })";
+    const std::string fragment = R"(#version 450 core
+in vec2 coord;
+out vec4 color;
+void main() { color = vec4(step(vec2(0.5), coord), 1, 1); })";
+    std::string error;
+    auto program = Rhi::Program::graphics({vertex, fragment, {}, "quad", "quad"}, error);
+    ASSERT_TRUE(program) << error;
+    const auto target = MakeTarget(8, 8);
+    program.use();
+    RenderContext ctx;
+    scene.populate_fullscreen(ctx);
+    const auto inputs = Rhi::glass_inputs(ctx, registry, 0, scene.glass());
+    ShadowPassInput shadow;
+    shadow.pane = scene.glass();
+    EXPECT_EQ(Rhi::shadow_quad(registry, shadow), inputs.pane);
+    EXPECT_EQ(ctx.screen_quad_vao, Rhi::Gl::Resources::name(registry, scene.screen()));
+    for (const bool screen : {true, false}) {
+        const auto geometry = screen ? inputs.shared.quad : inputs.pane;
+        ASSERT_TRUE(registry.valid(geometry));
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindVertexArray(Rhi::Gl::Resources::name(registry, geometry));
+        glVertexAttrib2f(1, 0, 0);
+        glDrawArrays(screen ? GL_TRIANGLE_STRIP : GL_TRIANGLES, 0, screen ? 4 : 6);
+        const auto pixels = ReadTarget(target);
+        capture.plane(
+            screen ? "strip" : "pane", 8, 8, "RGBA8", 32, std::as_bytes(std::span(pixels)));
+        for (std::size_t y = 0; y < 8; ++y) {
+            for (std::size_t x = 0; x < 8; ++x) {
+                const auto offset = 4 * (8 * y + x);
+                EXPECT_EQ(pixels[offset], screen && x >= 4 ? 255 : 0);
+                EXPECT_EQ(pixels[offset + 1], screen && y >= 4 ? 255 : 0);
+                EXPECT_EQ(pixels[offset + 2], screen || (x >= 2 && x < 6 && y >= 4) ? 255 : 0);
+                EXPECT_EQ(pixels[offset + 3], 255);
+            }
+        }
+    }
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glDeleteFramebuffers(1, &target.fbo);
+    glDeleteTextures(1, &target.tex);
+}
+
+TEST(RhiMigration, UploadRollbackAndQuads) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    TestSupport::MigrationCapture capture(reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+                                          reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    RenderResourceRegistry registry;
+    Rhi::SceneStorage scene(registry);
+    SceneUploadProbe probe;
+    ASSERT_TRUE(scene.init_screen_quad());
+    const auto screen = scene.screen(), glass = scene.glass();
+    ASSERT_NE(screen, glass);
+    ASSERT_TRUE(scene.init_screen_quad());
+    ASSERT_NO_FATAL_FAILURE(CheckSceneQuads(registry, scene, capture));
+    EXPECT_EQ(SceneUploadProbe::stores, 2u);
+    const auto quad_bytes = registry.allocated_bytes();
+    EXPECT_EQ(quad_bytes, (4u * 5u + 6u * 3u) * sizeof(float));
+
+    Rhi::ChunkMeshPayload mesh;
+    mesh.mesh_version = 1;
+    mesh.vertices = {
+        {{0, 0, 0}, {0, 1, 0}, 1}, {{1, 0, 0}, {0, 1, 0}, 1}, {{0, 0, 1}, {0, 1, 0}, 1}};
+    mesh.indices = {2, 1, 0};
+    std::size_t created = 0, grown = 0, reused = 0, failures = 0;
+    const Rhi::SceneStorage::SlotStats counters{created, grown, reused, failures};
+    const auto upload = [&] {
+        scene.upload_water_mesh(1, {0, 0, 0}, mesh, true, true, counters);
+    };
+    upload();
+    ASSERT_TRUE(scene.water.contains(1));
+    const auto first = scene.water.at(1);
+    ASSERT_TRUE(first.LadderUploadValid());
+    const auto bytes = registry.allocated_bytes();
+    EXPECT_EQ(bytes, quad_bytes + 3u * (sizeof(VoxelVertex) + sizeof(u32)));
+    mesh.vertices.push_back({{1, 0, 1}, {0, 1, 0}, 1});
+    mesh.indices = {0, 2, 1, 1, 2, 3};
+    ++mesh.mesh_version;
+    SceneUploadProbe::drop_indices = true;
+    upload();
+    EXPECT_FALSE(SceneUploadProbe::drop_indices);
+    ASSERT_EQ(failures, 1u);
+    EXPECT_FALSE(glIsBuffer(static_cast<GLuint>(SceneUploadProbe::failed_vertex)));
+    EXPECT_FALSE(glIsBuffer(static_cast<GLuint>(SceneUploadProbe::failed_index)));
+    EXPECT_FALSE(glIsVertexArray(static_cast<GLuint>(SceneUploadProbe::failed_vao)));
+    EXPECT_EQ(registry.allocated_bytes(), bytes);
+    EXPECT_EQ(scene.water.at(1).geometry, first.geometry);
+    EXPECT_EQ(scene.water.at(1).mesh_version, first.mesh_version);
+    EXPECT_EQ(scene.water.at(1).water_surface_cells, first.water_surface_cells);
+    ASSERT_TRUE(registry.valid(first.geometry));
+    std::array<u32, 3> original{};
+    glGetNamedBufferSubData(
+        Rhi::Gl::buffer_name(first.indices), 0, sizeof(original), original.data());
+    EXPECT_EQ(original, std::to_array<u32>({2, 1, 0}));
+
+    upload();
+    EXPECT_FALSE(registry.valid(first.geometry));
+    ++mesh.mesh_version;
+    upload(); // Grow the first slot while the second is still live.
+    const auto grown_slot = scene.water.at(1);
+    ASSERT_EQ(grown_slot.element_count, mesh.indices.size());
+    std::array<u32, 6> indices{};
+    glGetNamedBufferSubData(
+        Rhi::Gl::buffer_name(grown_slot.indices), 0, sizeof(indices), indices.data());
+    EXPECT_TRUE(std::ranges::equal(indices, mesh.indices));
+    capture.plane("water", 6, 1, "R32UI", sizeof(indices), std::as_bytes(std::span(indices)));
+    const auto native = Rhi::Gl::Resources::name(registry, grown_slot.geometry);
+    scene.unload_water(1);
+    EXPECT_TRUE(scene.water.empty());
+    EXPECT_FALSE(registry.valid(grown_slot.geometry));
+    ++mesh.mesh_version;
+    upload();
+    const auto live = scene.water.at(1);
+    EXPECT_EQ(Rhi::Gl::Resources::name(registry, live.geometry), native);
+    EXPECT_NE(live.geometry, grown_slot.geometry);
+    EXPECT_EQ(created, 2u);
+    EXPECT_EQ(grown, 1u);
+    EXPECT_EQ(reused, 1u);
+    EXPECT_EQ(failures, 1u);
+    EXPECT_EQ(SceneUploadProbe::stores, 10u);
+    EXPECT_EQ(SceneUploadProbe::writes, 2u);
+
+    created = grown = reused = failures = 0;
+    ASSERT_TRUE(scene.upload_chunk_mesh(1, mesh, counters));
+    const auto resident = [&] {
+        return scene.pool.allocation_handle(scene.chunks.at(1).pool_handle);
+    };
+    const auto initial = resident();
+    const auto extra = mesh.vertices.front();
+    mesh.vertices.resize(65, extra);
+    mesh.indices = {64, 2, 1, 0, 2, 3};
+    ++mesh.mesh_version;
+    ASSERT_TRUE(scene.upload_chunk_mesh(1, mesh, counters));
+    EXPECT_EQ(scene.pool.resolve(initial), nullptr);
+    const auto enlarged = resident();
+    ASSERT_TRUE(scene.unload_chunk(1));
+    EXPECT_EQ(scene.pool.live_allocation_count(), 0u);
+    ASSERT_TRUE(scene.upload_chunk_mesh(1, mesh, counters));
+    EXPECT_EQ(scene.pool.resolve(enlarged), nullptr);
+    const auto current = resident();
+    const auto* allocation = scene.pool.resolve(current);
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_EQ(allocation->index_count, mesh.indices.size());
+    const auto names = Rhi::Gl::Resources::terrain_names(scene.pool, current.geometry);
+    glGetNamedBufferSubData(names.ebo,
+                            static_cast<GLintptr>(allocation->index_offset * sizeof(u32)),
+                            sizeof(indices),
+                            indices.data());
+    EXPECT_TRUE(std::ranges::equal(indices, mesh.indices));
+    capture.plane("terrain", 6, 1, "R32UI", sizeof(indices), std::as_bytes(std::span(indices)));
+    EXPECT_EQ(created, 1u);
+    EXPECT_EQ(grown, 1u);
+    EXPECT_EQ(reused, 1u);
+    EXPECT_EQ(failures, 0u);
+
+    GBufferPass gbuffer;
+    LightingPass lighting;
+    WaterPass water;
+    gbuffer.init_gbuffer(registry, 16, 16);
+    lighting.init_lighting_fbo(registry, 16, 16);
+    water.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    water.init_water_fallback_textures(registry);
+    RenderContext ctx;
+    scene.populate_fullscreen(ctx);
+    ctx.screen_width = ctx.screen_height = 16;
+    ctx.sun.direction = glm::normalize(glm::vec3(0, -1, -1));
+    ctx.sun.color = glm::vec3(1);
+    ctx.sun.intensity = 1;
+    Camera camera;
+    const auto submit = [&](const WaterRenderData& slot) {
+        WaterPassInput input;
+        input.draw_items.push_back({glm::mat4(1), slot.geometry, slot.element_count});
+        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glViewport(0, 0, 16, 16);
+        return water.execute(ctx, input, camera);
+    };
+    const auto before = SceneUploadProbe::stores + SceneUploadProbe::writes;
+    EXPECT_EQ(submit(grown_slot).water_draws, 0u);
+    EXPECT_EQ(submit(live).water_indices, 6u);
+    EXPECT_EQ(submit(live).water_draws, 1u);
+    scene.clear();
+    EXPECT_EQ(submit(live).water_draws, 0u);
+    EXPECT_EQ(SceneUploadProbe::draws, 2u);
+    EXPECT_EQ(SceneUploadProbe::array_draws, 4u); // Two layouts and two caustic passes.
+    EXPECT_EQ(SceneUploadProbe::stores + SceneUploadProbe::writes, before);
+    EXPECT_TRUE(scene.water.empty());
+    EXPECT_TRUE(scene.chunks.empty());
+    EXPECT_TRUE(scene.free_water().empty());
+    EXPECT_EQ(scene.pool.resolve(current), nullptr);
+    EXPECT_FALSE(registry.valid(live.geometry));
+    EXPECT_EQ(Rhi::Gl::buffer_name(live.vertices), 0u);
+    EXPECT_EQ(Rhi::Gl::buffer_name(live.indices), 0u);
+    EXPECT_FALSE(glIsVertexArray(native));
+    EXPECT_EQ(scene.fullscreen().quad, screen);
+    EXPECT_EQ(scene.glass(), glass);
+    water.destroy_water_fallback_textures(registry);
+    lighting.destroy_lighting_fbo(registry);
+    gbuffer.destroy_gbuffer(registry);
+    EXPECT_EQ(registry.allocated_bytes(), quad_bytes);
+    scene.destroy();
+    EXPECT_FALSE(registry.valid(screen));
+    EXPECT_FALSE(registry.valid(glass));
+    EXPECT_EQ(registry.allocated_bytes(), 0u);
+    capture.finish(
+        SceneUploadProbe::array_draws + SceneUploadProbe::draws, 0, "retired", glGetError());
+}
+} // namespace

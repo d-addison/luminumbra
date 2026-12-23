@@ -15,9 +15,10 @@ class Shader;
 
 struct GlassOitPassInput {
     const std::vector<GlassPaneItem>* glass_items = nullptr;
-    u32 glass_vao = 0;
+    u32 glass_vao = 0; // Legacy direct hosts.
     std::filesystem::path root_path;
     Rhi::GlassMeshes meshes{};
+    Rhi::GeometryHandle pane{};
 };
 
 // Weighted blended order-independent-transparency glass pass extracted from

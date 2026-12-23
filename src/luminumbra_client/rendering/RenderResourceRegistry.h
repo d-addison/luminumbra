@@ -131,6 +131,9 @@ public:
                                   const TextureDesc& desc,
                                   u32 mip_levels = 1);
     void track_buffer_allocation(std::string_view name, const u32& gl_id, std::size_t bytes);
+    // A typed buffer generation may be retired before the next ledger snapshot.
+    void
+    track_buffer_allocation(std::string_view name, Rhi::BufferHandle buffer, std::size_t bytes);
     void track_backing_allocation(std::string_view name, const std::size_t& bytes);
     void record_buffer_allocation(u32 gl_id, std::size_t bytes);
     void forget_buffer_allocation(u32 gl_id);
@@ -237,8 +240,10 @@ private:
         const u32* gl_id;
         const std::size_t* backing_bytes;
         std::size_t bytes;
+        Rhi::BufferHandle buffer{};
+        u32 current_id() const;
         std::size_t current_bytes() const {
-            return backing_bytes ? *backing_bytes : (gl_id && *gl_id ? bytes : 0);
+            return backing_bytes ? *backing_bytes : (current_id() ? bytes : 0);
         }
     };
     std::unordered_map<std::string, TrackedAllocation> m_tracked_allocations;

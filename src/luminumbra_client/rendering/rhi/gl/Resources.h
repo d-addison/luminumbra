@@ -84,6 +84,7 @@ public:
     // Takes one validated color from a completed bake without reallocating it.
     static TextureHandle
     adopt_atlas_image(RenderResourceRegistry& registry, const char* key, u32& name, u32 side);
+    static void destroy_tracked_texture(RenderResourceRegistry& registry, u32& id);
     // Complete an owned 2D image and account for the generated levels.
     static bool generate_mips(RenderResourceRegistry&, std::string_view key, TextureHandle);
     // Borrow an already validated upload until its owner replaces the contents.
@@ -113,6 +114,12 @@ public:
     static GeometryHandle
     import_geometry(RenderResourceRegistry& registry, std::string_view name, u32 object) {
         return registry.m_imports->borrow<ResourceKind::Geometry>(name, object);
+    }
+
+    // Reuse the same slot and native storage without keeping prior draws live.
+    static void renew_geometry(RenderResourceRegistry& registry, GeometryHandle& handle) {
+        if (const auto* slot = registry.m_imports->find(handle))
+            registry.m_imports->replace(handle, slot->object);
     }
 
     static GeometryHandle imported_geometry(const RenderResourceRegistry& registry,
