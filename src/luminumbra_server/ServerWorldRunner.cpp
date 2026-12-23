@@ -1805,14 +1805,21 @@ void ServerWorldRunner::DrainAutosave(ServerTickReport& report) {
 }
 
 void ServerWorldRunner::ServiceAutosave(ServerTickReport& report, std::uint64_t tick) {
-    CollectAutosave(report, false);
-    if (m_session->AutosavePending())
-        return;
-
     auto interval = m_config.autosave_interval_ticks;
     if (interval == 0 && m_config.autosave_default_when_unset && m_session->ActiveRegionsEnabled())
         interval = kDefaultActiveRegionsAutosaveTicks;
     const bool scheduled = interval > 0 && tick > 0 && tick % interval == 0;
+    if (m_config.sim_budget) {
+        // Keep periodic autosaves asynchronous off the tick thread while collecting completions
+        // at deterministic scheduled boundaries so replay SimBudget work traces match identically.
+        if (m_session->AutosavePending() && (scheduled || m_session->PersistenceSaveRequested()))
+            CollectAutosave(report, true);
+    } else {
+        CollectAutosave(report, false);
+    }
+    if (m_session->AutosavePending())
+        return;
+
     if (m_autosave_retry) {
         if (tick < m_autosave_tick || tick - m_autosave_tick < kAutosaveRetryTicks)
             return;
