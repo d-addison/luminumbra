@@ -96,9 +96,7 @@ bool publish(const RenderResourceRegistry& registry, ShadowMap& map, u32 resolut
     clear_tint(atlas);
     map.targets = targets;
     map.resolution = resolution;
-    map.depth_texture_array = atlas.depth;
-    map.tint_texture_array = atlas.tint;
-    map.fbo_id = atlas.depth_target;
+    map.owner = &registry;
     return true;
 }
 
@@ -296,18 +294,11 @@ void destroy_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
     // Retire the borrow before the pipeline can recycle the VAO name.
     (void)registry.release(Resources::imported_geometry(registry, quad_key));
     map.targets = {};
-    map.depth_texture_array = map.tint_texture_array = map.fbo_id = 0;
+    map.owner = nullptr;
 }
 
 GeometryHandle shadow_quad(RenderResourceRegistry& registry, const ShadowPassInput& input) {
-    if (input.pane)
-        return input.pane;
-    const auto current = Resources::imported_geometry(registry, quad_key);
-    if (current && Resources::name(registry, current) == input.glass_vao)
-        return current;
-    if (!valid_quad(input.glass_vao))
-        return {};
-    return Resources::import_geometry(registry, quad_key, input.glass_vao);
+    return registry.valid(input.pane) ? input.pane : GeometryHandle{};
 }
 
 struct ShadowParameters::Storage {
@@ -340,7 +331,8 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
     if ((any_caster && !caster_program) ||
         (panes && (!tint_program || !quad ||
                    (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
-                    draw.quad != Resources::imported_geometry(draw.resources, quad_key)))) ||
+                    (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
+                     !valid_quad(quad))))) ||
         (!panes && (draw.quad || draw.tint)))
         return false;
 

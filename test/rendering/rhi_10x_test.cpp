@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/UniqueTempPath.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 #include "rendering/TerrainLayers.h"
@@ -118,17 +119,17 @@ void check_arrays(Rhi::SceneTextures& textures,
     textures.populate_gbuffer(ctx);
     EXPECT_EQ(textures.terrain_fallback_layers(), kTerrainLayers.size() - 1);
     EXPECT_EQ(ctx.terrain_roughness_valid, 0);
-    const auto albedo = ctx.terrain_textures.id;
-    const auto normal = ctx.terrain_normals.id;
-    const auto roughness = ctx.terrain_roughness.id;
+    const auto albedo = RenderProbe::Name(ctx, ctx.terrain_textures);
+    const auto normal = RenderProbe::Name(ctx, ctx.terrain_normals);
+    const auto roughness = RenderProbe::Name(ctx, ctx.terrain_roughness);
     check_layer(capture, "terrain", albedo, GL_SRGB8_ALPHA8, 0, 10, 1, red);
     check_layer(capture, "normal", normal, GL_RGBA8, 0, 10, 1, up);
     check_layer(capture, "roughness", roughness, GL_RGBA8, 0, 10, 1, surface);
     textures.init_terrain_textures(root, 1);
     textures.populate_gbuffer(ctx);
-    EXPECT_EQ(ctx.terrain_textures.id, albedo);
-    EXPECT_EQ(ctx.terrain_normals.id, normal);
-    EXPECT_EQ(ctx.terrain_roughness.id, roughness);
+    EXPECT_EQ(RenderProbe::Name(ctx, ctx.terrain_textures), albedo);
+    EXPECT_EQ(RenderProbe::Name(ctx, ctx.terrain_normals), normal);
+    EXPECT_EQ(RenderProbe::Name(ctx, ctx.terrain_roughness), roughness);
     for (auto texture : {albedo, normal, roughness})
         EXPECT_EQ(level_value(texture, 10, GL_TEXTURE_WIDTH), 0);
     check_layer(capture, "reduced", albedo, GL_SRGB8_ALPHA8, 0, 9, 1, blue);
@@ -140,7 +141,7 @@ void check_arrays(Rhi::SceneTextures& textures,
 
     textures.init_skinned_texture_array();
     textures.populate_gbuffer(ctx);
-    const auto skin = ctx.skinned_textures.id;
+    const auto skin = RenderProbe::Name(ctx, ctx.skinned_textures);
     EXPECT_EQ(ctx.skinned_albedo_layer, 0);
     EXPECT_EQ(ctx.skinned_normal_layer, 1);
     check_layer(capture, "skin", skin, GL_SRGB8_ALPHA8, 0, 0, 256, {120, 150, 90, 255});
@@ -196,9 +197,9 @@ void check_lut(Rhi::SceneTextures& textures, MigrationCapture& capture) {
     textures.init_material_lut(materials);
     RenderContext ctx;
     textures.populate_gbuffer(ctx);
-    const auto lut = ctx.material_lut.id;
+    const auto lut = RenderProbe::Name(ctx, ctx.material_lut);
     textures.populate_lighting(ctx);
-    EXPECT_EQ(ctx.material_lut.id, lut);
+    EXPECT_EQ(RenderProbe::Name(ctx, ctx.material_lut), lut);
     EXPECT_EQ(ctx.emissive_lut_scale, 8.f);
     ASSERT_EQ(level_value(lut, 0, GL_TEXTURE_INTERNAL_FORMAT), GL_RGBA8);
     std::array<Pixel, 256 * 4> rows{};
@@ -253,10 +254,10 @@ void check_fields(RenderResourceRegistry& registry,
     ctx.aether_material_modulation = 0;
     std::array<GLuint, 4> images{};
     glCreateTextures(GL_TEXTURE_2D, static_cast<GLsizei>(images.size()), images.data());
-    const auto fill = [](GLuint image, std::array<float, 4> pixel) {
+    const auto fill = [&](GLuint image, std::array<float, 4> pixel) {
         glTextureStorage2D(image, 1, GL_RGBA32F, 1, 1);
         glClearTexImage(image, 0, GL_RGBA, GL_FLOAT, pixel.data());
-        return TextureHandle{image};
+        return RenderProbe::Resources::track<Rhi::ResourceKind::Texture>(registry, image);
     };
     ctx.gbuffer_position = fill(images[0], {0, 0, -1, 1});
     ctx.gbuffer_normal = fill(images[1], {.5f, .5f, 0, 6.f / 255.f});
@@ -270,12 +271,13 @@ void check_fields(RenderResourceRegistry& registry,
         lighting.execute_external(ctx);
         EXPECT_EQ(draws, before + 1);
         std::array<std::uint16_t, 4> pixel{};
-        glGetTextureImage(lighting.lighting_fbo().color_texture,
-                          0,
-                          GL_RGBA,
-                          GL_HALF_FLOAT,
-                          sizeof(pixel),
-                          pixel.data());
+        glGetTextureImage(
+            RenderProbe::Name(lighting.lighting_fbo(), lighting.lighting_fbo().scene.color),
+            0,
+            GL_RGBA,
+            GL_HALF_FLOAT,
+            sizeof(pixel),
+            pixel.data());
         capture.plane(label, 1, 1, "RGBA16F", sizeof(pixel), std::as_bytes(std::span(pixel)));
         EXPECT_EQ(pixel[3], 0x3c00u);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -295,9 +297,11 @@ void check_fields(RenderResourceRegistry& registry,
     EXPECT_EQ(ctx.aether_extent, 2);
     EXPECT_EQ(ctx.aether_cell_size, 2.f);
     EXPECT_EQ(ctx.aether_world_origin, origin);
-    ASSERT_EQ(level_value(ctx.aether_field.id, 0, GL_TEXTURE_INTERNAL_FORMAT), GL_R32F);
+    ASSERT_EQ(level_value(RenderProbe::Name(ctx, ctx.aether_field), 0, GL_TEXTURE_INTERNAL_FORMAT),
+              GL_R32F);
     std::array<float, 4> red{};
-    glGetTextureImage(ctx.aether_field.id, 0, GL_RED, GL_FLOAT, sizeof(red), red.data());
+    glGetTextureImage(
+        RenderProbe::Name(ctx, ctx.aether_field), 0, GL_RED, GL_FLOAT, sizeof(red), red.data());
     EXPECT_EQ(red, energy);
     capture.plane("energy", 2, 2, "R32F", 2 * sizeof(float), std::as_bytes(std::span(red)));
     EXPECT_GT(single[2], off[2]);
@@ -308,9 +312,11 @@ void check_fields(RenderResourceRegistry& registry,
     ASSERT_TRUE(registry.valid(dual));
     EXPECT_FALSE(registry.valid(first));
     EXPECT_TRUE(ctx.aether_polarity_active);
-    ASSERT_EQ(level_value(ctx.aether_field.id, 0, GL_TEXTURE_INTERNAL_FORMAT), GL_RG32F);
+    ASSERT_EQ(level_value(RenderProbe::Name(ctx, ctx.aether_field), 0, GL_TEXTURE_INTERNAL_FORMAT),
+              GL_RG32F);
     std::array<float, 8> rg{};
-    glGetTextureImage(ctx.aether_field.id, 0, GL_RG, GL_FLOAT, sizeof(rg), rg.data());
+    glGetTextureImage(
+        RenderProbe::Name(ctx, ctx.aether_field), 0, GL_RG, GL_FLOAT, sizeof(rg), rg.data());
     capture.plane("polarity", 2, 2, "RG32F", 4 * sizeof(float), std::as_bytes(std::span(rg)));
     for (std::size_t i = 0; i < energy.size(); ++i) {
         EXPECT_EQ(rg[2 * i], energy[i]);
@@ -331,12 +337,13 @@ void check_fields(RenderResourceRegistry& registry,
     textures.update_aether_field(energy, origin, 2, 2.f);
     EXPECT_EQ(render("single_again"), single);
     EXPECT_FALSE(registry.valid(dual));
-    EXPECT_EQ(level_value(ctx.aether_field.id, 0, GL_TEXTURE_INTERNAL_FORMAT), GL_R32F);
+    EXPECT_EQ(level_value(RenderProbe::Name(ctx, ctx.aether_field), 0, GL_TEXTURE_INTERNAL_FORMAT),
+              GL_R32F);
     const auto restored = registry.texture("aether_field");
     textures.update_aether_field(std::span(energy).first<1>(), origin, 1, 2.f);
     EXPECT_EQ(render("resized"), single);
     EXPECT_FALSE(registry.valid(restored));
-    EXPECT_EQ(level_value(ctx.aether_field.id, 0, GL_TEXTURE_WIDTH), 1);
+    EXPECT_EQ(level_value(RenderProbe::Name(ctx, ctx.aether_field), 0, GL_TEXTURE_WIDTH), 1);
     textures.update_aether_field_dual(energy, polarity, origin, 2, 2.f);
     EXPECT_EQ(render("dual_again"), positive);
     lighting.destroy_environment_brdf(registry);
@@ -369,15 +376,15 @@ TEST(RhiMigration, ArraysFallbackAndFields) {
     textures.populate_gbuffer(ctx);
     textures.populate_lighting(ctx);
     const auto field = registry.texture("aether_field");
-    const auto names = std::to_array({ctx.terrain_textures.id,
-                                      ctx.terrain_normals.id,
-                                      ctx.terrain_roughness.id,
-                                      ctx.skinned_textures.id,
-                                      ctx.material_lut.id,
+    const auto names = std::to_array({RenderProbe::Name(ctx, ctx.terrain_textures),
+                                      RenderProbe::Name(ctx, ctx.terrain_normals),
+                                      RenderProbe::Name(ctx, ctx.terrain_roughness),
+                                      RenderProbe::Name(ctx, ctx.skinned_textures),
+                                      RenderProbe::Name(ctx, ctx.material_lut),
                                       textures.static_model_texture_array(),
                                       textures.static_model_normal_array(),
                                       textures.static_model_surface_array(),
-                                      ctx.aether_field.id});
+                                      RenderProbe::Name(ctx, ctx.aether_field)});
     textures.destroy();
     textures.destroy();
     for (auto name : names)

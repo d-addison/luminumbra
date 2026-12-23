@@ -108,7 +108,6 @@ FullscreenInputs SceneStorage::fullscreen() const {
 void SceneStorage::populate_fullscreen(RenderContext& ctx) const {
     ctx.registry = &registry_;
     ctx.fullscreen = fullscreen();
-    ctx.screen_quad_vao = Resources::name(registry_, ctx.fullscreen.quad);
 }
 
 void SceneStorage::delete_water_slot(WaterRenderData& data) {

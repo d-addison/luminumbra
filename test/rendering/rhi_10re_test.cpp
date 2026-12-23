@@ -1,6 +1,7 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../performance/shieldrt_gl_harness.h"
 #include "luminumbra_client/core/PresentationClock.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/ScentFieldRenderMirror.h"
@@ -127,7 +128,7 @@ struct FrameScene {
         Client::presentation_clock() = saved;
     }
     void render() {
-        FrameProbe::surface = static_cast<GLint>(pipeline.gbuffer().fbo_id);
+        FrameProbe::surface = static_cast<GLint>(RenderProbe::Framebuffer(pipeline.gbuffer()));
         FrameProbe::scene_viewport = {};
         glViewport(3, 5, 7, 9);
         pipeline.render_frame(entities, world, camera, 0.f);
@@ -173,7 +174,7 @@ TEST(RhiMigration, StageOrderAndTargets) {
     EXPECT_EQ(state(GL_CLIP_DEPTH_MODE), GL_ZERO_TO_ONE);
     EXPECT_EQ(state(GL_DEPTH_FUNC), GL_GREATER);
     const auto& g = pipeline.gbuffer();
-    ASSERT_NE(g.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(g), 0u);
     FrameProbe probe;
     const std::vector<std::string> order{"shadow",
                                          "gbuffer",
@@ -209,10 +210,12 @@ TEST(RhiMigration, StageOrderAndTargets) {
         EXPECT_EQ(pipeline.get_last_render_pass_stats().final_blits, 1u);
     };
     const auto depth = [&](const char* label) {
-        return scene.plane<float>(label, g.depth_texture, GL_DEPTH_COMPONENT, GL_FLOAT, "D32F");
+        return scene.plane<float>(
+            label, RenderProbe::DepthImage(g), GL_DEPTH_COMPONENT, GL_FLOAT, "D32F");
     };
     const auto albedo = [&](const char* label) {
-        return scene.plane<Color>(label, g.albedo_texture, GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8");
+        return scene.plane<Color>(
+            label, RenderProbe::Name(g, g.albedo()), GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8");
     };
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -239,11 +242,11 @@ TEST(RhiMigration, StageOrderAndTargets) {
     const auto plant_depth = depth("plant_depth");
     ASSERT_GT(plant_depth.at(center), 0.f);
     const auto position = scene.plane<std::array<u16, 3>>(
-        "position", g.position_texture, GL_RGB, GL_HALF_FLOAT, "RGB16F");
-    const auto normal =
-        scene.plane<Color>("normal", g.normal_texture, GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8");
+        "position", RenderProbe::Name(g, g.position()), GL_RGB, GL_HALF_FLOAT, "RGB16F");
+    const auto normal = scene.plane<Color>(
+        "normal", RenderProbe::Name(g, g.normal()), GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8");
     const auto material = scene.plane<std::array<u16, 2>>(
-        "material", g.material_texture, GL_RG, GL_HALF_FLOAT, "RG16F");
+        "material", RenderProbe::Name(g, g.material()), GL_RG, GL_HALF_FLOAT, "RG16F");
     const auto base = albedo("base").at(center);
     EXPECT_NE(position.at(center)[2], 0u);
     EXPECT_EQ(normal.at(center)[3], 3u);
@@ -265,7 +268,7 @@ TEST(RhiMigration, StageOrderAndTargets) {
     EXPECT_NEAR(tinted[1] - base[1], 255 * .62 * .9 * .9, 1.5);
     EXPECT_NEAR(tinted[2] - base[2], 255 * .18 * .9 * .9, 1.5);
     EXPECT_EQ(depth("decal_depth"), plant_depth);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(g));
     expect_surface_outputs();
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 
@@ -275,7 +278,7 @@ TEST(RhiMigration, StageOrderAndTargets) {
     EXPECT_EQ(FrameProbe::plants, 2u);
     EXPECT_EQ(FrameProbe::decals, 1u);
     EXPECT_EQ(depth("skipped"), sky);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(g));
     EXPECT_EQ(state(GL_DRAW_BUFFER4), GL_COLOR_ATTACHMENT4);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     scene.capture.finish(

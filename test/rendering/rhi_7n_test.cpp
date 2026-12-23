@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rendering/passes/PlantProcgenPass.h"
 #include "rhi_7nl_gbuffer.h"
 
@@ -79,7 +80,7 @@ void check_branches(const MigrationGBuffer& scene,
 
 void replacements(MigrationCapture& output, bool ladder, unsigned& draws) {
     MigrationGBuffer scene(output, ladder);
-    ASSERT_NE(scene.target.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(scene.target), 0u);
     PlantProcgenPass pass;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_buffers();
@@ -155,6 +156,7 @@ void replacements(MigrationCapture& output, bool ladder, unsigned& draws) {
     EXPECT_EQ(render("repopulated", 18), grown);
     scene.ctx.frozen_replay = true;
     scene.ctx.registry = nullptr;
+    scene.ctx.gbuffer_fbo = {};
     auto shipping = render("replay", 18, false);
     shipping.surface = grown.surface;
     EXPECT_EQ(shipping, grown);

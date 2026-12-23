@@ -942,7 +942,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
         return 0;
     }
 
-    if (!ctx.lit_scene.id) {
+    if (!ctx.fullscreen.scene.target) {
         return 0;
     }
 
@@ -961,9 +961,9 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                              "u_lightSpaceMatrices[1]",
                                              "u_lightSpaceMatrices[2]",
                                              "u_lightSpaceMatrices[3]"};
-    const bool dust_lighting = m_ambient_emitter_index != kMaxEmitters &&
-                               ctx.shadow_depth_array.id && ctx.gbuffer_normal.id &&
-                               ctx.gbuffer_albedo.id && ctx.light_space_matrices &&
+    const bool dust_lighting = m_ambient_emitter_index != kMaxEmitters && ctx.shadow_depth_array &&
+                               ctx.gbuffer_normal && ctx.gbuffer_albedo &&
+                               ctx.light_space_matrices &&
                                ctx.light_space_matrices->size() >= matrix_names.size();
     const bool motion_valid = static_cast<bool>(inputs.motion) && ctx.prev_view_proj_valid;
     const auto write = [&](Rhi::ProgramHandle program) {

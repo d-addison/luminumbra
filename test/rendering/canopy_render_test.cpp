@@ -4,6 +4,7 @@
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
 #include "rendering/ImpostorBake.h"
@@ -142,8 +143,8 @@ struct Stand {
         glCreateTextures(GL_TEXTURE_2D, 1, &lut);
         glTextureStorage2D(lut, 1, GL_RGBA8, 1, 1);
         glClearTexImage(lut, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        ctx.material_lut = TextureHandle{lut};
         ctx.registry = &resources;
+        ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", lut);
         ctx.screen_width = ctx.screen_height = side;
         std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
         ctx.frustum_planes = planes;
@@ -158,9 +159,12 @@ struct Stand {
         input.static_model_tex = [this](const std::string&) {
             return &materials.parts[0];
         };
-        input.static_model_texture_array = materials.albedo;
-        input.static_model_normal_array = materials.normal;
-        input.static_model_surface_array = materials.surface;
+        input.static_model_texture_array =
+            RenderProbe::Array(resources, "model_texture", materials.albedo);
+        input.static_model_normal_array =
+            RenderProbe::Array(resources, "model_normal", materials.normal);
+        input.static_model_surface_array =
+            RenderProbe::Array(resources, "model_surface", materials.surface);
         input.tree_impostor_enabled = true;
         input.tree_impostor_images = atlas.adopt(
             resources,
@@ -471,7 +475,7 @@ double CanopyStreakRatio(Stand& stand, Camera& camera) {
     // lighting, normal maps and temporal history cannot hide the cutout gaps.
     constexpr int width = 64, height = 28;
     std::array<std::array<std::uint8_t, 4>, width * height> crop{};
-    glGetTextureSubImage(stand.pass.gbuffer().albedo_texture,
+    glGetTextureSubImage(RenderProbe::Name(stand.pass.gbuffer(), stand.pass.gbuffer().albedo()),
                          0,
                          (side - width) / 2,
                          (side - height) / 2,
@@ -507,18 +511,21 @@ TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
     Stand stand;
     ASSERT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
     stand.init(false);
-    stand.input.static_model_texture_array = pipeline->static_model_texture_array();
-    stand.input.static_model_normal_array = pipeline->static_model_normal_array();
-    stand.input.static_model_surface_array = pipeline->static_model_surface_array();
-    UploadLeafCutouts(stand.input.static_model_texture_array);
+    stand.input.static_model_texture_array = RenderProbe::Array(
+        stand.resources, "model_texture", pipeline->static_model_texture_array());
+    stand.input.static_model_normal_array =
+        RenderProbe::Array(stand.resources, "model_normal", pipeline->static_model_normal_array());
+    stand.input.static_model_surface_array = RenderProbe::Array(
+        stand.resources, "model_surface", pipeline->static_model_surface_array());
+    UploadLeafCutouts(pipeline->static_model_texture_array());
     const auto footprint = [](GLuint texture) {
         GLfloat value = 0;
         glGetTextureParameterfv(texture, GL_TEXTURE_MAX_ANISOTROPY, &value);
         return value;
     };
-    const auto albedo = footprint(stand.input.static_model_texture_array);
-    EXPECT_FLOAT_EQ(albedo, footprint(stand.input.static_model_normal_array));
-    EXPECT_FLOAT_EQ(albedo, footprint(stand.input.static_model_surface_array));
+    const auto albedo = footprint(pipeline->static_model_texture_array());
+    EXPECT_FLOAT_EQ(albedo, footprint(pipeline->static_model_normal_array()));
+    EXPECT_FLOAT_EQ(albedo, footprint(pipeline->static_model_surface_array()));
     EXPECT_LE(albedo, 8.f);
 
     const glm::vec3 normal = glm::normalize(glm::vec3(0, -8, 1));
@@ -532,7 +539,7 @@ TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
     Camera camera({0, 3.5f, 4});
     const double production = CanopyStreakRatio(stand, camera);
     // Replay the same mesh, time and mips with the old isotropic footprint.
-    glTextureParameterf(stand.input.static_model_texture_array, GL_TEXTURE_MAX_ANISOTROPY, 1.f);
+    glTextureParameterf(pipeline->static_model_texture_array(), GL_TEXTURE_MAX_ANISOTROPY, 1.f);
     const double isotropic = CanopyStreakRatio(stand, camera);
     std::cout << "Near canopy row/column gradients " << production << " (isotropic " << isotropic
               << ")\n";
@@ -615,7 +622,7 @@ TEST_F(CanopyRender, LeafRampTracksTheClockOnRetainedMeshesAndImpostors) {
         const auto counts = stand.draw(camera);
         EXPECT_EQ(counts.quads, camera.Position.z > 90.f ? 1u : 0u);
         std::vector<std::array<std::uint8_t, 4>> pixels(side * side);
-        glGetTextureImage(stand.pass.gbuffer().albedo_texture,
+        glGetTextureImage(RenderProbe::Name(stand.pass.gbuffer(), stand.pass.gbuffer().albedo()),
                           0,
                           GL_RGBA,
                           GL_UNSIGNED_BYTE,
@@ -662,7 +669,7 @@ TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
         EXPECT_EQ(counts.quads, 1u);
         EXPECT_EQ(counts.triangles, 2u);
         std::vector<float> values(side * side * 2);
-        glGetTextureImage(stand.pass.gbuffer().motion_vector_texture,
+        glGetTextureImage(RenderProbe::Name(stand.pass.gbuffer(), stand.pass.gbuffer().motion()),
                           0,
                           GL_RG,
                           GL_FLOAT,
@@ -948,12 +955,13 @@ TEST_F(CanopyRender, SameTreeAndSoundOnBothSidesOfEverySwitch) {
             caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
             glEnable(GL_RASTERIZER_DISCARD);
             Capture capture;
-            stand.pass.draw_shadow_casters(caster,
-                                           {.camera_position = camera.Position,
-                                            .time_seconds = 1,
-                                            .cascade = 0,
-                                            .static_model_texture_array = stand.materials.albedo,
-                                            .static_model_tex = stand.input.static_model_tex});
+            stand.pass.draw_shadow_casters(
+                caster,
+                {.camera_position = camera.Position,
+                 .time_seconds = 1,
+                 .cascade = 0,
+                 .static_model_texture_array = stand.input.static_model_texture_array,
+                 .static_model_tex = stand.input.static_model_tex});
             glDisable(GL_RASTERIZER_DISCARD);
             EXPECT_EQ(capture.counts.triangles, counts.triangles);
             GLfloat wind = 0;

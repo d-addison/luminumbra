@@ -149,8 +149,7 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     // list = zero GL work (the trace slot still records).
     // A rejected command leaves the previous contents intact. Never resolve them.
     m_accumulated = false;
-    const bool panes =
-        input.glass_items && !input.glass_items->empty() && (input.pane || input.glass_vao != 0);
+    const bool panes = input.glass_items && !input.glass_items->empty() && input.pane;
     if (!panes && !input.meshes) {
         return;
     }
@@ -166,7 +165,7 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         return;
 
     auto& registry = ctx.registry ? *ctx.registry : m_external;
-    const auto inputs = Rhi::glass_inputs(ctx, registry, input.glass_vao, input.pane);
+    const auto inputs = Rhi::glass_inputs(ctx, registry, input.pane);
     const auto& scene = inputs.shared.scene;
     if (!m_targets.attempted() && !create_targets(ctx, scene))
         return;

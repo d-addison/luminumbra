@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rhi_8_fixture.h"
 
 #include "rendering/GBuffer.h"
@@ -65,7 +66,7 @@ TEST(RhiMigration, HostCaptureAfterResize) {
     constexpr Rhi::Extent old_extent{9, 8};
     Rhi::create_gbuffer(gb, resources, old_extent, false);
     ASSERT_TRUE(resources.valid(gb.target));
-    scene.draw(gb.fbo_id, old_extent.width, old_extent.height, shader);
+    scene.draw(RenderProbe::Framebuffer(gb), old_extent.width, old_extent.height, shader);
     ASSERT_TRUE(Rhi::read_gbuffer_probe(gb, old_extent, 2, 7));
     const auto retired = gb;
     ASSERT_TRUE(Rhi::resize_gbuffer(gb, resources, extent));
@@ -103,7 +104,7 @@ void main() {
     EXPECT_FALSE(Rhi::inspect_constant(shader.handle(), "missing", eye));
 
     host.begin_frame();
-    scene.draw(gb.fbo_id, width, height, shader);
+    scene.draw(RenderProbe::Framebuffer(gb), width, height, shader);
     std::vector<float> depth(width * height);
     std::vector<float> expected_normal(width * height * 4), expected_albedo(width * height * 3);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -124,7 +125,7 @@ void main() {
         std::vector<unsigned char> reference(width * height * 3);
         glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, reference.data());
         glReadBuffer(GL_FRONT);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, gb.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
         glReadBuffer(GL_COLOR_ATTACHMENT2);
         glPixelStorei(GL_PACK_ALIGNMENT, 8);
         glPixelStorei(GL_PACK_ROW_LENGTH, 23);

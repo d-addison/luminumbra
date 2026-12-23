@@ -583,22 +583,48 @@ std::size_t SceneTextures::texture_count() const {
            (m_field ? 1u : 0u);
 }
 
+TextureHandle SceneTextures::model_albedo() const {
+    return Gl::Resources::import_texture(m_render_registry,
+                                         "static_model_albedo",
+                                         m_staticModelTextureArray,
+                                         ViewDimension::Array2D);
+}
+TextureHandle SceneTextures::model_normal() const {
+    return Gl::Resources::import_texture(
+        m_render_registry, "static_model_normal", m_staticModelNormalArray, ViewDimension::Array2D);
+}
+TextureHandle SceneTextures::model_surface() const {
+    return Gl::Resources::import_texture(m_render_registry,
+                                         "static_model_surface",
+                                         m_staticModelSurfaceArray,
+                                         ViewDimension::Array2D);
+}
+
 void SceneTextures::populate_gbuffer(RenderContext& ctx) const {
+    ctx.registry = &m_render_registry;
     ctx.terrain_roughness_valid = m_terrainRoughnessValid;
     ctx.skinned_albedo_layer = skinned_albedo_layer();
     ctx.skinned_normal_layer = skinned_normal_layer();
-    ctx.material_lut = {m_materialLUT};
-    ctx.terrain_textures = {m_terrainTextureArray};
-    ctx.terrain_normals = {m_terrainNormalArray};
-    ctx.terrain_roughness = {m_terrainRoughnessArray};
-    ctx.skinned_textures = {m_skinnedTextureArray};
+    ctx.material_lut =
+        Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
+    ctx.terrain_textures = Gl::Resources::import_texture(
+        m_render_registry, "terrain_textures", m_terrainTextureArray, ViewDimension::Array2D);
+    ctx.terrain_normals = Gl::Resources::import_texture(
+        m_render_registry, "terrain_normals", m_terrainNormalArray, ViewDimension::Array2D);
+    ctx.terrain_roughness = Gl::Resources::import_texture(
+        m_render_registry, "terrain_roughness", m_terrainRoughnessArray, ViewDimension::Array2D);
+    ctx.skinned_textures = Gl::Resources::import_texture(
+        m_render_registry, "skinned_textures", m_skinnedTextureArray, ViewDimension::Array2D);
 }
 
 void SceneTextures::populate_lighting(RenderContext& ctx) const {
-    ctx.terrain_textures = {m_terrainTextureArray};
-    ctx.material_lut = {m_materialLUT};
+    ctx.registry = &m_render_registry;
+    ctx.terrain_textures = Gl::Resources::import_texture(
+        m_render_registry, "terrain_textures", m_terrainTextureArray, ViewDimension::Array2D);
+    ctx.material_lut =
+        Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
     ctx.emissive_lut_scale = kEmissiveLutScale;
-    ctx.aether_field = {Gl::Resources::name(m_render_registry, m_field)};
+    ctx.aether_field = m_field;
     ctx.aether_active = m_field_active;
     ctx.aether_polarity_active = m_field_active && m_field_dual;
     ctx.aether_extent = m_field_extent;

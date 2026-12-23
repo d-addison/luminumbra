@@ -17,6 +17,12 @@ constexpr auto kSurfaceOutputs = std::to_array<GLenum>({GL_COLOR_ATTACHMENT0,
                                                         GL_NONE,
                                                         GL_COLOR_ATTACHMENT5});
 
+TargetHandle presentation_target(RenderResourceRegistry& registry, u32 framebuffer) {
+    // Retire the last import even if the new offscreen request is invalid.
+    const auto live = framebuffer && glIsFramebuffer(framebuffer) ? framebuffer : 0u;
+    return Gl::Resources::import_target(registry, "presentation", live);
+}
+
 void viewport(Extent extent) {
     glViewport(0, 0, static_cast<GLsizei>(extent.width), static_cast<GLsizei>(extent.height));
 }
@@ -55,7 +61,7 @@ bool begin_plants(const RenderResourceRegistry& registry, const GBuffer& buffer,
     if (!bind_surface(registry, buffer))
         return false;
     // Leave motion untouched. Occlude authored emission when that plane exists.
-    glDrawBuffers(buffer.authored_texture ? 6 : 4, kSurfaceOutputs.data());
+    glDrawBuffers(buffer.authored() ? 6 : 4, kSurfaceOutputs.data());
     viewport(scene);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_GREATER);
@@ -152,19 +158,19 @@ bool prepare_output(RenderContext& ctx, const OffscreenTarget* redirect) {
     if (!ctx.registry)
         return false;
     ctx.offscreen_active = redirect != nullptr;
-    ctx.offscreen_fbo = redirect ? redirect->framebuffer() : 0;
+    ctx.preview_source = redirect ? redirect->preview : TargetHandle{};
+    ctx.preview_owner = redirect ? redirect->owner : std::weak_ptr<const RenderResourceRegistry>{};
+    const auto framebuffer = redirect ? redirect->framebuffer() : 0;
     ctx.offscreen_w = redirect ? redirect->extent.width : 0;
     ctx.offscreen_h = redirect ? redirect->extent.height : 0;
-    ctx.presentation = presentation_target(*ctx.registry, ctx.offscreen_fbo);
+    ctx.presentation = presentation_target(*ctx.registry, framebuffer);
     return !redirect || (ctx.presentation && ctx.offscreen_w && ctx.offscreen_h);
 }
 
 bool begin_debug_view(const RenderContext& ctx) {
-    if (!ctx.registry)
+    if (!ctx.presentation_valid())
         return false;
     const auto target = Gl::Resources::name(*ctx.registry, ctx.presentation);
-    if (ctx.offscreen_active ? !target : static_cast<bool>(ctx.presentation))
-        return false;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
     viewport({ctx.dest_width(), ctx.dest_height()});
     return true;

@@ -152,13 +152,9 @@ public:
         return name(registry, registry.renderbuffer(key));
     }
 
-    // Old GL passes still consume raw bindings in RenderContext. Keep that
-    // conversion out of the registry and never import owned storage twice.
-    static Rendering::TextureHandle
-    legacy_texture(RenderResourceRegistry& registry, std::string_view key, u32 object) {
-        if (registry.owns_texture(key))
-            return {name(registry, registry.texture(key))};
-        return {name(registry, import_texture(registry, key, object))};
+    template<ResourceKind K>
+    static u32 name(const RenderResourceRegistry* registry, Handle<K> handle) {
+        return registry ? name(*registry, handle) : 0;
     }
 
     static u32 sampled_name(const RenderResourceRegistry& registry,

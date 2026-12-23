@@ -1,4 +1,5 @@
 #include "../support/UniqueTempPath.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/DiagnosticTargets.h"
@@ -95,13 +96,14 @@ protected:
         pass_.init_shader(LUMINUMBRA_SOURCE_ROOT);
         pass_.init_buffers();
         CreateGBufferTargets(gbuffer_, registry_, 2, 2);
-        ASSERT_NE(gbuffer_.fbo_id, 0U);
+        ASSERT_NE(RenderProbe::Framebuffer(gbuffer_), 0U);
         ctx_.internal_width = 2;
         ctx_.internal_height = 2;
-        ctx_.gbuffer_position = adopt_texture(gbuffer_.position_texture);
-        ctx_.gbuffer_normal = adopt_texture(gbuffer_.normal_texture);
-        ctx_.gbuffer_albedo = adopt_texture(gbuffer_.albedo_texture);
-        ctx_.gbuffer_depth = adopt_texture(gbuffer_.depth_texture);
+        ctx_.gbuffer_position = gbuffer_.position();
+        ctx_.registry = &registry_;
+        ctx_.gbuffer_normal = gbuffer_.normal();
+        ctx_.gbuffer_albedo = gbuffer_.albedo();
+        ctx_.fullscreen.sampled_depth = gbuffer_.depth();
         const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
         const auto vertex = (root / "g_buffer.vert").string();
         const auto fragment = (root / "g_buffer.frag").string();
@@ -175,14 +177,14 @@ protected:
             glVertexAttrib4fv(column, value.data());
         }
         glVertexAttrib4f(4, 1.0f, 1.0f, 1.0f, 1.0f);
-        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer_.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer_));
         glViewport(0, 0, 2, 2);
         glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_GREATER);
         glDepthMask(GL_TRUE);
         const float depth = coverage == Coverage::Occluded ? 0.75f : 0.25f;
-        glClearTexImage(gbuffer_.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        glClearTexImage(RenderProbe::DepthImage(gbuffer_), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
         glEnable(GL_SCISSOR_TEST);
         glScissor(1, 0, 1, 1);
         glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 1);
@@ -224,7 +226,7 @@ protected:
                         .pass = DiagnosticPass::GBuffer,
                         .provenance = DiagnosticProvenance::Mesh});
         // Seed one bounded 2x2 capture with exact identities and known AOV values.
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer_.fbo_id);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer_));
         GLint identity_texture = 0;
         glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
                                               GL_COLOR_ATTACHMENT6,
@@ -260,9 +262,11 @@ protected:
         const std::array<float, 4> normal{0.5f, 0.5f, 0, 17.0f / 255};
         const std::array<float, 4> albedo{0.2f, 0.4f, 0.6f, 1};
         const float depth = 0.25f;
-        glClearTexImage(gbuffer_.normal_texture, 0, GL_RGBA, GL_FLOAT, normal.data());
-        glClearTexImage(gbuffer_.albedo_texture, 0, GL_RGBA, GL_FLOAT, albedo.data());
-        glClearTexImage(gbuffer_.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        glClearTexImage(
+            RenderProbe::Name(gbuffer_, gbuffer_.normal()), 0, GL_RGBA, GL_FLOAT, normal.data());
+        glClearTexImage(
+            RenderProbe::Name(gbuffer_, gbuffer_.albedo()), 0, GL_RGBA, GL_FLOAT, albedo.data());
+        glClearTexImage(RenderProbe::DepthImage(gbuffer_), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
         capture->detach();
         ASSERT_EQ(capture->complete(),
                   coverage == Coverage::Complete || coverage == Coverage::Unknown);
@@ -338,13 +342,14 @@ protected:
                               .rg = {1, 0}});
     }
     void DrawLaterStages() {
-        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer_.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer_));
         glViewport(0, 0, 2, 2);
         glDisable(GL_CULL_FACE);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         const std::array<float, 3> position{0, 0, -1};
-        glClearTexImage(gbuffer_.position_texture, 0, GL_RGB, GL_FLOAT, position.data());
+        glClearTexImage(
+            RenderProbe::Name(gbuffer_, gbuffer_.position()), 0, GL_RGB, GL_FLOAT, position.data());
         const std::array<GLenum, 4> surface_buffers{
             GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
         glDrawBuffers(static_cast<GLsizei>(surface_buffers.size()), surface_buffers.data());
@@ -363,10 +368,11 @@ protected:
         ASSERT_NE(capture, nullptr);
         GLuint texture = surface_identity_;
         if (forward) {
-            ASSERT_TRUE(
-                capture->attach_forward(gbuffer_.fbo_id, gbuffer_.position_texture, {2, 2}));
+            ASSERT_TRUE(capture->attach_forward(RenderProbe::Framebuffer(gbuffer_),
+                                                RenderProbe::Name(gbuffer_, gbuffer_.position()),
+                                                {2, 2}));
             GLint contributor_texture = 0;
-            glGetNamedFramebufferAttachmentParameteriv(gbuffer_.fbo_id,
+            glGetNamedFramebufferAttachmentParameteriv(RenderProbe::Framebuffer(gbuffer_),
                                                        GL_COLOR_ATTACHMENT6,
                                                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
                                                        &contributor_texture);
@@ -400,7 +406,8 @@ protected:
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         // Reversed-Z clear depth of zero: the soft-particle fade must not remove the fixture.
         const float clear_depth = 0.0f;
-        glClearTexImage(gbuffer_.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear_depth);
+        glClearTexImage(
+            RenderProbe::DepthImage(gbuffer_), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear_depth);
         const Luminumbra::TestSupport::ScopedTempFile emitter("particle-capture-", ".json");
         {
             std::ofstream out(emitter.Path());
@@ -420,7 +427,7 @@ protected:
         particles_.rebuild_emitter_descriptors(1337, 120);
         particles_.update(.25f);
         ASSERT_GT(particles_.frame_instance_count(), 0u);
-        ctx_.lit_scene = FboHandle{lit_fbo_};
+        ctx_.fullscreen.scene.target = RenderProbe::Target(ctx_, lit_fbo_);
         ctx_.point_lights = &no_lights_;
         ctx_.sky_ambient_color = {.3f, .3f, .3f};
     }
@@ -1090,10 +1097,10 @@ TEST(DiagnosticInspector, FinalizationResolvesCurrentGBufferAttachments) {
                                        "RenderContext RenderPipeline::make_debug_view_context(",
                                        "RenderContext RenderPipeline::make_ground_decal_context(");
     EXPECT_NE(context.find("const GBuffer& gb = m_gbuffer_pass->gbuffer();"), std::string::npos);
-    EXPECT_NE(context.find("gb.position_texture"), std::string::npos);
-    EXPECT_NE(context.find("gb.normal_texture"), std::string::npos);
-    EXPECT_NE(context.find("gb.albedo_texture"), std::string::npos);
-    EXPECT_NE(context.find("gb.depth_texture"), std::string::npos);
+    EXPECT_NE(context.find("gb.position()"), std::string::npos);
+    EXPECT_NE(context.find("gb.normal()"), std::string::npos);
+    EXPECT_NE(context.find("gb.albedo()"), std::string::npos);
+    EXPECT_NE(context.find("gb.depth()"), std::string::npos);
 }
 
 TEST(DiagnosticInspector, EmptyRepeatedAndAbandonedFramesCannotPublish) {
@@ -1704,17 +1711,18 @@ protected:
         ASSERT_FALSE(HasFatalFailure());
         Pass::controls() = {};
         CreateGBufferTargets(gbuffer_, registry_, 9, 9);
-        ASSERT_NE(gbuffer_.fbo_id, 0U);
+        ASSERT_NE(RenderProbe::Framebuffer(gbuffer_), 0U);
         pass_.init_shader(LUMINUMBRA_SOURCE_ROOT);
         pass_.init_buffers();
         ctx_.screen_width = 18;
         ctx_.screen_height = 18;
         ctx_.internal_width = 9;
         ctx_.internal_height = 9;
-        ctx_.gbuffer_normal = {gbuffer_.normal_texture};
-        ctx_.gbuffer_albedo = {gbuffer_.albedo_texture};
-        ctx_.gbuffer_depth = {gbuffer_.depth_texture};
-        ctx_.gbuffer_position = {gbuffer_.position_texture};
+        ctx_.gbuffer_normal = gbuffer_.normal();
+        ctx_.registry = &registry_;
+        ctx_.gbuffer_albedo = gbuffer_.albedo();
+        ctx_.fullscreen.sampled_depth = gbuffer_.depth();
+        ctx_.gbuffer_position = gbuffer_.position();
         ctx_.frame_index = 123;
         ctx_.view[3][0] = 7;
         ctx_.gbuffer_projection[0][0] = 2;
@@ -1729,7 +1737,7 @@ protected:
     void TearDown() override {
         pass_.destroy_buffers();
         pass_.reset_shader();
-        if (gbuffer_.fbo_id != 0) {
+        if (RenderProbe::Framebuffer(gbuffer_) != 0) {
             DestroyGBufferTargets(gbuffer_, registry_);
         }
         Pass::controls() = {};
@@ -1738,9 +1746,17 @@ protected:
     void paint_live(unsigned char red, unsigned char material, float depth) const {
         const std::array<unsigned char, 4> albedo = {red, 128, 255, 255};
         const std::array<unsigned char, 4> normal = {128, 128, 0, material};
-        glClearTexImage(gbuffer_.albedo_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, albedo.data());
-        glClearTexImage(gbuffer_.normal_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, normal.data());
-        glClearTexImage(gbuffer_.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        glClearTexImage(RenderProbe::Name(gbuffer_, gbuffer_.albedo()),
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        albedo.data());
+        glClearTexImage(RenderProbe::Name(gbuffer_, gbuffer_.normal()),
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        normal.data());
+        glClearTexImage(RenderProbe::DepthImage(gbuffer_), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
     }
     void capture(bool inspect, bool close_before_finish = false) {
         auto& control = Pass::controls();
@@ -1769,7 +1785,7 @@ protected:
                          .pass = DiagnosticPass::GBuffer,
                          .provenance = DiagnosticProvenance::Mesh});
         GLint identity_texture = 0;
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer_.fbo_id);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer_));
         glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
                                               GL_COLOR_ATTACHMENT6,
                                               GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
@@ -1843,7 +1859,7 @@ TEST_F(DiagnosticViewportGl, FreezeKeepsImageCameraAndDrawTableFromOneFrame) {
 TEST_F(DiagnosticViewportGl, ZoomIsNineNearestTexelsWithOnlyOnePixelReadback) {
     // An off-centre top-row texel detects orientation, neighbourhood and filtering mistakes.
     const std::array<unsigned char, 4> distinctive = {255, 0, 64, 255};
-    glBindTexture(GL_TEXTURE_2D, gbuffer_.albedo_texture);
+    glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(gbuffer_, gbuffer_.albedo()));
     glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, distinctive.data());
     InspectorReadbacks readbacks;
     capture(true);
@@ -2028,11 +2044,12 @@ TEST_F(DiagnosticViewportGl, MissingMismatchedAndPartialImagesRefuseWithoutPubli
         } else if (invalid == 1) {
             ctx_.gbuffer_albedo = {};
         } else if (invalid == 2) {
-            ctx_.gbuffer_depth = {};
+            ctx_.fullscreen.sampled_depth = {};
         } else if (invalid == 3) {
             ctx_.gbuffer_normal = ctx_.gbuffer_position; // Unsupported RGB format.
         } else {
-            ctx_.gbuffer_albedo = {partial}; // Correct format, incomplete extent.
+            ctx_.gbuffer_albedo = RenderProbe::Texture(
+                ctx_, "gbuffer_albedo", partial); // Correct format, incomplete extent.
         }
         auto& control = Pass::controls();
         control.frozen = true;
@@ -2059,7 +2076,7 @@ TEST_F(DiagnosticViewportGl, CornerZoomClampsEdgesAndKeepsTheRequestedPixelAtIts
     const std::array<std::array<unsigned char, 4>, 4> colors = {
         {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}}};
     const std::array<std::size_t, 4> outward_texel = {72, 80, 0, 8};
-    glBindTexture(GL_TEXTURE_2D, gbuffer_.albedo_texture);
+    glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(gbuffer_, gbuffer_.albedo()));
     for (std::size_t index = 0; index < corners.size(); ++index) {
         glTexSubImage2D(GL_TEXTURE_2D,
                         0,
@@ -2525,15 +2542,16 @@ TEST(RhiMigration, InspectorSnapshotAndZoom) {
     RenderResourceRegistry resources;
     GBuffer gb;
     CreateGBufferTargets(gb, resources, 9, 9);
-    ASSERT_NE(gb.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(gb), 0u);
     RenderContext ctx;
+    ctx.registry = &resources;
     ctx.internal_width = ctx.internal_height = 9;
     ctx.screen_width = ctx.screen_height = 18;
     ctx.frame_index = 42;
-    ctx.gbuffer_position = {gb.position_texture};
-    ctx.gbuffer_normal = {gb.normal_texture};
-    ctx.gbuffer_albedo = {gb.albedo_texture};
-    ctx.gbuffer_depth = {gb.depth_texture};
+    ctx.gbuffer_position = gb.position();
+    ctx.gbuffer_normal = gb.normal();
+    ctx.gbuffer_albedo = gb.albedo();
+    ctx.fullscreen.sampled_depth = gb.depth();
     Pass pass;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_buffers();
@@ -2558,7 +2576,7 @@ TEST(RhiMigration, InspectorSnapshotAndZoom) {
                      .chunk = {1, -3, 5},
                      .lod = 2,
                      .provenance = DiagnosticProvenance::Mesh});
-    scene.draw(gb.fbo_id, 9, 9, *variant);
+    scene.draw(RenderProbe::Framebuffer(gb), 9, 9, *variant);
     producer->detach();
     ASSERT_TRUE(producer->complete());
     Pass::end_frame(frame, ctx);
@@ -2609,8 +2627,8 @@ TEST(RhiMigration, InspectorSnapshotAndZoom) {
 
     control.frozen = true;
     ++ctx.frame_index;
-    glClearTexImage(gb.albedo_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glClearTexImage(gb.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glClearTexImage(RenderProbe::Name(gb, gb.albedo()), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glClearTexImage(RenderProbe::DepthImage(gb), 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
     ASSERT_TRUE(Pass::select_pixel(control, 0, 0, {18, 18, {18, 18}, 0, 0, 18, 18}));
     EXPECT_FALSE(control.zoom_texture);
     EXPECT_FALSE(pass.begin_frame(ctx));

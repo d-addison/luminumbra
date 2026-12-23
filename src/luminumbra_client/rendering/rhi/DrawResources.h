@@ -7,12 +7,9 @@ namespace Luminumbra::Rendering {
 struct RenderContext;
 class GBufferDiagnosticAttachment;
 struct TextureDesc;
-struct FrameBufferObject;
-struct SSAOData;
-
 namespace Rhi {
-// Transitional bridge for preview and direct pass hosts. Production builders
-// capture the shared scene, depth and geometry before timed submission.
+// Copy only the generations selected by the host. The encoder resolves them
+// against the submitting registry immediately before issuing commands.
 struct DrawInputs {
     FullscreenInputs shared;
     TextureHandle position, normal, albedo, material, motion, authored;
@@ -21,11 +18,7 @@ struct DrawInputs {
     TargetHandle depth_source;
 };
 DrawInputs draw_inputs(const RenderContext& ctx, RenderResourceRegistry& registry);
-// Publish the old inventory and replay records for consumers that have
-// not migrated. Submission always uses the checked handles above.
-void publish_scene(const RenderResourceRegistry&, FrameBufferObject&);
-void publish_occlusion(const RenderResourceRegistry&, SSAOData&);
-void publish_texture(const RenderResourceRegistry&, TextureHandle, u32&);
+OcclusionTargets occlusion_targets(const RenderResourceRegistry& registry);
 
 struct PositionMesh {
     GeometryHandle geometry;
@@ -34,7 +27,6 @@ struct PositionMesh {
 PositionMesh create_dome(RenderResourceRegistry&, std::span<const float, 108> positions);
 void destroy_dome(RenderResourceRegistry&, PositionMesh&);
 
-TargetHandle presentation_target(RenderResourceRegistry&, u32 framebuffer);
 TargetHandle create_dynamic_target(RenderResourceRegistry&, const char* label);
 void destroy_dynamic_target(RenderResourceRegistry&, TargetHandle&);
 void detach_color(const RenderResourceRegistry&, TargetHandle);

@@ -34,12 +34,14 @@
 #include "luminumbra_client/rendering/passes/LuminanceMeterPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
+#include "luminumbra_client/rendering/passes/PostPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
 #include "luminumbra_client/rendering/passes/SkyboxPass.h"
 #include "luminumbra_client/rendering/passes/SsaoPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/passes/TaauPass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
+#include "luminumbra_client/rendering/rhi/FrameStages.h"
 #include "luminumbra_client/rendering/rhi/GlassDraw.h"
 #include "luminumbra_client/rendering/rhi/Program.h"
 #include "luminumbra_client/rendering/rhi/Replay.h"
@@ -55,6 +57,7 @@
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
+#include "pass_resource_probe.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -101,7 +104,6 @@ using Luminumbra::Rendering::DebugViewPass;
 using Luminumbra::Rendering::GroundDecalPass;
 using Luminumbra::Rendering::RenderContext;
 using Luminumbra::Rendering::ScentFieldRenderMirror;
-using Luminumbra::Rendering::TextureHandle;
 
 struct PresentationClockGuard {
     Luminumbra::Client::PresentationClock saved = Luminumbra::Client::presentation_clock();
@@ -239,6 +241,179 @@ std::array<GLint, 9> PassBoundaryState() {
     return state;
 }
 
+TEST(RhiMigration, RebindDoesNotRedirect) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry resources;
+    RenderResourceRegistry foreign;
+    Rhi::SceneStorage scene(resources);
+    ASSERT_TRUE(scene.init_screen_quad());
+    LightingPass lighting;
+    lighting.init_lighting_fbo(resources, 8, 8);
+    PostPass post;
+    post.init(LUMINUMBRA_SOURCE_ROOT, resources);
+    const auto preview = Rhi::create_color(
+        resources, "preview", {8, 8}, Rhi::ColorFormat::RGBA16, Rhi::Sampling::Nearest, "preview");
+    ASSERT_TRUE(resources.valid(preview));
+    const auto bind_preview = [&] {
+        return Rhi::create_color_target(resources, "preview_target", "preview", "preview_target");
+    };
+    RenderContext ctx;
+    scene.populate_fullscreen(ctx);
+    ctx.screen_width = ctx.screen_height = ctx.offscreen_w = ctx.offscreen_h = 8;
+    ctx.offscreen_active = true;
+    ctx.exposure = 1.f;
+    ctx.presentation = bind_preview();
+    ASSERT_TRUE(resources.valid(ctx.presentation));
+    std::array<float, 8 * 8 * 4> pattern{};
+    for (std::size_t i = 0; i < pattern.size(); ++i)
+        pattern[i] = static_cast<float>(i + 1) / 256.f;
+    ASSERT_TRUE(
+        Rhi::upload_color(resources, "lighting_color", ctx.fullscreen.scene.color, pattern));
+    const auto read = [&](Rhi::TextureHandle image) {
+        std::array<std::uint16_t, 8 * 8 * 4> pixels{};
+        glGetTextureImage(RenderProbe::Name(ctx, image),
+                          0,
+                          GL_RGBA,
+                          GL_HALF_FLOAT,
+                          static_cast<GLsizei>(sizeof(pixels)),
+                          pixels.data());
+        return pixels;
+    };
+    const auto window = [] {
+        std::array<std::uint8_t, 8 * 8 * 4> pixels{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    lighting.copy_lighting_color_to_opaque_texture(ctx);
+    const auto composition = read(ctx.fullscreen.scene.color);
+    ASSERT_EQ(read(ctx.fullscreen.scene.opaque), composition);
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, true));
+    const auto graded = read(preview);
+    ctx.static_studio = true;
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, false));
+    const auto studio = read(preview);
+    ASSERT_NE(graded, studio);
+
+    const auto prepared = ctx;
+    ASSERT_TRUE(resources.release(prepared.presentation));
+    ctx.presentation = bind_preview();
+    ASSERT_TRUE(resources.valid(ctx.presentation));
+    ASSERT_FALSE(resources.valid(prepared.presentation));
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(.25f, .5f, .75f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const auto untouched = window();
+    const std::array<float, 4> clear{};
+    glClearTexImage(RenderProbe::Name(ctx, preview), 0, GL_RGBA, GL_FLOAT, clear.data());
+    const auto blank = read(preview);
+    ASSERT_NE(blank, studio);
+    EXPECT_FALSE(post.execute(prepared, prepared.presentation, false));
+    EXPECT_FALSE(post.execute(prepared, ctx.presentation, false));
+    auto borrowed = ctx;
+    borrowed.presentation = RenderProbe::Resources::import_target(
+        foreign, "other_target", RenderProbe::Name(ctx, ctx.presentation));
+    ASSERT_TRUE(foreign.valid(borrowed.presentation));
+    EXPECT_FALSE(post.execute(borrowed, borrowed.presentation, false));
+    borrowed = ctx;
+    borrowed.fullscreen.scene.color = RenderProbe::Resources::import_texture(
+        foreign, "other_image", RenderProbe::Name(ctx, ctx.fullscreen.scene.color));
+    ASSERT_TRUE(foreign.valid(borrowed.fullscreen.scene.color));
+    EXPECT_FALSE(post.execute(borrowed, borrowed.presentation, false));
+    EXPECT_EQ(window(), untouched);
+    EXPECT_EQ(read(preview), blank);
+
+    glClearTexImage(
+        RenderProbe::Name(ctx, ctx.fullscreen.scene.opaque), 0, GL_RGBA, GL_FLOAT, clear.data());
+    scene.populate_fullscreen(ctx);
+    lighting.copy_lighting_color_to_opaque_texture(ctx);
+    EXPECT_EQ(read(ctx.fullscreen.scene.opaque), composition);
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, false));
+    EXPECT_EQ(read(preview), studio);
+    ctx.static_studio = false;
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, true));
+    EXPECT_EQ(read(preview), graded);
+
+    // Exercise the same deferred lighting and neutral presentation as the static preview host.
+    lighting.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(lighting.shader()->IsValid());
+    Camera camera;
+    RenderViewDescription description;
+    description.width = description.height = 8;
+    description.revision = 1;
+    description.near_plane = camera.GetNearPlane();
+    description.far_plane = camera.GetFarPlane();
+    const auto view_matrix = camera.GetViewMatrix();
+    const auto projection = camera.GetProjectionMatrix(8, 8);
+    std::copy_n(glm::value_ptr(view_matrix), 16, description.view.begin());
+    std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
+    const auto view = RenderView::Validate(description);
+    const auto surface = Rhi::create_color(resources,
+                                           "gbuffer_depth",
+                                           {8, 8},
+                                           Rhi::ColorFormat::RGBA16,
+                                           Rhi::Sampling::Nearest,
+                                           "studio_surface");
+    ASSERT_TRUE(resources.valid(surface));
+    glClearTexImage(RenderProbe::Name(ctx, surface), 0, GL_RGBA, GL_FLOAT, clear.data());
+    scene.populate_fullscreen(ctx);
+    std::size_t draws = 0;
+    ctx.lighting_draws = &draws;
+    ctx.render_view = &view;
+    ctx.static_studio = true;
+    ctx.studio_background = {.25f, .5f, .75f};
+    ctx.authored_surface = surface;
+    ctx.sun.direction = {0, -1, 0};
+    lighting.execute(ctx);
+    ASSERT_EQ(draws, 1u);
+    const auto lit = read(ctx.fullscreen.scene.color);
+    ASSERT_NE(lit, blank);
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, false, 1));
+    const auto frame = read(preview);
+    ASSERT_NE(frame, blank);
+
+    const auto old_scene = ctx;
+    lighting.destroy_lighting_fbo(resources);
+    lighting.init_lighting_fbo(resources, 8, 8);
+    ASSERT_FALSE(resources.valid(old_scene.fullscreen.scene.target));
+    scene.populate_fullscreen(ctx);
+    glClearTexImage(
+        RenderProbe::Name(ctx, ctx.fullscreen.scene.color), 0, GL_RGBA, GL_FLOAT, clear.data());
+    glClearTexImage(RenderProbe::Name(ctx, preview), 0, GL_RGBA, GL_FLOAT, clear.data());
+    lighting.execute(old_scene);
+    EXPECT_EQ(draws, 1u);
+    EXPECT_FALSE(post.execute(old_scene, old_scene.presentation, false, 1));
+    EXPECT_EQ(read(ctx.fullscreen.scene.color), blank);
+    EXPECT_EQ(read(preview), blank);
+    lighting.execute(ctx);
+    ASSERT_EQ(draws, 2u);
+    EXPECT_EQ(read(ctx.fullscreen.scene.color), lit);
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, false, 1));
+    EXPECT_EQ(read(preview), frame);
+
+    // A redirected preview has its own lifetime, independent of the local import.
+    const auto owner = std::make_shared<RenderResourceRegistry>();
+    ASSERT_TRUE(Rhi::create_color(
+        *owner, "display", {8, 8}, Rhi::ColorFormat::RGBA16, Rhi::Sampling::Nearest, "display"));
+    const Rhi::FrameStages::OffscreenTarget redirect{
+        .extent = {8, 8},
+        .preview = Rhi::create_color_target(*owner, "target", "display", "target"),
+        .owner = owner};
+    ASSERT_TRUE(Rhi::FrameStages::prepare_output(ctx, &redirect));
+    ASSERT_TRUE(post.execute(ctx, ctx.presentation, false, 1));
+    ASSERT_TRUE(owner->release(redirect.preview));
+    ASSERT_TRUE(Rhi::create_color_target(*owner, "target", "display", "target"));
+    ASSERT_TRUE(resources.valid(ctx.presentation));
+    EXPECT_FALSE(post.execute(ctx, ctx.presentation, false, 1));
+    EXPECT_FALSE(Rhi::FrameStages::begin_debug_view(ctx));
+    EXPECT_EQ(window(), untouched);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    post.destroy(resources);
+    lighting.destroy_lighting_fbo(resources);
+}
+
 TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -271,7 +446,7 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
     lighting.init_shader(LUMINUMBRA_SOURCE_ROOT);
     lighting.init_lighting_fbo(resources, 32, 32);
     skybox.init_shader(LUMINUMBRA_SOURCE_ROOT);
-    skybox.init_geometry();
+    skybox.init_geometry(&resources);
     ASSERT_TRUE(lighting.shader()->IsValid());
     ASSERT_TRUE(skybox.shader()->IsValid());
     constexpr std::array<float, 20> vertices{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
@@ -305,14 +480,16 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
     WeatherRenderState weather;
     std::size_t sky_draws = 0;
     RenderContext ctx;
+    ctx.registry = &resources;
+    ctx.fullscreen.scene = resources.lit_scene();
     ctx.screen_width = ctx.screen_height = 32;
     ctx.camera = &camera;
     ctx.render_view = &view;
     ctx.static_studio = true;
     ctx.studio_background = {0.25f, 0.5f, 0.75f};
-    ctx.authored_surface = TextureHandle{input};
-    ctx.gbuffer_depth = TextureHandle{input};
-    ctx.screen_quad_vao = quad;
+    ctx.authored_surface = RenderProbe::Texture(ctx, "authored_surface", input);
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", input);
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad);
     ctx.isolation = &isolation;
     ctx.weather_state = &weather;
     ctx.skybox_draw_counter = &sky_draws;
@@ -364,8 +541,9 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                     const auto state = PassBoundaryState();
                     const RenderTarget output =
                         dome ? target
-                             : RenderTarget{lighting.lighting_fbo().color_texture,
-                                            lighting.lighting_fbo().fbo_id,
+                             : RenderTarget{RenderProbe::Name(lighting.lighting_fbo(),
+                                                              lighting.lighting_fbo().scene.color),
+                                            RenderProbe::Framebuffer(lighting.lighting_fbo()),
                                             32,
                                             32};
                     const auto pixels = ReadTarget(output);
@@ -388,7 +566,10 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
         glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
         glDisable(GL_DEPTH_TEST);
         const auto draws = sky_draws;
-        EXPECT_EQ(skybox.execute_dome(ctx, camera, {.cull_enabled = GL_TRUE}, target.tex),
+        EXPECT_EQ(skybox.execute_dome(ctx,
+                                      camera,
+                                      {.cull_enabled = GL_TRUE},
+                                      RenderProbe::Texture(ctx, "dome", target.tex)),
                   expect_hit);
         EXPECT_EQ(sky_draws, draws + (expect_hit ? 0U : 1U));
         return ReadTarget(target);
@@ -439,8 +620,10 @@ TEST(PassContext, FoliageKnownAndExternalEntriesAreEquivalentOnBothBackends) {
     } target_cleanup{target};
     Camera camera({8, 12.4f, 8}, {0, 1, 0}, 35, -18);
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    ctx.registry = &fixture_resources;
     ctx.screen_width = ctx.screen_height = 64;
-    ctx.lit_scene = FboHandle{target.fbo};
+    ctx.fullscreen.scene.target = RenderProbe::Target(ctx, target.fbo);
     ctx.sun.direction = {0, -1, 0};
     ctx.sun.color = {1, 1, 1};
     ctx.sun.intensity = 1;
@@ -510,7 +693,8 @@ TEST(PassContext, FoliageKnownAndExternalEntriesAreEquivalentOnBothBackends) {
         }
         // Missing target, disabled pass and missing shader all retain the no-op boundary.
         for (const int phase : {0, 1, 2}) {
-            ctx.lit_scene = phase == 0 ? FboHandle{} : FboHandle{target.fbo};
+            ctx.fullscreen.scene.target = phase == 0 ? RenderProbe::Rhi::TargetHandle{}
+                                                     : RenderProbe::Target(ctx, target.fbo);
             pass.set_enabled(phase != 1);
             if (phase == 2)
                 pass.reset_shader();
@@ -520,7 +704,7 @@ TEST(PassContext, FoliageKnownAndExternalEntriesAreEquivalentOnBothBackends) {
             EXPECT_EQ(pass.execute_external(ctx, camera), 0u);
             EXPECT_EQ(PassBoundaryState(), before);
         }
-        ctx.lit_scene = FboHandle{target.fbo};
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, target.fbo);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
@@ -786,7 +970,7 @@ TEST(PassContext, GBufferKnownAndExternalEntriesAreEquivalentOnBothBackends) {
     ctx.screen_width = ctx.screen_height = extent;
     ctx.frustum_planes = planes;
     ctx.isolation = &isolation;
-    ctx.material_lut = TextureHandle{material};
+    ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", material);
     GBufferPassInput input;
     input.root_path = LUMINUMBRA_SOURCE_ROOT;
     input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
@@ -802,7 +986,7 @@ TEST(PassContext, GBufferKnownAndExternalEntriesAreEquivalentOnBothBackends) {
         // Five RGBA attachments and depth, bounded by this 32 x 32 fixture.
         constexpr std::size_t pixels = extent * extent;
         std::vector<float> data(pixels * 21);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pass.gbuffer()));
         for (unsigned attachment = 0; attachment < 5; ++attachment) {
             glReadBuffer(GL_COLOR_ATTACHMENT0 + attachment);
             glReadPixels(
@@ -911,9 +1095,11 @@ TEST(PassContext, ParticleKnownAndExternalEntriesAreEquivalent) {
     Camera camera({0, 2, 0}, {0, 1, 0}, -90, 0);
     const std::vector<PointLight> lights;
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    ctx.registry = &fixture_resources;
     ctx.screen_width = ctx.screen_height = 64;
-    ctx.lit_scene = FboHandle{target.fbo};
-    ctx.gbuffer_depth = TextureHandle{depth};
+    ctx.fullscreen.scene.target = RenderProbe::Target(ctx, target.fbo);
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", depth);
     ctx.point_lights = &lights;
     ctx.sky_ambient_color = {.3f, .3f, .3f};
     for (const bool alpha : {false, true}) {
@@ -967,7 +1153,8 @@ TEST(PassContext, ParticleKnownAndExternalEntriesAreEquivalent) {
     }
     // Missing target, empty instances, missing shader and destroyed buffers are true no-ops.
     for (const int phase : {0, 1, 2, 3}) {
-        ctx.lit_scene = phase == 0 ? FboHandle{} : FboHandle{target.fbo};
+        ctx.fullscreen.scene.target =
+            phase == 0 ? RenderProbe::Rhi::TargetHandle{} : RenderProbe::Target(ctx, target.fbo);
         if (phase == 1) {
             pass.clear_emitters();
             pass.update(0);
@@ -1057,7 +1244,7 @@ TEST(PassContext, FloatDepthFramebuffersSurviveResizeAndRenderScaleChange) {
         const auto& gbuffer = pipeline.gbuffer();
         const auto& lighting = pipeline.lighting_fbo();
         GLint value = 0;
-        glBindTexture(GL_TEXTURE_2D, gbuffer.depth_texture);
+        glBindTexture(GL_TEXTURE_2D, RenderProbe::DepthImage(gbuffer));
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &value);
         EXPECT_EQ(value, GL_DEPTH_COMPONENT32F);
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &value);
@@ -1067,27 +1254,27 @@ TEST(PassContext, FloatDepthFramebuffersSurviveResizeAndRenderScaleChange) {
         std::array<float, 4> border{};
         glGetTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border.data());
         EXPECT_EQ(border, (std::array<float, 4>{0, 0, 0, 0}));
-        glBindRenderbuffer(GL_RENDERBUFFER, lighting.depth_texture);
+        glBindRenderbuffer(GL_RENDERBUFFER, RenderProbe::DepthImage(lighting));
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &value);
         EXPECT_EQ(value, GL_DEPTH_COMPONENT32F);
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &value);
         EXPECT_EQ(value, width);
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &value);
         EXPECT_EQ(value, height);
-        for (GLuint fbo : {gbuffer.fbo_id, lighting.fbo_id}) {
+        for (GLuint fbo : {RenderProbe::Framebuffer(gbuffer), RenderProbe::Framebuffer(lighting)}) {
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             EXPECT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
         }
         // Blitting depth requires matching formats, not just individually complete FBOs.
-        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
         glDepthMask(GL_TRUE);
         glClearDepth(0.125);
         glClear(GL_DEPTH_BUFFER_BIT);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, gbuffer.fbo_id);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, lighting.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(lighting));
         glBlitFramebuffer(
             0, 0, width, height, 0, 0, width, height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, lighting.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(lighting));
         float copied = 0;
         glReadPixels(width / 2, height / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &copied);
         EXPECT_FLOAT_EQ(copied, 0.125f);
@@ -1144,7 +1331,9 @@ TEST(PassContext, GlassUsesSharedRenderbufferDepthAndSurvivesRecreation) {
     panes[0].model = glm::mat4(1);
     panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
     panes[0].thickness = 1;
-    GlassOitPassInput input{&panes, pane_vao, LUMINUMBRA_SOURCE_ROOT};
+    RenderResourceRegistry pane_resources;
+    GlassOitPassInput input{
+        &panes, RenderProbe::Pane(pane_resources, pane_vao), LUMINUMBRA_SOURCE_ROOT};
     for (int extent : {16, 32}) {
         const RenderTarget target = MakeTarget(extent, extent);
         const GLuint opaque = MakeFloatTexture(
@@ -1160,13 +1349,14 @@ TEST(PassContext, GlassUsesSharedRenderbufferDepthAndSurvivesRecreation) {
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
         RenderContext ctx;
+        ctx.registry = &pane_resources;
         ctx.camera = &camera;
         ctx.screen_width = static_cast<unsigned>(extent);
         ctx.screen_height = static_cast<unsigned>(extent);
-        ctx.lit_scene = FboHandle{target.fbo};
-        ctx.lit_scene_depth = RenderbufferHandle{depth};
-        ctx.opaque_scene = TextureHandle{opaque};
-        ctx.screen_quad_vao = quad_vao;
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, target.fbo);
+        ctx.fullscreen.scene.depth = RenderProbe::Depth(ctx, depth);
+        ctx.fullscreen.scene.opaque = RenderProbe::Texture(ctx, "opaque_scene", opaque);
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad_vao);
         // Convert the synthetic identity projection's [-1,1] clip depth to
         // reversed [1,0], preserving the pane's screen footprint and depth .5.
         ctx.projection[2][2] = -0.5f;
@@ -1287,13 +1477,15 @@ TEST(PassContext, DebugViewAlbedoModeReadsGbufferAlbedoFromContext) {
     RenderTarget rt = MakeTarget(W, H);
 
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    ctx.registry = &fixture_resources;
     ctx.camera = nullptr; // near/far fall back to defaults (unused in Albedo mode)
     ctx.screen_width = W;
     ctx.screen_height = H;
-    ctx.gbuffer_albedo = TextureHandle{albedoTex};
-    ctx.gbuffer_position = TextureHandle{zeroTex};
-    ctx.gbuffer_normal = TextureHandle{zeroTex};
-    ctx.gbuffer_depth = TextureHandle{zeroTex};
+    ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", albedoTex);
+    ctx.gbuffer_position = RenderProbe::Texture(ctx, "gbuffer_position", zeroTex);
+    ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", zeroTex);
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", zeroTex);
 
     // OFF (mode None): true no-op, the target stays cleared black.
     pass.set_mode(DebugViewPass::None);
@@ -1367,10 +1559,12 @@ TEST(PassContext, GroundDecalTintsFromContextPositionAndScentMirror) {
     RenderTarget rt = MakeTarget(W, H);
 
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    ctx.registry = &fixture_resources;
     ctx.camera = nullptr; // inverse_view falls back to identity -> world == view
     ctx.screen_width = W;
     ctx.screen_height = H;
-    ctx.gbuffer_position = TextureHandle{posTex};
+    ctx.gbuffer_position = RenderProbe::Texture(ctx, "gbuffer_position", posTex);
 
     // update_scent uploads the RG16F mirror and flips active on.
     pass.update_scent(mirror);
@@ -1428,10 +1622,11 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
     pass.shadow_map().resolution = resolution;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_shadow_map(registry);
-    ASSERT_NE(pass.shadow_map().fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(pass.shadow_map()), 0u);
     ASSERT_EQ(glGetError(), GL_NO_ERROR) << "shadow initialization must use complete framebuffers";
     std::vector<unsigned char> tint(resolution * resolution * ShadowMap::CASCADE_COUNT * 4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, pass.tint_texture_array());
+    glBindTexture(GL_TEXTURE_2D_ARRAY,
+                  RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.tint));
     glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, tint.data());
     EXPECT_TRUE(std::all_of(tint.begin(), tint.end(), [](unsigned char v) { return v == 255; }))
         << "empty shadow tint must transmit all light in every cascade";
@@ -1454,8 +1649,11 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
         // An occluder from the previous frame has left every cascade occupied.
         // The next empty frame must restore visibility in every layer.
         const float stale_depth = 0.2f + 0.1f * static_cast<float>(frame);
-        glClearTexImage(
-            pass.shadow_map().depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &stale_depth);
+        glClearTexImage(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth),
+                        0,
+                        GL_DEPTH_COMPONENT,
+                        GL_FLOAT,
+                        &stale_depth);
         glDepthMask(GL_FALSE); // A preceding transparent pass may disable writes.
         glClearDepth(0.0);     // The shadow pass owns its depth-clear convention.
         pass.execute_external(ctx, input);
@@ -1467,7 +1665,8 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
         EXPECT_EQ(mode, GL_ZERO_TO_ONE);
         EXPECT_EQ(func, GL_GREATER);
         EXPECT_DOUBLE_EQ(clear, 0.0);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+        glBindTexture(GL_TEXTURE_2D_ARRAY,
+                      RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth));
         glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
         for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
@@ -1518,7 +1717,7 @@ TEST(PassContext, ShadowReuseInvalidatesMovedCastersLightCameraAndIndividualLaye
         pass.execute_external({}, input);
         EXPECT_EQ(draws, count);
         std::array<float, 8 * 8 * ShadowMap::CASCADE_COUNT> image{};
-        glGetTextureImage(pass.shadow_map().depth_texture_array,
+        glGetTextureImage(Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,
@@ -1669,7 +1868,8 @@ TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
         glCullFace(GL_BACK);
         pass.execute_external(ctx, input);
         EXPECT_EQ(terrainCalls, ShadowMap::CASCADE_COUNT);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+        glBindTexture(GL_TEXTURE_2D_ARRAY,
+                      RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth));
         glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
         // Reading the depth array replaced unit 3's alpha texture binding.
         glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
@@ -1719,7 +1919,8 @@ TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
     pass.execute_external(ctx, input);
     EXPECT_EQ(terrainCalls, 1);
     EXPECT_EQ(casterCalls, (std::array<int, ShadowMap::CASCADE_COUNT>{1, 0, 0, 0}));
-    glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+    glBindTexture(GL_TEXTURE_2D_ARRAY,
+                  RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth));
     glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
     glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
     EXPECT_FLOAT_EQ(depths[8 * resolution + 10], 1.0f);
@@ -2007,7 +2208,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     ctx.screen_width = ctx.screen_height = 16;
     ctx.frustum_planes = planes;
     ctx.isolation = &isolation;
-    ctx.material_lut = TextureHandle{material};
+    ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", material);
     GBufferPassInput input;
     input.root_path = LUMINUMBRA_SOURCE_ROOT;
     input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
@@ -2028,7 +2229,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     GBufferPass::ShadowCasterView view{.camera_position = glm::vec3(0),
                                        .time_seconds = 42.25f,
                                        .cascade = 0,
-                                       .static_model_texture_array = 0,
+                                       .static_model_texture_array = {},
                                        .static_model_tex = input.static_model_tex,
                                        .detail = &casterDetail};
     const auto populate = [&](const char* key, std::size_t count, const glm::vec3& position) {
@@ -2077,14 +2278,14 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         glGetUniformfv(caster.Id(), glGetUniformLocation(caster.Id(), "u_time"), &actualTime);
         EXPECT_EQ(actualAlpha, alpha);
         EXPECT_EQ(actualLayer,
-                  useAuthored && view.static_model_texture_array != 0 ? authored.albedoLayer : -1);
+                  useAuthored && view.static_model_texture_array ? authored.albedoLayer : -1);
         EXPECT_FLOAT_EQ(actualWind, wind);
         EXPECT_FLOAT_EQ(actualTime, view.time_seconds);
     };
     const auto expectCoverage = [&](bool covered) {
         caster.use();
         caster.setMat4("u_lightSpaceMatrix", glm::translate(glm::mat4(1), glm::vec3(0, 0, 3)));
-        glBindFramebuffer(GL_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(pass.gbuffer()));
         glViewport(0, 0, 16, 16);
         glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
         glDepthFunc(GL_LESS);
@@ -2134,7 +2335,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     expectMaterial(0, 0.0f);
     expectCoverage(false);
     useAuthored = true;
-    view.static_model_texture_array = array;
+    view.static_model_texture_array = RenderProbe::Array(resources, "caster", array);
     populate("procgen://tree_shadow_leaf", 1, {0, 0, -3});
     EXPECT_EQ(countCasters(), 1u);
     expectMaterial(3, 1.0f);
@@ -2143,7 +2344,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     EXPECT_EQ(countCasters(), 1u);
     expectMaterial(0, 1.0f);
     expectCoverage(false);
-    view.static_model_texture_array = 0;
+    view.static_model_texture_array = {};
     EXPECT_EQ(countCasters(), 1u);
     expectMaterial(2, .85f);
     expectCoverage(true);
@@ -2218,8 +2419,11 @@ TEST(PassContext, ShadowRejectsInvalidInputsBeforeClearingOrSubmitting) {
     glViewport(2, 3, 5, 7);
     glUseProgram(0);
     const float occupied = .375f;
-    glClearTexImage(
-        pass.shadow_map().depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &occupied);
+    glClearTexImage(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth),
+                    0,
+                    GL_DEPTH_COMPONENT,
+                    GL_FLOAT,
+                    &occupied);
     const auto reject = [&](const ShadowPass::CallerState& state) {
         pass.execute(context, input, state);
         EXPECT_EQ(submissions, 0u);
@@ -2230,7 +2434,7 @@ TEST(PassContext, ShadowRejectsInvalidInputsBeforeClearingOrSubmitting) {
         glGetIntegerv(GL_CURRENT_PROGRAM, &program);
         EXPECT_EQ(program, 0);
         std::array<float, 8 * 8 * ShadowMap::CASCADE_COUNT> depth{};
-        glGetTextureImage(pass.shadow_map().depth_texture_array,
+        glGetTextureImage(Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,
@@ -2254,12 +2458,14 @@ TEST(PassContext, ShadowRejectsInvalidInputsBeforeClearingOrSubmitting) {
     const std::vector<GlassPaneItem> panes(1);
     input.glass_items = &panes;
     GLuint buffer = 0;
-    glCreateVertexArrays(1, &input.glass_vao);
+    GLuint pane = 0;
+    glCreateVertexArrays(1, &pane);
+    input.pane = Rhi::Gl::Resources::import_geometry(registry, "shadow_quad", pane);
     glCreateBuffers(1, &buffer);
     glNamedBufferData(buffer, 5 * 3 * sizeof(float), nullptr, GL_STATIC_DRAW);
-    glVertexArrayVertexBuffer(input.glass_vao, 0, buffer, 0, 3 * sizeof(float));
-    glVertexArrayAttribFormat(input.glass_vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
-    glEnableVertexArrayAttrib(input.glass_vao, 0);
+    glVertexArrayVertexBuffer(pane, 0, buffer, 0, 3 * sizeof(float));
+    glVertexArrayAttribFormat(pane, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glEnableVertexArrayAttrib(pane, 0);
     reject(caller); // A sixth position would overrun the borrowed store.
     glNamedBufferData(buffer, 6 * 3 * sizeof(float), nullptr, GL_STATIC_DRAW);
     const auto borrowed = Rhi::shadow_quad(registry, input);
@@ -2268,11 +2474,12 @@ TEST(PassContext, ShadowRejectsInvalidInputsBeforeClearingOrSubmitting) {
     const auto stale = map.targets;
     pass.destroy_shadow_map(registry);
     EXPECT_FALSE(registry.valid(borrowed));
-    EXPECT_TRUE(glIsVertexArray(input.glass_vao));
-    glDeleteVertexArrays(1, &input.glass_vao);
+    EXPECT_TRUE(glIsVertexArray(pane));
+    glDeleteVertexArrays(1, &pane);
     glDeleteBuffers(1, &buffer);
     ASSERT_TRUE(pass.init_shadow_map(registry));
-    glClearTexImage(map.depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &occupied);
+    glClearTexImage(
+        RenderProbe::Name(map, map.targets.depth), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &occupied);
     const auto live = map.targets;
     map.targets = stale;
     reject(caller);
@@ -2327,7 +2534,7 @@ TEST(PassContext, ShadowKnownAndExternalRasterRestorationAreEquivalent) {
     };
     const std::vector<GlassPaneItem> glass{
         {.model = glm::mat4(1.0f), .tint = glm::vec3(0.25f, 0.5f, 0.75f), .thickness = 1.0f}};
-    input.glass_vao = cleanup.vao;
+    input.pane = Rhi::Gl::Resources::import_geometry(registry, "shadow_quad", cleanup.vao);
     // Three caller conventions, two entry points and four tint transitions.
     const std::array<ShadowPass::CallerState, 3> callers{
         ShadowPass::CallerState{.depth = {.function = Rhi::DepthCompare::Greater,
@@ -2378,18 +2585,20 @@ TEST(PassContext, ShadowKnownAndExternalRasterRestorationAreEquivalent) {
                 const auto index = static_cast<std::size_t>(phase);
                 auto depths = reference_depth[index];
                 auto tints = reference_tint[index];
-                glGetTextureImage(pass.shadow_map().depth_texture_array,
-                                  0,
-                                  GL_DEPTH_COMPONENT,
-                                  GL_FLOAT,
-                                  static_cast<GLsizei>(sizeof(depths)),
-                                  depths.data());
-                glGetTextureImage(pass.tint_texture_array(),
-                                  0,
-                                  GL_RGBA,
-                                  GL_UNSIGNED_BYTE,
-                                  static_cast<GLsizei>(sizeof(tints)),
-                                  tints.data());
+                glGetTextureImage(
+                    RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth),
+                    0,
+                    GL_DEPTH_COMPONENT,
+                    GL_FLOAT,
+                    static_cast<GLsizei>(sizeof(depths)),
+                    depths.data());
+                glGetTextureImage(
+                    RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.tint),
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    static_cast<GLsizei>(sizeof(tints)),
+                    tints.data());
                 if (external) {
                     EXPECT_EQ(depths, reference_depth[index]);
                     EXPECT_EQ(tints, reference_tint[index]);
@@ -2740,7 +2949,7 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     ASSERT_TRUE(pass.instanced_static_mesh_shader() &&
                 pass.instanced_static_mesh_shader()->IsValid());
     pass.init_gbuffer(resources, extent, extent);
-    ASSERT_NE(pass.gbuffer().fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(pass.gbuffer()), 0u);
 
     Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
     RenderViewDescription description;
@@ -2803,7 +3012,7 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     const auto render = [&] {
         pass.execute(context, entities, input);
         std::vector<float> depth(extent * extent), authored(extent * extent * 4);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pass.gbuffer()));
         glReadPixels(0, 0, extent, extent, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
         glReadBuffer(GL_COLOR_ATTACHMENT5);
         glReadPixels(0, 0, extent, extent, GL_RGBA, GL_FLOAT, authored.data());
@@ -2850,7 +3059,8 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     const auto sample = [&] {
         render();
         std::vector<float> pixels(extent * extent * 4);
-        EXPECT_TRUE(Rhi::Gl::read_texture_rgba32f(pass.gbuffer().albedo_texture, pixels));
+        EXPECT_TRUE(Rhi::Gl::read_texture_rgba32f(
+            RenderProbe::Name(pass.gbuffer(), pass.gbuffer().albedo()), pixels));
         return pixels[4 * (extent / 2 * extent + extent / 2)];
     };
     input.texture_pool = TexturePoolFor(6144 * kTextureMiB, 0, 512);
@@ -2884,7 +3094,7 @@ TEST(PassContext, AuthoredStaticDrawsRespectTerrainIsolation) {
     StaticDrawPass direct(LUMINUMBRA_SOURCE_ROOT);
     const StaticDrawPass::CallerState caller{
         .depth = {.function = GL_LEQUAL, .write_mask = GL_FALSE, .test_enabled = GL_FALSE},
-        .draw_framebuffer = pass.gbuffer().fbo_id};
+        .draw_framebuffer = RenderProbe::Framebuffer(pass.gbuffer())};
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, caller.draw_framebuffer);
     caller.depth.Restore();
     const auto expect_restored = [&] {
@@ -2963,7 +3173,7 @@ TEST(PassContext, SpecularAntialiasingSettingsReachAuthoredRoughness) {
     pass.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
     pass.init_gbuffer(resources, extent, extent);
-    ASSERT_NE(pass.gbuffer().fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(pass.gbuffer()), 0u);
 
     Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
     RenderViewDescription description;
@@ -3032,7 +3242,7 @@ TEST(PassContext, SpecularAntialiasingSettingsReachAuthoredRoughness) {
         pass.set_specular_antialiasing(aa);
         pass.execute(context, entities, input);
         std::array<float, 4> texel{};
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pass.gbuffer()));
         glReadBuffer(GL_COLOR_ATTACHMENT2);
         glReadPixels(extent / 2, extent / 2, 1, 1, GL_RGBA, GL_FLOAT, texel.data());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -3272,8 +3482,10 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     const auto target = MakeTarget(64, 64);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    ctx.registry = &fixture_resources;
     ctx.screen_width = ctx.screen_height = 64;
-    ctx.lit_scene = FboHandle{target.fbo};
+    ctx.fullscreen.scene.target = RenderProbe::Target(ctx, target.fbo);
     ctx.sun.direction = {0, -1, 0};
     ctx.sun.color = {1, 1, 1};
     ctx.sun.intensity = 1;
@@ -3369,13 +3581,18 @@ TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
     }
     Camera camera;
     RenderContext ctx;
+    ctx.registry = &resources;
+    ctx.occlusion = pass.ssao().targets;
     ctx.camera = &camera;
     ctx.screen_width = w;
     ctx.screen_height = h;
-    ctx.screen_quad_vao = quad;
-    ctx.gbuffer_position = TextureHandle{MakeFloatTexture(w, h, positions)};
-    ctx.gbuffer_depth = TextureHandle{MakeFloatTexture(w, h, depths)};
-    ctx.gbuffer_normal = TextureHandle{MakeFloatTexture(1, 1, {.5f, .5f, 0, 0})};
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad);
+    ctx.gbuffer_position =
+        RenderProbe::Texture(ctx, "gbuffer_position", MakeFloatTexture(w, h, positions));
+    ctx.fullscreen.sampled_depth =
+        RenderProbe::Texture(ctx, "gbuffer_depth", MakeFloatTexture(w, h, depths));
+    ctx.gbuffer_normal =
+        RenderProbe::Texture(ctx, "gbuffer_normal", MakeFloatTexture(1, 1, {.5f, .5f, 0, 0}));
     ctx.gbuffer_projection = camera.GetProjectionMatrix(w, h);
     ctx.gbuffer_inverse_projection = glm::inverse(ctx.gbuffer_projection);
     glViewport(0, 0, w, h);
@@ -3384,7 +3601,7 @@ TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
         pass.execute_ssao(ctx);
         pass.execute_blur(ctx);
         std::array<float, w * h> image{};
-        glGetTextureImage(pass.ssao().ssaoColorBufferBlur,
+        glGetTextureImage(RenderProbe::Name(pass.ssao(), pass.ssao().targets.blur),
                           0,
                           GL_RED,
                           GL_FLOAT,
@@ -3407,7 +3624,9 @@ TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
             }
         }
     }
-    for (GLuint texture : {ctx.gbuffer_position.id, ctx.gbuffer_normal.id, ctx.gbuffer_depth.id})
+    for (GLuint texture : {RenderProbe::Name(ctx, ctx.gbuffer_position),
+                           RenderProbe::Name(ctx, ctx.gbuffer_normal),
+                           RenderProbe::Name(ctx, ctx.fullscreen.sampled_depth)})
         glDeleteTextures(1, &texture);
     pass.destroy_ssao(resources);
     glDeleteBuffers(1, &buffer);
@@ -3432,7 +3651,7 @@ TEST(PassContext, SsaoReinitializationKeepsExactlyTheOriginalKernelAndNoise) {
     const auto original = pass.ssao().kernel;
     ASSERT_EQ(original.size(), 64u);
     std::array<float, 16 * 3> original_noise{};
-    glBindTexture(GL_TEXTURE_2D, pass.ssao().noiseTexture);
+    glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(pass.ssao(), pass.ssao().noise));
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_FLOAT, original_noise.data());
     // Both unchanged and changed extents use the same default-seeded stream.
     for (const unsigned width : {8u, 12u, 1u}) {
@@ -3441,7 +3660,7 @@ TEST(PassContext, SsaoReinitializationKeepsExactlyTheOriginalKernelAndNoise) {
         ASSERT_EQ(pass.ssao().kernel.size(), 64u);
         EXPECT_EQ(pass.ssao().kernel, original);
         std::array<float, 16 * 3> noise{};
-        glBindTexture(GL_TEXTURE_2D, pass.ssao().noiseTexture);
+        glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(pass.ssao(), pass.ssao().noise));
         glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_FLOAT, noise.data());
         EXPECT_EQ(noise, original_noise);
     }
@@ -3626,15 +3845,18 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         cleanup.inputs[2] = MakeFloatTexture(1, 1, {1, 1, 1, 1});
         cleanup.target = MakeTarget(static_cast<int>(input_width), static_cast<int>(input_height));
         RenderContext ctx;
+        ctx.registry = &resources;
         ctx.screen_width = output_width;
         ctx.screen_height = 8;
         ctx.internal_width = input_width;
         ctx.internal_height = input_height;
-        ctx.screen_quad_vao = cleanup.quad;
-        ctx.lit_scene_color = TextureHandle{cleanup.inputs[0]};
-        ctx.motion_vectors = TextureHandle{cleanup.inputs[1]};
-        ctx.gbuffer_depth = TextureHandle{cleanup.inputs[2]};
-        ctx.lit_scene = FboHandle{cleanup.target.fbo};
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, cleanup.quad);
+        ctx.fullscreen.scene.color =
+            RenderProbe::Texture(ctx, "lit_scene_color", cleanup.inputs[0]);
+        ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", cleanup.inputs[1]);
+        ctx.fullscreen.sampled_depth =
+            RenderProbe::Texture(ctx, "gbuffer_depth", cleanup.inputs[2]);
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, cleanup.target.fbo);
         const auto history = pass.history_state();
         const std::array<float, 4> seed{.25f, .5f, .75f, 1};
         for (GLuint texture : history.textures) {
@@ -4150,7 +4372,7 @@ TEST(PassContext, DeferredOnlyDiagnosticPolicyOmitsUnsupportedDrawsForOneAdmitte
     const auto trace = pipeline.frame_stage_trace();
     const auto read_depth = [&] {
         float depth = 0;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, pipeline.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pipeline.gbuffer()));
         glReadPixels(32, 24, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         return depth;
@@ -5228,6 +5450,7 @@ struct GlassPrewarmScene {
     GLuint opaque = 0;
     GLuint depth = 0;
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
     Luminumbra::Rendering::GlassOitPassInput input;
 
     explicit GlassPrewarmScene(GLenum target_format = GL_RGBA8) {
@@ -5259,7 +5482,7 @@ struct GlassPrewarmScene {
         panes[0].model = glm::mat4(1);
         panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
         panes[0].thickness = 1;
-        input = {&panes, pane_vao, LUMINUMBRA_SOURCE_ROOT};
+        input = {&panes, RenderProbe::Pane(fixture_resources, pane_vao), LUMINUMBRA_SOURCE_ROOT};
         target = MakeTarget(extent, extent, target_format);
         opaque = MakeFloatTexture(extent,
                                   extent,
@@ -5272,12 +5495,13 @@ struct GlassPrewarmScene {
         glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
         ctx.camera = &camera;
+        ctx.registry = &fixture_resources;
         ctx.screen_width = static_cast<unsigned>(extent);
         ctx.screen_height = static_cast<unsigned>(extent);
-        ctx.lit_scene = Luminumbra::Rendering::FboHandle{target.fbo};
-        ctx.lit_scene_depth = Luminumbra::Rendering::RenderbufferHandle{depth};
-        ctx.opaque_scene = TextureHandle{opaque};
-        ctx.screen_quad_vao = quad_vao;
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, target.fbo);
+        ctx.fullscreen.scene.depth = RenderProbe::Depth(ctx, depth);
+        ctx.fullscreen.scene.opaque = RenderProbe::Texture(ctx, "opaque_scene", opaque);
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad_vao);
         // Identity projection converted to reversed depth, as in the shared-depth test.
         ctx.projection[2][2] = -0.5f;
         ctx.projection[3][2] = 0.5f;
@@ -5346,8 +5570,8 @@ TEST(PassContext, CompiledKitMapsDriveHdrCutoutAndGlassAccumulation) {
     constexpr int side = GlassPrewarmScene::extent;
     constexpr int mid = side / 2;
     scene.input.glass_items = nullptr;
-    scene.input.glass_vao = 0;
-    RenderResourceRegistry resources;
+    scene.input.pane = {};
+    auto& resources = scene.fixture_resources;
     GBufferPass geometry;
     GlassOitPass glass;
     geometry.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -5382,7 +5606,7 @@ TEST(PassContext, CompiledKitMapsDriveHdrCutoutAndGlassAccumulation) {
         glClearColor(0, 0, 0, 0);
         const auto stats = geometry.execute_external(ctx, entities, input);
         EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, geometry.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(geometry.gbuffer()));
         float depth = 0;
         glReadPixels(mid, mid, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
         return depth;
@@ -5390,7 +5614,7 @@ TEST(PassContext, CompiledKitMapsDriveHdrCutoutAndGlassAccumulation) {
 
     // Linear emission before lighting. The green byte is sRGB mid-grey.
     ASSERT_GT(draw("lamp.lmesh", A::LMeshAlphaMode::Opaque), 0.f);
-    ASSERT_NE(geometry.gbuffer().authored_texture, 0u);
+    ASSERT_NE(RenderProbe::Name(geometry.gbuffer(), geometry.gbuffer().authored()), 0u);
     std::array<float, 4> sample{};
     glReadBuffer(GL_COLOR_ATTACHMENT5);
     glReadPixels(mid, mid, 1, 1, GL_RGBA, GL_FLOAT, sample.data());
@@ -5447,7 +5671,7 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
     GlassPrewarmScene scene;
     constexpr int side = GlassPrewarmScene::extent;
     scene.input.glass_items = nullptr;
-    scene.input.glass_vao = 0;
+    scene.input.pane = {};
     std::vector<float> stripes(side * side * 4, 1.f);
     for (std::size_t pixel = 0; pixel < stripes.size() / 4; ++pixel) {
         const float light = pixel % 8 < 4 ? .9f : .1f;
@@ -5455,7 +5679,7 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
     }
     glTextureSubImage2D(scene.opaque, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, stripes.data());
 
-    RenderResourceRegistry resources;
+    auto& resources = scene.fixture_resources;
     GBufferPass geometry;
     GlassOitPass glass;
     geometry.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -5500,7 +5724,7 @@ TEST(PassContext, RuntimeMeshGlassFiltersAndAttenuatesTheOpaqueSnapshot) {
         const auto stats = geometry.execute_external(ctx, entities, input);
         EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
         float depth = 1;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, geometry.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(geometry.gbuffer()));
         glReadPixels(side / 2, side / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
         EXPECT_FLOAT_EQ(depth, 0.f);
         scene.input.meshes = geometry.static_glass();
@@ -5707,21 +5931,22 @@ struct LightningPrewarmScene {
         lightning.flashes.entries[0] = {glm::vec2(-0.75f, 0.0f), 1.0f, true};
         lightning.flashes.count = 1;
         ctx.screen_width = static_cast<unsigned>(width);
+        ctx.registry = &registry;
         ctx.screen_height = 1;
         ctx.lightning_state = &lightning;
-        ctx.screen_quad_vao = quad_vao;
-        ctx.gbuffer_depth.id = depth;
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad_vao);
+        ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", depth);
     }
 
     // Clears the lighting color, runs the overlay and reads the first pixel back.
     std::array<float, 4> strike(Luminumbra::Rendering::LightingPass& lighting) {
-        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
         glViewport(0, 0, width, 1);
         glClearColor(0.25f, 0.25f, 0.25f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         lighting.execute_lightning_overlay(ctx);
         std::array<float, 4> pixel{};
-        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, pixel.data());
         return pixel;
@@ -5739,6 +5964,7 @@ TEST(PassContext, LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPi
         LightingPass lazy;
         lazy.init_shader(LUMINUMBRA_SOURCE_ROOT);
         lazy.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        scene.ctx.fullscreen.scene = scene.registry.lit_scene();
         ProgramCreations creations;
         lazy_pixel = scene.strike(lazy);
         EXPECT_EQ(creations.count, 1);
@@ -5750,6 +5976,7 @@ TEST(PassContext, LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPi
     LightingPass pass;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    scene.ctx.fullscreen.scene = scene.registry.lit_scene();
     {
         ProgramCreations creations;
         ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
@@ -5792,6 +6019,7 @@ TEST(PassContext, LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
     LightingPass pass;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    scene.ctx.fullscreen.scene = scene.registry.lit_scene();
     const int after_init = creations.count;
 
     // Frozen replay never initializes, through prewarm or through a strike.
@@ -6150,6 +6378,7 @@ TEST(PassContext, LightningFailedBuildStaysReloadableAndRendersAfterReload) {
         LightingPass clean;
         clean.init_shader(LUMINUMBRA_SOURCE_ROOT);
         clean.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        scene.ctx.fullscreen.scene = scene.registry.lit_scene();
         reference = scene.strike(clean);
         clean.destroy_lighting_fbo(scene.registry);
     }
@@ -6169,6 +6398,7 @@ TEST(PassContext, LightningFailedBuildStaysReloadableAndRendersAfterReload) {
         pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
         pass.m_root_path = root.path();
         pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        scene.ctx.fullscreen.scene = scene.registry.lit_scene();
         const ExpectGlShaderErrors expected;
         EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
         if (!unreadable) {
@@ -6202,6 +6432,7 @@ TEST(PassContext, LightningLayoutRejectionIsLatchedUntilExplicitReload) {
         LightingPass clean;
         clean.init_shader(LUMINUMBRA_SOURCE_ROOT);
         clean.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        scene.ctx.fullscreen.scene = scene.registry.lit_scene();
         reference = scene.strike(clean);
         clean.destroy_lighting_fbo(scene.registry);
     }
@@ -6216,6 +6447,7 @@ TEST(PassContext, LightningLayoutRejectionIsLatchedUntilExplicitReload) {
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.m_root_path = root.path();
     pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    scene.ctx.fullscreen.scene = scene.registry.lit_scene();
 
     // A reload before any build attempt stays lazy.
     {
@@ -6589,7 +6821,8 @@ TEST(HistoryStorageGl, IncompleteResizeLeavesTheOriginalMotionAttachmentLive) {
     EXPECT_TRUE(registry.valid(gbuffer.target));
     EXPECT_TRUE(registry.valid(gbuffer.images[4]));
     GLint width = 0;
-    glGetTextureLevelParameteriv(gbuffer.motion_vector_texture, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(
+        RenderProbe::Name(gbuffer, gbuffer.motion()), 0, GL_TEXTURE_WIDTH, &width);
     EXPECT_EQ(width, 16);
 
     auto stale = gbuffer;
@@ -6683,11 +6916,11 @@ void main() { color = vec4(step(vec2(0.5), coord), 1, 1); })";
     program.use();
     RenderContext ctx;
     scene.populate_fullscreen(ctx);
-    const auto inputs = Rhi::glass_inputs(ctx, registry, 0, scene.glass());
+    const auto inputs = Rhi::glass_inputs(ctx, registry, scene.glass());
     ShadowPassInput shadow;
     shadow.pane = scene.glass();
     EXPECT_EQ(Rhi::shadow_quad(registry, shadow), inputs.pane);
-    EXPECT_EQ(ctx.screen_quad_vao, Rhi::Gl::Resources::name(registry, scene.screen()));
+    EXPECT_EQ(ctx.fullscreen.quad, scene.screen());
     for (const bool screen : {true, false}) {
         const auto geometry = screen ? inputs.shared.quad : inputs.pane;
         ASSERT_TRUE(registry.valid(geometry));
@@ -6846,7 +7079,7 @@ TEST(RhiMigration, UploadRollbackAndQuads) {
     const auto submit = [&](const WaterRenderData& slot) {
         WaterPassInput input;
         input.draw_items.push_back({glm::mat4(1), slot.geometry, slot.element_count});
-        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
         glViewport(0, 0, 16, 16);
         return water.execute(ctx, input, camera);
     };

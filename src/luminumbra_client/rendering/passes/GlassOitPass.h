@@ -15,10 +15,9 @@ class Shader;
 
 struct GlassOitPassInput {
     const std::vector<GlassPaneItem>* glass_items = nullptr;
-    u32 glass_vao = 0; // Legacy direct hosts.
+    Rhi::GeometryHandle pane{};
     std::filesystem::path root_path;
     Rhi::GlassMeshes meshes{};
-    Rhi::GeometryHandle pane{};
 };
 
 // Weighted blended order-independent-transparency glass pass extracted from
@@ -69,9 +68,9 @@ public:
     // as the reveal target. Invalid donors and incomplete borrowed attachments fall
     // back to a private texture. The donor is used only when the targets are next
     // created, belongs to its owner (this pass never deletes it), and must be offered
-    // again after destroy_targets(). Zero, or never calling this, keeps a private
+    // again after destroy_targets(). An empty handle keeps a private
     // reveal texture.
-    void set_borrowed_reveal_target(u32 texture) {
+    void set_borrowed_reveal_target(Rhi::TextureHandle texture) {
         m_targets.offer(texture);
     }
 

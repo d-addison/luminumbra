@@ -6,10 +6,10 @@
 #include "RenderResourceHandles.h"
 #include "RenderResourceRegistry.h"
 #include "luminumbra/core/Types.h"
-#include "rhi/gl/LegacyResources.h"
 
 #include <cstddef>
 #include <glm/glm.hpp>
+#include <memory>
 #include <vector>
 
 // Group L `isolation` points at the harness IsolationConfig (fwd-decl only).
@@ -27,10 +27,6 @@ class SHIELD_WorldSystem;
 // the engine-owned seam: passes read what they declare from the context and write
 // to handles, with no access to RenderPipeline privates and no `friend`.
 //
-// Minimal during the FinalBlit pilot and grown additively as each
-// pass converts; fields are added, never removed, so a converting pass only ever
-// gains context it can read.
-
 namespace Luminumbra::Rendering {
 
 namespace Rhi {
@@ -56,7 +52,7 @@ struct RenderContext {
     bool static_studio = false;
     bool studio_reflections = false;
     glm::vec3 studio_background{0.02f, 0.025f, 0.03f};
-    TextureHandle authored_surface{}; // RGB emission, A authored-material selector
+    Rhi::TextureHandle authored_surface{}; // RGB emission, A authored-material selector
 
     float season_phase = 0.0f;
     float delta_time = 0.0f;
@@ -96,12 +92,26 @@ struct RenderContext {
     }
 
     // Offscreen-target state (  preview path). When active the
-    // final image is written to offscreen_fbo at offscreen_w/h instead of the
+    // final image is written to presentation at offscreen_w/h instead of the
     // default framebuffer.
     // An empty presentation handle is a window only when offscreen_active is false.
     Rhi::TargetHandle presentation{};
+    // An independently resized preview can retire its source after the local import.
+    Rhi::TargetHandle preview_source{};
+    std::weak_ptr<const RenderResourceRegistry> preview_owner{};
+    bool presentation_valid() const {
+        if (!registry)
+            return false;
+        if (!offscreen_active)
+            return !presentation && !preview_source;
+        if (!registry->valid(presentation))
+            return false;
+        if (!preview_source)
+            return true;
+        const auto source = preview_owner.lock();
+        return source && source->valid(preview_source);
+    }
     bool offscreen_active = false;
-    u32 offscreen_fbo = 0;
     u32 offscreen_w = 0;
     u32 offscreen_h = 0;
 
@@ -115,57 +125,33 @@ struct RenderContext {
     Rhi::TextureHandle sky_view{};
     Rhi::TextureHandle transmittance{};
 
-    // Direct GL bindings for the remaining passes. FinalBlit resolves the
-    // registry's lighting target to the presentation target.
-    FboHandle lit_scene{};
-
-    // ---  field-union (grown additively per converted pass) ---
-    // Group A: shared fullscreen-quad VAO (plain GL name, reused by every
-    // fullscreen pass: Ssao, Aerial, GodRays, Taau, Skybox-overlay, Lighting, Water).
-    u32 screen_quad_vao = 0;
-    // Group B: G-buffer attachment bindings.
-    TextureHandle gbuffer_position{};
-    TextureHandle gbuffer_normal{};
-    // SSAO quality selector (0 legacy, 1/2 GTAO, 3 half-res GTAO) <- m_ssao_quality.
+    Rhi::TargetHandle gbuffer_fbo{};
+    Rhi::TextureHandle gbuffer_position{};
+    Rhi::TextureHandle gbuffer_normal{};
+    Rhi::TextureHandle gbuffer_albedo{};
+    Rhi::TextureHandle gbuffer_material{};
+    Rhi::TextureHandle motion_vectors{};
+    Rhi::TextureHandle shadow_depth_array{};
+    Rhi::TextureHandle shadow_tint_array{};
+    Rhi::TextureHandle ssao_blur{};
+    Rhi::OcclusionTargets occlusion{};
     int ssao_quality = 0;
-
-    // Group B (remaining) — G-buffer attachment bindings.
-    TextureHandle gbuffer_albedo{};   // <- gbuffer().albedo_texture
-    TextureHandle gbuffer_material{}; // <- gbuffer().material_texture
-    TextureHandle gbuffer_depth{};    // D32F reversed-Z: near 1, cleared sky 0
-    TextureHandle motion_vectors{};   // <- gbuffer().motion_vector_texture
-    FboHandle gbuffer_fbo{};          // <- gbuffer().fbo_id
-
-    // Group C (remaining) — lighting/scene targets (lit_scene already present).
-    TextureHandle lit_scene_color{};      // <- lighting_fbo().color_texture
-    TextureHandle opaque_scene{};         // <- lighting_fbo().opaque_color_texture
-    RenderbufferHandle lit_scene_depth{}; // D32F reversed-Z, copied from G-buffer
-
-    // Group D — sky/atmosphere LUTs.
-    TextureHandle sky_view_lut{};      // <- m_sky_lut.sky_view_texture()
-    TextureHandle transmittance_lut{}; // <- m_sky_lut.transmittance_texture()
-    bool sky_lut_ready = false;        // <- m_sky_lut.ready()
-
-    // Group E (remaining) — shadow / SSAO reads.
-    TextureHandle shadow_depth_array{}; // conventional depth: near 0, cleared sky 1
-    // the tinted-transmission cascade (white = identity).
-    TextureHandle shadow_tint_array{}; // <- m_shadow_pass->tint_texture_array()
-    TextureHandle ssao_blur{};         // <- m_ssao_pass->ssao().ssaoColorBufferBlur
+    bool sky_lut_ready = false;
 
     Rhi::GBufferSamples gbuffer_samples(RenderResourceRegistry& resources) const;
     // Group F — terrain/material arrays (GBuffer + Lighting).
-    TextureHandle material_lut{};      // <- m_materialLUT
-    TextureHandle terrain_textures{};  // <- m_terrainTextureArray
-    TextureHandle terrain_normals{};   // <- m_terrainNormalArray
-    TextureHandle terrain_roughness{}; // <- m_terrainRoughnessArray
-    int terrain_roughness_valid = 0;   // <- m_terrainRoughnessValid
-    TextureHandle skinned_textures{};  // <- m_skinnedTextureArray
-    int skinned_albedo_layer = 0;      // <- m_skinnedAlbedoLayer
-    int skinned_normal_layer = 0;      // <- m_skinnedNormalLayer
+    Rhi::TextureHandle material_lut{};      // <- m_materialLUT
+    Rhi::TextureHandle terrain_textures{};  // <- m_terrainTextureArray
+    Rhi::TextureHandle terrain_normals{};   // <- m_terrainNormalArray
+    Rhi::TextureHandle terrain_roughness{}; // <- m_terrainRoughnessArray
+    int terrain_roughness_valid = 0;        // <- m_terrainRoughnessValid
+    Rhi::TextureHandle skinned_textures{};  // <- m_skinnedTextureArray
+    int skinned_albedo_layer = 0;           // <- m_skinnedAlbedoLayer
+    int skinned_normal_layer = 0;           // <- m_skinnedNormalLayer
 
     // Group G — aether field (Lighting).
-    TextureHandle aether_field{}; // <- m_aetherFieldTexture
-    bool aether_active = false;   // <- m_aetherFieldActive
+    Rhi::TextureHandle aether_field{}; // <- m_aetherFieldTexture
+    bool aether_active = false;        // <- m_aetherFieldActive
     //  ( -8): a dual RG32F upload is live — the glow
     // color mixes toward the polarity poles. false = untouched glow color
     // (pixel-identical), including for every single-channel upload.
@@ -254,9 +240,6 @@ struct RenderContext {
     const Systems::SHIELD_WorldSystem* world_system = nullptr;
 
     // Destination resolution helpers (screen vs offscreen preview target).
-    FboHandle dest_fbo() const {
-        return offscreen_active ? adopt_fbo(offscreen_fbo) : default_framebuffer();
-    }
     u32 dest_width() const {
         return offscreen_active ? offscreen_w : screen_width;
     }

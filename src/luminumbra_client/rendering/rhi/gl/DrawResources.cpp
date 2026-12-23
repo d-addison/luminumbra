@@ -1,8 +1,6 @@
 #include "../DrawResources.h"
-#include "../../FrameBufferObject.h"
 #include "../../GBufferTargets.h"
 #include "../../RenderContext.h"
-#include "../../passes/SsaoData.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -11,85 +9,33 @@
 
 namespace Luminumbra::Rendering::Rhi {
 DrawInputs draw_inputs(const RenderContext& ctx, RenderResourceRegistry& registry) {
-    using Gl::Resources;
-    DrawInputs inputs{};
-    // Never replace a captured handle on rejection. Some direct hosts build
-    // only legacy fields and don't share the pipeline's registry.
-    auto texture = [&](std::string_view key,
-                       Rendering::TextureHandle image,
-                       ViewDimension dimension = ViewDimension::Image2D) -> TextureHandle {
-        if (!image)
-            return {};
-        const auto owned = registry.texture(key);
-        if (owned && Resources::sampled_name(registry, owned, dimension) == image.id)
-            return owned;
-        return Resources::import_texture(registry, key, image.id, dimension);
-    };
-    if (ctx.fullscreen.quad || ctx.fullscreen.scene.target) {
-        inputs.shared = ctx.fullscreen;
-    } else {
-        auto& shared = inputs.shared;
-        // Forward geometry hosts have no fullscreen VAO. Importing zero would
-        // retire the quad already captured by later stages in this frame.
-        if (ctx.screen_quad_vao)
-            shared = Resources::fullscreen_inputs(registry, ctx.screen_quad_vao);
-        else
-            shared.scene = registry.lit_scene();
-        shared.sampled_depth = texture("gbuffer_depth", ctx.gbuffer_depth);
-        if (ctx.lit_scene.id && ctx.lit_scene.id != Resources::name(registry, shared.scene.target))
-            shared.scene.target =
-                Resources::import_target(registry, "external_scene", ctx.lit_scene.id);
-        if (ctx.lit_scene_color)
-            shared.scene.color = texture("lighting_color", ctx.lit_scene_color);
-        if (ctx.opaque_scene)
-            shared.scene.opaque = texture("lighting_opaque_color", ctx.opaque_scene);
-    }
-    inputs.position = texture("gbuffer_position", ctx.gbuffer_position);
-    inputs.normal = texture("gbuffer_normal", ctx.gbuffer_normal);
-    inputs.albedo = texture("gbuffer_albedo", ctx.gbuffer_albedo);
-    inputs.material = texture("gbuffer_material", ctx.gbuffer_material);
-    inputs.motion = texture("gbuffer_motion", ctx.motion_vectors);
-    inputs.authored = texture("gbuffer_authored", ctx.authored_surface);
-    inputs.shadows = texture("shadow_depth_array", ctx.shadow_depth_array, ViewDimension::Array2D);
-    inputs.tint = texture("shadow_tint_cascades", ctx.shadow_tint_array, ViewDimension::Array2D);
-    inputs.occlusion = texture("ssao_blur", ctx.ssao_blur);
-    inputs.terrain = texture("terrain_textures", ctx.terrain_textures, ViewDimension::Array2D);
-    inputs.material_lut = texture("material_lut", ctx.material_lut);
-    inputs.field = texture("aether_field", ctx.aether_field);
-    inputs.sky = ctx.sky_view ? ctx.sky_view : texture("sky_view_lut", ctx.sky_view_lut);
-    inputs.transmittance =
-        ctx.transmittance ? ctx.transmittance : texture("transmittance_lut", ctx.transmittance_lut);
-    if (ctx.gbuffer_fbo.id) {
-        inputs.depth_source = registry.fbo("gbuffer_fbo");
-        if (Resources::name(registry, inputs.depth_source) != ctx.gbuffer_fbo.id)
-            inputs.depth_source =
-                Resources::import_target(registry, "external_depth", ctx.gbuffer_fbo.id);
-    }
-    return inputs;
+    if (ctx.registry != &registry)
+        return {};
+    return {ctx.fullscreen,
+            ctx.gbuffer_position,
+            ctx.gbuffer_normal,
+            ctx.gbuffer_albedo,
+            ctx.gbuffer_material,
+            ctx.motion_vectors,
+            ctx.authored_surface,
+            ctx.shadow_depth_array,
+            ctx.shadow_tint_array,
+            ctx.ssao_blur,
+            ctx.terrain_textures,
+            ctx.material_lut,
+            ctx.aether_field,
+            ctx.sky_view,
+            ctx.transmittance,
+            ctx.gbuffer_fbo};
 }
 
-void publish_scene(const RenderResourceRegistry& registry, FrameBufferObject& scene) {
-    const auto handles = registry.lit_scene();
-    scene.fbo_id = Gl::Resources::name(registry, handles.target);
-    scene.color_texture = Gl::Resources::name(registry, handles.color);
-    scene.opaque_color_texture = Gl::Resources::name(registry, handles.opaque);
-    scene.depth_texture = Gl::Resources::name(registry, handles.depth);
-}
-
-void publish_occlusion(const RenderResourceRegistry& registry, SSAOData& ao) {
-    ao.fbo = Gl::Resources::target_name(registry, "ssao_fbo");
-    ao.blurFBO = Gl::Resources::target_name(registry, "ssao_blur_fbo");
-    ao.halfFBO = Gl::Resources::target_name(registry, "ssao_half_fbo");
-    ao.ssaoColorBuffer = Gl::Resources::texture_name(registry, "ssao_raw");
-    ao.ssaoColorBufferBlur = Gl::Resources::texture_name(registry, "ssao_blur");
-    ao.halfTex = Gl::Resources::texture_name(registry, "ssao_half");
-    ao.noiseTexture = Gl::Resources::texture_name(registry, "ssao_noise");
-}
-
-void publish_texture(const RenderResourceRegistry& registry,
-                     TextureHandle image,
-                     u32& destination) {
-    destination = Gl::Resources::name(registry, image);
+OcclusionTargets occlusion_targets(const RenderResourceRegistry& registry) {
+    return {registry.fbo("ssao_fbo"),
+            registry.fbo("ssao_blur_fbo"),
+            registry.fbo("ssao_half_fbo"),
+            registry.texture("ssao_raw"),
+            registry.texture("ssao_blur"),
+            registry.texture("ssao_half")};
 }
 
 PositionMesh create_dome(RenderResourceRegistry& registry, std::span<const float, 108> positions) {
@@ -117,12 +63,6 @@ void destroy_dome(RenderResourceRegistry& registry, PositionMesh& mesh) {
         glDeleteVertexArrays(1, &geometry);
     Gl::release_buffer(mesh.vertices);
     mesh = {};
-}
-
-TargetHandle presentation_target(RenderResourceRegistry& registry, u32 framebuffer) {
-    // Retire the last import even if the new offscreen request is invalid.
-    const auto live = framebuffer && glIsFramebuffer(framebuffer) ? framebuffer : 0u;
-    return Gl::Resources::import_target(registry, "presentation", live);
 }
 
 TargetHandle create_dynamic_target(RenderResourceRegistry& registry, const char* label) {

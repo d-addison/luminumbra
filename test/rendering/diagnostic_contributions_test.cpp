@@ -1,4 +1,5 @@
 #include "../support/UniqueTempPath.h"
+#include "pass_resource_probe.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
@@ -1818,9 +1819,11 @@ TEST_F(DiagnosticContributionsGl,
     Camera camera;
     const std::vector<glm::mat4> matrices(4, glm::mat4(1));
     RenderContext ctx;
+    ctx.registry = &registry;
+    ctx.fullscreen.scene = registry.lit_scene();
     GLuint vao = 0;
     glGenVertexArrays(1, &vao);
-    ctx.screen_quad_vao = vao;
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, vao);
     ctx.camera = &camera;
     ctx.screen_width = ctx.screen_height = 8;
     ctx.light_space_matrices = &matrices;
@@ -1832,14 +1835,15 @@ TEST_F(DiagnosticContributionsGl,
     lighting.execute(ctx);
     EXPECT_EQ(control.contribution_texture, 0U);
     lighting.init_lighting_fbo(registry, 8, 8);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+    ctx.fullscreen.scene = registry.lit_scene();
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
     glColorMaski(1, GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
     glEnablei(GL_BLEND, 1);
     lighting.execute(ctx, true);
     ASSERT_NE(control.contribution_texture, 0U);
     const GLuint retained = control.contribution_texture;
     EXPECT_EQ(control.contribution_view, Pass::Roughness);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
     GLint attachment = -1;
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
                                           GL_COLOR_ATTACHMENT1,
@@ -1857,7 +1861,7 @@ TEST_F(DiagnosticContributionsGl,
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, retained, 0);
     lighting.execute(ctx);
     EXPECT_EQ(control.contribution_texture, 0U);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
     GLint occupied = 0;
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
                                           GL_COLOR_ATTACHMENT1,
@@ -2020,18 +2024,20 @@ TEST_F(DiagnosticContributionsGl, LightingContributionCaptureFillsTheTargetUnder
     Camera camera;
     const std::vector<glm::mat4> matrices(4, glm::mat4(1));
     RenderContext ctx;
+    ctx.registry = &registry;
+    ctx.fullscreen.scene = registry.lit_scene();
     ctx.camera = &camera;
     ctx.screen_width = ctx.screen_height = size;
     ctx.internal_width = ctx.internal_height = size;
-    ctx.screen_quad_vao = vao;
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, vao);
     ctx.light_space_matrices = &matrices;
-    ctx.gbuffer_position.id = textures[0];
-    ctx.gbuffer_normal.id = textures[1];
-    ctx.gbuffer_albedo.id = textures[2];
-    ctx.gbuffer_material.id = textures[3];
-    ctx.ssao_blur.id = textures[4];
-    ctx.material_lut.id = textures[5];
-    ctx.gbuffer_depth.id = textures[7];
+    ctx.gbuffer_position = RenderProbe::Texture(ctx, "gbuffer_position", textures[0]);
+    ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", textures[1]);
+    ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", textures[2]);
+    ctx.gbuffer_material = RenderProbe::Texture(ctx, "gbuffer_material", textures[3]);
+    ctx.ssao_blur = RenderProbe::Texture(ctx, "ssao_blur", textures[4]);
+    ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", textures[5]);
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", textures[7]);
     ctx.sky_ambient_color = glm::vec3(0.4f);
     ctx.sun.direction = glm::vec3(0, 0, -1);
     ctx.sun.color = glm::vec3(0.5f);
@@ -2062,7 +2068,7 @@ TEST_F(DiagnosticContributionsGl, LightingContributionCaptureFillsTheTargetUnder
                           GL_FLOAT,
                           static_cast<GLsizei>(sizeof(plane)),
                           plane.data());
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, lit.data());
         return std::make_pair(plane, lit);
@@ -2124,8 +2130,9 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
               static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
     const auto& target = lighting.lighting_fbo();
     // Float32 preserves differences that the shipping half-float target could hide.
-    glNamedFramebufferTexture(target.fbo_id, GL_COLOR_ATTACHMENT0, textures[6], 0);
-    ASSERT_EQ(glCheckNamedFramebufferStatus(target.fbo_id, GL_FRAMEBUFFER),
+    glNamedFramebufferTexture(
+        RenderProbe::Framebuffer(target), GL_COLOR_ATTACHMENT0, textures[6], 0);
+    ASSERT_EQ(glCheckNamedFramebufferStatus(RenderProbe::Framebuffer(target), GL_FRAMEBUFFER),
               static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
     constexpr std::array<float, 20> quad = {-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
@@ -2146,19 +2153,22 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
     Camera camera;
     const std::vector<glm::mat4> matrices(4, glm::mat4(1));
     RenderContext ctx;
+    ctx.registry = &registry;
+    ctx.fullscreen.scene = registry.lit_scene();
     ctx.camera = &camera;
     ctx.screen_width = ctx.screen_height = 8;
     ctx.internal_width = ctx.internal_height = 2;
-    ctx.screen_quad_vao = vao;
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, vao);
     ctx.light_space_matrices = &matrices;
-    ctx.gbuffer_fbo.id = source_fbo;
-    ctx.gbuffer_position.id = textures[0];
-    ctx.gbuffer_normal.id = textures[1];
-    ctx.gbuffer_albedo.id = textures[2];
-    ctx.gbuffer_material.id = textures[3];
-    ctx.ssao_blur.id = textures[4];
-    ctx.material_lut.id = textures[5];
-    ctx.gbuffer_depth.id = textures[7];
+    ctx.gbuffer_fbo =
+        RenderProbe::Resources::import_target(*ctx.registry, "gbuffer_fbo", source_fbo);
+    ctx.gbuffer_position = RenderProbe::Texture(ctx, "gbuffer_position", textures[0]);
+    ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", textures[1]);
+    ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", textures[2]);
+    ctx.gbuffer_material = RenderProbe::Texture(ctx, "gbuffer_material", textures[3]);
+    ctx.ssao_blur = RenderProbe::Texture(ctx, "ssao_blur", textures[4]);
+    ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", textures[5]);
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", textures[7]);
     ctx.sky_ambient_color = glm::vec3(0.4f);
     ctx.sun.direction = glm::vec3(0, 0, -1);
     ctx.sun.color = glm::vec3(0.5f);
@@ -2234,21 +2244,21 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
                   GL_COLOR_ATTACHMENT0, GL_TEXTURE, static_cast<GLint>(textures[6])},
               std::array<GLint, 3>{GL_DEPTH_ATTACHMENT,
                                    GL_RENDERBUFFER,
-                                   static_cast<GLint>(target.depth_texture)}}) {
+                                   static_cast<GLint>(RenderProbe::DepthImage(target))}}) {
             GLint actual_type = 0;
             GLint actual_name = 0;
-            glGetNamedFramebufferAttachmentParameteriv(target.fbo_id,
+            glGetNamedFramebufferAttachmentParameteriv(RenderProbe::Framebuffer(target),
                                                        static_cast<GLenum>(slot),
                                                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
                                                        &actual_type);
-            glGetNamedFramebufferAttachmentParameteriv(target.fbo_id,
+            glGetNamedFramebufferAttachmentParameteriv(RenderProbe::Framebuffer(target),
                                                        static_cast<GLenum>(slot),
                                                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
                                                        &actual_name);
             EXPECT_EQ(actual_type, type);
             EXPECT_EQ(actual_name, name);
         }
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, target.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         std::array<std::uint32_t, 16> bits{};
         glReadPixels(0, 0, 2, 2, GL_RGBA, GL_FLOAT, bits.data());
@@ -2261,7 +2271,7 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
             EXPECT_EQ(skipped[channel], channel < 4 ? 0U : reference[channel]);
         }
         EXPECT_EQ(reference[3], std::bit_cast<std::uint32_t>(1.0f));
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, target.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         std::array<float, 4> copied_depth{};
         glReadPixels(0, 0, 2, 2, GL_DEPTH_COMPONENT, GL_FLOAT, copied_depth.data());
         EXPECT_EQ(copied_depth, depths);
@@ -2285,9 +2295,10 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
             EXPECT_EQ(draw(true, depth_enabled, 4), ladder_reference);
         }
         ctx.far_world_ladder = false;
-        ctx.gbuffer_fbo.id = 0;
+        ctx.gbuffer_fbo = {};
         EXPECT_EQ(draw(true, depth_enabled, 4), reference);
-        ctx.gbuffer_fbo.id = source_fbo;
+        ctx.gbuffer_fbo =
+            RenderProbe::Resources::import_target(*ctx.registry, "gbuffer_fbo", source_fbo);
     }
     RenderViewDescription description;
     description.width = description.height = 2;
@@ -2302,7 +2313,7 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
     const auto view = RenderView::Validate(description);
     ctx.render_view = &view;
     ctx.static_studio = true;
-    ctx.authored_surface.id = textures[4];
+    ctx.authored_surface = RenderProbe::Texture(ctx, "authored_surface", textures[4]);
     const auto studio_reference = draw(false, false, 4);
     EXPECT_EQ(draw(true, false, 4), studio_reference);
     std::array<float, 4> source_depth{};
@@ -2313,7 +2324,10 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
                       static_cast<GLsizei>(sizeof(source_depth)),
                       source_depth.data());
     EXPECT_EQ(source_depth, depths);
-    glNamedFramebufferTexture(target.fbo_id, GL_COLOR_ATTACHMENT0, target.color_texture, 0);
+    glNamedFramebufferTexture(RenderProbe::Framebuffer(target),
+                              GL_COLOR_ATTACHMENT0,
+                              RenderProbe::Name(target, target.scene.color),
+                              0);
     lighting.reset_shader();
     lighting.destroy_lighting_fbo(registry);
     glDeleteQueries(1, &query);
@@ -2735,9 +2749,12 @@ void CheckRasterReplays(const Draw& draw,
     control = {};
     control.enabled = true;
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    ctx.registry = &fixture_resources;
     ctx.screen_width = ctx.screen_height = 8;
     GBuffer gbuffer;
-    gbuffer.fbo_id = fbo;
+    gbuffer.owner = &fixture_resources;
+    gbuffer.target = RenderProbe::Resources::import_target(fixture_resources, "debug", fbo);
     glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT6, 0, 0);
     glNamedFramebufferDrawBuffers(fbo, 6, buffers.data());
     glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -2784,7 +2801,7 @@ void CheckRasterReplays(const Draw& draw,
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(outlined), outlined.data());
-    ctx.gbuffer_depth.id = opaque_depth;
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", opaque_depth);
     control.view = Pass::Wireframe;
     GLuint composite = 0;
     glCreateFramebuffers(1, &composite);
@@ -3084,13 +3101,18 @@ TEST_F(DiagnosticContributionsGl,
     control.view = Pass::RawFinite;
     RenderContext ctx;
     ctx.screen_width = ctx.screen_height = 8;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
     EXPECT_FALSE(pass.begin_frame(ctx));
     GBuffer gbuffer;
-    glGenFramebuffers(1, &gbuffer.fbo_id);
+    gbuffer.owner = &fixture_resources;
+    GLuint debug_framebuffer = 0;
+    glGenFramebuffers(1, &debug_framebuffer);
+    gbuffer.target =
+        RenderProbe::Resources::import_target(fixture_resources, "debug", debug_framebuffer);
     GLuint color = 0;
     glCreateTextures(GL_TEXTURE_2D, 1, &color);
     glTextureStorage2D(color, 1, GL_RGBA32F, 8, 8);
-    glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
     glColorMaski(6, GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
@@ -3156,7 +3178,7 @@ TEST_F(DiagnosticContributionsGl,
         EXPECT_EQ(attachment(), GL_NONE);
     }
     pass.reset_shader();
-    glDeleteFramebuffers(1, &gbuffer.fbo_id);
+    glDeleteFramebuffers(1, &debug_framebuffer);
     glDeleteTextures(1, &color);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
@@ -3360,17 +3382,23 @@ TEST_F(DiagnosticContributionsGl, ReplayRestoresRasterBlendBindingsAndAttachment
     pass.init_buffers();
     auto& control = Pass::controls();
     control = {};
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
     control.enabled = true;
     GBuffer gbuffer;
-    glCreateFramebuffers(1, &gbuffer.fbo_id);
+    gbuffer.owner = &fixture_resources;
+    GLuint debug_framebuffer = 0;
+    glCreateFramebuffers(1, &debug_framebuffer);
+    gbuffer.target =
+        RenderProbe::Resources::import_target(fixture_resources, "debug", debug_framebuffer);
     GLuint color = 0;
     glCreateTextures(GL_TEXTURE_2D, 1, &color);
     glTextureStorage2D(color, 1, GL_RGBA32F, 8, 8);
-    glNamedFramebufferTexture(gbuffer.fbo_id, GL_COLOR_ATTACHMENT0, color, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
+    glNamedFramebufferTexture(RenderProbe::Framebuffer(gbuffer), GL_COLOR_ATTACHMENT0, color, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     RenderContext ctx;
+    ctx.registry = &fixture_resources;
     ctx.screen_width = ctx.screen_height = 8;
     glViewport(0, 0, 8, 8);
     GLuint vao = 0;
@@ -3499,7 +3527,8 @@ TEST_F(DiagnosticContributionsGl, ReplayRestoresRasterBlendBindingsAndAttachment
             EXPECT_FALSE(Pass::replaying());
             EXPECT_EQ(snapshot(), before);
             const auto overlay_before = snapshot();
-            ctx.gbuffer_depth.id = previous_plane;
+            ctx.fullscreen.sampled_depth =
+                RenderProbe::Texture(ctx, "gbuffer_depth", previous_plane);
             pass.execute(ctx);
             EXPECT_EQ(snapshot(), overlay_before);
         }
@@ -3512,7 +3541,8 @@ TEST_F(DiagnosticContributionsGl, ReplayRestoresRasterBlendBindingsAndAttachment
             ctx.frozen_replay = refusal == 1;
             ctx.screen_width = refusal == 2 ? 0U : 8U;
             if (refusal == 3) {
-                glNamedFramebufferTexture(gbuffer.fbo_id, GL_COLOR_ATTACHMENT6, color, 0);
+                glNamedFramebufferTexture(
+                    RenderProbe::Framebuffer(gbuffer), GL_COLOR_ATTACHMENT6, color, 0);
             }
             DiagnosticDrawTable table;
             std::unique_ptr<GBufferDiagnosticCapture> capture;
@@ -3526,7 +3556,8 @@ TEST_F(DiagnosticContributionsGl, ReplayRestoresRasterBlendBindingsAndAttachment
             }
             EXPECT_EQ(snapshot(), before);
             if (refusal == 3) {
-                glNamedFramebufferTexture(gbuffer.fbo_id, GL_COLOR_ATTACHMENT6, 0, 0);
+                glNamedFramebufferTexture(
+                    RenderProbe::Framebuffer(gbuffer), GL_COLOR_ATTACHMENT6, 0, 0);
             }
         }
     }
@@ -3543,7 +3574,7 @@ TEST_F(DiagnosticContributionsGl, ReplayRestoresRasterBlendBindingsAndAttachment
     pass.destroy_buffers();
     glDeleteVertexArrays(1, &vao);
     glDeleteTextures(1, &color);
-    glDeleteFramebuffers(1, &gbuffer.fbo_id);
+    glDeleteFramebuffers(1, &debug_framebuffer);
 }
 
 TEST(RhiMigration, DebugSurfaceAndViews) {
@@ -3556,21 +3587,22 @@ TEST(RhiMigration, DebugSurfaceAndViews) {
     RenderResourceRegistry resources;
     GBuffer gb;
     CreateGBufferTargets(gb, resources, 8, 8);
-    ASSERT_NE(gb.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(gb), 0u);
     RenderContext ctx;
+    ctx.registry = &resources;
     ctx.internal_width = ctx.internal_height = 8;
     ctx.screen_width = ctx.screen_height = 16;
-    ctx.gbuffer_position = {gb.position_texture};
-    ctx.gbuffer_normal = {gb.normal_texture};
-    ctx.gbuffer_albedo = {gb.albedo_texture};
-    ctx.gbuffer_depth = {gb.depth_texture};
-    ctx.motion_vectors = {gb.motion_vector_texture};
+    ctx.gbuffer_position = gb.position();
+    ctx.gbuffer_normal = gb.normal();
+    ctx.gbuffer_albedo = gb.albedo();
+    ctx.fullscreen.sampled_depth = gb.depth();
+    ctx.motion_vectors = gb.motion();
     auto& control = Pass::controls();
     control = {};
     Pass pass;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_buffers();
-    scene.draw(gb.fbo_id, 8, 8, *scene.shader);
+    scene.draw(RenderProbe::Framebuffer(gb), 8, 8, *scene.shader);
 
     using Color = std::array<float, 4>;
     GLuint target = 0, output = 0, query = 0;
@@ -3601,7 +3633,7 @@ TEST(RhiMigration, DebugSurfaceAndViews) {
     const auto albedo = display("albedo");
     glActiveTexture(GL_TEXTURE2);
     EXPECT_EQ(static_cast<GLuint>(DiagnosticScene::state(GL_TEXTURE_BINDING_2D)),
-              gb.albedo_texture);
+              RenderProbe::Name(gb, gb.albedo()));
     for (std::size_t i = 0; i < albedo.size(); ++i) {
         EXPECT_NEAR(albedo[i][0], static_cast<float>(i % 8) / 32, 0.002f);
         EXPECT_NEAR(albedo[i][1], static_cast<float>(i / 8) / 16, 0.002f);
@@ -3626,13 +3658,14 @@ TEST(RhiMigration, DebugSurfaceAndViews) {
 
     // Seed a matching depth and one nonfinite motion texel in the raw inspection path.
     const float depth = 0.5f;
-    glClearTexImage(gb.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
-    glClearTexImage(gb.motion_vector_texture, 0, GL_RG, GL_FLOAT, nullptr);
+    glClearTexImage(RenderProbe::DepthImage(gb), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    glClearTexImage(RenderProbe::Name(gb, gb.motion()), 0, GL_RG, GL_FLOAT, nullptr);
     const std::array<float, 2> overflow{0, std::numeric_limits<float>::infinity()};
-    glTextureSubImage2D(gb.motion_vector_texture, 0, 2, 3, 1, 1, GL_RG, GL_FLOAT, overflow.data());
+    glTextureSubImage2D(
+        RenderProbe::Name(gb, gb.motion()), 0, 2, 3, 1, 1, GL_RG, GL_FLOAT, overflow.data());
     control.view = Pass::RawFinite;
     EXPECT_FALSE(pass.begin_frame(ctx));
-    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
     {
         Pass::SurfaceFrame surface(ctx, gb);
         ASSERT_TRUE(surface.ready());
@@ -3666,7 +3699,7 @@ void main() {
     ASSERT_TRUE(base.IsValid()) << base.Diagnostic();
     ctx.far_world_ladder = true;
     control.view = Pass::Wireframe;
-    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
     glDepthFunc(GL_GREATER);
     glDepthMask(GL_TRUE);
     EXPECT_FALSE(pass.begin_frame(ctx));
@@ -3687,7 +3720,7 @@ void main() {
         Pass::replay_depth_policy();
         EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_FUNC), GL_GEQUAL);
         EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_WRITEMASK), GL_FALSE);
-        scene.draw(gb.fbo_id, 8, 8, *variant);
+        scene.draw(RenderProbe::Framebuffer(gb), 8, 8, *variant);
     }
     EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_FUNC), GL_GREATER);
     EXPECT_EQ(DiagnosticScene::state(GL_DEPTH_WRITEMASK), GL_TRUE);
@@ -3704,8 +3737,12 @@ void main() {
     EXPECT_GT(edges, 0);
     EXPECT_LT(edges, 64);
     std::array<float, 64> retained{};
-    glGetTextureImage(
-        gb.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, sizeof(retained), retained.data());
+    glGetTextureImage(RenderProbe::DepthImage(gb),
+                      0,
+                      GL_DEPTH_COMPONENT,
+                      GL_FLOAT,
+                      sizeof(retained),
+                      retained.data());
     for (const float value : retained)
         EXPECT_EQ(value, depth);
     scene.capture.plane(

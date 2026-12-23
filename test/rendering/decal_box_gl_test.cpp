@@ -5,6 +5,7 @@
 // per-frame cap. The cases hold counts and pixel values only; none of them measures time.
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/passes/DecalBoxPass.h"
+#include "pass_resource_probe.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -142,13 +143,13 @@ protected:
     void TearDown() override {
         pass.destroy_buffers();
         pass.reset_shader();
-        if (gbuffer.fbo_id != 0) {
-            glDeleteFramebuffers(1, &gbuffer.fbo_id);
-            const std::array<GLuint, 5> textures = {gbuffer.position_texture,
-                                                    gbuffer.normal_texture,
-                                                    gbuffer.albedo_texture,
-                                                    gbuffer.depth_texture,
-                                                    gbuffer.authored_texture};
+        if (framebuffer != 0) {
+            glDeleteFramebuffers(1, &framebuffer);
+            const std::array<GLuint, 5> textures = {RenderProbe::Name(gbuffer, gbuffer.position()),
+                                                    RenderProbe::Name(gbuffer, gbuffer.normal()),
+                                                    RenderProbe::Name(gbuffer, gbuffer.albedo()),
+                                                    RenderProbe::DepthImage(gbuffer),
+                                                    RenderProbe::Name(gbuffer, gbuffer.authored())};
             glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
         }
@@ -170,21 +171,41 @@ protected:
     }
 
     void MakeGBuffer() {
-        gbuffer.position_texture = MakeTexture(GL_RGBA16F);
-        gbuffer.normal_texture = MakeTexture(GL_RGBA8);
-        gbuffer.albedo_texture = MakeTexture(GL_RGBA8);
-        gbuffer.depth_texture = MakeTexture(GL_DEPTH_COMPONENT32F);
-        gbuffer.authored_texture = MakeTexture(GL_RGBA8);
-        glGenFramebuffers(1, &gbuffer.fbo_id);
-        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
-        glFramebufferTexture2D(
-            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gbuffer.position_texture, 0);
-        glFramebufferTexture2D(
-            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, gbuffer.normal_texture, 0);
-        glFramebufferTexture2D(
-            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, gbuffer.albedo_texture, 0);
-        glFramebufferTexture2D(
-            GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, gbuffer.depth_texture, 0);
+        gbuffer.owner = &fixture_resources;
+        gbuffer.images[0] = RenderProbe::Resources::import_texture(
+            fixture_resources, "position", MakeTexture(GL_RGBA16F));
+        gbuffer.images[1] = RenderProbe::Resources::import_texture(
+            fixture_resources, "normal", MakeTexture(GL_RGBA8));
+        gbuffer.images[2] = RenderProbe::Resources::import_texture(
+            fixture_resources, "albedo", MakeTexture(GL_RGBA8));
+        gbuffer.images[5] = RenderProbe::Resources::import_texture(
+            fixture_resources, "depth", MakeTexture(GL_DEPTH_COMPONENT32F));
+        gbuffer.images[6] = RenderProbe::Resources::import_texture(
+            fixture_resources, "authored", MakeTexture(GL_RGBA8));
+        glGenFramebuffers(1, &framebuffer);
+        gbuffer.target =
+            RenderProbe::Resources::import_target(fixture_resources, "decal", framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,
+                               GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D,
+                               RenderProbe::Name(gbuffer, gbuffer.position()),
+                               0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,
+                               GL_COLOR_ATTACHMENT1,
+                               GL_TEXTURE_2D,
+                               RenderProbe::Name(gbuffer, gbuffer.normal()),
+                               0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,
+                               GL_COLOR_ATTACHMENT2,
+                               GL_TEXTURE_2D,
+                               RenderProbe::Name(gbuffer, gbuffer.albedo()),
+                               0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,
+                               GL_DEPTH_ATTACHMENT,
+                               GL_TEXTURE_2D,
+                               RenderProbe::DepthImage(gbuffer),
+                               0);
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
@@ -227,11 +248,17 @@ protected:
             glBindTexture(GL_TEXTURE_2D, texture);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kSize, kSize, format, type, data);
         };
-        put(gbuffer.position_texture, GL_RGBA, GL_FLOAT, positions.data());
-        put(gbuffer.normal_texture, GL_RGBA, GL_UNSIGNED_BYTE, normals.data());
-        put(gbuffer.albedo_texture, GL_RGBA, GL_UNSIGNED_BYTE, albedo.data());
-        put(gbuffer.authored_texture, GL_RGBA, GL_UNSIGNED_BYTE, authored.data());
-        put(gbuffer.depth_texture, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
+        put(RenderProbe::Name(gbuffer, gbuffer.position()), GL_RGBA, GL_FLOAT, positions.data());
+        put(RenderProbe::Name(gbuffer, gbuffer.normal()),
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            normals.data());
+        put(RenderProbe::Name(gbuffer, gbuffer.albedo()), GL_RGBA, GL_UNSIGNED_BYTE, albedo.data());
+        put(RenderProbe::Name(gbuffer, gbuffer.authored()),
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            authored.data());
+        put(RenderProbe::DepthImage(gbuffer), GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
         before = Read();
     }
 
@@ -239,7 +266,7 @@ protected:
         Readback out;
         out.normal.resize(kSize * kSize * 4);
         out.albedo.resize(kSize * kSize * 4);
-        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
         glReadBuffer(GL_COLOR_ATTACHMENT1);
         glReadPixels(0, 0, kSize, kSize, GL_RGBA, GL_UNSIGNED_BYTE, out.normal.data());
         glReadBuffer(GL_COLOR_ATTACHMENT2);
@@ -301,6 +328,8 @@ protected:
 
     GLFWwindow* window = nullptr;
     GBuffer gbuffer;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    GLuint framebuffer = 0;
     glm::mat4 projection{1.0f};
     RenderContext ctx;
     DecalBoxPass pass;

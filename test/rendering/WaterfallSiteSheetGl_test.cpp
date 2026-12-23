@@ -17,6 +17,7 @@
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "pass_resource_probe.h"
 
 #include <gtest/gtest.h>
 #define GLFW_INCLUDE_NONE
@@ -385,7 +386,7 @@ void MeasureSlopeCoverage(const RenderPipeline& pipeline,
         }
     }
     std::vector<glm::vec4> positions(kPixelCount);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, pipeline.gbuffer().fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pipeline.gbuffer()));
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glReadPixels(0, 0, kWidth, kHeight, GL_RGBA, GL_FLOAT, positions.data());
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);

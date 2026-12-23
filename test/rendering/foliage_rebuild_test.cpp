@@ -1,4 +1,5 @@
 #include "foliage_rebuild_fixture.h"
+#include "pass_resource_probe.h"
 
 #include "../support/DeterministicWorkBudget.h"
 #include "../support/UniqueTempPath.h"
@@ -2180,8 +2181,10 @@ protected:
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
                   static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
         Luminumbra::Rendering::RenderContext context;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        context.registry = &fixture_resources;
         context.screen_width = context.screen_height = 64;
-        context.lit_scene = Luminumbra::Rendering::FboHandle{target.framebuffer()};
+        context.fullscreen.scene.target = RenderProbe::Target(context, target.framebuffer());
         const Luminumbra::Rendering::Camera camera(kCamera);
         const auto chunks = Chunks(1);
         RebuildAttributed(pass, chunks, 1);
@@ -2247,8 +2250,10 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
                   static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
         Luminumbra::Rendering::RenderContext context;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        context.registry = &fixture_resources;
         context.screen_width = context.screen_height = 64;
-        context.lit_scene = Luminumbra::Rendering::FboHandle{target.framebuffer()};
+        context.fullscreen.scene.target = RenderProbe::Target(context, target.framebuffer());
         context.sun.direction = {0.1f, -0.8f, 0.2f};
         context.sun.color = {0.3f, 0.4f, 0.5f};
         context.sun.intensity = 0.7f;
@@ -2341,8 +2346,10 @@ TEST_F(FoliageRebuildTest, GpuDrawsSurviveChurnBeforeFirstSnapshotAndAfterEmptyS
     ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
               static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
     Luminumbra::Rendering::RenderContext context;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    context.registry = &fixture_resources;
     context.screen_width = context.screen_height = 64;
-    context.lit_scene = Luminumbra::Rendering::FboHandle{target.framebuffer()};
+    context.fullscreen.scene.target = RenderProbe::Target(context, target.framebuffer());
     const Luminumbra::Rendering::Camera camera(kCamera);
     auto chunks = Chunks(1);
     // Retire each result, then invalidate it before adoption. CPU counts remain

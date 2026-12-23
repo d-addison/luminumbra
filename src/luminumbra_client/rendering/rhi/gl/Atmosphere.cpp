@@ -1,4 +1,5 @@
 #include "../Atmosphere.h"
+#include "../../RenderContext.h"
 #include "../../Shader.h"
 #include "../../SkyAtmosphereLut.h"
 #include "Compute.h"
@@ -149,6 +150,14 @@ void Atmosphere::reset() {
     m_transmittance_tex = {};
     m_multiscatter_tex = {};
     m_skyview_tex = {};
+}
+
+void Atmosphere::populate_sky(RenderContext& ctx) const {
+    if (!ctx.registry)
+        return;
+    ctx.sky_view = Gl::Resources::import_texture(*ctx.registry, "sky_view_lut", sky_view_texture());
+    ctx.transmittance =
+        Gl::Resources::import_texture(*ctx.registry, "transmittance_lut", transmittance_texture());
 }
 
 u32 Atmosphere::transmittance_texture() const {
