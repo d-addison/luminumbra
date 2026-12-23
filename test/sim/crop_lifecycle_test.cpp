@@ -364,7 +364,11 @@ TEST(CropLifecycle, TraceRecordsThePassesInExecutionOrder) {
     using Gate = Luminumbra::world::RegionConsumerGate;
     const auto run = [](entt::registry& registry, Luminumbra::ExecutionTrace* trace) {
         Luminumbra::world::ActiveRegionLedger allocator;
-        return F::RunCropLifecycleOnTick(registry, 7, 99, Gate{}, allocator, trace);
+        for (const auto plant : registry.view<C::PlantTag>())
+            registry.emplace<C::SimulationIdentityComponent>(
+                plant, *Luminumbra::simulation::AllocateSimulationIdentity(allocator));
+        return F::RunCropLifecycleOnTick(
+            registry, 7, 99, Gate(Gate::PlantIdentity::Simulation), allocator, trace);
     };
     const auto expect = [](const Luminumbra::ExecutionTrace& trace,
                            std::initializer_list<const char*> passes) {

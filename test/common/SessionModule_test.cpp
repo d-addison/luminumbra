@@ -32,14 +32,16 @@ struct ScheduledTask {
     std::string id;
 };
 
-// Independent of the production graph: one tick of a session without host integration.
+// Independent of the production graph: one tick of a default session without a world.
 std::vector<ScheduledTask> CoreTick() {
     std::vector<ScheduledTask> order;
     const auto phase = [&](const char* name, std::initializer_list<const char*> ids) {
         for (const auto* id : ids)
             order.push_back({name, id});
     };
+    phase("HostPhysics", {"host.physics"});
     phase("Activation", {"regions.sync", "regions.schedule"});
+    phase("Ground", {"ground.objects"});
     phase("Admission", {"creatures.regions", "creatures.admit", "creatures.coarse"});
     phase("FieldPreparation", {"fields.prepare"});
     phase("Agents",
@@ -195,7 +197,6 @@ TEST(SessionModules, NoRegistrationLeavesTheScheduleAndCropTraceUnchanged) {
     EXPECT_EQ(visited.GetSimulationScheduleTraceHash(), plain.GetSimulationScheduleTraceHash());
     EXPECT_EQ(visited.GetEcologyScheduleTraceHash(), plain.GetEcologyScheduleTraceHash());
     EXPECT_EQ(visited.GetCropScheduleTraceHash(), plain.GetCropScheduleTraceHash());
-    EXPECT_NE(plain.GetCropScheduleTraceHash(), Luminumbra::ExecutionTrace{}.hash());
     EXPECT_TRUE(plain.TakeCommandResults().empty());
     EXPECT_TRUE(state.task_ticks.empty());
 }

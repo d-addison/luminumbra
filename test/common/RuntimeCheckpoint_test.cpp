@@ -239,6 +239,47 @@ TEST_F(RuntimeCheckpointTest, RefusesPartialTickReentrancyAndPendingWork) {
     EXPECT_EQ(partial->GetSimulationTickCount(), 0u);
 }
 
+TEST_F(RuntimeCheckpointTest, RefusesQueuedCommandsAndModuleTasks) {
+    namespace Commands = Luminumbra::Commands;
+    using Luminumbra::world::SessionModuleResult;
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    RuntimeCheckpointReport report;
+    int runs = 0;
+    Commands::Definition command;
+    command.name = "game.count";
+    command.description = "Count one run";
+    command.state = &runs;
+    command.authority = Commands::Authority::Authoritative;
+    command.execute = [](void* state, const Commands::Invocation&) {
+        ++*static_cast<int*>(state);
+        return Commands::Result{};
+    };
+    ASSERT_EQ(host->RegisterModule("game", {{}, {command}}), SessionModuleResult::Ok);
+    ASSERT_TRUE(RuntimeCheckpoint::Capture(*host, report)) << report.error;
+    ASSERT_EQ(host->SubmitCommand("game.count",
+                                  {Commands::EntryPoint::Headless,
+                                   Commands::Authority::Authoritative,
+                                   Commands::Permission::Modify})
+                  .status,
+              Commands::Status::Queued);
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report));
+    EXPECT_FALSE(report.error.empty());
+    ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    EXPECT_EQ(runs, 1);
+    ASSERT_TRUE(RuntimeCheckpoint::Capture(*host, report)) << report.error;
+
+    Luminumbra::world::SessionTask task;
+    task.id = "tasks.run";
+    task.phase = "Fields";
+    task.run = [](void*, const Luminumbra::world::SessionTaskContext&) {
+    };
+    ASSERT_EQ(host->RegisterModule("tasks", {{task}, {}}), SessionModuleResult::Ok);
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report));
+    ASSERT_EQ(host->UnregisterModule("tasks"), SessionModuleResult::Ok);
+    ASSERT_TRUE(RuntimeCheckpoint::Capture(*host, report)) << report.error;
+}
+
 TEST_F(RuntimeCheckpointTest, RefusesMissingPhysicsOwnerWithoutAcknowledgingEdits) {
     std::vector<Luminumbra::World::PlayerAvatar> roster(1);
     auto host = Fresh();

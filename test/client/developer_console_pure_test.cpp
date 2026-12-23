@@ -967,7 +967,7 @@ TEST_F(EngineCommandsFixture, ConsoleRoutesOnlyUnknownNamesToTheSession) {
     auto definition = Definition("game.adjust");
     definition.authority = Engine::Authority::Authoritative;
     // A local name always wins, so a module cannot intercept a developer command.
-    auto shadow = Definition("widgets");
+    auto shadow = Definition("console.widgets");
     shadow.authority = Engine::Authority::Authoritative;
     ASSERT_TRUE(registry.RegisterForModule("game", std::vector{definition, shadow}));
     ASSERT_TRUE(registry.SealForTicks());
@@ -991,6 +991,8 @@ TEST_F(EngineCommandsFixture, ConsoleRoutesOnlyUnknownNamesToTheSession) {
     EXPECT_FALSE(console.Submit("game.missing").success);
     permission = Engine::Permission::ReadOnly;
     EXPECT_FALSE(console.Submit("game.adjust true 1 on").success);
+    permission = Engine::Permission::Modify;
+    EXPECT_TRUE(console.Submit("console.widgets").success);
     EXPECT_TRUE(console.Submit("widgets").success);
     EXPECT_EQ(registry.PendingCount(), 1u);
     EXPECT_EQ(effects, 0);

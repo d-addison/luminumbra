@@ -1580,6 +1580,8 @@ struct GameSession::FoliageStep {
         session.m_simulationClock = clock;
         return true;
     }
+    // Defined below, where the schedule is complete.
+    static ExecutionTrace* CropTrace(GameSession& session);
     // Runs the crop lifecycle against the stage allocator and latches exhaustion as a fault.
     static void RunCropLifecycle(GameSession& session,
                                  FoliageStep* step,
@@ -1589,7 +1591,7 @@ struct GameSession::FoliageStep {
                                  bool elapsed_consumers) {
         namespace fol = luminumbra::foliage;
         auto& allocator = step ? step->registry.identity_allocator() : session.m_activeRegionLedger;
-        auto* trace = &session.m_simulationSchedule->crop_trace;
+        auto* trace = CropTrace(session);
         const auto lifecycle =
             elapsed_consumers
                 ? fol::RunCropLifecycleRegional(registry, tick, gate, 0, allocator, trace)
@@ -2386,6 +2388,12 @@ struct GameSession::SimulationSchedule {
         return scheduler.compile(phases, tasks);
     }
 
+    bool HasModuleTasks() const {
+        return std::any_of(session_modules.begin(), session_modules.end(), [](const auto& module) {
+            return !module.tasks.empty();
+        });
+    }
+
     const SessionTask* FindModuleTask(std::string_view id) const {
         for (const auto& module : session_modules) {
             for (const auto& task : module.tasks) {
@@ -2466,6 +2474,10 @@ struct GameSession::SimulationSchedule {
         }
     }
 };
+
+ExecutionTrace* GameSession::FoliageStep::CropTrace(GameSession& session) {
+    return &session.m_simulationSchedule->crop_trace;
+}
 
 std::uint64_t GameSession::GetSimulationScheduleTraceHash() const {
     return m_simulationSchedule->scheduler.execution_trace_hash();
@@ -8173,6 +8185,8 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 
 } // namespace
 
+// The checkpoint format holds neither queued commands nor state behind module tasks, so
+// a restored session would diverge without them.
 bool RuntimeCheckpoint::Boundary(const GameSession& session) {
     return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
            session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
@@ -8182,6 +8196,8 @@ bool RuntimeCheckpoint::Boundary(const GameSession& session) {
            session.m_simulationClock.accumulator() == 0.0 &&
            session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
            session.m_worldSystem->pending_publication_chunks() == 0 &&
+           session.m_simulationCommands.PendingCount() == 0 &&
+           !session.m_simulationSchedule->HasModuleTasks() &&
            !session.m_worldSystem->durable_read_failed() &&
            !GameSession::FoliageStep::PersistencePending(session);
 }
