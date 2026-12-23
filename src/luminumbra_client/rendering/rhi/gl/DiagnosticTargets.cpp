@@ -610,28 +610,6 @@ void GBufferDiagnosticCapture::before_destroy(const GBuffer& gbuffer) {
 }
 
 namespace Rhi {
-namespace {
-// All bundle members are single-level 2D images. Reject stale generations,
-// replaced attachments and mismatched extents before touching a destination.
-bool matches(GLuint target, GLenum attachment, GLuint image, DiagnosticExtent extent) {
-    if (!target || !image || !glIsFramebuffer(target) || !glIsTexture(image) ||
-        glCheckNamedFramebufferStatus(target, GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-        return false;
-    const auto property = [&](GLenum key) {
-        GLint value = 0;
-        glGetNamedFramebufferAttachmentParameteriv(target, attachment, key, &value);
-        return value;
-    };
-    if (property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) != GL_TEXTURE ||
-        static_cast<GLuint>(property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME)) != image ||
-        property(GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) != 0)
-        return false;
-    GLint width = 0, height = 0;
-    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
-    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
-    return width == static_cast<GLint>(extent.width) && height == static_cast<GLint>(extent.height);
-}
-} // namespace
 
 bool diagnostic_readback_supported(const DiagnosticExtent& extent) {
     if (glGetInternalformativ == nullptr || glTexStorage2D == nullptr ||
@@ -671,7 +649,8 @@ bool DiagnosticSource::read_aov(DiagnosticAov aov, std::span<float> samples) {
     const GLenum point = depth ? GLenum{GL_DEPTH_ATTACHMENT} : color;
     const auto image = gbuffer_.images[depth ? 5u : (albedo ? 2u : 1u)];
     const auto target = Gl::Resources::name(*gbuffer_.owner, gbuffer_.target);
-    if (!matches(target, point, Gl::Resources::name(*gbuffer_.owner, image), extent_)) {
+    if (!Gl::matches_attachment(
+            target, point, Gl::Resources::name(*gbuffer_.owner, image), extent_)) {
         return false;
     }
     const Gl::ScopedReadBuffer read(target, color);
@@ -727,7 +706,8 @@ bool DiagnosticSource::read_ids(std::span<DiagnosticId> pixels) {
         targets_.extent().width != extent_.width || targets_.extent().height != extent_.height) {
         return false;
     }
-    if (!matches(targets_.framebuffer(), GL_COLOR_ATTACHMENT0, targets_.texture(), extent_)) {
+    if (!Gl::matches_attachment(
+            targets_.framebuffer(), GL_COLOR_ATTACHMENT0, targets_.texture(), extent_)) {
         return false;
     }
     const Gl::ScopedReadBuffer read(targets_.framebuffer(), GL_COLOR_ATTACHMENT0);

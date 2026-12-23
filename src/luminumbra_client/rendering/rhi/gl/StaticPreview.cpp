@@ -3,6 +3,7 @@
 #include "../../GBuffer.h"
 #include "../../RenderContext.h"
 #include "../../passes/DebugViewPass.h"
+#include "../WindowHost.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "ReadPixels.h"
@@ -17,8 +18,6 @@
 #include <luminumbra/rendering/StaticRenderer.h>
 #include <stdexcept>
 #include <vector>
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -58,8 +57,7 @@ GLuint GeometryTarget(const GBuffer& gbuffer) {
 // Acquire ownership in a fully constructed member before any fallible setup.
 // A refused second host never owns the flag and cannot release the first one.
 struct StaticPreview::State {
-    GLFWwindow* window = nullptr;
-    bool initialized = false;
+    WindowHost host;
     GLuint quad = 0, quad_buffer = 0;
     std::string vendor, renderer, version;
 
@@ -73,34 +71,21 @@ struct StaticPreview::State {
     State& operator=(const State&) = delete;
 
     ~State() {
-        if (window) {
-            glfwMakeContextCurrent(window);
-            if (quad)
-                glDeleteVertexArrays(1, &quad);
-            if (quad_buffer)
-                glDeleteBuffers(1, &quad_buffer);
-            glfwDestroyWindow(window);
-        }
-        if (initialized)
-            glfwTerminate();
+        host.make_current();
+        if (quad)
+            glDeleteVertexArrays(1, &quad);
+        if (quad_buffer)
+            glDeleteBuffers(1, &quad_buffer);
+        host.shutdown();
         ActiveFlag() = false;
     }
 
     void initialize(bool software, std::string_view renderer_pin) {
-        if (!glfwInit())
+        if (!host.initialize())
             throw std::runtime_error("Static preview could not initialize GLFW");
-        initialized = true;
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-        glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_FALSE);
-        glfwWindowHint(GLFW_SRGB_CAPABLE, GLFW_FALSE);
-        window = glfwCreateWindow(64, 64, "Luminumbra static inspection", nullptr, nullptr);
-        if (!window)
+        if (!host.create({.width = 64, .height = 64, .preview = true}))
             throw std::runtime_error("Static preview requires an OpenGL 4.5 core context");
-        glfwMakeContextCurrent(window);
-        if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)))
+        if (!host.load_graphics())
             throw std::runtime_error("Static preview could not load OpenGL functions");
         vendor = GlText(GL_VENDOR);
         renderer = GlText(GL_RENDERER);
@@ -172,7 +157,7 @@ std::string StaticPreview::module_path() {
 }
 
 void StaticPreview::make_current() const noexcept {
-    glfwMakeContextCurrent(m_state->window);
+    m_state->host.make_current();
 }
 
 Kit::TextureSupport StaticPreview::kit_texture_support() const {

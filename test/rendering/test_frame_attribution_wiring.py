@@ -981,7 +981,9 @@ class GpuStageAttributionWiring(unittest.TestCase):
     def test_software_renderer_refused_before_pipeline_startup(self):
         log = "GL_VENDOR='{}' GL_RENDERER='{}' GL_VERSION='{}'"
         self.assertEqual(self.main.count(log), 1)
-        steps = ["gladLoadGLLoader(", "DetectHardwareInfo(window)", log,
+        host = read(CLIENT / "rendering/rhi/gl/WindowHost.cpp")
+        self.assertIn("gladLoadGLLoader(", block(host, "bool WindowHost::load_graphics("))
+        steps = ["window_host.load_graphics()", "DetectHardwareInfo(window)", log,
                  "if (gl_renderer.software)", "renderPipeline.startup("]
         positions = [self.main.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
@@ -1218,7 +1220,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('glGetQueryObjectui64v(slot->object, GL_QUERY_RESULT_NO_WAIT, &value)', pair)
         swap = self.main.split('g_rb_before_swap = std::chrono::steady_clock::now();', 1)[1].split(
             'const auto benchmark_present_end', 1)[0]
-        self.assertIn("glfwSwapBuffers(window)", swap)
+        self.assertIn("window_host.present()", swap)
         self.assertNotRegex(swap, r'gl(Finish|Flush|ReadPixels|GetQuery|ClientWait)')
 
     def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
@@ -1311,7 +1313,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('"gl_renderer", gl_renderer.report()', timing)
         self.assertIn('set_gpu_pass_timing(true, report.dump())', timing)
         self.assertLess(self.main.index('set_gpu_pass_timing(true,'),
-                        self.main.index('glfwSwapBuffers(window)'))
+                        self.main.index('window_host.present()'))
         drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
         self.assertIn('while (m_pass_timing->pop(frame))', drain)
         self.assertIn('m_pass_timing_recorder->record(frame)', drain)
@@ -1351,7 +1353,8 @@ class GpuStageAttributionWiring(unittest.TestCase):
     def test_cached_presentations_end_at_every_swap(self):
         capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
         for source, count in ((self.main, 2), (capture, 1)):
-            swaps = list(re.finditer(r'LUMIN_PROFILE_WAIT\("Client present wait", glfwSwapBuffers\(window\)\);', source))
+            self.assertNotIn('glfwSwapBuffers(', source)
+            swaps = list(re.finditer(r'window_host\.present\(\)', source))
             self.assertEqual(len(swaps), count)
             for swap in swaps:
                 boundary = source.rfind('renderPipeline.end_gpu_pass_timing_presentation();',
@@ -1359,7 +1362,17 @@ class GpuStageAttributionWiring(unittest.TestCase):
                 self.assertGreaterEqual(boundary, 0)
                 gap = source[boundary:swap.start()]
                 self.assertNotIn('renderPipeline.render_frame(', gap)
-                self.assertNotIn('glfwSwapBuffers(', gap)
+                self.assertNotIn('window_host.present()', gap)
+        host = read(CLIENT / 'rendering/rhi/gl/WindowHost.cpp')
+        self.assertEqual(host.count('glfwSwapBuffers('), 1)
+        self.assertIn('glfwSwapBuffers(m_window);', block(host, 'void WindowHost::swap_buffers('))
+        present = block(host, 'bool WindowHost::present(')
+        self.assertIn('LUMIN_PROFILE_WAIT("Client present wait", swap_buffers());', present)
+        self.assertNotRegex(present, r'gl(Finish|Flush|ReadPixels|GetQuery|ClientWait)')
+        ui = self.main.index('ImGuiBackend::render(')
+        screenshot = self.main.index('Rhi::read_backbuffer_rgb8(window_host, width, height, pixels)', ui)
+        timelapse = self.main.index('!CaptureTimelapseFrame(', screenshot)
+        self.assertLess(timelapse, self.main.rindex('window_host.present()'))
         # CSV draining belongs to CPU work, outside the measured present wait.
         self.assertLess(self.main.rindex('renderPipeline.end_gpu_pass_timing_presentation();'),
                         self.main.index('const auto _beforeSwap ='))
@@ -2090,6 +2103,7 @@ class FrameAttributionWiring(unittest.TestCase):
                         self.main.index('if (currentState != GameState::WORLD_LOADING)'))
         self.assertNotIn('TickSimulation(', load)
         self.assertNotIn('glfwSwapBuffers(', load)
+        self.assertNotIn('window_host.present()', load)
         self.assertNotIn('workload_frame_records.append', load)
         writer = read(CLIENT / 'app/RenderBenchmarkReport.h')
         self.assertIn('workload_observation_json', writer)
@@ -2709,7 +2723,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("worldgenPreview->tick(menu_delta)", menu)
         self.assertIn("menuPreviewState.schedule = {};", self.main)
         self.assertLess(self.main.index("menuPreviewState.scene_image.release_scene_image();"),
-                        self.main.index("glfwDestroyWindow(window);", self.main.index("menuPreviewState.scene_image.release_scene_image();")))
+                        self.main.index("window_host.shutdown();", self.main.index("menuPreviewState.scene_image.release_scene_image();")))
 
     def test_capture_samples_require_success_and_refusals_replay_without_progress(self):
         menu = block(read(CLIENT / "app/MenuScreens.cpp"), "void RenderMenuScreens(")
@@ -5188,7 +5202,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("CaptureManifestPath(path)", capture)
         self.assertIn("Rendering::Rhi::capture_error()", capture)
         self.assertLess(self.main.index("scenario_runner->onPostRenderCapture(deltaTime)"),
-                        self.main.rindex("glfwSwapBuffers(window)"))
+                        self.main.rindex("window_host.present()"))
 
     def test_sequence_publication_and_still_dispatch(self):
         begin = compact(block(self.backend, "bool begin("))
@@ -5551,7 +5565,7 @@ class WorldVisualSweepWiring(unittest.TestCase):
     def test_capture_and_analysis_refuse_partial_or_unaddressable_rgb_buffers(self):
         callback = block(self.capture, "deps.render_and_read =")
         measure = block(self.sweep, "void MeasureSweepFrame(")
-        self.assertIn("!Rendering::Rhi::read_backbuffer_rgb8(w, h, out_pixels)", callback)
+        self.assertIn("!Rendering::Rhi::read_backbuffer_rgb8(window_host, w, h, out_pixels)", callback)
         adapter = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"),
                         "bool read_backbuffer_rgb8(")
         self.assertIn("if (!CapturePixelBytes(width, height, 3, bytes) || "
@@ -8634,7 +8648,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         startup = main.index("renderPipeline.startup(")
         restore = main.index("renderPipeline.set_render_scale(1.0f);")
         self.assertLess(startup, restore)
-        self.assertLess(restore, main.index("glfwSwapBuffers(window)"))
+        self.assertLess(restore, main.index("window_host.present()"))
         self.assertIn("if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f)",
                       main[restore - 200:restore])
         config = read(CLIENT / "core/RuntimeScenarioConfig.h")

@@ -11,7 +11,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "WorldDressing.h" // background world-dressing placement computation
 #include "app/AuthoringTools.h"
@@ -165,6 +164,9 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/passes/WaterPass.h"
 #include "rendering/rhi/DebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/rhi/ImGuiBackend.h"
+#include "rendering/rhi/ProgramInspection.h"
+#include "rendering/rhi/ReadPixels.h"
+#include "rendering/rhi/WindowHost.h"
 #include "ui/GraphicsSettingsState.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
@@ -198,7 +200,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <stop_token>
 #include <string>
 #include <system_error>
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -218,6 +219,7 @@ std::atomic<std::uint64_t>& MainLoopHeartbeat() {
 using namespace Luminumbra::Client::ScenarioHarness;
 using namespace Luminumbra::Client::App;
 using Luminumbra::Rendering::WritePixelBufferPpm;
+namespace Rhi = Luminumbra::Rendering::Rhi;
 
 // Short human label for a GLFW key code (for the settings controls list). Printable keys use
 // glfwGetKeyName; special keys are named explicitly.
@@ -850,35 +852,6 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
     }
 }
 
-// Frame scans and timelapse masks read the same settled G-buffer. Bound the
-// transfer in bytes, including floating-point channels, before allocating.
-template<typename T>
-static bool
-ReadCaptureTexture(GLuint texture, int width, int height, GLenum format, std::vector<T>& pixels) {
-    static_assert(std::is_same_v<T, float> || std::is_same_v<T, unsigned char>);
-    constexpr GLenum type = std::is_same_v<T, float> ? GL_FLOAT : GL_UNSIGNED_BYTE;
-    const auto channels = format == GL_RGBA ? 4u : 3u;
-    std::size_t bytes = 0;
-    if (!texture ||
-        !Luminumbra::Rendering::CapturePixelBytes(width, height, channels * sizeof(T), bytes))
-        return false;
-    pixels.resize(bytes / sizeof(T));
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTextureSubImage(texture,
-                         0,
-                         0,
-                         0,
-                         0,
-                         width,
-                         height,
-                         1,
-                         format,
-                         type,
-                         static_cast<GLsizei>(bytes),
-                         pixels.data());
-    return glGetError() == GL_NO_ERROR;
-}
-
 // Save just the two plant showcase endpoints. The normal attachment's alpha
 // byte is the material ID. Match the PPM's top-down display coordinates even
 // when the internal render scale differs, without filtering categorical IDs.
@@ -886,11 +859,11 @@ static bool WritePlantMaterials(const std::filesystem::path& path,
                                 const Luminumbra::Rendering::RenderPipeline& pipeline,
                                 int width,
                                 int height) {
-    const auto texture = pipeline.gbuffer().normal_texture;
     const int w = static_cast<int>(pipeline.internal_width());
     const int h = static_cast<int>(pipeline.internal_height());
     std::vector<unsigned char> rgba;
-    if (!ReadCaptureTexture(texture, w, h, GL_RGBA, rgba))
+    if (!Rhi::read_capture_normals(
+            pipeline.gbuffer(), {pipeline.internal_width(), pipeline.internal_height()}, rgba))
         return false;
 
     std::ofstream file(path, std::ios::binary);
@@ -910,6 +883,7 @@ static bool WritePlantMaterials(const std::filesystem::path& path,
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 static bool CaptureTimelapseFrame(ClientAppContext& g_app,
+                                  const Rhi::WindowHost& window_host,
                                   GLFWwindow* window,
                                   GameState currentState,
                                   bool presentation_ready,
@@ -970,11 +944,8 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                 }();
                 const bool captured = Luminumbra::Rendering::WithCaptureManifest(
                     g_app.capture.timelapse_dir / nm, capture_observation, [&] {
-                        std::vector<unsigned char> px(pixel_bytes);
-                        glReadBuffer(GL_BACK);
-                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                        glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                        if (glGetError() != GL_NO_ERROR ||
+                        std::vector<unsigned char> px;
+                        if (!Rhi::read_backbuffer_rgb8(window_host, vw, vh, px) ||
                             !WritePixelBufferPpm(g_app.capture.timelapse_dir / nm, vw, vh, px))
                             return false;
                         const auto& capture = g_app.capture;
@@ -2452,14 +2423,14 @@ int main(int argc, char* argv[]) {
                                                            g_camera);
 
     glfwSetErrorCallback(GLFWErrorCallback);
-    if (!glfwInit()) {
+    Rhi::WindowHost window_host;
+    if (!window_host.initialize()) {
         LUMINUMBRA_CORE_ERROR("FATAL: Failed to initialize GLFW!");
         return -1;
     }
 
     // Owners stay empty until their normal initialization points. All refusals after
     // GLFW initialization share the successful shutdown's context lifetime.
-    bool glfw_initialized = true;
     GLFWwindow* window = nullptr;
     bool imgui_started = false;
     std::unique_ptr<Luminumbra::Client::IAudioManager> audioManager;
@@ -2471,12 +2442,10 @@ int main(int argc, char* argv[]) {
     const auto ignore_shutdown = [](const std::string&) {
     };
     const auto teardown_client = [&](const auto& record_shutdown, const auto& finish_shutdown) {
-        if (!glfw_initialized) {
+        if (!window_host.initialized()) {
             return;
         }
-        if (window) {
-            glfwMakeContextCurrent(window);
-        }
+        window_host.make_current();
         if (g_uiManager) {
             g_uiManager->Shutdown();
             g_uiManager.reset();
@@ -2518,8 +2487,7 @@ int main(int argc, char* argv[]) {
             glfwSetCursorEnterCallback(window, nullptr);
         }
         if (imgui_started) {
-            Luminumbra::Rendering::Rhi::ImGuiBackend::shutdown();
-            ImGui_ImplGlfw_Shutdown();
+            Rhi::ImGuiBackend::shutdown(window);
             ImGui::DestroyContext();
             imgui_started = false;
             record_shutdown("imgui_shutdown");
@@ -2527,17 +2495,9 @@ int main(int argc, char* argv[]) {
             record_shutdown("imgui_not_started");
         }
         finish_shutdown();
-        if (window) {
-            glfwDestroyWindow(window);
-            window = nullptr;
-        }
-        glfwTerminate();
-        glfw_initialized = false;
+        window_host.shutdown();
+        window = nullptr;
     };
-
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
     // --- Window-mode resolution ---
     // GATE PROTECTION: any scenario/capture run PINS the window to the calibrated size so
@@ -2584,31 +2544,6 @@ int main(int argc, char* argv[]) {
     // application below is suppressed for them.
     const bool hidden_window = runtime_boot_recorder.enabled() || scenario_config.hidden_window ||
                                scenario_config.window_mode == WindowMode::Headless;
-    if (hidden_window) {
-        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    }
-    if (capture_pinned) {
-        // Pinned captures must hit EXACTLY kCapturePinnedWidth x Height. A DECORATED
-        // window clips its client area by the title bar, so on a monitor whose
-        // resolution equals the pinned size a 3840x1600 decorated window yields a
-        // 3840x1581 framebuffer (the 19 px title bar). Create the capture window
-        // undecorated so the client area — hence glfwGetFramebufferSize and the
-        // glReadPixels(GL_BACK) capture — equals the requested pinned size exactly.
-        // (At 1280x720 the decorated window fit with room to spare, so this never
-        // mattered until the native-resolution capture update the baseline.)
-        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-    }
-    if (scenario_config.active()) {
-        // Automated gate runs need a visible window (Endurance300 asserts it)
-        // but must not steal focus from whatever the developer is doing.
-        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
-        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
-        glfwWindowHint(GLFW_FLOATING, GLFW_FALSE);
-    }
-#ifdef LUMINUMBRA_DEBUG
-    glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GL_TRUE);
-#endif
-
     // Load player settings (defaults + per-user overlay) before window setup so VSync etc.
     // can be applied immediately. Never hashed; missing overlay -> struct defaults.
     g_systemConfig = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(
@@ -2622,15 +2557,17 @@ int main(int argc, char* argv[]) {
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
 
-    if (!capture_size.empty() || capture_verdict)
-        glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
-    window = glfwCreateWindow(create_width, create_height, "Luminumbra", nullptr, nullptr);
+    window = window_host.create({.width = create_width,
+                                 .height = create_height,
+                                 .hidden = hidden_window,
+                                 .pinned = capture_pinned,
+                                 .unfocused = scenario_config.active(),
+                                 .unscaled = !capture_size.empty() || capture_verdict != nullptr});
     if (!window) {
         LUMINUMBRA_CORE_ERROR("FATAL: Failed to create GLFW window!");
         teardown_client(ignore_shutdown, [] {});
         return -1;
     }
-    glfwMakeContextCurrent(window);
 
     // Extend the benchmark's presentation override to scenario/perf captures.
     // Keep saved player choices intact, including when either settings UI is used.
@@ -2639,15 +2576,15 @@ int main(int argc, char* argv[]) {
         .benchmark_active = !g_app.capture.render_benchmark_path.empty(),
         .scenario_active = scenario_config.active(),
         .profiling_active = g_app.capture.profile_fly_seconds > 0.0 || frame_csv_enabled};
-    int applied_swap_interval =
+    const int initial_swap_interval =
         luminumbra::core::ResolveFramePacing(
             g_systemConfig.user().vsync, g_systemConfig.user().frame_cap, pacing_overrides)
                 .vsync
             ? 1
             : 0;
-    glfwSwapInterval(applied_swap_interval);
+    window_host.set_swap_interval(initial_swap_interval);
 
-    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+    if (!window_host.load_graphics()) {
         LUMINUMBRA_CORE_ERROR("FATAL: Failed to initialize GLAD!");
         teardown_client(ignore_shutdown, [] {});
         return -1;
@@ -2720,7 +2657,12 @@ int main(int argc, char* argv[]) {
         ImGui::GetIO().ConfigNavCaptureKeyboard = false;
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
         Luminumbra::Client::Debug::ApplyDeveloperTheme({}, root_path_str);
-        Luminumbra::Rendering::Rhi::ImGuiBackend::initialize(window);
+        if (!Rhi::ImGuiBackend::initialize(window)) {
+            LUMINUMBRA_CORE_ERROR("FATAL: Failed to initialize ImGui backends!");
+            ImGui::DestroyContext();
+            teardown_client(ignore_shutdown, [] {});
+            return -1;
+        }
         imgui_started = true;
     }
 
@@ -4601,7 +4543,8 @@ int main(int argc, char* argv[]) {
                 if (runtime_boot_recorder.complete()) {
                     break;
                 }
-                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                window_host.begin_frame();
+                window_host.clear();
                 const auto runtime_budget_begin = begin_budget_frame();
                 renderPipeline.begin_gpu_pass_timing_presentation();
                 renderPipeline.render_frame(gameSession->GetRegistry(),
@@ -4612,7 +4555,7 @@ int main(int argc, char* argv[]) {
                 finish_budget_frame(runtime_budget_begin);
                 runtime_boot_recorder.record_frame(capture_delta_time, renderPipeline);
                 renderPipeline.end_gpu_pass_timing_presentation();
-                LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
+                (void)window_host.present();
             }
         }
 
@@ -4688,6 +4631,7 @@ int main(int argc, char* argv[]) {
     // always took. The context is a narrow view of the frame-loop state the
     // moved scenario blocks already read/wrote.
     ScenarioFrameContext scenario_frame_context{window,
+                                                window_host,
                                                 root_dir,
                                                 root_path_str,
                                                 scenario_config,
@@ -6169,8 +6113,8 @@ int main(int argc, char* argv[]) {
                                               (!g_rb_active || simulate_frame);
         switch (currentState) {
             case GameState::WORLD_LOADING: {
-                glClearColor(0.01f, 0.02f, 0.05f, 1.0f);
-                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                window_host.begin_frame();
+                window_host.clear({0.01f, 0.02f, 0.05f, 1.0f});
                 if (entry_activated_this_frame)
                     break;
                 if (world_entry.active()) {
@@ -6223,7 +6167,7 @@ int main(int argc, char* argv[]) {
                         }
                         const bool waiting = wait_for_world_presentation();
                         // The preload draw is never presented as an in-game frame.
-                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                        window_host.clear();
                         if (waiting) {
                             Luminumbra::Client::DrawLoadingOverlay(
                                 "Preparing world presentation", 0.95f, 0, 1, "Streaming terrain");
@@ -6740,7 +6684,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (currentState != GameState::WORLD_LOADING) {
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            window_host.clear();
             if (currentState == GameState::IN_GAME) {
                 //  trees: one-time deterministic vegetation scatter once the
                 // world is ready.  decoration on the client registry
@@ -6926,6 +6870,7 @@ int main(int argc, char* argv[]) {
                     scenario_runner->onPreRenderWorldSweep();
                     renderPipeline.begin_gpu_pass_timing_presentation();
                 }
+                window_host.begin_frame();
                 if (gameSession->GetWorldSystem() && g_camera) {
                     // Release the previous photo hold before sampling live defaults.
                     renderPipeline.set_time_of_day_hold(false);
@@ -7572,12 +7517,8 @@ int main(int argc, char* argv[]) {
                                         g_app.overlay.wireframe_mode,
                                         false),
                                     [&] {
-                                        std::vector<unsigned char> px(pixel_bytes);
-                                        glReadBuffer(GL_BACK);
-                                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                                        glReadPixels(
-                                            0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                                        return glGetError() == GL_NO_ERROR &&
+                                        std::vector<unsigned char> px;
+                                        return Rhi::read_backbuffer_rgb8(window_host, vw, vh, px) &&
                                                WritePixelBufferPpm(
                                                    g_app.capture.scene_shot, vw, vh, px);
                                     });
@@ -7761,21 +7702,14 @@ int main(int argc, char* argv[]) {
                                             std::size_t pixel_bytes = 0;
                                             if (Luminumbra::Rendering::CapturePixelBytes(
                                                     vw, vh, 3, pixel_bytes)) {
-                                                std::vector<unsigned char> px(pixel_bytes);
-                                                glReadBuffer(GL_BACK);
-                                                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                                                glReadPixels(0,
-                                                             0,
-                                                             vw,
-                                                             vh,
-                                                             GL_RGB,
-                                                             GL_UNSIGNED_BYTE,
-                                                             px.data());
+                                                std::vector<unsigned char> px;
+                                                if (!Rhi::read_backbuffer_rgb8(
+                                                        window_host, vw, vh, px))
+                                                    return false;
                                                 std::filesystem::path img(
                                                     g_app.capture.frame_scan_path);
                                                 img.replace_extension(".ppm");
                                                 const bool image_written =
-                                                    glGetError() == GL_NO_ERROR &&
                                                     WritePixelBufferPpm(img, vw, vh, px);
                                                 capture_ok = image_written && capture_ok;
                                                 if (image_written)
@@ -7789,34 +7723,19 @@ int main(int argc, char* argv[]) {
                                                 // what's wrong' capability.
                                                 std::vector<float> pos_rgb16f;
                                                 std::vector<unsigned char> albedo_rgb8;
-                                                const auto& gb_h = renderPipeline.gbuffer();
-                                                if (gb_h.position_texture != 0 &&
-                                                    renderPipeline.internal_width() ==
+                                                const Rhi::Extent extent{
+                                                    renderPipeline.internal_width(),
+                                                    renderPipeline.internal_height()};
+                                                if (extent.width ==
                                                         static_cast<std::uint32_t>(vw) &&
-                                                    renderPipeline.internal_height() ==
-                                                        static_cast<std::uint32_t>(vh)) {
-                                                    glBindTexture(GL_TEXTURE_2D,
-                                                                  gb_h.position_texture);
-                                                    capture_ok =
-                                                        ReadCaptureTexture(gb_h.position_texture,
-                                                                           vw,
-                                                                           vh,
-                                                                           GL_RGB,
-                                                                           pos_rgb16f) &&
-                                                        capture_ok;
-                                                    if (gb_h.albedo_texture != 0) {
-                                                        glBindTexture(GL_TEXTURE_2D,
-                                                                      gb_h.albedo_texture);
-                                                        capture_ok =
-                                                            ReadCaptureTexture(gb_h.albedo_texture,
-                                                                               vw,
-                                                                               vh,
-                                                                               GL_RGB,
-                                                                               albedo_rgb8) &&
-                                                            capture_ok;
-                                                    }
-                                                    glBindTexture(GL_TEXTURE_2D, 0);
-                                                }
+                                                    extent.height ==
+                                                        static_cast<std::uint32_t>(vh) &&
+                                                    !Rhi::read_capture_surface(
+                                                        renderPipeline.gbuffer(),
+                                                        extent,
+                                                        pos_rgb16f,
+                                                        albedo_rgb8))
+                                                    return false;
                                                 const auto health =
                                                     Luminumbra::Rendering::AnalyzeFrameHealth(
                                                         vw, vh, px, pos_rgb16f, albedo_rgb8);
@@ -7871,8 +7790,7 @@ int main(int argc, char* argv[]) {
                                                         health.mean_luminance,
                                                         health.gbuffer_coverage * 100.0);
                                                 }
-                                                capture_ok =
-                                                    glGetError() == GL_NO_ERROR && capture_ok;
+                                                capture_ok = !Rhi::capture_error() && capture_ok;
                                             } else {
                                                 capture_ok = false;
                                             }
@@ -7962,6 +7880,7 @@ int main(int argc, char* argv[]) {
                     }
                 }
             } else {
+                window_host.begin_frame();
                 // Menu-branch rendering: thumbs capture, menu backdrop,
                 // create-world preview diorama, UI pass, and the
                 // --ui-screenshot batch (app/MenuScreens.cpp).
@@ -8074,15 +7993,8 @@ int main(int argc, char* argv[]) {
             std::size_t pixel_bytes = 0;
             if (destination_available &&
                 Luminumbra::Rendering::CapturePixelBytes(width, height, 3, pixel_bytes)) {
-                GLint previous_read_fbo = 0, previous_pack_alignment = 0;
-                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
-                glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                std::vector<unsigned char> pixels(pixel_bytes);
-                glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-                if (glGetError() == GL_NO_ERROR) {
+                std::vector<unsigned char> pixels;
+                if (Rhi::read_backbuffer_rgb8(window_host, width, height, pixels)) {
                     const auto write_screenshot = [&] {
                         return WritePixelBufferPpm(screenshot, width, height, pixels);
                     };
@@ -8106,8 +8018,6 @@ int main(int argc, char* argv[]) {
                         screenshot_complete = renderPipeline.capture_diagnostics(screenshot);
                     }
                 }
-                glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read_fbo));
                 if (screenshot_complete)
                     LUMINUMBRA_CORE_INFO(
                         "Render benchmark screenshot -> {} ({}x{}, unmeasured frame)",
@@ -8140,6 +8050,7 @@ int main(int argc, char* argv[]) {
 
         if (g_app.capture.timelapse_frames > 0) {
             if (!CaptureTimelapseFrame(g_app,
+                                       window_host,
                                        window,
                                        currentState,
                                        timelapse_presentation_ready,
@@ -8162,10 +8073,7 @@ int main(int argc, char* argv[]) {
                     .vsync
                 ? 1
                 : 0;
-        if (swap_interval != applied_swap_interval) {
-            glfwSwapInterval(swap_interval);
-            applied_swap_interval = swap_interval;
-        }
+        window_host.set_swap_interval(swap_interval);
         // Boot and nested swaps have no corresponding frame-attribution.csv row.
         if (Luminumbra::Rendering::PassGl::group_timing().owner && frame_recorder.active())
             Luminumbra::Rendering::PassGl::group_timing().attribution_frame = attribution_frame + 1;
@@ -8173,8 +8081,8 @@ int main(int argc, char* argv[]) {
         if (g_rb_active)
             g_rb_before_swap = std::chrono::steady_clock::now();
         const auto _beforeSwap = std::chrono::steady_clock::now();
-        LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
-        if (currentState == GameState::WORLD_LOADING)
+        const bool presented = window_host.present();
+        if (presented && currentState == GameState::WORLD_LOADING)
             world_entry.loading_painted();
         const auto benchmark_present_end = benchmark_v3 ? std::chrono::steady_clock::now()
                                                         : std::chrono::steady_clock::time_point{};
@@ -8804,36 +8712,33 @@ int main(int argc, char* argv[]) {
                 // program drew; absent programs and inactive uniforms remain explicit.
                 j["render_uniforms"]["observation"] = "report_time_shader_state";
                 j["render_uniforms"]["matrix_layout"] = "column_major";
-                renderPipeline.enumerate_shaders([&](const char* name,
-                                                     Luminumbra::Rendering::Shader* shader) {
-                    const bool geometry = std::strcmp(name, "geometry") == 0 ||
-                                          std::strcmp(name, "instanced_static_mesh") == 0;
-                    const bool lighting = std::strcmp(name, "lighting") == 0;
-                    if (!geometry && !lighting)
-                        return;
-                    auto& entry = j["render_uniforms"][name];
-                    entry["available"] = shader && shader->IsValid();
-                    if (!shader || !shader->IsValid())
-                        return;
-                    const auto read_uniform = [&](const char* uniform, std::size_t count) {
-                        const GLint location = glGetUniformLocation(shader->Id(), uniform);
-                        if (location < 0) {
-                            entry[uniform] = nullptr;
+                renderPipeline.enumerate_shaders(
+                    [&](const char* name, Luminumbra::Rendering::Shader* shader) {
+                        const bool geometry = std::strcmp(name, "geometry") == 0 ||
+                                              std::strcmp(name, "instanced_static_mesh") == 0;
+                        const bool lighting = std::strcmp(name, "lighting") == 0;
+                        if (!geometry && !lighting)
                             return;
+                        auto& entry = j["render_uniforms"][name];
+                        entry["available"] = shader && shader->IsValid();
+                        if (!shader || !shader->IsValid())
+                            return;
+                        const auto read_uniform = [&](const char* uniform, std::size_t count) {
+                            std::vector<float> value(count);
+                            if (Rhi::inspect_constant(shader->handle(), uniform, value))
+                                entry[uniform] = std::move(value);
+                            else
+                                entry[uniform] = nullptr;
+                        };
+                        if (geometry) {
+                            read_uniform("view", 16);
+                            read_uniform("projection", 16);
+                        } else {
+                            read_uniform("u_viewPos", 3);
+                            read_uniform("u_inverseView", 16);
+                            read_uniform("u_sun.direction", 3);
                         }
-                        std::array<float, 16> value{};
-                        glGetUniformfv(shader->Id(), location, value.data());
-                        entry[uniform] = std::vector<float>(value.begin(), value.begin() + count);
-                    };
-                    if (geometry) {
-                        read_uniform("view", 16);
-                        read_uniform("projection", 16);
-                    } else {
-                        read_uniform("u_viewPos", 3);
-                        read_uniform("u_inverseView", 16);
-                        read_uniform("u_sun.direction", 3);
-                    }
-                });
+                    });
                 j["capture_context"]["time_of_day_at_report"] = renderPipeline.get_time_of_day();
                 j["capture_context"]["world_id"] =
                     gameSession ? nlohmann::json(gameSession->GetMetadata().worldId)
@@ -8913,35 +8818,28 @@ int main(int argc, char* argv[]) {
                     j["camera_neighbourhood"] = {{"resident", resident}, {"meshed", meshed}};
                     // Bounded readback only when emitting the requested benchmark artifact.
                     // These samples distinguish missing geometry from a later shading defect.
-                    GLint read_fbo = 0;
-                    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
-                    glBindFramebuffer(GL_READ_FRAMEBUFFER, renderPipeline.gbuffer().fbo_id);
+                    const Rhi::Extent extent{renderPipeline.internal_width(),
+                                             renderPipeline.internal_height()};
                     auto probes = nlohmann::json::array();
-                    for (int py = 1; py <= 3; ++py) {
-                        for (int px = 1; px <= 3; ++px) {
-                            const int x =
-                                static_cast<int>(renderPipeline.internal_width()) * px / 4;
-                            const int y =
-                                static_cast<int>(renderPipeline.internal_height()) * py / 4;
-                            std::array<float, 3> position{}, albedo{};
-                            std::array<float, 4> normal{};
-                            float depth = 1.0f;
-                            glReadPixels(x, y, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
-                            glReadBuffer(GL_COLOR_ATTACHMENT0);
-                            glReadPixels(x, y, 1, 1, GL_RGB, GL_FLOAT, position.data());
-                            glReadBuffer(GL_COLOR_ATTACHMENT1);
-                            glReadPixels(x, y, 1, 1, GL_RGBA, GL_FLOAT, normal.data());
-                            glReadBuffer(GL_COLOR_ATTACHMENT2);
-                            glReadPixels(x, y, 1, 1, GL_RGB, GL_FLOAT, albedo.data());
-                            probes.push_back({{"uv", {px / 4.0f, py / 4.0f}},
-                                              {"depth", depth},
-                                              {"view_position", position},
-                                              {"material", std::lround(normal[3] * 255.0f)},
-                                              {"albedo", albedo}});
+                    for (unsigned py = 1; py <= 3; ++py) {
+                        for (unsigned px = 1; px <= 3; ++px) {
+                            const auto probe = Rhi::read_gbuffer_probe(renderPipeline.gbuffer(),
+                                                                       extent,
+                                                                       extent.width * px / 4,
+                                                                       extent.height * py / 4);
+                            if (!probe) {
+                                probes.push_back(nullptr);
+                                continue;
+                            }
+                            const auto uv = std::array{static_cast<float>(px) / 4.0f,
+                                                       static_cast<float>(py) / 4.0f};
+                            probes.push_back({{"uv", uv},
+                                              {"depth", probe->depth},
+                                              {"view_position", probe->position},
+                                              {"material", std::lround(probe->normal[3] * 255.0f)},
+                                              {"albedo", probe->albedo}});
                         }
                     }
-                    glReadBuffer(GL_COLOR_ATTACHMENT0);
-                    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fbo));
                     j["gbuffer_probes"] = std::move(probes);
                 }
                 j["cloud_quality"] = renderPipeline.get_cloud_quality();

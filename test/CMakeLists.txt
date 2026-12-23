@@ -1725,6 +1725,7 @@ add_executable(pass_context_test
     rendering/rhi_8f_test.cpp
     rendering/rhi_8j_test.cpp
     rendering/rhi_loading_test.cpp
+    rendering/rhi_10cp_test.cpp
     rendering/rhi_adapter_identity_test.cpp
     rendering/rhi_asset_texture_test.cpp
     rendering/rhi_10x_test.cpp

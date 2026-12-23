@@ -3617,7 +3617,7 @@ class UploadBudgetWiring(unittest.TestCase):
         for source in (survey, timelapse, scene, scan):
             self.assertEqual(source.count("WithCaptureManifest("), 1)
             self.assertEqual(source.count("ObserveCaptureManifest("), 1)
-            readback = "Rhi::read_pixels(" if source is survey else "glReadPixels("
+            readback = "Rhi::read_pixels(" if source is survey else "Rhi::read_backbuffer_rgb8("
             self.assertLess(source.index("WithCaptureManifest("), source.index(readback))
         self.assertLess(survey.index("WithCaptureManifest("), survey.index("ScanFrame("))
         self.assertLess(scan.index("WithCaptureManifest("), scan.index("ScanFrame("))
@@ -4146,7 +4146,9 @@ class DuskAttributionWiring(unittest.TestCase):
         self.assertIn("return false;", failed)
         self.assertIn("!renderPipeline.capture_terrain_coverage(attribution_dir)", hook)
         attribution = hook.index("!renderPipeline.capture_terrain_coverage(attribution_dir)")
-        present = hook.index("glfwSwapBuffers(window)")
+        present = hook.index("window_host.present()")
+        self.assertLess(hook.index("window_host.begin_frame()"), hook.index("window_host.clear()"))
+        self.assertIn("if (!window_host.present()) return false;", compact(hook))
         self.assertLess(readback, attribution)
         self.assertLess(attribution, present)
         refusal = body(hook, "if (!attribution_dir.empty() &&")
