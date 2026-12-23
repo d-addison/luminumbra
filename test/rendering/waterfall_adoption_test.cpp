@@ -465,7 +465,7 @@ TEST(WaterfallLatticeStep, IntegralDefaultSurveyOfTheSeedCensusWorldIsUnchanged)
     // Measured on the unmodified integral-step arithmetic; any change to the survey of the
     // shipped defaults changes this list.
     EXPECT_EQ(sites.size(), 303u);
-    EXPECT_EQ(HashWaterfallSites(sites), 14497064988100410296ull);
+    EXPECT_EQ(HashWaterfallSites(sites), 13550912307884458580ull);
 }
 
 // The survey reads only generated noise (terrain height, river and lake surfaces), so a

@@ -31,14 +31,39 @@ class ReleaseNotesTests(unittest.TestCase):
                     shutil.copyfile(helper, root / "tools/release/release_notes.py")
                 body = root / ("generated.md" if generated else "docs/release-notes-v1.2.3.md")
                 body.write_text("x" * 125001, encoding="utf-8")
-                stub = 'gh() { if test "$1" = api; then cat generated.md; else touch created; fi; }\n'
+                stub = (
+                    'gh() { if test "$1" = api; then cat generated.md; else touch created; fi; }\n'
+                    'python3() { "$TEST_PYTHON" "$@"; }\n'
+                )
                 env = dict(os.environ, GITHUB_REF_NAME="v1.2.3", GITHUB_REPOSITORY="owner/repo",
-                           RUNNER_TEMP=directory)
+                           RUNNER_TEMP=directory, TEST_PYTHON=sys.executable)
                 result = subprocess.run([ci_shell.bash_executable(), "-c", stub + shell], cwd=root,
                                         env=env, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertFalse((root / "created").exists())
                 self.assertIn("125000", result.stderr)
+
+    def test_workflow_helper_invokes_test_python_without_python3_on_path(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("      - name: Create source-only GitHub release\n", 1)[1]
+        shell = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n  binary-linux:", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs").mkdir()
+            (root / "tools/release").mkdir(parents=True)
+            shutil.copyfile(ROOT / "tools/release/release_notes.py", root / "tools/release/release_notes.py")
+            (root / "docs/release-notes-v1.2.3.md").write_text("x" * 125001, encoding="utf-8")
+            stub = (
+                'gh() { touch created; }\n'
+                'python3() { "$TEST_PYTHON" "$@"; }\n'
+            )
+            env = dict(os.environ, GITHUB_REF_NAME="v1.2.3", GITHUB_REPOSITORY="owner/repo",
+                       RUNNER_TEMP=directory, TEST_PYTHON=sys.executable, PATH="")
+            result = subprocess.run([ci_shell.bash_executable(), "-c", stub + shell], cwd=root,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertFalse((root / "created").exists())
+            self.assertIn("125000", result.stderr)
 
     def test_oversized_body_is_refused_before_release_creation(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -2258,17 +2258,22 @@ TEST(WaterSeedInputs, MixedReadinessPreservesHashedStateAndInitializationOrder) 
     SeedFixture fallback(13);
     SeedFixture mixed(13);
     std::vector<ChunkID> original_order;
-    std::size_t index = 0;
+    original_order.reserve(prepared.chunks().size());
     for (const auto& [id, chunk] : prepared.chunks()) {
+        (void)chunk;
         original_order.push_back(id);
+    }
+    std::sort(original_order.begin(), original_order.end());
+    for (std::size_t index = 0; index < original_order.size(); ++index) {
+        const ChunkID id = original_order[index];
+        auto& chunk = *prepared.chunks().at(id);
         auto& other = *mixed.chunks().at(id);
         // Exercise the edited-terrain path in the same hash comparison.
-        chunk->mark_voxel_data_dirty();
+        chunk.mark_voxel_data_dirty();
         fallback.chunks().at(id)->mark_voxel_data_dirty();
         other.mark_voxel_data_dirty();
-        prepared.prepare(*chunk);
+        prepared.prepare(chunk);
         mixed.prepare(other, index % 2 == 0);
-        ++index;
     }
     for (std::size_t tick = 0; tick < 4; ++tick) {
         prepared.tick();

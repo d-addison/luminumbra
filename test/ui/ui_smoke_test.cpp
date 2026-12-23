@@ -21,8 +21,10 @@
 #include <RmlUi/Core/FontMetrics.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -3221,19 +3223,41 @@ void CheckCaptureGalleryContentPolicy() {
               "captures/cap_101/thumbnail.tga");
     // Discovery is bounded even when almost every entry is unrelated. Keep
     // exactly 65536 entries first, then refuse an incomplete 65537-entry scan.
+    // Hard-linking from 100 seed files stays well under NTFS's 1023-link limit
+    // while avoiding 65k separate MFT allocations and Defender scans on Windows.
     constexpr std::size_t kGalleryEntryBound = 65536;
+    constexpr std::size_t kSeedFiles = 100;
     const auto present = static_cast<std::size_t>(
         std::distance(fs::directory_iterator(thumbs), fs::directory_iterator{}));
+    const auto entry_path = [&](std::size_t entry) {
+        std::array<char, 16> name{};
+        std::snprintf(name.data(), name.size(), "u-%05zu", entry);
+        return thumbs / name.data();
+    };
+    std::vector<fs::path> seeds;
+    seeds.reserve(kSeedFiles);
     for (std::size_t entry = present; entry < kGalleryEntryBound; ++entry) {
-        std::ofstream output(thumbs / ("unrelated-" + std::to_string(entry)));
-        ASSERT_TRUE(Luminumbra::Rendering::CloseCaptureFile(output));
+        const fs::path target = entry_path(entry);
+        if (seeds.size() < kSeedFiles) {
+            std::ofstream output(target, std::ios::binary);
+            ASSERT_TRUE(Luminumbra::Rendering::CloseCaptureFile(output));
+            seeds.push_back(target);
+        } else {
+            std::error_code ec;
+            fs::create_hard_link(seeds[entry % kSeedFiles], target, ec);
+            if (ec) {
+                std::ofstream output(target, std::ios::binary);
+                ASSERT_TRUE(Luminumbra::Rendering::CloseCaptureFile(output));
+            }
+        }
     }
     inspect(4, 4);
     ASSERT_TRUE(Luminumbra::Rendering::WriteCaptureText(thumbs / "overflow", "unrelated"));
     inspect(0, 0);
     ASSERT_TRUE(fs::remove(thumbs / "overflow"));
-    for (std::size_t entry = present; entry < kGalleryEntryBound; ++entry)
-        ASSERT_TRUE(fs::remove(thumbs / ("unrelated-" + std::to_string(entry))));
+    for (std::size_t entry = kGalleryEntryBound; entry > present; --entry) {
+        ASSERT_TRUE(fs::remove(entry_path(entry - 1)));
+    }
     ASSERT_TRUE(fs::remove(thumbs / "cap_100.tga"));
     auto& policy = Luminumbra::Filesystem::capture_content_paths();
     policy.enable(root.path());
