@@ -6,6 +6,7 @@
 #include "rendering/Shader.h"
 #include "rendering/rhi/Replay.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -185,7 +186,7 @@ struct Scene {
         EXPECT_EQ(binding(GL_VERTEX_ARRAY_BINDING), 0u);
         EXPECT_EQ(binding(GL_ARRAY_BUFFER_BINDING), 0u);
         EXPECT_EQ(binding(GL_DRAW_INDIRECT_BUFFER_BINDING), 0u);
-        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), shader.Id());
+        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), RenderProbe::Program(shader.handle()));
         EXPECT_EQ(binding(GL_DRAW_FRAMEBUFFER_BINDING), RenderProbe::Framebuffer(target));
         EXPECT_EQ(binding(GL_DEPTH_FUNC), GL_GREATER);
         EXPECT_TRUE(glIsEnabled(GL_CLIP_DISTANCE0));

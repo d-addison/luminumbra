@@ -1,5 +1,6 @@
 #include "foliage_rebuild_fixture.h"
 #include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include "../support/DeterministicWorkBudget.h"
 #include "../support/UniqueTempPath.h"
@@ -2090,9 +2091,11 @@ protected:
         reference.setVec3("u_moonDir", context.moon_light_dir);
         reference.setVec3("u_moonRadiance", context.moon_radiance);
         reference.setFloat("u_moonIllum", context.moon_illumination);
-        EXPECT_EQ(glGetUniformLocation(pass.shader()->Id(), "u_exposure"), -1);
+        const auto pass_program = RenderProbe::Program(pass.shader()->handle());
+        const auto reference_program = RenderProbe::Program(reference.handle());
+        EXPECT_EQ(glGetUniformLocation(pass_program, "u_exposure"), -1);
         for (const char* name : {"u_moonRadiance", "u_moonIllum"}) {
-            ASSERT_GE(glGetUniformLocation(pass.shader()->Id(), name), 0) << name;
+            ASSERT_GE(glGetUniformLocation(pass_program, name), 0) << name;
         }
         const auto& cloud = context.cloud_state;
         reference.setInt("u_cloudShadowEnabled", cloud.enabled && cloud.shadow_enabled ? 1 : 0);
@@ -2129,13 +2132,13 @@ protected:
                                  "u_cloudShadowStrength",
                                  "u_cloudSunDir"}) {
             SCOPED_TRACE(name);
-            const auto actual = glGetUniformLocation(pass.shader()->Id(), name);
-            const auto expected = glGetUniformLocation(reference.Id(), name);
+            const auto actual = glGetUniformLocation(pass_program, name);
+            const auto expected = glGetUniformLocation(reference_program, name);
             ASSERT_EQ(actual >= 0, expected >= 0);
             if (actual >= 0 && expected >= 0) {
                 std::array<float, 16> actual_values{}, expected_values{};
-                glGetUniformfv(pass.shader()->Id(), actual, actual_values.data());
-                glGetUniformfv(reference.Id(), expected, expected_values.data());
+                glGetUniformfv(pass_program, actual, actual_values.data());
+                glGetUniformfv(reference_program, expected, expected_values.data());
                 EXPECT_EQ(actual_values, expected_values);
             }
         }
@@ -2304,7 +2307,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 40u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
-            const auto program = pass.shader()->Id();
+            const auto program = RenderProbe::Program(pass.shader()->handle());
             const auto location = glGetUniformLocation(program, "u_seasonRamps[0]");
             ASSERT_GE(location, 0);
             std::array<GLuint, 3> uploaded{};

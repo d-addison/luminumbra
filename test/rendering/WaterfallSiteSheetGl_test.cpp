@@ -18,6 +18,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include <gtest/gtest.h>
 #define GLFW_INCLUDE_NONE
@@ -839,7 +840,7 @@ TEST(WaterfallSiteSheetGl, ExecuteSubmitsUploadedCrestAfterLiveTopMoves) {
     draw_context.camera = &camera;
     draw_context.screen_width = kWidth;
     draw_context.screen_height = kHeight;
-    const auto program = pass.shader()->Id();
+    const auto program = RenderProbe::Program(pass.shader()->handle());
     const GLint crest_location = glGetUniformLocation(program, "u_crest_y");
     const GLint foot_location = glGetUniformLocation(program, "u_foot_y");
     ASSERT_GE(crest_location, 0);

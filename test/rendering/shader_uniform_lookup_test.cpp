@@ -1,4 +1,5 @@
 #include "rendering/Shader.h"
+#include "rhi_program_probe.h"
 
 #include <glad/glad.h>
 #include <gtest/gtest.h>
@@ -422,7 +423,7 @@ TEST_F(ShaderUniformLookup, EverySetterMatchesReferenceLocationsAndPayloads) {
             EXPECT_EQ(State().write_count, expected.size());
             EXPECT_EQ(State().writes, expected);
             EXPECT_EQ(State().query_count, queries + 1);
-            EXPECT_EQ(State().queried_program, shader.Id());
+            EXPECT_EQ(State().queried_program, RenderProbe::Program(shader.handle()));
             EXPECT_EQ(State().queried_name, name);
         }
     }
@@ -458,7 +459,7 @@ TEST_F(ShaderUniformLookup, ViewsKeepExactOwnedKeysAndReloadInvalidatesCachedLoc
     shader.setInt("u_owned_uniform_name", 8);
     shader.setInt("u_missing_uniform_name", 9);
     EXPECT_EQ(State().query_count, 6u);
-    EXPECT_EQ(State().queried_program, shader.Id());
+    EXPECT_EQ(State().queried_program, RenderProbe::Program(shader.handle()));
     EXPECT_EQ(State().writes[0].location, 37);
     EXPECT_EQ(State().writes[1].location, -1);
 }

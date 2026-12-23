@@ -8,7 +8,9 @@ enum class SamplerType;
 bool operator==(SamplerType type, u32 legacy_type);
 
 namespace Rhi::Gl {
-u32 program_name(ProgramHandle program);
+// Empty, foreign and retired handles resolve to zero, even if GL still
+// has the retired program bound.
+[[nodiscard]] u32 program_name(ProgramHandle program);
 u32 query_name(TimestampHandle query);
 u32 available_video_memory_kib();
 void clear_array_level(int level, u32 format);

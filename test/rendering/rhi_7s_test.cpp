@@ -5,6 +5,7 @@
 #include "rendering/rhi/DebugGroups.h"
 #include "rendering/rhi/Replay.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -175,7 +176,8 @@ struct Scene {
         input.submit_terrain = [&](const glm::vec4(&planes)[6]) {
             const auto i = layer(GL_DEPTH_ATTACHMENT);
             Trace::events += "G" + std::to_string(i);
-            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)), pass.shader()->Id());
+            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)),
+                      RenderProbe::Program(pass.shader()->handle()));
             EXPECT_EQ(value(GL_CULL_FACE_MODE), GL_FRONT);
             EXPECT_EQ(glIsEnabled(GL_CULL_FACE), !external);
             EXPECT_EQ(Rhi::debug_group_depth(), external ? 1 : 0);
@@ -186,7 +188,8 @@ struct Scene {
         };
         pass.set_tree_caster_draw([&](Shader& caster, int i) {
             Trace::events += "L" + std::to_string(i);
-            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)), caster.Id());
+            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)),
+                      RenderProbe::Program(caster.handle()));
             EXPECT_EQ(static_cast<int>(layer(GL_DEPTH_ATTACHMENT)), i);
             caster.setInt("u_alphaTest", input.frame_index == 0 ? 2 : 3);
             caster.setInt("u_albedoLayer", 0);

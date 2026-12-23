@@ -81,6 +81,7 @@
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
 #include "pass_resource_probe.h"
 #include "rhi_8_fixture.h"
+#include "rhi_program_probe.h"
 #include "gtest/gtest.h"
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -8898,7 +8899,7 @@ public:
         const auto root = SourceRoot() / "res/shaders";
         shader_ = std::make_unique<Shader>((root / "g_buffer.vert").string().c_str(),
                                            (root / "g_buffer.frag").string().c_str());
-        program_ = shader_->Id();
+        program_ = RenderProbe::Program(shader_->handle());
         if (!program_)
             return false;
         glGenFramebuffers(1, &fbo_);
@@ -11033,7 +11034,7 @@ public:
                 std::vector<std::string>{},
                 ladder_variant ? std::vector<std::string>{"LUMINUMBRA_FAR_WORLD_LADDER 1"}
                                : std::vector<std::string>{});
-            programs_[i] = shaders_[i]->IsValid() ? shaders_[i]->Id() : 0;
+            programs_[i] = RenderProbe::Program(shaders_[i]->handle());
             if (!programs_[i])
                 return false;
             uniforms_[i].Cache(*shaders_[i]);
@@ -11881,13 +11882,14 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         const auto* ladder = pass.geometry_shader(FarWorldMode::Ladder).get();
         ASSERT_NE(ladder, nullptr);
         ASSERT_TRUE(ladder->IsValid()) << ladder->Diagnostic();
+        const auto program = RenderProbe::Program(ladder->handle());
         const GLuint block =
-            glGetProgramResourceIndex(ladder->Id(), GL_SHADER_STORAGE_BLOCK, "FarWorldDrawRecords");
+            glGetProgramResourceIndex(program, GL_SHADER_STORAGE_BLOCK, "FarWorldDrawRecords");
         ASSERT_NE(block, GL_INVALID_INDEX);
         constexpr GLenum property = GL_REFERENCED_BY_FRAGMENT_SHADER;
         GLint referenced = -1;
         glGetProgramResourceiv(
-            ladder->Id(), GL_SHADER_STORAGE_BLOCK, block, 1, &property, 1, nullptr, &referenced);
+            program, GL_SHADER_STORAGE_BLOCK, block, 1, &property, 1, nullptr, &referenced);
         EXPECT_EQ(referenced, GL_FALSE);
     }
     pass.init_instanced_static_mesh(SourceRoot());
@@ -11957,7 +11959,8 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
             std::sort(elapsed.begin(), elapsed.end());
             ::testing::Test::RecordProperty(metric, std::to_string(elapsed[elapsed.size() / 2]));
         }
-        ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
+        ExpectFarWorldUniformsReset(
+            RenderProbe::Program(pass.geometry_shader(FarWorldMode::Ladder)->handle()));
         glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pass.gbuffer()));
         constexpr std::size_t pixels = size * size;
         std::vector<float> image(pixels * 21);
@@ -11996,7 +11999,8 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         FarIndirectProbe probe;
         EXPECT_EQ(pass.execute(ctx, entities, input).far_region_draws, 0u);
         EXPECT_EQ(probe.calls, 0);
-        ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
+        ExpectFarWorldUniformsReset(
+            RenderProbe::Program(pass.geometry_shader(FarWorldMode::Ladder)->handle()));
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
     const auto actual = render(false, true, false, "mdi_flat_ns");
@@ -12340,28 +12344,8 @@ namespace {
 // Inspect the source actually attached to the linked production program, then
 // evaluate its variant conditionals exactly as the GLSL preprocessor does.
 // g_buffer.frag uses only this macro's #ifdef/#else/#endif directives.
-std::string LinkedFragmentSource(GLuint program) {
-    std::array<GLuint, 2> stages{};
-    GLsizei count = 0;
-    glGetAttachedShaders(program, static_cast<GLsizei>(stages.size()), &count, stages.data());
-    for (GLsizei i = 0; i < count; ++i) {
-        GLint type = 0, length = 0;
-        glGetShaderiv(stages[static_cast<std::size_t>(i)], GL_SHADER_TYPE, &type);
-        if (type != GL_FRAGMENT_SHADER)
-            continue;
-        glGetShaderiv(stages[static_cast<std::size_t>(i)], GL_SHADER_SOURCE_LENGTH, &length);
-        std::string source(static_cast<std::size_t>(length), '\0');
-        GLsizei written = 0;
-        glGetShaderSource(stages[static_cast<std::size_t>(i)], length, &written, source.data());
-        source.resize(static_cast<std::size_t>(written));
-        return source;
-    }
-    ADD_FAILURE() << "Linked program has no fragment stage";
-    return {};
-}
-
-std::string PreprocessedLinkedFragment(GLuint program) {
-    const auto source = LinkedFragmentSource(program);
+std::string PreprocessedLinkedFragment(Rhi::ProgramHandle handle) {
+    const auto source = RenderProbe::LinkedSource(handle, GL_FRAGMENT_SHADER);
     std::istringstream lines(source);
     std::string line, result;
     bool defined = false, in_variant = false, enabled = true;
@@ -13174,36 +13158,37 @@ void CheckDirectFarWorldReload(bool prepare_first) {
             command.live_cell_count = 3;
             uniforms.Begin();
             ASSERT_TRUE(uniforms.Prepare(command));
-            const auto old_id = shader.Id();
+            const auto old_handle = shader.handle();
             const auto old_generation = shader.ProgramGeneration();
             // Both DebugOverlays paths call Reload directly, without a pass or
             // pipeline refresh. Exercise different first cache operations.
             ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
-            EXPECT_NE(shader.Id(), old_id);
+            EXPECT_NE(shader.handle(), old_handle);
             EXPECT_EQ(shader.ProgramGeneration(), old_generation + 1);
+            const auto program = RenderProbe::Program(shader.handle());
             if (prepare_first) {
                 // Also proves frame/tier invariants are republished after relink
                 // even when the next command stays in the same tier.
                 ASSERT_TRUE(uniforms.Prepare(command));
-                EXPECT_EQ(ReadIntUniform(shader.Id(), "u_farWorldLadder"), 1);
-                EXPECT_EQ(ReadIntUniform(shader.Id(), "u_farLiveCellCount"), 3);
-                EXPECT_EQ(ReadFloatUniform(shader.Id(), "u_farOuterRadius"), 1040);
+                EXPECT_EQ(ReadIntUniform(program, "u_farWorldLadder"), 1);
+                EXPECT_EQ(ReadIntUniform(program, "u_farLiveCellCount"), 3);
+                EXPECT_EQ(ReadFloatUniform(program, "u_farOuterRadius"), 1040);
                 if (ladder_variant) {
-                    EXPECT_EQ(ReadFloatUniform(shader.Id(), "u_farRayBiasMeters"), 2);
+                    EXPECT_EQ(ReadFloatUniform(program, "u_farRayBiasMeters"), 2);
                 }
                 uniforms.Reset();
             } else {
                 uniforms.Reset();
                 if (std::string_view(vertex) == "g_buffer.vert") {
                     uniforms.UseInstanceOrigin(true);
-                    EXPECT_EQ(ReadIntUniform(shader.Id(), "u_useInstanceOrigin"), 1);
+                    EXPECT_EQ(ReadIntUniform(program, "u_useInstanceOrigin"), 1);
                 }
                 uniforms.Begin();
                 ASSERT_TRUE(uniforms.Prepare(command));
                 uniforms.Reset();
             }
-            EXPECT_EQ(ReadIntUniform(shader.Id(), "u_farWorldLadder"), 0);
-            EXPECT_EQ(PreprocessedLinkedFragment(shader.Id()).find("gl_FragDepth =") !=
+            EXPECT_EQ(ReadIntUniform(program, "u_farWorldLadder"), 0);
+            EXPECT_EQ(PreprocessedLinkedFragment(shader.handle()).find("gl_FragDepth =") !=
                           std::string::npos,
                       ladder_variant);
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -13224,7 +13209,7 @@ TEST(RenderSmokeTest, FarWorldLegacyLinkedProgramsHaveNoDepthWritesAndLadderVari
                                      pass.instanced_static_mesh_shader(mode).get(),
                                      pass.skinned_mesh_shader(mode).get()}) {
             ASSERT_TRUE(shader->IsValid()) << shader->Diagnostic();
-            const auto source = PreprocessedLinkedFragment(shader->Id());
+            const auto source = PreprocessedLinkedFragment(shader->handle());
             if (mode == FarWorldMode::Legacy) {
                 EXPECT_EQ(source.find("gl_FragDepth"), std::string::npos);
                 EXPECT_EQ(source.find("u_farRayBiasMeters"), std::string::npos);
@@ -13325,19 +13310,21 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
                 Shader shader(
                     vertex_path.string().c_str(), fragment_path.string().c_str(), {}, defines);
                 ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
-                EXPECT_EQ(LinkedFragmentSource(shader.Id()), expected);
+                EXPECT_EQ(RenderProbe::LinkedSource(shader.handle(), GL_FRAGMENT_SHADER), expected);
                 const auto check_variant = [&] {
-                    const auto preprocessed = PreprocessedLinkedFragment(shader.Id());
+                    const auto preprocessed = PreprocessedLinkedFragment(shader.handle());
                     EXPECT_EQ(preprocessed.find("gl_FragDepth") != std::string::npos, ladder);
                     // An active linked bias uniform proves the compiler saw the
                     // define outside the leading/trailing comments.
-                    EXPECT_EQ(glGetUniformLocation(shader.Id(), "u_farRayBiasMeters") >= 0, ladder);
+                    EXPECT_EQ(glGetUniformLocation(RenderProbe::Program(shader.handle()),
+                                                   "u_farRayBiasMeters") >= 0,
+                              ladder);
                 };
                 check_variant();
                 const auto generation = shader.ProgramGeneration();
                 ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
                 EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
-                EXPECT_EQ(LinkedFragmentSource(shader.Id()), expected);
+                EXPECT_EQ(RenderProbe::LinkedSource(shader.handle(), GL_FRAGMENT_SHADER), expected);
                 check_variant();
             }
         }
@@ -13374,12 +13361,14 @@ TEST(RenderSmokeTest, VersionlessDefineInjectionCompilesAndReloads) {
         ASSERT_TRUE(InjectShaderDefines(expected, defines, diagnostic));
         Shader shader(vertex.string().c_str(), fragment.string().c_str(), {}, defines);
         ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
-        EXPECT_EQ(LinkedFragmentSource(shader.Id()), expected);
-        EXPECT_EQ(PreprocessedLinkedFragment(shader.Id()).find("gl_FragDepth") != std::string::npos,
+        EXPECT_EQ(RenderProbe::LinkedSource(shader.handle(), GL_FRAGMENT_SHADER), expected);
+        EXPECT_EQ(PreprocessedLinkedFragment(shader.handle()).find("gl_FragDepth") !=
+                      std::string::npos,
                   ladder);
         ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
-        EXPECT_EQ(LinkedFragmentSource(shader.Id()), expected);
-        EXPECT_EQ(PreprocessedLinkedFragment(shader.Id()).find("gl_FragDepth") != std::string::npos,
+        EXPECT_EQ(RenderProbe::LinkedSource(shader.handle(), GL_FRAGMENT_SHADER), expected);
+        EXPECT_EQ(PreprocessedLinkedFragment(shader.handle()).find("gl_FragDepth") !=
+                      std::string::npos,
                   ladder);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -13651,7 +13640,7 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
         ASSERT_TRUE(reference.IsValid()) << reference.Diagnostic();
         EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
         EXPECT_TRUE(Test::CacheEntries(cache_directory.path).empty());
-        expected_interface = Test::ProgramInterface(reference.Id());
+        expected_interface = Test::ProgramInterface(RenderProbe::Program(reference.handle()));
         expected_pixels = Test::RenderProgram(reference);
     }
     ASSERT_GE(expected_interface.size(), 2u);
@@ -13662,7 +13651,8 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
     Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
     const auto expect_parity = [&](const Luminumbra::Rendering::Shader& shader) {
         ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
-        EXPECT_EQ(Test::ProgramInterface(shader.Id()), expected_interface);
+        EXPECT_EQ(Test::ProgramInterface(RenderProbe::Program(shader.handle())),
+                  expected_interface);
         EXPECT_EQ(Test::RenderProgram(shader), expected_pixels);
     };
 
@@ -13871,7 +13861,7 @@ std::vector<std::uint32_t> CreateAndDispatch(std::string_view source) {
     if (!result.program) {
         return {};
     }
-    return Dispatch(Luminumbra::Rendering::Rhi::Gl::program_name(result.program.handle()));
+    return Dispatch(RenderProbe::Program(result.program.handle()));
 }
 
 void ExpectSourceFailures() {
@@ -14031,7 +14021,7 @@ TEST(RenderSmokeTest, EveryRegisteredLayoutRejectsLinkedMutationAndKeepsProgram)
         const auto& sampler = entry.expected.samplers.front();
         const auto handle = shader.handle();
         const auto generation = shader.ProgramGeneration();
-        const auto id = shader.Id();
+        const auto id = RenderProbe::Program(shader.handle());
 
         // Keep the vertex stage and change the active resource's dimension.
         // A compile/link failure must not count as a layout rejection.
@@ -14042,7 +14032,7 @@ TEST(RenderSmokeTest, EveryRegisteredLayoutRejectsLinkedMutationAndKeepsProgram)
             << shader.Diagnostic();
         EXPECT_EQ(shader.handle(), handle);
         EXPECT_EQ(shader.ProgramGeneration(), generation);
-        EXPECT_EQ(shader.Id(), id);
+        EXPECT_EQ(RenderProbe::Program(shader.handle()), id);
         ASSERT_NE(shader.DeclaredLayout(), nullptr);
         EXPECT_TRUE(ValidateReflectedLayout(shader.Reflected(), entry.expected).ok);
         shader.use();
@@ -14074,7 +14064,7 @@ TEST(RenderSmokeTest, FailedCompileAndLinkPreserveGenerationAndUniformState) {
     ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
     const auto handle = shader.handle();
     const auto generation = shader.ProgramGeneration();
-    const auto id = shader.Id();
+    const auto id = RenderProbe::Program(shader.handle());
     shader.use();
     shader.setInt("u_probe", 3);
     for (const auto* bad : {"#version 450 core\nvoid main() { undeclared = 1; }\n",
@@ -14088,7 +14078,7 @@ TEST(RenderSmokeTest, FailedCompileAndLinkPreserveGenerationAndUniformState) {
         EXPECT_FALSE(shader.Diagnostic().empty());
         EXPECT_EQ(shader.handle(), handle);
         EXPECT_EQ(shader.ProgramGeneration(), generation);
-        ASSERT_EQ(shader.Id(), id);
+        ASSERT_EQ(RenderProbe::Program(shader.handle()), id);
         ASSERT_TRUE(shader.IsValid());
         EXPECT_EQ(ReadIntUniform(id, "u_probe"), 3);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -14112,8 +14102,9 @@ TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
     Test::ScopedCacheEnvironment environment("1", cache.path.string());
     GLint count = 0;
     glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
-    if (count == 0)
+    if (count == 0) {
         GTEST_SKIP() << "driver has no program binary format";
+    }
     ASSERT_GT(count, 0);
     ASSERT_LE(count, 64);
     std::vector<GLint> formats(static_cast<std::size_t>(count));
@@ -14141,12 +14132,12 @@ TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
     ASSERT_EQ(Cache::DecodeEntry(bytes, key, driver.binary_formats, decoded),
               Cache::DecodeStatus::Ok);
     const auto handle = shader.handle();
-    const auto id = shader.Id();
+    const auto id = RenderProbe::Program(shader.handle());
     const auto generation = shader.ProgramGeneration();
     auto expect_kept = [&] {
         EXPECT_EQ(shader.handle(), handle);
         EXPECT_EQ(shader.ProgramGeneration(), generation);
-        ASSERT_EQ(shader.Id(), id);
+        ASSERT_EQ(RenderProbe::Program(shader.handle()), id);
         ASSERT_TRUE(shader.IsValid());
         EXPECT_TRUE(ValidateReflectedLayout(shader.Reflected(), expected).ok);
         EXPECT_NE(shader.DeclaredLayout(), nullptr);
@@ -14208,7 +14199,7 @@ TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackRelo
     Shader shader(
         vertex.string().c_str(), fragment.string().c_str(), {}, {"LUMINUMBRA_FAR_WORLD_LADDER 1"});
     ASSERT_TRUE(shader.IsValid());
-    const auto id = shader.Id();
+    const auto handle = shader.handle();
     const auto generation = shader.ProgramGeneration();
     {
         std::ofstream output(fragment, std::ios::binary);
@@ -14217,10 +14208,10 @@ TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackRelo
     Shader failed(
         vertex.string().c_str(), fragment.string().c_str(), {}, {"LUMINUMBRA_FAR_WORLD_LADDER 1"});
     EXPECT_FALSE(failed.IsValid());
-    EXPECT_EQ(failed.Id(), 0u);
+    EXPECT_FALSE(failed.handle());
     EXPECT_NE(failed.Diagnostic().find("unterminated GLSL block comment"), std::string::npos);
     EXPECT_FALSE(shader.Reload());
-    EXPECT_EQ(shader.Id(), id);
+    EXPECT_EQ(shader.handle(), handle);
     EXPECT_EQ(shader.ProgramGeneration(), generation);
     EXPECT_TRUE(shader.IsValid());
     EXPECT_NE(shader.Diagnostic().find("unterminated GLSL block comment"), std::string::npos);
@@ -14251,10 +14242,10 @@ TEST(RenderSmokeTest, ReloadRejectedByLayoutStoresValidationDiagnosticAndSuccess
     const auto validation = ValidateReflectedLayout(probe.Reflected(), expected);
     ASSERT_FALSE(validation.ok);
     ASSERT_FALSE(validation.diagnostic.empty());
-    const auto id = shader.Id();
+    const auto handle = shader.handle();
     const auto generation = shader.ProgramGeneration();
     EXPECT_FALSE(shader.Reload());
-    EXPECT_EQ(shader.Id(), id);
+    EXPECT_EQ(shader.handle(), handle);
     EXPECT_EQ(shader.ProgramGeneration(), generation);
     EXPECT_TRUE(shader.IsValid());
     EXPECT_FALSE(shader.Diagnostic().empty());
@@ -14264,7 +14255,7 @@ TEST(RenderSmokeTest, ReloadRejectedByLayoutStoresValidationDiagnosticAndSuccess
     EXPECT_TRUE(shader.Reload()) << shader.Diagnostic();
     EXPECT_TRUE(shader.Diagnostic().empty());
     EXPECT_TRUE(shader.IsValid());
-    EXPECT_NE(shader.Id(), id);
+    EXPECT_NE(shader.handle(), handle);
     EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
@@ -15122,7 +15113,7 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
     for (std::size_t i = 0; i < legacy.size(); ++i) {
         ASSERT_TRUE(legacy[i]->IsValid()) << legacy[i]->Diagnostic();
         ASSERT_FALSE(ladder[i]->IsValid());
-        EXPECT_EQ(ladder[i]->Id(), 0u);
+        EXPECT_FALSE(ladder[i]->handle());
     }
     pipeline.set_far_world_mode(FarWorldMode::Ladder);
     const auto request =
@@ -15154,7 +15145,8 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
         ++terrain_calls;
         GLint current = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &current);
-        EXPECT_EQ(static_cast<GLuint>(current), pass.geometry_shader()->Id());
+        EXPECT_EQ(static_cast<GLuint>(current),
+                  RenderProbe::Program(pass.geometry_shader()->handle()));
         return TerrainSubmitStats{};
     };
     input.submit_ladder = [&](const FarWorldPrepareDraw&) {
@@ -15172,7 +15164,7 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
     EXPECT_EQ(fallback_stats.invalid_program_refusals, 0u);
     GLint current = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &current);
-    EXPECT_NE(static_cast<GLuint>(current), previous.Id());
+    EXPECT_NE(static_cast<GLuint>(current), RenderProbe::Program(previous.handle()));
 
     // Bypass frame selection deliberately: all binding sites must still skip
     // invalid programs. Include a drawable static mesh and a skinned actor so
@@ -15211,7 +15203,7 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
     EXPECT_EQ(terrain_calls, 1u);
     EXPECT_EQ(ladder_calls, 0u);
     glGetIntegerv(GL_CURRENT_PROGRAM, &current);
-    EXPECT_EQ(static_cast<GLuint>(current), previous.Id());
+    EXPECT_EQ(static_cast<GLuint>(current), RenderProbe::Program(previous.handle()));
 
     // The same drawable prop does submit through Legacy after checked fallback,
     // even though every Ladder program is still zero. The query distinguishes
@@ -15232,13 +15224,14 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
     EXPECT_EQ(terrain_calls, 2u);
     EXPECT_EQ(ladder_calls, 0u);
     glGetIntegerv(GL_CURRENT_PROGRAM, &current);
-    EXPECT_NE(static_cast<GLuint>(current), previous.Id());
+    EXPECT_NE(static_cast<GLuint>(current), RenderProbe::Program(previous.handle()));
 
     // Reload failure from an invalid initial variant continues to refuse. After
     // recovery, failed reloads retain the valid linked programs and Ladder mode.
     glDisable(GL_DEBUG_OUTPUT);
-    for (auto* shader : ladder)
+    for (auto* shader : ladder) {
         EXPECT_FALSE(shader->Reload());
+    }
     glEnable(GL_DEBUG_OUTPUT);
     TerrainCullingTestPeer::SelectFarWorldFrame(pipeline, request, camera);
     EXPECT_EQ(pipeline.far_world_selection().refusal, FarWorldRefusal::ShaderProgramUnavailable);
@@ -15246,8 +15239,9 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
         std::ofstream output(fragment, std::ios::binary);
         output << original;
     }
-    for (auto* shader : ladder)
+    for (auto* shader : ladder) {
         ASSERT_TRUE(shader->Reload()) << shader->Diagnostic();
+    }
     TerrainCullingTestPeer::SelectFarWorldFrame(pipeline, request, camera);
     EXPECT_EQ(pipeline.far_world_selection().effective, FarWorldMode::Ladder);
     EXPECT_EQ(pipeline.far_world_selection().refusal, FarWorldRefusal::None);
@@ -15257,12 +15251,12 @@ TEST(RenderSmokeTest, FailedLadderCompilationAllowsStartupAndRefusesFrameAndInva
         output << failed_source;
     }
     for (auto* shader : ladder) {
-        const auto id = shader->Id();
+        const auto handle = shader->handle();
         const auto generation = shader->ProgramGeneration();
         glDisable(GL_DEBUG_OUTPUT);
         EXPECT_FALSE(shader->Reload());
         glEnable(GL_DEBUG_OUTPUT);
-        EXPECT_EQ(shader->Id(), id);
+        EXPECT_EQ(shader->handle(), handle);
         EXPECT_EQ(shader->ProgramGeneration(), generation);
         EXPECT_TRUE(shader->IsValid());
     }
@@ -15309,7 +15303,7 @@ TEST(RenderSmokeTest, FarWorldFailedReloadKeepsBothVariantProgramsAndCachesValid
             command.horizontal_outer_clip_meters = 1040;
             uniforms.Begin();
             ASSERT_TRUE(uniforms.Prepare(command));
-            const auto id = shader.Id();
+            const auto id = RenderProbe::Program(shader.handle());
             const auto generation = shader.ProgramGeneration();
             {
                 std::ofstream output(fragment);
@@ -15318,7 +15312,7 @@ TEST(RenderSmokeTest, FarWorldFailedReloadKeepsBothVariantProgramsAndCachesValid
             glDisable(GL_DEBUG_OUTPUT); // compilation failure is intentional
             EXPECT_FALSE(shader.Reload());
             glEnable(GL_DEBUG_OUTPUT);
-            EXPECT_EQ(shader.Id(), id);
+            EXPECT_EQ(RenderProbe::Program(shader.handle()), id);
             EXPECT_EQ(shader.ProgramGeneration(), generation);
             EXPECT_TRUE(shader.IsValid());
             EXPECT_EQ(ReadIntUniform(id, "u_farWorldLadder"), 1);
@@ -16582,11 +16576,13 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
         input.root_path = SourceRoot();
         input.far_selection = selection;
         input.submit_terrain_chunks = [&](const glm::vec4(&submitted_planes)[6]) {
-            for (std::size_t i = 0; i < 6; ++i)
+            for (std::size_t i = 0; i < 6; ++i) {
                 EXPECT_EQ(submitted_planes[i], planes[i]);
+            }
             GLint current = 0;
             glGetIntegerv(GL_CURRENT_PROGRAM, &current);
-            EXPECT_EQ(static_cast<GLuint>(current), passes.gbuffer.geometry_shader(mode)->Id());
+            EXPECT_EQ(static_cast<GLuint>(current),
+                      RenderProbe::Program(passes.gbuffer.geometry_shader(mode)->handle()));
             EXPECT_EQ(ReadIntUniform(static_cast<GLuint>(current), "u_useInstanceOrigin"), 1);
             return TerrainSubmitStats{};
         };
@@ -16598,7 +16594,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
             command.horizontal_outer_clip_meters = 1040;
             EXPECT_TRUE(prepare(command));
             ladder_prepared = true;
-            const auto program = passes.gbuffer.geometry_shader(mode)->Id();
+            const auto program =
+                RenderProbe::Program(passes.gbuffer.geometry_shader(mode)->handle());
             EXPECT_EQ(ReadIntUniform(program, "u_farWorldLadder"), 1);
             EXPECT_EQ(ReadFloatUniform(program, "u_farRayBiasMeters"), 2);
             return FarWorldSubmitStats{};
@@ -16609,8 +16606,9 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
                                      passes.gbuffer.instanced_static_mesh_shader(mode).get(),
                                      passes.gbuffer.skinned_mesh_shader(mode).get()}) {
             ASSERT_TRUE(shader->IsValid());
-            ExpectProjectionPlane(ReadMatrixUniform(shader->Id(), "projection"), expected, jitter);
-            EXPECT_EQ(ReadIntUniform(shader->Id(), "u_farWorldLadder"), 0);
+            const auto program = RenderProbe::Program(shader->handle());
+            ExpectProjectionPlane(ReadMatrixUniform(program, "projection"), expected, jitter);
+            EXPECT_EQ(ReadIntUniform(program, "u_farWorldLadder"), 0);
         }
         // Deferred, water, aerial and soft-particle depth consumers use actual
         // pass execute methods and linked program uniforms, not test matrices.
@@ -16620,29 +16618,34 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
             const auto& shader =
                 quality == 0 ? passes.ssao.ssao().ssaoShader : passes.ssao.ssao().gtaoShader;
             ASSERT_TRUE(shader->IsValid());
-            ExpectProjectionPlane(ReadMatrixUniform(shader->Id(), "u_projection"), expected);
+            ExpectProjectionPlane(
+                ReadMatrixUniform(RenderProbe::Program(shader->handle()), "u_projection"),
+                expected);
         }
         passes.lighting.execute(ctx);
-        ExpectProjectionPlane(ReadMatrixUniform(passes.lighting.shader()->Id(), "u_projection"),
-                              expected);
-        passes.water.execute(ctx, {}, camera);
         ExpectProjectionPlane(
-            ReadMatrixUniform(passes.water.shader()->Id(), "u_projection"), expected, jitter);
-        const auto inverse = ReadMatrixUniform(passes.water.shader()->Id(), "u_inverse_projection");
+            ReadMatrixUniform(RenderProbe::Program(passes.lighting.shader()->handle()),
+                              "u_projection"),
+            expected);
+        passes.water.execute(ctx, {}, camera);
+        const auto water_program = RenderProbe::Program(passes.water.shader()->handle());
+        ExpectProjectionPlane(ReadMatrixUniform(water_program, "u_projection"), expected, jitter);
+        const auto inverse = ReadMatrixUniform(water_program, "u_inverse_projection");
         const auto reconstructed_far = inverse * glm::vec4(0, 0, 0, 1);
         EXPECT_NEAR(reconstructed_far.z / reconstructed_far.w, -expected, .002);
         const auto reconstructed_near = inverse * glm::vec4(0, 0, 1, 1);
         EXPECT_NEAR(reconstructed_near.z / reconstructed_near.w, -.1f, 1e-6);
         passes.aerial.execute(ctx);
-        const auto aerial_inverse =
-            ReadMatrixUniform(passes.aerial.shader()->Id(), "u_inverseProjection");
+        const auto aerial_inverse = ReadMatrixUniform(
+            RenderProbe::Program(passes.aerial.shader()->handle()), "u_inverseProjection");
         const auto aerial_far = aerial_inverse * glm::vec4(0, 0, 0, 1);
         EXPECT_NEAR(aerial_far.z / aerial_far.w, -expected, .002);
         ASSERT_GT(passes.particles.execute(ctx, camera), 0u);
-        EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_farPlane"), expected);
-        EXPECT_EQ(ReadFloatUniform(passes.particles.shader()->Id(), "u_nearPlane"), .1f);
+        const auto particle_program = RenderProbe::Program(passes.particles.shader()->handle());
+        EXPECT_EQ(ReadFloatUniform(particle_program, "u_farPlane"), expected);
+        EXPECT_EQ(ReadFloatUniform(particle_program, "u_nearPlane"), .1f);
         ExpectProjectionPlane(
-            ReadMatrixUniform(passes.particles.shader()->Id(), "u_projection"), expected, jitter);
+            ReadMatrixUniform(particle_program, "u_projection"), expected, jitter);
         passes.debug_depth.execute(ctx);
         GLint debug_program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &debug_program);
@@ -20303,16 +20306,19 @@ TEST(RenderSmokeTest, ShaderProgramsCarryCentralLabelsIncludingCachePath) {
         Test::ScopedCacheEnvironment environment("0", cache_directory.path.string());
         Shader shader(vertex.c_str(), fragment.c_str());
         ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
-        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, RenderProbe::Program(shader.handle())),
+                  "shader.label_probe");
     }
     Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
     const auto expect_source_labels = [&] {
         Test::TakeCounters();
         Shader shader(vertex.c_str(), fragment.c_str());
         ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
-        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, RenderProbe::Program(shader.handle())),
+                  "shader.label_probe");
         ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
-        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, RenderProbe::Program(shader.handle())),
+                  "shader.label_probe");
         EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
         EXPECT_TRUE(fs::is_empty(cache_directory.path));
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -20336,13 +20342,15 @@ TEST(RenderSmokeTest, ShaderProgramsCarryCentralLabelsIncludingCachePath) {
         Shader cold(vertex.c_str(), fragment.c_str());
         ASSERT_TRUE(cold.IsValid()) << cold.Diagnostic();
         EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
-        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, cold.Id()), "shader.label_probe");
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, RenderProbe::Program(cold.handle())),
+                  "shader.label_probe");
     }
     {
         Shader warm(vertex.c_str(), fragment.c_str());
         ASSERT_TRUE(warm.IsValid()) << warm.Diagnostic();
         EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
-        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, warm.Id()), "shader.label_probe");
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, RenderProbe::Program(warm.handle())),
+                  "shader.label_probe");
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

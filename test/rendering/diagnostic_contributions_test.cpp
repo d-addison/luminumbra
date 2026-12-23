@@ -12,6 +12,7 @@
 #include "rendering/passes/LightingPass.h"
 #include "rendering/passes/PassGlHelpers.h"
 #include "rhi_8_fixture.h"
+#include "rhi_program_probe.h"
 #include <glad/glad.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
@@ -1280,8 +1281,10 @@ TEST_F(DiagnosticContributionsGl,
     ASSERT_TRUE(normal.IsValid());
     ASSERT_TRUE(diagnostic.IsValid());
     ASSERT_TRUE(ladder.IsValid());
-    EXPECT_EQ(glGetUniformLocation(normal.Id(), "u_contributionMode"), -1);
-    EXPECT_GE(glGetUniformLocation(diagnostic.Id(), "u_contributionMode"), 0);
+    EXPECT_EQ(glGetUniformLocation(RenderProbe::Program(normal.handle()), "u_contributionMode"),
+              -1);
+    EXPECT_GE(glGetUniformLocation(RenderProbe::Program(diagnostic.handle()), "u_contributionMode"),
+              0);
 
     // Fixed 1x1 nearest fixtures, no simulation or temporal inputs.
     std::array<GLuint, 9> textures{};
@@ -1881,7 +1884,9 @@ TEST_F(DiagnosticContributionsGl,
     ctx.frozen_replay = false;
     control.enabled = false;
     lighting.execute(ctx, true);
-    EXPECT_EQ(glGetUniformLocation(lighting.shader()->Id(), "u_skipLegacySky"), -1);
+    EXPECT_EQ(
+        glGetUniformLocation(RenderProbe::Program(lighting.shader()->handle()), "u_skipLegacySky"),
+        -1);
     lighting.execute(ctx);
     EXPECT_EQ(control.contribution_texture, 0U);
     control.enabled = true;
@@ -2943,10 +2948,12 @@ TEST_F(DiagnosticContributionsGl,
     Shader instrumented(vertex.c_str(), fragment.c_str(), {}, {"LUMIN_DIAG_SURFACE 1"});
     ASSERT_TRUE(normal.IsValid());
     ASSERT_TRUE(instrumented.IsValid());
-    EXPECT_EQ(glGetUniformLocation(normal.Id(), "u_surfaceMode"), -1);
-    EXPECT_GE(glGetUniformLocation(instrumented.Id(), "u_surfaceMode"), 0);
-    EXPECT_EQ(glGetFragDataLocation(normal.Id(), "gDiagnosticSurface"), -1);
-    EXPECT_EQ(glGetFragDataLocation(instrumented.Id(), "gDiagnosticSurface"), 6);
+    const auto normal_program = RenderProbe::Program(normal.handle());
+    const auto instrumented_program = RenderProbe::Program(instrumented.handle());
+    EXPECT_EQ(glGetUniformLocation(normal_program, "u_surfaceMode"), -1);
+    EXPECT_GE(glGetUniformLocation(instrumented_program, "u_surfaceMode"), 0);
+    EXPECT_EQ(glGetFragDataLocation(normal_program, "gDiagnosticSurface"), -1);
+    EXPECT_EQ(glGetFragDataLocation(instrumented_program, "gDiagnosticSurface"), 6);
 
     std::array<GLuint, 7> outputs{};
     glCreateTextures(GL_TEXTURE_2D, static_cast<GLsizei>(outputs.size()), outputs.data());

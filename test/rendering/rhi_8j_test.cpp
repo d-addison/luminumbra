@@ -10,6 +10,7 @@
 #include "rendering/rhi/Replay.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi_far_fixture.h"
+#include "rhi_program_probe.h"
 
 namespace Luminumbra::TestSupport::Far {
 namespace {
@@ -32,7 +33,8 @@ void main(){color=vec4(float(tag)/8,1,0,1);material=uint(tag+u_useInstanceOrigin
 )");
     ASSERT_TRUE(shader.IsValid());
     shader.use();
-    const GLint location = glGetUniformLocation(shader.Id(), "tag");
+    const auto program = RenderProbe::Program(shader.handle());
+    const GLint location = glGetUniformLocation(program, "tag");
     ASSERT_GE(location, 0);
     FarWorldPassUniforms parameters;
     parameters.Cache(shader);
@@ -108,7 +110,7 @@ void main(){color=vec4(float(tag)/8,1,0,1);material=uint(tag+u_useInstanceOrigin
         EXPECT_EQ(binding(GL_VERTEX_ARRAY_BINDING), 0u);
         EXPECT_EQ(binding(GL_DRAW_FRAMEBUFFER_BINDING), target.fbo);
         EXPECT_EQ(binding(GL_READ_FRAMEBUFFER_BINDING), target.fbo);
-        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), shader.Id());
+        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), program);
         EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
         EXPECT_EQ(binding(GL_UNPACK_SKIP_ROWS), 0u);
         EXPECT_EQ(binding(GL_DRAW_INDIRECT_BUFFER_BINDING), buffer);
@@ -120,10 +122,9 @@ void main(){color=vec4(float(tag)/8,1,0,1);material=uint(tag+u_useInstanceOrigin
         glGetNamedFramebufferAttachmentParameteriv(
             fbo, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &value);
         EXPECT_EQ(static_cast<GLuint>(value), target.images[0]);
-        glGetUniformiv(shader.Id(), location, &value);
+        glGetUniformiv(program, location, &value);
         EXPECT_EQ(value, 1);
-        glGetUniformiv(
-            shader.Id(), glGetUniformLocation(shader.Id(), "u_useInstanceOrigin"), &value);
+        glGetUniformiv(program, glGetUniformLocation(program, "u_useInstanceOrigin"), &value);
         EXPECT_EQ(value, 0);
         const auto indexed = [](GLenum name, GLuint slot) {
             GLint64 data = 0;
