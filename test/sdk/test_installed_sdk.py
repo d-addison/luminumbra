@@ -30,21 +30,40 @@ PUBLIC_HEADERS = {
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }
 CORE = "src/luminumbra_common/core/"
-RUNTIME_HEADERS = {f"include/luminumbra/core/{name}.h": CORE + name + ".h"
-                   for name in ("SimulationClock", "CommandRegistry", "OrderedEventBus", "Behavior", "FieldService")}
 ARCHIVES = {
     "luminumbra_runtime": ("LifecycleGraph", "ModuleRegistry", "PhaseScheduler"),
     "luminumbra_simulation_clock": ("SimulationClock",),
     "luminumbra_commands": ("CommandRegistry",),
     "luminumbra_fields": ("FieldService",),
 }
-RUNTIME_INPUTS = (*RUNTIME_HEADERS.values(), CORE + "LifecycleGraph.h",
-                  *(CORE + name + ".cpp" for units in ARCHIVES.values() for name in units))
+ARCHIVE_HEADERS = {
+    "luminumbra_runtime": ("Behavior",),
+    "luminumbra_simulation_clock": ("SimulationClock", "OrderedEventBus"),
+    "luminumbra_commands": ("CommandRegistry",),
+    "luminumbra_fields": ("FieldService",),
+}
+SURFACE_ARCHIVES = ("luminumbra_runtime", "luminumbra_simulation_clock")
 PACKAGE_FILES = {
     "lib/cmake/Luminumbra/LuminumbraTargets.cmake",
     "lib/cmake/Luminumbra/LuminumbraConfig.cmake",
     "lib/cmake/Luminumbra/LuminumbraConfigVersion.cmake",
 }
+
+
+def runtime_headers(archives):
+    return {f"include/luminumbra/core/{name}.h": CORE + name + ".h"
+            for target in archives for name in ARCHIVE_HEADERS[target]}
+
+
+def runtime_inputs(archives):
+    if not archives:
+        return ()
+    return (*runtime_headers(archives).values(), CORE + "LifecycleGraph.h",
+            *(CORE + name + ".cpp" for target in archives for name in ARCHIVES[target]))
+
+
+RUNTIME_HEADERS = runtime_headers(ARCHIVES)
+RUNTIME_INPUTS = runtime_inputs(ARCHIVES)
 
 
 def run(*args, cwd, timeout=HANG_GUARD_SECONDS, expected_code=0):
@@ -63,29 +82,33 @@ def portable_dir(root, name):
     return root / name
 
 
-def copy_fixture_source(root, *, version_probe=True, runtime=False):
+def copy_fixture_source(root, *, version_probe=True, archives=()):
     """Copy the fixed recipe, version inputs and headers without scanning the tree."""
     source = root / "producer source"
     extra = ("CMakeLists.txt", CORE + "EngineVersion.h.in", *STARTUP_PARSERS) if version_probe else ()
     for relative in ("VERSION", "cmake/engine_version.cmake", "tools/sdk/CMakeLists.txt",
                      "tools/sdk/LuminumbraConfig.cmake.in", *PUBLIC_HEADERS.values(),
-                     *extra, *(RUNTIME_INPUTS if runtime else ())):
+                     *extra, *runtime_inputs(archives)):
         target = source / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, target)
     return source
 
 
-def install_relocated(root, *, runtime=False):
+def install_relocated(root, *, archives=()):
     """Use a source tree containing only the package recipe and its fixed inputs."""
-    source = copy_fixture_source(root, version_probe=False, runtime=runtime)
+    source = copy_fixture_source(root, version_probe=False, archives=archives)
     build = root / "producer build"
-    options = ("-G", "Ninja") if runtime else ("-DLUMINUMBRA_SDK_RUNTIME=OFF",)
+    if archives:
+        omitted = [target.removeprefix("luminumbra_").upper()
+                   for target in ARCHIVES if target not in archives]
+        options = ("-G", "Ninja", *(f"-DLUMINUMBRA_SDK_{name}=OFF" for name in omitted))
+    else:
+        options = ("-DLUMINUMBRA_SDK_RUNTIME=OFF",)
     run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), *options, cwd=root,
         timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
-    if runtime:
-        for target in ARCHIVES:
-            run("cmake", "--build", str(build), "--target", target, "--parallel", "1", cwd=root)
+    for target in archives:
+        run("cmake", "--build", str(build), "--target", target, "--parallel", "1", cwd=root)
     relocated = relocate_sdk(root, build)
     shutil.rmtree(source)
     shutil.rmtree(build)
@@ -667,40 +690,75 @@ def prepare_runtime():
     # CTest runs both fixture stages in the test build directory. Transfer
     # only the installation between them, never a source or build tree.
     with tempfile.TemporaryDirectory(prefix="sdk-producer-") as temporary:
-        prefix = install_relocated(Path(temporary), runtime=True)
+        prefix = install_relocated(Path(temporary), archives=ARCHIVES)
         shutil.make_archive("installed-runtime", "zip", prefix)
 
 
-def consume_runtime(*, prepared=False):
+def check_runtime_install(prefix, archives):
+    headers = {**PUBLIC_HEADERS, **runtime_headers(archives)}
+    expected = set(headers) | PACKAGE_FILES | {f"lib/lib{target}.a" for target in archives}
+    files = {path.relative_to(prefix).as_posix() for path in prefix.rglob("*") if path.is_file()}
+    # CMake writes one additional import map for the built configuration.
+    maps = {name for name in files if re.fullmatch(
+        r"lib/cmake/Luminumbra/LuminumbraTargets-[-a-z0-9_]+\.cmake", name)}
+    if len(maps) != 1 or files != expected | maps:
+        raise AssertionError(f"unexpected SDK contents: {files ^ expected}")
+    for installed, original in headers.items():
+        if (prefix / installed).read_bytes() != (ROOT / original).read_bytes():
+            raise AssertionError(f"wrong installed header: {installed}")
+
+
+def check_surface_components(root, prefix):
+    result = probe(root, prefix, "optional services",
+                   "CONFIG REQUIRED COMPONENTS Runtime SimulationClock "
+                   "OPTIONAL_COMPONENTS Commands Fields SessionHost", r'''
+foreach(service IN ITEMS Commands Fields SessionHost)
+    if(TARGET Luminumbra::${service} OR NOT DEFINED Luminumbra_${service}_FOUND
+            OR Luminumbra_${service}_FOUND)
+        message(FATAL_ERROR "Unexpected service: ${service}")
+    endif()
+endforeach()
+''')
+    if result.returncode:
+        raise AssertionError(result.stdout + result.stderr)
+    for service in ("Commands", "Fields"):
+        result = probe(root, prefix, "required " + service, "CONFIG REQUIRED COMPONENTS " + service)
+        if result.returncode == 0 or "Luminumbra_FOUND" not in result.stdout + result.stderr:
+            raise AssertionError(f"expected missing {service}: {result.stdout}{result.stderr}")
+
+
+def consume_runtime(*, prepared=False, surface_only=False):
     """Compile the SDK from an explicit subset, discard it, then build only from imports."""
     with tempfile.TemporaryDirectory(prefix="installed-runtime-") as temporary:
         root = Path(temporary)
+        archives = SURFACE_ARCHIVES if surface_only else ARCHIVES
         if prepared:
             prefix = root / "relocated prefix"
             shutil.unpack_archive("installed-runtime.zip", prefix)
         else:
-            prefix = install_relocated(root, runtime=True)
-        expected = set(PUBLIC_HEADERS) | set(RUNTIME_HEADERS) | PACKAGE_FILES | {
-            f"lib/lib{target}.a" for target in ARCHIVES}
-        files = {path.relative_to(prefix).as_posix() for path in prefix.rglob("*") if path.is_file()}
-        # CMake writes one additional import map for the built configuration.
-        maps = {name for name in files if re.fullmatch(r"lib/cmake/Luminumbra/LuminumbraTargets-[-a-z0-9_]+\.cmake", name)}
-        if len(maps) != 1 or files != expected | maps:
-            raise AssertionError(f"unexpected SDK contents: {files ^ expected}")
-        for installed, original in {**PUBLIC_HEADERS, **RUNTIME_HEADERS}.items():
-            if (prefix / installed).read_bytes() != (ROOT / original).read_bytes():
-                raise AssertionError(f"wrong installed header: {installed}")
+            prefix = install_relocated(root, archives=archives)
+        check_runtime_install(prefix, archives)
+
+        if surface_only:
+            with tempfile.TemporaryDirectory(dir=root) as probes:
+                check_surface_components(Path(probes), prefix)
+            hosts = {"surface": ()}
+            options = ("-DBUILD_HEADLESS_HOST=OFF", "-DBUILD_GRAPHICAL_HOST=OFF")
+        else:
+            hosts = {"headless": (), "graphical": ("xvfb-run", "-a", "-s", "-noreset")}
+            options = ()
 
         source = root / "host source"
-        shutil.copytree(ROOT / "test/sdk/runtime_hosts", source)
+        ignore = shutil.ignore_patterns("headless.cpp", "graphical.cpp") if surface_only else None
+        shutil.copytree(ROOT / "test/sdk/runtime_hosts", source, ignore=ignore)
         build = root / "host build"
-        run("cmake", "-G", "Ninja", "-S", str(source), "-B", str(build),
+        run("cmake", "-G", "Ninja", "-S", str(source), "-B", str(build), *options,
             f"-DLuminumbra_DIR={prefix.as_posix()}/lib/cmake/Luminumbra", cwd=root,
             timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
-        for target in ("headless", "graphical"):
+        for target in hosts:
             run("cmake", "--build", str(build), "--target", target, "--parallel", "1", cwd=root)
         # Run with no host or producer source, build files, SDK or data directories.
-        for target in ("headless", "graphical"):
+        for target in hosts:
             (build / target).rename(root / target)
         for directory in (build, source, prefix):
             shutil.rmtree(directory)
@@ -709,7 +767,7 @@ def consume_runtime(*, prepared=False):
         # Independent FNV-1a vectors for time/output startup, reverse teardown,
         # and four ordered step/emit pairs. A stable but empty trace also fails.
         expected_trace = "ticks=4 value=10 lifecycle=8618311157940344593 schedule=9142187942534935989"
-        for target, wrapper in (("headless", ()), ("graphical", ("xvfb-run", "-a", "-s", "-noreset"))):
+        for target, wrapper in hosts.items():
             for _ in range(2):
                 result = run(*wrapper, str(root / target), cwd=launch)
                 if result.stdout.strip() != expected_trace or any(launch.iterdir()):
@@ -752,6 +810,8 @@ if __name__ == "__main__":
         consume_session(*sys.argv[2:])
     elif sys.argv[1:] == ["--prepare-runtime"]:
         prepare_runtime()
+    elif sys.argv[1:] == ["--surface"]:
+        consume_runtime(surface_only=True)
     elif sys.argv[1:] in (["--hosts"], ["--hosts", "--prepared"]):
         consume_runtime(prepared="--prepared" in sys.argv)
     elif len(sys.argv) == 3 and sys.argv[1] == "--contract-partition":

@@ -14,6 +14,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hang_guard import HANG_GUARD_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
@@ -27,6 +30,11 @@ policy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(policy)
 
 
+def run_command(command, *, check=False, cwd=None):
+    return subprocess.run(command, cwd=cwd, check=check, capture_output=True,
+                          encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+
+
 def workflow_sources():
     return "\n".join((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
                      for filename in ("ci.yml", "windows-build.yml"))
@@ -38,6 +46,7 @@ class RegistrationTests(unittest.TestCase):
         start = production.index("    if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)")
         end = production.index("    endif()", start) + len("    endif()")
         fixture = ROOT / "tools/ci/networking_runtime_fixture/CMakeLists.txt"
+        dispatcher = ROOT / "tools/ci/test_networking_runtime.cmake"
         driver = ROOT / "tools/ci/test_networking_runtime_integration.cmake"
         with tempfile.TemporaryDirectory(prefix="network compiler reuse ") as temporary:
             root = Path(temporary)
@@ -56,6 +65,7 @@ class RegistrationTests(unittest.TestCase):
                 'set(CMAKE_CXX_SIZEOF_DATA_PTR 8)\n'
                 'set(CMAKE_CXX_SOURCE_FILE_EXTENSIONS cpp)\n'
                 'set(CMAKE_CXX_LINKER_PREFERENCE 30)\n'
+                'set(CMAKE_LINKER "outer tools/linker")\n'
                 'set(CMAKE_CXX_COMPILE_FEATURES "cxx_std_17")\n'
                 'set(CMAKE_CXX_IMPLICIT_LINK_LIBRARIES "outer-libraries")\n')
             info.write_text(metadata, encoding="utf-8")
@@ -66,20 +76,23 @@ class RegistrationTests(unittest.TestCase):
                 'project(NetworkRegistration LANGUAGES NONE)\nenable_testing()\n'
                 'set(WIN32 TRUE)\nset(CMAKE_VERSION 3.21)\n'
                 'set(CMAKE_CXX_COMPILER "${CMAKE_COMMAND}")\n'
+                'set(CMAKE_CXX_COMPILER_LAUNCHER "outer tools/cache;--compile")\n'
+                'set(CMAKE_CXX_LINKER_LAUNCHER "outer tools/launcher;--link")\n'
+                'set(CMAKE_RC_COMPILER "outer tools/rc_compiler")\n'
                 'set(CMAKE_OBJDUMP "outer tools/objdump")\n'
                 'set(CMAKE_DUMPBIN "outer tools/dumpbin")\n'
                 'set(CMAKE_NM "outer tools/nm")\n'
                 f'set(CMAKE_PLATFORM_INFO_DIR [==[{info.parent.as_posix()}]==])\n'
                 + block, encoding="utf-8")
             build = root / "build"
-            subprocess.run(["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja"],
-                           check=True, capture_output=True, text=True)
-            discovery = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-                                       check=True, capture_output=True, text=True)
+            run_command(["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja"], check=True)
+            discovery = run_command(
+                ["ctest", "--test-dir", str(build), "--show-only=json-v1"], check=True)
             test, = json.loads(discovery.stdout)["tests"]
             self.assertEqual(test["name"], "NetworkingRuntimeBuildIntegration")
             properties = {item["name"]: item["value"] for item in test["properties"]}
-            self.assertEqual(properties["TIMEOUT"], 90)
+            self.assertEqual(properties["TIMEOUT"], 30)
+            self.assertEqual(properties["PROCESSORS"], 4)
             self.assertEqual(properties["LABELS"], ["ci", "net", "tools"])
             command = test["command"]
             # The inner configure must run the outer generator and build program,
@@ -91,51 +104,71 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(len(make_programs), 1, command)
             info_argument = f"-DNETWORK_TEST_COMPILER_INFO={info.as_posix()}"
             self.assertIn(info_argument, command)
-            self.assertEqual(command[-2:], ["-P", driver.as_posix()])
-            for tool in ("OBJDUMP", "DUMPBIN", "NM"):
-                self.assertIn(f"-DNETWORK_TEST_{tool}=outer tools/{tool.lower()}", command)
+            self.assertEqual(command[-2:], ["-P", dispatcher.as_posix()])
+            self.assertIn("-DNETWORK_TEST_MODE=integration", command)
+            compiler = next(arg.split("=", 1)[1] for arg in command
+                            if arg.startswith("-DNETWORK_TEST_COMPILER="))
+            self.assertEqual(Path(compiler).resolve(), Path(command[0]).resolve())
+            launchers = build / "networking-launchers.cmake"
+            self.assertIn(f"-DNETWORK_TEST_LAUNCHERS={launchers.as_posix()}", command)
 
-            # Intercept the real driver's expanded configure argv in its child
-            # process. No compiler, build tool or fixture binary is executed.
-            boundary = (
+            # Run the dispatcher with a sibling worker that captures the actual
+            # configure arguments and stops before any native work. Only the
+            # first worker fails, so ignoring its exit status must fail this test.
+            wrapper = root / dispatcher.name
+            wrapper.write_text(dispatcher.read_text(encoding="utf-8"), encoding="utf-8")
+            configure = driver.read_text(encoding="utf-8").split(
+                'file(STRINGS "${_build}/CMakeCache.txt"', 1)[0]
+            (root / driver.name).write_text(
                 'cmake_minimum_required(VERSION 3.20)\n'
                 'macro(cmake_minimum_required)\n'
                 '  if(NOT "${ARGV}" STREQUAL "VERSION;3.21")\n'
                 '    message(FATAL_ERROR "Unexpected Windows fixture version requirement")\n'
                 '  endif()\n'
-                'endmacro()\n')
-            wrapper = root / "driver boundary.cmake"
-            wrapper.write_text(
-                boundary +
-                'macro(execute_process)\n'
-                '  set(_arguments ${ARGV})\n'
-                f'  if(NOT [==[{info_argument}]==] IN_LIST _arguments)\n'
-                '    message(FATAL_ERROR "Compiler information was not forwarded")\n'
-                '  endif()\n'
-                '  list(FIND _arguments -G _generator_index)\n'
-                '  math(EXPR _generator_index "${_generator_index} + 1")\n'
-                '  list(GET _arguments ${_generator_index} _generator)\n'
-                '  if(NOT _generator STREQUAL NETWORK_TEST_GENERATOR)\n'
-                '    message(FATAL_ERROR "First configure did not use the outer generator")\n'
-                '  endif()\n'
-                '  if(NOT "-DCMAKE_MAKE_PROGRAM=${NETWORK_TEST_MAKE_PROGRAM}" IN_LIST _arguments)\n'
-                '    message(FATAL_ERROR "Outer build program was not forwarded")\n'
-                '  endif()\n'
-                '  foreach(_tool IN ITEMS OBJDUMP DUMPBIN NM)\n'
-                '    string(TOLOWER "${_tool}" _name)\n'
-                '    if(NOT "-DCMAKE_${_tool}=outer tools/${_name}" IN_LIST _arguments)\n'
-                '      message(FATAL_ERROR "Binary inspector was not forwarded: ${_tool}")\n'
-                '    endif()\n'
-                '  endforeach()\n'
-                '  message(FATAL_ERROR "Configure received outer compiler information and tools")\n'
                 'endmacro()\n'
-                f'include([==[{driver.as_posix()}]==])\n', encoding="utf-8")
-            result = subprocess.run(command[:-2] + ["-P", str(wrapper)],
-                                    capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Configure received outer compiler information and tools", result.stderr)
-            result = subprocess.run([arg for arg in command[:-2] if arg != info_argument]
-                                    + ["-P", str(wrapper)], capture_output=True, text=True)
+                'macro(execute_process)\n'
+                '  string(JOIN "\\n" _args ${ARGV})\n'
+                '  file(WRITE "${CMAKE_CURRENT_LIST_DIR}/${NETWORK_TEST_GENERATOR}.txt" "${_args}")\n'
+                '  set(_result 0)\n'
+                'endmacro()\n' + configure +
+                'if(NOT NETWORK_TEST_GENERATOR STREQUAL "Ninja Multi-Config")\n'
+                '  message(FATAL_ERROR "outer worker failed")\n'
+                'endif()\n', encoding="utf-8")
+
+            def capture(generator, *options):
+                invocation = command[:-2] + [f"-DNETWORK_TEST_GENERATOR={generator}",
+                                              *options, "-P", str(wrapper)]
+                result = run_command(invocation)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("outer worker failed", result.stderr)
+                captured = []
+                for name in (generator, "Ninja Multi-Config"):
+                    record = root / f"{name}.txt"
+                    args = record.read_text(encoding="utf-8").splitlines()
+                    record.unlink()
+                    self.assertEqual(args[args.index("-G") + 1], name)
+                    self.assertEqual(args[args.index("-C") + 1], launchers.as_posix())
+                    self.assertIn(info_argument, args)
+                    self.assertIn(f"-DCMAKE_CXX_COMPILER={compiler}", args)
+                    for tool in ("RC_COMPILER", "OBJDUMP", "DUMPBIN", "NM"):
+                        self.assertIn(f"-DCMAKE_{tool}=outer tools/{tool.lower()}", args)
+                    captured.append(args)
+                return captured
+
+            ninja = make_programs[0].split("=", 1)[1]
+            for args in capture("Ninja"):
+                self.assertIn(f"-DCMAKE_MAKE_PROGRAM={ninja}", args)
+            make, multi = capture("MinGW Makefiles", "-DNETWORK_TEST_MAKE_PROGRAM=tools/make")
+            self.assertIn("-DCMAKE_MAKE_PROGRAM=tools/make", make)
+            self.assertFalse(any(arg.startswith("-DCMAKE_MAKE_PROGRAM=") for arg in multi))
+            vs, multi = capture("Visual Studio 17 2022", "-DNETWORK_TEST_PLATFORM=x64",
+                                "-DNETWORK_TEST_TOOLSET=v143")
+            self.assertEqual(vs[vs.index("-A") + 1], "x64")
+            self.assertEqual(vs[vs.index("-T") + 1], "v143")
+            for flag in ("-A", "-T"):
+                self.assertNotIn(flag, multi)
+            result = run_command([arg for arg in command[:-2] if arg != info_argument]
+                                 + ["-P", str(wrapper)])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Pass NETWORK_TEST_COMPILER_INFO", result.stderr)
 
@@ -157,8 +190,16 @@ class RegistrationTests(unittest.TestCase):
                 'if(NOT CMAKE_CXX_COMPILER_WORKS OR NOT CMAKE_CXX_ABI_COMPILED\n'
                 '   OR NOT CMAKE_CXX_COMPILE_FEATURES STREQUAL "cxx_std_17"\n'
                 '   OR NOT CMAKE_CXX_IMPLICIT_LINK_LIBRARIES STREQUAL "outer-libraries"\n'
+                '   OR NOT CMAKE_LINKER STREQUAL "outer tools/linker"\n'
+                '   OR NOT CMAKE_CXX_COMPILER_LAUNCHER STREQUAL "outer tools/cache;--compile"\n'
+                '   OR NOT CMAKE_CXX_LINKER_LAUNCHER STREQUAL "outer tools/launcher;--link"\n'
                 '   OR NOT CMAKE_CXX_COMPILE_OBJECT OR NOT CMAKE_CXX_LINK_EXECUTABLE)\n'
                 '  message(FATAL_ERROR "Compiler metadata or language rules were not restored")\n'
+                'endif()\n'
+                'if(CMAKE_GENERATOR STREQUAL "Ninja Multi-Config" AND\n'
+                '   (NOT CMAKE_CROSS_CONFIGS STREQUAL "all" OR\n'
+                '    NOT CMAKE_CONFIGURATION_TYPES STREQUAL "Debug;Release"))\n'
+                '  message(FATAL_ERROR "Expected a single Debug and Release build graph")\n'
                 'endif()\n'
                 'add_executable(language_fixture empty.cpp)\n', encoding="utf-8")
             # CMake still runs the synthetic "compiler" (CMake itself) for its
@@ -170,15 +211,17 @@ class RegistrationTests(unittest.TestCase):
                 with self.subTest(generator=generator):
                     build = root / generator
                     trace = root / (generator + ".jsonl")
-                    result = subprocess.run(
+                    result = run_command(
                         ["cmake", "-S", str(source), "-B", str(build), "-G", generator,
+                         "-C", str(launchers), f"-DCMAKE_CXX_COMPILER={compiler}",
                          info_argument, "-DCMAKE_SYSTEM_NAME=Generic",
                          "--trace-format=json-v1", f"--trace-redirect={trace}"],
-                        cwd=probe_cwd, capture_output=True, text=True)
+                        cwd=probe_cwd)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     events = [json.loads(line) for line in trace.read_text(
                         encoding="utf-8").splitlines()[1:]]
                     modules = {Path(event["file"]).name for event in events}
+                    self.assertNotIn("CMakeDetermineCCompiler.cmake", modules)
                     self.assertNotIn("CMakeDetermineCXXCompiler.cmake", modules)
                     self.assertNotIn("CMakeFindBinUtils.cmake", modules)
                     self.assertNotIn("CMakeTestCXXCompiler.cmake", modules)
@@ -190,12 +233,18 @@ class RegistrationTests(unittest.TestCase):
 
             # A missing or partial outer result must refuse before discovery
             # can turn this compiler-free check into native work.
-            for missing in (None, "empty", "compiler-only", "CMAKE_CXX_COMPILER", "CMAKE_CXX_COMPILER_ID",
+            for missing in (None, "empty", "compiler-only", "mismatched",
+                            "CMAKE_CXX_COMPILER", "CMAKE_CXX_COMPILER_ID",
                             "CMAKE_CXX_COMPILER_LOADED", "CMAKE_CXX_COMPILER_ID_RUN",
                             "CMAKE_CXX_COMPILER_WORKS", "CMAKE_CXX_ABI_COMPILED"):
                 with self.subTest(missing=missing):
+                    diagnostic = "Outer CXX compiler information is incomplete"
                     if missing is None:
                         info.unlink()
+                    elif missing == "mismatched":
+                        info.write_text(metadata.replace("${CMAKE_COMMAND}", "other-compiler"),
+                                        encoding="utf-8")
+                        diagnostic = "Outer CXX compiler information belongs to a different compiler"
                     elif missing == "empty":
                         info.write_text("", encoding="utf-8")
                     elif missing == "compiler-only":
@@ -204,13 +253,14 @@ class RegistrationTests(unittest.TestCase):
                         info.write_text(re.sub(r"(?m)^set\(" + missing + r" .*\)$",
                                                f"set({missing} FALSE)", metadata), encoding="utf-8")
                     trace = root / "refusal.jsonl"
-                    result = subprocess.run(
+                    result = run_command(
                         ["cmake", "-S", str(source), "-B", str(root / str(missing)),
-                         "-G", "Ninja", info_argument, "-DCMAKE_SYSTEM_NAME=Generic",
+                         "-G", "Ninja", info_argument, f"-DCMAKE_CXX_COMPILER={compiler}",
+                         "-DCMAKE_SYSTEM_NAME=Generic",
                          "--trace-format=json-v1",
-                         f"--trace-redirect={trace}"], cwd=probe_cwd, capture_output=True, text=True)
+                         f"--trace-redirect={trace}"], cwd=probe_cwd)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("Outer CXX compiler information is incomplete", result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
                     events = [json.loads(line) for line in trace.read_text(
                         encoding="utf-8").splitlines()[1:]]
                     self.assertFalse(any(event["cmd"] == "enable_language" for event in events))
@@ -222,7 +272,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(re.findall(r"TIMEOUT (\d+)\)", driver), ["25"])
         production = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
         registration = production[production.index("NAME NetworkingRuntimeBuildIntegration"):]
-        self.assertIn("TIMEOUT 90)", registration.split("endif()", 1)[0])
+        self.assertIn("TIMEOUT 30)", registration.split("endif()", 1)[0])
         helpers = driver[driver.index("function(run_step"):driver.index("function(assert_staged")]
         self.assertIn("function(report_phases)", helpers)
         with tempfile.TemporaryDirectory(prefix="network phase timing ") as temporary:
@@ -235,7 +285,7 @@ class RegistrationTests(unittest.TestCase):
                 'run_step("Build second" "${CMAKE_COMMAND}" -E true)\n'
                 'run_step("Build third" "${CMAKE_COMMAND}" -E true)\n'
                 'report_phases()\n', encoding="utf-8")
-            result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True)
+            result = run_command(["cmake", "-P", str(script)])
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
             for description in ("Configure first", "Build second", "Build third"):
@@ -252,7 +302,7 @@ class RegistrationTests(unittest.TestCase):
                 'cmake_minimum_required(VERSION 3.20)\n' + helpers +
                 'run_step("Stage broken" "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/missing.cmake")\n',
                 encoding="utf-8")
-            result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True)
+            result = run_command(["cmake", "-P", str(script)])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Stage broken failed", result.stderr)
 
@@ -269,11 +319,10 @@ class RegistrationTests(unittest.TestCase):
                 "project(SourceLockContracts LANGUAGES NONE)\nenable_testing()\n"
                 + production[start:end], encoding="utf-8")
             build = root / "build"
-            subprocess.run(["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja",
-                            f"-DPython3_EXECUTABLE={sys.executable}"],
-                           check=True, capture_output=True, text=True)
-            result = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-                                    check=True, capture_output=True, text=True)
+            run_command(["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja",
+                         f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
+            result = run_command(
+                ["ctest", "--test-dir", str(build), "--show-only=json-v1"], check=True)
             tests = {test["name"]: test for test in json.loads(result.stdout)["tests"]}
             expected = {"RmlUiSourceScriptContract", "RmlUiSourceCommandContract",
                         "LocalRmlUiRecipeContract", "LocalRmlUiRecoveryFailureContract"}
@@ -363,10 +412,10 @@ class RegistrationTests(unittest.TestCase):
                                for block in blocks)
             (fixture / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
             build = fixture / "build"
-            subprocess.run(["cmake", "-S", str(fixture), "-B", str(build), "-G", "Ninja",
-                            f"-DPython3_EXECUTABLE={sys.executable}"], check=True, capture_output=True, text=True)
-            discovery = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-                                       check=True, capture_output=True, text=True)
+            run_command(["cmake", "-S", str(fixture), "-B", str(build), "-G", "Ninja",
+                         f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
+            discovery = run_command(
+                ["ctest", "--test-dir", str(build), "--show-only=json-v1"], check=True)
             tests = json.loads(discovery.stdout)["tests"]
             expected = {"AcceptanceMatrixContract" + (str(i + 1) if i else ""): i for i in range(acceptance._CONTRACT_PARTITIONS)}
             self.assertEqual({test["name"] for test in tests}, set(expected))
@@ -387,11 +436,10 @@ class RegistrationTests(unittest.TestCase):
         # target builds or test execution. CTest itself supplies the model.
         with tempfile.TemporaryDirectory(prefix="local check discovery ") as temporary:
             build = Path(temporary) / "build with spaces"
-            subprocess.run(["cmake", "-S", str(ROOT / "tools/ci/contracts"), "-B", str(build),
-                            "-G", "Ninja", f"-DPython3_EXECUTABLE={sys.executable}"],
-                           check=True, capture_output=True, text=True)
-            result = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-                                    check=True, capture_output=True, text=True)
+            run_command(["cmake", "-S", str(ROOT / "tools/ci/contracts"), "-B", str(build),
+                         "-G", "Ninja", f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
+            result = run_command(
+                ["ctest", "--test-dir", str(build), "--show-only=json-v1"], check=True)
             discovery = json.loads(result.stdout)
             tests = {test["name"]: test for test in discovery["tests"]}
             expected = []
@@ -760,7 +808,7 @@ class RegistrationTests(unittest.TestCase):
                                                CONVERSION_STATUS=status, LOCAL_CHECK_JUNIT="junit result.xml")
                             result = policy.run_bash_script(
                                 setup + script, env=environment, capture_output=True,
-                                text=True, timeout=HANG_GUARD_SECONDS)
+                                encoding="utf-8", timeout=HANG_GUARD_SECONDS)
                             output = result.stdout.split("\0")[:-1]
                             if status != "0":
                                 self.assertEqual(result.returncode, 91, result.stderr)

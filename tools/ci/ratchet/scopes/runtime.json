@@ -37,6 +37,19 @@
     "hot-gl-query": [
       {
         "files": [
+          "src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp"
+        ],
+        "frequency": "frame",
+        "symbols": [
+          "FarVolumeGlDriver::AppendFarDrawRecord",
+          "FarVolumeGlDriver::DrawOwned*",
+          "FarParameters::Prepare",
+          "FarWorldDiagnosticDraw::prepare",
+          "FarWorldDiagnosticDraw::Write"
+        ]
+      },
+      {
+        "files": [
           "src/luminumbra_client/rendering/passes/*.cpp",
           "src/luminumbra_client/rendering/passes/*.h"
         ],

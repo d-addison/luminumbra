@@ -2,7 +2,33 @@ cmake_minimum_required(VERSION 3.20)
 
 get_filename_component(_modules "${CMAKE_CURRENT_LIST_DIR}/../../cmake" ABSOLUTE)
 
-if(NETWORK_TEST_MODE STREQUAL "version")
+if(NETWORK_TEST_MODE STREQUAL "integration")
+    # Independent build trees can run concurrently. Neither worker reads stdin.
+    # Both report on the shared stderr stream and either failure fails the test.
+    set(_generators "${NETWORK_TEST_GENERATOR}" "Ninja Multi-Config")
+    list(REMOVE_DUPLICATES _generators)
+    set(_workers "")
+    foreach(_generator IN LISTS _generators)
+        list(APPEND _workers COMMAND "${CMAKE_COMMAND}" "-DNETWORK_TEST_GENERATOR=${_generator}")
+        foreach(_key IN ITEMS ROOT COMPILER COMPILER_INFO LAUNCHERS RC_COMPILER OBJDUMP DUMPBIN NM)
+            list(APPEND _workers "-DNETWORK_TEST_${_key}=${NETWORK_TEST_${_key}}")
+        endforeach()
+        if(_generator STREQUAL NETWORK_TEST_GENERATOR)
+            list(APPEND _workers "-DNETWORK_TEST_PLATFORM=${NETWORK_TEST_PLATFORM}"
+                "-DNETWORK_TEST_TOOLSET=${NETWORK_TEST_TOOLSET}")
+        endif()
+        # Both Ninja generators can use the same ninja.exe. Never give Ninja
+        # a Makefile generator's build program or a Visual Studio toolset.
+        if(NETWORK_TEST_MAKE_PROGRAM AND
+           (NETWORK_TEST_GENERATOR MATCHES "^Ninja" OR
+            (_generator STREQUAL NETWORK_TEST_GENERATOR AND _generator MATCHES "Makefiles")))
+            list(APPEND _workers "-DNETWORK_TEST_MAKE_PROGRAM=${NETWORK_TEST_MAKE_PROGRAM}")
+        endif()
+        list(APPEND _workers -P "${CMAKE_CURRENT_LIST_DIR}/test_networking_runtime_integration.cmake")
+    endforeach()
+    execute_process(${_workers} COMMAND_ERROR_IS_FATAL ANY)
+    return()
+elseif(NETWORK_TEST_MODE STREQUAL "version")
     # Simulate the configure variables without a compiler or backend packages.
     # Script mode defines WIN32 on Windows hosts, hiding a -DWIN32 cache entry.
     set(CMAKE_VERSION "${TEST_CMAKE_VERSION}")

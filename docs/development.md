@@ -66,21 +66,24 @@ CMake's compiler check fails the configure.
 
 `NetworkingRuntimeContract` exercises runtime selection and staging refusals
 with CMake scripts on all platforms. On Windows with CMake 3.21+, `NetworkingRuntimeBuildIntegration`
-(labels `ci;tools;net`, timeout 90 seconds) configures and builds a small DLL
-fixture through the real staging module and PE scanner. It tests the current
-generator and Ninja Multi-Config, building both Debug and Release for the latter.
-The inner configure installs the outer compiler metadata before enabling C++
-and reuses its binary-inspection tools, avoiding repeated compiler and tool discovery.
+(labels `ci;tools;net`, timeout 30 seconds) reserves four CTest slots and builds
+a small DLL fixture through the real staging module and PE scanner. The current
+generator and Ninja Multi-Config run concurrently in separate build trees.
+Ninja Multi-Config schedules Debug and Release together for the initial staging
+and preview builds. Repairs run separately to check configuration isolation.
+Each inner configure loads the outer compiler and ABI metadata before enabling
+C++ and reuses the resource compiler, launchers and binary inspection tools.
 The fixture checks generated input files, configuration-specific stamps, and
 staged DLL hashes, then deletes a scanned transitive DLL and rebuilds only the
 application to require repair without relinking. The driver prints each step's
-wall seconds (`networking-runtime-step:`) and the per-phase totals
+wall seconds (`networking-runtime-step:`) and each generator's per-phase totals
 (`networking-runtime-phases:`); a passing run keeps them in the test's JUnit
 output, so UCRT64 runs show how the time splits between configure and build.
 Both Windows CI lanes run these labels in their full test suite and provide the
 compiler and Ninja.
-UCRT64 speed qualification remains pending: the timeout stays at 90 seconds until
-configure, build and the complete test fit a 30-second deadline over 20 consecutive runs.
+UCRT64 speed qualification still needs 20 consecutive hosted runs with the
+complete test well below 15 seconds. Use the CTest wall time for this measurement
+because the two generators overlap.
 
 The earlier post-build-only wiring cannot repair a deleted DLL when the
 application is already up to date. Its combined configuration inputs also admit
