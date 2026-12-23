@@ -358,6 +358,52 @@ constexpr double kResizeDebounceSeconds = 0.12;
 
 using Luminumbra::Client::ScenarioHarness::WindowMode;
 
+// Only an authored founder list replaces client dressing. Manually admitted
+// creatures keep the ambient wildlife they had before regional population existed.
+static bool UsesRegionalWildlife(const Luminumbra::world::GameSession& session) {
+    const auto* policy = session.GetDistantPolicy();
+    return session.ActiveRegionsEnabled() && policy && policy->Founders();
+}
+
+// Revisit a bounded slice so restored creatures, new arrivals and promotions
+// acquire presentation without creating entities or changing simulation state.
+static void DressRegionalWildlife(ClientAppContext& app, Luminumbra::world::GameSession& session) {
+    namespace C = Luminumbra::Components;
+    using Player = luminumbra::animation::AnimationPlayerComponent;
+    auto& dressing = app.worldDressing;
+    auto& registry = session.GetRegistry();
+    const auto& owners = registry.storage<C::CreatureRegionComponent>();
+    const auto* species = session.GetSpeciesTable();
+    if (!species)
+        return;
+    auto& cursor = dressing.wildlifeCursor;
+    for (std::size_t i = 0; i < owners.size() && i < 64; ++i) {
+        if (cursor >= owners.size())
+            cursor = 0;
+        const auto entity = owners.data()[cursor++];
+        const auto* player = registry.try_get<Player>(entity);
+        if (registry.get<C::CreatureCoarseComponent>(entity).tier != C::CreatureTier::Full) {
+            if (player && player->skeleton == &dressing.wildlifeSkeleton)
+                registry.remove<Player, C::SkinnedMeshComponent>(entity);
+            continue;
+        }
+        if (player || registry.all_of<C::SkinnedMeshComponent>(entity))
+            continue;
+        const auto* entry = species->Find(registry.get<C::CreatureComponent>(entity).species_id);
+        if (!entry)
+            continue;
+        auto& mesh = registry.emplace<C::SkinnedMeshComponent>(entity);
+        mesh.meshPath = "data/models/creatures/grovestrider/grovestrider.lmesh";
+        mesh.materialId = 3u;
+        mesh.tintR = entry->base_color[0];
+        mesh.tintG = entry->base_color[1];
+        mesh.tintB = entry->base_color[2];
+        auto& animation = registry.emplace<Player>(entity);
+        animation.skeleton = &dressing.wildlifeSkeleton;
+        animation.clip = &dressing.wildlifeIdle;
+    }
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 static void ConsumeWorldDressing(ClientAppContext& g_app,
                                  Luminumbra::Systems::SHIELD_WorldSystem* ws,
@@ -586,9 +632,11 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                                        pend.wildlife_done == pend.result.wildlife.size();
         if (dressing_complete) {
             if (pend.wildlife_ok) {
-                LUMINUMBRA_CORE_INFO("Living world: spawned {} skinned, species-varied ambient "
-                                     "creatures around spawn",
-                                     pend.creatures_spawned);
+                if (!g_app.worldDressing.regionalWildlife) {
+                    LUMINUMBRA_CORE_INFO("Living world: spawned {} skinned, species-varied ambient "
+                                         "creatures around spawn",
+                                         pend.creatures_spawned);
+                }
                 // a forager COLONY -- a nest + ants that shuttle to food,
                 // laying pheromone trails. The wired-but-dormant ForagingSystem
                 // (slot 2c, Deneubourg double-bridge) ticks once ForagerComponents
@@ -719,7 +767,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
             // hunts toward, prey flee away — and render them as moving octahedron
             // markers via the procgen pass (baked per-frame in the loop).
             // Render/demo-only spawn.
-            if (g_app.capture.timelapse_creatures) {
+            if (g_app.capture.timelapse_creatures && !UsesRegionalWildlife(*gameSession)) {
                 // TRUE PHYSICS: each creature gets a deterministic Jolt avatar body
                 // (CreaturePhysicsComponent). Spawn a little ABOVE the terrain so
                 // it drops and settles on the surface; the brain's wish velocity
@@ -6834,7 +6882,10 @@ int main(int argc, char* argv[]) {
                             dparams.rock_tops = g_procgen.rockTops;
                             dparams.bush_tops = g_procgen.bushTops;
                         }
-                        dparams.compute_wildlife = pending->wildlife_ok;
+                        g_app.worldDressing.regionalWildlife =
+                            pending->wildlife_ok && UsesRegionalWildlife(*gameSession);
+                        dparams.compute_wildlife =
+                            pending->wildlife_ok && !g_app.worldDressing.regionalWildlife;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
                             // render.creature_spawn (client-only; compiled defaults when
@@ -6906,7 +6957,7 @@ int main(int argc, char* argv[]) {
                             LUMINUMBRA_CORE_INFO(
                                 ": world-dressing placement (trees/rocks/bushes{}) dispatched to a "
                                 "background job",
-                                pending->wildlife_ok ? " + wildlife" : "");
+                                dparams.compute_wildlife ? " + wildlife" : "");
                         }
                         s_worldDressing = std::move(pending);
                     }
@@ -6919,6 +6970,8 @@ int main(int argc, char* argv[]) {
                                          g_systemConfig,
                                          s_worldDressing,
                                          s_worldDressingHandle);
+                    if (g_app.worldDressing.regionalWildlife)
+                        DressRegionalWildlife(g_app, *gameSession);
                 }
                 // world_visual_sweep: the synchronous capture matrix runs at
                 // this exact point, before the per-frame render below.

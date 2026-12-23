@@ -33,6 +33,7 @@
 #include <glm/glm.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -331,6 +332,8 @@ struct ProfileFlyState {
 struct WorldDressingState {
     luminumbra::animation::Skeleton wildlifeSkeleton;
     luminumbra::animation::AnimationClip wildlifeIdle;
+    bool regionalWildlife = false;
+    std::size_t wildlifeCursor = 0;
     bool dispatched = false;
 };
 

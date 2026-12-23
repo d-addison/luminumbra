@@ -20780,6 +20780,16 @@ using Luminumbra::Client::AttachMissingCreatureBodies;
 using Luminumbra::Components::CreaturePhysicsComponent;
 } // namespace
 
+TEST_F(CreatureAttachmentTest, OnlyTheSessionMayAttachRegionalControllers) {
+    const auto regional = AddCreature();
+    registry.emplace<Luminumbra::Components::CreatureRegionComponent>(regional, 1u, 0, 0, 0u);
+    const auto local = AddCreature();
+    AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_FALSE(registry.all_of<CreaturePhysicsComponent>(regional));
+    EXPECT_TRUE(registry.all_of<CreaturePhysicsComponent>(local));
+    EXPECT_EQ(physics.avatar_character_slot_count(), 1u);
+}
+
 TEST_F(CreatureAttachmentTest, CreatureAttachmentSkipsRefusalsWithinAnIndependentAttemptBudget) {
     FillHorizon();
     const auto refused = AddCreature({2248, 10000, 8});

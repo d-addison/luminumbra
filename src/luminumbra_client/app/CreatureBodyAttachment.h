@@ -46,7 +46,9 @@ inline void AttachMissingCreatureBodies(Systems::PhysicsSystem* phys,
         if (cursor.next == count) {
             cursor.next = 0;
         }
+        // Regional controllers are created and retired exclusively by the fixed tick.
         if (reg.all_of<Components::CreaturePhysicsComponent>(entity) ||
+            reg.all_of<Components::CreatureRegionComponent>(entity) ||
             !reg.all_of<Components::TransformComponent>(entity)) {
             continue;
         }
