@@ -475,6 +475,7 @@ add_executable(common_tests
     # by common_tests for both active-region settings.
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
+    common/RuntimeCheckpoint_test.cpp
     common/GameSessionPlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
@@ -512,6 +513,7 @@ add_executable(common_tests
     common/ReplayStream_test.cpp
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
+    common/SessionModule_test.cpp
     common/BodyIntentLedger_test.cpp
     persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp
@@ -647,6 +649,11 @@ target_link_libraries(common_tests PRIVATE
     luminumbra_save_fixture_support
     server_smoke_artifact_test_support
 )
+
+add_test(NAME RuntimeCheckpointSeparateProcess
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:common_tests>")
+set_tests_properties(RuntimeCheckpointSeparateProcess PROPERTIES TIMEOUT 180)
 
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)
@@ -1316,15 +1323,21 @@ target_link_libraries(environmental_audio_model_test PRIVATE
     gtest_main
 )
 
+add_library(soundscape_test_support STATIC
+    ../src/luminumbra_client/audio/Soundscape.cpp
+)
+target_include_directories(soundscape_test_support PRIVATE ../include ../src)
+target_link_libraries(soundscape_test_support PRIVATE glm::glm entt nlohmann_json asset_import_test_support)
+luminumbra_configure_first_party_target(soundscape_test_support)
+
 # Exercise the actual variation loader and ecotope sampler without a client or audio backend.
 add_executable(soundscape_test
     audio/soundscape_test.cpp
-    ../src/luminumbra_client/audio/Soundscape.cpp
     ../src/luminumbra_common/authoring/VariationSet.cpp
 )
 target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(soundscape_test PRIVATE ../include ../src)
-target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
+target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support soundscape_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
 # Offline loudness and per-band spectral regression on rendered stereo audio.
@@ -2998,9 +3011,20 @@ luminumbra_configure_first_party_target(acoustic_occlusion_test)
 # Bounded ray-probe acoustic environment estimator (synthetic room ordering,
 # material-table absorption, amortised per-frame ray budget, hysteresis,
 # authored biome/zone overrides, and Jolt PhysicsSystem probe integration).
+add_library(acoustic_environment_test_support STATIC
+    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
+)
+target_include_directories(acoustic_environment_test_support PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_environment_test_support PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(acoustic_environment_test_support)
+
 add_executable(acoustic_environment_estimator_test
     audio/acoustic_environment_estimator_test.cpp
-    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
 )
 target_compile_definitions(acoustic_environment_estimator_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -3013,6 +3037,7 @@ target_include_directories(acoustic_environment_estimator_test PRIVATE
 )
 target_link_libraries(acoustic_environment_estimator_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     luminumbra_common
 )
 luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
@@ -3313,6 +3338,7 @@ target_link_libraries(audio_disabled_test PRIVATE
 # Runs device-free against ma_backend_null with synthetic temporary fixtures.
 add_executable(audio_determinism_hygiene_test
     audio/audio_determinism_hygiene_test.cpp
+    ../src/luminumbra_client/audio/EnvironmentalAudioSystem.cpp
     support/AllocationScope.cpp
 )
 target_compile_definitions(audio_determinism_hygiene_test PRIVATE
@@ -3326,7 +3352,9 @@ target_include_directories(audio_determinism_hygiene_test PRIVATE
 )
 target_link_libraries(audio_determinism_hygiene_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     audio_manager_test_support
+    soundscape_test_support
     luminumbra_common
     miniaudio
     nlohmann_json

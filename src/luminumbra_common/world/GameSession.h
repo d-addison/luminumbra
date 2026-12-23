@@ -26,6 +26,7 @@
 #include "../systems/PollinationSystem.h"
 #include "ActiveRegionLedger.h"
 #include "GroundObjectStore.h"
+#include "SessionModule.h"
 #include "TerrainPresetLoader.h"
 #include "WorldClock.h"
 #include "WorldMetadata.h"
@@ -34,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -68,6 +70,7 @@ struct OwnerContinuation;
 enum class AuthorityCaptureParts;
 enum class AuthoritySubHashMask : std::uint16_t;
 struct AuthorityHashWork;
+struct AuthorityRuntimeHashes;
 } // namespace Luminumbra::Persistence
 
 namespace luminumbra::fields {
@@ -111,6 +114,8 @@ struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 }
 
 namespace Luminumbra::world {
+
+class RegionConsumerGate;
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
@@ -793,8 +798,12 @@ public:
     [[nodiscard]] const Vec3& GetAmbientFieldAnchor() const {
         return m_ambientFieldAnchor;
     }
-    // Session-lifetime executed ecology schedule trace; excluded from identity and saves.
+    // Session-lifetime dispatch traces, excluded from identity and saves. The ecology
+    // projection retains the original pollination and disease diagnostic.
+    [[nodiscard]] std::uint64_t GetSimulationScheduleTraceHash() const;
     [[nodiscard]] std::uint64_t GetEcologyScheduleTraceHash() const;
+    // Order of the collect, ripen, germinate and remove passes inside the crop stage.
+    [[nodiscard]] std::uint64_t GetCropScheduleTraceHash() const;
     // Observational foliage preparation/publication counts; excluded from identity and saves.
     [[nodiscard]] std::uint64_t GetFoliageSelectionVisits() const;
     [[nodiscard]] std::uint64_t GetFoliageRegistryStageVisits() const;
@@ -1024,6 +1033,25 @@ public:
                                  bool defer_water_authority = false,
                                  SimulationTickTiming* timing = nullptr);
 
+    // --- Module tasks and authoritative commands ---
+    // Host thread, outside a tick. One owner registers its tasks and commands together;
+    // any refusal leaves the session unchanged. Registration lasts for the session, across
+    // world changes. A session without modules keeps its exact schedule and state.
+    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner, SessionModule module);
+    // Removes every callback of the owner. A refusal means the module must stay loaded.
+    // Its queued commands finish as Unavailable. An unknown owner succeeds.
+    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    // Validates now and executes at the start of the next fixed tick, before regional
+    // activation. The host supplies the grant. A session that mirrors another
+    // authority must not accept commands here.
+    Commands::Result SubmitCommand(std::string_view line, Commands::Context context);
+    [[nodiscard]] const Commands::Registry& GetSimulationCommands() const noexcept {
+        return m_simulationCommands;
+    }
+    // Final results in execution order, including commands cancelled by an unload, a
+    // world change or a fault. Keeps the newest 256 until the host takes them.
+    [[nodiscard]] std::vector<Commands::HistoryEntry> TakeCommandResults();
+
     // Opt-in observation; never part of persistent or hashed session state.
     void SetSimBudgetTelemetryEnabled(bool enabled) {
         m_simBudgetTelemetry.SetEnabled(enabled);
@@ -1072,9 +1100,15 @@ private:
     // The single real constructor; the default and the test-only constructors delegate here.
     GameSession(const AuthorityProfileOptions& authority_profile, AuthorityProfileTag);
 
-    struct EcologySchedule;
+    void ApplyQueuedCommands(std::uint64_t tick);
+    void RestartCommandTicks();
+    void StoreCommandResults(Commands::TickResults results);
+
+    struct SimulationSchedule;
     const AuthorityProfileOptions m_authorityProfile;
-    std::unique_ptr<EcologySchedule> m_ecologySchedule;
+    std::unique_ptr<SimulationSchedule> m_simulationSchedule;
+    Commands::Registry m_simulationCommands;
+    std::deque<Commands::HistoryEntry> m_commandResults;
     OwnerContinuationOptions m_continuationOptions;
     const std::vector<World::PlayerAvatar>* m_ownerAvatarSources = nullptr;
     std::optional<std::uint32_t> m_ownerRosterCount;
@@ -1135,6 +1169,12 @@ private:
                                 std::string& bytes,
                                 const std::string* owner_bytes = nullptr) const;
     friend class GameSessionGroundMetadataTest;
+    friend class RuntimeCheckpoint;
+    Persistence::AuthorityRuntimeHashes
+    CaptureRuntimeHashes(bool composite,
+                         bool sub,
+                         Persistence::AuthoritySubHashMask requested,
+                         Persistence::AuthorityHashWork* work);
     bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
                                        const std::string* owner_bytes = nullptr);
     struct LoadedWorldState;
@@ -1275,6 +1315,40 @@ private:
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);
     struct RegionalEnergyStep;
+    void RunAgentStages(std::uint64_t current_tick,
+                        luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                        const luminumbra::ai::CreatureTickAdmission* creature_admission,
+                        FieldPageState* field_candidate);
+    void RunCreatureStages(std::uint64_t current_tick,
+                           luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                           luminumbra::ai::CreatureTickAdmission* creature_admission,
+                           bool persistent_creatures,
+                           std::span<const entt::entity> controllers,
+                           SimulationTickTiming* timing);
+    RegionalEnergyStep*
+    RunFieldStages(std::uint64_t current_tick,
+                   luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                   FieldPageState* field_candidate);
+    void RunGrowthStages(std::uint64_t current_tick,
+                         luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                         entt::registry& foliage_registry,
+                         const RegionConsumerGate& foliage_gate,
+                         bool elapsed_consumers);
+    void RunEcologyStages(std::uint64_t current_tick,
+                          luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                          entt::registry& foliage_registry,
+                          const RegionConsumerGate& foliage_gate,
+                          bool elapsed_consumers,
+                          FoliageStep* foliage_step,
+                          const Vec2& windXZ);
+    void RunWildlifeStages(std::uint64_t current_tick,
+                           luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                           entt::registry& foliage_registry,
+                           const RegionConsumerGate& foliage_gate,
+                           bool elapsed_consumers,
+                           FoliageStep* foliage_step,
+                           const Vec2& windXZ,
+                           const luminumbra::ai::CreatureTickAdmission* creature_admission);
     std::unique_ptr<RegionalEnergyStep> m_regionalEnergyStep;
     [[nodiscard]] RegionalEnergyStep* AdvanceEnergy(std::uint64_t tick);
     void PublishRegionConsumers(FieldPageState* fields,
