@@ -88,6 +88,14 @@ class LadderTest(unittest.TestCase):
                         tier=i, draws=1, indices=6, draw_refusals=0, work=dict(uploaded=0))
                         for i in range(1, 6)])]))
 
+    def run_ladder(self, arms, *options):
+        output = io.StringIO()
+        with patch.object(tool, "read_reports", return_value=iter(arms)), \
+                patch.object(tool, "ladder_summary", partial(tool.ladder_summary, ticks=1)), \
+                contextlib.redirect_stdout(output):
+            status = tool.main(["--ladder", *options, "fixture"])
+        return status, json.loads(output.getvalue())
+
     def test_ladder_checks_every_adapter_even_for_structural_fixtures(self):
         arms = [self.arm(off) for off in tool.ladder_order()]
         arms[-1]["gl_renderer"]["version"] = "4.6.1"
@@ -100,14 +108,25 @@ class LadderTest(unittest.TestCase):
             arm["gl_renderer"] = dict(HARDWARE, renderer="D3D12 (NVIDIA GeForce RTX 4070)")
         with self.assertRaisesRegex(ValueError, "D3D12"):
             tool.ladder_summary(arms, ticks=1)
-        # Exercise the CLI with the same one-tick mirror as the direct checks.
-        output = io.StringIO()
-        with patch.object(tool, "read_reports", return_value=iter(arms)), \
-                patch.object(tool, "ladder_summary", partial(tool.ladder_summary, ticks=1)), \
-                contextlib.redirect_stdout(output):
-            status = tool.main(["--ladder", "--allow-software-renderer", "fixture"])
+        status, summary = self.run_ladder(arms, "--allow-software-renderer")
         self.assertEqual(status, 0)
-        self.assertEqual(json.loads(output.getvalue())["gl_renderer"], arms[0]["gl_renderer"])
+        self.assertEqual(summary["gl_renderer"], arms[0]["gl_renderer"])
+
+    def test_ladder_cli_rejects_a_loss_on_either_clock_only_when_both_halves_lose(self):
+        order = tool.ladder_order()
+        lever = "shadow_reuse"
+        for clock in ("cpu_submit_ms", "gpu_frame_ms"):
+            for other_half in (-0.25, 0, 0.25):
+                with self.subTest(clock=clock, other_half=other_half):
+                    arms = [self.arm(off) for off in order]
+                    first = order.index(lever)
+                    arms[first]["frame_samples"][0][clock] -= 0.5
+                    arms[-1 - first]["frame_samples"][0][clock] += other_half
+                    status, summary = self.run_ladder(arms)
+                    self.assertEqual(status, 1 if other_half < 0 else 0)
+                    self.assertEqual(summary["regressions"],
+                                     {lever: [clock]} if other_half < 0 else {})
+                    self.assertEqual(summary["levers"][lever][clock]["band"], [-0.5, other_half])
 
     def test_ladder_mirror_and_conditional_mdi_pair(self):
         order = tool.ladder_order()
@@ -118,8 +137,14 @@ class LadderTest(unittest.TestCase):
                                    "far_visibility", "shadow_reuse", "ladder_sky_skip",
                                    "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll",
                                    "far_uniform_draws", "far_unmapped_geometry"})
-        result = tool.ladder_summary((self.arm(off) for off in order), ticks=1)
+        arms = [self.arm(off) for off in order]
+        for off, arm in zip(order, arms, strict=True):
+            if off == "far_uniform_draws,far_flat_records":
+                arm["frame_samples"][0]["cpu_submit_ms"] -= 1
+        result = tool.ladder_summary(arms, ticks=1)
         self.assertEqual(result["gl_renderer"], HARDWARE)
+        self.assertEqual(result["regressions"], {})
+        self.assertEqual(result["levers"]["mdi/flat"]["cpu_submit_ms"]["band"], [-1, -1])
         self.assertEqual(result["levers"]["mdi/flat"]["gbuffer"]["delta"], 1)
         self.assertEqual(result["levers"]["mdi/flat"]["matched_frames"], [1, 1])
         self.assertEqual(result["runs"][0]["present_ms"]["p95"], 5)
@@ -257,6 +282,27 @@ class PerfLeverReportTest(unittest.TestCase):
             IDS[1]: ["cpu_ms", "gpu_ms"],
         })
         self.assertEqual(result["levers"][IDS[2]]["cpu_ms"]["band"], [-0.25, 0.0])
+
+    def test_cli_checks_each_enabled_lever_even_when_the_other_clock_improves(self):
+        for arm, lever in enumerate(IDS, start=1):
+            for clock in ("cpu_ms", "gpu_ms"):
+                with self.subTest(lever=lever, clock=clock):
+                    report = capture()
+                    name = tool.PASSES[lever]
+                    for runs in report["rounds"]:
+                        for on, off in zip(runs[0]["frames"], runs[arm]["frames"], strict=True):
+                            for key in ("cpu_ms", "gpu_ms"):
+                                off[name][key] = on[name][key] + (-0.25 if key == clock else 1)
+                    status, output, errors = self.run_report(report)
+                    self.assertEqual(status, 1, errors)
+                    self.assertEqual(json.loads(output)["regressions"], {lever: [clock]})
+                    # One tie makes the band touch zero despite a negative median.
+                    runs = report["rounds"][-1]
+                    for on, off in zip(runs[0]["frames"], runs[arm]["frames"], strict=True):
+                        off[name][clock] = on[name][clock]
+                    status, output, errors = self.run_report(report)
+                    self.assertEqual(status, 0, errors)
+                    self.assertEqual(json.loads(output)["regressions"], {})
 
     def test_native_float_camera_path(self):
         report = capture()

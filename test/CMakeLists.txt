@@ -287,6 +287,11 @@ target_include_directories(palette_table_test PRIVATE ../src ../src/luminumbra_c
 target_link_libraries(palette_table_test PRIVATE gtest_main glm::glm entt)
 luminumbra_configure_first_party_target(palette_table_test)
 
+add_executable(graphics_capability_settings_test common/graphics_capability_settings_test.cpp)
+target_include_directories(graphics_capability_settings_test PRIVATE ../src)
+target_link_libraries(graphics_capability_settings_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(graphics_capability_settings_test)
+
 # The preset classifier has no client, GL or world-service dependency.
 add_executable(graphics_preset_classifier_test
     common/GraphicsPresetClassifier_test.cpp
@@ -354,6 +359,10 @@ target_include_directories(net_sockets_transport_test PRIVATE support/net_socket
 target_compile_definitions(net_sockets_transport_test PRIVATE LUMINUMBRA_ENABLE_GNS)
 target_link_libraries(net_sockets_transport_test PRIVATE gtest_main spdlog::spdlog)
 luminumbra_configure_first_party_target(net_sockets_transport_test)
+
+add_executable(server_discovery_directory_test net/server_discovery_directory_test.cpp)
+target_link_libraries(server_discovery_directory_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(server_discovery_directory_test)
 
 # Sole definition of the alternate authority-profile constructor, for tests only.
 set(_authority_profile_test_seam common/GameSessionAuthorityProfileTestSeam.cpp)
@@ -3870,6 +3879,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     jolt_startup_test
     frame_attribution_test
     menu_presentation_test
+    graphics_capability_settings_test
     graphics_preset_classifier_test
     palette_table_test
     hardware_info_test
@@ -3888,6 +3898,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     common_tests
     creature_continuation_test
     net_sockets_transport_test
+    server_discovery_directory_test
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test

@@ -1,6 +1,21 @@
 # Include the list of source files for this library.
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 
+# Discovery is shared by the engine, standalone directory and headless tests.
+add_library(luminumbra_discovery STATIC
+    net/ServerDiscovery.cpp
+    net/DirectoryService.cpp
+)
+target_include_directories(luminumbra_discovery PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(luminumbra_discovery PROPERTIES POSITION_INDEPENDENT_CODE ON)
+luminumbra_configure_first_party_target(luminumbra_discovery)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(luminumbra_directory net/DirectoryMain.cpp)
+    target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
+    luminumbra_configure_first_party_target(luminumbra_directory)
+endif()
+
 # Create the static library with all its source files at once.
 add_library(luminumbra_common STATIC ${COMMON_SOURCES})
 set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -94,6 +109,7 @@ target_include_directories(luminumbra_common SYSTEM PUBLIC
 )
 
 target_link_libraries(luminumbra_common PUBLIC
+    luminumbra_discovery
     luminumbra_profiler
     entt
     Jolt

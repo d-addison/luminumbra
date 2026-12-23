@@ -346,9 +346,27 @@ TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
         const auto switches = PerfLeverSwitches::Parse(value);
         EXPECT_TRUE(switches.Error().empty());
         for (std::size_t index = 0; index < expected.size(); ++index) {
-            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever), lever != PerfLever::SkyLutAsyncReadback);
         }
     }
+}
+
+TEST(PerfLeverSwitches, SkyReadbackIsSynchronousExceptInEnabledTimingArms) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    constexpr auto sky = PerfLever::SkyLutAsyncReadback;
+    EXPECT_FALSE(PerfLeverSwitches{}.Enabled(sky));
+    EXPECT_TRUE(PerfLeverSwitches::ForTimingArm("").Enabled(sky));
+    EXPECT_TRUE(PerfLeverSwitches::ForTimingArm("opaque_copy_prune").Enabled(sky));
+    const auto off = PerfLeverSwitches::ForTimingArm("sky_lut_async_readback");
+    ASSERT_TRUE(off.Error().empty());
+    EXPECT_FALSE(off.Enabled(sky));
+    EXPECT_TRUE(off.Enabled(PerfLever::OpaqueCopyPrune));
+    const auto invalid = PerfLeverSwitches::ForTimingArm("opaque_copy_prune,unknown");
+    EXPECT_FALSE(invalid.Error().empty());
+    EXPECT_FALSE(invalid.Enabled(sky));
+    EXPECT_TRUE(invalid.Enabled(PerfLever::OpaqueCopyPrune));
 }
 
 TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
@@ -359,14 +377,16 @@ TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
         const auto switches = PerfLeverSwitches::Parse(std::string(ids[selected]));
         EXPECT_TRUE(switches.Error().empty());
         for (std::size_t index = 0; index < ids.size(); ++index) {
-            EXPECT_EQ(switches.Enabled(static_cast<PerfLever>(index)), index != selected);
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever),
+                      index != selected && lever != PerfLever::SkyLutAsyncReadback);
         }
     }
     const auto combined = PerfLeverSwitches::Parse("static_prop_spatial,opaque_copy_prune");
     EXPECT_FALSE(combined.Enabled(PerfLever::StaticPropSpatial));
     EXPECT_TRUE(combined.Enabled(PerfLever::WaterCausticsSkip));
     EXPECT_FALSE(combined.Enabled(PerfLever::OpaqueCopyPrune));
-    EXPECT_TRUE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
+    EXPECT_FALSE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
     const auto all = PerfLeverSwitches::Parse(
         "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback,"
         "far_uniform_draws,far_unmapped_geometry,far_command_reuse,far_wait_prune,"
@@ -392,7 +412,8 @@ TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
         const auto switches = PerfLeverSwitches::Parse("static_prop_spatial," + token);
         EXPECT_NE(switches.Error().find("'" + token + "'"), std::string::npos);
         for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
-            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever), PerfLeverSwitches{}.Enabled(lever));
         }
     }
     for (const std::string value : {",static_prop_spatial",
@@ -404,7 +425,8 @@ TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
         const auto switches = PerfLeverSwitches::Parse(value);
         EXPECT_FALSE(switches.Error().empty());
         for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
-            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever), PerfLeverSwitches{}.Enabled(lever));
         }
     }
 }

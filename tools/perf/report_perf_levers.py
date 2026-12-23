@@ -116,6 +116,15 @@ def mean_ms(frames, name, clock):
     return fmean(values)
 
 
+def paired_band(deltas):
+    return {"delta": median(deltas), "band": [min(deltas), max(deltas)]}
+
+
+def regressed_clocks(entry, clocks):
+    # A tie in even one pair keeps the upper bound at or above zero.
+    return [clock for clock in clocks if entry[clock]["band"][1] < 0]
+
+
 def summarize(report, *, allow_software_renderer=False):
     renderer = require_gl_renderer(report, allow_software_renderer=allow_software_renderer)
     pairs = paired_runs(report)
@@ -128,15 +137,13 @@ def summarize(report, *, allow_software_renderer=False):
             for arms in pairs:
                 prove(name, arms[""], arms[lever])
             entry = {"pass": name}
-            regressions = []
-            for clock in ("cpu_ms", "gpu_ms"):
+            clocks = ("cpu_ms", "gpu_ms")
+            for clock in clocks:
                 deltas = [mean_ms(arms[lever], name, clock) - mean_ms(arms[""], name, clock)
                           for arms in pairs]
-                upper = max(deltas)
-                entry[clock] = {"delta": median(deltas), "band": [min(deltas), upper]}
-                if upper < 0:
-                    regressions.append(clock)
+                entry[clock] = paired_band(deltas)
             result["levers"][lever] = entry
+            regressions = regressed_clocks(entry, clocks)
             if regressions:
                 result["regressions"][lever] = regressions
         except ValueError as error:
@@ -282,6 +289,7 @@ def ladder_summary(reports, ticks=1800, *, allow_software_renderer=False):
         data.setdefault(off, []).append((clocks, signatures))
     require(len(runs) == len(order), "incomplete mirror")
     levers = {}
+    regressions = {}
     for name, (on, off) in PAIRS.items():
         paired = list(zip(data[on], data[off]))
         matches = [[i for i, (a, b) in enumerate(zip(left[1], right[1])) if a == b]
@@ -291,10 +299,16 @@ def ladder_summary(reports, ticks=1800, *, allow_software_renderer=False):
             deltas = [fmean(b[0][key]) - fmean(a[0][key]) for a, b in paired]
             matched = [fmean(b[0][key][i] - a[0][key][i] for i in indices) if indices else None
                        for (a, b), indices in zip(paired, matches)]
-            entry[key] = dict(delta=median(deltas), halves=deltas, matched=matched)
+            entry[key] = dict(paired_band(deltas), halves=deltas, matched=matched)
         levers[name] = entry
+        # Only single switches isolate a default lever. Conditional MDI arms
+        # and the breakdown of frame time remain diagnostic.
+        if name in SINGLES:
+            losses = regressed_clocks(entry, ("cpu_submit_ms", "gpu_frame_ms"))
+            if losses:
+                regressions[name] = losses
     return dict(schema="luminumbra.ladder_lever_deltas.v1", gl_renderer=identity["gl_renderer"],
-                runs=runs, levers=levers,
+                runs=runs, levers=levers, regressions=regressions,
                 method="off minus on, paired half means in ms/frame", refused={})
 
 
@@ -330,7 +344,7 @@ def main(argv=None):
         print(f"Invalid timing report: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))
-    return int(bool(result["refused"] or result.get("regressions")))
+    return int(bool(result["refused"] or result["regressions"]))
 
 
 if __name__ == "__main__":

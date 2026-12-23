@@ -3013,9 +3013,18 @@ int main(int argc, char* argv[]) {
         g_systemConfig.settings_load_report().recovery_reason);
     luminumbra::core::ResolvedGraphics resolved_graphics;
     std::string graphics_error;
-    bool graphics_ready = luminumbra::core::ResolveGraphics(
-        graphics_state.Settings(),
-        graphics_session_overrides,
+    const auto graphics_capabilities = [&] {
+        const bool temporal_aa = !g_app.capture.render_parity_active &&
+                                 terrain_coverage_dir.empty() &&
+                                 g_systemConfig.enabled(luminumbra::core::SysKey::RenderTaau);
+        return g_app.hardwareInfo ? Luminumbra::Client::ClientGraphicsCapabilities(
+                                        *g_app.hardwareInfo, temporal_aa)
+                                  : luminumbra::core::AdapterCapabilities{};
+    };
+    bool graphics_ready = graphics_state.ResolveForApply(
+        graphics_capabilities(),
+        g_systemConfig.user().fov,
+        g_systemConfig.user().ui_scale,
         resolved_graphics,
         graphics_error,
         {.vsync = g_systemConfig.user().vsync, .frame_cap = g_systemConfig.user().frame_cap});
@@ -3074,17 +3083,19 @@ int main(int argc, char* argv[]) {
             return true;
         luminumbra::core::ResolvedGraphics candidate;
         const bool applied =
-            luminumbra::core::ResolveGraphics(*graphics_state.Pending(),
-                                              graphics_session_overrides,
-                                              candidate,
-                                              graphics_error,
-                                              {.vsync = g_systemConfig.user().vsync,
-                                               .frame_cap = g_systemConfig.user().frame_cap}) &&
+            graphics_state.ResolveForApply(graphics_capabilities(),
+                                           g_systemConfig.user().fov,
+                                           g_systemConfig.user().ui_scale,
+                                           candidate,
+                                           graphics_error,
+                                           {.vsync = g_systemConfig.user().vsync,
+                                            .frame_cap = g_systemConfig.user().frame_cap}) &&
             renderPipeline.apply_graphics(candidate);
         graphics_state.Applied(applied, glfwGetTime());
         if (applied) {
             g_systemConfig.user().graphics = graphics_state.Settings();
             resolved_graphics = std::move(candidate);
+            renderPipeline.set_taau_enabled(resolved_graphics.values.taau);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
             if (g_uiManager)
                 g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
@@ -3155,10 +3166,13 @@ int main(int argc, char* argv[]) {
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
     renderPipeline.set_ssao_quality(ssao_quality);   // default 2 (GTAO High); env can set 0
     renderPipeline.set_lod_crossfade_all(g_systemConfig.user().lod_crossfade_all);
-    //  TAAU: enable the temporal resolve from the render.taau flag (default OFF -> byte-identical).
-    renderPipeline.set_taau_enabled(!g_app.capture.render_parity_active &&
-                                    terrain_coverage_dir.empty() &&
-                                    g_systemConfig.enabled(luminumbra::core::SysKey::RenderTaau));
+    renderPipeline.set_taau_enabled(resolved_graphics.values.taau);
+    if (graphics_state.ConfirmCapabilities()) {
+        g_systemConfig.user().graphics = graphics_state.Settings();
+        if (g_systemConfig.settings_load_report().state ==
+            luminumbra::core::SettingsLoadState::Loaded)
+            graphics_state.ScheduleSave(glfwGetTime());
+    }
     // (render.sky_lut_gpu is set BEFORE startup above so init_sky_lut also takes the GPU path.)
     // data-driven skinned-mesh texture set. The scenario
     // config resolved the.ltex paths (from the game archetype JSON or a generic
