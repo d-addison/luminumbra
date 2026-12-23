@@ -58,6 +58,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -1852,7 +1853,7 @@ TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
         glGetIntegerv(GL_CULL_FACE_MODE, &face);
         glGetIntegerv(GL_DEPTH_FUNC, &depth);
         glGetIntegerv(GL_CLIP_DEPTH_MODE, &clip);
-        EXPECT_EQ(static_cast<GLuint>(program), pass.shader()->Id());
+        EXPECT_EQ(static_cast<GLuint>(program), RenderProbe::Program(pass.shader()->handle()));
         EXPECT_EQ(face, GL_FRONT);
         EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
         EXPECT_EQ(depth, GL_LESS);
@@ -2270,12 +2271,11 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     const auto expectMaterial = [&](int alpha, float wind) {
         GLint actualAlpha = -1, actualLayer = -2;
         GLfloat actualWind = -1, actualTime = -1;
-        glGetUniformiv(caster.Id(), glGetUniformLocation(caster.Id(), "u_alphaTest"), &actualAlpha);
-        glGetUniformiv(
-            caster.Id(), glGetUniformLocation(caster.Id(), "u_albedoLayer"), &actualLayer);
-        glGetUniformfv(
-            caster.Id(), glGetUniformLocation(caster.Id(), "u_windStrength"), &actualWind);
-        glGetUniformfv(caster.Id(), glGetUniformLocation(caster.Id(), "u_time"), &actualTime);
+        const auto program = RenderProbe::Program(caster.handle());
+        glGetUniformiv(program, glGetUniformLocation(program, "u_alphaTest"), &actualAlpha);
+        glGetUniformiv(program, glGetUniformLocation(program, "u_albedoLayer"), &actualLayer);
+        glGetUniformfv(program, glGetUniformLocation(program, "u_windStrength"), &actualWind);
+        glGetUniformfv(program, glGetUniformLocation(program, "u_time"), &actualTime);
         EXPECT_EQ(actualAlpha, alpha);
         EXPECT_EQ(actualLayer,
                   useAuthored && view.static_model_texture_array ? authored.albedoLayer : -1);
@@ -6134,6 +6134,97 @@ private:
         }
     }
 };
+
+TEST(RhiMigration, ProbeGeneration) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    const ScopedEnv disable_cache("LUMINUMBRA_SHADER_CACHE", "0");
+    const ScratchShaderRoot root({});
+    const auto directory = root.path() / "res/shaders";
+    const std::string vertex = "#version 450 core\nvoid main() { gl_Position = vec4(1); }\n";
+    const std::string initial = R"(#version 450 core
+uniform float gain;
+layout(location = 0) out vec4 color;
+void main() { color = vec4(gain); }
+)";
+    const std::string replacement = R"(#version 450 core
+uniform float gain;
+layout(location = 2) out vec4 highlight;
+void main() { highlight = vec4(2.0 * gain); }
+)";
+    root.write("probe.vert", vertex);
+    root.write("probe.frag", initial);
+    Shader shader((directory / "probe.vert").string().c_str(),
+                  (directory / "probe.frag").string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+
+    const auto inspect =
+        [&](const std::string& fragment, const char* output, GLint slot, float expected_gain) {
+            const auto handle = shader.handle();
+            const auto program = RenderProbe::Program(handle);
+            ASSERT_NE(program, 0u);
+            GLint active = 0;
+            glGetIntegerv(GL_CURRENT_PROGRAM, &active);
+            EXPECT_EQ(static_cast<GLuint>(active), program);
+            EXPECT_EQ(RenderProbe::LinkedSource(handle, GL_VERTEX_SHADER), vertex);
+            EXPECT_EQ(RenderProbe::LinkedSource(handle, GL_FRAGMENT_SHADER), fragment);
+            const auto location = glGetUniformLocation(program, "gain");
+            ASSERT_GE(location, 0);
+            GLfloat gain = 0;
+            glGetUniformfv(program, location, &gain);
+            EXPECT_EQ(gain, expected_gain);
+            GLint count = 0;
+            glGetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_ACTIVE_RESOURCES, &count);
+            EXPECT_EQ(count, 1);
+            EXPECT_EQ(glGetFragDataLocation(program, output), slot);
+            const auto& outputs = shader.Reflected().outputs;
+            ASSERT_EQ(outputs.size(), 1u);
+            EXPECT_EQ(outputs.front().name, output);
+            EXPECT_EQ(outputs.front().location, slot);
+        };
+
+    const Rhi::ProgramHandle old_handle = shader.handle();
+    const auto generation = shader.ProgramGeneration();
+    shader.use();
+    shader.setFloat("gain", 0.25f);
+    ASSERT_NO_FATAL_FAILURE(inspect(initial, "color", 0, 0.25f));
+
+    root.write("probe.frag", replacement);
+    ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+    const auto live_handle = shader.handle();
+    ASSERT_NE(live_handle, old_handle);
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
+    EXPECT_EQ(RenderProbe::Program(old_handle), 0u);
+    const auto live_name = RenderProbe::Program(live_handle);
+    ASSERT_NE(live_name, 0u);
+    shader.use();
+    shader.setFloat("gain", 0.75f);
+    ASSERT_NO_FATAL_FAILURE(inspect(replacement, "highlight", 2, 0.75f));
+
+    root.write("probe.frag", "#version 450 core\n#error invalid replacement\n");
+    {
+        const ExpectGlShaderErrors expected;
+        ASSERT_FALSE(shader.Reload());
+    }
+    ASSERT_EQ(shader.handle(), live_handle);
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
+    EXPECT_EQ(RenderProbe::Program(old_handle), 0u);
+    ASSERT_EQ(RenderProbe::Program(live_handle), live_name);
+    // Do not bind or rewrite the uniform before observing the failed reload.
+    inspect(replacement, "highlight", 2, 0.75f);
+
+    // Reuse the first registry slot. Neither earlier handle may follow it.
+    root.write("probe.frag", initial);
+    ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 2);
+    EXPECT_EQ(RenderProbe::Program(old_handle), 0u);
+    EXPECT_EQ(RenderProbe::Program(live_handle), 0u);
+    shader.use();
+    inspect(initial, "color", 0, 0.0f);
+    glUseProgram(0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry) {
     HiddenGlContext gl;

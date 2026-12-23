@@ -12,6 +12,7 @@
 #include "rendering/passes/PlantProcgenPass.h"
 #include "rendering/rhi/gl/InspectorImage.h"
 #include "rhi_8_fixture.h"
+#include "rhi_program_probe.h"
 #include <glad/glad.h>
 
 #include <GLFW/glfw3.h>
@@ -215,7 +216,7 @@ protected:
         ASSERT_NE(variant, base_.get());
         ASSERT_NE(variant, nullptr);
         ASSERT_TRUE(variant->IsValid());
-        variant_program_ = variant->Id();
+        variant_program_ = RenderProbe::Program(variant->handle());
         variant->use();
         capture->write(*variant,
                        {.mesh_path = "res/models/rock.obj",
@@ -1153,10 +1154,10 @@ TEST_F(DiagnosticInspectorGl, ShaderGatherUsesTheRequestedTexelForEveryAov) {
     const auto fragment = (root / "debug_view.frag").string();
     Shader normal_shader(vertex.c_str(), fragment.c_str());
     ASSERT_TRUE(normal_shader.IsValid());
-    EXPECT_EQ(glGetUniformLocation(normal_shader.Id(), "gIdentity"), -1);
+    EXPECT_EQ(glGetUniformLocation(RenderProbe::Program(normal_shader.handle()), "gIdentity"), -1);
     Shader shader(vertex.c_str(), fragment.c_str(), {}, {"LUMIN_DIAG_VIEWS 1"});
     ASSERT_TRUE(shader.IsValid());
-    EXPECT_GE(glGetUniformLocation(shader.Id(), "gIdentity"), 0);
+    EXPECT_GE(glGetUniformLocation(RenderProbe::Program(shader.handle()), "gIdentity"), 0);
 
     const std::array<DiagnosticId, 4> ids = {{{1, 1, 0, 257}, {9, 4, 2, 257}, {}, {}}};
     const std::array<std::array<float, 4>, 4> albedo = {

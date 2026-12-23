@@ -16,6 +16,7 @@
 #include "rendering/TreeAtlasBake.h"
 #include "rendering/passes/GBufferPass.h"
 #include "rendering/rhi/gl/Resources.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -965,7 +966,8 @@ TEST_F(CanopyRender, SameTreeAndSoundOnBothSidesOfEverySwitch) {
             glDisable(GL_RASTERIZER_DISCARD);
             EXPECT_EQ(capture.counts.triangles, counts.triangles);
             GLfloat wind = 0;
-            glGetUniformfv(caster.Id(), glGetUniformLocation(caster.Id(), "u_windStrength"), &wind);
+            const auto program = RenderProbe::Program(caster.handle());
+            glGetUniformfv(program, glGetUniformLocation(program, "u_windStrength"), &wind);
             EXPECT_FLOAT_EQ(wind, stand.tree->windStrength);
         }
     }

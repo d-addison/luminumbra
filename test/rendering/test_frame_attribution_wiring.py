@@ -1537,6 +1537,34 @@ class RenderPassMetadataWiring(unittest.TestCase):
         self.assertIn("++schema_build_count_;", block(cache, "void BuildSchema()"))
 
 
+class ProgramProbeBoundary(unittest.TestCase):
+    @staticmethod
+    def references_probe(source):
+        # Include paths can be relative, angle-bracketed or supplied by a macro.
+        source = re.sub(rb"\\\r?\n", b"", source)
+        if b"rhi_program_probe.h" not in source.lower():
+            return False
+        text = source.decode("utf-8-sig", errors="replace")
+        directives = re.finditer(r"^[ \t]*#[ \t]*(?:include|define)\b.*", mask_cpp(text), re.M)
+        return any(re.search(r'["<](?:[^">]*[/\\])?rhi_program_probe\.h[">]',
+                             text[match.start():match.end()], re.I) for match in directives)
+
+    def test_probe_stays_out_of_production(self):
+        offenders = [path.relative_to(ROOT) for path in (ROOT / "src").rglob("*")
+                     if path.is_file() and self.references_probe(path.read_bytes())]
+        self.assertEqual(offenders, [])
+
+    def test_probe_include_forms(self):
+        for source in (b'#include "rhi_program_probe.h"',
+                       b'# include <test/rendering/rhi_program_probe.h>',
+                       b'#define PROBE "../test/rendering/rhi_program_probe.h"\n#include PROBE',
+                       b'#include "rhi_program_\\\nprobe.h"'):
+            with self.subTest(source=source):
+                self.assertTrue(self.references_probe(source))
+        self.assertFalse(self.references_probe(b'#include "rendering/rhi/Program.h"'))
+        self.assertFalse(self.references_probe(b'// #include "rhi_program_probe.h"'))
+
+
 class ProgramCreationCoverage(unittest.TestCase):
     # Keys are relative to the client source root and name the outermost function.
     # Startup values name an anchor file, function, and call; prewarm values name
@@ -6237,7 +6265,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         for marker in ("if (!shader || !shader->IsValid())",
                        "})) {",
                        "if (state_->variants.size() >= kMaxVariants)",
-                       "if (!diagnostic->IsValid() || (!zero_ids && identity < 0))"):
+                       "if (!program || (!zero_ids && identity < 0))"):
             failure = block(variant, marker)
             self.assertLess(failure.index("abort();"), failure.index("return shader;"))
         writer = block(self.targets, "void GBufferDiagnosticCapture::write(")
@@ -7717,7 +7745,9 @@ class DiagnosticCaptureRefusalWiring(unittest.TestCase):
         self.assertIn(".provenance = DiagnosticProvenance::Unsupported", unsupported)
         clear = block(targets, "void GBufferDiagnosticCapture::clear_current_identity()")
         self.assertIn("const DiagnosticId id{}", clear)
-        self.assertIn("glProgramUniform4uiv(entry.shader->Id(), entry.identity, 1, id.data())", clear)
+        self.assertIn("const auto name = Rhi::Gl::program_name(entry.shader->handle())", clear)
+        bound = block(clear, "if (name == static_cast<GLuint>(program))")
+        self.assertIn("glProgramUniform4uiv(name, entry.identity, 1, id.data())", bound)
 
     def test_ladder_submission_refusals_invalidate_after_the_whole_submission(self):
         source = read(CLIENT / "rendering/passes/GBufferPass.cpp")
@@ -7799,7 +7829,8 @@ class DiagnosticContributorWiring(unittest.TestCase):
         current = block(self.source, "void GBufferDiagnosticCapture::write_current(")
         self.assertIn("return;", block(current, "if (!state_->framebuffer)"))
         self.assertIn("glGetIntegerv(GL_CURRENT_PROGRAM, &program)", current)
-        self.assertIn("entry.shader->Id() == static_cast<GLuint>(program)", current)
+        self.assertIn("Rhi::Gl::program_name(entry.shader->handle()) == static_cast<GLuint>(program)",
+                      current)
         self.assertIn("write(*entry.shader, submission)", current)
         self.assertIn('"diagnostic_writer_without_variant"', current)
 
@@ -7822,7 +7853,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
         variant = block(self.source, "Shader* GBufferDiagnosticCapture::variant(")
         for marker in ("if (!shader || !shader->IsValid())",
                        "if (state_->variants.size() >= kMaxVariants)",
-                       "if (!diagnostic->IsValid() || (!zero_ids && identity < 0))"):
+                       "if (!program || (!zero_ids && identity < 0))"):
             self.assertIn("state_->forward ? DiagnosticPass::Forward : DiagnosticPass::GBuffer",
                           block(variant, marker))
         detach = block(self.source, "void GBufferDiagnosticCapture::detach()")

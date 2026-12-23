@@ -1,5 +1,6 @@
 #include "foliage_rebuild_fixture.h"
 #include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
@@ -863,7 +864,8 @@ TEST_F(GroundCoverTest, OneInstancedDrawHoldsRootsWithinOneMillimeterUnderWind) 
         glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
         glBindVertexArray(pass.vao());
         pass.shader()->use();
-        const auto amplitude = glGetUniformLocation(pass.shader()->Id(), "u_swayAmplitude");
+        const auto amplitude =
+            glGetUniformLocation(RenderProbe::Program(pass.shader()->handle()), "u_swayAmplitude");
         const auto feedback = [&](float wind) {
             Feedback data{};
             glUniform1f(amplitude, wind);

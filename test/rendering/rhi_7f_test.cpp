@@ -8,6 +8,7 @@
 #include "rendering/rhi/DebugGroups.h"
 #include "rendering/rhi/FoliageDraw.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -197,7 +198,8 @@ void main() { color = vec4(.75, .25, .5, 1); })");
                       static_cast<GLint>(RenderProbe::Name(ctx, ctx.fullscreen.scene.target)));
             EXPECT_EQ(state(GL_READ_FRAMEBUFFER_BINDING),
                       static_cast<GLint>(RenderProbe::Name(ctx, ctx.fullscreen.scene.target)));
-            EXPECT_EQ(state(GL_CURRENT_PROGRAM), static_cast<GLint>(pass.shader()->Id()));
+            EXPECT_EQ(state(GL_CURRENT_PROGRAM),
+                      static_cast<GLint>(RenderProbe::Program(pass.shader()->handle())));
             EXPECT_EQ(state(GL_VERTEX_ARRAY_BINDING), 0);
             EXPECT_EQ(state(GL_DRAW_INDIRECT_BUFFER_BINDING), 0);
             EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));

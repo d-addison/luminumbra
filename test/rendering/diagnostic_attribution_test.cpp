@@ -17,6 +17,7 @@
 #include "rendering/passes/WaterPass.h"
 #include "rendering/passes/WaterfallPass.h"
 #include "rendering/rhi/gl/Resources.h"
+#include "rhi_program_probe.h"
 #include "world/TerrainPresetLoader.h"
 
 #define GLFW_INCLUDE_NONE
@@ -439,7 +440,8 @@ TEST(DiagnosticAttribution, DeferredVertexSiblingsSelectVariantsAndUploadInteger
     const auto write =
         Body((TargetSources() + Read(kPass)), "void GBufferDiagnosticCapture::write(");
     Contains(write, "state_->table.submit(submission, id)");
-    Contains(write, "glProgramUniform4uiv(shader.Id(), entry.identity, 1, id.data())");
+    Contains(write, "const auto program = Rhi::Gl::program_name(shader.handle());");
+    Contains(write, "glProgramUniform4uiv(program, entry.identity, 1, id.data())");
     EXPECT_LT(write.find("state_->table.submit"), write.find("glProgramUniform4uiv"));
     Contains(write, "state_->refused = true;");
     Contains(write, "!state_->refused && !state_->table.submit");
@@ -1630,21 +1632,22 @@ TEST_F(DiagnosticAttributionGl, ClearIdentityOnlyChangesTheBoundCaptureVariant) 
     ASSERT_NE(shader, pass_.geometry_shader().get());
     shader->use();
     capture.write_current(Submission());
-    const auto location = glGetUniformLocation(shader->Id(), "u_diagnosticIds");
+    const auto program = RenderProbe::Program(shader->handle());
+    const auto location = glGetUniformLocation(program, "u_diagnosticIds");
     ASSERT_GE(location, 0);
     DiagnosticId before{};
-    glGetUniformuiv(shader->Id(), location, before.data());
+    glGetUniformuiv(program, location, before.data());
     ASSERT_NE(before, DiagnosticId{});
     pass_.geometry_shader()->use();
     capture.clear_current_identity();
     glUseProgram(0);
     capture.clear_current_identity();
     DiagnosticId after{};
-    glGetUniformuiv(shader->Id(), location, after.data());
+    glGetUniformuiv(program, location, after.data());
     EXPECT_EQ(after, before);
     shader->use();
     capture.clear_current_identity();
-    glGetUniformuiv(shader->Id(), location, after.data());
+    glGetUniformuiv(program, location, after.data());
     EXPECT_EQ(after, DiagnosticId{});
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
@@ -1877,12 +1880,13 @@ TEST_F(DiagnosticAttributionGl, ExhaustedWriterAndUnsupportedRefuseWithoutGrowin
         Shader* shader = capture.variant(pass_.instanced_static_mesh_shader().get(), false);
         ASSERT_NE(shader, pass_.instanced_static_mesh_shader().get());
         ASSERT_TRUE(shader->IsValid());
-        const auto location = glGetUniformLocation(shader->Id(), "u_diagnosticIds");
+        const auto program = RenderProbe::Program(shader->handle());
+        const auto location = glGetUniformLocation(program, "u_diagnosticIds");
         ASSERT_GE(location, 0);
         // Start with a real nonzero identity to detect stale IDs after refusal.
         capture.write(*shader, Submission());
         std::array<GLuint, 4> identity{};
-        glGetUniformuiv(shader->Id(), location, identity.data());
+        glGetUniformuiv(program, location, identity.data());
         ASSERT_NE(identity, DiagnosticId{});
         FillRegistry(2);
         const auto full = table_.json();
@@ -1898,7 +1902,7 @@ TEST_F(DiagnosticAttributionGl, ExhaustedWriterAndUnsupportedRefuseWithoutGrowin
         EXPECT_EQ(table_.resolve(65537), nullptr);
         EXPECT_NO_THROW(capture.write(*shader, Submission()));
         EXPECT_NO_THROW(capture.unsupported("unsupported"));
-        glGetUniformuiv(shader->Id(), location, identity.data());
+        glGetUniformuiv(program, location, identity.data());
         EXPECT_EQ(identity, DiagnosticId{});
         EXPECT_EQ(table_.json(), full);
     }
@@ -2614,10 +2618,11 @@ TEST_F(DiagnosticAttributionGl, InvalidIdentityRefusesWithoutReusingThePreviousI
         EXPECT_FALSE(capture.complete());
         EXPECT_NO_THROW(capture.write(*shader, Submission()));
         EXPECT_EQ(table_.json(), before);
-        const auto location = glGetUniformLocation(shader->Id(), "u_diagnosticIds");
+        const auto program = RenderProbe::Program(shader->handle());
+        const auto location = glGetUniformLocation(program, "u_diagnosticIds");
         ASSERT_GE(location, 0);
         DiagnosticId identity{};
-        glGetUniformuiv(shader->Id(), location, identity.data());
+        glGetUniformuiv(program, location, identity.data());
         EXPECT_EQ(identity, DiagnosticId{});
     }
 }
@@ -3181,7 +3186,8 @@ TEST(DiagnosticAttribution, CurrentWriterAndFeedbackVariantsAreGuardedAndBounded
     const auto source = TargetSources();
     const auto current = Body(source, "void GBufferDiagnosticCapture::write_current(");
     Before(current, "if (!state_->framebuffer)", "glGetIntegerv(");
-    Contains(current, "entry.shader->Id() == static_cast<GLuint>(program)");
+    Contains(current,
+             "Rhi::Gl::program_name(entry.shader->handle()) == static_cast<GLuint>(program)");
     Contains(current, "write(*entry.shader, submission)");
     Contains(current, "diagnostic_writer_without_variant");
     const auto write = Body(source, "void GBufferDiagnosticCapture::write(");
@@ -3255,8 +3261,10 @@ TEST_F(DiagnosticAttributionGl, CurrentWriterClearsMismatchedIdsAndRefusesUnknow
     shader->use();
     capture.write_current(Submission());
     DiagnosticId identity{};
-    const auto location = glGetUniformLocation(shader->Id(), "u_diagnosticIds");
-    glGetUniformuiv(shader->Id(), location, identity.data());
+    const auto program = RenderProbe::Program(shader->handle());
+    const auto location = glGetUniformLocation(program, "u_diagnosticIds");
+    ASSERT_GE(location, 0);
+    glGetUniformuiv(program, location, identity.data());
     EXPECT_NE(identity, DiagnosticId{});
     capture.detach();
     ASSERT_TRUE(
@@ -3265,13 +3273,13 @@ TEST_F(DiagnosticAttributionGl, CurrentWriterClearsMismatchedIdsAndRefusesUnknow
                                {32, 32}));
     // The same cached program retains a previous ID until the refused write clears it.
     EXPECT_NO_THROW(capture.write_current(Submission()));
-    glGetUniformuiv(shader->Id(), location, identity.data());
+    glGetUniformuiv(program, location, identity.data());
     EXPECT_EQ(identity, DiagnosticId{});
     EXPECT_FALSE(capture.complete());
     auto submission = Submission();
     submission.pass = DiagnosticPass::Forward;
     capture.write_current(submission);
-    glGetUniformuiv(shader->Id(), location, identity.data());
+    glGetUniformuiv(program, location, identity.data());
     EXPECT_EQ(identity[3], 513u);
     base->use();
     capture.write_current(submission);

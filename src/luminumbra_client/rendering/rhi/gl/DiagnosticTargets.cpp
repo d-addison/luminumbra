@@ -4,6 +4,7 @@
 #include "../../DiagnosticReadback.h"
 #include "../../GBufferTargets.h"
 #include "../../Shader.h"
+#include "LegacyResources.h"
 #include "ReadPixels.h"
 #include "Resources.h"
 
@@ -202,9 +203,9 @@ Shader* GBufferDiagnosticCapture::variant(Shader* shader,
     }
     auto diagnostic = std::make_unique<Shader>(
         shader->VertexPath().c_str(), shader->FragmentPath().c_str(), feedback_varyings, defines);
-    const GLint identity =
-        diagnostic->IsValid() ? glGetUniformLocation(diagnostic->Id(), "u_diagnosticIds") : -1;
-    if (!diagnostic->IsValid() || (!zero_ids && identity < 0)) {
+    const auto program = Rhi::Gl::program_name(diagnostic->handle());
+    const GLint identity = program ? glGetUniformLocation(program, "u_diagnosticIds") : -1;
+    if (!program || (!zero_ids && identity < 0)) {
         abort();
         unsupported("diagnostic_shader_variant_unavailable",
                     0,
@@ -258,7 +259,8 @@ void GBufferDiagnosticCapture::write(const Shader& shader, const DiagnosticSubmi
         }
         // Refused draws carry no identity, never the previous draw's ID. Once
         // refused, do no more registry work or allocation for this capture.
-        glProgramUniform4uiv(shader.Id(), entry.identity, 1, id.data());
+        const auto program = Rhi::Gl::program_name(shader.handle());
+        glProgramUniform4uiv(program, entry.identity, 1, id.data());
         return;
     }
     unsupported(
@@ -303,7 +305,7 @@ void GBufferDiagnosticCapture::write_current(const DiagnosticSubmission& submiss
     GLint program = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
     for (const auto& entry : state_->variants) {
-        if (entry.shader->Id() == static_cast<GLuint>(program)) {
+        if (Rhi::Gl::program_name(entry.shader->handle()) == static_cast<GLuint>(program)) {
             write(*entry.shader, submission);
             return;
         }
@@ -324,9 +326,10 @@ void GBufferDiagnosticCapture::clear_current_identity() {
     GLint program = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
     for (const auto& entry : state_->variants) {
-        if (entry.shader->Id() == static_cast<GLuint>(program)) {
+        const auto name = Rhi::Gl::program_name(entry.shader->handle());
+        if (name == static_cast<GLuint>(program)) {
             const DiagnosticId id{};
-            glProgramUniform4uiv(entry.shader->Id(), entry.identity, 1, id.data());
+            glProgramUniform4uiv(name, entry.identity, 1, id.data());
             return;
         }
     }

@@ -1,5 +1,6 @@
 #include "luminumbra_client/rendering/FarWorldSurfaceTag.h"
 #include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include <array>
 #include <cstdint>
@@ -507,7 +508,11 @@ TEST_F(FarWorldShadowGl, ProductionGBufferPreservesMaterialBytesAndTagsWaterAndA
             shader.setFloat("u_farTileEdge", 1024);
             shader.setVec3("u_farRelativeOrigin", glm::vec3(-256));
             shader.setVec3("u_farWorldOrigin", glm::vec3(-256));
-            glUniform3i(glGetUniformLocation(shader.Id(), "u_farOriginChunk"), -16, -16, -16);
+            glUniform3i(
+                glGetUniformLocation(RenderProbe::Program(shader.handle()), "u_farOriginChunk"),
+                -16,
+                -16,
+                -16);
         } else {
             glBufferData(GL_ARRAY_BUFFER, sizeof(triangle), triangle.data(), GL_STATIC_DRAW);
             glVertexAttribPointer(

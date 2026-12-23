@@ -19,6 +19,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "pass_resource_probe.h"
 #include "rendering/Shader.h"
+#include "rhi_program_probe.h"
 
 #include <gtest/gtest.h>
 
@@ -763,7 +764,7 @@ TEST_F(FarWorldFogGl, PostSkipsTheCinematicGradeOnlyForClearedSkyDepth) {
     post->setInt("u_bloom", 0);
     post->setInt("u_lookLut", 1);
     post->setInt("u_sceneDepth", 2);
-    DisplayProbe::setGrade(post->Id(), grade);
+    DisplayProbe::setGrade(RenderProbe::Program(post->handle()), grade);
 
     // Fixed display samples for this HDR swatch at the shipped defaults. The
     // expected values stay independent of the shader under test.
@@ -817,7 +818,7 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
     grade.exposure = 1.12f;
     PostPass::Grade neutral{};
     neutral.exposure = grade.exposure;
-    DisplayProbe::setGrade(post->Id(), grade);
+    DisplayProbe::setGrade(RenderProbe::Program(post->handle()), grade);
 
     // The odd extent puts the billboard centre on a texel. Its narrow footprint
     // leaves the next column untouched in both blend modes.
@@ -1047,7 +1048,7 @@ void FarWorldFogGl::CheckTwilightGround(bool vista) {
             glViewport(0, 0, width, height);
             post->use();
             post->setInt("u_lookLut", 1);
-            DisplayProbe::setGrade(post->Id(), grade);
+            DisplayProbe::setGrade(RenderProbe::Program(post->handle()), grade);
             post->setInt("u_sceneDepth", depth_unit);
             post->setInt("u_skyDomeUngraded", 1);
             glBindTextureUnit(0, output);
