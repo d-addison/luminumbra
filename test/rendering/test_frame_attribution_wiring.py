@@ -451,7 +451,7 @@ class GameplayPhotoRelease(unittest.TestCase):
             return
         owner = compact(block(self.main, "auto release_player_controller ="))
         # Frame-audio and biome-atmosphere resets run first; neither owns photo or exposure state.
-        audio_reset = "g_app.audio.Reset(audioManager.get()); "
+        audio_reset = "g_app.audio.Reset(audioManager.get()); envAudio->ResetAtmosphere(); "
         self.assertTrue(owner.startswith(audio_reset), owner)
         owner = owner[len(audio_reset):]
         biome_reset = "renderPipeline.set_biome_atmosphere({}); "

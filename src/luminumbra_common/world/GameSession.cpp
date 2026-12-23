@@ -9,6 +9,7 @@
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
+#include "../game/RuntimeCheckpoint.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
 #include "../persistence/SimulationPendingState.h"
@@ -129,6 +130,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include <algorithm> // explicit: stabilise std template instantiation for entt storage helpers
@@ -138,6 +140,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iomanip>
 #include <iterator> // (GCC-15 vague-linkage: must be visible at the GrazeableComponent storage
 #include <memory>   //  instantiation point, else std::__advance/iter_move get externalized)
@@ -154,8 +157,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-
-#include <string_view>
 #endif
 
 namespace fs = std::filesystem;
@@ -1579,6 +1580,8 @@ struct GameSession::FoliageStep {
         session.m_simulationClock = clock;
         return true;
     }
+    // Defined below, where the schedule is complete.
+    static ExecutionTrace* CropTrace(GameSession& session);
     // Runs the crop lifecycle against the stage allocator and latches exhaustion as a fault.
     static void RunCropLifecycle(GameSession& session,
                                  FoliageStep* step,
@@ -1588,9 +1591,11 @@ struct GameSession::FoliageStep {
                                  bool elapsed_consumers) {
         namespace fol = luminumbra::foliage;
         auto& allocator = step ? step->registry.identity_allocator() : session.m_activeRegionLedger;
+        auto* trace = CropTrace(session);
         const auto lifecycle =
-            elapsed_consumers ? fol::RunCropLifecycleRegional(registry, tick, gate, 0, allocator)
-                              : fol::RunCropLifecycleOnTick(registry, tick, 0, gate, allocator);
+            elapsed_consumers
+                ? fol::RunCropLifecycleRegional(registry, tick, gate, 0, allocator, trace)
+                : fol::RunCropLifecycleOnTick(registry, tick, 0, gate, allocator, trace);
         if (lifecycle.identity_exhausted)
             session.LatchRegionFault(tick, "persistent id space exhausted");
     }
@@ -2193,79 +2198,243 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     return prepared->create ? AdoptCreatedWorld(*prepared, artifacts) : AdoptLoadedWorld(*prepared);
 }
 
-// Session composition only: systems remain owned by the session. No stored hooks or
-// borrowed callbacks survive execution of a tick.
-struct GameSession::EcologySchedule {
+// The session owns its systems. The graph holds identifiers only, so all references
+// to candidates, admission windows and telemetry stay within the current fixed tick.
+struct GameSession::SimulationSchedule {
     luminumbra::foliage::PlantHashScratch plant_hash;
     ModuleRegistry modules;
     PhaseScheduler scheduler;
+    ExecutionTrace ecology_trace;
+    ExecutionTrace crop_trace;
 
-    EcologySchedule() {
-        // Two fixed tasks. Dependency order deliberately differs from ASCII order.
-        const std::vector<PhaseTask> tasks{{"ecology.disease", "Ecology", {"ecology.pollination"}},
-                                           {"ecology.pollination", "Ecology", {}}};
-        for (const auto& task : tasks) {
-            if (modules.register_module({.id = task.id,
-                                         .provides = {task.id},
-                                         .requires_services = task.after,
-                                         .startup = nullptr,
-                                         .shutdown = nullptr,
-                                         .context = nullptr}) != ModuleResult::Ok) {
-                throw std::logic_error("Invalid ecology module registration");
-            }
+    // Kept so that a module can join or leave by compiling a complete new graph.
+    std::vector<std::string> phases;
+    std::vector<PhaseTask> core_tasks;
+    struct RegisteredModule {
+        std::string owner;
+        std::vector<SessionTask> tasks;
+    };
+    std::vector<RegisteredModule> session_modules;
+
+    // Borrowed for the current tick. Nested legacy ticks restore the outer values.
+    struct TickState {
+        GameSession* session = nullptr;
+        entt::registry* registry = nullptr;
+        std::uint64_t tick = 0;
+        int depth = 0;
+    };
+    TickState current;
+    class TickScope {
+    public:
+        TickScope(SimulationSchedule& schedule, GameSession& session)
+            : m_schedule(schedule)
+            , m_previous(schedule.current) {
+            schedule.current = {&session, &session.m_registry, 0, m_previous.depth + 1};
         }
-        if (scheduler.compile({"Ecology"}, tasks) != ScheduleResult::Ok ||
+        ~TickScope() {
+            m_schedule.current = m_previous;
+        }
+        TickScope(const TickScope&) = delete;
+        TickScope& operator=(const TickScope&) = delete;
+
+    private:
+        SimulationSchedule& m_schedule;
+        TickState m_previous;
+    };
+
+    std::size_t physics;
+    std::size_t activation;
+    std::size_t ground;
+    std::size_t admission;
+    std::size_t field_preparation;
+    std::size_t agents;
+    std::size_t creatures;
+    std::size_t climate;
+    std::size_t regional_climate;
+    std::size_t fields;
+    std::size_t foliage;
+    std::size_t growth;
+    std::size_t ecology;
+    std::size_t wildlife;
+    std::size_t behaviour;
+    std::size_t early_events;
+    std::size_t publication;
+    std::size_t late_events;
+    std::size_t completion;
+
+    SimulationSchedule() {
+        // Each phase preserves the prior serial order. Cross-phase edges name
+        // prerequisites shared by every host that selects that phase. The same
+        // edges constrain module startup and task execution.
+        const auto chain = [&](const char* phase,
+                               std::initializer_list<const char*> ids,
+                               std::vector<std::string> after = {}) {
+            const auto index = phases.size();
+            phases.emplace_back(phase);
+            for (const auto* id : ids) {
+                core_tasks.push_back({id, phase, after});
+                if (modules.register_module({id, {id}, after, nullptr, nullptr, nullptr}) !=
+                    ModuleResult::Ok) {
+                    throw std::logic_error("Invalid simulation module registration");
+                }
+                after = {id};
+            }
+            return index;
+        };
+
+        physics = chain("HostPhysics", {"host.physics"});
+        activation = chain("Activation", {"regions.sync", "regions.schedule"});
+        ground = chain("Ground", {"ground.objects"}, {"regions.schedule"});
+        admission = chain("Admission",
+                          {"creatures.regions", "creatures.admit", "creatures.coarse"},
+                          {"regions.schedule"});
+        field_preparation = chain("FieldPreparation", {"fields.prepare"}, {"creatures.coarse"});
+        agents = chain("Agents",
+                       {"agents.animation",
+                        "agents.instinct",
+                        "agents.perception",
+                        "agents.scent",
+                        "agents.locomotion"},
+                       {"fields.prepare"});
+        creatures = chain("Creatures",
+                          {"creatures.brain",
+                           "creatures.seek_mates",
+                           "creatures.steering",
+                           "creatures.survival",
+                           "creatures.physics",
+                           "bodies.step",
+                           "creatures.mating"},
+                          {"agents.locomotion"});
+        // Planning and movement read the previous tick's weather and energy.
+        climate = chain("Climate", {"fields.wind", "fields.weather"}, {"creatures.mating"});
+        regional_climate = chain("RegionalClimate", {"fields.wind_weather"}, {"creatures.mating"});
+        fields = chain("Fields", {"fields.aether", "fields.energy"}, {"creatures.mating"});
+        foliage = chain("Foliage", {"foliage.prepare"}, {"fields.energy"});
+        growth = chain(
+            "Growth", {"plants.irrigation", "plants.soil", "plants.growth"}, {"foliage.prepare"});
+        ecology = chain("Ecology",
+                        {"ecology.pollination", "ecology.disease", "ecology.crops"},
+                        {"plants.growth"});
+        wildlife = chain("Wildlife",
+                         {"ecology.fire",
+                          "ecology.grazing",
+                          "ecology.lifespan",
+                          "ecology.alarm",
+                          "ecology.decay"},
+                         {"ecology.crops"});
+        behaviour =
+            chain("Behaviour",
+                  {"agents.circadian", "agents.territory", "agents.packs", "agents.migration"},
+                  {"ecology.decay"});
+        early_events = chain("LiveEvents", {"events.live"}, {"agents.migration"});
+        publication =
+            chain("Publication", {"regions.consumers", "foliage.publish"}, {"agents.migration"});
+        late_events = chain("PublishedEvents", {"events.published"}, {"foliage.publish"});
+        completion = chain("Completion",
+                           {"water.regional",
+                            "creatures.cleanup",
+                            "regions.complete",
+                            "fields.publish",
+                            "creatures.sync",
+                            "traces.advance",
+                            "terrain.destruction"},
+                           {"foliage.publish"});
+
+        if (scheduler.compile(phases, core_tasks) != ScheduleResult::Ok ||
             modules.startup() != ModuleResult::Ok) {
-            throw std::logic_error("Invalid ecology schedule");
+            throw std::logic_error("Invalid simulation schedule");
         }
     }
-    void RunPlantEcology(entt::registry& foliage_registry,
-                         std::uint64_t current_tick,
-                         const RegionConsumerGate& foliage_gate,
-                         const Vec2& windXZ,
-                         float mutation_rate,
-                         bool elapsed_consumers,
-                         luminumbra::simulation::SimBudgetTelemetry::TickScope& budget) {
-        namespace Comp = Components;
-        namespace TelemetryComp = Components;
-        namespace fol = luminumbra::foliage;
-        using Stage = luminumbra::simulation::SimBudgetStage;
-        // Compile once at session startup; dispatch only these two tasks per tick.
-        scheduler.execute(0, [&](std::string_view id) {
-            if (id == "ecology.pollination") {
-                budget.Next(Stage::Pollination, [&] {
-                    return SimParticipantCount<TelemetryComp::PollinationTag,
-                                               TelemetryComp::PlantGenomeComponent,
-                                               TelemetryComp::PlantGrowthComponent,
-                                               TelemetryComp::TransformComponent,
-                                               TelemetryComp::PollinationComponent>(
-                        foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::PlantGenomeComponent>().empty()) {
-                    if (elapsed_consumers) {
-                        fol::RunPollinationRegional(
-                            foliage_registry, current_tick, foliage_gate, windXZ, 0, mutation_rate);
-                    } else {
-                        fol::RunPollinationOnTick(
-                            foliage_registry, current_tick, windXZ, 0, mutation_rate, foliage_gate);
+
+    // Phases that run on every tick and dispatch each task by id.
+    static bool AcceptsModules(std::string_view phase) {
+        constexpr auto accepted = std::to_array<std::string_view>({"Activation",
+                                                                   "Admission",
+                                                                   "Agents",
+                                                                   "Creatures",
+                                                                   "Fields",
+                                                                   "Growth",
+                                                                   "Ecology",
+                                                                   "Wildlife",
+                                                                   "Behaviour",
+                                                                   "Publication",
+                                                                   "Completion"});
+        return std::find(accepted.begin(), accepted.end(), phase) != accepted.end();
+    }
+
+    // Transactional: a refused graph leaves the running one in place.
+    ScheduleResult Compile(const std::vector<RegisteredModule>& candidate) {
+        auto tasks = core_tasks;
+        for (const auto& module : candidate) {
+            for (const auto& task : module.tasks) {
+                tasks.push_back({task.id, task.phase, task.after});
+            }
+        }
+        for (const auto& module : candidate) {
+            for (const auto& task : module.tasks) {
+                for (const auto& before : task.before) {
+                    const auto target = std::find_if(
+                        tasks.begin(), tasks.end(), [&](const auto& t) { return t.id == before; });
+                    if (target == tasks.end()) {
+                        return ScheduleResult::MissingDependency;
                     }
-                }
-            } else {
-                budget.Next(Stage::Disease, [&] {
-                    return SimParticipantCount<TelemetryComp::PlantTag,
-                                               TelemetryComp::PlantHealthComponent,
-                                               TelemetryComp::TransformComponent>(foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::PlantHealthComponent>().empty()) {
-                    if (elapsed_consumers) {
-                        fol::RunPlantDiseaseRegional(foliage_registry, current_tick, foliage_gate);
-                    } else {
-                        fol::RunPlantDiseaseOnTick(foliage_registry, current_tick, 0, foliage_gate);
+                    if (std::find(target->after.begin(), target->after.end(), task.id) ==
+                        target->after.end()) {
+                        target->after.push_back(task.id);
                     }
                 }
             }
+        }
+        return scheduler.compile(phases, tasks);
+    }
+
+    bool HasModuleTasks() const {
+        return std::any_of(session_modules.begin(), session_modules.end(), [](const auto& module) {
+            return !module.tasks.empty();
         });
     }
+
+    const SessionTask* FindModuleTask(std::string_view id) const {
+        for (const auto& module : session_modules) {
+            for (const auto& task : module.tasks) {
+                if (task.id == id) {
+                    return &task;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    template<typename Visitor>
+    void Run(std::size_t phase, const Visitor& visitor) {
+        const auto dispatch = [&](std::string_view id) {
+            if (const auto* task = FindModuleTask(id)) {
+                task->run(task->state,
+                          {*current.session,
+                           *current.registry,
+                           current.tick,
+                           current.session->m_simulationClock.fixed_dt()});
+            } else {
+                visitor(id);
+            }
+        };
+        if (scheduler.execute(phase, dispatch) != ScheduleResult::Ok) {
+            throw std::logic_error("Simulation phase dispatch refused");
+        }
+    }
+
+    // A boundary produces one value or transfers control to external handlers.
+    // Dispatch outside the execution guard so legacy handlers can advance another tick.
+    template<typename Action>
+    auto Boundary(std::size_t phase, const Action& action) {
+        std::size_t visits = 0;
+        Run(phase, [&](std::string_view) { ++visits; });
+        if (visits != 1) {
+            throw std::logic_error("Expected one simulation boundary task");
+        }
+        return action();
+    }
+
     static void SpreadFire(GameSession& session,
                            entt::registry& foliage_registry,
                            std::uint64_t current_tick,
@@ -2306,8 +2475,143 @@ struct GameSession::EcologySchedule {
     }
 };
 
+ExecutionTrace* GameSession::FoliageStep::CropTrace(GameSession& session) {
+    return &session.m_simulationSchedule->crop_trace;
+}
+
+std::uint64_t GameSession::GetSimulationScheduleTraceHash() const {
+    return m_simulationSchedule->scheduler.execution_trace_hash();
+}
+
 std::uint64_t GameSession::GetEcologyScheduleTraceHash() const {
-    return m_ecologySchedule->scheduler.execution_trace_hash();
+    return m_simulationSchedule->ecology_trace.hash();
+}
+
+std::uint64_t GameSession::GetCropScheduleTraceHash() const {
+    return m_simulationSchedule->crop_trace.hash();
+}
+
+SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionModule module) {
+    using Result = SessionModuleResult;
+    auto& schedule = *m_simulationSchedule;
+    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+        return Result::Busy;
+    }
+    if (owner.size() > Commands::Registry::MaxModuleName || !IsScheduleIdentifier(owner) ||
+        (module.tasks.empty() && module.commands.empty())) {
+        return Result::InvalidModule;
+    }
+    auto candidate = schedule.session_modules;
+    if (std::ranges::find(candidate, owner, &SimulationSchedule::RegisteredModule::owner) !=
+        candidate.end()) {
+        return Result::DuplicateModule;
+    }
+    for (const auto& task : module.tasks) {
+        if (!task.run) {
+            return Result::InvalidTask;
+        }
+        if (!SimulationSchedule::AcceptsModules(task.phase)) {
+            return Result::UnknownPhase;
+        }
+    }
+    candidate.push_back({std::string(owner), std::move(module.tasks)});
+    // Commands first: removing them cannot fail, so a refused graph is easy to undo.
+    if (!module.commands.empty() &&
+        !m_simulationCommands.RegisterForModule(owner, module.commands)) {
+        return Result::InvalidCommand;
+    }
+    const auto compiled = schedule.Compile(candidate);
+    if (compiled == ScheduleResult::Ok) {
+        schedule.session_modules = std::move(candidate);
+        return Result::Ok;
+    }
+    m_simulationCommands.UnregisterModule(owner);
+    switch (compiled) {
+        case ScheduleResult::Busy:
+            return Result::Busy;
+        case ScheduleResult::LimitExceeded:
+            return Result::LimitExceeded;
+        case ScheduleResult::DuplicateId:
+            return Result::DuplicateTask;
+        case ScheduleResult::UnknownPhase:
+            return Result::UnknownPhase;
+        case ScheduleResult::MissingDependency:
+            return Result::MissingDependency;
+        case ScheduleResult::LaterPhaseDependency:
+            return Result::LaterPhaseDependency;
+        case ScheduleResult::Cycle:
+            return Result::Cycle;
+        case ScheduleResult::Ok:
+        case ScheduleResult::InvalidIdentifier:
+            break;
+    }
+    return Result::InvalidTask;
+}
+
+SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
+    auto& schedule = *m_simulationSchedule;
+    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+        return SessionModuleResult::Busy;
+    }
+    auto candidate = schedule.session_modules;
+    const auto found =
+        std::ranges::find(candidate, owner, &SimulationSchedule::RegisteredModule::owner);
+    if (found == candidate.end()) {
+        return SessionModuleResult::Ok;
+    }
+    candidate.erase(found);
+    // Removing tasks can only break an edge that another module declared.
+    if (schedule.Compile(candidate) != ScheduleResult::Ok) {
+        return SessionModuleResult::MissingDependency;
+    }
+    schedule.session_modules = std::move(candidate);
+    m_simulationCommands.UnregisterModule(owner);
+    return SessionModuleResult::Ok;
+}
+
+Commands::Result GameSession::SubmitCommand(std::string_view line, Commands::Context context) {
+    if (m_regionFault) {
+        return {Commands::Status::Unavailable, "Simulation stopped after a fault"};
+    }
+    if (m_simulationSchedule->current.depth == 0 &&
+        m_simulationCommands.CompletedTick() != m_simulationClock.tick_count()) {
+        // The world was loaded or restored since the last tick.
+        RestartCommandTicks();
+    }
+    return m_simulationCommands.Submit(line, context);
+}
+
+std::vector<Commands::HistoryEntry> GameSession::TakeCommandResults() {
+    std::vector<Commands::HistoryEntry> results(std::make_move_iterator(m_commandResults.begin()),
+                                                std::make_move_iterator(m_commandResults.end()));
+    m_commandResults.clear();
+    return results;
+}
+
+void GameSession::StoreCommandResults(Commands::TickResults results) {
+    constexpr std::size_t kRetained = 256;
+    for (auto& entry : results.entries) {
+        if (m_commandResults.size() == kRetained) {
+            m_commandResults.pop_front();
+        }
+        m_commandResults.push_back(std::move(entry));
+    }
+}
+
+void GameSession::RestartCommandTicks() {
+    StoreCommandResults(m_simulationCommands.RestartTicks(m_simulationClock.tick_count()));
+}
+
+void GameSession::ApplyQueuedCommands(std::uint64_t tick) {
+    if (m_simulationCommands.CompletedTick() + 1 != tick) {
+        // A nested legacy tick runs ahead of its outer batch. The queue belongs to the
+        // outer batch, which reaches the promised tick next.
+        if (m_simulationSchedule->current.depth > 1) {
+            return;
+        }
+        StoreCommandResults(m_simulationCommands.RestartTicks(tick - 1));
+    }
+    StoreCommandResults(m_simulationCommands.ApplyTick(tick));
 }
 
 struct GameSession::SaveCompletion {
@@ -2340,7 +2644,8 @@ GameSession::GameSession()
 GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
-    , m_ecologySchedule(std::make_unique<EcologySchedule>()) {
+    , m_simulationSchedule(std::make_unique<SimulationSchedule>()) {
+    m_simulationCommands.SealForTicks();
     m_destruction.set_carve_hook([this](const Systems::CarveRequest& request) {
         const Vec3 centre(static_cast<float>(request.center_mm[0]) * 0.001f,
                           static_cast<float>(request.center_mm[1]) * 0.001f,
@@ -2433,6 +2738,7 @@ void GameSession::ResetWorldSystems() {
     m_soilGrid.reset();
     m_irrigationGrid.reset();
     m_simulationClock.reset();
+    RestartCommandTicks();
     m_simBudgetTelemetry.Clear();
     m_worldClock = WorldClock{};
     m_renderCalendar.reset();
@@ -2745,146 +3051,28 @@ float SampleStimulusAetherLevel(const luminumbra::fields::EnergyFieldState* ener
 }
 } // namespace
 
-std::uint32_t GameSession::TickSimulation(double frame_dt,
-                                          bool defer_water_authority,
-                                          SimulationTickTiming* timing) {
-    if (m_regionFault)
-        return 0;
-    // Queued work belongs to this next tick; only reentrant batches must refuse.
-    if (m_activeRegionsEnabled && m_simulationBatchInProgress)
-        return 0;
-    class BatchGuard {
-    public:
-        BatchGuard(bool& value, bool enabled)
-            : m_active(value)
-            , m_previous(value) {
-            m_active = enabled;
-        }
-        ~BatchGuard() {
-            m_active = m_previous;
-        }
-
-    private:
-        bool& m_active;
-        bool m_previous;
-    };
-    const BatchGuard guard(m_simulationBatchInProgress, m_activeRegionsEnabled);
-    try {
-        if (frame_dt > 0 && !FoliageStep::ReadyForTick(*this)) {
-            return 0;
-        }
-    } catch (const std::exception& error) {
-        LatchRegionFault(m_worldClock.tick(), error.what());
-        return 0;
-    }
-    const auto prior_clock = m_simulationClock;
-    std::uint32_t ticks_executed;
-    if (m_activeRegionsEnabled) {
-        auto advanced_clock = m_simulationClock;
-        ticks_executed = advanced_clock.advance(frame_dt);
-        if (!m_worldClock.can_advance(ticks_executed))
-            throw std::overflow_error("World clock tick limit reached");
-        m_simulationClock = advanced_clock;
-    } else {
-        ticks_executed = m_simulationClock.advance(frame_dt);
-    }
-    if (ticks_executed == 0) {
-        return 0;
-    }
-
-    // Tick ids are 1-based; the clock already advanced past this frame's
-    // ticks, so recover the id of the first one.
-    const std::uint64_t first_tick = m_simulationClock.tick_count() - ticks_executed + 1;
-    for (std::uint32_t i = 0; i < ticks_executed; ++i) {
-        const std::uint64_t current_tick = first_tick + i;
-        // Standalone session hosts also step creature controllers. Reuse a host's
-        // successful barrier for this tick; otherwise prepare before any tick writes.
-        if (!PrepareSimulationCollisions(current_tick)) {
-            m_simulationClock.return_unconsumed_ticks(ticks_executed - i);
-            SettleWaterAuthority(defer_water_authority);
-            return i; // Retry this unconsumed tick with the same simulation inputs.
-        }
-        MeasureTickSlotIf(SimulationHostIntegrationEnabled(),
-                          timing,
-                          &SimulationTickTiming::physics_ms,
-                          [&] { StepHostPhysics(); });
-        if (i != 0 && m_foliageStep) {
-            // Each fixed simulation update has its own replay allowance, even
-            // when several updates share one host frame.
-            m_foliageStep->advanced = false;
-            m_foliageStep->advanced_steps = 0;
-        }
-        using Stage = luminumbra::simulation::SimBudgetStage;
-        namespace TelemetryComp = Luminumbra::Components;
-        luminumbra::simulation::SimBudgetTelemetry::TickScope budget(m_simBudgetTelemetry,
-                                                                     current_tick);
-        if (m_activeRegionsEnabled)
-            m_worldClock.set_tick(current_tick);
-
-        try {
-            if (m_activeRegionsEnabled)
-                m_regionCompletedWork.clear();
-            FoliageStep::Initialize(*this);
-            if (m_activeRegionsEnabled) {
-                // From scheduling through publication, saved stamps must
-                // never claim foliage work that has not reached the live fields.
-                m_foliageStep->incomplete = true;
-            }
-            const FoliageStep::Guard foliage_guard{*this};
-            SyncCreatureRegionsWhen(m_activeRegionsEnabled);
-            RunRegionScheduler(current_tick);
-            if (m_regionFault)
-                return i + 1;
-            if (m_activeRegionsEnabled) {
-                AdvanceGroundObjects(current_tick);
-                if (m_regionFault)
-                    return i + 1;
-            }
-            const bool persistent_creatures = AdvancePersistentCreatureRegions();
-            const bool elapsed_consumers =
-                m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers;
-            if (elapsed_consumers) {
-                m_foliageStep->CaptureWindows(*this);
-            }
-            const auto creature_gate = FoliageStep::Gate(*this, m_registry, nullptr);
-            luminumbra::ai::CreatureTickAdmission* const creature_admission =
-                CaptureCreatureTickAdmission(m_registry,
-                                             m_activeRegionsEnabled,
-                                             creature_gate,
-                                             CreatureRegionLedger(persistent_creatures));
-            std::vector<entt::entity> controllers =
-                PrepareCreatureControllersWhen(persistent_creatures, creature_admission);
-            AdvanceCoarseCreaturesWhen(persistent_creatures, creature_admission);
-            auto scheduled_fields = PrepareScheduledFieldPages(current_tick);
-            auto* field_candidate = scheduled_fields ? &*scheduled_fields : nullptr;
-            m_regionalFieldView = field_candidate;
-            // Deterministic per-tick system order. The ordered event bus drains everything
-            // published for this tick after simulation systems finish (tick -> lane -> sequence).
-
+void GameSession::RunAgentStages(std::uint64_t current_tick,
+                                 luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                                 const luminumbra::ai::CreatureTickAdmission* creature_admission,
+                                 FieldPageState* field_candidate) {
+    using Stage = luminumbra::simulation::SimBudgetStage;
+    auto& schedule = *m_simulationSchedule;
+    namespace Comp = Luminumbra::Components;
+    bool scent_active = false;
+    schedule.Run(schedule.agents, [&](std::string_view id) {
+        if (id == "agents.animation") {
             budget.Next(Stage::Animation, [&] {
                 return SimParticipantCount<luminumbra::animation::AnimationPlayerComponent>(
                     m_registry);
             });
-            // 1. Animation pose sampling: FIRST in the tick order.
             luminumbra::animation::SamplePosesOnTick(
                 m_registry, m_simulationClock.fixed_dt(), creature_admission);
-
+        } else if (id == "agents.instinct") {
             budget.Next(Stage::Instinct, [&] {
-                return SimParticipantCount<TelemetryComp::InstinctAgentComponent,
-                                           TelemetryComp::NeedsComponent>(m_registry);
+                return SimParticipantCount<Comp::InstinctAgentComponent, Comp::NeedsComponent>(
+                    m_registry);
             });
-            // 2. Instinct planning: need growth + deterministic
-            // replanning over the registry.
-            //
-            // the ecology stimulus-channel registry is supplied ONLY
-            // when at least one creature has OPTED IN via a game-data
-            // StimulusSubscriptionComponent. The canonical roster carries none, so
-            // the `view.empty` guard keeps the call BYTE-IDENTICAL to the pre-5b
-            // path (nullptr context) -- world_hash stays d950a6afc12a5cdc (critique
-            //  / ). When subscribers exist, the context reads the replicated
-            // weather state (one-way; weather updated on the PREVIOUS tick, slot 4)
-            // and the per-tick time-of-day/season/light channels derived from the
-            // tick. The engine still names no creature behavior.
+            // Subscribed agents observe weather and energy from the preceding tick.
             if (m_registry.view<const Luminumbra::Components::StimulusSubscriptionComponent>()
                     .empty()) {
                 luminumbra::ai::RunInstinctSystemOnTick(
@@ -2895,17 +3083,6 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 stimulus_context.world_clock = m_activeRegionsEnabled ? &m_worldClock : nullptr;
                 stimulus_context.sample_position = m_metadata.spawnPoint;
                 stimulus_context.weather = m_weatherSystem.get();
-                //  (-7): the composite energy environment. Prefer the
-                // STATEFUL layer when sim.aether_state is ON (gameplay deposits are the
-                // truth creatures react to): the cell at the sample position, quantized
-                // by the shared 24 m grid identity and normalized by the PINNED
-                // fields::kEnergyRawPerUnit (1 gameplay unit == full stimulus; the
-                // channel clamps [0, 1]). Else the re-derivable ambience, whose
-                // emission is already [0, 1] by construction (identity pin -- the same
-                // scalar the render emissive tap consumes). Both reads are one-way
-                // PRIOR-tick state (the fields update later this tick at slot 5/5a),
-                // mirroring the weather slot-order rule above. Neither system present
-                // -> the -1 sentinel -> the channel's deterministic neutral 0.
                 stimulus_context.aether_level =
                     SampleStimulusAetherLevel(m_energyFieldState.get(),
                                               m_aetherFieldSystem.get(),
@@ -2915,41 +3092,31 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 luminumbra::ai::RunInstinctSystemOnTick(
                     m_registry, current_tick, &stimulus_registry, true, creature_admission);
             }
-
+        } else if (id == "agents.perception") {
             budget.Next(Stage::Perception, [&] {
-                return SimParticipantCount<TelemetryComp::TransformComponent,
-                                           TelemetryComp::PerceptionComponent,
-                                           TelemetryComp::AwarenessComponent>(m_registry);
+                return SimParticipantCount<Comp::TransformComponent,
+                                           Comp::PerceptionComponent,
+                                           Comp::AwarenessComponent>(m_registry);
             });
-            // 2b.  : perception fusion. Updates each perceiving creature's
-            // awareness (vision cone + hearing audiogram over Sensable entities of
-            // other factions -> detection meter/state + last-known memory). Runs after
-            // planning so awareness is fresh for the NEXT plan/locomotion. Operates
-            // ONLY on entities carrying PerceptionComponent+AwarenessComponent; the
-            // canonical headless roster carries none, so this is a no-op there and
-            // world_hash is UNCHANGED (byte-identical) -- same discipline as the
-            // stimulus-channel opt-in above. No RNG/wall-clock; id-ordered.
+            // Awareness feeds the next plan.
             luminumbra::ai::RunPerceptionSystemOnTick(
                 m_registry, static_cast<float>(m_simulationClock.fixed_dt()), creature_admission);
-
+        } else if (id == "agents.scent") {
             budget.Next(Stage::Scent, [&] {
                 return (m_scentField &&
                         (HasScentParticipants(false) ||
-                         SimParticipantCount<TelemetryComp::ForagerComponent>(m_registry) != 0))
+                         SimParticipantCount<Comp::ForagerComponent>(m_registry) != 0))
                            ? static_cast<std::uint64_t>(kScentFieldCells) * kScentFieldCells *
                                  kScentFieldChannels
                            : 0ull;
             });
-            const bool scent_active = AdvanceNearScent(field_candidate);
-
+            scent_active = AdvanceNearScent(field_candidate);
+        } else if (id == "agents.locomotion") {
             budget.Next(Stage::Locomotion, [&] {
-                return SimParticipantCount<TelemetryComp::ActionPlanComponent,
-                                           TelemetryComp::TransformComponent,
-                                           TelemetryComp::LocomotionProfile>(m_registry);
+                return SimParticipantCount<Comp::ActionPlanComponent,
+                                           Comp::TransformComponent,
+                                           Comp::LocomotionProfile>(m_registry);
             });
-            // 2d.: action-plan locomotion, then scent gradient bias.
-            // The executor writes only LocomotionIntentComponent; physics/render owners
-            // consume that intent in their existing lanes.
             luminumbra::ai::RunInstinctLocomotionOnTick(m_registry, creature_admission);
             if (scent_active && m_scentField) {
                 luminumbra::ai::RunScentSteeringOnTick(m_registry,
@@ -2959,153 +3126,142 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                                                        kScentCellSize,
                                                        creature_admission);
             }
+        } else {
+            throw std::logic_error("Unknown agents task");
+        }
+    });
+}
 
+void GameSession::RunCreatureStages(std::uint64_t current_tick,
+                                    luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                                    luminumbra::ai::CreatureTickAdmission* creature_admission,
+                                    bool persistent_creatures,
+                                    std::span<const entt::entity> controllers,
+                                    SimulationTickTiming* timing) {
+    using Stage = luminumbra::simulation::SimBudgetStage;
+    namespace Comp = Luminumbra::Components;
+    auto& schedule = *m_simulationSchedule;
+    CreatureCounts counts;
+    bool has_creatures = false;
+    schedule.Run(schedule.creatures, [&](std::string_view id) {
+        if (id == "creatures.brain") {
             budget.Next(Stage::Creatures, [&] {
-                return SimParticipantCount<TelemetryComp::CreatureComponent,
-                                           TelemetryComp::TransformComponent>(m_registry);
+                return SimParticipantCount<Comp::CreatureComponent, Comp::TransformComponent>(
+                    m_registry);
             });
-            // 2e. : Utility-AI creature brain (predator/prey movement). Per-entity opt-in
-            // via CreatureComponent -> a world with none is a no-op (canonical roster
-            // byte-identical, same discipline as plants/scent). Deterministic (id-ordered,
-            // libm-free).
-            {
-                auto creatures = m_registry.view<const Luminumbra::Components::CreatureComponent>();
-                if (creatures.begin() != creatures.end()) {
-                    // hand the brain the scent field so a predator without a
-                    // directly-perceived target tracks the prey-scent gradient (channel 0).
-                    // No scent participants -> the field is all-zero -> byte-identical.
-                    CreatureCounts counts;
-                    std::function<void(entt::entity, const Vec3&)> move;
-                    if (persistent_creatures) {
-                        move = [this, &counts](entt::entity entity, const Vec3& proposed) {
-                            MoveCreature(entity, proposed, counts);
-                        };
-                    }
-                    luminumbra::ai::RunCreatureBrainSystemOnTick(
-                        m_registry,
-                        static_cast<float>(m_simulationClock.fixed_dt()),
-                        m_ecologyTuning,
-                        m_scentField.get(),
-                        ScentDomainOrigin(true),
-                        ScentDomainOrigin(false),
-                        kScentCellSize,
-                        true,
-                        m_speciesTable.get(),
-                        creature_admission,
-                        persistent_creatures,
-                        move);
-
-                    // 2e-mate: SEXUAL reproduction, phase A. Ready creatures (mature, well-fed,
-                    // off cooldown) carrying a CreatureGenomeComponent steer toward the nearest
-                    // ready OPPOSITE-SEX mate by overriding the brain's wish velocity (unless
-                    // fleeing) — so the physics bridge below actually walks them together. Opt-in
-                    // (genome component); no genome -> untouched.
-                    luminumbra::ai::RunMateSeekingOnTick(
-                        m_registry, m_reproductionTuning, creature_admission, persistent_creatures);
-
-                    // 2e-steer: blend the  bias systems' outputs (computed last tick, slot 7) into
-                    // the wish velocity before the physics bridge applies it -- pack flank steer,
-                    // migration drift, territory homing. Extracted to ai/SteeringConsumer.h so this
-                    // integration layer is unit-tested independently of the producers.
-                    luminumbra::ai::RunSteeringConsumerOnTick(m_registry, creature_admission);
-
-                    // 2e-survival: water-seeking (THIRST) + carcass SCAVENGING — built sim
-                    // systems wired into the live tick. Opt-in via ThirstComponent /
-                    // ScavengerComponent (+ WaterHoleComponent water sources / carcasses); a
-                    // roster carrying none is a pure no-op, so the canonical NetworkStateHash
-                    // stays byte-identical. Thirst rises + drinks at water; hungry scavengers
-                    // feed on carcasses (death -> food). Each writes its OWN component's wish,
-                    // blended into the creature wish below so the physics bridge walks them there.
-                    luminumbra::ai::RunThirstOnTick(
-                        m_registry,
-                        static_cast<float>(m_simulationClock.fixed_dt()),
-                        m_thirstTuning,
-                        creature_admission);
-                    luminumbra::ai::RunScavengingOnTick(
-                        m_registry, current_tick, m_scavengingTuning, creature_admission);
-                    luminumbra::ai::BlendCreatureSurvivalWishes(m_registry, creature_admission);
-
-                    // 2e-phys: TRUE-PHYSICS locomotion bridge. Creatures carrying a
-                    // CreaturePhysicsComponent are driven by the deterministic Jolt avatar
-                    // controller (the same one player/networked avatars use): push the brain's
-                    // wish velocity in, step the avatars once at the fixed dt (creation-ordered =
-                    // deterministic same-binary, mirrors ServerWorldRunner), and read the
-                    // terrain-resolved position (gravity/collision/slopes) back into the
-                    // transform. Gated on a physics system + at least one physics creature, so
-                    // the canonical roster (none) keeps world_hash byte-identical.
-                    MeasureTickSlot(timing, &SimulationTickTiming::physics_ms, [&] {
-                        if (m_physicsSystem) {
-                            StepCreatureControllers(controllers, counts);
-                        }
-                        StepCreaturePhysicsAvatars(creature_admission);
-                    });
-
-                    // The shared body step: the same dispatch the creature-free branch below
-                    // runs, here after every wish is blended and before mating resolves.
-                    MeasureTickSlotIf(!m_bodyRoster.empty(),
-                                      timing,
-                                      &SimulationTickTiming::body_step_ms,
-                                      [&] { StepBodyRoster(current_tick, creature_admission); });
-
-                    // 2e-mate: SEXUAL reproduction, phase B (after the pair has moved together via
-                    // the bridge). Ready adjacent opposite-sex pairs accumulate courtship; once a
-                    // pair has courted long enough, ONE offspring is born from a SEEDED blend of
-                    // BOTH parents' genomes (caught prey leave none -> selection). Deterministic
-                    // (id-ordered, libm-free, RNG seeded from offset 16 + parent ids + tick).
-                    // Per-entity opt-in (genome component): no genome / no creatures -> nothing
-                    // created, so the canonical NetworkStateHash baseline stays byte-identical.
-                    // the REAL world seed feeds the per-birth RNG —
-                    // previously 0ull, so offspring genomes were identical across worlds
-                    // with the same entity ids and ticks. Same-seed worlds reproduce
-                    // identically; different seeds diverge (the reproduction test pins both).
-                    const auto repro = luminumbra::ai::RunMatingResolveOnTick(
-                        m_registry,
-                        current_tick,
-                        static_cast<std::uint64_t>(m_numericSeed),
-                        m_reproductionTuning,
-                        m_speciesTable.get(),
-                        creature_admission,
-                        CreatureRegionLedger(persistent_creatures),
-                        CreatureDistantPolicy(persistent_creatures));
-                    if (repro.born > 0) {
-                        LUMINUMBRA_CORE_INFO(
-                            ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
-                    }
-                } else if (!m_bodyRoster.empty()) {
-                    // A world with no creatures still steps its bodies: an empty creature
-                    // view must not skip the dispatch.
-                    MeasureTickSlot(timing, &SimulationTickTiming::body_step_ms, [&] {
-                        StepBodyRoster(current_tick, creature_admission);
-                    });
-                }
+            auto creatures = m_registry.view<const Luminumbra::Components::CreatureComponent>();
+            has_creatures = creatures.begin() != creatures.end();
+            if (!has_creatures)
+                return;
+            std::function<void(entt::entity, const Vec3&)> move;
+            if (persistent_creatures) {
+                move = [this, &counts](entt::entity entity, const Vec3& proposed) {
+                    MoveCreature(entity, proposed, counts);
+                };
             }
-
-            if (m_activeRegionsEnabled && m_windFieldSystem && m_weatherSystem) {
-                // A distinct stage owns the whole clock-driven wind/weather sequence.
-                // Count each input field cell once (wind + weather = 8192), not
-                // rebuild passes: UpdateFromClock rebuilds wind twice around weather.
-                // Wind and Weather have no samples on this path; see telemetry v2.
-                budget.Next(Stage::WindWeather, [] {
-                    return static_cast<std::uint64_t>(Systems::kWindExtentCells) *
-                               Systems::kWindExtentCells +
-                           static_cast<std::uint64_t>(Systems::kWeatherExtentCells) *
-                               Systems::kWeatherExtentCells;
+            luminumbra::ai::RunCreatureBrainSystemOnTick(
+                m_registry,
+                static_cast<float>(m_simulationClock.fixed_dt()),
+                m_ecologyTuning,
+                m_scentField.get(),
+                ScentDomainOrigin(true),
+                ScentDomainOrigin(false),
+                kScentCellSize,
+                true,
+                m_speciesTable.get(),
+                creature_admission,
+                persistent_creatures,
+                move);
+        } else if (id == "creatures.seek_mates") {
+            if (has_creatures) {
+                luminumbra::ai::RunMateSeekingOnTick(
+                    m_registry, m_reproductionTuning, creature_admission, persistent_creatures);
+            }
+        } else if (id == "creatures.steering") {
+            // Blend the preceding tick's pack, migration and territory biases.
+            if (has_creatures) {
+                luminumbra::ai::RunSteeringConsumerOnTick(m_registry, creature_admission);
+            }
+        } else if (id == "creatures.survival") {
+            if (has_creatures) {
+                luminumbra::ai::RunThirstOnTick(m_registry,
+                                                static_cast<float>(m_simulationClock.fixed_dt()),
+                                                m_thirstTuning,
+                                                creature_admission);
+                luminumbra::ai::RunScavengingOnTick(
+                    m_registry, current_tick, m_scavengingTuning, creature_admission);
+                luminumbra::ai::BlendCreatureSurvivalWishes(m_registry, creature_admission);
+            }
+        } else if (id == "creatures.physics") {
+            if (has_creatures) {
+                MeasureTickSlot(timing, &SimulationTickTiming::physics_ms, [&] {
+                    if (m_physicsSystem) {
+                        StepCreatureControllers(controllers, counts);
+                    }
+                    StepCreaturePhysicsAvatars(creature_admission);
                 });
-                StepRegionalWeather(field_candidate, current_tick);
-                m_weatherSystem->UpdateFromClock(
-                    current_tick, m_ambientFieldAnchor, *m_windFieldSystem);
-            } else {
+            }
+        } else if (id == "bodies.step") {
+            // The shared roster also steps in creature-free worlds.
+            MeasureTickSlotIf(!m_bodyRoster.empty(),
+                              timing,
+                              &SimulationTickTiming::body_step_ms,
+                              [&] { StepBodyRoster(current_tick, creature_admission); });
+        } else if (id == "creatures.mating") {
+            // Resolve mating after movement with the same world seed and tick.
+            if (!has_creatures)
+                return;
+            const auto repro =
+                luminumbra::ai::RunMatingResolveOnTick(m_registry,
+                                                       current_tick,
+                                                       static_cast<std::uint64_t>(m_numericSeed),
+                                                       m_reproductionTuning,
+                                                       m_speciesTable.get(),
+                                                       creature_admission,
+                                                       CreatureRegionLedger(persistent_creatures),
+                                                       CreatureDistantPolicy(persistent_creatures));
+            if (repro.born > 0) {
+                LUMINUMBRA_CORE_INFO(
+                    ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
+            }
+        } else {
+            throw std::logic_error("Unknown creatures task");
+        }
+    });
+}
+
+GameSession::RegionalEnergyStep*
+GameSession::RunFieldStages(std::uint64_t current_tick,
+                            luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                            FieldPageState* field_candidate) {
+    RegionalEnergyStep* scheduled_energy = nullptr;
+    using Stage = luminumbra::simulation::SimBudgetStage;
+    auto& schedule = *m_simulationSchedule;
+    if (m_activeRegionsEnabled && m_windFieldSystem && m_weatherSystem) {
+        schedule.Run(schedule.regional_climate, [&](std::string_view) {
+            // A distinct stage owns the whole clock-driven wind/weather sequence.
+            // Count each input field cell once (wind + weather = 8192), not
+            // rebuild passes: UpdateFromClock rebuilds wind twice around weather.
+            // Wind and Weather have no samples on this path; see telemetry v2.
+            budget.Next(Stage::WindWeather, [] {
+                return static_cast<std::uint64_t>(Systems::kWindExtentCells) *
+                           Systems::kWindExtentCells +
+                       static_cast<std::uint64_t>(Systems::kWeatherExtentCells) *
+                           Systems::kWeatherExtentCells;
+            });
+            StepRegionalWeather(field_candidate, current_tick);
+            m_weatherSystem->UpdateFromClock(
+                current_tick, m_ambientFieldAnchor, *m_windFieldSystem);
+        });
+    } else {
+        schedule.Run(schedule.climate, [&](std::string_view id) {
+            if (id == "fields.wind") {
                 budget.Next(Stage::Wind, [&] {
                     return m_windFieldSystem
                                ? static_cast<std::uint64_t>(Systems::kWindExtentCells) *
                                      Systems::kWindExtentCells
                                : 0ull;
                 });
-                // 3.  : wind field update. Deterministic (DeterministicMath +
-                // FastNoise batch path; no wall-clock/RNG). Anchored on the spawn/stream
-                // anchor so the streamed-region grid follows it. The wind cell values
-                // feed the world_hash `wind` sub-hash; the update must run every tick so
-                // run==replay and resim agree on the field at every checkpoint.
                 if (m_windFieldSystem) {
                     m_windFieldSystem->ClearStormPerturbations();
                     if (m_weatherSystem) {
@@ -3120,124 +3276,112 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                     }
                     m_windFieldSystem->Update(current_tick, m_metadata.spawnPoint);
                 }
-
+            } else if (id == "fields.weather") {
                 budget.Next(Stage::Weather, [&] {
                     return m_weatherSystem
                                ? static_cast<std::uint64_t>(Systems::kWeatherExtentCells) *
                                      Systems::kWeatherExtentCells
                                : 0ull;
                 });
-                // 4.  : weather core update. Runs AFTER wind so storm cells
-                // advect by the freshly-updated wind grid. Deterministic (DeterministicMath
-                // + FastNoise batch path; no wall-clock/RNG, no std::random). The weather
-                // state (category map + storm cells + precip field) feeds the world_hash
-                // `weather` sub-hash; the update runs every tick so run==replay and resim
-                // agree on the state at every checkpoint.
                 if (m_weatherSystem) {
                     m_weatherSystem->Update(
                         current_tick, m_metadata.spawnPoint, m_windFieldSystem.get());
                 }
+            } else {
+                throw std::logic_error("Unknown climate task");
             }
-
+        });
+    }
+    schedule.Run(schedule.fields, [&](std::string_view id) {
+        if (id == "fields.aether") {
             budget.Next(Stage::Aether, [&] {
                 return m_aetherFieldSystem
                            ? static_cast<std::uint64_t>(Systems::kAetherExtentCells) *
                                  Systems::kAetherExtentCells
                            : 0ull;
             });
-            // 5.: Aether scalar field update. Runs AFTER weather so it
-            // advects its emission source by the freshly-updated wind grid, keeping
-            // same-tick weather coupling current. Deterministic
-            // (pure function of seed+14, tick, origin[, wind]; DeterministicMath +
-            // FastNoise batch path; no wall-clock/RNG). The cell values feed the
-            // world_hash `aether` sub-hash; the update runs every tick so run==replay
-            // and resim agree on the field at every checkpoint.
             if (m_aetherFieldSystem) {
                 m_aetherFieldSystem->Update(current_tick,
                                             m_activeRegionsEnabled ? m_ambientFieldAnchor
                                                                    : m_metadata.spawnPoint,
                                             m_windFieldSystem.get());
             }
-
+        } else if (id == "fields.energy") {
             budget.Next(Stage::Energy, [&] {
                 return m_energyFieldState ? m_energyFieldState->page_count() : 0ull;
             });
-            auto* scheduled_energy = AdvanceEnergy(current_tick);
-            const RegionalEnergyStep::Guard energy_guard{scheduled_energy};
+            scheduled_energy = AdvanceEnergy(current_tick);
+        } else {
+            throw std::logic_error("Unknown fields task");
+        }
+    });
+    return scheduled_energy;
+}
 
-            auto* foliage_step = FoliageStep::Prepare(*this);
-            auto& foliage_registry = foliage_step             ? foliage_step->registry.registry()
-                                     : m_activeRegionsEnabled ? m_foliageStep->idle_registry
-                                                              : m_registry;
-            // 5b.: the soil-nutrient + irrigation-moisture FIELDS update BEFORE plant
-            // growth (slot 6) so growth reads FRESH availability, not last tick's (the prior order
-            // had growth at slot 6 reading grids that only updated at slot 7 -> a 1-tick-stale
-            // env). WaterSource/SoilFeeder opt in to grid creation; existing soil keeps
-            // regenerating without feeders. The shared foliage field anchor (origin + cell
-            // size) is hoisted here so both the growth env-sampler (slot 6) and the  living-world
-            // systems (slot 7) share it.
-            constexpr int kFoliageFieldCells = 256;   // grid extent (cells)
-            constexpr float kFoliageFieldCell = 1.0f; // metres / cell
-            const float foliageOriginX =
-                m_metadata.spawnPoint.x - kFoliageFieldCells * kFoliageFieldCell * 0.5f;
-            const float foliageOriginZ =
-                m_metadata.spawnPoint.z - kFoliageFieldCells * kFoliageFieldCell * 0.5f;
-            const auto foliage_gate = FoliageStep::Gate(*this, foliage_registry, foliage_step);
-            {
-                namespace Comp = Luminumbra::Components;
-                namespace fol = luminumbra::foliage;
-                budget.Next(Stage::Irrigation, [&] {
-                    return (!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
-                                   SimParticipantCount<TelemetryComp::WaterSourceComponent>(
-                                       foliage_registry) != 0
-                               ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
-                               : 0ull;
-                });
-                if (!m_activeRegionsEnabled &&
-                    !foliage_registry.view<Comp::WaterSourceComponent>().empty()) {
-                    if (!m_irrigationGrid)
-                        m_irrigationGrid = std::make_unique<fol::IrrigationGrid>(
-                            kFoliageFieldCells, kFoliageFieldCells);
-                    fol::RunIrrigationOnTick(foliage_registry,
-                                             *m_irrigationGrid,
-                                             foliageOriginX,
-                                             foliageOriginZ,
-                                             kFoliageFieldCell,
-                                             foliage_gate);
-                }
-                budget.Next(Stage::Soil, [&] {
-                    return (!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
-                                   (m_soilGrid ||
-                                    SimParticipantCount<TelemetryComp::SoilFeederComponent>(
-                                        foliage_registry) != 0)
-                               ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
-                               : 0ull;
-                });
-                if (!m_activeRegionsEnabled &&
-                    (m_soilGrid || !foliage_registry.view<Comp::SoilFeederComponent>().empty())) {
-                    if (!m_soilGrid)
-                        m_soilGrid =
-                            std::make_unique<fol::SoilGrid>(kFoliageFieldCells, kFoliageFieldCells);
-                    fol::RunSoilNutrientOnTick(foliage_registry,
-                                               *m_soilGrid,
-                                               foliageOriginX,
-                                               foliageOriginZ,
-                                               kFoliageFieldCell,
-                                               foliage_gate);
-                }
-            }
-
-            budget.Next(Stage::Plants, [&] {
-                return SimParticipantCount<TelemetryComp::PlantTag,
-                                           TelemetryComp::PlantGrowthComponent,
-                                           TelemetryComp::PlantGenomeComponent,
-                                           TelemetryComp::TransformComponent>(foliage_registry);
+void GameSession::RunGrowthStages(std::uint64_t current_tick,
+                                  luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                                  entt::registry& foliage_registry,
+                                  const RegionConsumerGate& foliage_gate,
+                                  bool elapsed_consumers) {
+    using Stage = luminumbra::simulation::SimBudgetStage;
+    auto& schedule = *m_simulationSchedule;
+    namespace Comp = Luminumbra::Components;
+    namespace fol = luminumbra::foliage;
+    constexpr int kFoliageFieldCells = 256;   // grid extent (cells)
+    constexpr float kFoliageFieldCell = 1.0f; // metres / cell
+    const float foliageOriginX =
+        m_metadata.spawnPoint.x - kFoliageFieldCells * kFoliageFieldCell * 0.5f;
+    const float foliageOriginZ =
+        m_metadata.spawnPoint.z - kFoliageFieldCells * kFoliageFieldCell * 0.5f;
+    // Irrigation and soil must be fresh when the growth sampler reads them.
+    schedule.Run(schedule.growth, [&](std::string_view id) {
+        if (id == "plants.irrigation") {
+            budget.Next(Stage::Irrigation, [&] {
+                return (!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
+                               SimParticipantCount<Comp::WaterSourceComponent>(foliage_registry) !=
+                                   0
+                           ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
+                           : 0ull;
             });
-            // 6. : deterministic plant GROWTH. Game-data opt-in (PlantTag):
-            // no plants -> the system never runs and world_hash stays byte-identical
-            // (same discipline as scent). The environment is ATMOSPHERIC — moisture is
-            // driven by the freshly-updated weather precip field (rain -> growth), so
-            // growth runs AFTER weather. Integer/fixed-point + id-ordered = run==replay.
+            if (!m_activeRegionsEnabled &&
+                !foliage_registry.view<Comp::WaterSourceComponent>().empty()) {
+                if (!m_irrigationGrid)
+                    m_irrigationGrid = std::make_unique<fol::IrrigationGrid>(kFoliageFieldCells,
+                                                                             kFoliageFieldCells);
+                fol::RunIrrigationOnTick(foliage_registry,
+                                         *m_irrigationGrid,
+                                         foliageOriginX,
+                                         foliageOriginZ,
+                                         kFoliageFieldCell,
+                                         foliage_gate);
+            }
+        } else if (id == "plants.soil") {
+            budget.Next(Stage::Soil, [&] {
+                return (!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
+                               (m_soilGrid || SimParticipantCount<Comp::SoilFeederComponent>(
+                                                  foliage_registry) != 0)
+                           ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
+                           : 0ull;
+            });
+            if (!m_activeRegionsEnabled &&
+                (m_soilGrid || !foliage_registry.view<Comp::SoilFeederComponent>().empty())) {
+                if (!m_soilGrid)
+                    m_soilGrid =
+                        std::make_unique<fol::SoilGrid>(kFoliageFieldCells, kFoliageFieldCells);
+                fol::RunSoilNutrientOnTick(foliage_registry,
+                                           *m_soilGrid,
+                                           foliageOriginX,
+                                           foliageOriginZ,
+                                           kFoliageFieldCell,
+                                           foliage_gate);
+            }
+        } else if (id == "plants.growth") {
+            budget.Next(Stage::Plants, [&] {
+                return SimParticipantCount<Comp::PlantTag,
+                                           Comp::PlantGrowthComponent,
+                                           Comp::PlantGenomeComponent,
+                                           Comp::TransformComponent>(foliage_registry);
+            });
             // Temperature, light, soil, weather, and irrigation are sampled below.
             if (!foliage_registry.view<const Luminumbra::Components::PlantTag>().empty()) {
                 if (!m_plantTerrainCache) {
@@ -3327,209 +3471,464 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 }
                 m_plantTerrainCache->EndTick();
             }
+        } else {
+            throw std::logic_error("Unknown growth task");
+        }
+    });
+}
 
-            // 7. LIVING-WORLD SYSTEMS: pollination / disease / fire / wildlife-grazing /
-            // lifespan / … Each is per-entity OPT-IN via its own participant component, so a
-            // world carrying none runs ZERO of them and world_hash stays byte-identical
-            // (canonical NetworkStateHash baseline holds) — same discipline as
-            // plants/creatures/scent. Deterministic (id-ordered, libm-free, seeded-from-ints).
-            // Fixed run order for run==replay. NOTE: the soil-nutrient + irrigation FIELDS now
-            // update at slot 5b (BEFORE plant growth) so growth reads fresh availability; only
-            // the consumers remain here. Wind coupling (fire/pollination) drifts downwind.
-            {
-                namespace Comp = Luminumbra::Components;
-                namespace fol = luminumbra::foliage;
-                // Wind coupling: fire spreads + pollen drifts DOWNWIND, sampled from the
-                // (already deterministic, already-hashed) wind field at the anchor.
-                const ::Luminumbra::Vec2 windXZ =
-                    m_windFieldSystem ? m_windFieldSystem->SampleWind(m_metadata.spawnPoint)
-                                      : ::Luminumbra::Vec2(0.0f);
-
-                m_ecologySchedule->RunPlantEcology(foliage_registry,
-                                                   current_tick,
-                                                   foliage_gate,
-                                                   windXZ,
-                                                   m_plantMutationRate,
-                                                   elapsed_consumers,
-                                                   budget);
-                //  germination: ripe plants senesce -> annual dies + reseeds, perennial
-                // resets + reseeds (child genome = the pollination cross, computed just above, or
-                // self). Runs AFTER pollination so next_genome is fresh. Opt-in via
-                // CropLifecycleComponent.
-                budget.Next(Stage::Crops, [&] {
-                    return SimParticipantCount<TelemetryComp::CropLifecycleComponent,
-                                               TelemetryComp::PlantGrowthComponent,
-                                               TelemetryComp::PlantGenomeComponent,
-                                               TelemetryComp::TransformComponent>(foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::CropLifecycleComponent>().empty()) {
-                    FoliageStep::RunCropLifecycle(*this,
-                                                  foliage_step,
-                                                  foliage_registry,
-                                                  current_tick,
-                                                  foliage_gate,
-                                                  elapsed_consumers);
-                    if (m_regionFault) {
-                        return i + 1;
-                    }
-                }
-                budget.Next(Stage::Fire, [&] {
-                    return SimParticipantCount<TelemetryComp::CombustibleComponent,
-                                               TelemetryComp::TransformComponent>(foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::CombustibleComponent>().empty()) {
-                    EcologySchedule::SpreadFire(*this,
-                                                foliage_registry,
+void GameSession::RunEcologyStages(std::uint64_t current_tick,
+                                   luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+                                   entt::registry& foliage_registry,
+                                   const RegionConsumerGate& foliage_gate,
+                                   bool elapsed_consumers,
+                                   FoliageStep* foliage_step,
+                                   const Vec2& windXZ) {
+    using Stage = luminumbra::simulation::SimBudgetStage;
+    auto& schedule = *m_simulationSchedule;
+    namespace Comp = Luminumbra::Components;
+    namespace fol = luminumbra::foliage;
+    schedule.Run(schedule.ecology, [&](std::string_view id) {
+        if (id == "ecology.pollination") {
+            schedule.ecology_trace.record("phase", "Ecology", id);
+            budget.Next(Stage::Pollination, [&] {
+                return SimParticipantCount<Comp::PollinationTag,
+                                           Comp::PlantGenomeComponent,
+                                           Comp::PlantGrowthComponent,
+                                           Comp::TransformComponent,
+                                           Comp::PollinationComponent>(foliage_registry);
+            });
+            if (!foliage_registry.view<Comp::PlantGenomeComponent>().empty()) {
+                if (elapsed_consumers) {
+                    fol::RunPollinationRegional(foliage_registry,
                                                 current_tick,
-                                                windXZ,
                                                 foliage_gate,
-                                                creature_admission,
-                                                elapsed_consumers);
-                }
-                budget.Next(Stage::Grazing, [&] {
-                    return SimParticipantCount<TelemetryComp::GrazeableComponent,
-                                               TelemetryComp::TransformComponent>(foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::GrazeableComponent>().empty()) {
-                    if (elapsed_consumers) {
-                        luminumbra::ai::RunWildlifeFoliageOnTick<true>(foliage_registry,
-                                                                       current_tick,
-                                                                       m_wildlifeFoliageTuning,
-                                                                       foliage_gate,
-                                                                       creature_admission);
-                    } else {
-                        luminumbra::ai::RunWildlifeFoliageOnTick(foliage_registry,
-                                                                 current_tick,
-                                                                 m_wildlifeFoliageTuning,
-                                                                 foliage_gate,
-                                                                 creature_admission);
-                    }
-                }
-                budget.Next(Stage::Lifespan, [&] {
-                    return SimParticipantCount<TelemetryComp::MortalComponent>(foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::MortalComponent>().empty()) {
-                    if (elapsed_consumers) {
-                        luminumbra::ai::RunLifespanOnTick<true>(
-                            foliage_registry, current_tick, foliage_gate, creature_admission);
-                    } else {
-                        luminumbra::ai::RunLifespanOnTick(
-                            foliage_registry, current_tick, foliage_gate, creature_admission);
-                    }
+                                                windXZ,
+                                                0,
+                                                m_plantMutationRate);
+                } else {
+                    fol::RunPollinationOnTick(foliage_registry,
+                                              current_tick,
+                                              windXZ,
+                                              0,
+                                              m_plantMutationRate,
+                                              foliage_gate);
                 }
             }
-            {
-                auto& living_registry = foliage_registry;
-                namespace Comp = Luminumbra::Components;
-                // Herd alarm: propagate collective vigilance among same-role creatures. The brain
-                // (slot 2e) sets AlarmComponent.alarmed when a prey senses a threat and reads the
-                // propagated level to flee with the herd; this maintains the field.
-                budget.Next(Stage::Alarm, [&] {
-                    return SimParticipantCount<TelemetryComp::AlarmComponent,
-                                               TelemetryComp::CreatureComponent,
-                                               TelemetryComp::TransformComponent>(foliage_registry);
-                });
-                if (!living_registry.view<Comp::AlarmComponent>().empty())
-                    luminumbra::ai::RunHerdAlarmOnTick(
-                        living_registry,
-                        static_cast<float>(m_simulationClock.fixed_dt()),
-                        creature_admission,
-                        elapsed_consumers);
-                // Decomposition: dead creatures decay + release nutrient (consumed by the soil
-                // loop).
-                // A detached stage is cleared and re-copied each tick. Borrow the live
-                // roster (same handles) so the copy's signals never churn index nodes.
-                const auto& decay_participants = luminumbra::ai::DecompositionParticipants(
-                    foliage_step ? m_registry : living_registry);
-                budget.Next(Stage::Decay, [&] { return decay_participants.size(); });
-                // A detached stage is bounded by its staged decay pool as well as the live roster.
-                luminumbra::ai::RunDecompositionStage(living_registry,
-                                                      current_tick,
-                                                      creature_admission,
-                                                      foliage_gate,
-                                                      decay_participants,
-                                                      foliage_step,
-                                                      elapsed_consumers);
-                auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;
-                const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;
-                // Circadian: diurnal/nocturnal activity from a tick-derived day fraction.
-                budget.Next(Stage::Circadian, [&] {
-                    return SimParticipantCount<TelemetryComp::CircadianComponent>(
-                        assignment_registry);
-                });
-                if (!assignment_registry.view<Comp::CircadianComponent>().empty()) {
-                    constexpr std::uint64_t kTicksPerDay =
-                        30ull * 60ull * 20ull; // 20-min day @30Hz
-                    const float tod01 =
-                        m_activeRegionsEnabled
-                            ? static_cast<float>(m_worldClock.solar_phase(current_tick))
-                            : static_cast<float>(current_tick % kTicksPerDay) /
-                                  static_cast<float>(kTicksPerDay);
-                    luminumbra::ai::RunCircadianOnTick(assignment_registry,
-                                                       tod01,
-                                                       m_circadianAmplitude,
-                                                       creature_admission,
-                                                       elapsed_gate);
-                }
-                // Territory: claim home + emit a homing bias (movement blends it like
-                // mate-seeking).
-                budget.Next(Stage::Territory, [&] {
-                    return SimParticipantCount<TelemetryComp::TerritoryComponent,
-                                               TelemetryComp::TransformComponent>(
-                        assignment_registry);
-                });
-                if (!assignment_registry.view<Comp::TerritoryComponent>().empty())
-                    luminumbra::ai::RunTerritoryOnTick(
-                        assignment_registry, current_tick, creature_admission, elapsed_gate);
-                // Predator pack: flanking coordination (a pack surrounds the prey).
-                budget.Next(Stage::Packs, [&] {
-                    return SimParticipantCount<TelemetryComp::PackHunterComponent,
-                                               TelemetryComp::CreatureComponent,
-                                               TelemetryComp::TransformComponent>(living_registry);
-                });
-                if (!living_registry.view<Comp::PackHunterComponent>().empty())
-                    luminumbra::ai::RunPredatorPackOnTick(
-                        living_registry, current_tick, creature_admission, elapsed_gate);
-                // Migration: seasonal drive toward a moving target (tick-derived year fraction).
-                budget.Next(Stage::Migration, [&] {
-                    return SimParticipantCount<TelemetryComp::MigratoryComponent,
-                                               TelemetryComp::TransformComponent>(
-                        assignment_registry);
-                });
-                if (!assignment_registry.view<Comp::MigratoryComponent>().empty()) {
-                    constexpr std::uint64_t kTicksPerYear = 30ull * 60ull * 60ull; // ~1h year @30Hz
-                    const float season01 =
-                        m_activeRegionsEnabled
-                            ? static_cast<float>(m_worldClock.spring_phase(current_tick))
-                            : static_cast<float>(current_tick % kTicksPerYear) /
-                                  static_cast<float>(kTicksPerYear);
-                    luminumbra::ai::RunMigrationOnTick(
-                        assignment_registry, season01, creature_admission, elapsed_gate);
+        } else if (id == "ecology.disease") {
+            schedule.ecology_trace.record("phase", "Ecology", id);
+            budget.Next(Stage::Disease, [&] {
+                return SimParticipantCount<Comp::PlantTag,
+                                           Comp::PlantHealthComponent,
+                                           Comp::TransformComponent>(foliage_registry);
+            });
+            if (!foliage_registry.view<Comp::PlantHealthComponent>().empty()) {
+                if (elapsed_consumers) {
+                    fol::RunPlantDiseaseRegional(foliage_registry, current_tick, foliage_gate);
+                } else {
+                    fol::RunPlantDiseaseOnTick(foliage_registry, current_tick, 0, foliage_gate);
                 }
             }
+        } else if (id == "ecology.crops") {
+            // Reseeding consumes the just-pollinated genome.
+            budget.Next(Stage::Crops, [&] {
+                return SimParticipantCount<Comp::CropLifecycleComponent,
+                                           Comp::PlantGrowthComponent,
+                                           Comp::PlantGenomeComponent,
+                                           Comp::TransformComponent>(foliage_registry);
+            });
+            if (!foliage_registry.view<Comp::CropLifecycleComponent>().empty()) {
+                FoliageStep::RunCropLifecycle(*this,
+                                              foliage_step,
+                                              foliage_registry,
+                                              current_tick,
+                                              foliage_gate,
+                                              elapsed_consumers);
+            }
+        } else {
+            throw std::logic_error("Unknown ecology task");
+        }
+    });
+}
+
+void GameSession::RunWildlifeStages(
+    std::uint64_t current_tick,
+    luminumbra::simulation::SimBudgetTelemetry::TickScope& budget,
+    entt::registry& foliage_registry,
+    const RegionConsumerGate& foliage_gate,
+    bool elapsed_consumers,
+    FoliageStep* foliage_step,
+    const Vec2& windXZ,
+    const luminumbra::ai::CreatureTickAdmission* creature_admission) {
+    using Stage = luminumbra::simulation::SimBudgetStage;
+    auto& schedule = *m_simulationSchedule;
+    namespace Comp = Luminumbra::Components;
+    auto& living_registry = foliage_registry;
+    schedule.Run(schedule.wildlife, [&](std::string_view id) {
+        if (id == "ecology.fire") {
+            budget.Next(Stage::Fire, [&] {
+                return SimParticipantCount<Comp::CombustibleComponent, Comp::TransformComponent>(
+                    foliage_registry);
+            });
+            if (!foliage_registry.view<Comp::CombustibleComponent>().empty()) {
+                SimulationSchedule::SpreadFire(*this,
+                                               foliage_registry,
+                                               current_tick,
+                                               windXZ,
+                                               foliage_gate,
+                                               creature_admission,
+                                               elapsed_consumers);
+            }
+        } else if (id == "ecology.grazing") {
+            budget.Next(Stage::Grazing, [&] {
+                return SimParticipantCount<Comp::GrazeableComponent, Comp::TransformComponent>(
+                    foliage_registry);
+            });
+            if (!foliage_registry.view<Comp::GrazeableComponent>().empty()) {
+                if (elapsed_consumers) {
+                    luminumbra::ai::RunWildlifeFoliageOnTick<true>(foliage_registry,
+                                                                   current_tick,
+                                                                   m_wildlifeFoliageTuning,
+                                                                   foliage_gate,
+                                                                   creature_admission);
+                } else {
+                    luminumbra::ai::RunWildlifeFoliageOnTick(foliage_registry,
+                                                             current_tick,
+                                                             m_wildlifeFoliageTuning,
+                                                             foliage_gate,
+                                                             creature_admission);
+                }
+            }
+        } else if (id == "ecology.lifespan") {
+            budget.Next(Stage::Lifespan, [&] {
+                return SimParticipantCount<Comp::MortalComponent>(foliage_registry);
+            });
+            if (!foliage_registry.view<Comp::MortalComponent>().empty()) {
+                if (elapsed_consumers) {
+                    luminumbra::ai::RunLifespanOnTick<true>(
+                        foliage_registry, current_tick, foliage_gate, creature_admission);
+                } else {
+                    luminumbra::ai::RunLifespanOnTick(
+                        foliage_registry, current_tick, foliage_gate, creature_admission);
+                }
+            }
+        } else if (id == "ecology.alarm") {
+            budget.Next(Stage::Alarm, [&] {
+                return SimParticipantCount<Comp::AlarmComponent,
+                                           Comp::CreatureComponent,
+                                           Comp::TransformComponent>(foliage_registry);
+            });
+            if (!living_registry.view<Comp::AlarmComponent>().empty())
+                luminumbra::ai::RunHerdAlarmOnTick(living_registry,
+                                                   static_cast<float>(m_simulationClock.fixed_dt()),
+                                                   creature_admission,
+                                                   elapsed_consumers);
+        } else if (id == "ecology.decay") {
+            // A detached stage is cleared and re-copied each tick. Borrow the live
+            // roster (same handles) so the copy's signals never churn index nodes.
+            const auto& decay_participants = luminumbra::ai::DecompositionParticipants(
+                foliage_step ? m_registry : living_registry);
+            budget.Next(Stage::Decay, [&] { return decay_participants.size(); });
+            // A detached stage is bounded by its staged decay pool as well as the live roster.
+            luminumbra::ai::RunDecompositionStage(living_registry,
+                                                  current_tick,
+                                                  creature_admission,
+                                                  foliage_gate,
+                                                  decay_participants,
+                                                  foliage_step,
+                                                  elapsed_consumers);
+        } else {
+            throw std::logic_error("Unknown wildlife task");
+        }
+    });
+    auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;
+    const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;
+    schedule.current.registry = &assignment_registry;
+    schedule.Run(schedule.behaviour, [&](std::string_view id) {
+        if (id == "agents.circadian") {
+            // Circadian: diurnal/nocturnal activity from a tick-derived day fraction.
+            budget.Next(Stage::Circadian, [&] {
+                return SimParticipantCount<Comp::CircadianComponent>(assignment_registry);
+            });
+            if (!assignment_registry.view<Comp::CircadianComponent>().empty()) {
+                constexpr std::uint64_t kTicksPerDay = 30ull * 60ull * 20ull; // 20-min day @30Hz
+                const float tod01 = m_activeRegionsEnabled
+                                        ? static_cast<float>(m_worldClock.solar_phase(current_tick))
+                                        : static_cast<float>(current_tick % kTicksPerDay) /
+                                              static_cast<float>(kTicksPerDay);
+                luminumbra::ai::RunCircadianOnTick(assignment_registry,
+                                                   tod01,
+                                                   m_circadianAmplitude,
+                                                   creature_admission,
+                                                   elapsed_gate);
+            }
+        } else if (id == "agents.territory") {
+            budget.Next(Stage::Territory, [&] {
+                return SimParticipantCount<Comp::TerritoryComponent, Comp::TransformComponent>(
+                    assignment_registry);
+            });
+            if (!assignment_registry.view<Comp::TerritoryComponent>().empty())
+                luminumbra::ai::RunTerritoryOnTick(
+                    assignment_registry, current_tick, creature_admission, elapsed_gate);
+        } else if (id == "agents.packs") {
+            budget.Next(Stage::Packs, [&] {
+                return SimParticipantCount<Comp::PackHunterComponent,
+                                           Comp::CreatureComponent,
+                                           Comp::TransformComponent>(living_registry);
+            });
+            if (!living_registry.view<Comp::PackHunterComponent>().empty())
+                luminumbra::ai::RunPredatorPackOnTick(
+                    living_registry, current_tick, creature_admission, elapsed_gate);
+        } else if (id == "agents.migration") {
+            budget.Next(Stage::Migration, [&] {
+                return SimParticipantCount<Comp::MigratoryComponent, Comp::TransformComponent>(
+                    assignment_registry);
+            });
+            if (!assignment_registry.view<Comp::MigratoryComponent>().empty()) {
+                constexpr std::uint64_t kTicksPerYear = 30ull * 60ull * 60ull; // ~1h year @30Hz
+                const float season01 =
+                    m_activeRegionsEnabled
+                        ? static_cast<float>(m_worldClock.spring_phase(current_tick))
+                        : static_cast<float>(current_tick % kTicksPerYear) /
+                              static_cast<float>(kTicksPerYear);
+                luminumbra::ai::RunMigrationOnTick(
+                    assignment_registry, season01, creature_admission, elapsed_gate);
+            }
+        } else {
+            throw std::logic_error("Unknown behaviour task");
+        }
+    });
+}
+
+std::uint32_t GameSession::TickSimulation(double frame_dt,
+                                          bool defer_water_authority,
+                                          SimulationTickTiming* timing) {
+    if (m_regionFault) {
+        // No later tick will execute the queue.
+        if (m_simulationCommands.PendingCount() != 0)
+            RestartCommandTicks();
+        return 0;
+    }
+    // Queued work belongs to this next tick; only reentrant batches must refuse.
+    if (m_activeRegionsEnabled && m_simulationBatchInProgress)
+        return 0;
+    class BatchGuard {
+    public:
+        BatchGuard(bool& value, bool enabled)
+            : m_active(value)
+            , m_previous(value) {
+            m_active = enabled;
+        }
+        ~BatchGuard() {
+            m_active = m_previous;
+        }
+
+    private:
+        bool& m_active;
+        bool m_previous;
+    };
+    const BatchGuard guard(m_simulationBatchInProgress, m_activeRegionsEnabled);
+    try {
+        if (frame_dt > 0 && !FoliageStep::ReadyForTick(*this)) {
+            return 0;
+        }
+    } catch (const std::exception& error) {
+        LatchRegionFault(m_worldClock.tick(), error.what());
+        return 0;
+    }
+    const auto prior_clock = m_simulationClock;
+    std::uint32_t ticks_executed;
+    if (m_activeRegionsEnabled) {
+        auto advanced_clock = m_simulationClock;
+        ticks_executed = advanced_clock.advance(frame_dt);
+        if (!m_worldClock.can_advance(ticks_executed))
+            throw std::overflow_error("World clock tick limit reached");
+        m_simulationClock = advanced_clock;
+    } else {
+        ticks_executed = m_simulationClock.advance(frame_dt);
+    }
+    if (ticks_executed == 0) {
+        return 0;
+    }
+
+    // Tick ids are 1-based; the clock already advanced past this frame's
+    // ticks, so recover the id of the first one.
+    const std::uint64_t first_tick = m_simulationClock.tick_count() - ticks_executed + 1;
+    const SimulationSchedule::TickScope tick_scope(*m_simulationSchedule, *this);
+    for (std::uint32_t i = 0; i < ticks_executed; ++i) {
+        const std::uint64_t current_tick = first_tick + i;
+        // Standalone session hosts also step creature controllers. Reuse a host's
+        // successful barrier for this tick; otherwise prepare before any tick writes.
+        if (!PrepareSimulationCollisions(current_tick)) {
+            m_simulationClock.return_unconsumed_ticks(ticks_executed - i);
+            SettleWaterAuthority(defer_water_authority);
+            return i; // Retry this unconsumed tick with the same simulation inputs.
+        }
+        auto& schedule = *m_simulationSchedule;
+        schedule.current.tick = current_tick;
+        schedule.current.registry = &m_registry;
+        if (SimulationHostIntegrationEnabled()) {
+            schedule.Run(schedule.physics, [&](std::string_view) {
+                MeasureTickSlot(
+                    timing, &SimulationTickTiming::physics_ms, [&] { StepHostPhysics(); });
+            });
+        }
+        if (i != 0 && m_foliageStep) {
+            // Each fixed simulation update has its own replay allowance, even
+            // when several updates share one host frame.
+            m_foliageStep->advanced = false;
+            m_foliageStep->advanced_steps = 0;
+        }
+        using Stage = luminumbra::simulation::SimBudgetStage;
+        luminumbra::simulation::SimBudgetTelemetry::TickScope budget(m_simBudgetTelemetry,
+                                                                     current_tick);
+        if (m_activeRegionsEnabled)
+            m_worldClock.set_tick(current_tick);
+
+        try {
+            if (m_activeRegionsEnabled)
+                m_regionCompletedWork.clear();
+            // Host physics has stepped in both host modes. Everything else sees the commands.
+            ApplyQueuedCommands(current_tick);
+            FoliageStep::Initialize(*this);
+            if (m_activeRegionsEnabled) {
+                // From scheduling through publication, saved stamps must
+                // never claim foliage work that has not reached the live fields.
+                m_foliageStep->incomplete = true;
+            }
+            const FoliageStep::Guard foliage_guard{*this};
+            schedule.Run(schedule.activation, [&](std::string_view id) {
+                if (id == "regions.sync") {
+                    SyncCreatureRegionsWhen(m_activeRegionsEnabled);
+                } else if (id == "regions.schedule") {
+                    RunRegionScheduler(current_tick);
+                } else {
+                    throw std::logic_error("Unknown activation task");
+                }
+            });
+            if (m_regionFault)
+                return i + 1;
+            if (m_activeRegionsEnabled) {
+                schedule.Run(schedule.ground,
+                             [&](std::string_view) { AdvanceGroundObjects(current_tick); });
+                if (m_regionFault)
+                    return i + 1;
+            }
+
+            bool persistent_creatures = false;
+            luminumbra::ai::CreatureTickAdmission* creature_admission = nullptr;
+            std::vector<entt::entity> controllers;
+            const bool elapsed_consumers =
+                m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers;
+            schedule.Run(schedule.admission, [&](std::string_view id) {
+                if (id == "creatures.regions") {
+                    persistent_creatures = AdvancePersistentCreatureRegions();
+                    if (elapsed_consumers) {
+                        m_foliageStep->CaptureWindows(*this);
+                    }
+                } else if (id == "creatures.admit") {
+                    const auto creature_gate = FoliageStep::Gate(*this, m_registry, nullptr);
+                    creature_admission =
+                        CaptureCreatureTickAdmission(m_registry,
+                                                     m_activeRegionsEnabled,
+                                                     creature_gate,
+                                                     CreatureRegionLedger(persistent_creatures));
+                    controllers =
+                        PrepareCreatureControllersWhen(persistent_creatures, creature_admission);
+                } else if (id == "creatures.coarse") {
+                    AdvanceCoarseCreaturesWhen(persistent_creatures, creature_admission);
+                } else {
+                    throw std::logic_error("Unknown admission task");
+                }
+            });
+
+            auto scheduled_fields = schedule.Boundary(schedule.field_preparation, [&] {
+                return PrepareScheduledFieldPages(current_tick);
+            });
+            auto* field_candidate = scheduled_fields ? &*scheduled_fields : nullptr;
+            m_regionalFieldView = field_candidate;
+            RunAgentStages(current_tick, budget, creature_admission, field_candidate);
+            RunCreatureStages(current_tick,
+                              budget,
+                              creature_admission,
+                              persistent_creatures,
+                              controllers,
+                              timing);
+            auto* scheduled_energy = RunFieldStages(current_tick, budget, field_candidate);
+            const RegionalEnergyStep::Guard energy_guard{scheduled_energy};
+
+            auto* foliage_step =
+                schedule.Boundary(schedule.foliage, [&] { return FoliageStep::Prepare(*this); });
+            auto& foliage_registry = foliage_step             ? foliage_step->registry.registry()
+                                     : m_activeRegionsEnabled ? m_foliageStep->idle_registry
+                                                              : m_registry;
+            const auto foliage_gate = FoliageStep::Gate(*this, foliage_registry, foliage_step);
+            schedule.current.registry = &foliage_registry;
+
+            RunGrowthStages(
+                current_tick, budget, foliage_registry, foliage_gate, elapsed_consumers);
+            // Wind coupling: fire spreads + pollen drifts DOWNWIND, sampled from the
+            // (already deterministic, already-hashed) wind field at the anchor.
+            const ::Luminumbra::Vec2 windXZ =
+                m_windFieldSystem ? m_windFieldSystem->SampleWind(m_metadata.spawnPoint)
+                                  : ::Luminumbra::Vec2(0.0f);
+
+            RunEcologyStages(current_tick,
+                             budget,
+                             foliage_registry,
+                             foliage_gate,
+                             elapsed_consumers,
+                             foliage_step,
+                             windXZ);
+            if (m_regionFault)
+                return i + 1;
+            RunWildlifeStages(current_tick,
+                              budget,
+                              foliage_registry,
+                              foliage_gate,
+                              elapsed_consumers,
+                              foliage_step,
+                              windXZ,
+                              creature_admission);
+            schedule.current.registry = &m_registry;
 
             const auto deliver_events = [&] {
-                budget.Next(Stage::Events, [&] { return m_simulationEventBus.pending_count(); });
-                if (m_activeRegionsEnabled) {
-                    m_simulationEventBus.drain_without_capture(current_tick,
-                                                               [this] { return !m_regionFault; });
-                } else {
-                    m_simulationEventBus.drain_without_capture(current_tick);
-                }
-                budget.Finish();
+                schedule.Boundary(foliage_step ? schedule.late_events : schedule.early_events, [&] {
+                    budget.Next(Stage::Events,
+                                [&] { return m_simulationEventBus.pending_count(); });
+                    if (m_activeRegionsEnabled) {
+                        m_simulationEventBus.drain_without_capture(
+                            current_tick, [this] { return !m_regionFault; });
+                    } else {
+                        m_simulationEventBus.drain_without_capture(current_tick);
+                    }
+                    budget.Finish();
+                });
             };
             if (!foliage_step) {
                 deliver_events();
             }
             if (m_regionFault)
                 return i + 1;
-            if (m_activeRegionsEnabled) {
-                PublishRegionConsumers(field_candidate, scheduled_energy, defer_water_authority);
-            } else {
-                SettleWaterAuthority(defer_water_authority);
-            }
+            schedule.Run(schedule.publication, [&](std::string_view id) {
+                if (id == "regions.consumers") {
+                    if (m_activeRegionsEnabled) {
+                        PublishRegionConsumers(
+                            field_candidate, scheduled_energy, defer_water_authority);
+                    } else {
+                        SettleWaterAuthority(defer_water_authority);
+                    }
+                } else if (id == "foliage.publish") {
+                    if (foliage_step) {
+                        foliage_step->Commit(*this);
+                    } else if (m_activeRegionsEnabled) {
+                        m_foliageStep->CompleteIdleTicks(*this);
+                    }
+                } else {
+                    throw std::logic_error("Unknown publication task");
+                }
+            });
             if (foliage_step) {
-                foliage_step->Commit(*this);
                 // Callbacks use the live registry. Publish first so they observe
                 // same-tick births/deaths and their writes cannot be overwritten.
                 // Foliage IDs reach the shared allocator before callback allocations.
@@ -3537,32 +3936,43 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 if (!RegionalWaterEnabled()) {
                     SettleWaterAuthority(defer_water_authority);
                 }
-            } else if (m_activeRegionsEnabled) {
-                m_foliageStep->CompleteIdleTicks(*this);
             }
             if (m_regionFault) {
                 return i + 1;
             }
-            MeasureTickSlotIf(RegionalWaterEnabled(), timing, &SimulationTickTiming::water_ms, [&] {
-                UpdateRegionalWaterFromSimulation();
+            schedule.Run(schedule.completion, [&](std::string_view id) {
+                if (id == "water.regional") {
+                    MeasureTickSlotIf(RegionalWaterEnabled(),
+                                      timing,
+                                      &SimulationTickTiming::water_ms,
+                                      [&] { UpdateRegionalWaterFromSimulation(); });
+                } else if (id == "creatures.cleanup") {
+                    // All tick consumers/callbacks have finished and staged decay is live.
+                    // Later hash/render consumers build fresh views of the published roster.
+                    luminumbra::ai::CleanupNewbornCarcasses(m_registry);
+                } else if (id == "regions.complete") {
+                    // Foliage callbacks and regional water can still refuse after their registry
+                    // publication. Keep ambient authority staged until every consumer succeeds.
+                    PublishRegionCompletedWork(scheduled_energy, defer_water_authority);
+                } else if (id == "fields.publish") {
+                    if (field_candidate) {
+                        m_activeRegionLedger.commit_owner_adoption();
+                        m_fieldPages.adopt_weather_state(*field_candidate);
+                        m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));
+                    }
+                    m_regionalFieldView = nullptr;
+                } else if (id == "creatures.sync") {
+                    SyncCreatureRegionsWhen(persistent_creatures);
+                } else if (id == "traces.advance") {
+                    AdvanceSimulatedTraces(current_tick);
+                } else if (id == "terrain.destruction") {
+                    // Terrain edits must see the published regional ledger and live roster.
+                    m_destruction.clear_events();
+                    m_destruction.tick(m_registry, static_cast<std::uint32_t>(current_tick));
+                } else {
+                    throw std::logic_error("Unknown completion task");
+                }
             });
-            // All tick consumers/callbacks have finished and staged decay is live.
-            // Later hash/render consumers build fresh views of the published roster.
-            luminumbra::ai::CleanupNewbornCarcasses(m_registry);
-            // Foliage callbacks and regional water can still refuse after their registry
-            // publication. Keep ambient authority staged until every consumer succeeds.
-            PublishRegionCompletedWork(scheduled_energy, defer_water_authority);
-            if (field_candidate) {
-                m_activeRegionLedger.commit_owner_adoption();
-                m_fieldPages.adopt_weather_state(*field_candidate);
-                m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));
-            }
-            m_regionalFieldView = nullptr;
-            SyncCreatureRegionsWhen(persistent_creatures);
-            AdvanceSimulatedTraces(current_tick);
-            // Terrain edits must see the published regional ledger and live roster.
-            m_destruction.clear_events();
-            m_destruction.tick(m_registry, static_cast<std::uint32_t>(current_tick));
             if (m_regionFault)
                 return i + 1;
         } catch (const std::exception& error) {
@@ -6364,7 +6774,6 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                                     Persistence::AuthorityHashWork* work) {
     using Persistence::AuthorityCaptureParts;
     using Persistence::AuthorityCaptureStatus;
-    using Persistence::AuthoritySubHashMask;
     if (!Persistence::IsValidSubHashMask(requested)) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
@@ -6378,9 +6787,6 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
     const bool want_sub = parts == AuthorityCaptureParts::All ||
                           parts == AuthorityCaptureParts::SubHashes ||
                           parts == AuthorityCaptureParts::StreamedAndSubHashes;
-    const auto want_runtime = [&](AuthoritySubHashMask slot) {
-        return want_composite || (want_sub && Persistence::RequestsSubHash(requested, slot));
-    };
     if (!want_chunk && parts != AuthorityCaptureParts::SubHashes &&
         parts != AuthorityCaptureParts::StreamedAndSubHashes) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
@@ -6452,54 +6858,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                 regions.push_back(input);
             }
         }
-        // A composite uses the same sorted pending deposits in both slots.
-        // Narrow requests still avoid all unrelated authority projections.
-        const auto authority =
-            want_composite ? AuthorityHashState::Capture(*this) : AuthorityHashState{};
-        Persistence::AuthorityRuntimeHashes runtime;
-        const auto record_runtime = [&] {
-            if (work) {
-                ++work->runtime_hashes;
-            }
-        };
-        if (want_runtime(AuthoritySubHashMask::Wind) && m_windFieldSystem) {
-            runtime.wind = m_windFieldSystem->ComputeWindSubHash();
-            record_runtime();
-        }
-        if (want_runtime(AuthoritySubHashMask::Weather) && m_weatherSystem) {
-            runtime.weather = m_weatherSystem->ComputeWeatherSubHash();
-            record_runtime();
-        }
-        if (want_runtime(AuthoritySubHashMask::Aether) ||
-            (want_sub &&
-             Persistence::RequestsSubHash(requested, AuthoritySubHashMask::AetherState))) {
-            runtime.aether_state = want_composite && m_activeRegionsEnabled && m_energyFieldState
-                                       ? AuthorityHashState::EnergyHash(*m_energyFieldState,
-                                                                        authority.pending_deposits)
-                                       : ComputeAetherStateSubHash();
-            record_runtime();
-        }
-        if (want_runtime(AuthoritySubHashMask::Aether)) {
-            std::string aether;
-            if (m_aetherFieldSystem) {
-                aether = m_aetherFieldSystem->ComputeAetherSubHash();
-                record_runtime();
-            }
-            runtime.aether =
-                runtime.aether_state.empty()
-                    ? aether
-                    : Persistence::StableChecksum(aether + "|state:" + runtime.aether_state);
-        }
-        if (want_composite) {
-            runtime.scent = ComputeScentSubHash();
-            runtime.ecology =
-                authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
-            runtime.plant = ComputePlantSubHash();
-            runtime.containers = Containers::CanonicalContainerState(m_registry);
-            runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
-            if (!m_registry.view<const Components::DestructibleComponent>().empty())
-                runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
-        }
+        const auto runtime = CaptureRuntimeHashes(want_composite, want_sub, requested, work);
         return Persistence::CaptureAuthorityHashes(
             state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);
     } catch (const std::exception& error) {
@@ -6518,6 +6877,64 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
 Persistence::AuthorityCaptureResult
 GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json) {
     return CaptureAuthorityHashes(entity_snapshot_json, Persistence::AuthorityCaptureParts::All);
+}
+
+Persistence::AuthorityRuntimeHashes
+GameSession::CaptureRuntimeHashes(bool want_composite,
+                                  bool want_sub,
+                                  Persistence::AuthoritySubHashMask requested,
+                                  Persistence::AuthorityHashWork* work) {
+    using Persistence::AuthoritySubHashMask;
+    const auto want_runtime = [&](AuthoritySubHashMask slot) {
+        return want_composite || (want_sub && Persistence::RequestsSubHash(requested, slot));
+    };
+    // A composite uses the same sorted pending deposits in both slots.
+    // Narrow requests still avoid all unrelated authority projections.
+    const auto authority =
+        want_composite ? AuthorityHashState::Capture(*this) : AuthorityHashState{};
+    Persistence::AuthorityRuntimeHashes runtime;
+    const auto record_runtime = [&] {
+        if (work) {
+            ++work->runtime_hashes;
+        }
+    };
+    if (want_runtime(AuthoritySubHashMask::Wind) && m_windFieldSystem) {
+        runtime.wind = m_windFieldSystem->ComputeWindSubHash();
+        record_runtime();
+    }
+    if (want_runtime(AuthoritySubHashMask::Weather) && m_weatherSystem) {
+        runtime.weather = m_weatherSystem->ComputeWeatherSubHash();
+        record_runtime();
+    }
+    if (want_runtime(AuthoritySubHashMask::Aether) ||
+        (want_sub && Persistence::RequestsSubHash(requested, AuthoritySubHashMask::AetherState))) {
+        runtime.aether_state =
+            want_composite && m_activeRegionsEnabled && m_energyFieldState
+                ? AuthorityHashState::EnergyHash(*m_energyFieldState, authority.pending_deposits)
+                : ComputeAetherStateSubHash();
+        record_runtime();
+    }
+    if (want_runtime(AuthoritySubHashMask::Aether)) {
+        std::string aether;
+        if (m_aetherFieldSystem) {
+            aether = m_aetherFieldSystem->ComputeAetherSubHash();
+            record_runtime();
+        }
+        runtime.aether =
+            runtime.aether_state.empty()
+                ? aether
+                : Persistence::StableChecksum(aether + "|state:" + runtime.aether_state);
+    }
+    if (want_composite) {
+        runtime.scent = ComputeScentSubHash();
+        runtime.ecology = authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
+        runtime.plant = ComputePlantSubHash();
+        runtime.containers = Containers::CanonicalContainerState(m_registry);
+        runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
+        if (!m_registry.view<const Components::DestructibleComponent>().empty())
+            runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
+    }
+    return runtime;
 }
 
 std::string GameSession::FoldClockIntoEcologyHash(const std::string& ecology_hash) const {
@@ -7085,7 +7502,10 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
     };
     nlohmann::json owner_metadata;
     bool owner_metadata_missing = true;
-    if (owner_bytes) {
+    // An empty destination selects detached checkpoint encoding. It has no
+    // previous generation or destination metadata to reconcile.
+    const bool detached = save_dir.empty() && owner_bytes && full_metadata;
+    if (owner_bytes && !detached) {
         // Admit the destination before choosing a metadata writer. A transient
         // calendar also takes the full-writer path, but must retain destination
         // identity and extensions and budget the combined document before writes.
@@ -7125,7 +7545,7 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
             return false;
         }
     }
-    const bool transient_owners = owner_bytes && m_transientWorld;
+    const bool transient_owners = owner_bytes && m_transientWorld && !detached;
     if ((!full_metadata && !m_activeRegionsEnabled && !m_renderCalendar && !m_weatherSchedule) ||
         transient_owners) {
         nlohmann::json metadata;
@@ -7762,6 +8182,34 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 }
 
 } // namespace
+
+// The checkpoint format holds neither queued commands nor state behind module tasks, so
+// a restored session would diverge without them.
+bool RuntimeCheckpoint::Boundary(const GameSession& session) {
+    return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
+           session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
+           session.IsSimulationTickBoundary() && !session.m_regionFault &&
+           !session.m_regionalFieldView && !session.m_scentRecenterPending &&
+           session.m_regionCompletedWork.empty() &&
+           session.m_simulationClock.accumulator() == 0.0 &&
+           session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
+           session.m_worldSystem->pending_publication_chunks() == 0 &&
+           session.m_simulationCommands.PendingCount() == 0 &&
+           !session.m_simulationSchedule->HasModuleTasks() &&
+           !session.m_worldSystem->durable_read_failed() &&
+           !GameSession::FoliageStep::PersistencePending(session);
+}
+
+std::string RuntimeCheckpoint::CaptureEnergy(const GameSession& session) {
+    PreparedSessionEnergy energy;
+    if (!PrepareSessionEnergy(session.m_energyFieldState.get(),
+                              true,
+                              session.m_activeRegionLedger,
+                              session.GetSimulationTickCount(),
+                              energy))
+        throw std::runtime_error("Checkpoint energy capture refused");
+    return std::move(energy.bytes);
+}
 
 // A detached snapshot owns its entire object graph. Only the owner retains the
 // revision checks and live handles in SaveCompletion. Synchronous calls may borrow
@@ -10057,7 +10505,7 @@ std::string GameSession::ComputeAetherStateSubHash() const {
 
 std::string GameSession::ComputePlantSubHash() const {
     return luminumbra::foliage::PlantProjection(
-        m_registry, m_activeRegionLedger.next_persistent_id(), m_ecologySchedule->plant_hash);
+        m_registry, m_activeRegionLedger.next_persistent_id(), m_simulationSchedule->plant_hash);
 }
 
 } // namespace Luminumbra::world

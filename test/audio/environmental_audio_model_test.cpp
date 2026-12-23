@@ -19,6 +19,23 @@ namespace {
 
 using namespace Luminumbra::Client::AudioModel;
 
+TEST(AmbientSampleRamp, RepeatedRequestsAndMidFadeReversalKeepTheExactSampleSlope) {
+    SampleRamp<1024> ramp;
+    EXPECT_TRUE(ramp.Silent());
+    for (int frame = 1; frame <= 512; ++frame) {
+        ramp.Set(1.f);
+        EXPECT_FALSE(ramp.Silent());
+        ASSERT_FLOAT_EQ(ramp.Next(), static_cast<float>(frame) / 1024.f);
+    }
+    ramp.Set(0.f);
+    for (int frame = 1; frame <= 1024; ++frame) {
+        EXPECT_FALSE(ramp.Silent());
+        ASSERT_FLOAT_EQ(ramp.Next(), .5f - static_cast<float>(frame) / 2048.f);
+    }
+    EXPECT_TRUE(ramp.Silent());
+    EXPECT_FLOAT_EQ(ramp.Next(), 0.f);
+}
+
 // ---: night factor gating curve -----------------------------------
 
 TEST(NightFactorTest, FullDayAboveDayEdge) {
