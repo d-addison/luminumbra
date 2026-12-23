@@ -377,9 +377,8 @@ public:
     }
     // Publish the event only once the decision and proposed cursor fit. The callback
     // must only enqueue, never dispatch or mutate the ledger.
-    void commit_activation(RegionKey key,
-                           std::uint64_t next_id,
-                           const std::function<void()>& enqueue);
+    void
+    commit_activation(RegionKey key, std::uint64_t next_id, const std::function<void()>& enqueue);
 
     // V4 adds type 3 between projection and owner extensions. A bound
     // identity survives extinction and cannot be replaced by another policy.

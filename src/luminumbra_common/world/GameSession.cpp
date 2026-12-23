@@ -4262,8 +4262,8 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                 ActiveRegionLedger::valid_anchor(m_replicatedSimulationAnchors->front())) {
                 m_activeRegionLedger.set_local_anchor(m_replicatedSimulationAnchors->front());
             }
-            m_activeRegionLedger.collect_activations(
-                m_distantPolicy && m_distantPolicy->Founders().has_value());
+            m_activeRegionLedger.collect_activations(m_distantPolicy &&
+                                                     m_distantPolicy->Founders().has_value());
             m_regionSchedule = m_activeRegionLedger.schedule(
                 m_worldClock,
                 anchors,

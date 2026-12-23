@@ -87,11 +87,11 @@ TEST(DistantPolicyTest, FoundersAreOptionalBoundedAndPartOfPopulationIdentity) {
     ASSERT_TRUE(DistantPolicy::Parse(policy.CanonicalBytes(), inventory, policy, error)) << error;
     EXPECT_EQ(policy.Identity(), identity);
     for (const auto& invalid : Json::array({nullptr,
-                                           "deer",
-                                           Json::array({123}),
-                                           Json::array({"elk"}),
-                                           Json::array({"missing"}),
-                                           Json::array({"deer", "deer"})})) {
+                                            "deer",
+                                            Json::array({123}),
+                                            Json::array({"elk"}),
+                                            Json::array({"missing"}),
+                                            Json::array({"deer", "deer"})})) {
         founders = invalid;
         EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
         EXPECT_EQ(policy.Identity(), identity);
