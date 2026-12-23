@@ -1,8 +1,9 @@
 #pragma once
 
-#include "../../FarVolumeTilePool.h"
-#include "../../PerfLeverEnvironment.h"
 #include "FarVolumeGlBackend.h"
+#include "rendering/FarVolumeTilePool.h"
+#include "rendering/PerfLeverEnvironment.h"
+
 #include <cstring>
 #include <glad/glad.h>
 
@@ -50,13 +51,7 @@ struct FarVolumeGlDriver::TilePool {
             written_end = std::max(written_end, range.offset + range.bytes);
         }
     } vertex_store, index_store;
-    // OpenGL's tightly packed 20-byte DrawElementsIndirectCommand layout.
-    struct DrawElementsIndirectCommand {
-        std::uint32_t count = 0, instance_count = 1, first_index = 0;
-        std::int32_t base_vertex = 0;
-        std::uint32_t base_instance = 0;
-    };
-    static_assert(sizeof(DrawElementsIndirectCommand) == 20);
+    using DrawElementsIndirectCommand = FarTilePoolAllocator::DrawElementsIndirectCommand;
     GLuint record_buffer = 0, instance_index_buffer = 0, command_buffer = 0;
     // Fixed storage for at most the shared far draw bound; never grows per frame.
     std::array<FarDrawRecord, kFarDrawRecordCapacity> records{};
@@ -67,18 +62,11 @@ struct FarVolumeGlDriver::TilePool {
     // at the first edit, even if staging is abandoned or an upload fails.
     std::size_t resident_records = 0, resident_commands = 0;
     bool staging = false;
-    FarTileRangeAllocator vertices, indices;
-    const std::uint64_t vertex_granule, index_granule;
+    FarTilePoolAllocator geometry;
 
     TilePool(const FarVolumeGlPoolConfig& config, std::uint64_t alignment)
-        : vertices(config.vertex_pool_bytes,
-                   FarTilePoolGranule(sizeof(FarTileVertex), alignment),
-                   config.max_tiles)
-        , indices(config.index_pool_bytes,
-                  FarTilePoolGranule(sizeof(std::uint32_t), alignment),
-                  config.max_tiles)
-        , vertex_granule(FarTilePoolGranule(sizeof(FarTileVertex), alignment))
-        , index_granule(FarTilePoolGranule(sizeof(std::uint32_t), alignment)) {}
+        : geometry(config.vertex_pool_bytes, config.index_pool_bytes, alignment, config.max_tiles) {
+    }
 
     void DeleteRecordObjects() noexcept {
         if (command_buffer) {

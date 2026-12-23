@@ -1,7 +1,7 @@
-#include "../FarUpload.h"
-#include "../../passes/PassGlHelpers.h"
+#include "rendering/rhi/FarUpload.h"
 #include "FarTilePool.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "rendering/passes/PassGlHelpers.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -44,7 +44,7 @@ FarVolumeGlDriver::FarVolumeGlDriver(const FarVolumeGlPoolConfig& config) noexce
 
 FarVolumeGlDriver::~FarVolumeGlDriver() noexcept {
     if (pool_) {
-        if (pool_->vertices.live_count() || pool_->indices.live_count())
+        if (pool_->geometry.vertices().live_count() || pool_->geometry.indices().live_count())
             std::terminate();
         if (ValidContext())
             pool_->DeleteObjects();
@@ -76,8 +76,8 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
     } catch (...) {
         return refuse();
     }
-    const auto vertex_capacity = created->vertices.capacity_bytes();
-    const auto index_capacity = created->indices.capacity_bytes();
+    const auto vertex_capacity = created->geometry.vertices().capacity_bytes();
+    const auto index_capacity = created->geometry.indices().capacity_bytes();
     if (!vertex_capacity || !index_capacity)
         return refuse();
     glCreateBuffers(1, &created->vertex_buffer);
@@ -134,40 +134,26 @@ bool FarVolumeGlDriver::AcquirePooledTile(const void* vertices,
         !pool_config_.vertex_pool_bytes || !pool_config_.index_pool_bytes || pool_failed_ ||
         (!pool_ && !CreatePool()))
         return false;
-    FarTileRange vertex_range, index_range;
-    if (!pool_->vertices.Allocate(vertex_bytes, vertex_range))
+    FarVolumePoolSlot acquired;
+    if (!pool_->geometry.Allocate(vertex_bytes, index_bytes, acquired))
         return false;
-    if (!pool_->indices.Allocate(index_bytes, index_range)) {
-        pool_->vertices.Release(vertex_range);
-        return false;
-    }
-    const auto base_vertex = vertex_range.offset / sizeof(FarTileVertex);
-    if (base_vertex > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-        pool_->vertices.Release(vertex_range);
-        pool_->indices.Release(index_range);
-        return false;
-    }
-    pool_->vertex_store.Upload(pool_->vertex_buffer, vertex_range, vertices);
-    pool_->index_store.Upload(pool_->index_buffer, index_range, indices);
+    pool_->vertex_store.Upload(
+        pool_->vertex_buffer, {.offset = acquired.vertex_offset, .bytes = vertex_bytes}, vertices);
+    pool_->index_store.Upload(
+        pool_->index_buffer, {.offset = acquired.index_offset, .bytes = index_bytes}, indices);
     if (HasError()) {
-        pool_->vertices.Release(vertex_range);
-        pool_->indices.Release(index_range);
+        pool_->geometry.Release(acquired);
         for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {}
         return false;
     }
-    slot = {vertex_range.offset,
-            vertex_bytes,
-            index_range.offset,
-            index_bytes,
-            static_cast<std::int32_t>(base_vertex)};
+    slot = acquired;
     return true;
 }
 
 void FarVolumeGlDriver::ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept {
-    if (!pool_)
-        return;
-    pool_->vertices.Release({slot.vertex_offset, slot.vertex_bytes});
-    pool_->indices.Release({slot.index_offset, slot.index_bytes});
+    // Rollback can run after loss of the current context, but only on its owner.
+    if (std::this_thread::get_id() == owner_ && pool_)
+        pool_->geometry.Release(slot);
 }
 
 bool FarVolumeGlDriver::ValidContext() const noexcept {
