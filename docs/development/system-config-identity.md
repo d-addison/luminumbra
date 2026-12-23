@@ -295,11 +295,20 @@ runtime/soak modes) hosts validate the same Hello compatibility fields before ad
 replication client. TCP joiners send Hello before user commands. TCP lockstep and replay
 enforce both identities before simulation starts.
 
-Runtime and soak TCP client slots allow 10 seconds from accept completion (when the
-host begins awaiting Hello) for a complete matching Hello frame. A monotonic
-`std::chrono::steady_clock` deadline closes peers that miss this window, logs the
-client slot, and releases it for another connection. This transport deadline does
-not use simulation ticks or affect simulation hashes or replay.
+Runtime and soak hosts keep one TCP listener open across joins and departures.
+All players use the logged address and port. The default advertisement uses loopback.
+For remote players, set `--host` to the server's LAN IPv4 address. With `--port 0`
+the OS chooses the port.
+With `--artifact <path>` the host publishes a live JSON record containing
+`endpoint.host`, `endpoint.port` and `endpoint.transport`. Discovery clients can pass
+that host and port directly to `--net-join` for any `--player-id`. The final run report
+replaces the record and retains the same endpoint.
+
+Each accepted connection gets 10 seconds of `std::chrono::steady_clock` time to send
+a complete matching Hello. The host polls up to eight new sockets per iteration and
+retains up to 32 incomplete handshakes, closing the oldest excess connections first.
+Only a valid Hello can claim a free player ID. Expiry is independent of simulation
+ticks, simulation hashes and replay.
 
 `GameSession::PresetContentHash()` captures the preset used at world creation or load.
 Its canonical form first materializes revision-dependent defaults, then stamps the
@@ -426,7 +435,7 @@ connection establishment; the joiner starts when its Hello is successfully enque
 Expiry is at elapsed tick `>= 150`. Each admission pump drains at most 32 frames, so
 continuous traffic cannot postpone deadline checks. The connection-establishment limit
 remains separately 30 seconds. Runtime and soak TCP slots use their separate
-10-second `RuntimeTcpClientSlot::kHelloTimeout` steady-clock deadline. This
+10-second `RuntimeTcpHost::kHelloTimeout` steady-clock deadline. This
 optional-transport gate does not alter TCP admission or add a TCP acknowledgement.
 
 Hello and user commands share tag `0x01`. Admission validates the complete outer frame

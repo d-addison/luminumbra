@@ -95,9 +95,12 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
             auto* fws = gameSession->GetWorldSystem();
             const float fth = fws->GetTerrainHeightAt(fp.x, fp.z);
             const auto support = fws->SurfaceVertexMaterial(fp.x, fp.z, fth);
-            // A drained live cell overrides its generated water level.
-            const glm::vec3 contact(fp.x, fth, fp.z);
-            const char* fev = FrameAudioState::FootstepEvent(support, fws->IsUnderwater(contact));
+            // Shallow films wet the support even inside the camera's surface margin.
+            const auto live = fws->ResidentWaterAt(fp.x, fp.z);
+            const float bed = live ? static_cast<float>(live->bed_mm) / 1000.0f : fth;
+            const glm::vec3 contact(fp.x, bed, fp.z);
+            const bool wet = fp.y >= bed && (live ? live->wet() : fws->IsUnderwater(contact));
+            const char* fev = FrameAudioState::FootstepEvent(support, wet);
             audioManager->PlayOneShot(fev, contact);
             audio.traversalCue = .35f;
         }
