@@ -94,6 +94,37 @@ Result Parse(const Argument& argument, const std::string& text, std::vector<Valu
     }
     return {};
 }
+std::string Usage(const Definition& definition) {
+    std::ostringstream out;
+    out << definition.name;
+    for (const auto& argument : definition.arguments) {
+        out << ' ' << (argument.optional ? '[' : '<') << argument.name << ':';
+        switch (argument.type) {
+            case ArgumentType::Bool:
+                out << "true|false";
+                break;
+            case ArgumentType::Float:
+                out << "float " << argument.minimum << ".." << argument.maximum;
+                break;
+            case ArgumentType::Enum:
+                for (const auto& choice : argument.choices) {
+                    out << choice << '|';
+                }
+                break;
+            case ArgumentType::String:
+                out << "string";
+                break;
+        }
+        out << (argument.optional ? ']' : '>');
+    }
+    out << " — " << definition.description;
+    return out.str();
+}
+std::string Unavailability(const Definition& definition) {
+    const auto availability = CheckAvailability(definition);
+    return availability.status == Status::Ok ? std::string{}
+                                             : " (unavailable: " + availability.message + ')';
+}
 } // namespace
 
 bool Registry::Register(const Definition& definition) {
@@ -318,45 +349,30 @@ Result Registry::Submit(std::string_view line, Context context) {
     }
     return Dispatch(tokens.front(), {tokens.begin() + 1, tokens.end()}, context);
 }
+std::string Registry::Help(std::string_view name) const {
+    const auto* definition = Find(name);
+    if (!definition) {
+        return {};
+    }
+    if (definition->authority == Authority::Authoritative && !m_ticksEnabled) {
+        return Usage(*definition) + " (unavailable: Authoritative execution is unavailable)";
+    }
+    return Usage(*definition) + Unavailability(*definition);
+}
 std::string Registry::Help(std::string_view name, bool query_availability) const {
     const auto* definition = Find(name);
     if (!definition) {
         return {};
     }
-    std::ostringstream out;
-    out << definition->name;
-    for (const auto& argument : definition->arguments) {
-        out << ' ' << (argument.optional ? '[' : '<') << argument.name << ':';
-        switch (argument.type) {
-            case ArgumentType::Bool:
-                out << "true|false";
-                break;
-            case ArgumentType::Float:
-                out << "float " << argument.minimum << ".." << argument.maximum;
-                break;
-            case ArgumentType::Enum:
-                for (const auto& choice : argument.choices) {
-                    out << choice << '|';
-                }
-                break;
-            case ArgumentType::String:
-                out << "string";
-                break;
-        }
-        out << (argument.optional ? ']' : '>');
-    }
-    out << " — " << definition->description;
-    out << (definition->authority == Authority::Local ? " (local" : " (authoritative")
-        << (definition->permission == Permission::ReadOnly ? ", read-only)" : ", modify)");
+    auto help = Usage(*definition);
+    help += definition->authority == Authority::Local ? " (local" : " (authoritative";
+    help += definition->permission == Permission::ReadOnly ? ", read-only)" : ", modify)";
     if (definition->authority == Authority::Authoritative && !m_ticksEnabled) {
-        out << " (unavailable: Authoritative execution requires a tick host)";
+        help += " (unavailable: Authoritative execution requires a tick host)";
     } else if (query_availability) {
-        const auto availability = CheckAvailability(*definition);
-        if (availability.status != Status::Ok) {
-            out << " (unavailable: " << availability.message << ')';
-        }
+        help += Unavailability(*definition);
     }
-    return out.str();
+    return help;
 }
 std::vector<std::string> Registry::Complete(std::string_view prefix) const {
     std::vector<std::string> matches;

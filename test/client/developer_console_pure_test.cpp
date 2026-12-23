@@ -621,6 +621,24 @@ TEST_F(EngineCommandsFixture, HelpAndCompletionExposeTypesRangesAndStableNames) 
     EXPECT_EQ(effects, 0);
 }
 
+// The one-argument form is a published signature. Hosts that print it keep the same text.
+TEST_F(EngineCommandsFixture, PublishedHelpTextStaysStable) {
+    ASSERT_TRUE(registry.Register(Definition()));
+    auto authoritative = Definition("world.change");
+    authoritative.authority = Engine::Authority::Authoritative;
+    ASSERT_TRUE(registry.Register(authoritative));
+    registry.Seal();
+    const std::string usage = " <enabled:true|false> <gain:float 0..16> <mode:off|on|> "
+                              "[label:string] — Adjust local diagnostics";
+    EXPECT_EQ(registry.Help("test.adjust"), "test.adjust" + usage);
+    EXPECT_EQ(registry.Help("test.adjust", false), "test.adjust" + usage + " (local, modify)");
+    EXPECT_EQ(registry.Help("world.change"),
+              "world.change" + usage + " (unavailable: Authoritative execution is unavailable)");
+    enabled = false;
+    EXPECT_EQ(registry.Help("test.adjust"),
+              "test.adjust" + usage + " (unavailable: Service offline)");
+}
+
 TEST_F(EngineCommandsFixture, DefinitionValidationIsAtomicAndSealingIsFinal) {
     auto definition = Definition();
     EXPECT_TRUE(registry.Register(definition));

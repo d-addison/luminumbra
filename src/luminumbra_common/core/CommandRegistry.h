@@ -125,7 +125,11 @@ public:
                     const std::vector<std::string>& arguments = {},
                     Context context = {});
     Result Submit(std::string_view line, Context context = {});
-    std::string Help(std::string_view name, bool query_availability = true) const;
+    // Usage, description and the current refusal, if any.
+    std::string Help(std::string_view name) const;
+    // Also states authority and permission. Skip the availability query while
+    // reporting an input error.
+    std::string Help(std::string_view name, bool query_availability) const;
     std::vector<std::string> Complete(std::string_view prefix) const;
     std::vector<std::string>
     CompleteArgument(std::string_view name, std::size_t index, std::string_view prefix) const;
