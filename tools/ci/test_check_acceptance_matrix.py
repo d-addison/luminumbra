@@ -19,7 +19,7 @@ _CHILD_TIMEOUT = 12
 _CHILD_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
 _CHILD_DEADLINE_CAP = 600
 _LOCAL_PARTITIONS = 64
-_PUBLIC_TREE_PARTITIONS = 8
+_PUBLIC_TREE_PARTITIONS = 16
 _PHASE_LIMIT = 768
 _phase_records = 0
 
@@ -7042,6 +7042,14 @@ class AcceptanceMatrixPublicTreeTests(_PhaseCase):
         self.check_partition(7)
 
 
+for _public_tree_split in range(8, _PUBLIC_TREE_PARTITIONS):
+    def _public_tree_case(self, number=_public_tree_split) -> None:
+        self.check_partition(number)
+    _public_tree_case.__name__ = f"test_partition_{_public_tree_split}"
+    _public_tree_case._contract_origin = f"test_partition_{_public_tree_split - 8}"
+    setattr(AcceptanceMatrixPublicTreeTests, f"test_partition_{_public_tree_split}", _public_tree_case)
+
+
 class PublicTreeScanTests(_PhaseCase):
     def test_binary_files_only_read_the_classification_prefix(self) -> None:
         reads: list[int] = []
@@ -9554,7 +9562,7 @@ watchdog.join()
         partitions = []
         for name, command in blocks:
             if name.startswith("AcceptanceMatrixPublicTreeContract"):
-                selector = re.search(r'AcceptanceMatrixPublicTreeTests\.test_partition_[0-7]', command)
+                selector = re.search(r'AcceptanceMatrixPublicTreeTests\.test_partition_(?:1[0-5]|[0-9])\b', command)
                 self.assertIsNotNone(selector, name)
                 native.extend(test.id() for test in loader.loadTestsFromName(selector[0], sys.modules[__name__]))
             else:
@@ -9565,7 +9573,7 @@ watchdog.join()
                 native.extend(test.id() for test in contract_suite(number))
             self.assertRegex(cmake, rf'set_tests_properties\(\s*{name}\s+PROPERTIES LABELS "hygiene;tools" TIMEOUT 30\)'
                              if not name.startswith("AcceptanceMatrixPublicTreeContract") else
-                             r'AcceptanceMatrixPublicTreeContract8\s+PROPERTIES LABELS "hygiene;tools" TIMEOUT 30\)')
+                             r'AcceptanceMatrixPublicTreeContract16\s+PROPERTIES LABELS "hygiene;tools" TIMEOUT 30\)')
         selected.extend(test.id() for case in (AcceptanceMatrixPublicTreeTests,)
                         for test in loader.loadTestsFromTestCase(case))
         matrix = repository_matrix()

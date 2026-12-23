@@ -1774,9 +1774,8 @@ void WaterSystem::update(entt::registry& registry,
         WaterDetailLevel level;
     };
     std::vector<ResizeRequest> resize_requests;
-    // Preserve the historical active-map order and deterministic initialization cap.
+    // Select uninitialized chunks in canonical ChunkID order across STL implementations.
     std::vector<Chunk*> to_init;
-    bool init_cap_reached = false;
     const auto chunk_less = [](const Chunk* lhs, const Chunk* rhs) {
         return lhs->get_id() < rhs->get_id();
     };
@@ -1810,9 +1809,10 @@ void WaterSystem::update(entt::registry& registry,
                     resize_requests.push_back(request);
                 }
             }
-        } else if (deterministic_authority) {
+        } else {
             // Live admission retains only the six lowest ids, so selection storage
-            // stays bounded even with a large participating set. Boot keeps all candidates.
+            // stays bounded and STL-independent even with a large participating set.
+            // Boot-settle mode keeps all pending candidates so boot can reach its fixed point.
             if (m_boot_settle_mode || to_init.size() < MAX_WATER_INITS_PER_TICK) {
                 to_init.push_back(chunk_ptr.get());
                 if (!m_boot_settle_mode)
@@ -1822,19 +1822,9 @@ void WaterSystem::update(entt::registry& registry,
                 to_init.back() = chunk_ptr.get();
                 std::push_heap(to_init.begin(), to_init.end(), chunk_less);
             }
-        } else if (!init_cap_reached) {
-            //  boot-settle mode: no init cap — seed the ENTIRE pending backlog this
-            // call so the boot settle can reach its fixed point (see SetBootSettleMode).
-            if (!m_boot_settle_mode &&
-                static_cast<int>(to_init.size()) >= MAX_WATER_INITS_PER_TICK) {
-                init_cap_reached = true; // same cap as the old water_inits_this_tick counter
-            } else {
-                to_init.push_back(chunk_ptr.get());
-            }
         }
     }
-    if (deterministic_authority)
-        std::sort(to_init.begin(), to_init.end(), chunk_less);
+    std::sort(to_init.begin(), to_init.end(), chunk_less);
     if (!resize_requests.empty()) {
         std::sort(resize_requests.begin(),
                   resize_requests.end(),

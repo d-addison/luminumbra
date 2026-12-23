@@ -29,12 +29,12 @@ def templates():
 
 
 def cmake_sources():
-    for path in sorted(ROOT.rglob("*")):
-        if any(part in SKIPPED or part == "build" or part == "scratch" for part in
-               path.relative_to(ROOT).parts):
-            continue
-        if path.is_file() and (path.name == "CMakeLists.txt" or path.suffix == ".cmake"):
-            yield path
+    skipped = SKIPPED | {"build", "scratch"}
+    for directory, children, files in os.walk(ROOT):
+        children[:] = sorted(c for c in children if c not in skipped)
+        for name in sorted(files):
+            if name == "CMakeLists.txt" or name.endswith(".cmake"):
+                yield Path(directory, name)
 
 
 def configuring_files(template):

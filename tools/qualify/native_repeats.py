@@ -246,7 +246,10 @@ def argv_problem(argv: Sequence[str], job_dir: Path | str | None = None) -> str 
     case = argv[1][len("--gtest_filter="):]
     if NAME_PATTERN.fullmatch(case) is None:
         return "gtest filter is not one exact name"
-    if job_dir is not None and argv[2] != f"--gtest_output=json:{job_dir}/gtest.json":
+    if job_dir is not None and argv[2] not in {
+        f"--gtest_output=json:{Path(job_dir) / 'gtest.json'}",
+        f"--gtest_output=json:{job_dir}/gtest.json",
+    }:
         return "gtest output is not the job's gtest.json"
     if argv[2].split(":", 1)[0] != "--gtest_output=json" or argv[3] != "--gtest_catch_exceptions=0":
         return "unexpected gtest flag"

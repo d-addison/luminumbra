@@ -1642,7 +1642,10 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertIn(f"docs/release-gates/verdicts/v{VERSION}/", results["native-verdicts"].detail)
 
     def test_tagged_verdict_ignores_other_extensions_and_accepts_size_boundary(self):
-        data = (self.verdicts / "timelapse.json").read_bytes().ljust(verifier.gates.VERDICT_LIMIT, b" ")
+        raw = (self.verdicts / "timelapse.json").read_bytes()
+        self.assertGreater(verifier.gates.VERDICT_LIMIT, len(raw))
+        limit = len(raw) + 64
+        data = raw.ljust(limit, b" ")
         (self.verdicts / "timelapse.json").write_bytes(data)
         self.scenario["tagged_verdicts"] = {"notes.txt": b"ignored", "timelapse.json": data}
         prefix = f"docs/release-gates/verdicts/v{VERSION}/"
@@ -1651,7 +1654,8 @@ class VerifyReleaseTests(unittest.TestCase):
             f"100755 blob {FakeRunner.verdict_blob('timelapse.json')}\t{prefix}timelapse.json\0"
         ).encode(), "")
         self.scenario["verdict_size"] = (0, f"{len(data)}\r\n".encode(), "")
-        result = self.run_with()["native-verdicts"]
+        with mock.patch.object(verifier.gates, "VERDICT_LIMIT", limit):
+            result = self.run_with()["native-verdicts"]
         self.assertEqual(result.status, "PASS", result.detail)
 
     def test_tagged_smoke_size_bound_is_distinct_and_checked_before_read(self):

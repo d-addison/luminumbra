@@ -2,13 +2,16 @@
 """Deterministic tests and the live repository check for tools/ci/check_shader_refs.py."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import atexit
 import errno
+import functools
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +34,15 @@ def names(text):
     return [match.group(1) for match in MODULE.NAME.finditer(text)]
 
 
+@functools.lru_cache(maxsize=1)
+def _git_template():
+    directory = tempfile.TemporaryDirectory()
+    atexit.register(directory.cleanup)
+    root = Path(directory.name)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    return root / ".git"
+
+
 def repository(files, allowed=()):
     """Build a throwaway git repository; `allowed` is a list of allowlist entries."""
     directory = tempfile.TemporaryDirectory()
@@ -41,7 +53,7 @@ def repository(files, allowed=()):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    shutil.copytree(_git_template(), root / ".git")
     subprocess.run(["git", "add", "-A"], cwd=root, check=True)
     return directory, root
 
