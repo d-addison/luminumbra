@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -32,6 +33,9 @@ class GameSession;
 }
 
 namespace Luminumbra::Client::App {
+
+// Capture the menu back buffer before compositing the developer overlay.
+bool WritePixelBufferPpm(const std::filesystem::path& shot, int width, int height);
 
 // One full-size RGBA8 backdrop. Release it while the window context is current.
 class MenuSceneImage {

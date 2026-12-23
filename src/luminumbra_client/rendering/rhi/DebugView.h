@@ -1,0 +1,99 @@
+#pragma once
+
+#include "../DiagnosticCapture.h"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace Luminumbra::Rendering {
+struct GBuffer;
+struct RenderContext;
+class Shader;
+
+namespace Rhi {
+
+namespace Gl {
+class InspectorImage;
+}
+
+// A borrow identifies one publication, even when a later frame reuses the same storage.
+// Only the image bridge can resolve it. Copies never extend the lifetime of a texture.
+class InspectorImageView {
+public:
+    explicit operator bool() const {
+        return !image_.expired();
+    }
+
+private:
+    friend class Gl::InspectorImage;
+    std::weak_ptr<const std::uint32_t> image_;
+};
+
+// Render-thread storage for the fullscreen overlay, deferred replay and retained inspector.
+// The owner and its context must outlive every active capture and surface scope.
+class DebugView {
+public:
+    DebugView();
+    ~DebugView();
+    DebugView(const DebugView&) = delete;
+    DebugView& operator=(const DebugView&) = delete;
+
+    void init_shader(const std::filesystem::path& root_path);
+    void reset_shader();
+    void init_buffers();
+    void destroy_buffers();
+    void execute(const RenderContext& ctx, int view);
+
+    class SurfaceFrame {
+    public:
+        SurfaceFrame(const RenderContext& ctx, const GBuffer& gbuffer, bool replay = false);
+        bool ready() const;
+        ~SurfaceFrame();
+        SurfaceFrame(const SurfaceFrame&) = delete;
+        SurfaceFrame& operator=(const SurfaceFrame&) = delete;
+
+    private:
+        DebugView* owner_ = nullptr;
+        int exceptions_ = 0;
+    };
+
+    static Shader* surface_variant(Shader* base, bool ladder);
+    static void unsupported_surface();
+    static bool replaying();
+    static void replay_depth_policy();
+
+    struct InspectorPixel {
+        DiagnosticId id{};
+        std::array<float, 4> albedo{};
+        std::array<float, 4> normal_depth{};
+    };
+    static_assert(sizeof(InspectorPixel) == 48);
+    static std::string join(std::string_view table, const DiagnosticId& id);
+
+    class Frame;
+    std::shared_ptr<Frame> begin_frame(const RenderContext& ctx);
+    static void end_frame(std::shared_ptr<Frame>& frame, const RenderContext& ctx);
+    void invalidate();
+    void release_if_disabled();
+
+private:
+    struct SurfaceState;
+    std::unique_ptr<SurfaceState> m_surface;
+    struct Snapshot;
+    std::unique_ptr<Snapshot> m_snapshot;
+    bool prepare_inspector_storage();
+    void finish_frame(const RenderContext& ctx);
+    bool retain_images(const RenderContext& ctx);
+    void inspect_snapshot(const RenderContext& ctx);
+    void bind_sources(const RenderContext& ctx, Shader& shader, int view);
+    std::unique_ptr<Shader> m_shader;
+    std::unique_ptr<Shader> m_contribution_shader;
+    std::uint32_t m_vao = 0;
+};
+
+} // namespace Rhi
+} // namespace Luminumbra::Rendering

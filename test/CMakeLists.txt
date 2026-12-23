@@ -299,6 +299,7 @@ luminumbra_configure_first_party_target(graphics_preset_classifier_test)
 add_executable(hardware_info_test
     client/HardwareInfo_test.cpp
     ../src/luminumbra_client/core/HardwareInfo.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/AdapterIdentity.cpp
     ../src/luminumbra_common/core/GraphicsPresetClassifier.cpp)
 target_include_directories(hardware_info_test PRIVATE support/hardware_info ../src)
 target_link_libraries(hardware_info_test PRIVATE gtest_main)
@@ -834,6 +835,7 @@ add_test(NAME SurfaceWeather COMMAND surface_weather_test)
 set(_browser_fixture "${CMAKE_CURRENT_BINARY_DIR}/kit-browser")
 add_executable(kit_browser_test client/kit_browser_test.cpp
     rendering/cluster_lod_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/StaticPreview.cpp
     ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
 target_include_directories(kit_browser_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(kit_browser_test PRIVATE
@@ -1508,6 +1510,9 @@ add_executable(render_smoke_test
     rendering/rhi_8r_test.cpp
     rendering/rhi_8d_test.cpp
     rendering/rhi_8b_test.cpp
+    rendering/rhi_8t_test.cpp
+    rendering/rhi_10q_test.cpp
+    rendering/rhi_program_inspection_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
     rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp
@@ -1518,6 +1523,7 @@ add_executable(render_smoke_test
     rendering/WaterfallSiteSheetGl_test.cpp
     rendering/FarWorldWaterGl_test.cpp
     rendering/SkyAtmosphereLutGl_test.cpp
+    rendering/rhi_atmosphere_test.cpp
     rendering/AsyncReadbackRingTestPeer.h
     rendering/TerrainCullingTestPeer.h
 )
@@ -1741,6 +1747,9 @@ add_executable(pass_context_test
     rendering/rhi_8u_test.cpp
     rendering/rhi_8f_test.cpp
     rendering/rhi_8j_test.cpp
+    rendering/rhi_loading_test.cpp
+    rendering/rhi_adapter_identity_test.cpp
+    rendering/rhi_asset_texture_test.cpp
     rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp

@@ -1197,7 +1197,7 @@ class ShaderManifestTests(unittest.TestCase):
                                   r'if \(ladder\) \{\s*defines.emplace_back\("LUMINUMBRA_FAR_WORLD_LADDER 1"\);')
         self.assertEqual(manifest.variants["ids_ladder"].defines, (*manifest.variants["ids"].defines,
                                                                    *manifest.variants["ladder"].defines))
-        debug = shaders.read_source(ROOT / "src/luminumbra_client/rendering/passes/DebugViewPass.cpp")
+        debug = shaders.read_source(ROOT / "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp")
         self.assertRegex(debug, r'defines\{"LUMIN_DIAG_SURFACE 1"\};\s*if \(ladder\) \{\s*'
                                 r'defines.emplace_back\("LUMINUMBRA_FAR_WORLD_LADDER 1"\);')
         self.assertEqual(manifest.variants["surface_ladder"].defines, (*manifest.variants["surface"].defines,

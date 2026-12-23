@@ -36,6 +36,7 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Core
     ${CMAKE_CURRENT_LIST_DIR}/core/HardwareInfo.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/StbImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
     # Audio
@@ -130,6 +131,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderPipeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderResourceRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ResourceStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AdapterIdentity.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AssetTexture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GraphicsDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GBufferDraw.cpp
@@ -138,11 +141,13 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/StaticDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GlassDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AtlasBake.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Atmosphere.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/TerrainPool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PlantDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FoliageDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalBoxDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/LoadingDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
@@ -151,6 +156,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/UiPrograms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DrawResources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ReadPixels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CoverageCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugView.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParityTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
@@ -161,6 +169,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ProgramInspection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderSource.cpp

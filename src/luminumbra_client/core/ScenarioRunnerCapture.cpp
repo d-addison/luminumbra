@@ -6,7 +6,6 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "core/ScenarioRunnerImpl.h"
 
@@ -29,6 +28,7 @@
 #include "rendering/WeatherRenderBridge.h"
 #include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/WaterPass.h"
+#include "rendering/rhi/ReadPixels.h"
 
 #include <algorithm>
 #include <array>
@@ -72,11 +72,9 @@ SkyPixelMask ReadScenarioSkyMask(const Luminumbra::Rendering::RenderPipeline& pi
     if (!DiagnosticReadbackBudget(extent, retained_bytes)) {
         return {};
     }
-    const DiagnosticTargets unused_ids;
-    DiagnosticGlSource source(pipeline.gbuffer(), unused_ids, extent);
     // At most 16M float depth samples (64 MiB), admitted before allocation.
     std::vector<float> depth(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
-    if (!source.read_aov(DiagnosticAov::Depth, depth)) {
+    if (!Rhi::read_capture_depth(pipeline.gbuffer(), {extent.width, extent.height}, depth)) {
         return {};
     }
     // No forward submissions means no water coverage to merge. In particular,
@@ -310,7 +308,7 @@ struct ScenarioRunnerImpl::RuntimeWorldSweepBackend {
         glfwGetFramebufferSize(runner.window, &width, &height);
         if (glfwWindowShouldClose(runner.window) || width != kCapturePinnedWidth ||
             height != kCapturePinnedHeight || actual_tick() != step.simulation_tick ||
-            glGetError() != GL_NO_ERROR) {
+            Rendering::Rhi::capture_error()) {
             return false;
         }
         ready = pipeline.diagnostic_capture_refusal().empty() &&
@@ -336,7 +334,7 @@ struct ScenarioRunnerImpl::RuntimeWorldSweepBackend {
         const auto name = "frame-" + std::to_string(step.frame_index) + ".ppm";
         const auto path = output / name;
         if (!runner.writeScenarioBackbuffer(path, kCapturePinnedWidth, kCapturePinnedHeight) ||
-            glGetError() != GL_NO_ERROR) {
+            Rendering::Rhi::capture_error()) {
             return {};
         }
         // Exactly the completed-frame A4 bundle, including its own capture
@@ -472,6 +470,15 @@ bool ScenarioRunnerImpl::scenarioCaptureReady(int width, int height) {
     return true;
 }
 
+bool ScenarioRunnerImpl::readScenarioPixels(int width,
+                                            int height,
+                                            std::vector<unsigned char>& pixels) {
+    if (!Rendering::Rhi::read_backbuffer_rgb8(width, height, pixels)) {
+        return refuseScenarioCapture("scenario_color_readback_unavailable");
+    }
+    return true;
+}
+
 bool ScenarioRunnerImpl::writeScenarioPixels(const std::filesystem::path& path,
                                              int width,
                                              int height,
@@ -512,7 +519,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
     //  run the entire deterministic capture matrix
     // (times-of-day x angles x weather x season) in ONE synchronous pass
     // once the world is ready, then self-complete. The render_and_read
-    // hook owns render_frame + present + glReadPixels so the harness stays
+    // hook owns rendering, readback and presentation so the harness stays
     // GL-context-free.: drives the existing one-way bridges,
     // never writes world_hash.
     if (scenario_config.world_visual_sweep() && scenario_ready && !world_visual_sweep_done &&
@@ -547,7 +554,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             Luminumbra::Rendering::RenderPipeline::CaptureCleanup frame_cleanup(renderPipeline);
             LUMIN_PROFILE_FRAME_N("Client capture");
             LUMIN_PROFILE_ZONE_N("Client capture frame");
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            Rendering::Rhi::clear_capture_frame();
             if (stream_world) {
                 gameSession->GetWorldSystem()->update(gameSession->GetRegistry(),
                                                       Luminumbra::Vec3(g_camera->Position),
@@ -583,18 +590,11 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                 return false;
             }
             glfwGetFramebufferSize(window, &w, &h);
-            if (w <= 0 || h <= 0 ||
-                static_cast<std::size_t>(w) >
-                    out_pixels.max_size() / static_cast<std::size_t>(h) / 3u) {
+            if (!Rendering::Rhi::read_backbuffer_rgb8(w, h, out_pixels)) {
                 renderPipeline.discard_gpu_pass_timing_presentation();
                 renderPipeline.end_diagnostic_capture();
                 return false;
             }
-            out_pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u, 0u);
-            glReadBuffer(GL_BACK);
-            glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            // glReadPixels itself synchronizes; no explicit glFinish needed.
-            glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, out_pixels.data());
             // Deferred attachments still belong to the backbuffer just read.
             if (!attribution_dir.empty() &&
                 !renderPipeline.capture_terrain_coverage(attribution_dir)) {
@@ -982,11 +982,20 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
                 (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
                 return;
             }
-            WaterCausticsSample caustics_sample = SampleBackbufferWaterLuminance(
+            auto caustics_sample = SampleBackbufferWaterLuminance(
                 sky_mask, sample_width, sample_height, elapsed_play_seconds);
-            caustics_sample.texture_mean_abs_delta = SampleCausticsTextureDelta(
-                renderPipeline.water_caustics_texture(), water_caustics_previous_texels);
-            water_caustics_samples.push_back(caustics_sample);
+            if (!caustics_sample) {
+                (void)refuseScenarioCapture("scenario_color_readback_unavailable");
+                return;
+            }
+            const auto delta = SampleCausticsTextureDelta(renderPipeline.water_caustics_slice(),
+                                                          water_caustics_previous_texels);
+            if (!delta) {
+                (void)refuseScenarioCapture("scenario_caustics_readback_unavailable");
+                return;
+            }
+            caustics_sample->texture_mean_abs_delta = *delta;
+            water_caustics_samples.push_back(*caustics_sample);
             water_caustics_next_sample_seconds = elapsed_play_seconds + 1.0;
         }
         // Main capture (top-down framing) at 50% progress.
@@ -1004,18 +1013,10 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
                     return;
                 }
 
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
 
                 if (writeScenarioPixels(scenario_config.artifact_dir /
                                             "screenshots/water-visual.ppm",
@@ -1098,18 +1099,10 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
                     return;
                 }
 
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
 
                 // Correlate the reflective upper water band against the
                 // same sky reference the water shader uses for SSR
@@ -1166,18 +1159,10 @@ void ScenarioRunnerImpl::captureMaterialVisual(std::chrono::steady_clock::time_p
                     return;
                 }
 
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
 
                 const std::string screenshot_path = "screenshots/material-visual.ppm";
                 const std::string heatmap_path = "screenshots/material-id-heatmap.ppm";
@@ -1221,18 +1206,10 @@ void ScenarioRunnerImpl::captureSkyboxVisual(std::chrono::steady_clock::time_poi
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
 
                 double sun_screen_x = 0.0;
                 double sun_screen_y = 0.0;
@@ -1283,18 +1260,10 @@ void ScenarioRunnerImpl::captureWeatherVisual(std::chrono::steady_clock::time_po
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
                 WeatherPixelStats stats =
                     AnalyzeWeatherPixels(frame_pixels, screenshot_width, screenshot_height);
                 stats.atmosphere = ResolvedAtmosphereToJson(renderPipeline);
@@ -1353,11 +1322,10 @@ void ScenarioRunnerImpl::captureLightningStrike(std::chrono::steady_clock::time_
             int sw = 0, sh = 0;
             glfwGetFramebufferSize(window, &sw, &sh);
             if (sw > 0 && sh > 0) {
-                std::vector<unsigned char> frame_pixels(static_cast<std::size_t>(sw) *
-                                                        static_cast<std::size_t>(sh) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(sw, sh, frame_pixels)) {
+                    return;
+                }
                 const auto stats =
                     Luminumbra::Client::ScenarioHarness::AnalyzeStrikePixels(frame_pixels, sw, sh);
                 if (capture_neighbor) {
@@ -1416,18 +1384,10 @@ void ScenarioRunnerImpl::captureCloudShadow(std::chrono::steady_clock::time_poin
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
                 const Luminumbra::Client::ScenarioHarness::CloudShadowPixelStats stats =
                     Luminumbra::Client::ScenarioHarness::AnalyzeCloudShadowPixels(
                         frame_pixels, screenshot_width, screenshot_height);
@@ -1539,18 +1499,10 @@ void ScenarioRunnerImpl::captureParticleDeterminism(std::chrono::steady_clock::t
                 int screenshot_height = 0;
                 glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
                 if (screenshot_width > 0 && screenshot_height > 0) {
-                    std::vector<unsigned char> frame_pixels(
-                        static_cast<std::size_t>(screenshot_width) *
-                        static_cast<std::size_t>(screenshot_height) * 3u);
-                    glReadBuffer(GL_BACK);
-                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                    glReadPixels(0,
-                                 0,
-                                 screenshot_width,
-                                 screenshot_height,
-                                 GL_RGB,
-                                 GL_UNSIGNED_BYTE,
-                                 frame_pixels.data());
+                    std::vector<unsigned char> frame_pixels;
+                    if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                        return;
+                    }
                     const std::string screenshot_path = "screenshots/particle-determinism.ppm";
                     if (writeScenarioPixels(scenario_config.artifact_dir / screenshot_path,
                                             screenshot_width,
@@ -1586,11 +1538,10 @@ void ScenarioRunnerImpl::captureAtmosMotion(std::chrono::steady_clock::time_poin
             int mh = 0;
             glfwGetFramebufferSize(window, &mw, &mh);
             if (mw > 0 && mh > 0) {
-                std::vector<unsigned char> mpx(static_cast<std::size_t>(mw) *
-                                               static_cast<std::size_t>(mh) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, mw, mh, GL_RGB, GL_UNSIGNED_BYTE, mpx.data());
+                std::vector<unsigned char> mpx;
+                if (!readScenarioPixels(mw, mh, mpx)) {
+                    return;
+                }
                 char name[32];
                 std::snprintf(
                     name, sizeof(name), "motion/frame_%03d.ppm", atmos_motion_frame_index);
@@ -1666,12 +1617,10 @@ void ScenarioRunnerImpl::captureFoliageVisual(std::chrono::steady_clock::time_po
                                        : "screenshots/foliage-instancing.ppm";
         glfwGetFramebufferSize(window, &sample.width, &sample.height);
         if (sample.width > 0 && sample.height > 0) {
-            std::vector<unsigned char> pixels(static_cast<std::size_t>(sample.width) *
-                                              static_cast<std::size_t>(sample.height) * 3u);
-            glReadBuffer(GL_BACK);
-            glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(
-                0, 0, sample.width, sample.height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+            std::vector<unsigned char> pixels;
+            if (!readScenarioPixels(sample.width, sample.height, pixels)) {
+                return;
+            }
             sample.sampled = writeScenarioPixels(scenario_config.artifact_dir / sample.screenshot,
                                                  sample.width,
                                                  sample.height,
@@ -1787,18 +1736,10 @@ void ScenarioRunnerImpl::capturePrecipitation(std::chrono::steady_clock::time_po
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
                 const PrecipPixelStats stats =
                     AnalyzePrecipPixels(frame_pixels, screenshot_width, screenshot_height);
                 if (capture_calm) {
@@ -1883,18 +1824,10 @@ void ScenarioRunnerImpl::captureTimeOfDaySweep(std::chrono::steady_clock::time_p
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
                 TimeOfDayPixelStats stats =
                     AnalyzeTimeOfDayPixels(frame_pixels, screenshot_width, screenshot_height);
                 stats.atmosphere = ResolvedAtmosphereToJson(renderPipeline);
@@ -1997,18 +1930,10 @@ void ScenarioRunnerImpl::capturePlayerView(std::chrono::steady_clock::time_point
                     return;
                 }
 
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
 
                 // Horizon row: project the camera's horizontal
                 // forward direction (the eye-level horizon) into
@@ -2138,18 +2063,10 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                         return;
                     }
 
-                    std::vector<unsigned char> frame_pixels(
-                        static_cast<std::size_t>(screenshot_width) *
-                        static_cast<std::size_t>(screenshot_height) * 3u);
-                    glReadBuffer(GL_BACK);
-                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                    glReadPixels(0,
-                                 0,
-                                 screenshot_width,
-                                 screenshot_height,
-                                 GL_RGB,
-                                 GL_UNSIGNED_BYTE,
-                                 frame_pixels.data());
+                    std::vector<unsigned char> frame_pixels;
+                    if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                        return;
+                    }
 
                     // Eye-level horizon row (same construction
                     // as the player-view gate).
@@ -2382,18 +2299,10 @@ void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::tim
                     return;
                 }
                 // Matching masks bound each colour allocation to 4096 x 4096 x 3 bytes.
-                std::vector<unsigned char> frame_pixels(
-                    static_cast<std::size_t>(screenshot_width) *
-                    static_cast<std::size_t>(screenshot_height) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0,
-                             0,
-                             screenshot_width,
-                             screenshot_height,
-                             GL_RGB,
-                             GL_UNSIGNED_BYTE,
-                             frame_pixels.data());
+                std::vector<unsigned char> frame_pixels;
+                if (!readScenarioPixels(screenshot_width, screenshot_height, frame_pixels)) {
+                    return;
+                }
 
                 SkinnedMeshDiffStats diff;
                 if (want_capture_b) {
@@ -2611,11 +2520,10 @@ void ScenarioRunnerImpl::captureShowcaseVideo(std::chrono::steady_clock::time_po
             int vw = 0, vh = 0;
             glfwGetFramebufferSize(window, &vw, &vh);
             if (vw > 0 && vh > 0) {
-                std::vector<unsigned char> vpx(static_cast<std::size_t>(vw) *
-                                               static_cast<std::size_t>(vh) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, vpx.data());
+                std::vector<unsigned char> vpx;
+                if (!readScenarioPixels(vw, vh, vpx)) {
+                    return;
+                }
                 char vname[40];
                 std::snprintf(vname, sizeof(vname), "motion/frame_%03d.ppm", showcase_video_frame);
                 if (writeScenarioPixels(scenario_config.artifact_dir / vname, vw, vh, vpx)) {
@@ -2664,18 +2572,10 @@ void ScenarioRunnerImpl::captureCreatureSlice(std::chrono::steady_clock::time_po
                 // creature-vs-terrain color delta so a
                 // visually broken-but-functional frame fails.
                 {
-                    std::vector<unsigned char> comp_pixels(
-                        static_cast<std::size_t>(screenshot_width) *
-                        static_cast<std::size_t>(screenshot_height) * 3u);
-                    glReadBuffer(GL_BACK);
-                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                    glReadPixels(0,
-                                 0,
-                                 screenshot_width,
-                                 screenshot_height,
-                                 GL_RGB,
-                                 GL_UNSIGNED_BYTE,
-                                 comp_pixels.data());
+                    std::vector<unsigned char> comp_pixels;
+                    if (!readScenarioPixels(screenshot_width, screenshot_height, comp_pixels)) {
+                        return;
+                    }
                     Luminumbra::Vec3 creature_world = creature_slice_scene.creature_position;
                     if (gameSession->GetRegistry().valid(creature_slice_scene.creature)) {
                         if (const auto* tf =

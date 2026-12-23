@@ -6,6 +6,7 @@
 #include "debug/widgets/RenderControlWidgets.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/rhi/ImGuiBackend.h"
+#include "rendering/rhi/gl/InspectorImage.h"
 
 #include <gtest/gtest.h>
 #include <imgui.h>
@@ -495,11 +496,13 @@ TEST(DeveloperConsoleUi, InspectorBorrowsTheCurrentSnapshotAndZoomIndependently)
     auto& control = Luminumbra::Rendering::DebugViewPass::controls();
     const auto snapshot = control.image_texture;
     const auto zoom = control.zoom_texture;
-    control.image_texture = 17;
-    control.zoom_texture = 31;
+    Luminumbra::Rendering::Rhi::Gl::InspectorImage image;
+    Luminumbra::Rendering::Rhi::Gl::InspectorImage sample;
+    control.image_texture = image.publish(17);
+    control.zoom_texture = sample.publish(31);
     EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Snapshot).GetTexID(), 17u);
     EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Zoom).GetTexID(), 31u);
-    control.image_texture = 0;
+    image.reset();
     EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Snapshot).GetTexID(), 0u);
     EXPECT_EQ(Backend::inspector_image(Backend::Inspector::Zoom).GetTexID(), 31u);
     control.image_texture = snapshot;
