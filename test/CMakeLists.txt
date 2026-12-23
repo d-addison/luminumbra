@@ -1033,7 +1033,7 @@ add_executable(dlss_ray_reconstruction_test rendering/dlss_ray_reconstruction_te
 target_compile_definitions(dlss_ray_reconstruction_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(dlss_ray_reconstruction_test PRIVATE
-    gtest_main luminumbra_hybrid_lighting raster_reflections_test_support
+    gtest_main luminumbra_hybrid_lighting
     motion_fixture_support nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(dlss_ray_reconstruction_test)
 luminumbra_pin_fp_determinism(dlss_ray_reconstruction_test)
