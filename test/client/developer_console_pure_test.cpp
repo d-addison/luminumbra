@@ -17,7 +17,12 @@
 #include <atomic>
 #include <limits>
 #include <map>
+#include <span>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 using namespace Luminumbra::Client::Debug;
 using namespace Luminumbra::Client::App;
@@ -815,6 +820,194 @@ TEST_F(EngineCommandsFixture, TickQueueRefusesOverflowAndRechecksAvailabilityAtT
     enabled = true;
     EXPECT_EQ(registry.Submit("world.adjust true 1 on", host).status, Engine::Status::Denied);
     EXPECT_FALSE(registry.ApplyTick(0).accepted);
+}
+
+TEST_F(EngineCommandsFixture, ModulesRegisterOnceAsAWholeBeforeAndAfterSealing) {
+    ASSERT_TRUE(registry.Register(Definition("host.adjust")));
+    const std::vector<Engine::Definition> batch{Definition("mod.a"), Definition("mod.b")};
+    ASSERT_TRUE(registry.RegisterForModule("mod", batch));
+    registry.Seal();
+    // Every refusal leaves the inventory unchanged.
+    const auto inventory = registry.Complete("");
+    const auto refused = [&](std::string_view owner, std::vector<Engine::Definition> definitions) {
+        EXPECT_FALSE(registry.RegisterForModule(owner, definitions)) << owner;
+        EXPECT_EQ(registry.Complete(""), inventory) << owner;
+    };
+    refused("mod", {Definition("mod.c")});
+    refused("late", {});
+    refused("", {Definition("late.a")});
+    refused("late mod", {Definition("late.a")});
+    refused(std::string(Engine::Registry::MaxModuleName + 1, 'a'), {Definition("late.a")});
+    refused("late", {Definition("late.a"), Definition("host.adjust")});
+    refused("late", {Definition("late.a"), Definition("late.a")});
+    auto invalid = Definition("late.b");
+    invalid.execute = nullptr;
+    refused("late", {Definition("late.a"), invalid});
+    std::vector<Engine::Definition> many;
+    for (std::size_t i = 0; i + inventory.size() <= Engine::Registry::MaxCommands; ++i)
+        many.push_back(Definition("late.n" + std::to_string(i)));
+    refused("late", many);
+    const std::vector<Engine::Definition> late{Definition("late.a")};
+    ASSERT_TRUE(registry.RegisterForModule("late", late));
+    EXPECT_EQ(registry.Submit("late.a true 1 on").status, Engine::Status::Ok);
+    EXPECT_FALSE(registry.UnregisterModule(""));
+    EXPECT_TRUE(registry.UnregisterModule("missing"));
+    ASSERT_TRUE(registry.UnregisterModule("mod"));
+    EXPECT_EQ(registry.Complete(""), (std::vector<std::string>{"host.adjust", "late.a"}));
+    EXPECT_EQ(registry.Submit("mod.a true 1 on").status, Engine::Status::UnknownCommand);
+    EXPECT_TRUE(registry.Help("mod.a").empty());
+    EXPECT_EQ(registry.Submit("host.adjust true 1 on").status, Engine::Status::Ok);
+    EXPECT_EQ(registry.Submit("late.a true 1 on").status, Engine::Status::Ok);
+    EXPECT_TRUE(registry.RegisterForModule("mod", batch));
+    EXPECT_EQ(effects, 3);
+}
+
+TEST_F(EngineCommandsFixture, UnloadCancelsOnlyItsOwnQueuedCommands) {
+    const auto authoritative = [&](const std::string& name) {
+        auto definition = Definition(name);
+        definition.authority = Engine::Authority::Authoritative;
+        return definition;
+    };
+    // The removed owner sits first, so every later definition changes position.
+    ASSERT_TRUE(registry.RegisterForModule("mod", std::vector{authoritative("mod.adjust")}));
+    ASSERT_TRUE(registry.RegisterForModule("kept", std::vector{authoritative("kept.adjust")}));
+    ASSERT_TRUE(registry.SealForTicks());
+    const Engine::Context host{Engine::EntryPoint::Headless, Engine::Authority::Authoritative};
+    ASSERT_EQ(registry.Submit("mod.adjust true 1 on", host).status, Engine::Status::Queued);
+    ASSERT_EQ(registry.Submit("kept.adjust true 2 on", host).status, Engine::Status::Queued);
+    ASSERT_EQ(registry.Submit("mod.adjust true 3 on", host).status, Engine::Status::Queued);
+    const auto queries = availability_queries;
+    ASSERT_TRUE(registry.UnregisterModule("mod"));
+    ASSERT_TRUE(registry.UnregisterModule("mod"));
+    ASSERT_TRUE(registry.RegisterForModule("mod", std::vector{authoritative("mod.adjust")}));
+    const auto batch = registry.ApplyTick(1);
+    ASSERT_TRUE(batch.accepted);
+    ASSERT_EQ(batch.entries.size(), 3u);
+    for (const std::size_t index : {0u, 2u}) {
+        EXPECT_EQ(batch.entries[index].name, "mod.adjust");
+        EXPECT_EQ(batch.entries[index].result.status, Engine::Status::Unavailable);
+        EXPECT_EQ(batch.entries[index].result.message, "Command module unloaded");
+        EXPECT_EQ(batch.entries[index].result.tick, 1u);
+    }
+    EXPECT_EQ(batch.entries[1].name, "kept.adjust");
+    EXPECT_EQ(batch.entries[1].result.status, Engine::Status::Ok);
+    EXPECT_EQ(effects, 1);
+    EXPECT_EQ(availability_queries, queries + 1);
+    EXPECT_EQ(std::get<float>(received[1]), 2.0f);
+}
+
+TEST(EngineCommandModules, CallbacksCannotChangeModulesOrExtendTheExecutingQueue) {
+    struct Reentrant {
+        Engine::Registry registry;
+        int attempts = 0;
+        void Attempt() {
+            ++attempts;
+            EXPECT_TRUE(registry.InCallback());
+            EXPECT_FALSE(registry.UnregisterModule("mod"));
+            EXPECT_FALSE(registry.RegisterForModule("late", std::vector{Command("late.run")}));
+            EXPECT_FALSE(registry.ApplyTick(registry.CompletedTick() + 1).accepted);
+            EXPECT_FALSE(registry.RestartTicks(0).accepted);
+        }
+        Engine::Definition Command(const std::string& name) {
+            Engine::Definition definition;
+            definition.name = name;
+            definition.authority = Engine::Authority::Authoritative;
+            definition.state = this;
+            definition.available = [](void* state) {
+                static_cast<Reentrant*>(state)->Attempt();
+                return Engine::Availability{};
+            };
+            definition.execute = [](void* state, const Engine::Invocation& invocation) {
+                auto& self = *static_cast<Reentrant*>(state);
+                self.Attempt();
+                EXPECT_EQ(self.registry.Submit("mod.run", invocation.context).status,
+                          Engine::Status::Unavailable);
+                return Engine::Result{};
+            };
+            return definition;
+        }
+    } state;
+    ASSERT_TRUE(state.registry.RegisterForModule("mod", std::vector{state.Command("mod.run")}));
+    ASSERT_TRUE(state.registry.SealForTicks());
+    const Engine::Context host{Engine::EntryPoint::Headless, Engine::Authority::Authoritative};
+    ASSERT_EQ(state.registry.Submit("mod.run", host).status, Engine::Status::Queued);
+    const auto batch = state.registry.ApplyTick(1);
+    ASSERT_EQ(batch.entries.size(), 1u);
+    EXPECT_EQ(batch.entries[0].result.status, Engine::Status::Ok);
+    EXPECT_GE(state.attempts, 3);
+    EXPECT_EQ(state.registry.PendingCount(), 0u);
+    EXPECT_FALSE(state.registry.InCallback());
+    EXPECT_TRUE(state.registry.UnregisterModule("mod"));
+}
+
+TEST_F(EngineCommandsFixture, RestartingTicksReturnsQueuedWorkAndRebasesTheNextTick) {
+    auto definition = Definition("world.adjust");
+    definition.authority = Engine::Authority::Authoritative;
+    ASSERT_TRUE(registry.Register(definition));
+    EXPECT_FALSE(registry.RestartTicks(4).accepted);
+    ASSERT_TRUE(registry.SealForTicks(9));
+    const Engine::Context host{Engine::EntryPoint::Headless, Engine::Authority::Authoritative};
+    ASSERT_EQ(registry.Submit("world.adjust true 1 on", host).tick, 10u);
+    EXPECT_FALSE(registry.RestartTicks(std::numeric_limits<std::uint64_t>::max()).accepted);
+    EXPECT_EQ(registry.PendingCount(), 1u);
+    const auto cancelled = registry.RestartTicks(4);
+    ASSERT_TRUE(cancelled.accepted);
+    ASSERT_EQ(cancelled.entries.size(), 1u);
+    EXPECT_EQ(cancelled.entries[0].name, "world.adjust");
+    EXPECT_EQ(cancelled.entries[0].result.status, Engine::Status::Unavailable);
+    EXPECT_FALSE(registry.ApplyTick(10).accepted);
+    const auto next = registry.ApplyTick(5);
+    EXPECT_TRUE(next.accepted);
+    EXPECT_TRUE(next.entries.empty());
+    EXPECT_EQ(effects, 0);
+    EXPECT_EQ(registry.CompletedTick(), 5u);
+}
+
+TEST_F(EngineCommandsFixture, ConsoleRoutesOnlyUnknownNamesToTheSession) {
+    auto definition = Definition("game.adjust");
+    definition.authority = Engine::Authority::Authoritative;
+    // A local name always wins, so a module cannot intercept a developer command.
+    auto shadow = Definition("widgets");
+    shadow.authority = Engine::Authority::Authoritative;
+    ASSERT_TRUE(registry.RegisterForModule("game", std::vector{definition, shadow}));
+    ASSERT_TRUE(registry.SealForTicks());
+    auto permission = Engine::Permission::Modify;
+    DeveloperHost host;
+    host.session_commands = [&]() -> const Engine::Registry* {
+        return &registry;
+    };
+    host.submit_session = [&](const std::string& line) {
+        return registry.Submit(
+            line, {Engine::EntryPoint::Console, Engine::Authority::Authoritative, permission});
+    };
+    DeveloperConsole console;
+    console.Initialize(std::move(host));
+
+    const auto queued = console.Submit("game.adjust true 1 on");
+    EXPECT_TRUE(queued.success);
+    EXPECT_NE(queued.message.find("tick 1"), std::string::npos);
+    EXPECT_EQ(registry.PendingCount(), 1u);
+    EXPECT_FALSE(console.Submit("game.adjust true 99 on").success);
+    EXPECT_FALSE(console.Submit("game.missing").success);
+    permission = Engine::Permission::ReadOnly;
+    EXPECT_FALSE(console.Submit("game.adjust true 1 on").success);
+    EXPECT_TRUE(console.Submit("widgets").success);
+    EXPECT_EQ(registry.PendingCount(), 1u);
+    EXPECT_EQ(effects, 0);
+
+    EXPECT_NE(console.HelpText().find("game.adjust"), std::string::npos);
+    EXPECT_EQ(console.Complete("game."), (std::vector<std::string>{"game.adjust"}));
+    EXPECT_EQ(console.Complete("game.adjust t"), (std::vector<std::string>{"game.adjust true"}));
+
+    // Unload while the console holds a queued command.
+    ASSERT_TRUE(registry.UnregisterModule("game"));
+    EXPECT_EQ(console.HelpText().find("game.adjust"), std::string::npos);
+    EXPECT_TRUE(console.Complete("game.").empty());
+    EXPECT_FALSE(console.Submit("game.adjust true 1 on").success);
+    const auto batch = registry.ApplyTick(1);
+    ASSERT_EQ(batch.entries.size(), 1u);
+    console.ReportSessionResults(batch.entries);
+    EXPECT_EQ(effects, 0);
 }
 
 struct CommandBattery {

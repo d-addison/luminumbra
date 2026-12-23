@@ -9,6 +9,18 @@
 
 namespace Luminumbra::Commands {
 namespace {
+// A pending entry whose module unloaded before the tick.
+constexpr std::size_t kCancelled = std::numeric_limits<std::size_t>::max();
+
+bool ValidModule(std::string_view module) {
+    return !module.empty() && module.size() <= Registry::MaxModuleName &&
+           std::all_of(module.begin(), module.end(), [](char character) {
+               return (character >= 'a' && character <= 'z') ||
+                      (character >= 'A' && character <= 'Z') ||
+                      (character >= '0' && character <= '9') || character == '_' ||
+                      character == '.' || character == ':' || character == '-';
+           });
+}
 bool ValidName(std::string_view name, bool namespaced) {
     if (name.empty() || name.size() > Registry::MaxName || name.front() == '.' ||
         name.back() == '.' || name.find("..") != std::string_view::npos ||
@@ -43,18 +55,6 @@ bool ValidArgument(const Argument& argument) {
             return argument.choices.empty();
     }
     return false;
-}
-Result CheckAvailability(const Definition& definition) {
-    if (definition.available) {
-        const auto availability = definition.available(definition.state);
-        if (!availability.available) {
-            return {Status::Unavailable,
-                    availability.reason.empty()
-                        ? "Command unavailable"
-                        : availability.reason.substr(0, Registry::MaxInput)};
-        }
-    }
-    return {};
 }
 Result BoundedResult(const Definition& definition, Result result) {
     const auto limit = definition.extended_output ? Registry::MaxOutput : Registry::MaxInput;
@@ -120,15 +120,27 @@ std::string Usage(const Definition& definition) {
     out << " — " << definition.description;
     return out.str();
 }
-std::string Unavailability(const Definition& definition) {
+} // namespace
+
+Result Registry::CheckAvailability(const Definition& definition) const {
+    if (definition.available) {
+        const CallbackScope scope(m_callbacks);
+        const auto availability = definition.available(definition.state);
+        if (!availability.available) {
+            return {Status::Unavailable,
+                    availability.reason.empty() ? "Command unavailable"
+                                                : availability.reason.substr(0, MaxInput)};
+        }
+    }
+    return {};
+}
+std::string Registry::Unavailability(const Definition& definition) const {
     const auto availability = CheckAvailability(definition);
     return availability.status == Status::Ok ? std::string{}
                                              : " (unavailable: " + availability.message + ')';
 }
-} // namespace
-
-bool Registry::Register(const Definition& definition) {
-    if (m_sealed || m_definitions.size() == MaxCommands || !definition.execute ||
+bool Registry::Valid(const Definition& definition) const {
+    if (m_definitions.size() == MaxCommands || !definition.execute ||
         !ValidName(definition.name, true) || !ValidText(definition.description) ||
         (definition.permission != Permission::Modify &&
          (definition.permission != Permission::ReadOnly ||
@@ -165,7 +177,58 @@ bool Registry::Register(const Definition& definition) {
         }
         optional |= argument.optional;
     }
+    return true;
+}
+bool Registry::Register(const Definition& definition) {
+    if (m_sealed || !Valid(definition)) {
+        return false;
+    }
+    m_owners.emplace_back();
     m_definitions.push_back(definition);
+    return true;
+}
+bool Registry::RegisterForModule(std::string_view module, std::span<const Definition> definitions) {
+    if (m_callbacks != 0 || !ValidModule(module) || definitions.empty() ||
+        std::find(m_owners.begin(), m_owners.end(), module) != m_owners.end()) {
+        return false;
+    }
+    // Append as we go so that Valid sees duplicates inside the batch and the total limit.
+    const auto previous = m_definitions.size();
+    for (const auto& definition : definitions) {
+        if (!Valid(definition)) {
+            m_definitions.resize(previous);
+            m_owners.resize(previous);
+            return false;
+        }
+        m_owners.emplace_back(module);
+        m_definitions.push_back(definition);
+    }
+    return true;
+}
+bool Registry::UnregisterModule(std::string_view module) {
+    if (m_callbacks != 0 || module.empty()) {
+        return false;
+    }
+    std::vector<std::size_t> remap(m_definitions.size(), kCancelled);
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < m_definitions.size(); ++i) {
+        if (m_owners[i] == module) {
+            continue;
+        }
+        remap[i] = kept;
+        if (kept != i) {
+            m_definitions[kept] = std::move(m_definitions[i]);
+            m_owners[kept] = std::move(m_owners[i]);
+        }
+        ++kept;
+    }
+    m_definitions.resize(kept);
+    m_owners.resize(kept);
+    for (auto& pending : m_pending) {
+        if (pending.definition != kCancelled) {
+            pending.definition = remap[pending.definition];
+        }
+    }
     return true;
 }
 void Registry::Seal() {
@@ -177,29 +240,61 @@ bool Registry::SealForTicks(std::uint64_t completed_tick) {
     }
     m_completedTick = completed_tick;
     m_ticksEnabled = true;
+    m_tickHost = true;
     Seal();
     return true;
 }
 std::size_t Registry::PendingCount() const {
     return m_pending.size();
 }
-TickResults Registry::ApplyTick(std::uint64_t tick) {
-    if (!m_ticksEnabled || tick == 0 || tick != m_completedTick + 1) {
+std::uint64_t Registry::CompletedTick() const {
+    return m_completedTick;
+}
+bool Registry::InCallback() const {
+    return m_callbacks != 0;
+}
+TickResults Registry::RestartTicks(std::uint64_t completed_tick) {
+    if (!m_tickHost || m_callbacks != 0 ||
+        completed_tick == std::numeric_limits<std::uint64_t>::max()) {
         return {};
     }
     TickResults batch;
     batch.entries.reserve(m_pending.size());
     for (auto& pending : m_pending) {
-        const auto& definition = m_definitions[pending.definition];
-        auto result = CheckAvailability(definition);
-        if (result.status == Status::Ok) {
-            result = BoundedResult(
-                definition,
-                definition.execute(definition.state, {pending.values, pending.context, tick}));
+        batch.entries.push_back({std::move(pending.name),
+                                 std::move(pending.arguments),
+                                 pending.context,
+                                 {Status::Unavailable, "World changed before execution"}});
+    }
+    m_pending.clear();
+    m_completedTick = completed_tick;
+    m_ticksEnabled = true;
+    batch.accepted = true;
+    return batch;
+}
+TickResults Registry::ApplyTick(std::uint64_t tick) {
+    if (!m_ticksEnabled || m_callbacks != 0 || tick == 0 || tick != m_completedTick + 1) {
+        return {};
+    }
+    TickResults batch;
+    batch.entries.reserve(m_pending.size());
+    for (auto& pending : m_pending) {
+        Result result{Status::Unavailable, "Command module unloaded"};
+        if (pending.definition != kCancelled) {
+            const auto& definition = m_definitions[pending.definition];
+            result = CheckAvailability(definition);
+            if (result.status == Status::Ok) {
+                const CallbackScope scope(m_callbacks);
+                result = BoundedResult(
+                    definition,
+                    definition.execute(definition.state, {pending.values, pending.context, tick}));
+            }
         }
         result.tick = tick;
-        batch.entries.push_back(
-            {definition.name, std::move(pending.arguments), pending.context, std::move(result)});
+        batch.entries.push_back({std::move(pending.name),
+                                 std::move(pending.arguments),
+                                 pending.context,
+                                 std::move(result)});
     }
     m_pending.clear();
     m_completedTick = tick;
@@ -243,6 +338,10 @@ Result Registry::Execute(const Definition& definition,
         if (!m_ticksEnabled) {
             return {Status::Denied, "Authoritative execution requires a tick host"};
         }
+        // The queue may be executing. A callback cannot extend it.
+        if (m_callbacks != 0) {
+            return {Status::Unavailable, "Command queue is executing"};
+        }
         if (m_pending.size() == MaxPending) {
             return {Status::Unavailable, "Command queue full"};
         }
@@ -252,10 +351,11 @@ Result Registry::Execute(const Definition& definition,
         return availability;
     }
     if (definition.authority == Authority::Local) {
+        const CallbackScope scope(m_callbacks);
         return definition.execute(definition.state, {values, context});
     }
     const auto index = static_cast<std::size_t>(&definition - m_definitions.data());
-    m_pending.push_back({index, arguments, std::move(values), context});
+    m_pending.push_back({index, definition.name, arguments, std::move(values), context});
     return {Status::Queued, "Queued", m_completedTick + 1};
 }
 Result Registry::Dispatch(std::string_view name,

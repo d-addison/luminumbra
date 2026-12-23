@@ -76,7 +76,8 @@ struct Definition {
     std::string description;
     std::vector<Argument> arguments;
     Authority authority = Authority::Local;
-    // Borrowed state must outlive the registry. Availability is a pure query.
+    // Borrowed state must outlive the registry, or its module's registration.
+    // Availability is a pure query.
     // Execution hooks must respect the declared permission and authority.
     void* state = nullptr;
     Availability (*available)(void*) = nullptr;
@@ -112,14 +113,30 @@ public:
     static constexpr std::size_t MaxHistory = 128;
     static constexpr std::size_t MaxOutput = 8192;
     static constexpr std::size_t MaxPending = 128;
+    static constexpr std::size_t MaxModuleName = 80;
 
     bool Register(const Definition& definition);
+    // Host thread, between callbacks. Works before and after sealing. One owner
+    // registers its whole batch once: an existing owner, a taken name or any invalid
+    // definition leaves the registry unchanged. Owners use [A-Za-z0-9_.:-].
+    bool RegisterForModule(std::string_view module, std::span<const Definition> definitions);
+    // Host thread, between callbacks. A refusal means the module must remain loaded.
+    // Afterwards the registry holds no pointer into the module. Its queued commands
+    // stay in admission order and finish as Unavailable. An unknown owner succeeds.
+    bool UnregisterModule(std::string_view module);
     void Seal();
     // Opt in before sealing. Validated changes target the next consecutive tick.
     // ApplyTick returns final results in admission order, including availability refusals.
     bool SealForTicks(std::uint64_t completed_tick = 0);
     [[nodiscard]] TickResults ApplyTick(std::uint64_t tick);
     std::size_t PendingCount() const;
+    std::uint64_t CompletedTick() const;
+    // True while a command or availability callback runs.
+    bool InCallback() const;
+    // Rebase after the host replaces or restores its world. Queued commands belonged to
+    // the previous state, so they are returned as Unavailable and never execute.
+    // Refused during a callback, at the last tick or without a tick host.
+    [[nodiscard]] TickResults RestartTicks(std::uint64_t completed_tick);
     static Result Tokenize(std::string_view line, std::vector<std::string>& tokens);
     Result Dispatch(std::string_view name,
                     const std::vector<std::string>& arguments = {},
@@ -138,12 +155,33 @@ public:
     const std::deque<HistoryEntry>& History() const;
 
 private:
+    // Counts callbacks in progress, so an owner cannot disappear underneath one.
+    class CallbackScope {
+    public:
+        explicit CallbackScope(int& depth)
+            : m_depth(depth) {
+            ++m_depth;
+        }
+        ~CallbackScope() {
+            --m_depth;
+        }
+        CallbackScope(const CallbackScope&) = delete;
+        CallbackScope& operator=(const CallbackScope&) = delete;
+
+    private:
+        int& m_depth;
+    };
+    bool Valid(const Definition& definition) const;
+    Result CheckAvailability(const Definition& definition) const;
+    std::string Unavailability(const Definition& definition) const;
     const Definition* Find(std::string_view name) const;
     Result Execute(const Definition& definition,
                    const std::vector<std::string>& arguments,
                    Context context);
     struct PendingCommand {
         std::size_t definition;
+        // Outlives the definition when its module unloads first.
+        std::string name;
         std::vector<std::string> arguments;
         std::vector<Value> values;
         Context context;
@@ -151,9 +189,14 @@ private:
     std::vector<PendingCommand> m_pending;
     std::uint64_t m_completedTick = 0;
     bool m_ticksEnabled = false;
+    // Stays set after the last tick disables execution.
+    bool m_tickHost = false;
     std::vector<Definition> m_definitions;
+    // Parallel to m_definitions. Empty for host commands.
+    std::vector<std::string> m_owners;
     std::deque<HistoryEntry> m_history;
     bool m_sealed = false;
+    mutable int m_callbacks = 0;
 };
 
 } // namespace Luminumbra::Commands

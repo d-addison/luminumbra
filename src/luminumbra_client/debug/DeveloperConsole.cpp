@@ -229,7 +229,16 @@ CommandResult DeveloperConsole::Submit(const std::string& line) {
         return {};
     if (line.size() <= DeveloperCommandRegistry::kInputLimit)
         m_log->Push(LogSeverity::Info, "> " + line);
-    const auto result = m_commands.Submit(line);
+    auto result = m_commands.Submit(line);
+    if (result.status == Commands::Status::UnknownCommand && m_host.submit_session) {
+        auto session = m_host.submit_session(line);
+        // Admission succeeded. ReportSessionResults logs the outcome after the tick.
+        const bool accepted =
+            session.status == Commands::Status::Ok || session.status == Commands::Status::Queued;
+        if (session.status == Commands::Status::Queued)
+            session.message = "Queued for tick " + std::to_string(session.tick);
+        result = {accepted, std::move(session.message), session.status};
+    }
     m_history.Submit(line, result.success);
     m_historyDirty = m_historyDirty || result.success;
     RecordResult(result);
@@ -239,6 +248,56 @@ CommandResult DeveloperConsole::InvokeAction(const std::string& action) {
     const auto result = m_commands.InvokeAction(action);
     RecordResult(result);
     return result;
+}
+void DeveloperConsole::ReportSessionResults(std::span<const Commands::HistoryEntry> results) {
+    for (const auto& entry : results) {
+        auto message = entry.name;
+        if (entry.result.tick != 0)
+            message += " at tick " + std::to_string(entry.result.tick);
+        message += ": " + (entry.result.message.empty() ? "done" : entry.result.message);
+        RecordResult(
+            {entry.result.status == Commands::Status::Ok, std::move(message), entry.result.status});
+    }
+}
+std::vector<std::string> DeveloperConsole::Complete(std::string_view prefix) const {
+    auto matches = m_commands.Complete(prefix);
+    const auto* session = m_host.session_commands ? m_host.session_commands() : nullptr;
+    if (!session)
+        return matches;
+    const auto split = prefix.find_first_of(" \t");
+    if (split == std::string_view::npos) {
+        for (auto& name : session->Complete(prefix))
+            matches.push_back(std::move(name));
+    } else {
+        // Complete an unquoted argument of a session command.
+        const auto last = prefix.find_last_of(" \t");
+        std::vector<std::string> prior;
+        if (prefix.size() <= DeveloperCommandRegistry::kInputLimit &&
+            Commands::Registry::Tokenize(prefix.substr(split, last - split), prior).status ==
+                Commands::Status::Ok) {
+            for (const auto& choice : session->CompleteArgument(
+                     prefix.substr(0, split), prior.size(), prefix.substr(last + 1))) {
+                if (choice.find_first_of(" \t\"\\") == std::string::npos)
+                    matches.push_back(std::string(prefix.substr(0, last + 1)) + choice);
+            }
+        }
+    }
+    std::sort(matches.begin(), matches.end());
+    matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
+    if (matches.size() > Commands::Registry::MaxCommands)
+        matches.resize(Commands::Registry::MaxCommands);
+    return matches;
+}
+std::string DeveloperConsole::SessionHelp(const std::string& name) const {
+    const auto* session = m_host.session_commands ? m_host.session_commands() : nullptr;
+    if (!session)
+        return {};
+    std::string help;
+    for (const auto& command : session->Complete("")) {
+        if (name.empty() || name == command)
+            help += session->Help(command, true) + '\n';
+    }
+    return help;
 }
 void DeveloperConsole::PreferencesChanged() {
     RefreshAvailability();
@@ -264,7 +323,8 @@ std::string DeveloperConsole::HelpText() const {
         m_cachedHelp = m_commands.Help() + WidgetHelp() + BindingHelp();
         m_refreshHelp = false;
     }
-    return m_cachedHelp;
+    // Session modules can change without a console event, so their help is never cached.
+    return m_cachedHelp + SessionHelp();
 }
 bool DeveloperConsole::Dirty() const {
     return m_dirty;
@@ -347,7 +407,8 @@ void DeveloperConsole::RegisterCommands() {
         "Generated command syntax, availability and bindings",
         {topic},
         [this](const CommandArguments& args) {
-            const auto help = m_commands.Help(args.empty() ? "" : Text(args, 0));
+            const auto topic_name = args.empty() ? std::string{} : Text(args, 0);
+            const auto help = m_commands.Help(topic_name) + SessionHelp(topic_name);
             return CommandResult{!help.empty(),
                                  help.empty() ? "Unknown command"
                                               : help + (args.empty() ? BindingHelp() : "")};
