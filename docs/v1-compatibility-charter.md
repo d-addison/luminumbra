@@ -76,7 +76,7 @@ cleanly advanced at `v1.0.0`.
 ### Frozen 1.0 headers
 
 The engine's numeric release version selects the policy. A 0.x build keeps
-the [existing codecs and refusal](engine-guide.md#world-format-compatibility).
+the existing codecs and refusal in the [engine guide](engine-guide.md).
 Starting with 1.0, a recognized legacy header or a zero format major produces
 this diagnostic verbatim.
 
