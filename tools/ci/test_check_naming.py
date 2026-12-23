@@ -103,6 +103,7 @@ class PathRuleTests(unittest.TestCase):
 
     def test_c_abi_header_is_a_permanent_casing_exception(self):
         self.assertEqual(rules("include/luminumbra/abi/luminumbra_abi.h"), [])
+        self.assertEqual(rules("include/luminumbra/abi/body_feature.h"), [])
         self.assertEqual(rules("include/luminumbra/abi/luminumbra_abi_extra.h"), ["file-casing"])
         self.assertEqual(rules("src/luminumbra_client/luminumbra_abi.h"), ["file-casing"])
 
