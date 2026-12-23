@@ -323,10 +323,8 @@ void KitBrowser::Load(const fs::path& library,
     residency = std::move(report);
 }
 
-void KitBrowser::Select(const std::string& key,
-                        const std::string& part,
-                        std::size_t level,
-                        std::uint64_t seed) {
+std::shared_ptr<const Rendering::StaticDrawSnapshot>
+KitBrowser::LoadLod(const std::string& key, const std::string& part, std::size_t level) const {
     const auto refusal = residency.diagnostics.find(key);
     if (refusal != residency.diagnostics.end())
         throw std::invalid_argument(refusal->second);
@@ -363,6 +361,15 @@ void KitBrowser::Select(const std::string& key,
         }
         candidate = std::move(tagged);
     }
+    return candidate;
+}
+
+void KitBrowser::Select(const std::string& key,
+                        const std::string& part,
+                        std::size_t level,
+                        std::uint64_t seed) {
+    auto candidate = LoadLod(key, part, level);
+    const auto& entry = kits.at(key).manifest.parts.at(part);
     const auto bounds = Bounds(*candidate);
     const auto low = glm::make_vec3(bounds.minimum.data());
     const auto high = glm::make_vec3(bounds.maximum.data());

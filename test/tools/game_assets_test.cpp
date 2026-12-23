@@ -210,4 +210,44 @@ TEST_F(GameAssets, RedirectedPackAncestorCannotVerifyOutsideContent) {
     fs::rename(outside, source);
     EXPECT_TRUE(VerifyGameAssets(root).empty());
 }
+TEST_F(GameAssets, KitPacksAreOptionalButNeverPartial) {
+    // No kit directory: the manifest is not even read.
+    EXPECT_TRUE(InstalledKitPacks(root).empty());
+    makePack();
+    const std::string location = "game-assets/kits/plants/2.1.0";
+    const auto pin = [&](const std::string& directory) {
+        write(fs::path(location) / "kit.json", "{}");
+        manifest["packs"]["plants-kit"] = {
+            {"version", "2.1.0"},
+            {"install_dir", directory},
+            {"required", true},
+            {"files",
+             {{{"path", "kit.json"},
+               {"size", 2},
+               {"sha256", AssetFileSha256(root / location / "kit.json")}}}}};
+        writeManifest();
+    };
+    pin(location);
+    // The tree pack is not a kit and stays out of the list.
+    const auto packs = InstalledKitPacks(root);
+    ASSERT_EQ(packs.size(), 1u);
+    EXPECT_EQ(packs[0].id, "plants-kit");
+    EXPECT_EQ(packs[0].directory, root / location);
+
+    write(fs::path(location) / "kit.json", "[]");
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+    write(fs::path(location) / "kit.json", "{}");
+    write(fs::path(location) / "extra.txt", "x");
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+    fs::remove(root / location / "extra.txt");
+    EXPECT_EQ(InstalledKitPacks(root).size(), 1u);
+
+    // A path that does not follow <name>/<version> is a bad pin, not an absent kit.
+    pin("game-assets/kits/plants/../plants/2.1.0");
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+    pin(location);
+    fs::remove_all(root / location);
+    EXPECT_TRUE(InstalledKitPacks(root).empty());
+}
+
 } // namespace

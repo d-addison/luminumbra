@@ -830,6 +830,24 @@ add_test(NAME KitBrowserModel COMMAND kit_browser_test --gtest_filter=KitBrowser
 add_test(NAME ClusterLod COMMAND kit_browser_test --gtest_filter=ClusterLod.*)
 set_tests_properties(KitBrowserModel PROPERTIES FIXTURES_REQUIRED kit_browser
     LABELS "assets;rendering" TIMEOUT 30)
+
+# World entry from an installed kit pack, staged from code. No renderer or device.
+set(_world_kit_fixture "${CMAKE_CURRENT_BINARY_DIR}/world-kit")
+add_executable(world_kits_test client/world_kits_test.cpp)
+target_include_directories(world_kits_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(world_kits_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" WORLD_KIT_FIXTURE="${_world_kit_fixture}")
+target_link_libraries(world_kits_test PRIVATE gtest_main luminumbra_client)
+add_dependencies(world_kits_test asset_processor)
+luminumbra_configure_first_party_target(world_kits_test)
+add_test(NAME WorldKitFixture COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/world_kit.py"
+    "${_world_kit_fixture}" "$<TARGET_FILE:asset_processor>")
+set_tests_properties(WorldKitFixture PROPERTIES FIXTURES_SETUP world_kit
+    LABELS "assets;tools" TIMEOUT 60)
+add_test(NAME WorldKits COMMAND world_kits_test)
+set_tests_properties(WorldKits PROPERTIES FIXTURES_REQUIRED world_kit
+    LABELS "assets;rendering" TIMEOUT 60)
 if(UNIX AND NOT APPLE)
     find_program(KIT_BROWSER_XVFB_RUN xvfb-run)
     if(KIT_BROWSER_XVFB_RUN)
@@ -949,6 +967,8 @@ add_test(NAME BlenderQualifyExportsTwoVersionPart8Python COMMAND "${Python3_EXEC
 add_dependencies(world_content_kit_test asset_processor)
 add_test(NAME WorldContentKitBundles
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_parts_library.py")
+add_test(NAME WorldContentKitWorldProfile
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_prepare_kit_browser.py")
 add_test(NAME WorldContentKitTurntableMetrics
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_turntable.py"
             TurntableMetrics)

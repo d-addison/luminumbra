@@ -17,6 +17,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WorldKits.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/KitBrowser.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/KitBrowserPanel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/EcotopePreviewPanel.cpp
@@ -114,6 +115,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FarWorldPassUniforms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeResidency.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldKitDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
