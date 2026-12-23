@@ -287,6 +287,11 @@ target_include_directories(palette_table_test PRIVATE ../src ../src/luminumbra_c
 target_link_libraries(palette_table_test PRIVATE gtest_main glm::glm entt)
 luminumbra_configure_first_party_target(palette_table_test)
 
+add_executable(graphics_capability_settings_test common/graphics_capability_settings_test.cpp)
+target_include_directories(graphics_capability_settings_test PRIVATE ../src)
+target_link_libraries(graphics_capability_settings_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(graphics_capability_settings_test)
+
 # The preset classifier has no client, GL or world-service dependency.
 add_executable(graphics_preset_classifier_test
     common/GraphicsPresetClassifier_test.cpp
@@ -3773,6 +3778,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     jolt_startup_test
     frame_attribution_test
     menu_presentation_test
+    graphics_capability_settings_test
     graphics_preset_classifier_test
     palette_table_test
     hardware_info_test

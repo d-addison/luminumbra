@@ -88,20 +88,6 @@ GraphicsPreset CpuCeiling(unsigned int count) {
     return GraphicsPreset::Ultra;
 }
 
-GraphicsPreset VramCeiling(std::uint64_t bytes) {
-    constexpr std::uint64_t gib = 1024ULL * 1024 * 1024;
-    if (bytes < 3 * gib) {
-        return GraphicsPreset::Low;
-    }
-    if (bytes < 6 * gib) {
-        return GraphicsPreset::Medium;
-    }
-    if (bytes < 8 * gib) {
-        return GraphicsPreset::High;
-    }
-    return GraphicsPreset::Ultra;
-}
-
 struct ModelRule {
     std::string_view model;
     GraphicsPreset ceiling;
@@ -377,6 +363,20 @@ bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer) {
     return IsMesaD3D12GlRenderer(renderer) || software(vendor) || software(renderer);
 }
 
+GraphicsPreset GraphicsVramCeiling(std::uint64_t bytes) {
+    constexpr std::uint64_t gib = 1024ULL * 1024 * 1024;
+    if (bytes < 3 * gib) {
+        return GraphicsPreset::Low;
+    }
+    if (bytes < 6 * gib) {
+        return GraphicsPreset::Medium;
+    }
+    if (bytes < 8 * gib) {
+        return GraphicsPreset::High;
+    }
+    return GraphicsPreset::Ultra;
+}
+
 GraphicsPresetRecommendation ClassifyGraphicsPreset(const GraphicsHardwareInputs& inputs) {
     GraphicsPresetRecommendation result;
     result.normalizedVendor = NormalizeIdentity(inputs.vendor);
@@ -406,7 +406,7 @@ GraphicsPresetRecommendation ClassifyGraphicsPreset(const GraphicsHardwareInputs
     reason.cpuCeiling = CpuCeiling(inputs.logicalProcessorCount);
     result.preset = std::min(reason.gpuCeiling, reason.cpuCeiling);
     if (inputs.dedicatedVideoMemoryBytes) {
-        reason.vramCeiling = VramCeiling(*inputs.dedicatedVideoMemoryBytes);
+        reason.vramCeiling = GraphicsVramCeiling(*inputs.dedicatedVideoMemoryBytes);
         result.preset = std::min(result.preset, *reason.vramCeiling);
     }
     reason.gpuBinding = reason.gpuCeiling == result.preset;
