@@ -154,8 +154,9 @@ void check_levels(MigrationCapture& capture,
         };
         const auto pixels = read(texture, format.format, format.channels);
         EXPECT_EQ(pixels, read(reference, format.format, format.channels));
-        if (level == 0)
+        if (level == 0) {
             EXPECT_EQ(pixels, expected);
+        }
         const auto label = std::string(format.label) + "_" + std::to_string(level);
         capture.plane(label,
                       w,
