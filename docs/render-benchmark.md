@@ -435,7 +435,7 @@ overhead and makes no assumption about the driver's wait reason.
 Use one native Release build and a quiet Windows RTX host. Keep the original
 Ultra revision 1 settings, scale 1, grass density 2, grass fade 159–160 m
 and near refinement enabled. Run from the repository root in PowerShell.
-The order starts with every lever enabled, then disables one lever per arm.
+The order starts with the runtime defaults, then disables one ladder lever per arm.
 Additional MDI arms isolate mapping, record lookup and pool split. The
 second half reverses the entire first half.
 
@@ -481,6 +481,10 @@ identity and includes a second comparison for ticks with matching serials,
 settlement, tier draws, indices and upload counts. A null matched delta means
 no matched ticks. Visibility deliberately changes submitted work, so retain
 the complete 1,800-tick comparison. Positive off-minus-on means savings.
+For each single lever, the reporter flags a regression and exits with status 1
+if both halves show a loss on CPU submit time or both show a loss on GPU
+frame time. The per-pass breakdown, matched ticks and combined MDI comparisons
+remain diagnostic.
 
 ## Artifact v3
 
