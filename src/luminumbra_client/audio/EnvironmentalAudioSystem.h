@@ -38,9 +38,9 @@ namespace Luminumbra::Client {
 // with precipitation (a wet, dense, overcast air carries early reflections longer
 // and wetter), dry falls. The shift is bounded so it can never invert the mix.
 struct AtmosphereAudioLayer {
-    bool present = false;   // layer audible this frame (volume above the floor)
+    bool present = false;   // requested layer, including live rain hysteresis
     float intensity = 0.0f; // [0, 1] driver (wind speed / precip) before volume
-    float volume = 0.0f;    // [0, 1] applied ambience volume
+    float volume = 0.0f;    // [0, 1] target scale when present
 };
 
 struct AtmosphereAudioState {
@@ -174,7 +174,7 @@ public:
         bool applied = false;
         std::string preset;
         float wet = 0.0f;
-        float dry = 0.0f;
+        float dry = 1.0f;
         float decay = 0.0f;
         std::uint64_t apply_count = 0; // distinct profile transitions
     };
@@ -192,6 +192,9 @@ public:
     // Render/client-only: writes nothing to the sim. Null-audio safe (the manager
     // suppresses the backend calls centrally).
     void UpdateAtmosphere(const glm::vec3& wind, float precipIntensity, float stormIntensity);
+
+    // Forget the previous listener and release both beds, including a queued restart.
+    void ResetAtmosphere();
 
     // Pure function: the PINNED atmosphere model (the deterministic runtime contract ). Exposed
     // so the telemetry harness can sweep weather conditions without an audio
@@ -221,14 +224,12 @@ private:
     struct WeatherState {
         float windStrength = 0.0f;
         glm::vec3 windDirection = {1.0f, 0.0f, 0.0f};
-        bool isRaining = false;
-        float rainIntensity = 0.0f;
         float timeOfDay = 0.5f;      // Noon by default
         float seasonalFactor = 0.5f; // Spring/Fall
     };
 
     void UpdateAmbientZones(const glm::vec3& listenerPosition);
-    void UpdateWeatherAudio();
+    void ApplyAtmosphere();
     // drive the sun-gated day/night ambient-bed crossfade (replaces
     // the old no-op UpdateTimeBasedEffects path). dt is the real elapsed
     // seconds since the last throttled tick, so the crossfade speed is
@@ -246,9 +247,11 @@ private:
     std::unordered_map<std::string, std::unique_ptr<AmbientZone>> m_ambientZones;
     std::unordered_map<std::string, AudioEventID> m_materialFootstepMap;
 
-    // Cached sound events for quick access
-    AudioEventID m_rainSoundEvent = "rain_ambient";
-    AudioEventID m_thunderSoundEvent = "thunder_distant";
+    AudioEventID m_windSoundEvent = "ambient_wind";
+    AudioEventID m_rainSoundEvent = "ambient_rain";
+    glm::vec3 m_lastListener{0.f};
+    bool m_hasListener = false;
+    std::uint64_t m_playbackRevision = 0;
 
     float m_updateTimer = 0.0f;
     const float UPDATE_INTERVAL = 0.1f; // Update every 100ms

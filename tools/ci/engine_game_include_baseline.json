@@ -1363,6 +1363,26 @@
     ],
     [
       "luminumbra_common",
+      "src/luminumbra_common/game/RuntimeCheckpoint.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/game/RuntimeCheckpoint.cpp",
+      "src/luminumbra_common/components/CreatureComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/game/RuntimeCheckpoint.cpp",
+      "src/luminumbra_common/game/RuntimeCheckpoint.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/game/RuntimeCheckpoint.cpp",
+      "src/luminumbra_common/persistence/PlantPersistence.h"
+    ],
+    [
+      "luminumbra_common",
       "src/luminumbra_common/persistence/WorldSaveService.cpp",
       "src/luminumbra_common/ai/CreaturePersistence.h"
     ],
@@ -1710,6 +1730,11 @@
       "luminumbra_common",
       "src/luminumbra_common/world/GameSession.cpp",
       "src/luminumbra_common/components/ThirstComponents.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/world/GameSession.cpp",
+      "src/luminumbra_common/game/RuntimeCheckpoint.h"
     ],
     [
       "luminumbra_common",

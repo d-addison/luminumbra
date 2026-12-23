@@ -12,6 +12,7 @@
 #include "../support/AllocationScope.h"
 #include "../support/UniqueTempPath.h"
 
+#include "audio/EnvironmentalAudioSystem.h"
 #include "audio/MiniaudioManager.h"
 #include "audio/MixerModel.h"
 #include "audio/NullAudioManager.h"
@@ -376,6 +377,37 @@ protected:
         return result;
     }
 
+    // Preserve the shipping bank gains. Constant stereo markers isolate each bed's
+    // envelope, including callback boundaries and wraps of the short synthetic clips.
+    void LoadWeatherBank() {
+        std::ifstream input(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/audio/sfx_main.bank.json");
+        ASSERT_TRUE(input);
+        const auto manifest = nlohmann::json::parse(input);
+        nlohmann::json weather;
+        const auto root = bank_file_.Path().parent_path();
+        for (std::size_t channel = 0; channel < 2; ++channel) {
+            const std::string id = channel == 0 ? "ambient_wind" : "ambient_rain";
+            const auto filename = id + ".wav";
+            auto& event = weather["events"][id];
+            event = manifest.at("events").at(id);
+            event["files"] = {filename};
+            auto format =
+                ma_encoder_config_init(ma_encoding_format_wav, ma_format_s16, 2, kSampleRate);
+            ma_encoder encoder{};
+            const auto path = (root / filename).string();
+            ASSERT_EQ(ma_encoder_init_file(path.c_str(), &format, &encoder), MA_SUCCESS);
+            std::array<ma_int16, 9600> samples{};
+            for (auto i = channel; i < samples.size(); i += 2)
+                samples[i] = 8192;
+            const auto written =
+                ma_encoder_write_pcm_frames(&encoder, samples.data(), samples.size() / 2, nullptr);
+            ma_encoder_uninit(&encoder);
+            ASSERT_EQ(written, MA_SUCCESS);
+        }
+        std::ofstream(root / "weather.bank.json") << weather;
+        ASSERT_TRUE(manager_.LoadBank("weather.bank.json"));
+    }
+
     void RunDeterministicSimulation(Luminumbra::Client::IAudioManager* audio,
                                     bool render_enabled_mix,
                                     bool inject_authority_mutation,
@@ -389,6 +421,8 @@ protected:
             audio->PlayAmbientLoop("ambient_bed", glm::vec3(256.0f, 0.0f, 255.0f), 32.0f);
         }
 
+        Luminumbra::Client::EnvironmentalAudioSystem environment(
+            dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audio));
         constexpr std::size_t kTicks = 12u;
         for (std::size_t tick = 0; tick < kTicks; ++tick) {
             const glm::vec3 listener(256.0f + static_cast<float>(tick), 0.0f, 256.0f);
@@ -399,6 +433,8 @@ protected:
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
 
             if (audio != nullptr) {
+                environment.Update(listener, 1.f / 30.f);
+                environment.UpdateAtmosphere({6, 0, 0}, tick < 6 ? 0.f : .75f, 0.f);
                 audio->SetListenerTransform(
                     listener, glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
                 audio->SetBusVolume(Luminumbra::Client::BusId::Ambient, 0.85f);
@@ -445,6 +481,161 @@ protected:
         }
     }
 };
+
+// Uses only the original atmosphere API so a disabled rain path fails on actual output.
+TEST_F(NullBackendAudioFixture, StormWithoutLocalPrecipitationRendersRain) {
+    ASSERT_NO_FATAL_FAILURE(LoadWeatherBank());
+    Luminumbra::Client::EnvironmentalAudioSystem weather(&manager_);
+    weather.ApplyBiomeReverb("open", 0.f, 1.f, 0.f);
+    weather.UpdateAtmosphere({}, 0.f, 1.f);
+    weather.Update({}, .1f);
+    ASSERT_TRUE(weather.CurrentAtmosphere().rain.present);
+    for (int block = 0; block < 25; ++block)
+        RenderCallback(false, false);
+    const auto mix = RenderCallback(false, false);
+    EXPECT_GT(mix.samples.back(), .1f);
+}
+
+TEST_F(NullBackendAudioFixture, WeatherTimelineRampsBothBedsAndRetiresAtSilence) {
+    ASSERT_NO_FATAL_FAILURE(LoadWeatherBank());
+    using Luminumbra::Client::EnvironmentalAudioSystem;
+    EnvironmentalAudioSystem live(&manager_);
+    EnvironmentalAudioSystem muted(nullptr);
+    std::array<float, 2> previous{};
+    std::array<float, 2> start{};
+
+    // Isolate the direct signal from the delayed reflections. Each full transition
+    // is 250 ms at 48 kHz. Check both channels across every block boundary.
+    const auto render = [&](float wind, float rain, int blocks = 25) {
+        manager_.SetGlobalReverb(0.f, 1.f, 0.f);
+        const std::array<float, 2> target{wind * .05f, rain * .1375f};
+        int elapsed = 0;
+        for (int block = 0; block < blocks; ++block) {
+            const auto result = RenderCallback(false, false);
+            ASSERT_EQ(result.hygiene.allocations, 0u);
+            ASSERT_EQ(result.hygiene.lock_acquisitions, 0u);
+            for (std::size_t i = 0; i < result.samples.size(); i += 2) {
+                const float t = static_cast<float>(++elapsed) / 12000.f;
+                for (std::size_t ch = 0; ch < 2; ++ch) {
+                    const float actual = result.samples[i + ch];
+                    const float delta = actual - previous[ch];
+                    previous[ch] = actual;
+                    // Allow a few frames of group resampler latency on the dry path.
+                    ASSERT_NEAR(actual, start[ch] + (target[ch] - start[ch]) * t, .0001f)
+                        << "channel " << ch << " frame " << elapsed;
+                    ASSERT_LE(std::abs(delta), .000012f);
+                    if (elapsed <= 8)
+                        continue; // The bus can still be draining the previous ramp.
+                    if (target[ch] >= start[ch]) {
+                        ASSERT_GE(delta, -1e-7f);
+                    } else {
+                        ASSERT_LE(delta, 1e-7f);
+                    }
+                }
+            }
+            manager_.Update();
+            ASSERT_LE(manager_.AmbientBedCount(), 2u);
+        }
+        for (std::size_t ch = 0; ch < 2; ++ch)
+            start[ch] += (target[ch] - start[ch]) * (static_cast<float>(blocks) / 25.f);
+    };
+    const auto sample = [&](float speed, float precip, float storm) {
+        for (auto* system : {&live, &muted}) {
+            system->UpdateAtmosphere({0.f, 0.f, speed}, precip, storm);
+            const auto count = system->CurrentAtmosphere().apply_count;
+            system->UpdateAtmosphere({0.f, 0.f, speed}, precip, storm);
+            EXPECT_EQ(system->CurrentAtmosphere().apply_count, count);
+        }
+        EXPECT_EQ(live.CurrentAtmosphere().apply_count, muted.CurrentAtmosphere().apply_count);
+        EXPECT_EQ(live.CurrentAtmosphere().rain.present, muted.CurrentAtmosphere().rain.present);
+        EXPECT_EQ(live.CurrentAtmosphere().wind.volume, muted.CurrentAtmosphere().wind.volume);
+        EXPECT_EQ(live.CurrentAtmosphere().rain.volume, muted.CurrentAtmosphere().rain.volume);
+    };
+
+    sample(6, 0, 0);
+    ASSERT_EQ(manager_.AmbientBedCount(), 1u);
+    ASSERT_NO_FATAL_FAILURE(render(.5f, 0));
+    sample(6, .18f, 0);
+    EXPECT_FALSE(muted.CurrentAtmosphere().rain.present);
+    ASSERT_EQ(manager_.AmbientBedCount(), 1u);
+    sample(3, .6f, 0);
+    ASSERT_EQ(manager_.AmbientBedCount(), 2u);
+    ASSERT_NO_FATAL_FAILURE(render(.25f, .6f));
+    sample(3, .08f, 0);
+    EXPECT_TRUE(muted.CurrentAtmosphere().rain.present);
+    ASSERT_NO_FATAL_FAILURE(render(.25f, .08f));
+    sample(18, .3f, 1);
+    ASSERT_NO_FATAL_FAILURE(render(1, 1));
+    sample(0, 0, 0);
+    ASSERT_EQ(manager_.AmbientBedCount(), 2u);
+    ASSERT_NO_FATAL_FAILURE(render(.04f, 0));
+    ASSERT_EQ(manager_.AmbientBedCount(), 1u);
+
+    // Reverse a release mid-ramp without restarting or jumping to either endpoint.
+    sample(12, 1, 0);
+    ASSERT_NO_FATAL_FAILURE(render(1, 1));
+    sample(0, 0, 0);
+    ASSERT_NO_FATAL_FAILURE(render(.04f, 0, 10));
+    sample(3, 0, .9f);
+    ASSERT_NO_FATAL_FAILURE(render(.25f, .9f));
+
+    // Even a wet-to-wet teleport drains the old pair before the new world starts.
+    for (auto* system : {&live, &muted}) {
+        system->Update({}, .01f);
+        system->Update({1, 0, 0}, .01f);
+        EXPECT_TRUE(system->CurrentAtmosphere().applied);
+        system->Update({101, 0, 0}, .01f);
+        EXPECT_FALSE(system->CurrentAtmosphere().applied);
+    }
+    sample(9, .4f, 0);
+    ASSERT_NO_FATAL_FAILURE(render(0, 0));
+    ASSERT_EQ(manager_.AmbientBedCount(), 2u);
+    ASSERT_NO_FATAL_FAILURE(render(.75f, .4f));
+    for (auto* system : {&live, &muted}) {
+        system->ResetAtmosphere();
+        system->ResetAtmosphere();
+        EXPECT_FALSE(system->CurrentAtmosphere().applied);
+        EXPECT_EQ(system->CurrentAtmosphere().apply_count, 0u);
+    }
+    ASSERT_NO_FATAL_FAILURE(render(0, 0));
+    EXPECT_EQ(manager_.AmbientBedCount(), 0u);
+    RenderCallback(false, false);
+    EXPECT_FLOAT_EQ(StereoEnergy(RenderCallback(false, false).samples), 0.f);
+}
+
+TEST_F(NullBackendAudioFixture, WeatherRestartsAfterReopenAndCancelsQueuedWorld) {
+    ASSERT_NO_FATAL_FAILURE(LoadWeatherBank());
+    Luminumbra::Client::EnvironmentalAudioSystem weather(&manager_);
+    weather.UpdateWeatherConditions(.5f, {1, 0, 0}, true);
+    ASSERT_EQ(manager_.AmbientBedCount(), 2u);
+    EXPECT_GT(StereoEnergy(RenderCallback(false, false).samples), 0.f);
+    manager_.SetBusVolume(Luminumbra::Client::BusId::Ambient, .5f);
+    manager_.Shutdown();
+    ASSERT_EQ(manager_.AmbientBedCount(), 0u);
+    weather.Update({}, .1f);
+    ASSERT_EQ(manager_.AmbientBedCount(), 0u);
+    ASSERT_TRUE(manager_.Init(InitializeNullEngine));
+    weather.Update({}, .1f);
+    ASSERT_EQ(manager_.AmbientBedCount(), 2u);
+    EXPECT_EQ(weather.CurrentAtmosphere().apply_count, 1u);
+    const auto first = RenderCallback(false, false);
+    EXPECT_GT(first.samples.back(), 0.f);
+    EXPECT_LT(first.samples.back(), .003f);
+    for (int i = 0; i < 25; ++i)
+        RenderCallback(false, false);
+    const auto steady = RenderCallback(false, false);
+    EXPECT_GT(steady.samples.back(), .05f);
+    EXPECT_LT(steady.samples.back(), .08f);
+
+    weather.ResetAtmosphere();
+    weather.UpdateAtmosphere({12, 0, 0}, 1, 1);
+    weather.ResetAtmosphere();
+    for (int i = 0; i < 26; ++i) {
+        RenderCallback(false, false);
+        manager_.Update();
+    }
+    EXPECT_EQ(manager_.AmbientBedCount(), 0u);
+}
 
 TEST_F(NullBackendAudioFixture, SteadyStateMixAndDspCallbacksHaveZeroAllocationsAndZeroLocks) {
     manager_.SetGlobalReverb(0.25f, 0.75f, 0.9f);
@@ -573,6 +764,7 @@ TEST_F(NullBackendAudioFixture, SimulationDigestIsBitIdenticalAcrossEnabledDisab
     null_audio.Shutdown();
 
     ASSERT_TRUE(manager_.IsPlaybackEnabled());
+    ASSERT_NO_FATAL_FAILURE(LoadWeatherBank());
     SimulationDigestTrace enabled_trace;
     ASSERT_NO_FATAL_FAILURE(RunDeterministicSimulation(&manager_, true, false, enabled_trace));
 

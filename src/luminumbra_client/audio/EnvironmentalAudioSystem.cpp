@@ -32,6 +32,7 @@ EnvironmentalAudioSystem::EnvironmentalAudioSystem(MiniaudioManager* audioManage
 }
 
 EnvironmentalAudioSystem::~EnvironmentalAudioSystem() {
+    ResetAtmosphere();
     // Clean up ambient zones
     for (auto& [id, zone] : m_ambientZones) {
         if (zone->isActive && m_audioManager) {
@@ -48,6 +49,16 @@ EnvironmentalAudioSystem::~EnvironmentalAudioSystem() {
 }
 
 void EnvironmentalAudioSystem::Update(const glm::vec3& listenerPosition, float deltaTime) {
+    // Match the render camera jump threshold. Invalidate before this frame samples
+    // the destination so it need not wait for the next half-second weather poll.
+    constexpr float jumpDistance = 16.f;
+    if (m_hasListener && glm::distance(listenerPosition, m_lastListener) >= jumpDistance)
+        ResetAtmosphere();
+    m_lastListener = listenerPosition;
+    m_hasListener = true;
+    if (m_atmosphere.applied && m_audioManager &&
+        m_playbackRevision != m_audioManager->PlaybackRevision())
+        ApplyAtmosphere();
     if (m_physicsSystem != nullptr) {
         UpdateAcousticEnvironment(listenerPosition, deltaTime);
     }
@@ -56,7 +67,6 @@ void EnvironmentalAudioSystem::Update(const glm::vec3& listenerPosition, float d
 
     if (m_updateTimer >= UPDATE_INTERVAL) {
         UpdateAmbientZones(listenerPosition);
-        UpdateWeatherAudio();
         UpdateDayNightBeds(listenerPosition, m_updateTimer); //
         m_updateTimer = 0.0f;
     }
@@ -93,14 +103,12 @@ void EnvironmentalAudioSystem::SetEnvironment(AudioEnvironmentType type,
 void EnvironmentalAudioSystem::UpdateWeatherConditions(float windStrength,
                                                        const glm::vec3& windDirection,
                                                        bool isRaining) {
-    m_weatherState.windStrength = windStrength;
-    m_weatherState.windDirection = windDirection;
-    m_weatherState.isRaining = isRaining;
-
-    // Update wind parameters in audio manager
-    m_audioManager->SetWindParameters(windDirection, windStrength);
-
-    LUMINUMBRA_CORE_INFO("Weather updated - Wind: {}, Rain: {}", windStrength, isRaining);
+    const glm::vec3 horizontal(windDirection.x, 0.f, windDirection.z);
+    const auto direction =
+        glm::length(horizontal) > 1e-4f ? glm::normalize(horizontal) : m_weatherState.windDirection;
+    UpdateAtmosphere(direction * (AudioModel::Clamp01(windStrength) * kAtmosphereWindRefSpeed),
+                     isRaining ? 1.f : 0.f,
+                     0.f);
 }
 
 void EnvironmentalAudioSystem::RegisterAmbientZone(const std::string& zoneId,
@@ -228,6 +236,10 @@ void EnvironmentalAudioSystem::UpdateAtmosphere(const glm::vec3& wind,
                                                   m_biomeReverb.wet,
                                                   m_biomeReverb.dry,
                                                   m_biomeReverb.decay);
+    // Keep the listener's storm-edge hysteresis. Either rain or a storm can
+    // open the loop, and both must subside before the release starts.
+    next.rain.present =
+        m_atmosphere.rain.present ? next.rain.intensity >= .08f : next.rain.intensity > .18f;
     next.apply_count = m_atmosphere.apply_count;
 
     // Idempotent at the backend: only push when the audible state changed (keeps
@@ -239,26 +251,18 @@ void EnvironmentalAudioSystem::UpdateAtmosphere(const glm::vec3& wind,
                          next.reverb_decay != m_atmosphere.reverb_decay;
 
     if (!changed) {
+        if (m_audioManager && m_playbackRevision != m_audioManager->PlaybackRevision())
+            ApplyAtmosphere();
         return;
     }
     ++next.apply_count;
     m_atmosphere = next;
 
-    // Keep the WeatherState mirror used by the legacy wind/rain ambience path in
-    // sync (UpdateWeatherAudio reads it), then push the weather-shifted reverb +
-    // wind parameters through the manager. All backend calls are suppressed in
-    // null-audio mode (the manager is null/Null), so the null-audio gates are
-    // unaffected -- this is optional dressing layered on the existing systems.
     m_weatherState.windStrength = m_atmosphere.wind.intensity;
-    m_weatherState.windDirection =
-        glm::length(wind) > 1e-4f ? glm::normalize(wind) : m_weatherState.windDirection;
-    m_weatherState.isRaining = m_atmosphere.rain.present;
-    m_weatherState.rainIntensity = m_atmosphere.rain.intensity;
-
-    if (m_audioManager) {
-        m_audioManager->SetWindParameters(m_weatherState.windDirection, m_atmosphere.wind.volume);
-        PublishReverb();
-    }
+    const glm::vec3 horizontal(wind.x, 0.f, wind.z);
+    if (glm::length(horizontal) > 1e-4f)
+        m_weatherState.windDirection = glm::normalize(horizontal);
+    ApplyAtmosphere();
 
     LUMINUMBRA_CORE_INFO("Atmosphere audio: wind={:.2f} rain={:.2f} reverb wet={:.2f} dry={:.2f} "
                          "decay={:.2f} (shift={:.2f})",
@@ -298,27 +302,29 @@ void EnvironmentalAudioSystem::UpdateAmbientZones(const glm::vec3& listenerPosit
     }
 }
 
-void EnvironmentalAudioSystem::UpdateWeatherAudio() {
-    // Handle wind intensity changes
-    if (m_weatherState.windStrength > 0.1f) {
-        AudioEventID windEvent;
-        if (m_weatherState.windStrength < 0.3f) {
-            windEvent = "wind_light";
-        } else if (m_weatherState.windStrength < 0.7f) {
-            windEvent = "wind_medium";
-        } else {
-            windEvent = "wind_strong";
-        }
+void EnvironmentalAudioSystem::ApplyAtmosphere() {
+    if (!m_audioManager)
+        return;
+    m_playbackRevision = m_audioManager->PlaybackRevision();
+    m_audioManager->SetWindParameters(m_weatherState.windDirection, m_atmosphere.wind.volume);
+    PublishReverb();
+    m_audioManager->SetAmbientBedTarget(m_windSoundEvent, m_atmosphere.wind.volume);
+    m_audioManager->SetAmbientBedTarget(m_rainSoundEvent,
+                                        m_atmosphere.rain.present ? m_atmosphere.rain.volume : 0.f);
+}
 
-        // This would need a way to transition between wind sounds
-        // For now, just ensure wind is playing
+void EnvironmentalAudioSystem::ResetAtmosphere() {
+    if (m_audioManager && m_atmosphere.applied) {
+        m_audioManager->ReleaseAmbientBed(m_windSoundEvent);
+        m_audioManager->ReleaseAmbientBed(m_rainSoundEvent);
+        m_audioManager->SetWindParameters({1.f, 0.f, 0.f}, 0.f);
+        m_audioManager->SetGlobalReverb(0.f, 1.f, 0.f);
     }
-
-    // Handle rain
-    if (m_weatherState.isRaining) {
-        // Start rain ambient if not already playing
-        // m_audioManager->PlayAmbientLoop(m_rainSoundEvent, listener_pos, 100.0f);
-    }
+    m_hasListener = false;
+    m_weatherState.windStrength = 0.f;
+    m_weatherState.windDirection = {1.f, 0.f, 0.f};
+    m_atmosphere = {};
+    m_biomeReverb = {};
 }
 
 void EnvironmentalAudioSystem::ConfigureDayNightBeds(const AudioEventID& dayBed,

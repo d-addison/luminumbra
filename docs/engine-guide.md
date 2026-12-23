@@ -383,17 +383,57 @@ persistence hooks, `luminumbra::core::SimulationClock`, and
 `luminumbra::simulation::OrderedEventBus`.
 
 `Luminumbra::world::GameSession::TickSimulation(frame_dt)` converts elapsed time
-into canonical 30 Hz ticks with a bounded catch-up policy. Each produced tick
-executes these high-level stages in order:
+into canonical 30 Hz ticks with a bounded catch-up policy. The session compiles
+its `PhaseScheduler` once and registers the same task dependencies with
+`ModuleRegistry`. The session owns each system. Visitors borrow tick data only
+for the duration of dispatch.
+
+Collision preparation must succeed before the session spends a tick. The outer
+host retains rigid physics unless session host integration is enabled. Exactly
+one owner steps the solver before regional activation.
 
 | Stage | Work |
 |---|---|
+| Activation and admission | Schedule regions, advance ground objects, capture creature windows and stage field pages |
 | Pose | Animation sampling |
-| Creature simulation | Planning, perception, scent, locomotion, survival, reproduction, and physics-backed movement |
+| Creature simulation | Plan using prior weather and energy, update perception and scent, blend movement, step bodies and resolve mating |
 | Environment | Wind, weather, re-derivable aether, and optional stateful energy |
-| Ecology fields | Soil nutrients and irrigation |
-| Plants and living world | Growth, pollination, disease, fire, grazing, and lifespan |
-| Publication | Ordered events for the completed tick |
+| Ecology fields | Prepare foliage, irrigation and soil nutrients before sampling growth conditions |
+| Plants and living world | Growth, pollination, disease, crop lifecycle, fire, grazing, lifespan, alarm and decay |
+| Behaviour | Circadian activity, territory, pack coordination and migration for the next tick |
+| Publication | Drain events against the live registry, after committing staged foliage when present |
+| Completion | Regional water, carcass cleanup, completed work, field publication, creature synchronization, traces and terrain destruction |
+
+#### Module tasks
+
+A game module adds tasks to the same schedule with
+`GameSession::RegisterModule(owner, SessionModule)`. Call it on the host thread
+between ticks. Tasks and commands register together, and any refusal leaves the
+session unchanged. `SessionModuleResult` names the reason.
+
+Each task has a unique id, a phase and optional `after` and `before` task ids. The
+ids can name core tasks or tasks of other modules. A dependency can cross into an
+earlier phase and a `before` rule can cross into a later one. Ready tasks in one
+phase run in ascending ASCII order of their ids. Modules can use `Activation`,
+`Admission`, `Agents`, `Creatures`, `Fields`, `Growth`, `Ecology`, `Wildlife`,
+`Behaviour`, `Publication` and `Completion`.
+
+A task receives the session, the registry of its phase, the tick and the fixed step.
+With active regions, `Growth`, `Ecology` and `Wildlife` use a staged registry, so a
+task must not keep the reference. Tasks must be deterministic.
+
+`UnregisterModule(owner)` removes the tasks and commands. It refuses during a tick,
+and while another module still orders its tasks around this owner. Keep the module
+loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
+
+`GetSimulationScheduleTraceHash` covers the order of all tasks.
+`GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
+the ecology stages and the crop stage.
+
+`GetSimulationScheduleTraceHash()` accumulates dispatched phase and task IDs
+for the session lifetime, including visits with no participants. The diagnostic
+stays outside save and replay identities. The populated compatibility fixtures
+check it alongside stage completions and canonical world hashes.
 
 Stable entity traversal, explicit random-stream seeds, fixed-point boundaries,
 and canonical serialization make run/replay and host/peer comparisons meaningful.
@@ -1182,7 +1222,7 @@ target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClo
 | `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
 | `Luminumbra::Runtime` | Module lifecycle, phase scheduling, execution traces, configuration and authority registration, and the inline behavior helpers |
 | `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
-| `Luminumbra::Commands` | Local command dispatch via `luminumbra/core/CommandRegistry.h` |
+| `Luminumbra::Commands` | Typed local and tick-queued commands via `luminumbra/core/CommandRegistry.h` |
 | `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
 
 The standalone build enables all services by default. Set any of

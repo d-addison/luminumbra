@@ -4,18 +4,24 @@
 #include "debug/DeveloperLogSink.h"
 
 #include <array>
+#include <span>
 
 namespace Luminumbra::Client::Debug {
 class DeveloperHistory {
 public:
-    static constexpr std::size_t kLimit = 128;
-    void Submit(const std::string& line);
+    static constexpr std::size_t kLimit = Commands::Registry::MaxHistory;
+    static constexpr std::size_t kFileLimit = kLimit * (DeveloperCommandRegistry::kInputLimit + 1);
+    void Submit(const std::string& line, bool persist = true);
+    bool Restore(std::string_view bytes);
+    std::string Serialize() const;
+    std::size_t RetainedBytes() const;
     std::string Up(const std::string& draft);
     std::string Down();
     const std::vector<std::string>& Entries() const;
 
 private:
     std::vector<std::string> m_entries;
+    std::vector<bool> m_persist;
     std::size_t m_position = 0;
     std::string m_draft;
 };
@@ -26,6 +32,12 @@ struct DeveloperHost {
     std::function<std::vector<std::string>()> shader_names;
     std::function<bool()> save;
     std::function<std::string()> gameplay_help;
+    std::function<bool(std::string&)> load_history;
+    std::function<bool(const std::string&)> save_history;
+    // Authoritative commands of the current session, for help and completion. May be null.
+    std::function<const Commands::Registry*()> session_commands;
+    // Receives lines that name no local command. The host supplies the grant.
+    std::function<Commands::Result(const std::string&)> submit_session;
 };
 // Only integration translation units complete the adapter. Pure tests may use an empty adapter.
 struct DeveloperFrameAdapter {
@@ -51,9 +63,14 @@ public:
     void CaptureKey(int key, int mods);
     CommandResult Submit(const std::string& line);
     CommandResult InvokeAction(const std::string& action);
+    // Logs the final results of commands that Submit reported as queued.
+    void ReportSessionResults(std::span<const Commands::HistoryEntry> results);
+    // Local and session candidates, sorted.
+    std::vector<std::string> Complete(std::string_view prefix) const;
     void PreferencesChanged();
     bool SavePreferences();
     bool Dirty() const;
+    const DeveloperHistory& History() const;
     std::string HelpText() const;
     void RefreshAvailability();
     // Call after the UI override gate. Hidden shell does not snapshot or format logs.
@@ -62,6 +79,7 @@ public:
 
 private:
     void RegisterCommands();
+    std::string SessionHelp(const std::string& name = {}) const;
     std::string WidgetHelp() const;
     std::string BindingHelp() const;
     void RecordResult(const CommandResult& result);
@@ -79,6 +97,7 @@ private:
     std::map<std::string, Availability> m_inventoryAvailability;
     mutable bool m_refreshHelp = true;
     mutable std::string m_cachedHelp;
+    bool m_historyDirty = false;
     bool m_dirty = false;
     bool m_batch_preferences = false;
     bool m_initialized = false;
