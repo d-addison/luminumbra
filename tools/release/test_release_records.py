@@ -408,6 +408,31 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
                 if kind == "check":
                     self.assertIn("twilight_cliff", result[2])
 
+    def test_capture_ignores_the_settings_of_the_account_that_runs_it(self):
+        # A saved 110 degree field of view changed the judged sky band and the verdict.
+        personal = self.root / "personal"
+        for name in ("Luminumbra", "luminumbra"):
+            (personal / name).mkdir(parents=True, exist_ok=True)
+            (personal / name / "settings.json").write_text('{"user": {"video": {"fov": 110}}}', encoding="utf-8")
+        seen = []
+        def client(command, **kwargs):
+            for name in ("APPDATA", "XDG_CONFIG_HOME"):
+                folder = Path(kwargs["env"][name])
+                self.assertTrue(folder.is_absolute(), folder)
+                self.assertEqual(list(folder.iterdir()), [])
+            # The client saves settings on exit; the next recipe must not load them.
+            (Path(kwargs["env"]["APPDATA"]) / "settings.json").write_text("{}", encoding="utf-8")
+            seen.append(kwargs["env"]["APPDATA"])
+            Path(command[command.index("--verdict-out") + 1]).write_text(json.dumps(verdict()), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+        personal_env = {"APPDATA": str(personal), "XDG_CONFIG_HOME": str(personal)}
+        with mock.patch.dict(records.os.environ, personal_env), \
+                mock.patch.object(records.subprocess, "run", side_effect=client):
+            for _ in range(2):
+                result = self.invoke("capture", "--client", "client", "--out", self.root / "verdicts")
+                self.assertEqual(result[0], 0, result)
+        self.assertEqual(len(seen), 2 * len(records.CAPTURE_RECIPES))
+
     def test_fresh_capture_replaces_stale_verdict(self):
         output = self.root / "raw"
         output.mkdir()

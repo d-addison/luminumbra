@@ -437,12 +437,17 @@ def capture(args):
         for name in ("LUMIN_CAPTURE_DIAGNOSTICS", "LUMINUMBRA_VISUAL_SWEEP"):
             env.pop(name, None)
         env.update(recipe["env"])
-        try:
-            result = subprocess.run(command, env=env, timeout=recipe["timeout"], check=False)
-            if result.returncode:
-                failures.append(f"{recipe['name']}: client exit {result.returncode}")
-        except subprocess.TimeoutExpired:
-            failures.append(f"{recipe['name']}: capture deadline expired")
+        # Saved player settings (field of view, graphics) change the judged frames.
+        # An empty settings folder gives every account and rerun the defaults.
+        with tempfile.TemporaryDirectory(prefix="settings-", dir=work.absolute(),
+                                         ignore_cleanup_errors=True) as settings:
+            env.update(APPDATA=settings, XDG_CONFIG_HOME=settings)
+            try:
+                result = subprocess.run(command, env=env, timeout=recipe["timeout"], check=False)
+                if result.returncode:
+                    failures.append(f"{recipe['name']}: client exit {result.returncode}")
+            except subprocess.TimeoutExpired:
+                failures.append(f"{recipe['name']}: capture deadline expired")
         try:
             data = read_regular(verdict, gates.VERDICT_LIMIT)
             report = gates.parse_json(data, gates.VERDICT_LIMIT)
