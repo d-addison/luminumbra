@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Luminumbra::Client::Debug {
@@ -121,6 +122,8 @@ struct WidgetDef {
     std::string first_focus;
     std::string back;
     std::vector<std::string> elements;
+    // Set by the host before Initialize. Empty identifies a built-in.
+    std::string module = {};
     std::vector<BindingDef> BindingDefinitions() const {
         if (!shortcuts.empty())
             return shortcuts;
@@ -135,7 +138,12 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets();
 class DeveloperWidgetRegistry {
 public:
     explicit DeveloperWidgetRegistry(DeveloperBindings& bindings);
+    static constexpr std::size_t kModuleQuota = 8;
+    static constexpr std::size_t kWidgetLimit = 64;
     bool Register(WidgetDef def);
+    bool RegisterForModule(std::string_view module, WidgetDef def);
+    // Host thread, between callbacks. A refusal means the module must remain loaded.
+    bool UnregisterModule(std::string_view module);
     void Seal();
     void Shutdown();
     const std::vector<WidgetDef>& List() const;
@@ -162,6 +170,9 @@ public:
     std::function<void()> changed;
 
 private:
+    void ReleaseWidget(const WidgetDef& def);
+    bool m_releasing = false;
+    bool m_notifying = false;
     std::map<std::string, std::array<char, 256>> m_filters;
     std::map<std::string, UI::Edits> m_edits;
     DeveloperBindings& m_bindings;

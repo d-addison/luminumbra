@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/InspectorRegistry.h"
 #include "debug/DeveloperCommandRegistry.h"
 #include "debug/DeveloperLogSink.h"
 
@@ -24,6 +25,11 @@ private:
     std::size_t m_position = 0;
     std::string m_draft;
 };
+enum class BundleMode {
+    Public,
+    Private,
+    PrivateRenderDoc
+};
 struct DeveloperHost {
     AvailabilityFn renderer_available;
     // The host queues render work; callbacks resolve current services on invocation.
@@ -33,6 +39,7 @@ struct DeveloperHost {
     std::function<std::string()> gameplay_help;
     std::function<bool(std::string&)> load_history;
     std::function<bool(const std::string&)> save_history;
+    std::function<CommandResult(BundleMode)> queue_bundle = {};
 };
 // Only integration translation units complete the adapter. Pure tests may use an empty adapter.
 struct DeveloperFrameAdapter {
@@ -42,6 +49,16 @@ class DeveloperConsole {
 public:
     DeveloperConsole();
     void Initialize(DeveloperHost host, std::vector<WidgetDef> widgets = BuiltinDeveloperWidgets());
+    luminumbra::core::InspectorRegistry& Inspectors() {
+        return m_inspectors;
+    }
+    // The host copies a completed module snapshot. All contributions are private.
+    bool PublishCaptureContext(std::string_view module, std::string_view state);
+    const auto& PrivateCaptureContext() const {
+        return m_captureContext;
+    }
+    // Call from the module shutdown hook before releasing any callback state.
+    bool UnloadModule(std::string_view module);
     DeveloperBindings& Bindings();
     DeveloperWidgetRegistry& Widgets();
     DeveloperCommandRegistry& Commands();
@@ -73,6 +90,8 @@ private:
     std::string WidgetHelp() const;
     std::string BindingHelp() const;
     void RecordResult(const CommandResult& result);
+    luminumbra::core::InspectorRegistry m_inspectors;
+    std::map<std::string, std::string> m_captureContext;
     DeveloperBindings m_bindings;
     DeveloperWidgetRegistry m_widgets;
     DeveloperCommandRegistry m_commands;

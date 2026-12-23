@@ -3109,6 +3109,11 @@ target_link_libraries(audio_physics_binding_test PRIVATE
 
 find_package(Threads REQUIRED)
 
+add_executable(local_capture_test client/local_capture_test.cpp)
+target_compile_definitions(local_capture_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(local_capture_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(local_capture_test)
+
 add_executable(inspector_registry_test common/InspectorRegistry_test.cpp)
 target_include_directories(inspector_registry_test PRIVATE ../src/luminumbra_common)
 target_link_libraries(inspector_registry_test PRIVATE gtest_main)
@@ -3774,6 +3779,7 @@ set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60
 set(LUMINUMBRA_GTEST_TARGETS
     atlas_features_test
     inspector_registry_test
+    local_capture_test
     lumpack_test
     content_vfs_test
     mod_dependency_solver_test

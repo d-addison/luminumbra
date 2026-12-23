@@ -331,7 +331,7 @@ public:
         bool foliage_instance_count_known = true;
         size_t final_blits = 0;
         // Per-pass GPU timings sampled from a GL_TIMESTAMP query ring
-        // (frame N publishes the timings recorded at frame ). Values stay
+        // (frame N polls timestamps from frame N-2). Legacy values stay
         // 0.0 when timers are unsupported or no sample has resolved yet.
         bool gpu_timers_supported = false;
         double shadow_gpu_ms = 0.0;
@@ -395,6 +395,8 @@ public:
         InstanceSubmissionStats instances{};
         double cpu_static_prop_ms = 0.0; // static-mesh submit within the g-buffer pass
         double cpu_post_ms = 0.0;        // ssao + lighting + skybox + water + particles + final
+        // Inspection uses only observations resolved by this frame's poll.
+        Client::Measurement::GpuTimingFrame gpu_timing{};
     };
 
     using RenderPassMetadata = Rendering::RenderPassMetadata;

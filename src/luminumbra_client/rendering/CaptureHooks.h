@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 namespace Luminumbra::Rendering {
@@ -58,6 +60,8 @@ struct FrameCaptureSession {
     // the capture target handed to the SDK at Begin. PIX reports no path
     // back at End (unlike RenderDoc's GetCapture), so this is its only record.
     std::string requested_capture_file;
+    std::uint32_t previous_captures = 0;
+    std::optional<std::string> previous_template = {};
 };
 
 struct FrameCaptureResult {

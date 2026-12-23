@@ -14,6 +14,7 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
+#include "luminumbra_client/debug/GpuInspector.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
@@ -3737,12 +3738,44 @@ TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQuerie
     polls = 0;
     render();
     ASSERT_GT(polls, 0u);
+    const auto pending_polls = polls;
+    luminumbra::core::InspectorRegistry inspections;
+    const Client::Debug::GpuInspector inspector(inspections);
+    const auto& timing = pipeline.get_last_render_pass_stats().gpu_timing;
+    const auto pending = inspector.Observe(timing, timing.observed);
+    EXPECT_EQ(polls, pending_polls);
+    EXPECT_FALSE(pending.total_ms);
+    std::size_t pending_count = 0;
+    for (const auto& panel : pending.panels) {
+        ASSERT_TRUE(panel);
+        for (std::size_t i = 0; i < panel->metric_count; ++i) {
+            const auto& metric = panel->metrics[i];
+            EXPECT_FALSE(metric.value);
+            if (metric.availability == luminumbra::core::MetricAvailability::Pending) {
+                ++pending_count;
+                EXPECT_EQ(metric.age_frames, 2u);
+            }
+        }
+    }
+    EXPECT_GT(pending_count, 0u);
     // Resolved pairs: the lever polls only the end stamp; the fallback polls both.
     resolved = true;
     polls = 0;
     render();
     const unsigned single = polls;
     ASSERT_GT(single, 0u);
+    // The stub returned equal timestamps. They cannot be a passing zero-duration sample.
+    const auto invalid = inspector.Observe(timing, timing.observed);
+    EXPECT_EQ(polls, single);
+    EXPECT_FALSE(invalid.total_ms);
+    for (const auto& panel : invalid.panels) {
+        ASSERT_TRUE(panel);
+        for (std::size_t i = 0; i < panel->metric_count; ++i) {
+            EXPECT_EQ(panel->metrics[i].availability,
+                      luminumbra::core::MetricAvailability::Unavailable);
+            EXPECT_FALSE(panel->metrics[i].value);
+        }
+    }
     const auto off = PerfLeverSwitches::Parse("gpu_timer_poll");
     const PerfLeverProbe::Queries ids{};
     PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});

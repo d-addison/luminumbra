@@ -2861,8 +2861,15 @@ void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
 
 void RenderPipeline::collect_gpu_pass_timers() {
     m_last_render_pass_stats.gpu_timers_supported = m_gpu_timers.supported;
+    auto& timing = m_last_render_pass_stats.gpu_timing;
+    timing.supported = m_gpu_timers.supported;
+    timing.observed = m_gpu_timers.frame_index;
     bool resolved_sample_this_frame = false;
     if (m_gpu_timers.supported) {
+        // Retire missed polls before slot reuse, including passes skipped this frame.
+        m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing].issued.fill(false);
+        if (timing.observed >= kGpuTimerFrameRing - 1)
+            timing.producer = timing.observed - (kGpuTimerFrameRing - 1);
         const bool single_poll = PerformanceLevers().Enabled(PerfLever::GpuTimerPoll);
         // Read the slot written two frames ago. The slot is not reused until
         // the next frame, so polling here never has to block the CPU.
@@ -2877,6 +2884,8 @@ void RenderPipeline::collect_gpu_pass_timers() {
                 }
                 continue;
             }
+            if (pass < timing.pending.size())
+                timing.pending[pass] = true;
             // GL 4.5 query objects guarantee that earlier queries of the same
             // type are available once the later timestamp is available, so the
             // single-poll lever polls only the end stamp.
@@ -2895,6 +2904,10 @@ void RenderPipeline::collect_gpu_pass_timers() {
             read_slot.issued[pass] = false;
             const auto duration = Client::Measurement::gpu_timestamp_pair_ms(
                 begin_ns, end_ns, m_gpu_timers.counter_bits);
+            if (pass < timing.pending.size()) {
+                timing.pending[pass] = false;
+                timing.milliseconds[pass] = duration;
+            }
             if (!duration) {
                 m_gpu_timers.last_gpu_ms[pass] = 0.0;
                 if (m_gpu_timers.non_advancing_pairs == 0) {
@@ -2975,18 +2988,15 @@ void RenderPipeline::collect_gpu_pass_timers() {
     // One-time diagnostic so smoke runs prove the ring resolves real samples.
     if (resolved_sample_this_frame && !m_gpu_timers.first_sample_logged) {
         m_gpu_timers.first_sample_logged = true;
-        LUMINUMBRA_CORE_INFO("Per-pass GPU timers active (ms): shadow={:.4f} gbuffer={:.4f} "
-                             "ssao={:.4f} ssao_blur={:.4f} lighting={:.4f} water={:.4f} "
-                             "skybox={:.4f} particles={:.4f} final_blit={:.4f}",
-                             m_last_render_pass_stats.shadow_gpu_ms,
-                             m_last_render_pass_stats.gbuffer_gpu_ms,
-                             m_last_render_pass_stats.ssao_gpu_ms,
-                             m_last_render_pass_stats.ssao_blur_gpu_ms,
-                             m_last_render_pass_stats.lighting_gpu_ms,
-                             m_last_render_pass_stats.water_gpu_ms,
-                             m_last_render_pass_stats.skybox_gpu_ms,
-                             m_last_render_pass_stats.particle_gpu_ms,
-                             m_last_render_pass_stats.final_blit_gpu_ms);
+        std::string samples;
+        for (std::size_t pass = 0; pass < timing.milliseconds.size(); ++pass) {
+            const auto value = timing.milliseconds[pass];
+            samples += " ";
+            samples += Client::Measurement::kPassNames[pass];
+            samples += "=";
+            samples += value ? std::to_string(*value) : "unavailable";
+        }
+        LUMINUMBRA_CORE_INFO("Per-pass GPU timers active (GL_TIMESTAMP, ms):{}", samples);
     }
 }
 

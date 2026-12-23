@@ -125,6 +125,29 @@ void DeveloperConsole::Initialize(DeveloperHost host, std::vector<WidgetDef> wid
         PreferencesChanged();
     };
 }
+bool DeveloperConsole::PublishCaptureContext(std::string_view module, std::string_view state) {
+    if (!luminumbra::core::ValidInspectionModule(module) || state.size() > 64 * 1024)
+        return false;
+    const std::string owner(module);
+    if (m_captureContext.size() >= 8 && !m_captureContext.contains(owner))
+        return false;
+    m_captureContext[owner] = state;
+    return true;
+}
+bool DeveloperConsole::UnloadModule(std::string_view module) {
+    if (!luminumbra::core::ValidInspectionModule(module))
+        return false;
+    const std::string owner(module);
+    if (!m_widgets.UnregisterModule(owner))
+        return false;
+    m_inspectors.UnregisterModule(owner);
+    m_captureContext.erase(owner);
+    if (!m_bindings.Contains(m_capture))
+        m_capture.clear();
+    m_inventoryAvailability.clear();
+    RefreshAvailability();
+    return true;
+}
 DeveloperBindings& DeveloperConsole::Bindings() {
     return m_bindings;
 }
@@ -276,6 +299,8 @@ void DeveloperConsole::Shutdown() {
     if (m_historyDirty && m_host.save_history && !m_host.save_history(m_history.Serialize()))
         m_log->Push(LogSeverity::Warning, "Could not save console history");
     m_widgets.Shutdown();
+    m_inspectors.Shutdown();
+    m_captureContext.clear();
     m_bindings.changed = {};
     m_bindings.external_conflict = {};
     m_bindings.conflict_reported = {};
@@ -492,6 +517,22 @@ void DeveloperConsole::RegisterCommands() {
                 m_batch_preferences = false;
                 return CommandResult{SavePreferences(), {}};
             });
+    command(
+        "capture bundle",
+        "Save next frame locally. Private adds logs, pose and module state. "
+        "Private-renderdoc also requests a GPU capture",
+        {{"mode", ArgumentType::Enum, true, {"public", "private", "private-renderdoc"}}},
+        [this](const CommandArguments& args) {
+            const auto mode = args.empty() || Text(args, 0) == "public" ? BundleMode::Public
+                              : Text(args, 0) == "private"              ? BundleMode::Private
+                                                           : BundleMode::PrivateRenderDoc;
+            return m_host.queue_bundle(mode);
+        },
+        [this] {
+            if (!m_host.queue_bundle)
+                return Availability{false, "Local capture unavailable"};
+            return m_host.renderer_available ? m_host.renderer_available() : Availability{};
+        });
     m_commands.RegisterLocal(
         {"log clear", "Clear console records", {}, {}, [this](const CommandArguments&) {
              m_log->Clear();

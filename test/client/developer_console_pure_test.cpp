@@ -95,6 +95,103 @@ TEST_F(ConsoleFixture, CompleteInventoryDefaultsBindingsAndUnavailableRows) {
     EXPECT_TRUE(console.Submit("widgets").message.find("ui.debugger") != std::string::npos);
 }
 
+TEST(DeveloperWidgets, ModuleQuotaRejectsBindingsAtomically) {
+    DeveloperBindings bindings;
+    DeveloperWidgetRegistry widgets(bindings);
+    WidgetDef def;
+    def.id = "game";
+    EXPECT_FALSE(widgets.RegisterForModule("", def));
+    for (std::size_t i = 0; i < DeveloperWidgetRegistry::kModuleQuota; ++i) {
+        def.id = "game." + std::to_string(i);
+        ASSERT_TRUE(widgets.RegisterForModule("game", def));
+    }
+    def.id = "overflow";
+    def.shortcuts = {{"custom.effect", KeyChord{300, 0}}};
+    EXPECT_FALSE(widgets.RegisterForModule("game", def));
+    EXPECT_FALSE(bindings.Contains("custom.effect"));
+    ASSERT_TRUE(widgets.RegisterForModule("other", def));
+    EXPECT_TRUE(bindings.Contains("custom.effect"));
+    EXPECT_TRUE(widgets.UnregisterModule("game"));
+    EXPECT_TRUE(widgets.Find("overflow"));
+    EXPECT_FALSE(bindings.Contains("game.0"));
+    WidgetDef replacement;
+    replacement.id = "replacement";
+    EXPECT_TRUE(widgets.RegisterForModule("game", replacement));
+    EXPECT_TRUE(widgets.UnregisterModule("other"));
+    EXPECT_FALSE(bindings.Contains("custom.effect"));
+}
+
+TEST(DeveloperWidgets, UnloadOpenPanelDropsBindingsFocusHistoryAndCallbacks) {
+    DeveloperConsole console;
+    int closes = 0;
+    auto life = std::make_shared<int>(0);
+    std::weak_ptr<int> borrowed = life;
+    WidgetDef def;
+    def.id = "sample.panel";
+    def.default_visible = true;
+    def.default_binding = KeyChord{301, 0};
+    def.visibility_changed = [&](bool open) {
+        EXPECT_FALSE(console.UnloadModule("sample"));
+        closes += open ? 0 : 1;
+    };
+    def.draw = [&, life](DeveloperFrameAdapter&) {
+        ++*life;
+        EXPECT_FALSE(console.UnloadModule("sample"));
+    };
+    ASSERT_TRUE(console.Widgets().RegisterForModule("sample", std::move(def)));
+    life.reset();
+    console.Initialize({});
+    auto& widgets = console.Widgets();
+    ASSERT_TRUE(widgets.SetLayout("sample.panel", {120, 80, 640, 480, true}));
+    widgets.ParameterFilter("sample.panel").front() = 'x';
+    Luminumbra::Client::UI::Value current = false;
+    ASSERT_TRUE(widgets.History("sample.panel").Set({"flag", "Flag", false}, current, true));
+    ASSERT_FALSE(widgets.History("sample.panel").Empty());
+    console.BeginRebind("sample.panel");
+    ASSERT_TRUE(console.IsCapturing());
+    ASSERT_NE(console.HelpText().find("sample.panel"), std::string::npos);
+    DeveloperFrameAdapter frame;
+    widgets.DrawVisible(frame, Presentation::ConsolePanel);
+    ASSERT_FALSE(borrowed.expired());
+    EXPECT_EQ(*borrowed.lock(), 1);
+    EXPECT_TRUE(widgets.HasInteractivePanel());
+    ASSERT_TRUE(console.UnloadModule("sample"));
+    EXPECT_TRUE(borrowed.expired());
+    EXPECT_EQ(closes, 1);
+    EXPECT_FALSE(widgets.HasInteractivePanel());
+    EXPECT_FALSE(widgets.Layout("sample.panel"));
+    EXPECT_TRUE(widgets.History("sample.panel").Empty());
+    EXPECT_EQ(widgets.ParameterFilter("sample.panel").front(), '\0');
+    EXPECT_FALSE(console.IsCapturing());
+    EXPECT_FALSE(console.Bindings().Contains("sample.panel"));
+    EXPECT_FALSE(console.InvokeAction("sample.panel").success);
+    EXPECT_FALSE(console.Submit("widget show sample.panel").success);
+    EXPECT_EQ(console.HelpText().find("sample.panel"), std::string::npos);
+    EXPECT_TRUE(widgets.Visible("perf.hud"));
+    widgets.DrawVisible(frame, Presentation::ConsolePanel);
+    console.Shutdown();
+    EXPECT_EQ(closes, 1);
+}
+
+TEST(DeveloperCommands, BundleModesRequireExplicitPrivateConsent) {
+    DeveloperConsole console;
+    DeveloperHost host;
+    std::vector<BundleMode> requests;
+    host.queue_bundle = [&](BundleMode mode) {
+        requests.push_back(mode);
+        return CommandResult{};
+    };
+    console.Initialize(std::move(host), {});
+    EXPECT_FALSE(console.Submit("capture bundle true").success);
+    EXPECT_FALSE(console.Submit("capture bundle private extra").success);
+    EXPECT_TRUE(requests.empty());
+    ASSERT_TRUE(console.Submit("capture bundle").success);
+    ASSERT_TRUE(console.Submit("capture.bundle private").success);
+    ASSERT_TRUE(console.Submit("capture bundle private-renderdoc").success);
+    EXPECT_EQ(requests,
+              (std::vector{BundleMode::Public, BundleMode::Private, BundleMode::PrivateRenderDoc}));
+}
+
 TEST(DeveloperWidgets, DuplicateSealIndependentVisibilityAndDeferredDrawMutations) {
     DeveloperBindings bindings;
     DeveloperWidgetRegistry widgets(bindings);

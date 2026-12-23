@@ -175,7 +175,10 @@ bool IsCaptureSdkAvailable(CaptureBackend backend) {
     // can actually run (an Nsight injection WITHOUT a trigger api stays false).
     switch (backend) {
         case CaptureBackend::RenderDoc:
-            return get_renderdoc_api() != nullptr;
+            if (const auto* api = get_renderdoc_api())
+                return api->StartFrameCapture && api->EndFrameCapture &&
+                       api->SetCaptureFilePathTemplate && api->GetNumCaptures && api->GetCapture;
+            return false;
         case CaptureBackend::PIX:
             // A D3D12 backend must flip this gate before enabling PIX GPU capture.
             return false;
@@ -197,15 +200,28 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
     switch (request.preferred_backend) {
         case CaptureBackend::RenderDoc: {
             RENDERDOC_API_1_6_0* api = get_renderdoc_api();
-            if (api == nullptr) {
-                break;
+            if (!IsCaptureSdkAvailable(CaptureBackend::RenderDoc) ||
+                (api->IsFrameCapturing && api->IsFrameCapturing())) {
+                session.diagnostic = "RenderDoc unavailable (not linked, incomplete or busy)";
+                return session;
             }
-            if (api->SetCaptureFilePathTemplate != nullptr) {
+            session.previous_captures = api->GetNumCaptures();
+            if (api->GetCaptureFilePathTemplate) {
+                if (const char* previous = api->GetCaptureFilePathTemplate())
+                    session.previous_template = previous;
+            }
+            {
                 const std::string path_template =
                     capture_dir.empty() ? scenario : (capture_dir + "/" + scenario);
                 api->SetCaptureFilePathTemplate(path_template.c_str());
             }
             api->StartFrameCapture(nullptr, nullptr);
+            if (api->IsFrameCapturing && !api->IsFrameCapturing()) {
+                if (session.previous_template)
+                    api->SetCaptureFilePathTemplate(session.previous_template->c_str());
+                session.diagnostic = "RenderDoc unavailable (start refused)";
+                return session;
+            }
             session.active = true;
             session.sdk_backend = CaptureBackend::RenderDoc;
             session.backend = "RenderDoc";
@@ -264,18 +280,19 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
     switch (session.sdk_backend) {
         case CaptureBackend::RenderDoc: {
             RENDERDOC_API_1_6_0* api = get_renderdoc_api();
-            if (api == nullptr) {
+            if (!IsCaptureSdkAvailable(CaptureBackend::RenderDoc))
                 break;
-            }
             const uint32_t ended_ok = api->EndFrameCapture(nullptr, nullptr);
+            if (session.previous_template)
+                api->SetCaptureFilePathTemplate(session.previous_template->c_str());
             result.capture_started = (ended_ok == 1u);
             if (result.capture_started && api->GetNumCaptures != nullptr &&
                 api->GetCapture != nullptr) {
                 const uint32_t count = api->GetNumCaptures();
-                if (count > 0u) {
+                if (count > session.previous_captures) {
                     uint32_t path_length = 0u;
                     if (api->GetCapture(count - 1u, nullptr, &path_length, nullptr) == 1u &&
-                        path_length > 0u) {
+                        path_length > 0u && path_length <= 32768u) {
                         std::string path(path_length, '\0');
                         if (api->GetCapture(count - 1u, path.data(), &path_length, nullptr) == 1u) {
                             // RenderDoc reports the length including the trailing null.
@@ -287,9 +304,10 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
                     }
                 }
             }
+            result.capture_started = result.capture_started && !result.capture_file.empty();
             result.diagnostic = result.capture_started
                                     ? "RenderDoc in-app API capture completed"
-                                    : "RenderDoc EndFrameCapture reported failure";
+                                    : "RenderDoc unavailable (end failed or no new capture)";
             return result;
         }
         case CaptureBackend::PIX: {
