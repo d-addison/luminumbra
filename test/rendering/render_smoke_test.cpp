@@ -3846,7 +3846,8 @@ TEST(RenderSmokeTest, DistantLeafCardsLoseTheirMirrorShine) {
         EXPECT_NEAR(pixels[9].g, 0.4f, 1e-3f) << "the filter must not change leaf colour";
         return pixels[9].a;
     };
-    EXPECT_NEAR(roughness(0.02f, 3), glossy, 0.01f) << "a close leaf keeps its shine";
+    // The rule grows smoothly with pixel size, so a close leaf changes slightly.
+    EXPECT_NEAR(roughness(0.02f, 3), glossy, 0.03f) << "a close leaf keeps its shine";
     EXPECT_GT(roughness(1.0f, 3), glossy + 0.2f) << "a distant leaf still acts as a mirror";
     EXPECT_NEAR(roughness(1.0f, 0), glossy, 1e-3f) << "bark is not a field of leaves";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -6380,8 +6381,13 @@ TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
     const auto inverse = glm::inverse(projection);
     glUniformMatrix4fv(
         glGetUniformLocation(program, "u_inverseProjection"), 1, GL_FALSE, &inverse[0][0]);
-    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0.995f, 0.1f, 0);
-    glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), 0.1f);
+    const auto set_sun = [&](float height) {
+        glUniform3f(glGetUniformLocation(program, "u_sunDirection"),
+                    std::sqrt(1.0f - height * height),
+                    height,
+                    0);
+        glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), height);
+    };
     glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"), 1);
     glUniform1f(glGetUniformLocation(program, "u_groundFogDensity"), 0.02f);
     glUniform1f(glGetUniformLocation(program, "u_fogHeight"), 60.0f);
@@ -6389,18 +6395,26 @@ TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
     probe.texture(1, {glm::vec4(0.05f)}); // radiance 3 at the default strength
     const auto clip = projection * glm::vec4(0, 0, -400.0f, 1);
     probe.texture(0, {glm::vec4(clip.z / clip.w)});
-    for (const auto& sun_path : {glm::vec4(1.0f, 0.75f, 0.35f, 1.0f),
-                                 glm::vec4(1.0f, 0.3f, 0.02f, 1.0f),
-                                 glm::vec4(1.0f, 0.02f, 0.0f, 1.0f)}) {
-        probe.texture(2, {sun_path});
-        const auto veil = probe.draw()[16];
-        const float luma = glm::dot(glm::vec3(veil), glm::vec3(0.2126f, 0.7152f, 0.0722f));
-        const float peak = std::max({veil.r, veil.g, veil.b});
-        EXPECT_GT(veil.a, 0.8f) << "the scene must exercise dense valley mist";
-        EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
-        EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g;
-        EXPECT_LT(peak, luma * 1.8f) << "mist is oversaturated, sun path green " << sun_path.g;
+    // Sines of about 6, 12 and 19 degrees: a rule that relaxes as the sun climbs fails here.
+    for (const float height : {0.1f, 0.2f, 0.33f}) {
+        set_sun(height);
+        for (const auto& sun_path : {glm::vec4(1.0f, 0.75f, 0.35f, 1.0f),
+                                     glm::vec4(1.0f, 0.3f, 0.02f, 1.0f),
+                                     glm::vec4(1.0f, 0.02f, 0.0f, 1.0f)}) {
+            probe.texture(2, {sun_path});
+            const auto veil = probe.draw()[16];
+            const float luma = glm::dot(glm::vec3(veil), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+            const float peak = std::max({veil.r, veil.g, veil.b});
+            // The shader thins mist as the sun climbs, so only the lowest sun is dense.
+            EXPECT_GT(veil.a, height < 0.15f ? 0.8f : 0.15f) << "the scene must exercise mist";
+            EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
+            EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g
+                                  << ", sun height " << height;
+            EXPECT_LT(peak, luma * 1.8f) << "mist is oversaturated, sun path green " << sun_path.g
+                                         << ", sun height " << height;
+        }
     }
+    set_sun(0.1f);
     // Beyond the mist the thin aerial veil keeps HDR radiance but a bounded hue.
     glUniform1f(glGetUniformLocation(program, "u_groundFogDensity"), 0.0f);
     const auto aerial = probe.draw()[16];

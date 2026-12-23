@@ -103,7 +103,8 @@ vec3 sunTransmittance(float cosZenith) {
 
 // Largest channel gain the warm sun-path tint may apply to the in-scatter.
 const float WARM_TINT_MAX_GAIN = 1.5;
-// Scene-linear radiance of fully lit mist, before the display curve.
+// Largest scene-linear radiance mist may reach, before the display curve. A low
+// sun's HDR sky light would otherwise outshine the ground; dimmer light passes.
 const float MIST_RADIANCE = 0.35;
 
 // The mist may desaturate the veil, but cannot add illumination.
@@ -112,7 +113,7 @@ vec3 litValleyMist(vec3 inscatter, vec3 hue) {
     const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
     vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35);
     float illumination = max(dot(inscatter, weights), 0.0);
-    return pale * min(1.0, illumination / max(dot(pale, weights), 1e-4));
+    return pale * min(MIST_RADIANCE, illumination / max(dot(pale, weights), 1e-4));
 }
 
 // Extinction without illumination paints black over already-lit ground. Fade
@@ -278,7 +279,7 @@ void main() {
     // radiance behind a 0.9 veil would outshine the ground it is meant to cover.
     vec3 mistColor = litValleyMist(inscatter, aHue);
     float mistShare = clamp(groundFog / max(fog, 1e-4), 0.0, 1.0);
-    inscatter = mix(inscatter, mistColor * MIST_RADIANCE, mistShare);
+    inscatter = mix(inscatter, mistColor, mistShare);
     // This veil is composited after the weather overlay. A storm deck blocks
     // the low sun's tint. Preserve the lit mist's luma and opacity.
     if (u_stormIntensity > 0.0) {
