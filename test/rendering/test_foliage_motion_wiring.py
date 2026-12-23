@@ -99,7 +99,7 @@ class FoliageMotionWiring(unittest.TestCase):
                       "ctx.taau_jitter_ndc = m_taau_jitter_ndc;",
                       "ctx.prev_view_proj = m_prev_view_proj;",
                       "ctx.prev_time = m_prev_time;",
-                      '"gbuffer_motion"'):
+                      "ctx.motion_vectors = m_gbuffer_pass->gbuffer().motion();"):
             self.assertIn(token, make_foliage)
 
         static_meshes = gbuffer_pass.split("void GBufferPass::geometry_pass_static_meshes(", 1)[1]

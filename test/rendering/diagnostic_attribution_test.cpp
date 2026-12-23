@@ -662,7 +662,7 @@ TEST(DiagnosticAttribution, DeferredAttachmentScopeEndsBeforeCallerStateRestorat
               std::string::npos);
     // Pin the allocation sequence in the adapter, ignoring formatting.
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(Read(kGBufferAdapter), "void create_gbuffer("))),
-              0x93885b5c202106d2ull);
+              0x084f63417eabdb66ull);
 }
 
 constexpr auto kTerrainAdapter = "src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp";
@@ -4185,8 +4185,8 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x5f062759ca8e0303ull);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0xc8af396b298fc9acull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xc2be702d4d44a98dull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2a058a91573947c8ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x9687a8e5734fd353ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
@@ -4251,7 +4251,7 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(instances, ".generated_mesh = batch.generated_mesh");
     Contains(instances, ".lod = batch.lod");
     Contains(instances, ".pass = DiagnosticPass::Forward");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0x148ae08d7efe0601ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(entry + draw + runtime)), 0xf4c609b033898363ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x1c3a913ac348334full);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(") +
                          Body(adapter, "bool Gl::resolve_glass(");
@@ -4548,7 +4548,7 @@ TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNon
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
     Contains(host, "waterfall_shader_unavailable");
-    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x866041079c84c59eull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x915e6c9d25e5568dull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x29c4d82af4cc8b4dull);
 }
 
@@ -4581,7 +4581,7 @@ TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalD
     EXPECT_EQ(Count(shader, "discard;"), 2u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_LT(shader.find("FragColor = finalColor;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x797a6e3660f30f08ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0xbc4de8d52b027002ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 2)), 0x9106d730f3662efaull);
 }
 
@@ -4645,7 +4645,7 @@ TEST(DiagnosticAttribution, WeatherOverlayCaptureOffBytesAndCaptureProgramRestor
     const auto source = Read("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
     const auto draw = Body(source, "const glm::mat4& projection)");
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_weather_shader")),
-              0xc06804815adcd561ull);
+              0x72d557a9a38d747dull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/weather_system.frag"), 3)),
               0x387d1011e7d575c7ull);
     Contains(draw, "WeatherProgramRestore diagnostic_program;");

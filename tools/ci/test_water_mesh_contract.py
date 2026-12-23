@@ -409,8 +409,8 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("const FrameBufferObject& lighting_fbo = m_lighting_pass->lighting_fbo();", helper)
         self.assertIn("const bool overlay_will_run = m_weather_type != WeatherType::None && "
                       "m_weather_intensity > 0.0f && m_skybox_pass->weather_shader() && "
-                      "m_skybox_pass->weather_shader()->IsValid() && lighting_fbo.fbo_id && "
-                      "lighting_fbo.opaque_color_texture && m_scene.screen(); "
+                      "m_skybox_pass->weather_shader()->IsValid() && lighting_fbo.scene.target && "
+                      "lighting_fbo.scene.opaque && m_scene.screen(); "
                       "return overlay_will_run;", helper)
         snapshot = pipeline.split("void RenderPipeline::execute_stage_weather_opaque_snapshot(", 1)[1].split(
             "void RenderPipeline::execute_stage_god_rays_opaque_snapshot(", 1)[0]
@@ -478,9 +478,10 @@ class WaterPreparationContract(unittest.TestCase):
         terrain = terrain.split("bool RenderPipeline::capture_terrain_coverage(", 1)[1]
         self.assertIn("!m_terrain_coverage_enabled", terrain)
         self.assertIn("Rhi::capture_coverage_sources(", terrain)
-        self.assertIn("m_lighting_pass->lighting_fbo().opaque_color_texture", terrain)
+        self.assertIn("auto context = m_frame_lighting_ctx;", terrain)
         coverage = source("src/luminumbra_client/rendering/rhi/gl/CoverageCapture.cpp")
-        self.assertIn('"opaque-scene", context.opaque_scene.id', coverage)
+        self.assertIn("const auto& scene = context.fullscreen.scene;", coverage)
+        self.assertIn('"opaque-scene", Resources::name(resources, scene.opaque)', coverage)
         shader = source("res/shaders/caustics_generator.frag")
         self.assertNotIn("sampler", shader)
         self.assertEqual(re.findall(r"uniform \w+ (\w+)", shader), ["u_time", "u_resolution"])
