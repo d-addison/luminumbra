@@ -3007,9 +3007,20 @@ luminumbra_configure_first_party_target(acoustic_occlusion_test)
 # Bounded ray-probe acoustic environment estimator (synthetic room ordering,
 # material-table absorption, amortised per-frame ray budget, hysteresis,
 # authored biome/zone overrides, and Jolt PhysicsSystem probe integration).
+add_library(acoustic_environment_test_support STATIC
+    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
+)
+target_include_directories(acoustic_environment_test_support PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_environment_test_support PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(acoustic_environment_test_support)
+
 add_executable(acoustic_environment_estimator_test
     audio/acoustic_environment_estimator_test.cpp
-    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
 )
 target_compile_definitions(acoustic_environment_estimator_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -3022,6 +3033,7 @@ target_include_directories(acoustic_environment_estimator_test PRIVATE
 )
 target_link_libraries(acoustic_environment_estimator_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     luminumbra_common
 )
 luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
@@ -3322,7 +3334,6 @@ target_link_libraries(audio_disabled_test PRIVATE
 # Runs device-free against ma_backend_null with synthetic temporary fixtures.
 add_executable(audio_determinism_hygiene_test
     audio/audio_determinism_hygiene_test.cpp
-    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
     ../src/luminumbra_client/audio/EnvironmentalAudioSystem.cpp
     support/AllocationScope.cpp
 )
@@ -3337,6 +3348,7 @@ target_include_directories(audio_determinism_hygiene_test PRIVATE
 )
 target_link_libraries(audio_determinism_hygiene_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     audio_manager_test_support
     soundscape_test_support
     luminumbra_common

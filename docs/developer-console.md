@@ -181,7 +181,8 @@ owner. Its queued commands stay in order and finish as `Unavailable`. A refusal
 means a command callback is running and the module must stay loaded.
 
 Modules that act on a session use `GameSession::RegisterModule` and
-`GameSession::UnregisterModule`, which also cover [scheduled tasks](engine-guide.md#module-tasks).
+`GameSession::UnregisterModule`, which also cover scheduled
+tasks. See "Module tasks" in the [engine guide](engine-guide.md).
 Loading or closing a world cancels queued commands but keeps the registrations.
 
 ## Focus and persistence

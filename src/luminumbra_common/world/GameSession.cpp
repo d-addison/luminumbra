@@ -2502,9 +2502,8 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
         return Result::InvalidModule;
     }
     auto candidate = schedule.session_modules;
-    if (std::any_of(candidate.begin(), candidate.end(), [&](const auto& registered) {
-            return registered.owner == owner;
-        })) {
+    if (std::ranges::find(candidate, owner, &SimulationSchedule::RegisteredModule::owner) !=
+        candidate.end()) {
         return Result::DuplicateModule;
     }
     for (const auto& task : module.tasks) {
@@ -2555,9 +2554,8 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
         return SessionModuleResult::Busy;
     }
     auto candidate = schedule.session_modules;
-    const auto found = std::find_if(candidate.begin(), candidate.end(), [&](const auto& module) {
-        return module.owner == owner;
-    });
+    const auto found =
+        std::ranges::find(candidate, owner, &SimulationSchedule::RegisteredModule::owner);
     if (found == candidate.end()) {
         return SessionModuleResult::Ok;
     }
