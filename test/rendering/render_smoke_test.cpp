@@ -20537,6 +20537,20 @@ TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
             pipeline.shutdown();
         }
     } cleanup{pipeline};
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    Camera camera(glm::vec3(8, 56, 8));
+    pipeline.set_time_of_day_hold(true);
+    pipeline.set_time_of_day(0.1f); // Phase 0 is noon.
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    // The graph prunes god rays unless the sun is on screen, so look straight at it.
+    const glm::vec3 to_sun = -glm::normalize(pipeline.sun_direction());
+    ASSERT_GT(to_sun.y, 0.2f);
+    camera = Camera(camera.Position,
+                    glm::vec3(0, 1, 0),
+                    glm::degrees(std::atan2(to_sun.z, to_sun.x)),
+                    std::min(glm::degrees(std::asin(to_sun.y)), 89.0f));
     struct Groups {
         // Fixed inventory: callback work and storage are bounded by these six names.
         const std::array<std::string_view, 6> names{
@@ -20595,10 +20609,6 @@ TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
                               nullptr,
                               GL_TRUE);
     }
-    Luminumbra::Systems::SHIELD_WorldSystem world(
-        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
-    entt::registry registry;
-    Camera camera(glm::vec3(8, 56, 8));
     pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
     ASSERT_FALSE(pipeline.frame_stage_trace().empty());
     if (debug_supported) {
