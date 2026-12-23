@@ -27,6 +27,7 @@ float Number(const Json& value) {
 }
 
 std::string Id(const Json& value) {
+    Require(value.is_string(), "expected text");
     const auto name = value.get<std::string>();
     Require(!name.empty() && name.size() <= 64 && name[0] >= 'a' && name[0] <= 'z' &&
                 name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") ==
@@ -89,8 +90,7 @@ Canopy Canopy::Compile(std::string_view document,
         tree.variation = found->second;
         for (const auto& member : tree.variation->pool) {
             Require(kit.parts.contains(member.part), "unknown variation part");
-            tree.variationSounds.push_back(audible ? donor(member.part)
-                                                   : Client::App::PartSound{});
+            tree.variationSounds.push_back(audible ? donor(member.part) : Client::App::PartSound{});
         }
     }
     const auto& atlas = data.at("atlas");
