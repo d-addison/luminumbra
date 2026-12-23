@@ -79,6 +79,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
+#include "rendering/rhi/WindowHost.h"
 #include "rhi_8_fixture.h"
 #include "gtest/gtest.h"
 #include <glm/ext/matrix_clip_space.hpp>
@@ -18209,7 +18210,9 @@ TEST(RenderSmokeTest, TimedScenarioPublicHookPublishesSiblingBundlesAndKeepsLega
         }
         auto started = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         RuntimeReadinessReport readiness;
+        Luminumbra::Rendering::Rhi::WindowHost window_host;
         auto runner = CreateScenarioRunner({.window = glfwGetCurrentContext(),
+                                            .window_host = window_host,
                                             .root_dir = root,
                                             .root_path_str = root_text,
                                             .scenario_config = config,
@@ -18379,7 +18382,9 @@ TEST(RenderSmokeTest, TimedScenarioLegacyWaterCoverageRequiresCurrentEvidenceOnl
         TimedCaptureResult result;
         auto started = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         RuntimeReadinessReport readiness;
+        Luminumbra::Rendering::Rhi::WindowHost window_host;
         auto runner = CreateScenarioRunner({.window = glfwGetCurrentContext(),
+                                            .window_host = window_host,
                                             .root_dir = root,
                                             .root_path_str = root_text,
                                             .scenario_config = config,
