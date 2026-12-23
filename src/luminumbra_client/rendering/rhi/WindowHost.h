@@ -29,6 +29,8 @@ public:
     [[nodiscard]] GLFWwindow* create(Options options);
     void make_current() const noexcept;
     [[nodiscard]] bool load_graphics();
+    void stop_submissions() noexcept;
+    void destroy_window() noexcept;
     void shutdown() noexcept;
     bool initialized() const {
         return m_initialized;

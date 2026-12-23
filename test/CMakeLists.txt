@@ -1997,22 +1997,18 @@ else()
     message(STATUS " PilotShaderReflectionParity SKIPPED (slangc not found in VULKAN_SDK)")
 endif()
 
-# the LUMIN_RHI backend-selector parse gate.
-# Pure string logic -- no GL, no Diligent, no GPU. Compiles the RhiBackend TU
-# directly (like shader_reflection_test) so it needs no client/GL link. This is
-# the toolchain-independent half of the RhiDeviceBringupGpu proving signal; the
-# device/swapchain-creation half lives in the GPU ctest added by the pilot.
+# Backend parsing and injected startup run without a graphics library or display.
 add_executable(rhi_backend_test
     rendering/rhi_backend_test.cpp
-../src/luminumbra_client/rendering/rhi/RhiBackend.cpp
+    ../src/luminumbra_client/rendering/rhi/RhiBackend.cpp
 )
 
 target_include_directories(rhi_backend_test PRIVATE
-../src
-../src/luminumbra_client
+    ../src
+    ../src/luminumbra_client
 )
 
-target_link_libraries(rhi_backend_test PRIVATE gtest_main)
+target_link_libraries(rhi_backend_test PRIVATE gtest_main luminumbra_rhi_startup)
 
 # Device-creation coverage for RhiDeviceBringupGpu. This target and
 # rhi_pilot_flip_test link Diligent (GL + Vk static engines); shipping binaries

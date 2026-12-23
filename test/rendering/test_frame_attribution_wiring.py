@@ -2724,8 +2724,12 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("menu_backdrop_yaw += menu_delta", menu)
         self.assertIn("worldgenPreview->tick(menu_delta)", menu)
         self.assertIn("menuPreviewState.schedule = {};", self.main)
-        self.assertLess(self.main.index("menuPreviewState.scene_image.release_scene_image();"),
-                        self.main.index("window_host.shutdown();", self.main.index("menuPreviewState.scene_image.release_scene_image();")))
+        self.assertIn("menuPreviewState.scene_image.release_scene_image();",
+                      block(self.main, "factory.release_menu ="))
+        startup = read(CLIENT / "rendering/rhi/Startup.cpp")
+        shutdown = block(startup, "void Startup::teardown_client(")
+        self.assertLess(shutdown.index("m_factory.release_menu();"),
+                        shutdown.index("m_factory.destroy_window();"))
 
     def test_capture_samples_require_success_and_refusals_replay_without_progress(self):
         menu = block(read(CLIENT / "app/MenuScreens.cpp"), "void RenderMenuScreens(")
@@ -5099,8 +5103,9 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("temporal_weather_ready = gameSession->SetWeatherSchedule(schedule);", self.main)
         self.assertIn("return WorldVisualSweepWeatherSchedule(audit.plan);", self.config)
         self.assertIn("graphics_ready = graphics_ready && temporal_weather_ready;", self.main)
-        self.assertLess(self.main.index("graphics_ready = graphics_ready && temporal_weather_ready;"),
-                        self.main.index("if (!graphics_ready || !renderPipeline.startup("))
+        renderer = compact(block(self.main, "factory.start_renderer ="))
+        self.assertLess(renderer.index("graphics_ready = graphics_ready && temporal_weather_ready;"),
+                        renderer.index("if (!graphics_ready || !renderPipeline.startup("))
         begin = block(self.backend, "bool begin(")
         for guard in ("TemporalSweepClockMatches(", "!session.IsSimulationTickBoundary()",
                       "!pipeline.capture_diagnostics_enabled()", "BuildTemporalAuditWeatherSchedule(audit)"):

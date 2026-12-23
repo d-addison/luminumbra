@@ -275,6 +275,11 @@ set(CLIENT_QA_SOURCES
 # Third-party implementation sources are owned by their dependency targets.
 set(CLIENT_VENDOR_SOURCES)
 
+# Graphics-independent attempt coordinator shared with the backend tests.
+set(CLIENT_RHI_STARTUP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/Startup.cpp
+)
+
 # Shared client main body.
 set(CLIENT_APP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/main_client.cpp
@@ -310,6 +315,7 @@ list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/Lighting
 # directly.
 set(CLIENT_SOURCES
     ${CLIENT_INTERNAL_SOURCES}
+    ${CLIENT_RHI_STARTUP_SOURCES}
     ${CLIENT_QA_SOURCES}
     ${CLIENT_VENDOR_SOURCES}
     ${CLIENT_APP_SOURCES}

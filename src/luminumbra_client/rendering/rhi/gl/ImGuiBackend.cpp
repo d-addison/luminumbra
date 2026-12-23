@@ -8,13 +8,22 @@
 
 namespace Luminumbra::Rendering::Rhi::ImGuiBackend {
 
+bool initialize_platform(GLFWwindow* window) {
+    return ImGui_ImplGlfw_InitForOpenGL(window, false);
+}
+
+bool initialize_renderer() {
+    return ImGui_ImplOpenGL3_Init("#version 450");
+}
+
 bool initialize(GLFWwindow* window) {
-    if (window && !ImGui_ImplGlfw_InitForOpenGL(window, false))
+    if (!window)
+        return ImGui_ImplOpenGL3_Init("#version 330");
+    if (!initialize_platform(window))
         return false;
-    if (ImGui_ImplOpenGL3_Init(window ? "#version 450" : "#version 330"))
+    if (initialize_renderer())
         return true;
-    if (window)
-        ImGui_ImplGlfw_Shutdown();
+    shutdown_platform();
     return false;
 }
 
@@ -26,10 +35,18 @@ void render(ImDrawData* data) {
     ImGui_ImplOpenGL3_RenderDrawData(data);
 }
 
-void shutdown(GLFWwindow* window) {
+void shutdown_renderer() {
     ImGui_ImplOpenGL3_Shutdown();
+}
+
+void shutdown_platform() {
+    ImGui_ImplGlfw_Shutdown();
+}
+
+void shutdown(GLFWwindow* window) {
+    shutdown_renderer();
     if (window)
-        ImGui_ImplGlfw_Shutdown();
+        shutdown_platform();
 }
 
 ImTextureRef image(const PreviewImage& preview) {
