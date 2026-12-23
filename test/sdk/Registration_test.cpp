@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -59,6 +60,80 @@ TEST(SdkConfigRegistration, CollisionsAndInvalidBindingsLeavePositionsAvailable)
     EXPECT_EQ(registry.SerializeCanonical(), before);
     ASSERT_TRUE(registry.RegisterParam({1, 2, "limit", 8.0f}));
     EXPECT_EQ(registry.SerializeCanonical(), "config:v1:driver:en=1;speed=3;limit=8;");
+}
+
+TEST(SdkConfigRegistration, RangedParamsRefuseInvalidValuesWithoutTakingThePosition) {
+    using Range = ConfigRegistry::ParamRange;
+    using Vector = ConfigRegistry::Vector;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    ConfigRegistry registry;
+    ASSERT_TRUE(registry.RegisterKey({0, "driver", Residency::Hashed, true}));
+    const auto before = registry.SerializeCanonical();
+    const Range range{-1.0f, 2.0f, "m/s"};
+
+    for (const float value : {-1.5f, 2.5f, nan, infinity, -infinity}) {
+        EXPECT_FALSE(registry.RegisterParam({0, 0, "speed", value}, range)) << value;
+    }
+    for (std::size_t component = 0; component < 3; ++component) {
+        Vector value{0.0f, 0.0f, 0.0f};
+        value[component] = 3.0f;
+        EXPECT_FALSE(registry.RegisterParam({0, 0, "speed", value}, range)) << component;
+        value[component] = nan;
+        EXPECT_FALSE(registry.RegisterParam({0, 0, "speed", value}, range)) << component;
+    }
+    for (const Range& bad : {Range{2.0f, -1.0f, "m/s"},
+                             Range{nan, 2.0f, "m/s"},
+                             Range{-1.0f, nan, "m/s"},
+                             Range{-infinity, 2.0f, "m/s"},
+                             Range{-1.0f, infinity, "m/s"},
+                             Range{-1.0f, 2.0f, "m per s"},
+                             Range{-1.0f, 2.0f, "m\n"},
+                             Range{-1.0f, 2.0f, std::string(33, 'm')}}) {
+        EXPECT_FALSE(registry.RegisterParam({0, 0, "speed", 1.0f}, bad)) << bad.unit;
+    }
+    // A valid range does not bypass the position, owner and name checks.
+    EXPECT_FALSE(registry.RegisterParam({0, 1, "speed", 1.0f}, range));
+    EXPECT_FALSE(registry.RegisterParam({ConfigRegistry::kMaxParams, 0, "speed", 1.0f}, range));
+    EXPECT_FALSE(registry.RegisterParam({0, 0, "a;b", 1.0f}, range));
+    EXPECT_EQ(registry.SerializeCanonical(), before);
+    EXPECT_FALSE(registry.FindParamRange(0));
+
+    // Bounds are inclusive, and every refused position is still free.
+    ASSERT_TRUE(registry.RegisterParam({0, 0, "speed", 2.0f}, range));
+    ASSERT_TRUE(registry.RegisterParam({1, 0, "slowest", -1.0f}, range));
+    ASSERT_TRUE(registry.RegisterParam({2, 0, "drift", Vector{-1.0f, 0.5f, 2.0f}}, range));
+    ASSERT_TRUE(registry.RegisterParam({3, 0, "fixed", 4.0f}, {4.0f, 4.0f, ""}));
+    const auto declared = registry.FindParamRange(0);
+    ASSERT_TRUE(declared.has_value());
+    if (declared) {
+        EXPECT_EQ(declared->minimum, range.minimum);
+        EXPECT_EQ(declared->maximum, range.maximum);
+        EXPECT_EQ(declared->unit, range.unit);
+    }
+    // A collision keeps the first registration's range.
+    EXPECT_FALSE(registry.RegisterParam({0, 0, "other", 5.0f}, {0.0f, 9.0f, "s"}));
+    const auto kept = registry.FindParamRange(0);
+    ASSERT_TRUE(kept.has_value());
+    if (kept) {
+        EXPECT_EQ(kept->unit, "m/s");
+    }
+}
+
+TEST(SdkConfigRegistration, RangesNeverChangeCanonicalBytesOrUnrangedParams) {
+    ConfigRegistry plain;
+    ConfigRegistry ranged;
+    for (auto* registry : {&plain, &ranged}) {
+        ASSERT_TRUE(registry->RegisterKey({0, "driver", Residency::Hashed, true}));
+    }
+    ASSERT_TRUE(plain.RegisterParam({0, 0, "speed", 1.5f}));
+    ASSERT_TRUE(ranged.RegisterParam({0, 0, "speed", 1.5f}, {0.0f, 2.0f, "m/s"}));
+    EXPECT_EQ(ranged.SerializeCanonical(), "config:v1:driver:en=1;speed=1.5;");
+    EXPECT_EQ(ranged.SerializeCanonical(), plain.SerializeCanonical());
+    EXPECT_EQ(ranged.ComputeSubHash(), plain.ComputeSubHash());
+    EXPECT_FALSE(plain.FindParamRange(0));
+    // Hosts that declare no range keep the original acceptance rules.
+    EXPECT_TRUE(plain.RegisterParam({1, 0, "raw", std::numeric_limits<float>::quiet_NaN()}));
 }
 
 class SdkCounterContributor final : public Luminumbra::IAuthorityMetadataContributor<std::string> {

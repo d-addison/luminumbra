@@ -1206,6 +1206,10 @@ Register keys with `Luminumbra::ConfigRegistry::RegisterKey` before their
 parameters. Key positions range from 0 through 31 and parameter positions
 from 0 through 63 across all owners. Each parameter names its owner by key
 position. A collision returns false and retains the earlier registration.
+Pass a `ConfigRegistry::ParamRange` to `RegisterParam` to declare inclusive
+bounds and a unit. A value outside the bounds or NaN is refused, never clamped.
+`FindParamRange` returns the declaration. Ranges and units stay out of the
+canonical bytes and the hash.
 `SerializeCanonical()` emits enabled hashed keys in position order, with
 each key's parameters in position order. `ComputeSubHash()` returns an empty
 string when no such keys are enabled. In the composed game,

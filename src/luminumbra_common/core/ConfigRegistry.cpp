@@ -4,6 +4,7 @@
 #include "PhaseScheduler.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -14,6 +15,26 @@ namespace {
 bool ValidConfigName(std::string_view name) {
     // Reserve the config:v1 field separators, including the enabled marker.
     return IsScheduleIdentifier(name) && name.find(':') == std::string_view::npos;
+}
+
+bool ValidRange(const ConfigRegistry::ParamRange& range) {
+    return std::isfinite(range.minimum) && std::isfinite(range.maximum) &&
+           range.minimum <= range.maximum && range.unit.size() <= 32 &&
+           std::all_of(range.unit.begin(), range.unit.end(), [](unsigned char byte) {
+               return byte > 0x20 && byte < 0x7f;
+           });
+}
+
+bool WithinRange(const std::variant<float, ConfigRegistry::Vector>& value,
+                 const ConfigRegistry::ParamRange& range) {
+    // Both comparisons are false for NaN, so it is always refused.
+    const auto within = [&](float component) {
+        return component >= range.minimum && component <= range.maximum;
+    };
+    if (const auto* vector = std::get_if<ConfigRegistry::Vector>(&value)) {
+        return std::all_of(vector->begin(), vector->end(), within);
+    }
+    return within(std::get<float>(value));
 }
 } // namespace
 
@@ -37,6 +58,20 @@ bool ConfigRegistry::RegisterParam(const Param& param) {
         return false;
     }
     return m_params.emplace(param.position, param).second;
+}
+
+bool ConfigRegistry::RegisterParam(const Param& param, const ParamRange& range) {
+    if (!ValidRange(range) || !WithinRange(param.value, range) || !RegisterParam(param)) {
+        return false;
+    }
+    m_ranges.emplace(param.position, range);
+    return true;
+}
+
+std::optional<ConfigRegistry::ParamRange>
+ConfigRegistry::FindParamRange(std::size_t position) const {
+    const auto found = m_ranges.find(position);
+    return found == m_ranges.end() ? std::nullopt : std::optional(found->second);
 }
 
 std::string ConfigRegistry::SerializeCanonical() const {
