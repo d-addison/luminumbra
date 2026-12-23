@@ -1,5 +1,8 @@
+#include "luminumbra_common/core/DeterministicRng.h"
 #include "luminumbra_common/core/ModuleRegistry.h"
+#include "luminumbra_common/core/OrderedEventBus.h"
 #include "luminumbra_common/core/PhaseScheduler.h"
+#include "luminumbra_common/core/SimulationClock.h"
 
 #include <gtest/gtest.h>
 
@@ -264,6 +267,115 @@ TEST(ModuleLifecycleTest, LifecycleTraceIsIdenticalForEveryRegistrationPermutati
         }
         EXPECT_EQ(registry.execution_trace_hash(), expected_hash);
     } while (std::next_permutation(permutation.begin(), permutation.end()));
+}
+
+struct ModuleCommandHost {
+    HookLog hooks;
+    luminumbra::core::OrderedEventBus bus;
+    std::vector<std::string> received;
+
+    static bool Subscribe(void* data) noexcept {
+        auto& host = *static_cast<ModuleCommandHost*>(data);
+        try {
+            host.bus.subscribe([&host](const auto& command) {
+                host.received.push_back(command.topic + "=" + command.payload);
+            });
+        } catch (...) {
+            return false;
+        }
+        host.hooks.append(2);
+        return true;
+    }
+
+    static void Disconnect(void* data) noexcept {
+        auto& host = *static_cast<ModuleCommandHost*>(data);
+        host.bus.clear();
+        host.hooks.append(-2);
+    }
+};
+
+TEST(ModuleLifecycleTest, GameFreeHostOrdersCommandsAndReleasesSubscriptionsOnRollbackAndExit) {
+    using luminumbra::core::DeterministicRng;
+    std::array<std::size_t, 3> order{0, 1, 2};
+    do {
+        ModuleCommandHost host;
+        HookContext clock_hook{&host.hooks, 1, true};
+        HookContext consumer{&host.hooks, 3, false};
+        const std::array<ModuleDescriptor, 3> modules{
+            Module("time", {"clock.v1"}, {}, &clock_hook),
+            ModuleDescriptor{"queue",
+                             {"commands.v1"},
+                             {"clock.v1"},
+                             ModuleCommandHost::Subscribe,
+                             ModuleCommandHost::Disconnect,
+                             &host},
+            Module("apply", {}, {"commands.v1"}, &consumer)};
+        const std::array<PhaseTask, 3> tasks{{
+            {"west", "Input", {}},
+            {"east", "Input", {}},
+            {"apply", "Commit", {"east", "west"}},
+        }};
+        {
+            ModuleRegistry registry;
+            PhaseScheduler scheduler;
+            std::vector<PhaseTask> declarations;
+            for (const auto index : order) {
+                ASSERT_EQ(registry.register_module(modules[index]), ModuleResult::Ok);
+                declarations.push_back(tasks[index]);
+            }
+            ASSERT_EQ(scheduler.compile({"Input", "Commit"}, declarations), ScheduleResult::Ok);
+            ASSERT_EQ(registry.startup(), ModuleResult::StartupFailed);
+            EXPECT_EQ(host.hooks.values(), (std::vector<int>{1, 2, 3, -2, -1}));
+            host.bus.publish(0, "rollback", "");
+            host.bus.drain_without_capture(0);
+            EXPECT_TRUE(host.received.empty());
+
+            consumer.succeeds = true;
+            ASSERT_EQ(registry.startup(), ModuleResult::Ok);
+            ASSERT_EQ(registry.startup(), ModuleResult::Ok);
+            luminumbra::core::SimulationClock clock;
+            Luminumbra::ExecutionTrace expected;
+            std::vector<std::string> commands;
+            for (std::uint64_t tick = 1; tick <= 2; ++tick) {
+                ASSERT_EQ(clock.advance(clock.fixed_dt()), 1u);
+                const auto submit = [&](std::string_view id) {
+                    auto rng = DeterministicRng::for_module(42, id, "move", 7, clock.tick_count());
+                    static_cast<void>(host.bus.schedule_at(
+                        clock.tick_count(), std::string(id), std::to_string(rng.next_u64())));
+                };
+                ASSERT_EQ(scheduler.execute(0, submit), ScheduleResult::Ok);
+                host.bus.drain_without_capture(tick - 1);
+                EXPECT_EQ(host.bus.pending_count(), 2u);
+                EXPECT_EQ(host.received, commands);
+                ASSERT_EQ(scheduler.execute(1,
+                                            [&](std::string_view id) {
+                                                if (id == "apply")
+                                                    host.bus.drain_without_capture(
+                                                        clock.tick_count());
+                                            }),
+                          ScheduleResult::Ok);
+                for (const auto* id : {"east", "west"}) {
+                    expected.record("phase", "Input", id);
+                    auto rng = DeterministicRng::for_module(42, id, "move", 7, tick);
+                    commands.push_back(std::string(id) + "=" + std::to_string(rng.next_u64()));
+                }
+                expected.record("phase", "Commit", "apply");
+                EXPECT_EQ(host.received, commands);
+                EXPECT_EQ(scheduler.execution_trace_hash(), expected.hash());
+            }
+            host.bus.publish(3, "pending", "");
+            // Exercise both explicit shutdown and scope exit with live modules.
+            if (order.front() == 0) {
+                EXPECT_EQ(registry.shutdown(), ModuleResult::Ok);
+                EXPECT_EQ(registry.shutdown(), ModuleResult::Ok);
+            }
+        }
+        EXPECT_EQ(host.hooks.values(), (std::vector<int>{1, 2, 3, -2, -1, 1, 2, 3, -3, -2, -1}));
+        EXPECT_EQ(host.bus.pending_count(), 0u);
+        host.bus.publish(4, "stopped", "");
+        host.bus.drain_without_capture(4);
+        EXPECT_EQ(host.received.size(), 4u);
+    } while (std::next_permutation(order.begin(), order.end()));
 }
 
 TEST(ModuleLifecycleTest, NamedPhasesUseDependencyOrderAndIdTiesAcrossEveryPermutation) {
