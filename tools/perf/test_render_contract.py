@@ -1663,7 +1663,11 @@ class ScriptedWorkloadTests(unittest.TestCase):
         for condition in ('runtime_boot_recorder.enabled()', 'scenario_config.hidden_window',
                           'scenario_config.window_mode == WindowMode::Headless'):
             self.assertIn(condition, predicate)
-        self.assertIn('if (hidden_window) {\n        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);', source)
+        self.assertIn('.hidden = hidden_window', source)
+        host = (Path(__file__).resolve().parents[2] /
+                'src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp').read_text(encoding='utf-8')
+        self.assertRegex(host, r'if \(options.hidden \|\| options.preview\)\s+'
+                               r'glfwWindowHint\(GLFW_VISIBLE, GLFW_FALSE\);')
         capture_source = source.split('j["schema"] = "luminumbra.render_benchmark.v3";', 1)[1]
         visibility, remainder = capture_source.split('{"window_visible",', 1)
         self.assertIn('j["settings"]["effective_render"] =', visibility)

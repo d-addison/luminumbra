@@ -3,7 +3,13 @@
 #include <array>
 #include <glad/glad.h>
 
+namespace Luminumbra::Rendering {
+struct DiagnosticExtent;
+}
+
 namespace Luminumbra::Rendering::Rhi::Gl {
+
+bool matches_attachment(GLuint target, GLenum attachment, GLuint image, DiagnosticExtent extent);
 
 // Client-memory reads must be independent of the caller's PBO and pixel store,
 // including image skips for array slices and byte order for multi-byte components.

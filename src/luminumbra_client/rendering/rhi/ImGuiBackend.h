@@ -16,7 +16,8 @@ inline constexpr HistoryClass history_class = HistoryClass::Other;
 bool initialize(GLFWwindow* window = nullptr);
 void new_frame();
 void render(ImDrawData* data);
-void shutdown();
+// Pass the same window as initialize to release the platform backend as well.
+void shutdown(GLFWwindow* window = nullptr);
 
 // Borrow for the current ImGui frame. Owners retain storage through render().
 ImTextureRef image(const PreviewImage&);
