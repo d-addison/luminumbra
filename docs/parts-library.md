@@ -321,6 +321,10 @@ A binding covers one species and replaces geometry under the existing trunk,
 branches and leaves placement and material keys. The default tree pack stays
 active until a replacement is supplied.
 
+Sound is optional. A document with neither `sound_part` nor `sound_id` is a
+silent tree and needs no sound table. A document with one of the two, or with
+a binding that does not match the kit's sound table, is refused.
+
 For each delivery the producer supplies the following inputs.
 
 - Provide leaf-preserving GLBs for each role at levels 0 through 2 with
@@ -348,8 +352,8 @@ For each delivery the producer supplies the following inputs.
 - Optionally set `atlas.max_distance_m` to a positive distance in metres
   (default 3000). Use the same value for every variant of the species. The
   shorter of this distance and the hardware tier limit applies to the quad.
-- Supply a tree rustle recording, its bank event and the matching pinned
-  part sound binding. One site keeps the same loop through all four levels.
+- Optionally supply a tree rustle recording, its bank event and the matching
+  pinned part sound binding. Omit both sound members for a silent tree. One site keeps the same loop through all four levels.
 
 The pinned Atlas kit supplies a fern rustle binding and two generic test
 meshes. The canopy fixture borrows the binding, synthesizes PCM and builds
