@@ -476,6 +476,7 @@ add_executable(common_tests
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
     common/GameSessionPlantPersistence_test.cpp
+    common/PlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
     common/RegionFixtureCapture_test.cpp
@@ -990,12 +991,13 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+add_executable(look_model_test rendering/look_model_test.cpp)
+target_link_libraries(look_model_test PRIVATE gtest_main luminumbra_look_model)
+luminumbra_configure_first_party_target(look_model_test)
+
 # GL-free tiered raster reflection and probe fallback model.
-add_executable(raster_reflections_test
-    rendering/raster_reflections_test.cpp
-    ../src/luminumbra_client/rendering/RasterReflections.cpp)
-target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
+add_executable(raster_reflections_test rendering/raster_reflections_test.cpp)
+target_link_libraries(raster_reflections_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
@@ -1075,13 +1077,39 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
-# GL-free hardware capability and lighting tier resolution contracts.
-add_executable(lighting_capabilities_test
-    rendering/lighting_capabilities_test.cpp
-    ../src/luminumbra_client/rendering/LightingCapabilities.cpp)
-target_include_directories(lighting_capabilities_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(lighting_capabilities_test PRIVATE gtest_main)
+# GL-free lighting and reference ray contracts.
+add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.cpp)
+target_link_libraries(lighting_capabilities_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
+
+add_executable(dlss_ray_reconstruction_test rendering/dlss_ray_reconstruction_test.cpp)
+target_compile_definitions(dlss_ray_reconstruction_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(dlss_ray_reconstruction_test PRIVATE
+    gtest_main luminumbra_hybrid_lighting
+    motion_fixture_support nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(dlss_ray_reconstruction_test)
+luminumbra_pin_fp_determinism(dlss_ray_reconstruction_test)
+
+add_executable(rhi_acceleration_structure_test rendering/rhi_acceleration_structure_test.cpp)
+target_link_libraries(rhi_acceleration_structure_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(rhi_acceleration_structure_test)
+luminumbra_pin_fp_determinism(rhi_acceleration_structure_test)
+
+add_executable(hybrid_rt_shadows_test rendering/hybrid_rt_shadows_test.cpp)
+target_link_libraries(hybrid_rt_shadows_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(hybrid_rt_shadows_test)
+luminumbra_pin_fp_determinism(hybrid_rt_shadows_test)
+
+add_executable(hybrid_rt_reflections_test rendering/hybrid_rt_reflections_test.cpp)
+target_link_libraries(hybrid_rt_reflections_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(hybrid_rt_reflections_test)
+luminumbra_pin_fp_determinism(hybrid_rt_reflections_test)
+
+add_executable(nrd_denoiser_test rendering/nrd_denoiser_test.cpp)
+target_link_libraries(nrd_denoiser_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(nrd_denoiser_test)
+luminumbra_pin_fp_determinism(nrd_denoiser_test)
 
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
@@ -1089,13 +1117,24 @@ target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_band_metrics_test)
 
 # GL-free L2 spherical harmonics sky irradiance and camera-invariant cave indirect light.
-add_executable(sky_irradiance_test
-    rendering/sky_irradiance_test.cpp
+add_library(sky_irradiance_test_support STATIC
     ../src/luminumbra_client/rendering/SkyIrradiance.cpp)
-target_include_directories(sky_irradiance_test PRIVATE ../src)
-target_link_libraries(sky_irradiance_test PRIVATE gtest_main glm)
+target_include_directories(sky_irradiance_test_support PUBLIC ../src)
+target_link_libraries(sky_irradiance_test_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(sky_irradiance_test_support)
+luminumbra_pin_fp_determinism(sky_irradiance_test_support)
+
+add_executable(sky_irradiance_test rendering/sky_irradiance_test.cpp)
+target_link_libraries(sky_irradiance_test PRIVATE gtest_main sky_irradiance_test_support)
 luminumbra_configure_first_party_target(sky_irradiance_test)
 luminumbra_pin_fp_determinism(sky_irradiance_test)
+
+add_executable(hybrid_rt_gi_test rendering/hybrid_rt_gi_test.cpp)
+target_link_libraries(hybrid_rt_gi_test PRIVATE
+    gtest_main luminumbra_hybrid_rt_gi luminumbra_look_model
+    luminumbra_hybrid_lighting sky_irradiance_test_support)
+luminumbra_configure_first_party_target(hybrid_rt_gi_test)
+luminumbra_pin_fp_determinism(hybrid_rt_gi_test)
 
 add_executable(water_mesh_audit_test rendering/water_mesh_audit_test.cpp)
 target_include_directories(water_mesh_audit_test PRIVATE ../src)
@@ -3798,8 +3837,15 @@ set(LUMINUMBRA_GTEST_TARGETS
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    look_model_test
     lighting_capabilities_test
+    dlss_ray_reconstruction_test
+    rhi_acceleration_structure_test
+    hybrid_rt_shadows_test
+    hybrid_rt_gi_test
     raster_reflections_test
+    hybrid_rt_reflections_test
+    nrd_denoiser_test
     motion_history_test
     render_history_ownership_test
     sky_deck_metrics_test

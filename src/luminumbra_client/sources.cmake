@@ -2,6 +2,22 @@
 # Paths are anchored to this file so the list is safe to include from any
 # CMakeLists.txt in the tree.
 
+# The client and standalone tests share the same GL-free implementation.
+if(NOT TARGET luminumbra_look_model)
+    add_library(luminumbra_look_model OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/LookModel.cpp)
+    target_include_directories(luminumbra_look_model PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
+    target_link_libraries(luminumbra_look_model PUBLIC nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_look_model)
+endif()
+
+if(NOT TARGET luminumbra_hybrid_rt_gi)
+    add_library(luminumbra_hybrid_rt_gi OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtGi.cpp)
+    target_include_directories(luminumbra_hybrid_rt_gi PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+    target_link_libraries(luminumbra_hybrid_rt_gi PUBLIC glm::glm nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_hybrid_rt_gi)
+    luminumbra_pin_fp_determinism(luminumbra_hybrid_rt_gi)
+endif()
+
 set(CLIENT_INTERNAL_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
@@ -85,6 +101,8 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
+    $<TARGET_OBJECTS:luminumbra_look_model>
+    $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
@@ -164,7 +182,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParticleDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterfallDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
@@ -299,8 +316,23 @@ endif()
 # GL-free temporal plan admission (shared by both client source sets).
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
 
-# GL-free hardware capability and lighting tier model.
-list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp)
+# Share the GL-free lighting implementation with the standalone rendering tests.
+if(NOT TARGET luminumbra_hybrid_lighting)
+    add_library(luminumbra_hybrid_lighting OBJECT
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/DlssRayReconstruction.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/NrdDenoiser.cpp)
+    target_include_directories(luminumbra_hybrid_lighting PUBLIC
+        ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(luminumbra_hybrid_lighting PUBLIC glm::glm entt)
+    luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
+    luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
+endif()
+list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.
