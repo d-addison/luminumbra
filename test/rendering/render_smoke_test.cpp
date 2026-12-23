@@ -20585,7 +20585,7 @@ TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
     entt::registry registry;
     Camera camera(glm::vec3(8, 56, 8));
     pipeline.set_time_of_day_hold(true);
-    pipeline.set_time_of_day(0.1f); // Phase 0 is noon.
+    pipeline.set_time_of_day(0.1f); // Zero is noon.
     pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
     // The graph prunes god rays unless the sun is on screen, so look straight at it.
     const glm::vec3 to_sun = -glm::normalize(pipeline.sun_direction());
