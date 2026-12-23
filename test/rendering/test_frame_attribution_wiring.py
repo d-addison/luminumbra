@@ -914,7 +914,7 @@ class NamedPassWiring(unittest.TestCase):
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
-        build = block(shader, 'Rhi::Program Shader::buildProgram(')
+        build = block(shader, 'Shader::buildProgram(')
         self.assertIn('Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem())', build)
         self.assertIn('Rhi::Program::graphics(', build)
         build = block(read(CLIENT / 'rendering/rhi/gl/Program.cpp'), 'Program Program::graphics(')
@@ -2473,7 +2473,7 @@ class FrameAttributionWiring(unittest.TestCase):
         device = read(CLIENT / "rendering/rhi/gl/GraphicsDevice.cpp")
         self.assertRegex(block(device, "bool draw_ui("), r"AttributedGl::Submit\(\s*glDrawElements,")
         shader = read(CLIENT / "rendering/Shader.cpp")
-        self.assertIn("Phase::ShaderLoad", block(shader, "Rhi::Program Shader::buildProgram("))
+        self.assertIn("Phase::ShaderLoad", block(shader, "Shader::buildProgram("))
         self.assertIn("m_program.use();", block(shader, "void Shader::use()"))
         backend = read(CLIENT / "rendering/rhi/gl/Program.cpp")
         self.assertIn("bind_program(m_handle);", block(backend, "void Program::use()"))
@@ -5571,8 +5571,10 @@ class ParticleContributorTests(unittest.TestCase):
         self.assertLess(draw.index("capture->write_current("), draw.index("AttributedGl::Submit("))
         self.assertEqual(draw.count("capture->write_current("), 1)
         self.assertEqual(draw.count("AttributedGl::Submit("), 1)
-        self.assertIn("glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,static_cast<GLsizei>(draw.count)",
-                      re.sub(r"\s+", "", draw))
+        compact_draw = re.sub(r"\s+", "", draw)
+        self.assertIn("glDrawArraysInstanced,geometry_points?GLenum{GL_POINTS}:GLenum{GL_TRIANGLE_STRIP},"
+                      "0,geometry_points?1:4,static_cast<GLsizei>(draw.count)",
+                      compact_draw)
         # Both refusal paths keep the original identity but block publication.
         shared = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         current = block(shared, "void GBufferDiagnosticCapture::write_current(")
@@ -5605,7 +5607,7 @@ class ParticleContributorTests(unittest.TestCase):
                 self.assertEqual(cpp_expression(predicate, **{name: value}), expected)
         # Strip only diagnostic blocks, retaining the original color declaration.
         directive = "#ifdef LUMIN_DIAG_IDS\n"
-        self.assertEqual(shader.count(directive), 3)
+        self.assertEqual(shader.count(directive), 2)
         while directive in shader:
             start = shader.index(directive)
             end = shader.index("#endif\n", start) + len("#endif\n")
@@ -5613,7 +5615,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "2374f014f263999dd5134b0ae26070d3be54c3c2547f50f5e9310a7e7ca03184")
+                         "3accb87fa960df721ecd524af6ddf569e11b66595e96f04b68507c5a7a979eae")
         host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
         draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5627,7 +5629,7 @@ class ParticleContributorTests(unittest.TestCase):
         self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
                       draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "b5881e26c32e5c54671770d3038a366a6df3f0836ccec3c052af63d3a9dacb08")
+                         "50d6bfb52ab9080c8ace37e639860eb1a189cce7fda222e310bef64b196125ca")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -6154,7 +6156,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
 
     def test_uninstrumented_capture_wraps_original_fragment_and_separates_cache_modes(self):
         shader = block(read(CLIENT / "rendering/Shader.cpp"),
-                       "Rhi::Program Shader::buildProgram(")
+                       "Shader::buildProgram(")
         self.assertIn('"LUMIN_DIAG_ZERO_IDS 1"', shader)
         rename = block(shader, "if (zero_ids && source == &fragmentCode)")
         self.assertIn('defines.emplace_back("main lumin_diagnostic_original_main")', rename)

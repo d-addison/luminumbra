@@ -363,6 +363,7 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
     m_taau_frame = 0;
     m_taau_jitter_ndc = glm::vec2(0.0f);
     m_taau_pass->invalidate_history();
+    m_prev_motion_valid = false;
 }
 
 bool RenderPipeline::taau_history_valid() const {
@@ -1308,6 +1309,11 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
     ctx.gbuffer_albedo = m_frame_lighting_ctx.gbuffer_albedo;
     ctx.gbuffer_depth = GlResources::legacy_texture(
         m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_view_proj_valid = m_prev_view_proj_valid;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
 }
@@ -1319,6 +1325,9 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.season_phase = m_seasonPhase;
     ctx.surface_weather = &m_surfaceWeather;
     ctx.frozen_replay = m_far_world_paired;
+    ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
+                                   m_frame_prepared.projection,
+                                   m_taau_jitter_ndc);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -1326,6 +1335,9 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_time = m_prev_time;
     ctx.sun = m_sun;
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
@@ -1333,6 +1345,8 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.moon_illumination = m_moonIllumination;
     ctx.cloud_state = m_cloud_state;
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     return ctx;
 }
 
@@ -1523,6 +1537,8 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
     ctx.camera = &camera;
+    ctx.view = m_frame_prepared.view;
+    ctx.projection = m_frame_prepared.projection;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
@@ -1530,6 +1546,10 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.time_seconds = m_wall_clock_time;
+    ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.prev_time = m_prev_time;
+    ctx.motion_history_valid = m_prev_motion_valid;
     ctx.sun = m_sun;
     ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     ctx.lit_scene_depth =
@@ -1538,6 +1558,8 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
         adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
     ctx.gbuffer_depth = GlResources::legacy_texture(
         m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_motion", m_gbuffer_pass->gbuffer().motion_vector_texture);
     return ctx;
 }
 
@@ -1915,6 +1937,8 @@ void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
     m_taau_pass->invalidate_history();
     m_prev_view_proj = glm::mat4(1.0f);
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
 }
 
 FarWorldCavePolicy
@@ -1955,6 +1979,9 @@ void RenderPipeline::prepare_world_swap() {
         m_far_session->paused = false;
     }
     m_far_world->PrepareWorldSwap();
+    if (m_farlod) {
+        m_farlod->prepare_world_swap();
+    }
     m_waterfall_pass->destroy_geometry();
     m_capture_waterfall_geometry = false;
     m_particle_pass->clear_waterfall_spray();
@@ -1962,9 +1989,8 @@ void RenderPipeline::prepare_world_swap() {
     m_frame_prepared.valid = false;
     m_taau_pass->invalidate_history();
     m_prev_view_proj = glm::mat4(1.0f);
-    if (m_farlod) {
-        m_farlod->prepare_world_swap();
-    }
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
 
@@ -2265,6 +2291,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
         stats.vertex_arrays += count(m_particle_pass->vao());
         for (std::size_t ring = 0; ring < ParticlePass::kRingFrames; ++ring) {
             stats.buffers += count(m_particle_pass->instance_buffer(ring));
+            stats.buffers += count(m_particle_pass->history_buffer(ring));
         }
     }
     //  foliage pass VAO + persistent-mapped scatter ring buffers (same
@@ -3187,7 +3214,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
         m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
+    m_far_world_pair_prev_view_proj_valid = m_prev_view_proj_valid;
     m_far_world_pair_prev_time = m_prev_time;
+    m_far_world_pair_prev_motion_valid = m_prev_motion_valid;
     m_far_world_pair_taau = m_taau_pass->history_state();
     m_far_world_pair_taau_enabled = m_taau_enabled;
     m_far_world_pair_jitter_frame = m_taau_frame;
@@ -3254,10 +3283,12 @@ void RenderPipeline::render_frame(entt::registry& registry,
     //  TAAU: remember this frame's UNJITTERED view-proj so next frame's G-buffer can write
     // screen-space motion vectors (reproject each surface point's world position to where it was).
     m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
+    m_prev_view_proj_valid = true;
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
     m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    m_prev_motion_valid = true;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
     m_diagnostic_capture = std::move(diagnostic_frame);
@@ -3341,7 +3372,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                     stats = m_last_render_pass_stats,
                     timers = m_gpu_timers_suppressed,
                     previous_view_projection = m_prev_view_proj,
+                    previous_view_projection_valid = m_prev_view_proj_valid,
                     previous_time = m_prev_time,
+                    previous_motion_valid = m_prev_motion_valid,
                     jitter_frame = m_taau_frame,
                     jitter = m_taau_jitter_ndc,
                     cursor = m_mdi_stream.cursor(),
@@ -3361,7 +3394,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                 m_last_render_pass_stats = stats;
                 m_gpu_timers_suppressed = timers;
                 m_prev_view_proj = previous_view_projection;
+                m_prev_view_proj_valid = previous_view_projection_valid;
                 m_prev_time = previous_time;
+                m_prev_motion_valid = previous_motion_valid;
                 m_taau_frame = jitter_frame;
                 m_taau_jitter_ndc = jitter;
                 m_mdi_stream.restore_cursor(cursor);
@@ -3385,7 +3420,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
         [this, &authored_view] {
             authored_view = std::move(m_authored_view);
             m_prev_view_proj = m_far_world_pair_prev_view_proj;
+            m_prev_view_proj_valid = m_far_world_pair_prev_view_proj_valid;
             m_prev_time = m_far_world_pair_prev_time;
+            m_prev_motion_valid = m_far_world_pair_prev_motion_valid;
             m_taau_frame = m_far_world_pair_jitter_frame;
             m_taau_jitter_ndc = m_far_world_pair_jitter;
             m_mdi_stream.restore_cursor(m_far_world_pair_mdi_cursor);
@@ -3410,6 +3447,8 @@ void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const C
     if (camera.GetFarPlane() != plane) {
         m_taau_pass->invalidate_history();
         m_prev_view_proj = glm::mat4(1.0f);
+        m_prev_view_proj_valid = false;
+        m_prev_motion_valid = false;
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -4908,6 +4947,7 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
         return;
     }
     m_render_registry.clear_palette_history();
+    m_prev_view_proj_valid = false;
     m_screen_width = new_width;
     m_screen_height = new_height;
     m_internal_width = width;
@@ -4927,6 +4967,7 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_ssao_pass->init_ssao(m_render_registry, m_internal_width, m_internal_height);
     m_taau_pass->resize(m_render_registry, new_width, new_height);
+    m_prev_motion_valid = false;
     init_halfres_cloud();
     ++m_resize_generation;
     LUMINUMBRA_CORE_INFO("RenderPipeline resized targets to {}x{} (resize generation {})",
@@ -5042,6 +5083,8 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             m_render_registry.clear_palette_history();
             m_taau_pass->invalidate_history(HistoryReset::RenderScaleChange);
+            m_prev_view_proj_valid = false;
+            m_prev_motion_valid = false;
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
                                  m_render_scale,
@@ -5156,11 +5199,13 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     }
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
+        m_prev_motion_valid = false;
     }
     // Scale changes already reset history during target publication. Other presentation
     // changes also invalidate the accumulated image, even with unchanged target extents.
     if ((config != previous || lodChanged) && config.render_scale == previous.render_scale) {
         m_taau_pass->invalidate_history();
+        m_prev_motion_valid = false;
     }
     return true;
 }

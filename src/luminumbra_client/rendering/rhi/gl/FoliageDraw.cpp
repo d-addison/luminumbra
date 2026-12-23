@@ -76,6 +76,11 @@ struct Bindings {
         int projection = -1;
         int camera_pos = -1;
         int time = -1;
+        int prev_time = -1;
+        int prev_view_proj = -1;
+        int unjittered_view_proj = -1;
+        int jitter_ndc = -1;
+        int sway_motion_enabled = -1;
         int season_phase = -1;
         int season_ramps = -1;
         int sway_amplitude = -1;
@@ -122,6 +127,11 @@ struct Bindings {
             .projection = glGetUniformLocation(program, "u_projection"),
             .camera_pos = glGetUniformLocation(program, "u_cameraPos"),
             .time = glGetUniformLocation(program, "u_time"),
+            .prev_time = glGetUniformLocation(program, "u_prevTime"),
+            .prev_view_proj = glGetUniformLocation(program, "u_prev_view_proj"),
+            .unjittered_view_proj = glGetUniformLocation(program, "u_unjittered_view_proj"),
+            .jitter_ndc = glGetUniformLocation(program, "u_jitter_ndc"),
+            .sway_motion_enabled = glGetUniformLocation(program, "u_swayMotionEnabled"),
             .season_phase = glGetUniformLocation(program, "u_seasonPhase"),
             .season_ramps = glGetUniformLocation(program, "u_seasonRamps[0]"),
             .sway_amplitude = glGetUniformLocation(program, "u_swayAmplitude"),
@@ -163,6 +173,17 @@ struct Bindings {
             m_draw_uniforms.projection, 1, GL_FALSE, glm::value_ptr(draw.projection));
         glUniform3fv(m_draw_uniforms.camera_pos, 1, glm::value_ptr(draw.camera));
         glUniform1f(m_draw_uniforms.time, draw.time);
+        glUniform1f(m_draw_uniforms.prev_time, draw.prev_time);
+        glUniformMatrix4fv(
+            m_draw_uniforms.prev_view_proj, 1, GL_FALSE, glm::value_ptr(draw.prev_view_proj));
+        glm::mat4 unjit_proj = draw.projection;
+        unjit_proj[2][0] -= draw.jitter_ndc.x;
+        unjit_proj[2][1] -= draw.jitter_ndc.y;
+        const glm::mat4 unjit_vp = unjit_proj * draw.view;
+        glUniformMatrix4fv(
+            m_draw_uniforms.unjittered_view_proj, 1, GL_FALSE, glm::value_ptr(unjit_vp));
+        glUniform2fv(m_draw_uniforms.jitter_ndc, 1, glm::value_ptr(draw.jitter_ndc));
+        glUniform1i(m_draw_uniforms.sway_motion_enabled, draw.sway_motion_enabled ? 1 : 0);
         glUniform1f(m_draw_uniforms.season_phase, draw.season_phase);
         if (!draw.packed_ramps.empty())
             glUniform3uiv(m_draw_uniforms.season_ramps,
@@ -295,8 +316,17 @@ struct Feedback {
     }
 };
 
+struct MotionTarget {
+    GLuint color = 0;
+    GLenum color_kind = GL_NONE;
+    GLuint depth = 0;
+    GLenum depth_kind = GL_NONE;
+    GLuint motion = 0;
+};
+
 struct Storage {
     GLuint vao = 0;
+    mutable GLuint motion_fbo = 0;
     std::array<GLuint, FoliageBuffers::rings> buffers{};
     std::array<void*, FoliageBuffers::rings> mapped{};
     mutable std::size_t cursor = 0, uploaded = 0;
@@ -305,6 +335,8 @@ struct Storage {
 
     ~Storage() {
         feedback.reset();
+        if (motion_fbo)
+            glDeleteFramebuffers(1, &motion_fbo);
         if (vao)
             glDeleteVertexArrays(1, &vao);
         for (std::size_t i = 0; i < buffers.size(); ++i) {
@@ -319,6 +351,74 @@ struct Storage {
 auto& foliage() {
     static thread_local ResourcePool<ResourceKind::Geometry, Storage> pool;
     return pool;
+}
+
+bool resolve_motion_target(const FoliageDraw& draw, GLuint target, MotionTarget& out) {
+    out = {};
+    if (!draw.inputs.motion_vectors)
+        return true;
+    const auto motion = Gl::Resources::name(draw.resources, draw.inputs.motion_vectors);
+    if (!motion || !glIsTexture(motion))
+        return false;
+    GLint tex_target = 0, width = 0, height = 0, format = 0;
+    glGetTextureParameteriv(motion, GL_TEXTURE_TARGET, &tex_target);
+    if (static_cast<GLenum>(tex_target) != GL_TEXTURE_2D)
+        return false;
+    glGetTextureLevelParameteriv(motion, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(motion, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTextureLevelParameteriv(motion, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    if (width != static_cast<GLint>(draw.extent.width) ||
+        height != static_cast<GLint>(draw.extent.height) || format != GL_RG16F)
+        return false;
+    GLint color_kind = GL_NONE, color_name = 0;
+    glGetNamedFramebufferAttachmentParameteriv(
+        target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &color_kind);
+    glGetNamedFramebufferAttachmentParameteriv(
+        target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &color_name);
+    if ((color_kind != GL_TEXTURE && color_kind != GL_RENDERBUFFER) || color_name <= 0)
+        return false;
+    if (color_kind == GL_TEXTURE && static_cast<GLuint>(color_name) == motion)
+        return false;
+    GLint depth_kind = GL_NONE, depth_name = 0;
+    glGetNamedFramebufferAttachmentParameteriv(
+        target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depth_kind);
+    if (depth_kind == GL_TEXTURE || depth_kind == GL_RENDERBUFFER) {
+        glGetNamedFramebufferAttachmentParameteriv(
+            target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depth_name);
+    }
+    out.color = static_cast<GLuint>(color_name);
+    out.color_kind = static_cast<GLenum>(color_kind);
+    out.depth = depth_name > 0 ? static_cast<GLuint>(depth_name) : 0;
+    out.depth_kind = depth_name > 0 ? static_cast<GLenum>(depth_kind) : GL_NONE;
+    out.motion = motion;
+    return true;
+}
+
+GLuint prepare_motion_fbo(GLuint& motion_fbo, const MotionTarget& mt) {
+    if (!motion_fbo) {
+        glCreateFramebuffers(1, &motion_fbo);
+        if (!motion_fbo)
+            return 0;
+        Gl::label_gl_object(GL_FRAMEBUFFER, motion_fbo, "foliage_pass.motion_fbo");
+    }
+    if (mt.color_kind == GL_TEXTURE) {
+        glNamedFramebufferTexture(motion_fbo, GL_COLOR_ATTACHMENT0, mt.color, 0);
+    } else {
+        glNamedFramebufferRenderbuffer(motion_fbo, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, mt.color);
+    }
+    glNamedFramebufferTexture(motion_fbo, GL_COLOR_ATTACHMENT1, mt.motion, 0);
+    if (mt.depth_kind == GL_TEXTURE && mt.depth) {
+        glNamedFramebufferTexture(motion_fbo, GL_DEPTH_ATTACHMENT, mt.depth, 0);
+    } else if (mt.depth_kind == GL_RENDERBUFFER && mt.depth) {
+        glNamedFramebufferRenderbuffer(motion_fbo, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, mt.depth);
+    } else {
+        glNamedFramebufferRenderbuffer(motion_fbo, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    }
+    constexpr GLenum draw_bufs[2]{GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glNamedFramebufferDrawBuffers(motion_fbo, 2, draw_bufs);
+    if (glCheckNamedFramebufferStatus(motion_fbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return 0;
+    return motion_fbo;
 }
 
 bool valid_target(const FoliageDraw& draw, GLuint target) {
@@ -365,13 +465,22 @@ FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& r
                 Gl::Resources::import_target(resources, "foliage.scene", ctx.lit_scene.id);
         }
     }
+    TextureHandle motion{};
+    if (ctx.motion_vectors.id != 0) {
+        motion = resources.texture("gbuffer_motion");
+        if (Gl::Resources::name(resources, motion) != ctx.motion_vectors.id) {
+            motion = Gl::Resources::import_texture(
+                resources, "foliage.motion_vectors", ctx.motion_vectors.id);
+        }
+    }
     return {scene,
             ctx.sun,
             ctx.sky_ambient_color,
             ctx.moon_light_dir,
             ctx.moon_radiance,
             ctx.moon_illumination,
-            ctx.cloud_state};
+            ctx.cloud_state,
+            motion};
 }
 
 bool foliage_feedback_supported() {
@@ -481,9 +590,11 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
     const auto* storage = foliage().find(draw.geometry);
     const auto target = Resources::name(draw.resources, draw.inputs.scene.target);
     const auto program = program_name(draw.program);
+    MotionTarget motion_target{};
     if (!storage || !program || !draw.instance_limit ||
         draw.instance_limit > FoliageBuffers::capacity || draw.packed_ramps.size() > 256 * 3 ||
-        draw.packed_ramps.size() % 3 != 0 || !valid_target(draw, target))
+        draw.packed_ramps.size() % 3 != 0 || !valid_target(draw, target) ||
+        !resolve_motion_target(draw, target, motion_target))
         return {};
 
     GLuint stream = 0, command = 0;
@@ -516,7 +627,13 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
     storage->bindings.cache_draw_uniforms(draw.program, program);
     if (!storage->bindings.valid)
         return {};
-    glBindFramebuffer(GL_FRAMEBUFFER, target);
+    GLuint draw_target = target;
+    if (motion_target.motion) {
+        draw_target = prepare_motion_fbo(storage->motion_fbo, motion_target);
+        if (!draw_target)
+            return {};
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, draw_target);
     glViewport(
         0, 0, static_cast<GLsizei>(draw.extent.width), static_cast<GLsizei>(draw.extent.height));
     glEnable(GL_DEPTH_TEST);
@@ -524,6 +641,8 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
     glDepthFunc(GL_GEQUAL);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (motion_target.motion)
+        glDisablei(GL_BLEND, 1);
     if (draw.cull_enabled)
         glDisable(GL_CULL_FACE);
     bind_program(draw.program);
@@ -553,6 +672,8 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_GREATER);
+    if (motion_target.motion)
+        glBindFramebuffer(GL_FRAMEBUFFER, target);
     return result;
 }
 } // namespace Luminumbra::Rendering::Rhi

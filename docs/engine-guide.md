@@ -941,6 +941,15 @@ external recordings, device playback or a complete reverb implementation.
 Environmental audio authoring packs use the `client_cosmetic` JSON schemas and
 validator documented in [audio-authoring-schemas.md](audio-authoring-schemas.md).
 
+`Luminumbra::Client::Audio::AcousticEnvironmentEstimator` estimates surrounding
+enclosure openness, characteristic room size, and three-band surface absorption
+(from `data/common/physical_materials.json`) using a bounded spherical probe
+ring amortised under a fixed per-frame ray budget. It maps those metrics to
+reverb parameters with spatial and output hysteresis so small listener motion
+does not oscillate the reverb stage. Authored overrides per zone or per biome
+(`reverb.override: true` in `biomes.json`) replace the estimate so stylised
+spaces keep explicit tuning.
+
 ## Headless server
 
 `Luminumbra::Server::ServerWorldRunner` is the supported headless host around
