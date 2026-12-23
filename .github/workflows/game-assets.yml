@@ -49,10 +49,10 @@ jobs:
         run: python3 -I -B tools/ci/image/runner.py select
       - name: Verify refusal, bounded extraction and interrupted installation
         run: python tools/assets/test_acquire.py -v
-      - name: Acquire pinned runtime pack
+      - name: Acquire required packs
         shell: bash
         run: python tools/assets/acquire.py --root "${{ runner.temp }}/game-assets-clean" --cache "${{ runner.temp }}/game-assets-cache"
-      - name: Reuse verified runtime archive offline
+      - name: Reuse verified archives offline
         run: python tools/assets/acquire.py --offline --root "${{ runner.temp }}/game-assets-offline" --cache "${{ runner.temp }}/game-assets-cache"
       - name: Acquire pinned source pack
         shell: bash

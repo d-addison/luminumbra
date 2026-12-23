@@ -135,7 +135,7 @@ patch rustle across bands and distance levels.
 | `wheat` | `tuft` |
 
 The client uses procedural stand-ins from `plant_visual` in the selected
-`scatter_set.json`. The [optional foliage pack](@ref optional-foliage-profiles)
+`scatter_set.json`. The [foliage pack](@ref optional-foliage-profiles)
 supplies authored mappings. The engine palette maps two synthetic species. Each
 `luminumbra.plant_visual.v1` row names a species and a cover profile.
 Its three scale factors apply to the plant's current growth stage. Standing
@@ -520,7 +520,8 @@ world content digest intact. No game library is pinned yet.
    The tool uses sorted, regular USTAR members and a fixed gzip header.
    Inspect the printed measurements against the independent review. Record
    the approved entry under `packs` in `config/game-asset-packs.json` using
-   the versioned key. Keep `kind` equal to `luminumbra.matlib.v1`. Verify
+   the versioned key. Set `required` to `true` only when the game needs the
+   pack; binary packages then contain it. Keep `kind` equal to `luminumbra.matlib.v1`. Verify
    the archive and expanded sizes, URL, version, install directory and all
    member sizes and SHA-256 values including the manifest. Both sizes must
    fit 512 MiB. Never derive the expected pin from an incoming GLB.

@@ -146,10 +146,17 @@ const nlohmann::json& PinnedPack(const nlohmann::json& manifest,
     return pack;
 }
 
-std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root) {
+// `missing` receives the reason when no pack is installed and the bundled palette stands in.
+std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root,
+                                              std::string* missing = nullptr) {
+    const auto bundled = [&](const std::string& reason) {
+        if (missing)
+            *missing = reason;
+        return root / "data/common/foliage";
+    };
     // No installed foliage pack at all: use the bundled palette without needing a manifest.
     if (!std::filesystem::exists(CheckedPath(root, "game-assets/foliage")))
-        return root / "data/common/foliage";
+        return bundled("game-assets/foliage does not exist");
 
     const auto manifest = ReadManifest(root);
     if (!manifest.at("packs").contains("foliage-profiles"))
@@ -158,7 +165,7 @@ std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root)
     const auto& pack = PinnedPack(manifest, "foliage-profiles", "foliage", location);
     const auto directory = CheckedPath(root, location);
     if (!std::filesystem::exists(directory))
-        return root / "data/common/foliage";
+        return bundled(location + " does not exist");
     auto verified = VerifyFiles(pack, directory, 2);
     if (!verified.erase("data/common/foliage/scatter_set.json"))
         throw std::runtime_error("Missing foliage palette");
@@ -228,6 +235,21 @@ std::filesystem::path FoliageDirectory(const std::filesystem::path& root) {
         // World entry reports the refusal. Never use a partial pack for the menu preview.
         return root / "data/common/foliage";
     }
+}
+
+std::string FoliageFallbackWarning(const std::filesystem::path& root) {
+    std::string reason;
+    try {
+        CheckedFoliageDirectory(root, &reason);
+    } catch (const std::exception& error) {
+        reason = error.what();
+    }
+    if (reason.empty())
+        return {};
+    return "The game's plant profiles are not in use: " + reason +
+           ". Only the bundled annual and perennial can be planted, and saved plants of other "
+           "species keep growing but lose their name and appearance. Run python3 "
+           "tools/assets/acquire.py --repair and restart.";
 }
 
 std::string VerifyGameAssets(const std::filesystem::path& root) {

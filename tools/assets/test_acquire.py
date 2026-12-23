@@ -1,6 +1,8 @@
+import contextlib
 import gzip
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -164,6 +166,65 @@ class AssetAcquisition(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "deadline"):
                 self.install(local=self.archive)
         self.assertEqual(list(self.cache.iterdir()), [])
+
+    def run_main(self, packs, *arguments):
+        manifest = self.root / "packs.json"
+        manifest.write_text(json.dumps({"schema": "luminumbra.game.asset-packs.v1", "packs": packs}),
+                            encoding="utf-8")
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["acquire.py", "--manifest", str(manifest), "--root",
+                                             str(self.root), "--cache", str(self.cache), *arguments]), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                code = acquire.main()
+            except SystemExit as error:
+                code = error.code
+        return code, output.getvalue()
+
+    def cached_packs(self):
+        """Three packs whose archives are cached: two required and one optional."""
+        packs = {}
+        self.cache.mkdir(exist_ok=True)
+        for name, required in (("trees", True), ("profiles", True), ("sources", False)):
+            pack, archive = self.make_archive(self.files)
+            (self.cache / archive.name).write_bytes(archive.read_bytes())
+            packs[name] = {"required": required, **pack, "install_dir": f"game-assets/{name}/1.0.0"}
+        return packs
+
+    def test_default_installs_every_required_pack_whatever_it_is_called(self):
+        code, output = self.run_main(self.cached_packs(), "--offline")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split()[1] for line in output.splitlines()], ["trees", "profiles"])
+        self.assertTrue((self.root / "game-assets/profiles/1.0.0/data/tree.lmesh").is_file())
+        self.assertFalse((self.root / "game-assets/sources").exists())
+        code, output = self.run_main(self.cached_packs(), "--offline", "--pack", "sources")
+        self.assertEqual(code, 0, output)
+        self.assertTrue((self.root / "game-assets/sources/1.0.0/data/tree.lmesh").is_file())
+
+    def test_default_fails_when_one_required_pack_cannot_be_installed(self):
+        packs = self.cached_packs()
+        packs["profiles"]["archive"] = {**packs["profiles"]["archive"], "sha256": "0" * 64}
+        code, output = self.run_main(packs, "--offline")
+        self.assertEqual(code, 1, output)
+
+    def test_requirement_must_be_explicit(self):
+        for value in (None, 1, "true"):
+            packs = self.cached_packs()
+            packs["profiles"].pop("required")
+            if value is not None:
+                packs["profiles"]["required"] = value
+            code, output = self.run_main(packs, "--offline")
+            self.assertEqual(code, 1, output)
+            self.assertIn("profiles must set required", output)
+        packs = {name: {**pack, "required": False} for name, pack in self.cached_packs().items()}
+        code, output = self.run_main(packs, "--offline")
+        self.assertEqual(code, 1, output)
+        self.assertIn("no required packs", output)
+
+    def test_local_archive_needs_a_named_pack(self):
+        code, output = self.run_main(self.cached_packs(), "--archive", str(self.archive))
+        self.assertEqual(code, 2, output)
+        self.assertIn("--pack", output)
 
 
 if __name__ == "__main__":
