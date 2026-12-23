@@ -17,6 +17,14 @@
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
+void enclose_vertices(TerrainPool::Allocation& slice, const VoxelVertex* vertices) {
+    slice.minimum = slice.maximum = vertices->position;
+    for (const auto& vertex : std::span(vertices, slice.vertex_count)) {
+        slice.minimum = glm::min(slice.minimum, vertex.position);
+        slice.maximum = glm::max(slice.maximum, vertex.position);
+    }
+}
+
 // The two stores and their view are a single resource generation. This
 // owner also covers partial construction, before a handle can be issued.
 struct Mapping {
@@ -458,6 +466,7 @@ u32 TerrainPool::allocate_with_reclaim(const VoxelVertex* vertices,
     alloc.index_count = index_count;
     alloc.index_slot = index_slot;
     alloc.geometry_generation = geometry_generation;
+    enclose_vertices(alloc, vertices);
     alloc.live = true;
     ++block.allocation_count;
     ++m_live_count;
@@ -600,6 +609,7 @@ u32 TerrainPool::reuse_completed(u32 handle,
     alloc.vertex_count = vertex_count;
     alloc.index_count = index_count;
     alloc.geometry_generation = geometry_generation;
+    enclose_vertices(alloc, vertices);
     return handle;
 }
 
@@ -756,6 +766,7 @@ std::size_t TerrainStream::buffer_count() const {
 }
 
 void TerrainStream::destroy_mdi_buffers() {
+    m_occlusion.reset();
     for (auto& frame : m_storage->frames) {
         if (frame.completion)
             glDeleteSync(frame.completion);
@@ -912,6 +923,11 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
     }
     if (end != running)
         throw std::invalid_argument("Incomplete terrain buckets");
+    auto* cull = m_occlusion.get();
+    if (cull && (submission.replay || submission.frozen || diagnostic_capture)) {
+        cull->reset();
+        cull = nullptr;
+    }
     if (!running)
         return;
 
@@ -959,6 +975,13 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
     ReplayRollback retire_stream(
         [&frame]() noexcept { frame.completion = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); });
 
+    if (cull && cull->submit_visible(
+                    pool, submission, std::span(arrays).first(block_count), frame.origin_buffer)) {
+        glBindVertexArray(0);
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+        return;
+    }
+
     std::size_t first = 0;
     for (std::size_t b = 0; b < block_count; ++b) {
         const std::size_t count = per_block_count[b];
@@ -995,6 +1018,8 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
 
     glBindVertexArray(0);
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    if (cull)
+        cull->seed();
 }
 
 } // namespace Luminumbra::Rendering::Rhi

@@ -13,6 +13,7 @@
 #include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
 #include "Mesh.h"
+#include "MotionVectors.h"
 #include "PassShaderLayouts.h"
 #include "PixelIo.h"
 #include "RenderContext.h" // per-frame pass contract
@@ -20,6 +21,7 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
+#include "ShadowCascadeSchedule.h"
 #include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
@@ -386,6 +388,32 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
 
 bool RenderPipeline::taau_history_valid() const {
     return m_taau_pass->history_valid();
+}
+
+HistoryState RenderPipeline::history_state(HistoryResource resource) const {
+    if (resource == HistoryResource::Exposure)
+        return m_luminance_meter_pass->history_state();
+    if (resource == HistoryResource::Motion)
+        return m_render_registry.motion_history().state();
+    // AO and froxels have no temporal writer yet and remain unreadable.
+    return m_taau_pass->history().state(resource);
+}
+
+void RenderPipeline::on_window_mode_change() {
+    reset_view_history(HistoryReset::WindowModeChange);
+}
+
+void RenderPipeline::reset_view_history(HistoryReset reason) {
+    m_taau_pass->invalidate_history(reason);
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
+    m_render_registry.clear_palette_history(reason);
+    if (InvalidatesHistory(HistoryResource::Exposure, reason)) {
+        m_history_camera.reset();
+        m_luminance_meter_pass->invalidate_history(reason);
+        m_metered_exposure = 1.0f;
+    }
 }
 
 void RenderPipeline::set_canopy(Canopy tree) {
@@ -1413,8 +1441,9 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     // the -1 sentinel (photo mode inactive) selects it.: with
     // metering ON and a first readback consumed, the ring-fed damped servo IS the
     // auto source; otherwise the analytic TOD curve (/) remains.
-    const float auto_exposure =
-        (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
+    const float auto_exposure = (m_auto_exposure_metered && m_luminance_meter_pass->history_valid())
+                                    ? m_metered_exposure
+                                    : m_scene_exposure;
     ctx.exposure = SelectRenderExposure(
         m_exposureOverride,
         MoonScaledAutoExposure(
@@ -1926,10 +1955,7 @@ void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
 
 void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
-    m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(1.0f);
-    m_prev_view_proj_valid = false;
-    m_prev_motion_valid = false;
+    reset_view_history(HistoryReset::CameraCut);
 }
 
 FarWorldCavePolicy
@@ -1978,10 +2004,7 @@ void RenderPipeline::prepare_world_swap() {
     m_particle_pass->clear_waterfall_spray();
     ++m_far_world_epoch;
     m_frame_prepared.valid = false;
-    m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(1.0f);
-    m_prev_view_proj_valid = false;
-    m_prev_motion_valid = false;
+    reset_view_history(HistoryReset::WorldSwap);
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
 
@@ -3188,6 +3211,16 @@ void RenderPipeline::render_frame(entt::registry& registry,
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
             m_far_world_submission),
         camera);
+    // Compare against the last submitted view, ignoring held upload frames.
+    if (m_history_camera) {
+        if (glm::distance(camera.Position, m_history_camera->position) >
+            ShadowCascadeSchedule::kJumpDistanceM) {
+            reset_view_history(HistoryReset::Teleport);
+        } else if (glm::dot(camera.Front, m_history_camera->forward) <
+                   ShadowCascadeSchedule::kSnapTurnCosine) {
+            reset_view_history(HistoryReset::CameraCut);
+        }
+    }
     m_far_world_advanced = false;
     ++m_far_world_frame;
     prepare_frame(
@@ -3273,13 +3306,20 @@ void RenderPipeline::render_frame(entt::registry& registry,
 
     //  TAAU: remember this frame's UNJITTERED view-proj so next frame's G-buffer can write
     // screen-space motion vectors (reproject each surface point's world position to where it was).
-    m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
-    m_prev_view_proj_valid = true;
+    m_history_camera = HistoryCamera{camera.Position, camera.Front};
+    m_prev_view_proj_valid = m_render_registry.publish_motion();
+    if (m_prev_view_proj_valid) {
+        m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
+    } else {
+        m_prev_view_proj = glm::mat4(0.0f);
+        // No matching motion frame exists for the color and depth just resolved.
+        m_taau_pass->invalidate_history();
+    }
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
     m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
-    m_prev_motion_valid = true;
+    m_prev_motion_valid = m_prev_view_proj_valid;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
     m_diagnostic_capture = std::move(diagnostic_frame);
@@ -3423,6 +3463,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
             m_taau_frame = m_far_world_pair_jitter_frame;
             m_taau_jitter_ndc = m_far_world_pair_jitter;
             m_mdi_stream.restore_cursor(m_far_world_pair_mdi_cursor);
+            m_mdi_stream.reset_occlusion();
             m_far_world_paired = true;
             m_gpu_timers_suppressed = !FarReplayEffects{true}.Timers();
             m_frame_far_selection = FarWorldSubmissionOverride(m_frame_far_selection, false);
@@ -3442,10 +3483,7 @@ void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const C
         m_gbuffer_pass->SelectFarWorldRenderer(m_far_ladder_binding.Resolve(selection));
     const auto plane = FarWorldPlane(m_frame_far_selection.effective);
     if (camera.GetFarPlane() != plane) {
-        m_taau_pass->invalidate_history();
-        m_prev_view_proj = glm::mat4(1.0f);
-        m_prev_view_proj_valid = false;
-        m_prev_motion_valid = false;
+        reset_view_history(HistoryReset::CameraCut);
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -3489,7 +3527,6 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             avg = std::clamp(avg, 1e-4f, 64.0f);
             const float target = std::clamp(kMeterKey / avg, kMeterMinExposure, kMeterMaxExposure);
             m_metered_exposure += (target - m_metered_exposure) * kMeterAdaptRate;
-            m_metered_valid = true;
         }
     }
     const auto strike_lights = gather_lights(registry, camera.Position);
@@ -3609,24 +3646,12 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
 
     prepare_camera_projection(camera);
 
-    //  TAAU: per-frame Halton[2,3] sub-pixel jitter for the G-buffer projection. Computed ONLY
-    // when TAAU is on; (0,0) otherwise so the default render (and frustum culling, which uses the
-    // UNJITTERED projection above) is byte-identical. The shared Ladder depth
-    // contract applies it (GBufferPass retains the compatibility path); the resolve
-    // un-jitters the motion vectors with the same offset.
-    if (m_taau_enabled && m_screen_width > 0 && m_screen_height > 0) {
-        auto halton = [](unsigned i, unsigned base) {
-            float f = 1.0f, r = 0.0f;
-            while (i > 0u) {
-                f /= (float)base;
-                r += f * (float)(i % base);
-                i /= base;
-            }
-            return r;
-        };
-        const unsigned idx = (m_taau_frame % 16u) + 1u;
-        m_taau_jitter_ndc = glm::vec2((halton(idx, 2u) - 0.5f) * 2.0f / (float)m_screen_width,
-                                      (halton(idx, 3u) - 0.5f) * 2.0f / (float)m_screen_height);
+    // Adding to projection[2].xy shifts raster NDC by the negative offset.
+    // Motion::JitterPixels is measured right/down at render resolution.
+    if (m_taau_enabled && m_internal_width && m_internal_height) {
+        const auto jitter = Motion::JitterPixels(m_taau_frame);
+        m_taau_jitter_ndc =
+            glm::vec2(-2.0 * jitter.x / m_internal_width, 2.0 * jitter.y / m_internal_height);
         ++m_taau_frame;
     } else {
         m_taau_jitter_ndc = glm::vec2(0.0f);
@@ -3871,6 +3896,23 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                              .clear_depth = 0.0,
                                              .cull_face = Rhi::CullFace::Back,
                                              .cull_enabled = true};
+        const auto& map = m_shadow_pass->shadow_map();
+        if (m_far_world_paired || m_gpu_timers_suppressed || DebugViewPass::replaying() ||
+            GBufferDiagnosticCapture::Current() || m_terrain_coverage_enabled ||
+            m_far_world_full_manifest) {
+            m_mdi_stream.reset_occlusion();
+        } else {
+            m_mdi_stream.begin_occlusion({.resources = &m_render_registry,
+                                          .depth = map.targets.depth,
+                                          .width = map.resolution,
+                                          .height = map.resolution,
+                                          .frame = m_far_world_frame,
+                                          .resize = m_resize_generation,
+                                          .eye = camera.Position,
+                                          .forward = camera.Front,
+                                          .cascades = shadow_input.light_space_matrices});
+        }
+        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
         const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
         for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
@@ -3966,6 +4008,13 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         RenderContext gbuffer_ctx = make_gbuffer_context(camera, frustum_planes);
         gbuffer_ctx.frozen_replay = m_far_world_paired;
         GBufferPassInput gbuffer_input;
+        if (m_gpu_timers_suppressed || m_far_world_paired) {
+            gbuffer_input.motion = GBufferPassInput::MotionPublication::Replay;
+            gbuffer_ctx.prev_view_proj = m_far_world_pair_prev_view_proj;
+            gbuffer_ctx.prev_time = m_far_world_pair_prev_time;
+        } else {
+            gbuffer_input.motion = GBufferPassInput::MotionPublication::FrameEnd;
+        }
         gbuffer_input.texture_pool = texture_pool_meter().config;
         if (m_farlod) {
             auto& live = m_farlod->submitted_live_terrain();
@@ -4036,6 +4085,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 // The renderer is GL-free, so its debug group lives at the call site.
                 PassGl::ScopedDebugGroup group("far_world");
                 const auto begin = std::chrono::steady_clock::now();
+                const Rhi::TerrainStream::FarScope far_scope(m_mdi_stream);
                 const auto result = m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
                 m_last_render_pass_stats.cpu_far_submit_ms =
@@ -4063,6 +4113,23 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
         const GBufferPass::CallerState caller{.cull_enabled = GL_TRUE};
+        if (m_far_world_paired || m_gpu_timers_suppressed || DebugViewPass::replaying() ||
+            GBufferDiagnosticCapture::Current() || m_terrain_coverage_enabled ||
+            m_far_world_full_manifest) {
+            m_mdi_stream.reset_occlusion();
+        } else {
+            m_mdi_stream.begin_occlusion({.resources = &m_render_registry,
+                                          .depth = m_render_registry.texture("gbuffer_depth"),
+                                          .width = gbuffer_ctx.internal_w(),
+                                          .height = gbuffer_ctx.internal_h(),
+                                          .frame = m_far_world_frame,
+                                          .resize = m_resize_generation,
+                                          .eye = camera.Position,
+                                          .forward = camera.Front,
+                                          .projection = gbuffer_ctx.gbuffer_projection,
+                                          .view = camera.GetViewMatrix()});
+        }
+        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
         const GBufferDrawStats gstats =
             m_gbuffer_pass->execute(gbuffer_ctx, registry, gbuffer_input, caller);
         if (gstats.refusal != FarWorldRefusal::None)
@@ -4626,6 +4693,8 @@ void RenderPipeline::prewarm_lazy_programs() {
         {"instance_cull,hiz_pyramid",
          [](RenderPipeline& pipeline, const RenderContext&) {
              pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
+             pipeline.m_mdi_stream.prewarm_occlusion(pipeline.m_root_path,
+                                                     Core::ReadEnvironment("LUMIN_HIZ") != "0");
          }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {
@@ -4937,7 +5006,8 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
         LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
         return;
     }
-    m_render_registry.clear_palette_history();
+    m_render_registry.clear_palette_history(HistoryReset::Resize);
+    m_prev_view_proj = glm::mat4(0.0f);
     m_prev_view_proj_valid = false;
     m_screen_width = new_width;
     m_screen_height = new_height;
@@ -5072,10 +5142,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
-            m_render_registry.clear_palette_history();
-            m_taau_pass->invalidate_history(HistoryReset::RenderScaleChange);
-            m_prev_view_proj_valid = false;
-            m_prev_motion_valid = false;
+            reset_view_history(HistoryReset::RenderScaleChange);
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
                                  m_render_scale,
@@ -5241,6 +5308,7 @@ void RenderPipeline::clear_offscreen_target() {
 }
 
 void RenderPipeline::clear_all_chunk_data() {
+    m_mdi_stream.reset_occlusion();
     if (m_farlod) {
         m_farlod->resident_live_terrain().clear();
         m_farlod->submitted_live_terrain().clear();
@@ -5573,12 +5641,15 @@ void RenderPipeline::init_screen_quad() {
 
 // ---  TAAU resolve (render.taau, default OFF) ---
 
-// the TAAU resolve pass contract — the lit-scene color source +
-// its FBO (blit target) and the gbuffer motion vectors. The TAAU shader, ping-pong
-// history textures (registry-owned per ), FBO, and write-index/valid flags
-// stay members (pass-owned resolve state, like a pass owns its shader). Render-only.
+// Current color, motion and depth come from the prepared view. TaauPass
+// owns publication of the paired output histories, including frozen replay.
 RenderContext RenderPipeline::make_taau_context() {
     RenderContext ctx;
+    ctx.view = m_frame_prepared.view;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
+                                   m_frame_prepared.projection,
+                                   m_taau_jitter_ndc);
     ctx.temporal_resolve = true;
     ctx.transparency = m_transparency;
     ctx.frozen_replay = m_far_world_paired;
@@ -5671,7 +5742,8 @@ void RenderPipeline::cleanup_gpu_resources() {
         m_glass_quad_vbo = 0;
     }
     m_luminance_meter_pass->destroy();
-    m_metered_valid = false;
+    m_metered_exposure = 1.0f;
+    m_history_camera.reset();
     // Release the remaining pass-owned volumes and geometry.
     m_froxel_pass->destroy();
     m_waterfall_pass->destroy_geometry();
@@ -5746,6 +5818,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_lighting_pass->reset_shader();
     m_lighting_pass->destroy_environment_brdf(m_render_registry);
     m_render_registry.reset();
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
     m_skybox_pass->reset_shader();
     if (m_particle_pass) {
         m_particle_pass->reset_shader();

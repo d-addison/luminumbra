@@ -221,6 +221,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/LayerGraph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/MarchingCubes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainCollision.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CaveRoute.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CaveSurvey.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp

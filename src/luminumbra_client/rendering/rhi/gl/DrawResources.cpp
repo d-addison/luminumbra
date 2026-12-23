@@ -197,6 +197,10 @@ TextureHandle create_color(RenderResourceRegistry& registry,
             d.internal_format = GL_R16F;
             d.format = GL_RED;
             break;
+        case ColorFormat::R32:
+            d.internal_format = GL_R32F;
+            d.format = GL_RED;
+            break;
         case ColorFormat::RG16:
             d.internal_format = GL_RG16F;
             d.format = GL_RG;

@@ -140,9 +140,10 @@ keep their own cadence.
 During play, source assembly, coverage planning and admission share a 2 ms
 yield point per prepared frame. The 32,768 operation ceiling and the source
 and transaction deadlines still apply. The owner takes the bounded live
-snapshot at one publication boundary. The I/O executor reads one saved
-window at a time. A busy queue costs a retry on a later frame. The owner
-checks the result and merges it in canonical order. A slice can finish its
+snapshot at one publication boundary. The I/O executor handles one
+[batch of saved windows](@ref far-read-scheduling) at a time. A busy queue
+costs a retry on a later frame. The owner checks each result and merges it
+in canonical order. A slice can finish its
 current operation, including the snapshot or a short sampling batch.
 Explicit save and retirement fences drain a running read.
 

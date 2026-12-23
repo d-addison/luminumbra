@@ -107,7 +107,7 @@ inline glm::vec4 UnjitterPerspectiveClip(glm::vec4 jittered_clip, glm::vec2 jitt
             jittered_clip.w};
 }
 
-// Convert a GPU RG16F motion vector (NDC delta: current - previous, right/up)
+// Convert a reference motion vector (NDC delta: current - previous, right/up)
 // into the luminumbra.motion_vectors.v1 wrapper pixel convention
 // (previous - current in render pixels, right/down from top-left, RG16F quantized).
 inline glm::vec2 NdcMotionToContractPixels(glm::vec2 ndc_curr_minus_prev, glm::ivec2 render_size) {

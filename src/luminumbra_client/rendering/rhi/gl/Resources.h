@@ -79,6 +79,9 @@ public:
     static TargetHandle inherited_target(RenderResourceRegistry&,
                                          const RenderResourceRegistry* pipeline);
     // Resolve at the point of use. Neither a mesh nor a pool block publishes native names.
+    static u32 palette_history(const RenderResourceRegistry& registry) {
+        return registry.m_palette_buffer;
+    }
     static MeshNames mesh_names(GeometryHandle handle);
     static MeshNames terrain_names(const TerrainPool& pool, GeometryHandle handle);
     // Takes one validated color from a completed bake without reallocating it.
