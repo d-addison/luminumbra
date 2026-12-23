@@ -123,6 +123,12 @@ See the [engine guide](engine-guide.md) for the format contracts.
 
 ## Known issues {#v033rc1-known-issues}
 
+- The full Windows release run was not performed for this candidate. The release
+  picture checks passed on one local Windows build of the spawn-view fix.
+- No animals appear in normal play; the creature mesh is missing from the packages
+  ([#2941](https://github.com/d-addison/luminumbra/issues/2941)).
+- Six plant models are missing from the packages
+  ([#2942](https://github.com/d-addison/luminumbra/issues/2942)).
 - Native qualification of the far world, including horizon coverage and distant
   caves, is not complete
   ([#131](https://github.com/d-addison/luminumbra/issues/131),
