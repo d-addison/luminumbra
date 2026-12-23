@@ -133,7 +133,6 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/network/NetworkStateHash.cpp
 
     # Persistence
-    ${CMAKE_CURRENT_LIST_DIR}/persistence/AuthorityContributor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/PropState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/props/Vignette.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp

@@ -3,6 +3,7 @@
 #include "audio/AcousticEnvironmentEstimator.h"
 #include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
+#include "audio/DiffuseReverb.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
 #include <array>
@@ -209,6 +210,7 @@ public:
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);
     void SetGlobalReverb(float wet, float dry, float decay);
+    void SetGlobalReverb(const Audio::DiffuseReverbParams& params);
     void SetGlobalReverb(const Audio::AcousticReverbParameters& params);
     [[nodiscard]] const Audio::AcousticReverbParameters& CurrentReverbParameters() const {
         return m_reverbParameters;
@@ -417,7 +419,7 @@ private:
     glm::vec3 m_windDirection = {1.0f, 0.0f, 0.0f};
     float m_windStrength = 0.0f;
 
-    // Reverb/Echo effects (would need custom implementation)
+    // Echo and ambient reverb
     ma_delay m_echoDelay;
     bool m_echoInitialized = false;
 
