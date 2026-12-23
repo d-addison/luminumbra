@@ -1,5 +1,7 @@
 #pragma once
 
+#include "audio/AcousticEnvironmentEstimator.h"
+#include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
@@ -207,6 +209,10 @@ public:
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);
     void SetGlobalReverb(float wet, float dry, float decay);
+    void SetGlobalReverb(const Audio::AcousticReverbParameters& params);
+    [[nodiscard]] const Audio::AcousticReverbParameters& CurrentReverbParameters() const {
+        return m_reverbParameters;
+    }
 
     // Environmental Audio
     void
@@ -247,6 +253,17 @@ public:
     bool IsSpatialClusteringEnabled() const {
         return m_spatial_clustering_enabled;
     }
+
+    // Bounded library occlusion, transmission, and doorway diffraction controls.
+    void SetAcousticOcclusionEnabled(bool enabled);
+    [[nodiscard]] bool IsAcousticOcclusionEnabled() const;
+    void SetAcousticOcclusionConfig(const Audio::AcousticOcclusionConfig& config);
+    [[nodiscard]] Audio::AcousticOcclusionConfig AcousticOcclusionConfig() const;
+    void SetAcousticMaterials(Audio::AcousticOcclusionMaterialTable materials);
+    void SetAcousticRaycastOverride(Audio::AcousticRaycastFn raycast);
+    [[nodiscard]] std::optional<Audio::AcousticOcclusionState>
+    GetVoiceOcclusionState(AudioEventHandle handle) const;
+    [[nodiscard]] std::uint32_t LastOcclusionRayCount() const;
 
     //  read-back ceiling: geometry occlusion never scales a voice below
     // this fraction of its base gain (0.7 => a FULLY blocked sound keeps 30% of
@@ -307,6 +324,8 @@ private:
     void ApplyEnvironmentalEffects(ma_sound* sound);
     void UpdateWindEffect();
     float CalculateOcclusion(const glm::vec3& source, const glm::vec3& listener);
+    void ApplySpatialOcclusionAndTransmission(const glm::vec3& listener_pos);
+    void TryLoadAcousticMaterialsFromDisk();
 
     // / bus plumbing. GroupFor maps a BusId to the ma_sound_group
     // playback attaches to (nullptr => engine endpoint, the pre-bus behaviour —
@@ -404,12 +423,16 @@ private:
 
     struct ReverbNode;
     std::unique_ptr<ReverbNode> m_reverbNode;
+    Audio::AcousticReverbParameters m_reverbParameters{};
 
     // For random selection in banks
     std::mt19937 m_rng;
 
     // Spatial audio clustering system
     std::unique_ptr<AudioSpatialCluster> m_spatial_cluster;
+    std::unique_ptr<Audio::AcousticOcclusionMaterialTable> m_acousticMaterials;
+    std::unique_ptr<Audio::AcousticOcclusionSolver> m_occlusionSolver;
+    Audio::AcousticRaycastFn m_acousticRaycastOverride;
     bool m_spatial_clustering_enabled = true;
     // Last physics system handed to the spatial cluster. SetPhysicsSystem is re-issued
     // every in-game frame so a world (re)load rebinds automatically; the binding is

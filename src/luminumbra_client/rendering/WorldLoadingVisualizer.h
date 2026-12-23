@@ -1,11 +1,10 @@
 #pragma once
 
 #include "DrawHistory.h"
-#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-#include "rendering/Camera.h"
-#include "rendering/Shader.h"
+#include "rhi/LoadingDraw.h"
+
+#include <cstddef>
 #include <filesystem>
-#include <glad/glad.h>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -18,10 +17,7 @@ enum class ChunkLoadVisualState {
     DISPATCHED
 };
 
-struct ChunkInstanceData {
-    Mat4 transform;
-    Vec4 color;
-};
+using ChunkInstanceData = Rendering::Rhi::LoadingInstance;
 
 class WorldLoadingVisualizer {
 public:
@@ -47,18 +43,11 @@ public:
                          std::size_t total_chunks);
 
 private:
-    std::unique_ptr<Rendering::Shader> m_shader;
+    Rendering::Rhi::LoadingDraw m_loading;
     std::unique_ptr<Rendering::Camera> m_camera;
 
-    // Cube mesh
-    GLuint m_cube_vao = 0;
-    GLuint m_cube_vbo = 0;
-    GLuint m_cube_ebo = 0;
-
-    // Instancing
-    GLuint m_instance_vbo = 0;
     std::vector<ChunkInstanceData> m_instance_data;
-    std::unordered_map<ChunkID, size_t> m_chunk_to_instance_map;
+    std::unordered_map<ChunkID, std::size_t> m_chunk_to_instance_map;
     bool m_instance_buffer_dirty = false;
 
     // Camera animation

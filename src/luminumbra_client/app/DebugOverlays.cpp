@@ -1,6 +1,5 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "app/DebugOverlays.h"
 
@@ -24,6 +23,7 @@
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/Shader.h"
+#include "rendering/rhi/ProgramInspection.h"
 #include "ui/PhotographicArt.h"
 #include "ui/Rml_UIManager.h"
 
@@ -39,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -1122,80 +1123,32 @@ void DrawShaderContents(ClientAppContext& app,
             }
             if (ImGui::Button("Reload"))
                 console.Commands().Dispatch("shader reload", {std::string(sh_name)});
-            const GLuint prog = sh->Id();
-            GLint uniform_count = 0;
-            // A shader whose first build failed has no program; skip uniform inspection.
-            if (prog != 0U) {
-                glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &uniform_count);
-            }
-            for (GLint u = 0; u < uniform_count; ++u) {
-                char uname[128];
-                GLsizei ulen = 0;
-                GLint usize = 0;
-                GLenum utype = 0;
-                glGetActiveUniform(
-                    prog, static_cast<GLuint>(u), sizeof(uname), &ulen, &usize, &utype, uname);
-                if (usize != 1)
-                    continue; // arrays: not editable here
-                const GLint loc = glGetUniformLocation(prog, uname);
-                if (loc < 0)
-                    continue;
-                ImGui::PushID(u);
-                const bool looks_color =
-                    std::string_view(uname).find("olor") != std::string_view::npos;
-                switch (utype) {
-                    case GL_FLOAT: {
-                        float v = 0.0f;
-                        glGetUniformfv(prog, loc, &v);
-                        if (ImGui::DragFloat(uname, &v, 0.01f))
-                            glProgramUniform1f(prog, loc, v);
-                        break;
-                    }
-                    case GL_FLOAT_VEC2: {
-                        float v[2] = {};
-                        glGetUniformfv(prog, loc, v);
-                        if (ImGui::DragFloat2(uname, v, 0.01f))
-                            glProgramUniform2fv(prog, loc, 1, v);
-                        break;
-                    }
-                    case GL_FLOAT_VEC3: {
-                        float v[3] = {};
-                        glGetUniformfv(prog, loc, v);
-                        const bool edited =
-                            looks_color ? ImGui::ColorEdit3(uname, v, ImGuiColorEditFlags_Float)
-                                        : ImGui::DragFloat3(uname, v, 0.01f);
-                        if (edited)
-                            glProgramUniform3fv(prog, loc, 1, v);
-                        break;
-                    }
-                    case GL_FLOAT_VEC4: {
-                        float v[4] = {};
-                        glGetUniformfv(prog, loc, v);
-                        const bool edited =
-                            looks_color ? ImGui::ColorEdit4(uname, v, ImGuiColorEditFlags_Float)
-                                        : ImGui::DragFloat4(uname, v, 0.01f);
-                        if (edited)
-                            glProgramUniform4fv(prog, loc, 1, v);
-                        break;
-                    }
-                    case GL_INT: {
-                        GLint v = 0;
-                        glGetUniformiv(prog, loc, &v);
-                        if (ImGui::DragInt(uname, &v))
-                            glProgramUniform1i(prog, loc, v);
-                        break;
-                    }
-                    case GL_BOOL: {
-                        GLint v = 0;
-                        glGetUniformiv(prog, loc, &v);
-                        bool b = v != 0;
-                        if (ImGui::Checkbox(uname, &b))
-                            glProgramUniform1i(prog, loc, b ? 1 : 0);
-                        break;
-                    }
-                    default:
-                        break; // samplers/matrices: display-only, skip
-                }
+            for (const auto& uniform : Rendering::Rhi::inspect_uniforms(sh->handle())) {
+                const char* name = uniform.name().c_str();
+                ImGui::PushID(name);
+                auto value = uniform.value();
+                const bool edited = std::visit(
+                    [&]<typename T>(T& v) {
+                        if constexpr (std::same_as<T, float>)
+                            return ImGui::DragFloat(name, &v, 0.01f);
+                        else if constexpr (std::same_as<T, Vec2>)
+                            return ImGui::DragFloat2(name, &v.x, 0.01f);
+                        else if constexpr (std::same_as<T, Vec3>) {
+                            return uniform.name().find("olor") != std::string::npos
+                                       ? ImGui::ColorEdit3(name, &v.x, ImGuiColorEditFlags_Float)
+                                       : ImGui::DragFloat3(name, &v.x, 0.01f);
+                        } else if constexpr (std::same_as<T, Vec4>) {
+                            return uniform.name().find("olor") != std::string::npos
+                                       ? ImGui::ColorEdit4(name, &v.x, ImGuiColorEditFlags_Float)
+                                       : ImGui::DragFloat4(name, &v.x, 0.01f);
+                        } else if constexpr (std::same_as<T, int>)
+                            return ImGui::DragInt(name, &v);
+                        else
+                            return ImGui::Checkbox(name, &v);
+                    },
+                    value);
+                if (edited)
+                    (void)uniform.edit(value);
                 ImGui::PopID();
             }
         }

@@ -11,6 +11,7 @@
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/passes/FoliagePass.h"
+#include "rendering/rhi/ReadPixels.h"
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -183,17 +184,19 @@ WaterCausticsSample AnalyzeWaterLuminance(const std::vector<unsigned char>& pixe
                                           int width,
                                           int height,
                                           double elapsed_seconds);
-WaterCausticsSample SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
-                                                   int width,
-                                                   int height,
-                                                   double elapsed_seconds);
+// A failed read cannot be counted as a frame with zero water pixels.
+std::optional<WaterCausticsSample> SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
+                                                                  int width,
+                                                                  int height,
+                                                                  double elapsed_seconds);
 
 // Reads back the generated caustics texture (RGBA8) and computes the mean
 // absolute per-channel delta against `previous_texels` (when non-empty),
 // then replaces `previous_texels` with the fresh readback. Returns -1.0 when
 // the texture is unavailable or there is no previous readback to compare.
-double SampleCausticsTextureDelta(unsigned int texture_id,
-                                  std::vector<unsigned char>& previous_texels);
+// A failed transfer returns no value and preserves the previous sample.
+std::optional<double> SampleCausticsTextureDelta(Rendering::Rhi::TextureSlice source,
+                                                 std::vector<unsigned char>& previous_texels);
 
 // SSR sky-correlation probe. Measures the mean color of the
 // water-like pixels in the upper third of the screenshot ROI (where the view

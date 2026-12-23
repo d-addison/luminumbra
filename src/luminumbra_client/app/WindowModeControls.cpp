@@ -1,11 +1,12 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <glad/glad.h>
 
 #include "app/WindowModeControls.h"
 
 #include "core/Log.h"
 #include "rendering/PixelIo.h"
+#include "rendering/rhi/ProgramInspection.h"
+#include "rendering/rhi/ReadPixels.h"
 
 #include <algorithm>
 #include <fstream>
@@ -135,30 +136,11 @@ bool ReadPhotoCapturePixels(int width, int height, std::vector<unsigned char>& p
         return false;
     // CapturePixelBytes bounds this allocation to 64M RGB pixels.
     std::vector<unsigned char> readback(bytes);
-    unsigned stale_errors = 0;
-    // Only interactive photos discard stale errors; frame captures retain them.
-    for (unsigned query = 0; query < 8; ++query) {
-        if (glGetError() == GL_NO_ERROR)
-            break;
-        ++stale_errors;
-    }
-    if (stale_errors != 0)
-        LUMINUMBRA_CORE_WARN("Photo readback cleared {} pre-existing GL errors", stale_errors);
-    glReadBuffer(GL_BACK);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, readback.data());
-    bool readback_ok = true;
-    // Check all readback errors, with the same eight-query bound as the pre-pass.
-    for (unsigned query = 0; query < 8; ++query) {
-        if (glGetError() != GL_NO_ERROR) {
-            readback_ok = false;
-        } else {
-            if (readback_ok)
-                pixels.swap(readback);
-            return readback_ok;
-        }
-    }
-    return false;
+    const Rendering::Rhi::Extent extent{static_cast<u32>(width), static_cast<u32>(height)};
+    if (!Rendering::Rhi::read_photo_pixels(extent, readback))
+        return false;
+    pixels.swap(readback);
+    return true;
 }
 
 bool WriteCaptureThumbnailTga(const std::filesystem::path& path,

@@ -262,6 +262,15 @@ u32 Gl::sampled_image_name(TextureHandle handle, ViewDimension dim) {
     return slot && slot->dimension == dim ? slot->object : 0;
 }
 
+u32 Gl::copy_image_name(TextureHandle handle, ViewDimension dimension, ImageFormat format) {
+    const auto* slot = images().find(handle);
+    if (!slot || slot->dimension != dimension ||
+        descriptions()[images().index(*slot)].format != format)
+        return 0;
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    return slot->object;
+}
+
 u32 Gl::image_name(TextureHandle handle) {
     const auto* slot = images().find(handle);
     return slot ? slot->object : 0;

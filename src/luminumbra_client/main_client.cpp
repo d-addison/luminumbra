@@ -2827,6 +2827,7 @@ int main(int argc, char* argv[]) {
         dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager.get()));
     envAudio->ConfigureDayNightBeds("ambient_birds", "ambient_night");
     envAudio->LoadSoundscape(root_dir / "data/audio/soundscape.json");
+    envAudio->LoadPhysicalMaterials(root_dir / "data/common/physical_materials.json");
 
     // UI hot reload: watches data/ui and reloads the active document on.rml/.rcss edits
     // (opt-in via --ui-hot-reload, so the 1s filesystem poll is off during normal/gate runs).
