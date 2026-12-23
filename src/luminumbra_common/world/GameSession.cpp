@@ -2346,17 +2346,17 @@ struct GameSession::SimulationSchedule {
 
     // Phases that run on every tick and dispatch each task by id.
     static bool AcceptsModules(std::string_view phase) {
-        constexpr std::array<std::string_view, 11> accepted{"Activation",
-                                                            "Admission",
-                                                            "Agents",
-                                                            "Creatures",
-                                                            "Fields",
-                                                            "Growth",
-                                                            "Ecology",
-                                                            "Wildlife",
-                                                            "Behaviour",
-                                                            "Publication",
-                                                            "Completion"};
+        constexpr auto accepted = std::to_array<std::string_view>({"Activation",
+                                                                   "Admission",
+                                                                   "Agents",
+                                                                   "Creatures",
+                                                                   "Fields",
+                                                                   "Growth",
+                                                                   "Ecology",
+                                                                   "Wildlife",
+                                                                   "Behaviour",
+                                                                   "Publication",
+                                                                   "Completion"});
         return std::find(accepted.begin(), accepted.end(), phase) != accepted.end();
     }
 
