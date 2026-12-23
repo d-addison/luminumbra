@@ -4,6 +4,7 @@
 #include "app/WorldContentKit.h"
 #include "audio/EnvironmentalAudioModel.h" // pure reverb-proxy param mapping
 #include "audio/PropAudio.h"
+#include "audio/ThunderPropagation.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
@@ -15,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <type_traits>
 
 namespace Luminumbra::Client {
@@ -371,6 +373,25 @@ struct MiniaudioManager::ReverbNode {
     }
 };
 
+// Keep graph nodes at stable addresses until the scheduled arrival finishes or the world ends.
+struct MiniaudioManager::ThunderSound {
+    ma_sound sound{};
+    ma_lpf_node filter{};
+    bool initialized = false;
+    bool filtered = false;
+    ma_uint64 start_frame = 0;
+    bool ducking = false;
+
+    ~ThunderSound() {
+        if (initialized) {
+            ma_sound_uninit(&sound);
+        }
+        if (filtered) {
+            ma_lpf_node_uninit(&filter, nullptr);
+        }
+    }
+};
+
 MiniaudioManager::MiniaudioManager(const std::string& root_path)
     : m_rootPath(root_path)
     , m_engine(nullptr)
@@ -511,6 +532,23 @@ void MiniaudioManager::Update() {
     // A scheduled voice may not yet be playing. Reap only at the end.
     std::erase_if(m_propSounds, [](const auto& voice) { return ma_sound_at_end(&voice->sound); });
 
+    // A future start is neither a finished sound nor a reason to duck the ambient bed.
+    std::erase_if(m_thunderSounds, [this](const auto& voice) {
+        if (ma_sound_at_end(&voice->sound)) {
+            if (voice->ducking) {
+                m_ducker.OnEventEnd();
+            }
+            return true;
+        }
+        if (!voice->ducking &&
+            ma_engine_get_time_in_pcm_frames(m_engine.get()) >= voice->start_frame &&
+            ma_sound_is_playing(&voice->sound)) {
+            m_ducker.OnEventStart();
+            voice->ducking = true;
+        }
+        return false;
+    });
+
     // Reap fire-and-forget 2D one-shots that have finished
     // playing. An Events-bus voice ending releases the sidechain duck (ref-counted).
     for (auto it = m_oneShotSounds.begin(); it != m_oneShotSounds.end();) {
@@ -639,6 +677,7 @@ void MiniaudioManager::PlayPropVoices(std::span<const PropVoice> voices) {
 }
 
 void MiniaudioManager::Shutdown() {
+    ClearThunder();
     ClearPropVoices();
     if (m_occlusionSolver) {
         m_occlusionSolver->Clear();
@@ -896,6 +935,70 @@ bool MiniaudioManager::StartVoice(const AudioEventID& eventID,
     outHandle = m_nextHandle++;
     m_activeSounds[outHandle] = std::move(sound);
     SelectSpatialVoices();
+    return true;
+}
+
+bool MiniaudioManager::ScheduleThunder(const Systems::StrikeEvent& strike,
+                                       float ground_y,
+                                       const glm::vec3& listener,
+                                       double elapsed_seconds) {
+    if (!m_engine) {
+        return false;
+    }
+    const auto* def = GetEventDefinition("thunder");
+    if (!def || def->files.empty()) {
+        return true;
+    }
+    const auto now = ma_engine_get_time_in_pcm_frames(m_engine.get());
+    const auto rate = ma_engine_get_sample_rate(m_engine.get());
+    const auto cue =
+        Audio::ComputeStrikeThunder(strike,
+                                    ground_y,
+                                    listener,
+                                    m_thunderMaterials,
+                                    Audio::MakeThunderRaycast(m_cluster_physics_system));
+    // A strike and its echoes share a recording, independent of unrelated mixer RNG draws.
+    const auto index = (strike.strike_tick ^ strike.storm_salt) % def->files.size();
+    const auto path = m_rootPath + def->files[static_cast<std::size_t>(index)];
+    auto* group = GroupFor(BusId::Events);
+    ma_node* target = group ? static_cast<ma_node*>(group) : ma_engine_get_endpoint(m_engine.get());
+    const auto schedule = [&](float delay, float gain, float cutoff) {
+        if (gain <= 0.0f || m_thunderSounds.size() >= kRenderLimit) {
+            return;
+        }
+        auto voice = std::make_unique<ThunderSound>();
+        constexpr ma_uint32 flags =
+            MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_PITCH | MA_SOUND_FLAG_NO_SPATIALIZATION;
+        if (InitSoundFromFile(m_engine.get(), path.c_str(), flags, group, nullptr, &voice->sound) !=
+            MA_SUCCESS) {
+            return;
+        }
+        voice->initialized = true;
+        const auto config =
+            ma_lpf_node_config_init(ma_engine_get_channels(m_engine.get()), rate, cutoff, 2);
+        if (ma_lpf_node_init(
+                ma_engine_get_node_graph(m_engine.get()), &config, nullptr, &voice->filter) !=
+            MA_SUCCESS) {
+            return;
+        }
+        voice->filtered = true;
+        if (ma_node_attach_output_bus(&voice->filter, 0, target, 0) != MA_SUCCESS ||
+            ma_node_attach_output_bus(&voice->sound, 0, &voice->filter, 0) != MA_SUCCESS) {
+            return;
+        }
+        ma_sound_set_volume(&voice->sound, gain);
+        const auto offset = Audio::ThunderDelayFrames(delay, elapsed_seconds, rate);
+        voice->start_frame = now + offset;
+        ma_sound_set_start_time_in_pcm_frames(&voice->sound, voice->start_frame);
+        if (ma_sound_start(&voice->sound) == MA_SUCCESS) {
+            m_thunderSounds.push_back(std::move(voice));
+        }
+    };
+    schedule(cue.delay_seconds, cue.volume_multiplier, cue.low_pass_hz);
+    for (std::size_t i = 0; i < cue.reflection_count; ++i) {
+        const auto& echo = cue.reflections[i];
+        schedule(echo.delay_seconds, echo.volume_multiplier, echo.low_pass_hz);
+    }
     return true;
 }
 
@@ -1358,6 +1461,12 @@ void MiniaudioManager::TryLoadAcousticMaterialsFromDisk() {
     if (!m_acousticMaterials || Filesystem::capture_content_paths().active()) {
         return;
     }
+    try {
+        m_thunderMaterials = Audio::AcousticMaterialTable::LoadFile(
+            std::filesystem::path(m_rootPath) / "data/audio/acoustic_materials.json");
+    } catch (const std::invalid_argument& error) {
+        LUMINUMBRA_CORE_WARN("Thunder using open-air propagation: {}", error.what());
+    }
     const auto path = std::filesystem::path(m_rootPath) / "data/common/physical_materials.json";
     Filesystem::ContentInput input(path, std::ios::binary);
     if (!input.is_open()) {
@@ -1452,6 +1561,15 @@ MiniaudioManager::GetVoiceOcclusionState(AudioEventHandle handle) const {
 
 std::uint32_t MiniaudioManager::LastOcclusionRayCount() const {
     return m_occlusionSolver ? m_occlusionSolver->LastFrameRayCount() : 0u;
+}
+
+void MiniaudioManager::ClearThunder() {
+    for (const auto& voice : m_thunderSounds) {
+        if (voice->ducking) {
+            m_ducker.OnEventEnd();
+        }
+    }
+    m_thunderSounds.clear();
 }
 
 void MiniaudioManager::SetPhysicsSystem(::Luminumbra::Systems::PhysicsSystem* physics_system) {

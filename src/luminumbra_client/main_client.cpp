@@ -6998,6 +6998,10 @@ int main(int argc, char* argv[]) {
                                         terrain,
                                         observedFrame,
                                         g_app.audio.pendingThunder);
+                                if (!g_app.hud.paused && !scenario_config.active() &&
+                                    !g_app.audio.pendingThunder.empty()) {
+                                    g_app.audio.DispatchThunder(*audioManager, glfwGetTime());
+                                }
                                 std::vector<Luminumbra::Rendering::ProjectedLiveStrike>
                                     frame_strikes;
                                 glm::vec2 ground_ndc{0.0f};
