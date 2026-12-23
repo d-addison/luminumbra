@@ -1,5 +1,8 @@
 #pragma once
 
+#include "rhi/GpuProfiling.h"
+
+#include <array>
 #include <string>
 
 namespace Luminumbra::Rendering {
@@ -8,12 +11,14 @@ enum class CaptureBackend {
     MarkerOnly,
     RenderDoc,
     PIX,
-    Nsight
+    Nsight,
+    RGP
 };
 
 struct CaptureRequest {
     std::string scenario;
     CaptureBackend preferred_backend = CaptureBackend::RenderDoc;
+    Rhi::GraphicsApi graphics_api = Rhi::GraphicsApi::OpenGL;
 };
 
 struct CaptureResult {
@@ -29,22 +34,16 @@ std::string CaptureBackendName(CaptureBackend backend);
 // handshake string without triggering an SDK. Always available, headless-safe.
 CaptureResult BuildCaptureReadyMarker(const CaptureRequest& request);
 
-// -----------------------------------------------------------------------------
-//  (; contract ): real in-app capture-SDK trigger.
-//
-// The RenderDoc in-app API is loaded at runtime from the already-injected module
-// (GetModuleHandle / dlopen RTLD_NOLOAD) -- there is no link-time dependency on
-// RenderDoc, and nothing is loaded uninvited: if the process is not running under
-// RenderDoc the module is absent and the calls fall back to the marker path. A
-// real.rdc is only produced when the app runs under RenderDoc.
-//
-// adds the PIX and Nsight trigger legs with the same
-// discipline. Neither SDK is vendored, so their entry-point surfaces are the
-// minimal locally-declared structs below (not pix3.h / the NGFX SDK), and
-// detection is GetModuleHandle on the ALREADY-injected module only -- nothing
-// is ever LoadLibrary'd uninvited. IsCaptureSdkAvailable reports each backend
-// honestly: true only when that backend's Begin/End bracket can actually run.
-// -----------------------------------------------------------------------------
+// External means the tool can capture this API under user control. Only a
+// complete, callable trigger can upgrade that route to Programmatic.
+enum class CaptureSupport {
+    Unsupported,
+    External,
+    Programmatic,
+    MarkerOnly
+};
+
+CaptureSupport CaptureToolSupport(CaptureBackend backend, Rhi::GraphicsApi graphics_api);
 
 // An in-progress frame capture bracket. active == a real SDK capture was started;
 // otherwise the caller should emit the marker (BuildCaptureReadyMarker) instead.
@@ -58,18 +57,21 @@ struct FrameCaptureSession {
     // the capture target handed to the SDK at Begin. PIX reports no path
     // back at End (unlike RenderDoc's GetCapture), so this is its only record.
     std::string requested_capture_file;
+    Rhi::GraphicsApi graphics_api = Rhi::GraphicsApi::OpenGL;
+    long (*pix_end)(int discard) = nullptr;
 };
 
 struct FrameCaptureResult {
     bool capture_started = false; // true iff a real SDK capture ran end to end
     std::string backend;
     std::string marker;
-    std::string capture_file; // absolute path to the produced.rdc, else empty
+    std::string capture_file; // reported .rdc or requested .wpix path on success
     std::string diagnostic;
 };
 
 // Whether a real in-app capture SDK for `backend` is present in THIS process.
-bool IsCaptureSdkAvailable(CaptureBackend backend);
+bool IsCaptureSdkAvailable(CaptureBackend backend,
+                           Rhi::GraphicsApi graphics_api = Rhi::GraphicsApi::OpenGL);
 
 // Begin a real frame capture if the requested SDK is available (setting the
 // capture-file path template to `capture_dir`/<scenario>). If none is available,
@@ -95,16 +97,11 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session);
 // our storage.
 struct PixCaptureParameters {
     const wchar_t* gpu_capture_file_name = nullptr;
-    unsigned long long reserved_pad[8] = {};
+    std::array<unsigned long long, 8> reserved_pad{};
 };
 
-// WinPixGpuCapturer.dll programmatic-capture entry points (PIXBeginCapture2 /
-// PIXEndCapture), spelled with plain types so this header stays windows.h-free:
-// HRESULT -> long, DWORD -> unsigned long, BOOL -> int. The only Windows target
-// is x64, which has a single calling convention (WINAPI is a no-op there).
-// PIX GPU capture targets D3D: on today's GL client the trigger seam + module
-// detection handshake is what is wired and tested; a real.wpix capture needs
-// the DX12 backend.
+// Match the PIXBeginCapture2 / PIXEndCapture wrapper signatures. The Windows
+// adapter resolves the GPU-specific exports on the already injected module.
 struct PixCaptureApi {
     long (*BeginCapture)(unsigned long flags, const PixCaptureParameters* params) = nullptr;
     long (*EndCapture)(int discard) = nullptr;

@@ -1605,14 +1605,30 @@ target_compile_definitions(shader_uniform_lookup_test PRIVATE
 target_include_directories(shader_uniform_lookup_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(shader_uniform_lookup_test PRIVATE luminumbra_client gtest_main glad glm::glm)
 
+# Share the GL-free capture bridge across the headless and context tests.
+add_library(capture_hooks_test_support STATIC
+    ../src/luminumbra_client/rendering/CaptureHooks.cpp
+)
+target_include_directories(capture_hooks_test_support PRIVATE ../src/luminumbra_client ../vendor)
+target_link_libraries(capture_hooks_test_support PRIVATE ${CMAKE_DL_LIBS})
+luminumbra_configure_first_party_target(capture_hooks_test_support)
+
+add_executable(rhi_gpu_profiling_test
+    rendering/rhi_gpu_profiling_test.cpp
+    ../src/luminumbra_client/rendering/rhi/GpuProfiling.cpp
+)
+target_include_directories(rhi_gpu_profiling_test PRIVATE
+    ../src ../src/luminumbra_client ../vendor ../include
+)
+target_link_libraries(rhi_gpu_profiling_test PRIVATE
+    capture_hooks_test_support gtest_main nlohmann_json::nlohmann_json entt glm
+)
+luminumbra_configure_first_party_target(rhi_gpu_profiling_test)
+
 add_executable(render_capture_test
     rendering/render_capture_test.cpp
     rendering/capture_forward_presence_test.cpp
     rendering/glass_reveal_target_test.cpp
-    # the capture-hooks TU under test (GL-free; direct source, same as
-    # shader_reflection_test's ShaderReflection.cpp -- render_capture_test links
-    # luminumbra_common, not luminumbra_client, so no duplicate symbols).
-../src/luminumbra_client/rendering/CaptureHooks.cpp
 )
 
 target_compile_definitions(render_capture_test PRIVATE
@@ -1627,6 +1643,7 @@ target_include_directories(render_capture_test PRIVATE
 )
 
 target_link_libraries(render_capture_test PRIVATE
+    capture_hooks_test_support
     gtest_main
     capture_launch_test_support
     luminumbra_common
@@ -1651,7 +1668,6 @@ endif()
 # render_capture_test this target needs no glfw/glad/OpenGL link.
 add_executable(capture_sdk_trigger_test
     rendering/capture_sdk_trigger_test.cpp
-../src/luminumbra_client/rendering/CaptureHooks.cpp
 )
 
 target_compile_definitions(capture_sdk_trigger_test PRIVATE
@@ -1665,6 +1681,7 @@ target_include_directories(capture_sdk_trigger_test PRIVATE
 )
 
 target_link_libraries(capture_sdk_trigger_test PRIVATE
+    capture_hooks_test_support
     gtest_main
     luminumbra_common
 )
@@ -3931,6 +3948,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     render_smoke_test
     render_capture_test
     capture_sdk_trigger_test
+    rhi_gpu_profiling_test
     async_readback_ring_test
     dual_backend_flip_test
     registry_ownership_test

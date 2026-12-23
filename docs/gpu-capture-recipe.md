@@ -1,8 +1,47 @@
-# OpenGL GPU capture recipe (issue #1413)
+# GPU capture recipe
 
-This recipe collects GPU-side evidence for the OpenGL client on the Windows host.
-Use RenderDoc or Nsight Graphics for GPU work. PIX cannot capture OpenGL GPU work.
-CPU timing in PIX is a separate capture, tracked by issue #1409.
+Record the API that actually submitted the frame, the adapter and the driver.
+The shipping client runs OpenGL. The other recipes require a build that submits
+the same scene through that API. The headless Vulkan device check alone cannot
+produce a comparable frame. See the [backend plan](rendering-backend-spec.md).
+
+Use one capture tool at a time. The ready marker
+`luminumbra.capture.ready:<scenario>:<tool>` identifies a capture opportunity.
+Only a successful begin and end bracket counts as an in-app capture. Check the
+artifact before reporting results.
+
+## OpenGL
+
+Launch through RenderDoc or use the Nsight OpenGL Frame Debugger as described
+below. Inspect KHR_debug groups and object names. PIX cannot capture OpenGL GPU
+work, even with its capturer loaded. Use a separate PIX run for CPU timing.
+
+## Vulkan with RenderDoc or Nsight Graphics
+
+Enable [Vulkan debug utilities](https://docs.vulkan.org/guide/latest/extensions/VK_EXT_debug_utils.html)
+in the adapter. Launch through RenderDoc, capture a settled frame and save the
+`.rdc`. Expand the command buffer labels and check object names against the
+group reference below. On NVIDIA hardware repeat in Nsight Graphics using
+Graphics Capture, then collect a separate GPU Trace for queue timing.
+Trigger Nsight from the tool. PIX GPU requests return an unsupported marker.
+
+## D3D12 with PIX or Nsight Graphics
+
+On Windows launch the D3D12 build through PIX for GPU capture before device
+creation. Capture one frame and inspect PIX events and named resources. For
+[programmatic capture](https://learn.microsoft.com/en-us/windows/pix/get-started/programmatic-capture),
+pass the active D3D12 API and a writable capture directory to `BeginFrameCapture`.
+Submit the frame and call `EndFrameCapture`. If the injected GPU capturer exposes
+both triggers, check the requested `.wpix` file. Otherwise capture from PIX.
+For a second view use Nsight Graphics Capture or RenderDoc in a fresh process.
+
+## AMD Radeon GPU Profiler (RGP)
+
+On a supported AMD GPU and driver, connect the Vulkan or D3D12 process in
+[Radeon Developer Panel](https://gpuopen.com/manuals/rdp_manual/capture/).
+Trigger a profile from the panel, open it in RGP and correlate queue events
+and barriers with the named passes. Archive the profile with the timing run.
+The engine provides a marker for this external workflow. OpenGL is unsupported.
 
 ## Scene and run settings
 
@@ -40,6 +79,11 @@ the measurement window ends or use the interactive launch above.
 ```
 
 ## Native CPU and GPU timing
+
+Compare the same pass names and presentation range across APIs. Keep the four
+CSV files and the `luminumbra.gpu_pass_timing.v1` JSON sidecar together. The
+historical `gl_renderer` key holds the device identity for every adapter.
+Record the active API separately in the run manifest.
 
 Run the same view without an injected tool. Add `--gpu-pass-timing` for per-pass
 timing. Add `--frame-attribution-csv` if you also want the main-loop buckets.
@@ -185,11 +229,11 @@ run, the count/overdraw/bandwidth observations above, and a text run manifest.
 Record unsupported features and unavailable measurements explicitly. Preserve the
 original artifacts alongside any screenshots.
 
-## CPU-side PIX timing (issue #1409)
+## CPU-side PIX timing
 
 Use PIX for the CPU timeline and threads of the same scene. Collect PIX and GPU
 capture-tool artifacts in separate runs.
-Even with the PIX GPU capturer injected, the client emits an unsupported
+On OpenGL, even with the PIX GPU capturer injected, the client emits an unsupported
 diagnostic and a capture-ready marker. Compare the CPU trace with submission
 time, streaming and present waits from the matching scenario. Separate processes
 have independent frame counters. Align them by scene and measurement window.

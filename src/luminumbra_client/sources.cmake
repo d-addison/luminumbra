@@ -108,6 +108,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AsyncReadbackRing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuProfiling.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuProfiling.h
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
