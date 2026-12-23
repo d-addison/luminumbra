@@ -2113,30 +2113,55 @@ void RmlUiManager::RefreshDeveloperSettings() {
     }
 }
 
+namespace {
+enum class KeyboardFocus {
+    Passive,
+    Control,
+    Text
+};
+
+KeyboardFocus ClassifyKeyboardFocus(const Rml::Element* focus) {
+    // Show() gives even a passive HUD document focus. Only a modal owns keys by itself.
+    const auto* document = focus ? focus->GetOwnerDocument() : nullptr;
+    if (!document)
+        return KeyboardFocus::Passive;
+
+    // A child can hold focus inside a control. The nearest contenteditable declaration
+    // determines whether that child inherits editing from its ancestors.
+    bool inherit_editing = true;
+    for (const auto* element = focus; element; element = element->GetParentNode()) {
+        if (inherit_editing && element->HasAttribute("contenteditable")) {
+            const auto value = element->GetAttribute<Rml::String>("contenteditable", "");
+            if (value.empty() || value == "true" || value == "plaintext-only")
+                return KeyboardFocus::Text;
+            if (value == "false")
+                inherit_editing = false;
+        }
+        const auto& tag = element->GetTagName();
+        if (tag == "textarea")
+            return KeyboardFocus::Text;
+        if (tag == "input") {
+            const auto type = element->GetAttribute<Rml::String>("type", "text");
+            const bool text = type == "text" || type == "password" || type == "number" ||
+                              type == "search" || type == "email" || type == "url" || type == "tel";
+            return text ? KeyboardFocus::Text : KeyboardFocus::Control;
+        }
+        if (tag == "select" || tag == "button" || tag == "a")
+            return KeyboardFocus::Control;
+        if (element == document)
+            break;
+    }
+    return document->IsModal() ? KeyboardFocus::Control : KeyboardFocus::Passive;
+}
+} // namespace
+
 bool RmlUiManager::HasInputInteraction() const {
-    if (!m_context)
-        return false;
-    const auto* focus = m_context->GetFocusElement();
-    if (!focus)
-        return false;
-    const auto& tag = focus->GetTagName();
-    // Documents and HUD containers may be focused without owning keyboard input.
-    return tag == "input" || tag == "textarea" || tag == "select" || tag == "button" ||
-           tag == "a" || focus->GetAttribute<Rml::String>("contenteditable", "") == "true";
+    return m_context &&
+           ClassifyKeyboardFocus(m_context->GetFocusElement()) != KeyboardFocus::Passive;
 }
 
 bool RmlUiManager::HasTextInputFocus() const {
-    const auto* focus = m_context ? m_context->GetFocusElement() : nullptr;
-    if (!focus)
-        return false;
-    const auto& tag = focus->GetTagName();
-    if (tag == "textarea" || focus->GetAttribute<Rml::String>("contenteditable", "") == "true")
-        return true;
-    if (tag != "input")
-        return false;
-    const auto type = focus->GetAttribute<Rml::String>("type", "text");
-    return type == "text" || type == "password" || type == "number" || type == "search" ||
-           type == "email" || type == "url" || type == "tel";
+    return m_context && ClassifyKeyboardFocus(m_context->GetFocusElement()) == KeyboardFocus::Text;
 }
 
 // --- Static GLFW Callbacks ---
