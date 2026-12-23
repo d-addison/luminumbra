@@ -477,7 +477,10 @@ class WaterPreparationContract(unittest.TestCase):
         terrain = source("src/luminumbra_client/rendering/TerrainCoverageCapture.cpp")
         terrain = terrain.split("bool RenderPipeline::capture_terrain_coverage(", 1)[1]
         self.assertIn("!m_terrain_coverage_enabled", terrain)
-        self.assertIn('"opaque-scene", context.opaque_scene.id', terrain)
+        self.assertIn("Rhi::capture_coverage_sources(", terrain)
+        self.assertIn("m_lighting_pass->lighting_fbo().opaque_color_texture", terrain)
+        coverage = source("src/luminumbra_client/rendering/rhi/gl/CoverageCapture.cpp")
+        self.assertIn('"opaque-scene", context.opaque_scene.id', coverage)
         shader = source("res/shaders/caustics_generator.frag")
         self.assertNotIn("sampler", shader)
         self.assertEqual(re.findall(r"uniform \w+ (\w+)", shader), ["u_time", "u_resolution"])

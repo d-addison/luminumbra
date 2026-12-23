@@ -26,6 +26,7 @@
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/SyntheticSaveFixture.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/persistence/WorldSaveEncoding.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h"
@@ -66,6 +67,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <semaphore>
 #include <set>
 #include <span>
 #include <sstream>
@@ -2757,7 +2759,9 @@ TEST_F(WorldOpenRefusal, ServerAutosaveAndFullSnapshotCarryTheAbsoluteClock) {
         ASSERT_EQ(
             original.Session()->TickSimulation(original.Session()->GetSimulationClock().fixed_dt()),
             1u);
-    original.RunFixedTicks(1);
+    auto scheduled = original.RunFixedTicks(1);
+    original.DrainAutosave(scheduled);
+    ASSERT_EQ(scheduled.autosave_passes, 1u);
     EXPECT_EQ(Persistence::InspectSavedWorld(root, "fixture").clock.tick(), 45u);
     ASSERT_GT(original.SaveFullSnapshot(), 0u);
     const auto before = DiskBytes(root);
@@ -2779,8 +2783,10 @@ TEST_F(WorldOpenRefusal, ServerAutosaveAndFullSnapshotCarryTheAbsoluteClock) {
     loaded.Session()->GetWorldSystem()->clear_world(loaded.Session()->GetPhysicsSystem());
     loaded.Session()->GetWorldSystem()->debug_set_streaming_radius_cap(1);
     ASSERT_TRUE(loaded.Session()->LoadWorldState());
-    original.RunFixedTicks(5);
-    loaded.RunFixedTicks(5);
+    auto original_report = original.RunFixedTicks(5);
+    original.DrainAutosave(original_report);
+    auto loaded_report = loaded.RunFixedTicks(5);
+    loaded.DrainAutosave(loaded_report);
     compare();
     bool callback = false;
     original.Session()->GetSimulationEventBus().subscribe([&](const auto&) {
@@ -6242,7 +6248,8 @@ void ExpectCompleteSaveFailure(int save_path,
             break;
         }
         case 5: {
-            const auto tick_report = runner.RunFixedTicks(1);
+            auto tick_report = runner.RunFixedTicks(1);
+            runner.DrainAutosave(tick_report);
             EXPECT_EQ(tick_report.ticks_executed, 1u);
             EXPECT_EQ(tick_report.autosave_passes, 0u);
             EXPECT_EQ(tick_report.autosave_writes, 0u);
@@ -6363,6 +6370,269 @@ INSTANTIATE_TEST_SUITE_P(RegionModesWritersAndSavePaths,
                          CompleteSaveFailure,
                          testing::Combine(testing::Values(0, 1, 2), testing::Range(0, 14)));
 
+namespace {
+
+// The timeout is a deadlock guard. All ordering comes from the writer rendezvous,
+// including release on a fatal assertion before the runner's shutdown save.
+class AutosaveGate {
+public:
+    enum class Stage {
+        Encode,
+        Publish
+    };
+
+    AutosaveGate(Server::ServerWorldRunner& runner, Stage stage)
+        : m_runner(runner) {
+        active = this;
+        if (stage == Stage::Encode)
+            Persistence::detail::set_chunk_encode_hook_for_testing(&Encode);
+        else
+            WorldSaveService::set_before_active_regions_replace_for_testing(&Publish);
+    }
+
+    ~AutosaveGate() {
+        Release();
+        Server::ServerTickReport report;
+        m_runner.DrainAutosave(report);
+        Persistence::detail::set_chunk_encode_hook_for_testing(nullptr);
+        WorldSaveService::set_before_active_regions_replace_for_testing(nullptr);
+        active = nullptr;
+        EXPECT_FALSE(timed_out.load());
+    }
+
+    bool Entered() {
+        return entered.try_acquire_for(std::chrono::seconds(30));
+    }
+
+    void Release() {
+        if (!released.exchange(true))
+            resume.release();
+    }
+
+private:
+    static void Encode(std::size_t) {
+        active->Hold();
+    }
+
+    static bool Publish() {
+        active->Hold();
+        return true;
+    }
+
+    void Hold() {
+        if (first.exchange(false)) {
+            entered.release();
+            if (!resume.try_acquire_for(std::chrono::seconds(30)))
+                timed_out.store(true);
+        }
+    }
+
+    inline static AutosaveGate* active = nullptr;
+    Server::ServerWorldRunner& m_runner;
+    std::binary_semaphore entered{0};
+    std::binary_semaphore resume{0};
+    std::atomic<bool> first{true};
+    std::atomic<bool> released{false};
+    std::atomic<bool> timed_out{false};
+};
+
+void PrepareAutosave(Server::ServerWorldRunner& runner, std::shared_ptr<Chunk>& chunk) {
+    ASSERT_NO_FATAL_FAILURE(BootSnapshotRunner(runner, true));
+    auto& session = *runner.Session();
+    ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(session, chunk, true));
+    PopulateServerWater(session, chunk);
+    chunk->set_water_authority();
+    ASSERT_TRUE(Persistence::HasValidWaterColumnState(*chunk));
+}
+
+void ExpectSavedHeight(const fs::path& directory, float height) {
+    const auto read = WorldSaveService::read_chunk(directory, {0, 0, 0}, true);
+    ASSERT_EQ(read.status, WorldSaveService::ChunkReadStatus::Found) << read.error;
+    ASSERT_TRUE(read.chunk);
+    ASSERT_FALSE(read.chunk->heightmap_data.empty());
+    EXPECT_FLOAT_EQ(read.chunk->heightmap_data.front(), height);
+}
+
+} // namespace
+
+TEST_F(WorldOpenRefusal, AutosaveMatchesSynchronousBytesFromSameGeneration) {
+    for (const bool regions : {false, true}) {
+        SCOPED_TRACE(regions);
+        auto config = SnapshotRunnerConfig(RootString(), regions);
+        config.autosave_interval_ticks = 1;
+        Server::ServerWorldRunner runner(config);
+        std::shared_ptr<Chunk> chunk;
+        if (regions) {
+            ASSERT_NO_FATAL_FAILURE(PrepareAutosave(runner, chunk));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(BootSnapshotRunner(runner, false));
+            ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(*runner.Session(), chunk, true));
+        }
+
+        auto& session = *runner.Session();
+        const auto directory = session.GetWorldSaveDir();
+        const auto baseline = root / "before-autosave";
+        fs::copy(directory, baseline, fs::copy_options::recursive);
+        auto report = runner.RunFixedTicks(1);
+        ASSERT_EQ(report.ticks_executed, 1u);
+        ASSERT_TRUE(session.AutosavePending());
+        const auto captured = regions ? session.GetWorldSystem()->snapshot_authoritative_chunks()
+                                      : session.GetWorldSystem()->snapshot_streamed_chunks();
+        std::vector<std::shared_ptr<Chunk>> dirty;
+        for (const auto& item : captured)
+            if (item && item->is_voxel_data_dirty())
+                dirty.push_back(item);
+        ASSERT_FALSE(dirty.empty());
+        // A renewed save request alone changes neither voxel nor water revisions.
+        for (const auto& item : dirty)
+            item->mark_dirty_for_save();
+        runner.DrainAutosave(report);
+        ASSERT_EQ(report.autosave_writes, 1u);
+        for (const auto& item : dirty)
+            EXPECT_TRUE(item->is_voxel_data_dirty());
+        const auto written = DiskBytes(directory);
+        ASSERT_TRUE(written.contains(Persistence::kSnapshotIndexRelativePath));
+
+        // Rewind only the destination. Advancing the transaction generation twice
+        // would make the index comparison meaningless.
+        fs::rename(directory, root / (regions ? "regional-output" : "legacy-output"));
+        fs::rename(baseline, directory);
+        ASSERT_TRUE(session.SaveWorldState());
+        EXPECT_EQ(DiskBytes(directory), written);
+        EXPECT_FALSE(runner.Shutdown().save_failed);
+    }
+}
+
+TEST_F(WorldOpenRefusal, AutosaveCapturesBeforeEncodingAndAcknowledgesOnlyCapturedRevisions) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.autosave_interval_ticks = 3;
+    Server::ServerWorldRunner runner(config);
+    std::shared_ptr<Chunk> chunk;
+    ASSERT_NO_FATAL_FAILURE(PrepareAutosave(runner, chunk));
+    auto& session = *runner.Session();
+    const auto directory = session.GetWorldSaveDir();
+    AutosaveGate gate(runner, AutosaveGate::Stage::Encode);
+    ASSERT_EQ(runner.RunFixedTicks(3).ticks_executed, 3u);
+    ASSERT_TRUE(gate.Entered());
+    ASSERT_TRUE(session.AutosavePending());
+    EXPECT_FALSE(session.StartAutosave());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedHeight(directory, 8.0f));
+    ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+    ASSERT_FALSE(session.AutosaveReady());
+    ASSERT_FALSE(chunk->heightmap_data.empty());
+    chunk->heightmap_data.front() = 63.0f;
+    chunk->mark_voxel_data_dirty();
+    chunk->mark_water_state_dirty();
+    gate.Release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!session.AutosaveReady() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_TRUE(session.AutosaveReady());
+    ASSERT_TRUE(chunk->is_voxel_data_dirty());
+    const auto collected = runner.RunFixedTicks(1);
+    ASSERT_EQ(collected.autosave_writes, 1u);
+    EXPECT_FALSE(session.AutosavePending());
+    EXPECT_EQ(session.GetPersistenceStatus().last_save_tick, 3);
+    EXPECT_TRUE(chunk->is_voxel_data_dirty());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedHeight(directory, 42.0f));
+    ASSERT_TRUE(session.SaveWorldState());
+    EXPECT_FALSE(chunk->is_voxel_data_dirty());
+    ASSERT_NO_FATAL_FAILURE(ExpectSavedHeight(directory, 63.0f));
+}
+
+TEST_F(WorldOpenRefusal, AutosavePublicationAllowsTicksAndSuppressesOverlappingWrites) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.autosave_interval_ticks = 1;
+    Server::ServerWorldRunner runner(config);
+    std::shared_ptr<Chunk> chunk;
+    ASSERT_NO_FATAL_FAILURE(PrepareAutosave(runner, chunk));
+    AutosaveGate gate(runner, AutosaveGate::Stage::Publish);
+    ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+    ASSERT_TRUE(gate.Entered());
+    auto report = runner.RunFixedTicks(2);
+    ASSERT_EQ(report.ticks_executed, 2u);
+    EXPECT_EQ(runner.TickCount(), 3u);
+    EXPECT_EQ(report.autosave_passes, 0u);
+    EXPECT_TRUE(runner.Session()->AutosavePending());
+    EXPECT_FALSE(runner.Session()->AutosaveReady());
+
+    // A cold read during replacement must see the whole new generation, never a mix.
+    const auto directory = runner.Session()->GetWorldSaveDir();
+    WorldSaveService::ChunkReadResult read;
+    std::jthread reader([&] { read = WorldSaveService::read_chunk(directory, {0, 0, 0}, true); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (WorldSaveService::waiting_save_writers() == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_GT(WorldSaveService::waiting_save_writers(), 0u);
+    gate.Release();
+    reader.join();
+    ASSERT_EQ(read.status, WorldSaveService::ChunkReadStatus::Found) << read.error;
+    ASSERT_TRUE(read.chunk);
+    ASSERT_FALSE(read.chunk->heightmap_data.empty());
+    EXPECT_FLOAT_EQ(read.chunk->heightmap_data.front(), 42.0f);
+    runner.DrainAutosave(report);
+    ASSERT_EQ(report.autosave_passes, 1u);
+    EXPECT_FALSE(runner.Session()->AutosavePending());
+    EXPECT_EQ(
+        Persistence::InspectSavedWorld(root, runner.Session()->GetMetadata().worldId).clock.tick(),
+        1u);
+}
+
+TEST_F(WorldOpenRefusal, ExplicitSaveAndShutdownJoinAutosaveAndPersistLaterEdits) {
+    enum class Action {
+        Manual,
+        Full,
+        Shutdown
+    };
+    for (const auto action : {Action::Manual, Action::Full, Action::Shutdown}) {
+        SCOPED_TRACE(static_cast<int>(action));
+        auto config = SnapshotRunnerConfig(RootString(), true);
+        config.autosave_interval_ticks = 1;
+        Server::ServerWorldRunner runner(config);
+        std::shared_ptr<Chunk> chunk;
+        ASSERT_NO_FATAL_FAILURE(PrepareAutosave(runner, chunk));
+        const auto directory = runner.Session()->GetWorldSaveDir();
+        AutosaveGate gate(runner, AutosaveGate::Stage::Publish);
+        ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+        ASSERT_TRUE(gate.Entered());
+        ASSERT_FALSE(chunk->heightmap_data.empty());
+        chunk->heightmap_data.front() = 81.0f;
+        chunk->mark_voxel_data_dirty();
+
+        std::atomic<bool> returned{false};
+        bool observed_wait = false;
+        std::jthread release([&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
+                if (WorldSaveService::waiting_save_writers() != 0) {
+                    observed_wait = true;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            gate.Release();
+        });
+        if (action == Action::Shutdown) {
+            EXPECT_FALSE(runner.Shutdown().save_failed);
+            EXPECT_EQ(runner.Session(), nullptr);
+        } else {
+            if (action == Action::Full) {
+                EXPECT_GT(runner.SaveFullSnapshot(), 0u);
+            } else {
+                EXPECT_TRUE(runner.Session()->SaveWorldState());
+            }
+            EXPECT_FALSE(runner.Session()->AutosavePending());
+        }
+        returned.store(true);
+        release.join();
+        EXPECT_TRUE(observed_wait);
+        EXPECT_FALSE(chunk->is_voxel_data_dirty());
+        ASSERT_NO_FATAL_FAILURE(ExpectSavedHeight(directory, 81.0f));
+        EXPECT_TRUE(WorldSaveService::validate_save(directory));
+    }
+}
+
 TEST_F(WorldOpenRefusal, FailedScheduledAutosaveRetriesAfterFixedTickBackoff) {
     constexpr std::uint64_t kInterval = 100;
     static_assert(Server::kAutosaveRetryTicks > 1 && Server::kAutosaveRetryTicks < kInterval);
@@ -6387,15 +6657,20 @@ TEST_F(WorldOpenRefusal, FailedScheduledAutosaveRetriesAfterFixedTickBackoff) {
     SiblingWriteFailure failure;
     ASSERT_NO_FATAL_FAILURE(failure.Arm(save_dir, true));
     auto tick_report = runner.RunFixedTicks(1);
+    ASSERT_TRUE(session->AutosavePending());
+    runner.DrainAutosave(tick_report);
     EXPECT_TRUE(failure.reached());
     failure.Reset();
     EXPECT_EQ(tick_report.autosave_passes, 0u);
     EXPECT_TRUE(chunk->is_voxel_data_dirty());
 
     tick_report = runner.RunFixedTicks(Server::kAutosaveRetryTicks - 1);
+    EXPECT_FALSE(session->AutosavePending());
     EXPECT_EQ(tick_report.autosave_passes, 0u);
     EXPECT_TRUE(chunk->is_voxel_data_dirty());
     tick_report = runner.RunFixedTicks(1);
+    ASSERT_TRUE(session->AutosavePending());
+    runner.DrainAutosave(tick_report);
     EXPECT_EQ(tick_report.autosave_passes, 1u);
     EXPECT_FALSE(chunk->is_voxel_data_dirty());
     EXPECT_EQ(Persistence::InspectSavedWorld(root, session->GetMetadata().worldId).clock.tick(),

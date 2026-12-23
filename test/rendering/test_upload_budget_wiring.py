@@ -1762,7 +1762,12 @@ class UploadBudgetWiring(unittest.TestCase):
         for key in ("lod", "sample_step_m", "mesh_path", "terrain_owner",
                     "mesh_metadata_status", "far_mode", "far_draws"):
             self.assertIn('"' + key + '"', diagnostic)
-        self.assertIn("const ReadbackState restore(gbuffer().fbo_id);", diagnostic)
+        self.assertIn("Rhi::read_coverage_peak(gbuffer(),", diagnostic)
+        peak = body(read(RENDERING / "rhi/gl/CoverageCapture.cpp"), "void read_coverage_peak(")
+        self.assertIn("const Gl::ScopedPack pack;", peak)
+        self.assertIn("const Gl::ScopedReadBuffer read(target, GL_NONE);", peak)
+        self.assertIn("1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth", compact(peak))
+        self.assertNotIn("glGetError(", peak)
         self.assertNotIn("glGetError(", diagnostic)
         self.assertIn("static_cast<double>(pixel_x) + 0.5", diagnostic)
         self.assertIn("projection[2][0] += m_taau_jitter_ndc.x;", diagnostic)
@@ -3138,9 +3143,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (!gb.owner || !Rhi::read_pixels(Rhi::TextureSlice{*gb.owner, normal}, "
                       "{0, 0, output}, Rhi::PixelFormat::RGBA8, id_rgba)) return report;", scan_read)
         self.assertIn("Rhi::PixelFormat::RGB8, color)) return report;", scan_read)
-        adapter = body(read(RENDERING / "rhi/gl/ReadPixels.cpp"), "bool read_pixels(")
-        self.assertLess(adapter.index("glGetTextureSubImage("),
-                        adapter.index("return glGetError() == GL_NO_ERROR;"))
+        backend = read(RENDERING / "rhi/gl/ReadPixels.cpp")
+        self.assertIn("glGetTextureSubImage(", body(backend, "void read_slice("))
+        for signature in ("bool read_pixels(", "bool read_texture_rgba8("):
+            adapter = body(backend, signature)
+            self.assertLess(adapter.index("const Gl::ScopedPack pack"), adapter.index("read_slice("))
+            self.assertLess(adapter.index("read_slice("),
+                            adapter.index("return glGetError() == GL_NO_ERROR;"))
         report = compact(body(scan_source, "bool WriteFrameScanReport("))
         self.assertIn("!report.ok || !CapturePixelBytes(", report)
         self.assertIn("report.total_pixels != bytes / 3", report)
@@ -3275,7 +3284,9 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn(condition, readiness)
         self.assertNotIn('water_edge_flux', readiness)
         self.assertIn('SourceReadinessRequiresTheSameArraysAsInjection', native)
-        for signature in ('bool SHIELD_WorldSystem::IsUnderwater(',
+        immersion = body(world, 'bool SHIELD_WorldSystem::IsUnderwater(')
+        self.assertIn('ResidentWaterAt(world_pos.x, world_pos.z)', immersion)
+        for signature in ('SHIELD_WorldSystem::ResidentWaterAt(',
                           'std::int64_t SHIELD_WorldSystem::debug_water_volume_near(',
                           'bool SHIELD_WorldSystem::debug_lowest_land_pos(',
                           'bool SHIELD_WorldSystem::debug_find_shoreline(',
@@ -3398,7 +3409,7 @@ class UploadBudgetWiring(unittest.TestCase):
             r'|for\s*\([^;]*;[^;]*glGetError\(\)'
             r'|glGetError\(\)\s*==\s*GL_NO_ERROR\)\s*\{?\s*break;')
         infrastructure = {
-            'src/luminumbra_client/core/HardwareInfo.cpp': 1,
+            'src/luminumbra_client/rendering/rhi/gl/AdapterIdentity.cpp': 1,
             'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp': 1,
             'src/luminumbra_client/rendering/rhi/gl/Ui.cpp': 1,
@@ -3412,23 +3423,27 @@ class UploadBudgetWiring(unittest.TestCase):
                 found[path.relative_to(ROOT).as_posix()] = count
         for path, count in infrastructure.items():
             self.assertEqual(found.pop(path, None), count)
-        self.assertEqual(found, {'src/luminumbra_client/app/WindowModeControls.cpp': 1})
+        self.assertEqual(found, {'src/luminumbra_client/rendering/rhi/gl/ProgramInspection.cpp': 2})
         texture = body(read(ROOT / 'src/luminumbra_client/rendering/rhi/gl/Ui.cpp'),
                        'static GLuint CreateTexture(')
         self.assertIn('attempt < 16 && glGetError() != GL_NO_ERROR', texture)
         readback = body(read(ROOT / 'src/luminumbra_client/app/WindowModeControls.cpp'),
                         'bool ReadPhotoCapturePixels(')
-        self.assertEqual(readback.count('query < 8'), 2)
-        self.assertEqual(readback.count('glGetError()'), 2)
         self.assertLess(readback.index('CapturePixelBytes('), readback.index('readback(bytes)'))
-        self.assertLess(readback.index('++stale_errors'), readback.index('glReadBuffer(GL_BACK)'))
-        self.assertIn('if (stale_errors != 0)', readback)
-        self.assertEqual(readback.count('LUMINUMBRA_CORE_WARN('), 1)
-        self.assertLess(readback.index('LUMINUMBRA_CORE_WARN('), readback.index('glReadBuffer(GL_BACK)'))
-        self.assertLess(readback.index('glReadPixels('), readback.index('bool readback_ok = true'))
-        self.assertIn('if (glGetError() != GL_NO_ERROR) {\n            readback_ok = false;', readback)
-        self.assertIn('if (readback_ok)\n                pixels.swap(readback);', readback)
-        self.assertIn('return readback_ok;', readback)
+        self.assertIn('if (!Rendering::Rhi::read_photo_pixels(extent, readback)) return false; '
+                      'pixels.swap(readback); return true;', compact(readback))
+        photo = body(read(RENDERING / 'rhi/gl/ProgramInspection.cpp'), 'bool read_photo_pixels(')
+        self.assertEqual(photo.count('glGetError()'), 2)
+        self.assertEqual(photo.count('if (glGetError() == GL_NO_ERROR)'), 2)
+        self.assertIn('for (unsigned query = 0; query < 8; ++query)', photo)
+        self.assertLess(photo.index('++stale_errors'), photo.index('if (stale_errors != 0)'))
+        self.assertEqual(photo.count('LUMINUMBRA_CORE_WARN('), 1)
+        self.assertLess(photo.index('LUMINUMBRA_CORE_WARN('), photo.index('if (read_pixels('))
+        self.assertIn('if (read_pixels(WindowBackBuffer{extent}, {0, 0, extent}, '
+                      'PixelFormat::RGB8, destination)) return true;', compact(photo))
+        # The shared adapter makes the first post-read query. Only failures drain the rest.
+        self.assertLess(photo.index('return true;'), photo.index('for (unsigned query = 1; query < 8;'))
+        self.assertTrue(photo.strip().endswith('return false;'))
         native = read(ROOT / 'test/rendering/FarWorldWaterGl_test.cpp')
         for case in ('InteractivePhotoClearsStaleErrorsAndPublishesAllArtifacts',
                      'InteractivePhotoRefusesOwnReadbackErrorsWithoutPublishingOrDeleting'):
@@ -3448,15 +3463,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(adapter.index('glReadPixels('), adapter.index('glGetError()'))
         scopes = [
             (RENDERING / 'rhi/gl/ReadPixels.cpp', 'bool read_pixels('),
-            (RENDERING / 'TerrainCoverageCapture.cpp',
-             'bool RenderPipeline::capture_terrain_coverage('),
-            (RENDERING / 'static_preview/StaticRenderer.cpp',
-             'StaticFrame StaticRenderer::Render('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool capture_coverage_sources('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureTexture('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'bool CaptureFog('),
+            (RENDERING / 'rhi/gl/CoverageCapture.cpp', 'Json capture_coverage_uniforms('),
+            (RENDERING / 'rhi/gl/ParityTargets.cpp', 'bool ParityTargets::clean('),
+            (RENDERING / 'rhi/gl/StaticPreview.cpp', 'void StaticPreview::read_frame('),
         ]
-        for name in ('capture_frame_parity', 'capture_upscale_seam_parity',
-                     'capture_ssao_parity'):
-            scopes.append((RENDERING / 'RenderPipeline.cpp',
-                           'bool RenderPipeline::' + name + '('))
         for path, signature in scopes:
             with self.subTest(path=path.name, signature=signature):
                 scope = body(read(path), signature)
@@ -3475,15 +3488,30 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertRegex(compact(regression), r'EXPECT_FALSE\(\s*pipeline\.' + name + r'\(')
 
     def test_parity_captures_refuse_frame_errors_before_allocations_can_consume_them(self):
+        adapter = read(RENDERING / "rhi/gl/ParityTargets.cpp")
+        self.assertEqual(compact(body(adapter, "bool ParityTargets::clean(")),
+                         "return glGetError() == GL_NO_ERROR;")
+        allocation = body(adapter, "TargetHandle ParityTargets::create_rgba(")
+        self.assertLess(allocation.index("!clean()"), allocation.index("resources_.create_texture("))
         for name in ("frame", "upscale_seam", "ssao"):
             capture = body(self.pipeline, "bool RenderPipeline::capture_" + name + "_parity(")
-            check = capture.index("if (glGetError() != GL_NO_ERROR)")
-            refusal = body(capture, "if (glGetError() != GL_NO_ERROR)")
+            self.assertNotIn("glGetError()", capture)
+            check = capture.index("if (!Rhi::ParityTargets::clean())")
+            refusal = body(capture, "if (!Rhi::ParityTargets::clean())")
             self.assertEqual(compact(refusal), "return false;")
             self.assertLess(capture.index("CapturePixelBytes("), check)
-            first_work = "RenderContext ctx" if name == "ssao" else "auto make_target"
+            self.assertLess(check, capture.index("Rhi::ParityTargets targets("))
+            first_work = "RenderContext ctx" if name == "ssao" else "targets.create_rgba("
             self.assertLess(check, capture.index(first_work))
             self.assertLess(check, capture.index("std::filesystem::create_directories("))
+            if name == "ssao":
+                self.assertEqual(capture.count("!targets.read_ao(blur, internal,"), 2)
+            elif name == "upscale_seam":
+                for leg in ("reference", "scale1", "scale067"):
+                    self.assertIn(f"targets.read_rgba({leg}, output, px_{leg})", capture)
+            else:
+                for leg in ("a", "b"):
+                    self.assertIn(f"!targets.read_rgba({leg}, output, px{leg.upper()})", capture)
         resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
         self.assertIn("m_render_registry.replace_targets(", resize)
         registry = read(RENDERING / "rhi/gl/ResourceStorage.cpp")
@@ -3605,17 +3633,18 @@ class SkyLutContinuity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = read(RENDERING / "SkyAtmosphereLut.ipp")
+        cls.adapter = read(RENDERING / "rhi/gl/Atmosphere.cpp")
 
     def test_deferred_readback_has_one_zero_timeout_check_and_no_early_publication(self):
-        submit = body(self.source, "bool SkyAtmosphereLut::submit_deferred_sky_view(")
-        adopt = body(self.source, "SkyAtmosphereLut::DeferredResult SkyAtmosphereLut::adopt_deferred_sky_view(")
-        dispatch = body(self.source, "bool SkyAtmosphereLut::dispatch_sky_view_gpu(")
+        submit = body(self.adapter, "bool Atmosphere::submit_deferred_sky_view(")
+        adopt = body(self.adapter, "Atmosphere::DeferredResult Atmosphere::adopt_deferred_sky_view(")
+        dispatch = body(self.adapter, "bool Atmosphere::dispatch_sky_view_gpu(")
         refresh = body(self.source, "bool SkyAtmosphereLut::refresh_sky_view(")
         self.assertIn("glCopyBufferSubData(", submit)
         self.assertIn("glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)", submit)
         self.assertNotIn("glClientWaitSync", submit)
         self.assertEqual(adopt.count("glClientWaitSync("), 1)
-        self.assertIn("glClientWaitSync(m_deferred_fence, 0, 0)", adopt)
+        self.assertIn("glClientWaitSync(m_deferred->fence, 0, 0)", adopt)
         for entry in (submit, adopt, dispatch):
             self.assertNotRegex(entry, r"\b(?:while|for)\s*\(")
             self.assertNotIn("std::this_thread", entry)
@@ -3627,18 +3656,26 @@ class SkyLutContinuity(unittest.TestCase):
         timeout = adopt.index("if (status == GL_TIMEOUT_EXPIRED)")
         failure = adopt.index("if (status != GL_ALREADY_SIGNALED")
         copy = adopt.index("std::memcpy(")
-        gpu_upload_call = "upload_sky_view_from_gpu(m_skyview_ssbo, m_skyview_tex);"
-        self.assertIn(gpu_upload_call, adopt)
-        upload = adopt.index(gpu_upload_call)
-        gpu_upload = compact(body(self.source, "void upload_sky_view_from_gpu("))
+        upload = adopt.index("upload_sky_view_from_gpu()")
+        self.assertIn("readback_pending()", dispatch)
+        self.assertIn("m_deferred->source = m_output.handle();", submit)
+        self.assertIn("m_deferred->source != m_output.handle()", adopt[:timeout])
+        self.assertIn("upload_from_gpu(m_output.handle(), sky_view_texture(), kSkyView)",
+                      body(self.adapter, "bool Atmosphere::upload_sky_view_from_gpu("))
+        gpu_upload = compact(body(self.adapter, "bool upload_from_gpu("))
+        self.assertIn("glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);", gpu_upload)
         self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, ssbo);", gpu_upload)
-        self.assertIn("GL_RGB, GL_FLOAT, nullptr);", gpu_upload)
+        self.assertIn("write_texture(texture, shape, nullptr);", gpu_upload)
+        self.assertIn("GL_RGB, GL_FLOAT, pixels);", body(self.adapter, "void write_texture("))
         self.assertIn("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);", gpu_upload)
-        reduce = adopt.index("reduce_sky_view_ambient(m_deferred_sun)")
         self.assertLess(timeout, failure)
         self.assertLess(failure, copy)
         self.assertLess(copy, upload)
-        self.assertLess(upload, reduce)
+        self.assertLess(upload, adopt.index("return DeferredResult::Adopted;"))
+        self.assertLess(refresh.index("m_atmosphere.adopt_deferred_sky_view("),
+                        refresh.index("if (result == DeferredResult::Adopted)"))
+        self.assertIn("reduce_sky_view_ambient(m_deferred_sun)",
+                      body(refresh, "if (result == DeferredResult::Adopted)"))
         self.assertIn("return DeferredResult::Pending;", adopt[timeout:failure])
         self.assertIn("return false;", body(refresh, "if (result == DeferredResult::Pending)"))
         self.assertIn("sun = m_deferred_sun;", refresh)
@@ -3723,6 +3760,15 @@ class SkyLutContinuity(unittest.TestCase):
                       "{.interactive = PerfLeverProbe::current && "
                       "PerformanceLevers().Enabled(PerfLever::SkyLutAsyncReadback)});", sweep)
         self.assertIn("MeasurePerfLevers<GlBenchmarkTimestamps>", sweep)
+        draw = body(sweep, "const auto draw =")
+        self.assertLess(draw.index("Rhi::clear_capture_frame()"), draw.index("renderPipeline.render_frame("))
+        self.assertLess(draw.index("renderPipeline.render_frame("), draw.index("if (Rhi::capture_error())"))
+        self.assertNotIn("Rhi::read_", draw)
+        backend = read(RENDERING / "rhi/gl/ReadPixels.cpp")
+        self.assertEqual(compact(body(backend, "void clear_capture_frame(")),
+                         "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);")
+        self.assertEqual(compact(body(backend, "bool capture_error(")),
+                         "return glGetError() != GL_NO_ERROR;")
         runner = compact(read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp"))
         self.assertIn("if (scenario_config.perf_lever_timing() && scenario_ready && "
                       "!scenario_failed && !scenario_timed_run_complete) { runPerfLeverTiming();",
@@ -3789,10 +3835,15 @@ class SkyLutContinuity(unittest.TestCase):
         settings = body(pipeline, "bool RenderPipeline::apply_graphics(")
         self.assertLess(settings.index("return false;"),
                         settings.index("m_sky_lut.discard_pending_readback();"))
-        release = body(self.source, "void SkyAtmosphereLut::release_deferred_readback(")
-        self.assertNotIn("glClientWaitSync", release)
-        self.assertNotIn("glFinish", release)
-        self.assertIn("release_deferred_readback();", body(self.source, "void SkyAtmosphereLut::destroy("))
+        release = body(self.adapter, "void Atmosphere::release_deferred_readback(")
+        self.assertIn("m_deferred.reset();", release)
+        cleanup = body(self.adapter, "~DeferredCopy()")
+        self.assertIn("glDeleteSync(fence);", cleanup)
+        self.assertIn("glDeleteBuffers(1, &buffer);", cleanup)
+        self.assertNotIn("glClientWaitSync", release + cleanup)
+        self.assertNotIn("glFinish", release + cleanup)
+        self.assertIn("release_deferred_readback();", body(self.adapter, "void Atmosphere::reset("))
+        self.assertIn("m_atmosphere.reset();", body(self.source, "void SkyAtmosphereLut::destroy("))
         native = read(ROOT / "test/rendering/SkyAtmosphereLutGl_test.cpp")
         self.assertIn("TEST_F(SkyAtmosphereLutGl, "
                       "DeferredCancellationAndReinitializationDiscardPendingInput)", native)
@@ -3839,18 +3890,21 @@ class SkyLutContinuity(unittest.TestCase):
                                ("refresh_sky_view", "if (!gpu_done)")):
             entry = body(self.source, "bool SkyAtmosphereLut::" + method + "(")
             self.assertIn("build_sky_view_cpu(", body(entry, branch))
-        gpu = body(self.source, "bool SkyAtmosphereLut::build_sky_view_gpu(")
-        failure = body(gpu, "if (!readback_ok)")
-        self.assertIn("return false;", failure)
-        self.assertIn("mapped_bytes >= skyview_bytes", gpu)
-        self.assertIn("std::chrono::steady_clock::now() >= readback_deadline", gpu)
+        gpu = body(self.adapter, "bool Atmosphere::build_sky_view_gpu(")
+        self.assertIn("if (!mapped || mapped_bytes != kSkyViewBytes)", gpu)
+        self.assertIn("std::chrono::steady_clock::now() < readback_deadline", gpu)
+        self.assertIn("std::chrono::milliseconds(250)", gpu)
+        self.assertTrue(gpu.strip().endswith("return false;"))
         # A timed-out request leaves its slot in flight: only this request's tagged result counts.
         self.assertIn("m_skyview_readback.submit(request_tag);", gpu)
         self.assertIn("m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)", gpu)
-        self.assertIn("result_tag == request_tag", gpu)
+        self.assertIn("std::memcpy(sky.data(), mapped, kSkyViewBytes);",
+                      body(gpu, "result_tag == request_tag"))
         # The CPU fallback reuses textures GPU initialization already allocated.
-        self.assertIn("if (tex == 0)\n        glGenTextures(1, &tex);",
-                      body(self.source, "void SkyAtmosphereLut::upload_texture("))
+        ensure = compact(body(self.adapter, "bool Atmosphere::ensure_textures("))
+        self.assertLess(ensure.index("if (ready()) return true;"), ensure.index("allocate_texture("))
+        for entry in ("upload_textures", "build_sky_lut_gpu_init"):
+            self.assertIn("!ensure_textures()", body(self.adapter, "bool Atmosphere::" + entry + "("))
         # Resize/quality never changes the fixed LUT geometry or clears its CPU
         # storage; a subsequent refresh still enters the same guarded builder.
         pipeline = read(RENDERING / "RenderPipeline.cpp")
@@ -3945,9 +3999,12 @@ class SkyLutContinuity(unittest.TestCase):
                 if name == "kSkyViewComputeSrc":
                     self.assertIn("sampleLutLinear(u_multiscatter, vec2(msU, msV))", shader)
         # Linear filtering is required in both CPU-upload and GPU-allocation paths.
-        for signature in ("void SkyAtmosphereLut::upload_texture(", "void allocate_empty_lut_texture("):
-            self.assertIn("GL_TEXTURE_MIN_FILTER, GL_LINEAR", body(self.source, signature))
-            self.assertIn("GL_TEXTURE_MAG_FILTER, GL_LINEAR", body(self.source, signature))
+        allocation = body(self.adapter, "TextureHandle allocate_texture(")
+        self.assertIn(".min_filter = GL_LINEAR", allocation)
+        self.assertIn(".mag_filter = GL_LINEAR", allocation)
+        storage = body(read(RENDERING / "rhi/gl/ResourceStorage.cpp"), "bool allocate_texture_storage(")
+        for field in ("min_filter", "mag_filter"):
+            self.assertIn(f"GL_TEXTURE_{field.upper()}, static_cast<GLint>(desc.{field})", storage)
 
     def test_production_bilinear_mapping_centres_edges_and_every_old_cell_boundary(self):
         # These are the two bounded LUT dimensions, not a per-frame allocation.
@@ -4040,7 +4097,10 @@ class DuskAttributionWiring(unittest.TestCase):
     def test_matching_capture_precedes_present_and_propagates_failure(self):
         source = read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp")
         hook = body(source, "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
-        readback = hook.index("glReadPixels(")
+        readback = hook.index("!Rendering::Rhi::read_backbuffer_rgb8(")
+        failed = body(hook, "if (!Rendering::Rhi::read_backbuffer_rgb8(")
+        self.assertIn("renderPipeline.discard_gpu_pass_timing_presentation();", failed)
+        self.assertIn("return false;", failed)
         self.assertIn("!renderPipeline.capture_terrain_coverage(attribution_dir)", hook)
         attribution = hook.index("!renderPipeline.capture_terrain_coverage(attribution_dir)")
         present = hook.index("glfwSwapBuffers(window)")
@@ -4053,25 +4113,36 @@ class DuskAttributionWiring(unittest.TestCase):
     def test_sources_are_bounded_and_completion_follows_every_readback(self):
         source = read(RENDERING / "TerrainCoverageCapture.cpp")
         capture = body(source, "bool RenderPipeline::capture_terrain_coverage(")
+        adapter = read(RENDERING / "rhi/gl/CoverageCapture.cpp")
+        sources = body(adapter, "bool capture_coverage_sources(")
         for name in ("lit-scene", "opaque-scene", "sky-view", "transmittance", "ambient-ssao",
                      "shadow-depth", "shadow-tint", "fog-inscatter", "fog-transmittance"):
-            self.assertIn('"' + name + '"', capture)
+            self.assertIn('"' + name + '"', sources)
         for key in ("lighting_uniforms", "fog_uniforms", "ambient_color", "clouds", "weather",
                     "volumetric_quality", "unavailable_terms", "lighting_source_scope"):
             self.assertIn('"' + key + '"', capture)
-        self.assertLess(capture.index("CaptureFog("), capture.index('receipt["complete"] = true'))
+        self.assertIn("!CaptureFog(", sources)
+        for call in ("!Rhi::read_pixels(", "!CaptureGBuffer(", "!Rhi::capture_coverage_sources("):
+            self.assertLess(capture.index(call), capture.index('receipt["complete"] = true'))
         self.assertLess(capture.index('receipt["complete"] = true'), capture.index("receipt.dump(2)"))
-        self.assertLess(capture.index("max_pixels / m_internal_height"), capture.index("create_directory("))
-        texture = compact(body(source, "bool CaptureTexture("))
-        for guard in ("texture == 0", "width <= 0", "height <= 0", "layers < 1", "layers > 64",
-                      "max_pixels / static_cast<std::size_t>(height)", "channels != 1",
-                      "glGetError() != GL_NO_ERROR", "!WriteFloatPlane("):
+        for extent in ("internal", "output"):
+            self.assertLess(capture.index(f"!Rhi::coverage_extent_supported({extent})"),
+                            capture.index("create_directory("))
+        bounds = body(read(RENDERING / "rhi/CoverageCapture.h"), "bool coverage_extent_supported(")
+        for guard in ("16u * 1024u * 1024u", "extent.width <= max_pixels / extent.height", "layers <= 64"):
+            self.assertIn(guard, bounds)
+        texture = compact(body(adapter, "bool CaptureTexture("))
+        for guard in ("texture == 0", "width <= 0", "height <= 0", "layers < 1",
+                      "channels != 1", "glGetError() != GL_NO_ERROR", "!write("):
             self.assertIn(guard, texture)
-        self.assertLess(texture.index("max_pixels /"), texture.index("std::vector<float> values(count)"))
+        self.assertIn("!WriteFloatPlane(", body(source, "bool WriteCoveragePlane("))
+        self.assertLess(texture.index("!coverage_extent_supported("), texture.index("std::vector<float> values(count)"))
+        self.assertIn("const Gl::ScopedPack pack;", sources)
+        packing = read(RENDERING / "rhi/gl/ReadPixels.h") + read(RENDERING / "rhi/gl/ReadPixels.cpp")
         for field in ("GL_PACK_IMAGE_HEIGHT", "GL_PACK_SKIP_IMAGES", "GL_PIXEL_PACK_BUFFER_BINDING",
                       "GL_PACK_SWAP_BYTES"):
-            self.assertIn(field, source)
-        replay = body(source, "bool CaptureFog(")
+            self.assertIn(field, packing)
+        replay = body(adapter, "bool CaptureFog(")
         self.assertIn('"aerial-inscatter"', replay)
         self.assertIn('"aerial-opacity"', replay)
         self.assertIn("glCheckNamedFramebufferStatus(", replay)
@@ -4079,7 +4150,7 @@ class DuskAttributionWiring(unittest.TestCase):
         self.assertNotIn("render_frame(", replay)
         for state in ("GL_DRAW_FRAMEBUFFER_BINDING", "GL_CURRENT_PROGRAM", "GL_VERTEX_ARRAY_BINDING",
                       "GL_VIEWPORT", "GL_COLOR_WRITEMASK", "GL_POLYGON_MODE", "GL_ACTIVE_TEXTURE"):
-            self.assertIn(state, body(source, "struct FogReadback"))
+            self.assertIn(state, body(adapter, "struct FogReadback"))
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         fixture = body(native, "TEST_F(FarWorldFogGl, DuskAuditFogIsContinuousAcrossDistanceAndHeightBoundaries)")
         for pin in ("ComputeSunGeometry(.25f, kSeasonalTiltAmplitude)", "{0.0f, 240.0f}",

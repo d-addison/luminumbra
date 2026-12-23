@@ -1490,7 +1490,7 @@ class SimulationCollisionWiring(unittest.TestCase):
             source, "void SHIELD_WorldSystem::replace_durable_chunks("))
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(encoding="utf-8")
         self.assertIn("m_worldSystem->remember_durable_chunks(covered);", session)
-        self.assertIn("transaction->defer_until_commit(std::move(committed));", session)
+        self.assertIn("transaction->defer_until_commit(completion->acknowledge);", session)
         native = (ROOT / "test/common/GameSessionHeadlessWorld_test.cpp").read_text(encoding="utf-8")
         for case in ("SavedCollisionSamplesReadOnceUntilSaveOrTerrainGenerationChanges",
                      "SavedCollisionSamplesDoNotCacheInvalidAuthorityAndRespectReplacement",

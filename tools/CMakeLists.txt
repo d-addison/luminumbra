@@ -196,7 +196,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
     target_include_directories(kit_turntable PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common ../include)
     if(TARGET luminumbra_render_static)
         target_sources(kit_turntable PRIVATE
-            ../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
             ../src/luminumbra_common/animation/MorphMesh.cpp
             ../src/luminumbra_common/core/FilesystemPath.cpp)
         target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
@@ -205,6 +204,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
         target_sources(kit_turntable PRIVATE
             ../src/luminumbra_common/authoring/PrefabScene.cpp
             ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+            ../src/luminumbra_client/rendering/rhi/gl/StaticPreview.cpp
             ../src/luminumbra_client/rendering/static_preview/StaticRenderer.cpp)
         target_link_libraries(kit_turntable PRIVATE luminumbra_client kit_texture ${CMAKE_DL_LIBS})
     endif()

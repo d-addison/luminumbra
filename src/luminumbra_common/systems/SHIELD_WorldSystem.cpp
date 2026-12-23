@@ -839,6 +839,15 @@ std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed
         new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
 }
 
+std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_save_sampler() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    auto sampler =
+        std::shared_ptr<SHIELD_WorldSystem>(new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+    sampler->m_biome_table = m_biome_table;
+    sampler->m_biomes_enabled = m_biomes_enabled;
+    return sampler;
+}
+
 SHIELD_WorldSystem::~SHIELD_WorldSystem() {
     // Teardown fences every owned callback without publishing or admitting work.
     quiesce_streaming_jobs_for_save();
@@ -1238,7 +1247,7 @@ void SHIELD_WorldSystem::process_completed_promotion_jobs(bool force) {
                 // process_completed_meshing_jobs by ): pure
                 // generation output, not an edit — the dirty flag stays
                 // clear (matching GenerateChunkData's contract).
-                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                 const bool replaced_authority =
                     chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
                 chunk->sdf_data = std::move(chunk->pending_sdf_data);
@@ -2200,13 +2209,15 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
                                                                          : bank;
 }
 
-float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
+SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float world_x,
+                                                                        float world_z) const {
     // Initial surfaces only: finite hydrology never restores these levels after
     // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
     if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
         level = std::max(level, LakeSurfaceLevel(world_x, world_z));
     }
+    auto source = level > SEA_LEVEL ? WaterSource::Lake : WaterSource::Sea;
     const float influence = RiverInfluenceFromNoise(world_x, world_z);
     if (influence > 0.0f) {
         const auto shaped = ComputeShapedHeightSample(world_x, world_z);
@@ -2216,50 +2227,89 @@ float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
         const float bank_depth =
             std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
         const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
-        level = std::max(level, shaped.final_height + depth);
+        const float channel = shaped.final_height + depth;
+        if (channel > level) {
+            level = channel;
+            source = WaterSource::River;
+        }
     }
-    return level;
+    return {.source = source, .level = level};
+}
+
+float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
+    return GeneratedWaterAt(world_x, world_z).level;
+}
+
+bool SHIELD_WorldSystem::ValidWaterPosition(float x, float z) {
+    return std::isfinite(x) && std::isfinite(z) &&
+           std::abs(x) < World::kFarVolumeExactCoordinateLimitMeters &&
+           std::abs(z) < World::kFarVolumeExactCoordinateLimitMeters;
+}
+
+std::optional<SHIELD_WorldSystem::ResidentWater>
+SHIELD_WorldSystem::ResidentWaterAt(float world_x, float world_z) const {
+    if (!ValidWaterPosition(world_x, world_z))
+        return std::nullopt;
+    const auto coords = world_to_chunk_coords({world_x, 0, world_z});
+    const auto& columns = m_activation_index.columns();
+    const auto column = columns.find(horizontal_chunk_key(coords.x, coords.z));
+    if (column == columns.end())
+        return std::nullopt;
+
+    const auto sample = [&](const Chunk& chunk) -> std::optional<ResidentWater> {
+        if (!chunk.has_water_sim.load(std::memory_order_acquire))
+            return std::nullopt;
+        const int res = chunk.current_water_resolution.load(std::memory_order_acquire);
+        if (!IsBoundedWaterResolution(res))
+            return std::nullopt;
+        const auto cells = static_cast<std::size_t>(res * res);
+        if (chunk.water_bed_mm.size() != cells || chunk.water_depth_mm.size() != cells)
+            return std::nullopt;
+        const auto local = [res](float pos, int block, int size) {
+            const float offset = pos - static_cast<float>(block) * static_cast<float>(size);
+            const float cell = offset * static_cast<float>(res) / static_cast<float>(size);
+            return std::clamp(static_cast<int>(cell), 0, res - 1);
+        };
+        const int x = local(world_x, coords.x, CHUNK_SIZE_X);
+        const int z = local(world_z, coords.z, CHUNK_SIZE_Z);
+        const auto cell = static_cast<std::size_t>(z * res + x);
+        const std::int64_t bed = chunk.water_bed_mm[cell];
+        return ResidentWater{
+            .bed_mm = bed,
+            .level_mm = bed + chunk.water_depth_mm[cell],
+            .flow = chunk.water_flow_data.size() == cells ? chunk.water_flow_data[cell] : Vec2(0),
+            .revision = chunk.water_revision()};
+    };
+    // Match mesh ownership, using complete integer grids even before the float
+    // mirror is ready. A stale lower slab must never refill a drained owner.
+    const auto& layers = column->second.water_layers;
+    if (const auto zero = layers.find(0); zero != layers.end()) {
+        if (auto water = sample(*zero->second))
+            return water;
+    }
+    for (const auto& [y, layer] : layers) {
+        if (y != 0) {
+            if (auto water = sample(*layer))
+                return water;
+        }
+    }
+    return std::nullopt;
 }
 
 bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
-    if (!std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) || !std::isfinite(world_pos.z))
+    if (!ValidWaterPosition(world_pos.x, world_pos.z) || !std::isfinite(world_pos.y))
         return false;
-    const IVec3 column = world_to_chunk_coords(world_pos);
-    bool has_live_grid = false;
-    for (const auto& [id, chunk] : m_streaming_state.chunks) {
-        (void)id;
-        if (!chunk || !chunk->has_water_sim.load(std::memory_order_acquire))
-            continue;
-        const IVec3 coords = chunk->get_coords();
-        if (coords.x != column.x || coords.z != column.z)
-            continue;
-        const int res = chunk->current_water_resolution.load(std::memory_order_relaxed);
-        if (!IsBoundedWaterResolution(res))
-            continue;
-        const std::size_t side = static_cast<std::size_t>(res);
-        if (chunk->water_bed_mm.size() != side * side ||
-            chunk->water_depth_mm.size() != side * side)
-            continue;
-        has_live_grid = true;
-        const float lx = world_pos.x - static_cast<float>(coords.x * CHUNK_SIZE_X);
-        const float lz = world_pos.z - static_cast<float>(coords.z * CHUNK_SIZE_Z);
-        const int x =
-            std::clamp(static_cast<int>(lx * static_cast<float>(res) / CHUNK_SIZE_X), 0, res - 1);
-        const int z =
-            std::clamp(static_cast<int>(lz * static_cast<float>(res) / CHUNK_SIZE_Z), 0, res - 1);
-        const std::size_t cell = static_cast<std::size_t>(z) * side + static_cast<std::size_t>(x);
-        const float bed = static_cast<float>(chunk->water_bed_mm[cell]) / 1000.0f;
-        const float depth = static_cast<float>(chunk->water_depth_mm[cell]) / 1000.0f;
-        if (depth > 0.05f && world_pos.y >= bed && world_pos.y < bed + depth - 0.05f)
-            return true;
+    if (const auto live = ResidentWaterAt(world_pos.x, world_pos.z)) {
+        const float bed = static_cast<float>(live->bed_mm) / 1000.0f;
+        const float surface = static_cast<float>(live->level_mm - kImmersionMarginMm) / 1000.0f;
+        return world_pos.y >= bed && world_pos.y < surface;
     }
-    if (has_live_grid)
-        return false; // a dry/drained live cell overrides the worldgen rest level
+    constexpr float margin = static_cast<float>(kImmersionMarginMm) / 1000.0f;
     const float surface = WaterLevelAt(world_pos.x, world_pos.z);
-    if (world_pos.y >= surface - 0.05f)
+    if (world_pos.y >= surface - margin)
         return false;
     const float bed = GetTerrainHeightAt(world_pos.x, world_pos.z);
-    return world_pos.y >= bed && surface > bed + 0.05f;
+    return world_pos.y >= bed && surface > bed + margin;
 }
 
 float SHIELD_WorldSystem::LakeCarveAmount(float final_height,
@@ -4910,7 +4960,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         // autosave.
                         if (dirty || !m_durable_chunks.contains(id)) {
                             ++m_parking_blocked_dirty;
-                            m_persistence_save_requested = true;
+                            request_persistence_save();
                         }
                         // Stays resident. Counted as deferred so activation elision cannot hide a
                         // later dirty transition (renewed pressure request) from the next pass.
@@ -5284,7 +5334,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                      chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited);
                 // Fresh Loading generation is private to owner-thread publication;
                 // keep those independent jobs parallel. Replacements own persistence.
-                std::optional<Persistence::WorldSaveService::SaveOwnership> ownership;
+                std::optional<Persistence::WorldSaveService::LiveSaveOwnership> ownership;
                 if (changes_authority) {
                     ownership.emplace();
                     // Generation can throw after changing buffers; invalidate first.
@@ -6279,7 +6329,7 @@ world::SimulationTerrain::Admission SHIELD_WorldSystem::PublishTerrainVoxelEdits
     } catch (const std::bad_alloc&) {
         return Admission::WorkLimit;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     // At most 512 region nodes. Allocate missing notification metadata privately so
     // allocation refusal cannot follow canonical/live publication or bump a revision.
     std::map<std::pair<i32, i32>, u64> regions;
@@ -6377,7 +6427,7 @@ bool SHIELD_WorldSystem::PrepareTerrainVoxelEdit(const Vec3& world_pos, float ra
                 if (!chunk)
                     return false;
                 if (chunk->sdf_data.empty()) {
-                    const Persistence::WorldSaveService::SaveOwnership ownership;
+                    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                     bump_far_lod_authority_revision(chunk->get_coords());
                     GenerateChunkData(*chunk, 1);
                     publish_generated_column_span(*chunk);
@@ -6551,7 +6601,7 @@ int SHIELD_WorldSystem::EditCanonicalTerrainVoxel(const Vec3& world_pos,
                               world::SimulationTerrain::Admission::Accepted)
             return 0;
         edited = static_cast<int>(count);
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (std::size_t i = 0; i < count; ++i) {
             m_activation_index.content_changed(replacements[i].chunk->get_coords());
             ++m_dirty_generation;
@@ -6648,7 +6698,7 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                 // Authority mutation owns persistence from the first byte through
                 // its revision bump. Never dispatch or wait for jobs under ownership;
                 // the lock order is save ownership, then region-revision mutex.
-                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const Persistence::WorldSaveService::LiveSaveOwnership ownership;
                 bool changed = false;
                 std::array<bool, kCollisionSamples> changed_samples{};
                 for (int z = 0; z < size_z; ++z)
@@ -8427,7 +8477,7 @@ void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {
     wait_for_streaming_jobs();
 
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             (void)id;
             chunk->invalidate_near_terrain_snapshot();
@@ -8445,7 +8495,7 @@ void SHIELD_WorldSystem::set_seed(int seed) {
     wait_for_streaming_jobs();
 
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             (void)id;
             chunk->invalidate_near_terrain_snapshot();
@@ -8539,7 +8589,7 @@ void SHIELD_WorldSystem::regenerate_all_chunks(PhysicsSystem* physics_system) {
         coords_to_regenerate.push_back(chunk->get_coords());
     }
     {
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         for (const auto& coords : coords_to_regenerate)
             bump_far_lod_authority_revision(coords);
     }
@@ -8884,7 +8934,7 @@ void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coor
     // Take ownership before the region mutex, matching the durable-save path.
     // Recursive ownership permits notification inside an existing session save;
     // no jobs are dispatched or awaited while these locks are held.
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     const auto terrain_revision = m_terrain_edit_revision.load(std::memory_order_relaxed);
     if (terrain_changed && terrain_revision != std::numeric_limits<u64>::max()) {
         m_terrain_edit_revision.store(terrain_revision + 1u, std::memory_order_release);
@@ -10107,7 +10157,7 @@ bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
     }
     if (m_water_column_reservations.size() > limit ||
         additions.size() > limit - m_water_column_reservations.size()) {
-        m_persistence_save_requested = true;
+        request_persistence_save();
         return false;
     }
     // Nodes are allocated privately before publishing any reservation.
@@ -10211,7 +10261,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         throw std::invalid_argument("Regional water admission cap exceeded");
     }
 
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     const auto previous_bytes = parked == m_parked.end() ? 0 : parked->second.bytes;
     const auto retained_bytes = m_parked_bytes - previous_bytes;
     // Reserve the largest 32x32 grid and source scratch (40 KiB), plus full
@@ -10232,7 +10282,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         ((parked == m_parked.end() && m_parked.size() >= World::kMaxParkedChunks) ||
          (m_parked_bytes_limit > 0 && (retained_bytes > m_parked_bytes_limit ||
                                        bytes > m_parked_bytes_limit - retained_bytes)))) {
-        m_persistence_save_requested = true;
+        request_persistence_save();
         return nullptr;
     }
     if (generate) {
@@ -10290,7 +10340,7 @@ void SHIELD_WorldSystem::discard_unclaimed_water_columns(
         reservations.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water candidate cleanup cap exceeded");
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     for (const auto& chunk : candidates) {
         const auto parked = chunk ? m_parked.find(chunk->get_id()) : m_parked.end();
         const auto live =
@@ -10919,7 +10969,7 @@ bool SHIELD_WorldSystem::adopt_streamed_chunk(const std::shared_ptr<Luminumbra::
     if (!chunk) {
         return false;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     //   lifecycle rule (streaming-owned, NOT the persistence
     // codec's business): a save captured between generation-job completion and
     // the main-thread Loading→Idle publish (the save quiesce is deliberately

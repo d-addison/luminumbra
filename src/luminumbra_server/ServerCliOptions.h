@@ -124,7 +124,7 @@ struct ServerCliOptions {
     std::string host = "127.0.0.1";
     std::uint16_t port = 27015;
     // Multi-client accept: host accepts client ids 1..clients. Each joiner passes
-    // --player-id K and connects to base_port + K - 1 for both TCP and GNS UDP.
+    // --player-id K in Hello. TCP shares one port. GNS UDP uses base_port + K - 1.
     int clients = 1;
     std::uint32_t player_id = 1;
     // Dedicated server runtime mode: --net-host --server-mode starts ticking
@@ -132,12 +132,12 @@ struct ServerCliOptions {
     bool server_mode = false;
     //   (-C1): MULTIPROCESS soak harness over real TCP.
     //   --net-soak          authoritative server: accepts up to --clients TCP peers
-    //                       (per-client port), ticks at 30 Hz for --ticks, RE-ARMS the
+    //                       (one shared port), ticks at 30 Hz for --ticks, RE-ARMS the
     //                       accept on a clean leave (disconnect/reconnect under load),
     //                       and ASSERTS the sustained tick-rate + per-connection
     //                       queue-depth/snapshot-age p95 + per-client bandwidth stay
     //                       within budget over the run (non-zero exit on a breach).
-    //   --net-soak-client   a driving avatar client: connects to its --player-id port,
+    //   --net-soak-client   a driving avatar client: connects to the shared port,
     //                       streams usercmds, then disconnects + RECONNECTS --soak-cycles
     //                       times to exercise the server's reconnect-under-load path.
     bool net_soak = false;

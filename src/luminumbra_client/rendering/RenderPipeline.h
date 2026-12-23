@@ -48,6 +48,7 @@
 #include "passes/ChunkGeometryPool.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
+#include "rhi/ReadPixels.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -914,9 +915,9 @@ public:
     // Writes upscale_seam_{reference,scale1,scale067}.ppm and
     // upscale_seam_parity.json under out_dir. TAAU must be disabled.
     bool capture_upscale_seam_parity(const Camera& camera, const std::filesystem::path& out_dir);
-    // Generated caustics texture id (0 when unavailable). Exposed for the
-    // runtime scenario harness caustics-animation probe.
+    // Native inventory for draw accounting and a generation-checked capture source.
     u32 water_caustics_texture() const;
+    Rhi::TextureSlice water_caustics_slice() const;
     void set_time_of_day(float normalized_time);
     // Current normalized day phase [0,1) (the value last pushed via set_time_of_day /
     // advanced by update_time_of_day)., read-only: exposed for the
@@ -1421,6 +1422,8 @@ private:
                                    const Camera& camera,
                                    UploadPresentation presentation,
                                    double preparation_ms = 0);
+
+    class ParityDispatch;
 
     // build the SSAO pass contract from pipeline state.
     // Shared by the render_frame call site and capture_ssao_parity so the gated

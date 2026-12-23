@@ -125,6 +125,9 @@ public:
     u32 caustics_texture() const {
         return m_inventory.pattern;
     }
+    Rhi::TextureHandle caustics_handle() const {
+        return m_textures.pattern;
+    }
     u32 caustics_fbo() const {
         return m_inventory.generator;
     }

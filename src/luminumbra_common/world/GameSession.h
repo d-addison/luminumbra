@@ -360,6 +360,13 @@ public:
                           WorldStateSaveReport* report = nullptr,
                           bool full_snapshot = false);
 
+    // Single-flight, owner-thread API. Poll returns no value while the writer is busy
+    // or idle. Explicit saves drain before observing the destination.
+    bool StartAutosave();
+    [[nodiscard]] bool AutosavePending() const;
+    [[nodiscard]] bool AutosaveReady() const;
+    std::optional<bool> CollectAutosave(WorldStateSaveReport& report, bool wait = false);
+
     // Durable residency (sim.active_regions only). All zero/false when the flag is off.
     [[nodiscard]] PersistenceStatus GetPersistenceStatus() const;
     // True when the world asked for a save (a dirty authoritative chunk hit the parked byte
@@ -1109,6 +1116,16 @@ private:
     bool SaveWorldMetadataTo(const std::filesystem::path& save_dir,
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
                              const std::string* owner_bytes = nullptr) const;
+    struct SaveMetadata;
+    struct SaveSnapshot;
+    struct PendingAutosave;
+    std::unique_ptr<PendingAutosave> m_autosave;
+    void DrainAutosave();
+    struct SaveCompletion;
+    bool CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion, bool detached);
+    static bool SavedPresetCompatible(const std::filesystem::path& save_dir,
+                                      const std::string& canonical);
+    static bool ClockConfigurationCompatible(const std::filesystem::path& save_dir, bool regions);
     bool SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                               WorldStateSaveReport* report,
                               bool full_snapshot,
@@ -1136,12 +1153,11 @@ private:
                            Persistence::CreatedWorldArtifacts* artifacts);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
-    bool ClockConfigurationCompatible(const std::filesystem::path& save_dir) const;
     WorldClock m_worldClock;
     // Presentation persistence bookkeeping; excluded from disabled simulation hashes.
     std::optional<WorldCalendar> m_renderCalendar;
     void AttachRegionEditObserver();
-    void RecordPersistenceSaveOutcome(bool ok, double elapsed_ms);
+    void RecordPersistenceSaveOutcome(bool ok, double elapsed_ms, std::uint64_t saved_tick = 0);
     std::size_t m_parkedBytesLimit = World::kDefaultParkedBytesLimit;
     std::int64_t m_lastSaveTick = -1;
     double m_lastSaveMs = 0.0;
@@ -1202,20 +1218,11 @@ private:
     ActiveRegionLedger* CreatureRegionLedger(bool persistent) {
         return persistent ? &m_activeRegionLedger : nullptr;
     }
-    // Serializes container state for a save; `remove` marks a stale member to delete.
-    bool PrepareContainerSave(const std::filesystem::path& save_dir,
-                              const Ecs::EntityRegistrySnapshot& plants,
-                              std::string& bytes,
-                              bool& remove);
-    bool PrepareTraceFieldSave(const std::filesystem::path& save_dir,
-                               std::string& bytes,
-                               bool& remove) const;
+    bool PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
+    bool PrepareTraceFieldSave(std::string& bytes) const;
     void ClearTraceObserverState();
     void AdvanceSimulatedTraces(std::uint64_t tick);
-    bool PrepareCreatureSave(const std::filesystem::path& save_dir,
-                             const Ecs::EntityRegistrySnapshot& plants,
-                             std::string& bytes,
-                             bool& remove);
+    bool PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
     RegionSchedule m_regionSchedule;
     // Reused by the per-tick consumer gate so steady-state ticks allocate nothing.
     std::vector<std::uint64_t> m_consumerGateScratch;

@@ -74,6 +74,7 @@
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi/DrawResources.h"
 #include "rhi/FarDraw.h"
+#include "rhi/ParityTargets.h"
 #include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
@@ -858,6 +859,50 @@ const FrameBufferObject& RenderPipeline::lighting_fbo() const {
     return m_lighting_pass->lighting_fbo();
 }
 
+// Only the dispatch legs retarget. Preparation depends on the original
+// offscreen state, and the frame already owns its timer queries.
+class RenderPipeline::ParityDispatch {
+public:
+    explicit ParityDispatch(RenderPipeline& pipeline)
+        : pipeline_(pipeline)
+        , active_(pipeline.m_offscreen_target_active)
+        , fbo_(pipeline.m_offscreen_target_fbo)
+        , width_(pipeline.m_offscreen_target_w)
+        , height_(pipeline.m_offscreen_target_h)
+        , suppressed_(pipeline.m_gpu_timers_suppressed) {
+        pipeline_.m_gpu_timers_suppressed = true;
+    }
+    ParityDispatch(const ParityDispatch&) = delete;
+    ParityDispatch& operator=(const ParityDispatch&) = delete;
+    ~ParityDispatch() {
+        restore_target();
+        pipeline_.m_gpu_timers_suppressed = suppressed_;
+    }
+
+    bool
+    render_to(const Camera& camera, const Rhi::ParityTargets& targets, Rhi::TargetHandle target) {
+        const auto fbo = targets.framebuffer(target);
+        if (!fbo)
+            return false;
+        pipeline_.set_offscreen_target(fbo, pipeline_.m_screen_width, pipeline_.m_screen_height);
+        pipeline_.dispatch_stages(camera);
+        return Rhi::ParityTargets::clean();
+    }
+
+    void restore_target() {
+        pipeline_.m_offscreen_target_active = active_;
+        pipeline_.m_offscreen_target_fbo = fbo_;
+        pipeline_.m_offscreen_target_w = width_;
+        pipeline_.m_offscreen_target_h = height_;
+    }
+
+private:
+    RenderPipeline& pipeline_;
+    bool active_;
+    u32 fbo_, width_, height_;
+    bool suppressed_;
+};
+
 bool RenderPipeline::capture_frame_parity(const Camera& camera,
                                           const std::filesystem::path& out_dir) {
     // see the header contract. The normal render loop prepared (and
@@ -884,64 +929,26 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
     if (!CapturePixelBytes(w, h, 4, capture_bytes))
         return false;
 
-    // Resource allocation during redispatch can consume GL error state.
-    // Refuse a faulty prepared frame before any capture work can clear it.
-    if (glGetError() != GL_NO_ERROR) {
+    if (!Rhi::ParityTargets::clean()) {
         return false;
     }
 
-    auto make_target = [&](GLuint& fbo, GLuint& tex) {
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        label_gl_object(GL_TEXTURE, tex, "render_pipeline.tex");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        label_gl_object(GL_FRAMEBUFFER, fbo, "render_pipeline.fbo");
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    };
-    GLuint fboA = 0, texA = 0, fboB = 0, texB = 0;
-    make_target(fboA, texA);
-    bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-    make_target(fboB, texB);
-    ok = ok && (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-
-    // The prepared frame was built under the NORMAL target state: prepare behavior
-    // keys off m_offscreen_target_active, e.g. the far-LOD skip. Only the DISPATCH
-    // legs retarget. Save + restore exactly.
-    const bool prev_active = m_offscreen_target_active;
-    const u32 prev_fbo = m_offscreen_target_fbo;
-    const u32 prev_w = m_offscreen_target_w;
-    const u32 prev_h = m_offscreen_target_h;
-    // The frame's real dispatch already recorded this frame's GPU timer ring slot;
-    // the two parity legs must not double-issue timestamp queries.
-    m_gpu_timers_suppressed = true;
-
-    set_offscreen_target(fboA, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-    set_offscreen_target(fboB, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-
-    m_gpu_timers_suppressed = false;
-    m_offscreen_target_active = prev_active;
-    m_offscreen_target_fbo = prev_fbo;
-    m_offscreen_target_w = prev_w;
-    m_offscreen_target_h = prev_h;
-
-    auto read_rgba = [&](GLuint fbo, std::vector<std::uint8_t>& px) {
-        px.assign(capture_bytes, 0u);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    };
-    std::vector<std::uint8_t> pxA, pxB;
-    read_rgba(fboA, pxA);
-    read_rgba(fboB, pxB);
-
-    ok = ok && glGetError() == GL_NO_ERROR;
+    const Rhi::Extent output{m_screen_width, m_screen_height};
+    std::vector<std::uint8_t> pxA(capture_bytes), pxB(capture_bytes);
+    {
+        Rhi::ParityTargets targets(m_render_registry);
+        const auto a = targets.create_rgba(output);
+        if (!a)
+            return false;
+        const auto b = targets.create_rgba(output);
+        if (!b)
+            return false;
+        ParityDispatch dispatch(*this);
+        if (!dispatch.render_to(camera, targets, a) || !dispatch.render_to(camera, targets, b) ||
+            !targets.read_rgba(a, output, pxA) || !targets.read_rgba(b, output, pxB))
+            return false;
+    }
+    bool ok = Rhi::ParityTargets::clean();
     const auto flip = InProcessFlip::ComputeLumaFlip(pxA.data(), pxB.data(), w, h);
 
     std::error_code ec;
@@ -977,12 +984,6 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
         const bool report_written = CloseCaptureFile(j);
         ok = report_written && ok;
     }
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fboA);
-    glDeleteFramebuffers(1, &fboB);
-    const GLuint parityTextures[] = {texA, texB};
-    glDeleteTextures(2, parityTextures);
 
     if (flip.score != 0.0) {
         LUMINUMBRA_CORE_ERROR(
@@ -1027,31 +1028,10 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
     if (!CapturePixelBytes(w, h, 4, capture_bytes))
         return false;
 
-    // Resource allocation during redispatch can consume GL error state.
-    // Refuse a faulty prepared frame before any capture work can clear it.
-    if (glGetError() != GL_NO_ERROR) {
+    if (!Rhi::ParityTargets::clean()) {
         return false;
     }
 
-    auto make_target = [&](GLuint& fbo, GLuint& tex) {
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        label_gl_object(GL_TEXTURE, tex, "render_pipeline.tex");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        label_gl_object(GL_FRAMEBUFFER, fbo, "render_pipeline.fbo");
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    };
-    auto read_rgba = [&](GLuint fbo, std::vector<std::uint8_t>& px) {
-        px.assign(capture_bytes, 0u);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    };
     auto write_ppm = [&](const std::vector<std::uint8_t>& px,
                          const std::filesystem::path& path) -> bool {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -1064,56 +1044,51 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
         return CloseCaptureFile(f);
     };
 
-    GLuint fbo_reference = 0, tex_reference = 0;
-    GLuint fbo_scale1 = 0, tex_scale1 = 0;
-    GLuint fbo_scale067 = 0, tex_scale067 = 0;
-    make_target(fbo_reference, tex_reference);
-    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    make_target(fbo_scale1, tex_scale1);
-    ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    make_target(fbo_scale067, tex_scale067);
-    ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-
+    const Rhi::Extent output{m_screen_width, m_screen_height};
     const float previous_scale = m_render_scale;
-    const bool previous_target_active = m_offscreen_target_active;
-    const u32 previous_target_fbo = m_offscreen_target_fbo;
-    const u32 previous_target_w = m_offscreen_target_w;
-    const u32 previous_target_h = m_offscreen_target_h;
-    const bool previous_timer_suppression = m_gpu_timers_suppressed;
+    std::vector<std::uint8_t> px_reference(capture_bytes), px_scale1(capture_bytes),
+        px_scale067(capture_bytes);
+    u32 native_internal_w = 0, native_internal_h = 0;
+    u32 reduced_internal_w = 0, reduced_internal_h = 0;
+    {
+        Rhi::ParityTargets targets(m_render_registry);
+        const auto reference = targets.create_rgba(output);
+        if (!reference)
+            return false;
+        const auto scale1 = targets.create_rgba(output);
+        if (!scale1)
+            return false;
+        const auto scale067 = targets.create_rgba(output);
+        if (!scale067)
+            return false;
 
-    m_gpu_timers_suppressed = true;
-    set_render_scale(1.0f);
-    const u32 native_internal_w = m_internal_width;
-    const u32 native_internal_h = m_internal_height;
-    set_offscreen_target(fbo_reference, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-    set_offscreen_target(fbo_scale1, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
+        ParityDispatch dispatch(*this);
+        const auto scale = [&](float value) {
+            return resize_graphics_targets(value, m_shadow_pass->shadow_map().resolution) &&
+                   Rhi::ParityTargets::clean();
+        };
+        const bool native = scale(1.0f);
+        native_internal_w = m_internal_width;
+        native_internal_h = m_internal_height;
+        const bool reduced = native && dispatch.render_to(camera, targets, reference) &&
+                             dispatch.render_to(camera, targets, scale1) && scale(kReducedScale);
+        reduced_internal_w = m_internal_width;
+        reduced_internal_h = m_internal_height;
+        const bool captured = reduced && dispatch.render_to(camera, targets, scale067) &&
+                              targets.read_rgba(reference, output, px_reference) &&
+                              targets.read_rgba(scale1, output, px_scale1) &&
+                              targets.read_rgba(scale067, output, px_scale067);
 
-    set_render_scale(kReducedScale);
-    const u32 reduced_internal_w = m_internal_width;
-    const u32 reduced_internal_h = m_internal_height;
-    set_offscreen_target(fbo_scale067, static_cast<u32>(w), static_cast<u32>(h));
-    dispatch_stages(camera);
-
-    std::vector<std::uint8_t> px_reference, px_scale1, px_scale067;
-    read_rgba(fbo_reference, px_reference);
-    read_rgba(fbo_scale1, px_scale1);
-    read_rgba(fbo_scale067, px_scale067);
-
-    // Restore production state even though the headless harness exits after capture.
-    set_render_scale(previous_scale);
-    m_offscreen_target_active = previous_target_active;
-    m_offscreen_target_fbo = previous_target_fbo;
-    m_offscreen_target_w = previous_target_w;
-    m_offscreen_target_h = previous_target_h;
-    // set_render_scale rebuilt the scaled G-buffer/lighting/SSAO targets. Re-dispatch
-    // once at the restored production scale so the frame-scan that follows this capture
-    // observes populated attachments rather than the freshly allocated empty targets.
-    dispatch_stages(camera);
-    m_gpu_timers_suppressed = previous_timer_suppression;
-
-    ok = ok && glGetError() == GL_NO_ERROR;
+        // Even a failed read must restore and repopulate the production attachments
+        // for the following frame scan. Keep timer queries suppressed until then.
+        dispatch.restore_target();
+        if (!scale(previous_scale))
+            return false;
+        dispatch_stages(camera);
+        if (!Rhi::ParityTargets::clean() || !captured)
+            return false;
+    }
+    bool ok = Rhi::ParityTargets::clean();
     const auto leg1 = InProcessFlip::ComputeLumaFlip(px_reference.data(), px_scale1.data(), w, h);
     const auto leg2 = InProcessFlip::ComputeLumaFlip(px_reference.data(), px_scale067.data(), w, h);
     const bool leg1_passed = leg1.score == 0.0;
@@ -1157,13 +1132,6 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
         const bool report_written = CloseCaptureFile(j);
         ok = report_written && ok;
     }
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fbo_reference);
-    glDeleteFramebuffers(1, &fbo_scale1);
-    glDeleteFramebuffers(1, &fbo_scale067);
-    const GLuint legTextures[] = {tex_reference, tex_scale1, tex_scale067};
-    glDeleteTextures(3, legTextures);
 
     if (!leg1_passed) {
         LUMINUMBRA_CORE_ERROR(
@@ -1735,12 +1703,19 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
     if (!CapturePixelBytes(w, h, 4, capture_bytes))
         return false;
 
-    // Resource allocation during redispatch can consume GL error state.
-    // Refuse a faulty prepared frame before any capture work can clear it.
-    if (glGetError() != GL_NO_ERROR) {
+    if (!Rhi::ParityTargets::clean()) {
         return false;
     }
 
+    // The report retains the output dimensions. The blur attachment follows
+    // the internal G-buffer extent, even at reduced render scale.
+    const Rhi::Extent internal{m_internal_width, m_internal_height};
+    if (internal.width > m_screen_width || internal.height > m_screen_height ||
+        !CapturePixelBytes(static_cast<int>(internal.width),
+                           static_cast<int>(internal.height),
+                           sizeof(float),
+                           capture_bytes))
+        return false;
     RenderContext ctx = make_ssao_context(camera);
     // (1) Mapping check: ctx fields must equal the raw pipeline sources.
     bool mapping_ok = ctx.screen_width == m_screen_width && ctx.screen_height == m_screen_height &&
@@ -1748,14 +1723,6 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
                       ctx.ssao_quality == m_ssao_quality &&
                       ctx.gbuffer_position.id == m_gbuffer_pass->gbuffer().position_texture &&
                       ctx.gbuffer_normal.id == m_gbuffer_pass->gbuffer().normal_texture;
-
-    auto readback_blur = [&](std::vector<float>& buf) {
-        buf.assign(capture_bytes / sizeof(float), 0.0f);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_ssao_pass->ssao().blurFBO);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, buf.data());
-    };
 
     const auto render_ssao = [&]() {
         {
@@ -1768,22 +1735,29 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
         }
     };
     bool determinism_ok = true;
-    std::vector<float> b1, b2;
-    for (int q = 0; q <= 3; ++q) {
-        ctx.ssao_quality = q;
-        render_ssao();
-        readback_blur(b1);
-        render_ssao();
-        readback_blur(b2);
-        if (b1 != b2) {
-            determinism_ok = false;
+    std::vector<float> b1(capture_bytes / sizeof(float)), b2(b1.size());
+    {
+        Rhi::ParityTargets targets(m_render_registry);
+        const auto blur = m_render_registry.fbo("ssao_blur_fbo");
+        if (!blur)
+            return false;
+        for (int q = 0; q <= 3; ++q) {
+            ctx.ssao_quality = q;
+            render_ssao();
+            if (!targets.read_ao(blur, internal, b1))
+                return false;
+            render_ssao();
+            if (!targets.read_ao(blur, internal, b2))
+                return false;
+            if (b1 != b2) {
+                determinism_ok = false;
+            }
         }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
-    const bool ok = mapping_ok && determinism_ok && !ec && glGetError() == GL_NO_ERROR;
+    const bool ok = mapping_ok && determinism_ok && !ec && Rhi::ParityTargets::clean();
     std::ofstream f(out_dir / "ssao_parity.txt", std::ios::trunc);
     if (f) {
         f << "ssao_parity: " << (ok ? "PASS" : "FAIL") << " mapping_ok=" << mapping_ok
@@ -7569,6 +7543,11 @@ void RenderPipeline::set_season_tick(std::uint64_t tick) {
 
 u32 RenderPipeline::water_caustics_texture() const {
     return m_water_pass ? m_water_pass->caustics_texture() : 0u;
+}
+
+Rhi::TextureSlice RenderPipeline::water_caustics_slice() const {
+    return {m_render_registry,
+            m_water_pass ? m_water_pass->caustics_handle() : Rhi::TextureHandle{}};
 }
 
 void RenderPipeline::set_time_of_day(float normalized_time) {

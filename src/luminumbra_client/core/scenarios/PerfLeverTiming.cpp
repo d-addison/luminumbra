@@ -9,6 +9,7 @@
 #include "rendering/BenchmarkGpuQueries.h"
 #include "rendering/Camera.h"
 #include "rendering/UploadBudget.h"
+#include "rendering/rhi/ReadPixels.h"
 
 #include <fstream>
 #include <utility>
@@ -44,7 +45,7 @@ void ScenarioRunnerImpl::runPerfLeverTiming() {
             const auto sky_publication = SkyAtmosphereLut::select_publication(
                 {.interactive = PerfLeverProbe::current &&
                                 PerformanceLevers().Enabled(PerfLever::SkyLutAsyncReadback)});
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            Rhi::clear_capture_frame();
             renderPipeline.render_frame(gameSession->GetRegistry(),
                                         *world,
                                         camera,
@@ -53,7 +54,7 @@ void ScenarioRunnerImpl::runPerfLeverTiming() {
                                         UploadPresentation::Settled,
                                         RenderPipeline::DiagnosticCapturePolicy::Complete,
                                         sky_publication);
-            if (glGetError() != GL_NO_ERROR)
+            if (Rhi::capture_error())
                 throw std::runtime_error("perf lever render failed");
         };
         const auto settle = [&] {
