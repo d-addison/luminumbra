@@ -1,4 +1,5 @@
 #include "../Atmosphere.h"
+#include "../../RenderContext.h"
 #include "../../Shader.h"
 #include "../../SkyAtmosphereLut.h"
 #include "Compute.h"
@@ -42,13 +43,11 @@ TextureHandle allocate_texture(RenderResourceRegistry& textures, LutShape shape)
     return textures.create_texture(shape.label,
                                    {.width = static_cast<u32>(shape.width),
                                     .height = static_cast<u32>(shape.height),
-                                    .internal_format = GL_RGB16F,
-                                    .format = GL_RGB,
-                                    .type = GL_FLOAT,
-                                    .min_filter = GL_LINEAR,
-                                    .mag_filter = GL_LINEAR,
-                                    .wrap_s = GL_REPEAT,
-                                    .wrap_t = GL_CLAMP_TO_EDGE,
+                                    .format = StorageFormat::RGB16F,
+                                    .min_filter = SamplerFilter::Linear,
+                                    .mag_filter = SamplerFilter::Linear,
+                                    .wrap_s = SamplerWrap::Repeat,
+                                    .wrap_t = SamplerWrap::ClampToEdge,
                                     .debug_label = shape.label});
 }
 
@@ -151,6 +150,14 @@ void Atmosphere::reset() {
     m_transmittance_tex = {};
     m_multiscatter_tex = {};
     m_skyview_tex = {};
+}
+
+void Atmosphere::populate_sky(RenderContext& ctx) const {
+    if (!ctx.registry)
+        return;
+    ctx.sky_view = Gl::Resources::import_texture(*ctx.registry, "sky_view_lut", sky_view_texture());
+    ctx.transmittance =
+        Gl::Resources::import_texture(*ctx.registry, "transmittance_lut", transmittance_texture());
 }
 
 u32 Atmosphere::transmittance_texture() const {

@@ -362,9 +362,9 @@ class WaterPreparationContract(unittest.TestCase):
             "void RenderPipeline::execute_stage_opaque_snapshot(", 1)[0]
         self.assertIn("facts.water_has_draws = !m_frame_water_input.draw_items.empty();", plan)
         # Static kit glass meshes also schedule the OIT stages, with or without pane quads.
-        self.assertIn("facts.glass_has_work = (!m_glass_pane_items.empty() && m_glass_quad_vao != 0) || "
+        self.assertIn("facts.glass_has_work = (!m_glass_pane_items.empty() && m_scene.glass()) || "
                       "m_gbuffer_pass->static_glass();", plan)
-        self.assertIn("facts.glass_can_resolve = m_screen_quad_vao != 0 && "
+        self.assertIn("facts.glass_can_resolve = m_scene.screen() && "
                       "!(resolve_shader && !resolve_shader->IsValid());", plan)
         self.assertIn("facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;", plan)
         self.assertIn("facts.snapshot_read_outside = m_terrain_coverage_enabled || "
@@ -410,7 +410,7 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("const bool overlay_will_run = m_weather_type != WeatherType::None && "
                       "m_weather_intensity > 0.0f && m_skybox_pass->weather_shader() && "
                       "m_skybox_pass->weather_shader()->IsValid() && lighting_fbo.fbo_id && "
-                      "lighting_fbo.opaque_color_texture && m_screen_quad_vao; "
+                      "lighting_fbo.opaque_color_texture && m_scene.screen(); "
                       "return overlay_will_run;", helper)
         snapshot = pipeline.split("void RenderPipeline::execute_stage_weather_opaque_snapshot(", 1)[1].split(
             "void RenderPipeline::execute_stage_god_rays_opaque_snapshot(", 1)[0]

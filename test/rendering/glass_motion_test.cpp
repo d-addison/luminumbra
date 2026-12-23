@@ -1,4 +1,5 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/GhostingMetrics.h"
 #include "rendering/passes/GlassOitPass.h"
@@ -76,10 +77,8 @@ protected:
         TextureDesc depth_desc;
         depth_desc.width = width;
         depth_desc.height = height;
-        depth_desc.internal_format = GL_DEPTH_COMPONENT32F;
-        depth_desc.format = GL_DEPTH_COMPONENT;
-        depth_desc.type = GL_FLOAT;
-        depth_desc.min_filter = depth_desc.mag_filter = GL_NEAREST;
+        depth_desc.format = Rhi::StorageFormat::Depth32F;
+        depth_desc.min_filter = depth_desc.mag_filter = Rhi::SamplerFilter::Nearest;
         depth = Resources::name(registry, registry.create_texture("gbuffer_depth", depth_desc));
         const auto snapshot = image("lighting_opaque_color", Rhi::ColorFormat::RGBA16);
         ASSERT_TRUE(color && motion && depth && snapshot);
@@ -99,7 +98,7 @@ protected:
         ctx.registry = &registry;
         ctx.camera = &camera;
         ctx.fullscreen = Resources::fullscreen_inputs(registry, arrays[1]);
-        ctx.motion_vectors = TextureHandle{motion};
+        ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
         panes.front().opacity = 0.5f;
         panes.front().model[0][0] = 18.0f / width;
         panes.front().model[1][1] = 16.0f / height;
@@ -156,7 +155,8 @@ protected:
             const auto masks = Rhi::prepare_transparency_masks(registry, extent, false);
             ASSERT_TRUE(masks);
             ctx.transparency = enabled ? masks : Rhi::TransparencyMasks{};
-            const GlassOitPassInput input{&panes, arrays.front(), LUMINUMBRA_SOURCE_ROOT};
+            const GlassOitPassInput input{
+                &panes, RenderProbe::Pane(registry, arrays.front()), LUMINUMBRA_SOURCE_ROOT};
             glass.execute_accum(ctx, input);
             ASSERT_TRUE(glass.accumulated());
             glass.execute_resolve(ctx, input);
@@ -256,7 +256,8 @@ TEST_F(GlassMotion, StableWeightAndRejectionAtOpaqueDepthEdges) {
             glClearTexImage(motion, 0, GL_RG, GL_FLOAT, vector.data());
             ctx.transparency = Rhi::prepare_transparency_masks(registry, extent, false);
             EXPECT_TRUE(ctx.transparency);
-            const GlassOitPassInput input{&panes, arrays.front(), LUMINUMBRA_SOURCE_ROOT};
+            const GlassOitPassInput input{
+                &panes, RenderProbe::Pane(registry, arrays.front()), LUMINUMBRA_SOURCE_ROOT};
             glass.execute_accum(ctx, input);
             EXPECT_TRUE(glass.accumulated());
             glass.execute_resolve(ctx, input);

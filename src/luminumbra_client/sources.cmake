@@ -169,6 +169,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/LoadingDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WindowHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Compute.cpp
@@ -179,6 +180,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CoverageCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParityTargets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FrameStages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneTextures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
@@ -291,6 +295,11 @@ set(CLIENT_QA_SOURCES
 # Third-party implementation sources are owned by their dependency targets.
 set(CLIENT_VENDOR_SOURCES)
 
+# Graphics-independent attempt coordinator shared with the backend tests.
+set(CLIENT_RHI_STARTUP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/Startup.cpp
+)
+
 # Shared client main body.
 set(CLIENT_APP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/main_client.cpp
@@ -341,6 +350,7 @@ list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
 # directly.
 set(CLIENT_SOURCES
     ${CLIENT_INTERNAL_SOURCES}
+    ${CLIENT_RHI_STARTUP_SOURCES}
     ${CLIENT_QA_SOURCES}
     ${CLIENT_VENDOR_SOURCES}
     ${CLIENT_APP_SOURCES}

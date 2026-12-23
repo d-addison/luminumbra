@@ -16,6 +16,15 @@ class TerrainPool;
 
 namespace Luminumbra::Rendering::Rhi::Gl {
 
+struct NativeTextureFormat {
+    u32 storage;
+    u32 pixels;
+    u32 type;
+};
+
+NativeTextureFormat native_format(StorageFormat format);
+u32 attachment_point(AttachmentAspect aspect);
+
 // Scoped extra outputs on the lit scene. Keep the diagnostic ID routing intact.
 class MaskOutputs {
 public:
@@ -84,6 +93,7 @@ public:
     // Takes one validated color from a completed bake without reallocating it.
     static TextureHandle
     adopt_atlas_image(RenderResourceRegistry& registry, const char* key, u32& name, u32 side);
+    static void destroy_tracked_texture(RenderResourceRegistry& registry, u32& id);
     // Complete an owned 2D image and account for the generated levels.
     static bool generate_mips(RenderResourceRegistry&, std::string_view key, TextureHandle);
     // Borrow an already validated upload until its owner replaces the contents.
@@ -115,6 +125,12 @@ public:
         return registry.m_imports->borrow<ResourceKind::Geometry>(name, object);
     }
 
+    // Reuse the same slot and native storage without keeping prior draws live.
+    static void renew_geometry(RenderResourceRegistry& registry, GeometryHandle& handle) {
+        if (const auto* slot = registry.m_imports->find(handle))
+            registry.m_imports->replace(handle, slot->object);
+    }
+
     static GeometryHandle imported_geometry(const RenderResourceRegistry& registry,
                                             std::string_view name) {
         return registry.m_imports->imported<ResourceKind::Geometry>(name);
@@ -136,13 +152,9 @@ public:
         return name(registry, registry.renderbuffer(key));
     }
 
-    // Old GL passes still consume raw bindings in RenderContext. Keep that
-    // conversion out of the registry and never import owned storage twice.
-    static Rendering::TextureHandle
-    legacy_texture(RenderResourceRegistry& registry, std::string_view key, u32 object) {
-        if (registry.owns_texture(key))
-            return {name(registry, registry.texture(key))};
-        return {name(registry, import_texture(registry, key, object))};
+    template<ResourceKind K>
+    static u32 name(const RenderResourceRegistry* registry, Handle<K> handle) {
+        return registry ? name(*registry, handle) : 0;
     }
 
     static u32 sampled_name(const RenderResourceRegistry& registry,

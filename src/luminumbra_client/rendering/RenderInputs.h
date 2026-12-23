@@ -73,11 +73,11 @@ struct GBufferPassInput {
     // Root path for resolving on-disk LOD mesh variants (procgen tree palette).
     std::filesystem::path root_path;
 
-    //  static-model UV texture lane (bark/leaf plates). Raw GL array name +
+    //  static-model UV texture lane (bark/leaf plates). Array handles +
     // per-meshPath layer/alpha lookup (returns nullptr when the mesh has none).
-    u32 static_model_texture_array = 0;
-    u32 static_model_normal_array = 0;
-    u32 static_model_surface_array = 0;
+    Rhi::TextureHandle static_model_texture_array{};
+    Rhi::TextureHandle static_model_normal_array{};
+    Rhi::TextureHandle static_model_surface_array{};
     std::function<const StaticModelTex*(const std::string&)> static_model_tex;
 
     //  far-field tree impostors (opt-in; all 0/false when disabled).
@@ -121,24 +121,21 @@ struct GBufferDrawStats {
 // ----------------------------------------------------------------------------
 // Water (T16) — non-ctx inputs for the forward water pass.
 // ----------------------------------------------------------------------------
-// One visible water mesh, resolved at the call site from m_water_render_data +
-// the renderable chunk snapshots. The pass NEVER touches ChunkMeshSnapshot or
-// m_water_render_data; it iterates draw_items IN VECTOR ORDER, which reproduces
-// the current renderable_chunks iteration order (so draw order is byte-stable).
+// One captured geometry generation per visible chunk, in snapshot order.
 struct WaterDrawItem {
     static constexpr HistoryClass history_class = HistoryClass::Water;
 
     glm::mat4 model = glm::mat4(1.0f); // translate(chunk.coords * CHUNK_SIZE_{X,Y,Z})
-    u32 vao_id = 0;                    // WaterRenderData::vao_id
-    u32 element_count = 0; // WaterRenderData::element_count (GL_UNSIGNED_INT count, > 0)
+    Rhi::GeometryHandle geometry{};
+    u32 element_count = 0;
 };
 
 // Water reads sun direction/color/intensity from ctx.sun (RenderContext Group H,
 // DirectionalLight by value) -- the same source make_particle_context /
 // make_foliage_context already populate. The pass also reads ctx.time_seconds
 // (the per-frame wall-clock snapshot) in place of the two live glfwGetTime
-// calls, ctx.screen_quad_vao for the caustics quad, ctx.opaque_scene +
-// ctx.gbuffer_depth (adopted) for the SSR/refraction reads, and ctx.lit_scene
+// calls, ctx.fullscreen.quad for the caustics quad, ctx.fullscreen.scene.opaque +
+// ctx.fullscreen.sampled_depth for the SSR/refraction reads, and ctx.fullscreen.scene.target
 // for the draw target. So WaterPassInput carries ONLY the draw-item list.
 constexpr bool LadderWaterPassEligible(u32 snapshot_version,
                                        u32 uploaded_version,
@@ -188,7 +185,7 @@ struct ShadowPassInput {
     //  translucent occluders drawn into the tint cascades after the
     // opaque depth sub-pass (empty -> the tint stays init-cleared white = identity).
     const std::vector<GlassPaneItem>* glass_items = nullptr;
-    unsigned int glass_vao = 0; // the pipeline's shared unit-quad VAO
+    Rhi::GeometryHandle pane{};
     // Inputs of the amortised cascade schedule (ShadowCascadeSchedule.h). With every
     // cascade interval at one they are ignored and all cascades render every frame.
     std::uint64_t frame_index = 0;
@@ -202,7 +199,7 @@ struct ShadowPassInput {
     // Prepared for this camera, shared with the following G-buffer submission.
     GBufferPass* held_items = nullptr;
     std::span<ModelDetailStats> cascade_detail{};
-    u32 static_model_texture_array = 0;
+    Rhi::TextureHandle static_model_texture_array{};
     decltype(GBufferPassInput::static_model_tex) static_model_tex;
 };
 

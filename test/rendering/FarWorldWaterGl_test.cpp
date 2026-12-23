@@ -10,6 +10,8 @@
 #include "luminumbra_client/rendering/passes/FarWorldPassUniforms.h"
 #include "luminumbra_client/rendering/rhi/FarDraw.h"
 #include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
+#include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/PhotoMode.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -103,8 +105,11 @@ struct WaterUploadTestPeer {
         Camera camera;
         pipeline.manage_water_gpu_resources(snapshots, camera);
     }
+    static GLuint Geometry(const RenderPipeline& pipeline, const WaterRenderData& data) {
+        return Rhi::Gl::Resources::name(pipeline.m_render_registry, data.geometry);
+    }
     static bool HasWater(const RenderPipeline& pipeline) {
-        return pipeline.m_water_render_data.contains(42);
+        return pipeline.m_scene.water.contains(42);
     }
     static FarWorldLiveUpload PresentedUpload(const RenderPipeline& pipeline) {
         FarWorldLiveUpload upload;
@@ -113,7 +118,7 @@ struct WaterUploadTestPeer {
         return upload;
     }
     static const WaterRenderData& Data(const RenderPipeline& pipeline) {
-        return pipeline.m_water_render_data.at(42);
+        return pipeline.m_scene.water.at(42);
     }
     static FarWorldLiveUpload LiveUpload(const RenderPipeline& pipeline, u32 version) {
         const auto& data = Data(pipeline);
@@ -489,21 +494,21 @@ protected:
             EXPECT_EQ(failure.failures(), 1);
         }
         const auto& failed_data = WaterUploadTestPeer::Data(pipeline);
-        EXPECT_NE(failed_data.vao_id, 0u);
-        EXPECT_NE(failed_data.vbo_id, 0u);
-        EXPECT_NE(failed_data.ebo_id, 0u);
-        EXPECT_EQ(failed_data.vao_id, old_data.vao_id);
-        EXPECT_EQ(failed_data.vbo_id, old_data.vbo_id);
-        EXPECT_EQ(failed_data.ebo_id, old_data.ebo_id);
+        EXPECT_TRUE(failed_data.geometry);
+        EXPECT_TRUE(failed_data.vertices);
+        EXPECT_TRUE(failed_data.indices);
+        EXPECT_EQ(failed_data.geometry, old_data.geometry);
+        EXPECT_EQ(failed_data.vertices, old_data.vertices);
+        EXPECT_EQ(failed_data.indices, old_data.indices);
         EXPECT_EQ(failed_data.ladder_upload_version, old_data.ladder_upload_version);
         EXPECT_EQ(failed_data.water_surface_cells, old_data.water_surface_cells);
         EXPECT_TRUE(failed_data.LadderUploadValid());
-        glBindVertexArray(failed_data.vao_id);
-        glBindBuffer(GL_ARRAY_BUFFER, failed_data.vbo_id);
+        glBindVertexArray(WaterUploadTestPeer::Geometry(pipeline, failed_data));
+        glBindBuffer(GL_ARRAY_BUFFER, Rhi::Gl::buffer_name(failed_data.vertices));
         GLint64 resident_bytes = 0;
         glGetBufferParameteri64v(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &resident_bytes);
         EXPECT_EQ(resident_bytes, static_cast<GLint64>(old_count * sizeof(VoxelVertex)));
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, failed_data.ebo_id);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, Rhi::Gl::buffer_name(failed_data.indices));
         glGetBufferParameteri64v(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &resident_bytes);
         EXPECT_EQ(resident_bytes, static_cast<GLint64>(old_count * sizeof(u32)));
         glBindVertexArray(0);
@@ -2849,9 +2854,11 @@ void ReadWaterBuffer(GLenum target, GLuint name, std::vector<unsigned char>& byt
 
 void CaptureWater(const RenderPipeline& pipeline, WaterSnapshot& snapshot) {
     snapshot.data = WaterUploadTestPeer::Data(pipeline);
-    glBindVertexArray(snapshot.data.vao_id);
-    ReadWaterBuffer(GL_ARRAY_BUFFER, snapshot.data.vbo_id, snapshot.vertices);
-    ReadWaterBuffer(GL_ELEMENT_ARRAY_BUFFER, snapshot.data.ebo_id, snapshot.indices);
+    glBindVertexArray(WaterUploadTestPeer::Geometry(pipeline, snapshot.data));
+    ReadWaterBuffer(
+        GL_ARRAY_BUFFER, Rhi::Gl::buffer_name(snapshot.data.vertices), snapshot.vertices);
+    ReadWaterBuffer(
+        GL_ELEMENT_ARRAY_BUFFER, Rhi::Gl::buffer_name(snapshot.data.indices), snapshot.indices);
     glBindVertexArray(0);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
@@ -2859,9 +2866,9 @@ void CaptureWater(const RenderPipeline& pipeline, WaterSnapshot& snapshot) {
 void ExpectRetainedWater(const RenderPipeline& pipeline, const WaterSnapshot& expected) {
     WaterSnapshot actual;
     CaptureWater(pipeline, actual);
-    EXPECT_EQ(actual.data.vao_id, expected.data.vao_id);
-    EXPECT_EQ(actual.data.vbo_id, expected.data.vbo_id);
-    EXPECT_EQ(actual.data.ebo_id, expected.data.ebo_id);
+    EXPECT_EQ(actual.data.geometry, expected.data.geometry);
+    EXPECT_EQ(actual.data.vertices, expected.data.vertices);
+    EXPECT_EQ(actual.data.indices, expected.data.indices);
     EXPECT_EQ(actual.data.mesh_version, expected.data.mesh_version);
     EXPECT_EQ(actual.data.element_count, expected.data.element_count);
     EXPECT_EQ(actual.data.vertex_capacity, expected.data.vertex_capacity);
@@ -2885,9 +2892,9 @@ TEST_F(FarWorldWaterGl, FailedLegacyReplacementRetainsResidentBuffersAndVersion)
         EXPECT_EQ(failure.failures(), 1);
     }
     const auto& retained = WaterUploadTestPeer::Data(pipeline);
-    EXPECT_EQ(retained.vao_id, resident.vao_id);
-    EXPECT_EQ(retained.vbo_id, resident.vbo_id);
-    EXPECT_EQ(retained.ebo_id, resident.ebo_id);
+    EXPECT_EQ(retained.geometry, resident.geometry);
+    EXPECT_EQ(retained.vertices, resident.vertices);
+    EXPECT_EQ(retained.indices, resident.indices);
     EXPECT_EQ(retained.mesh_version, 9u);
     EXPECT_EQ(retained.element_count, 3u);
     EXPECT_FALSE(retained.LadderUploadValid());
@@ -2907,9 +2914,9 @@ TEST_F(FarWorldWaterGl, FailedLegacyReplacementRetainsResidentBuffersAndVersion)
         WaterUploadTestPeer::Upload(pipeline, 11, 9, FarWorldMode::Legacy);
         EXPECT_EQ(failure.failures(), 1);
     }
-    EXPECT_EQ(retained.vao_id, accepted.vao_id);
-    EXPECT_EQ(retained.vbo_id, accepted.vbo_id);
-    EXPECT_EQ(retained.ebo_id, accepted.ebo_id);
+    EXPECT_EQ(retained.geometry, accepted.geometry);
+    EXPECT_EQ(retained.vertices, accepted.vertices);
+    EXPECT_EQ(retained.indices, accepted.indices);
     EXPECT_EQ(retained.mesh_version, 10u);
     EXPECT_EQ(retained.element_count, 6u);
     ExpectRetainedWater(pipeline, replacement);

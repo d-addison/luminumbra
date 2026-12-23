@@ -1,4 +1,5 @@
 #include "luminumbra_client/rendering/FarWorldSurfaceTag.h"
+#include "pass_resource_probe.h"
 
 #include <array>
 #include <cstdint>
@@ -272,11 +273,12 @@ TEST_F(FarWorldShadowGl, UploadedLadderAllocationsNeverEnterProductionCascades) 
     auto& pass = TerrainCullingTestPeer::InitShadow(pipeline, LUMINUMBRA_SOURCE_ROOT, resolution);
     ASSERT_TRUE(pass.shader());
     ASSERT_TRUE(pass.shader()->IsValid()) << pass.shader()->Diagnostic();
-    ASSERT_NE(pass.shadow_map().fbo_id, 0u);
-    ASSERT_NE(pass.shadow_map().depth_texture_array, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(pass.shadow_map()), 0u);
+    ASSERT_NE(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth), 0u);
     ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 
-    auto backend = std::make_unique<ShadowBoundaryDriver>(pass.shadow_map().fbo_id);
+    auto backend =
+        std::make_unique<ShadowBoundaryDriver>(RenderProbe::Framebuffer(pass.shadow_map()));
     auto* observer = backend.get();
     const auto& far = pipeline.far_world_renderer();
     pipeline.set_far_world_mode(FarWorldMode::Ladder);
@@ -344,8 +346,11 @@ TEST_F(FarWorldShadowGl, UploadedLadderAllocationsNeverEnterProductionCascades) 
     // Seed every layer so readback also proves ShadowPass ran all cascades,
     // rather than returning early and trivially satisfying the zero counters.
     const float stale_depth = 0.25f;
-    glClearTexImage(
-        pass.shadow_map().depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &stale_depth);
+    glClearTexImage(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth),
+                    0,
+                    GL_DEPTH_COMPONENT,
+                    GL_FLOAT,
+                    &stale_depth);
     Camera camera;
     TerrainCullingTestPeer::ExecuteShadow(pipeline, camera);
     ASSERT_EQ(pass.shadow_map().light_space_matrices.size(),
@@ -354,7 +359,8 @@ TEST_F(FarWorldShadowGl, UploadedLadderAllocationsNeverEnterProductionCascades) 
     EXPECT_EQ(observer->submissions, 0u);
     EXPECT_EQ(observer->draws, 0u);
     std::vector<float> depths(resolution * resolution * ShadowMap::CASCADE_COUNT);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+    glBindTexture(GL_TEXTURE_2D_ARRAY,
+                  RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth));
     glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
     for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
         SCOPED_TRACE(cascade);

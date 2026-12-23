@@ -78,7 +78,7 @@ public:
         glm::vec3 camera_position{0.0f};
         float time_seconds = 0.0f;
         int cascade = 0;
-        u32 static_model_texture_array = 0;
+        Rhi::TextureHandle static_model_texture_array{};
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
         ModelDetailStats* detail = nullptr;
     };

@@ -79,6 +79,8 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
+#include "pass_resource_probe.h"
+#include "rendering/rhi/WindowHost.h"
 #include "rhi_8_fixture.h"
 #include "gtest/gtest.h"
 #include <glm/ext/matrix_clip_space.hpp>
@@ -1353,7 +1355,7 @@ void SetMat3Identity(GLuint program, const char* name) {
 //
 // Minimal.ltex ( format) CPU loader for the gate. Loads the committed
 // 256x256 terrain plates into texture-array layers. Header layout mirrors
-// asset_processor::WriteLtex / RenderPipeline::load_ltex_cpu_image.
+// asset_processor::WriteLtex / SceneTextures::load_ltex_cpu_image.
 struct GateLtexImage {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -2159,10 +2161,13 @@ TEST(RenderSmokeTest, RenderHealthGateEmitsAnalysisArtifact) {
         header.find("get_resource_registry_stats") != std::string::npos &&
         source.find("empty_after_shutdown") != std::string::npos &&
         source.find("using PassGl::label_gl_object;") != std::string::npos;
+    const auto textures =
+        ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
     const bool terrain_materials_present =
         header.find("terrain_texture_fallback_layers") != std::string::npos &&
-        source.find("make_terrain_fallback_texture") != std::string::npos &&
-        source.find("m_terrain_texture_fallback_layers = 0") != std::string::npos;
+        source.find("m_scene_textures.terrain_fallback_layers()") != std::string::npos &&
+        textures.find("make_terrain_fallback_texture") != std::string::npos &&
+        textures.find("m_terrain_texture_fallback_layers = 0") != std::string::npos;
     const bool gpu_timer_api_present =
         header.find("gpu_timers_supported") != std::string::npos &&
         header.find("kGpuTimerFrameRing") != std::string::npos &&
@@ -2446,7 +2451,7 @@ TEST(RenderSmokeTest, CalibrationPlateCloseRangeMaterialGate) {
     ASSERT_NE(albedo_array, 0u) << "failed to load terrain albedo.ltex plates";
     ASSERT_NE(normal_array, 0u) << "failed to load terrain normal.ltex plates";
 
-    // --- Material LUT (256 x 2) matching RenderPipeline::init_material_lut ---
+    // --- Material LUT (256 x 2) matching SceneTextures::init_material_lut ---
     // Material id -> {texture_layer, normal_layer, tiling}. Layer order matches
     // the array load order above (Stone 0, Soil 1, Grass 2, Sand 3, Deepslate 4).
     // Each plate carries an authored roughness from the ladder so the
@@ -2467,7 +2472,7 @@ TEST(RenderSmokeTest, CalibrationPlateCloseRangeMaterialGate) {
         {5, "Deepslate", 4, 4.0f, 0.95f},
     }};
     // the LUT is now 4 rows to mirror
-    // RenderPipeline::init_material_lut - row 2 G carries the per-material
+    // SceneTextures::init_material_lut - row 2 G carries the per-material
     // albedo_scale (default 1.0). The g_buffer shader samples row 2 (v=0.625
     // after the  3->4 row widening) and multiplies the baked albedo by it;
     // with too-few rows that sample read garbage (a neighbor row) and crushed
@@ -5812,11 +5817,14 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     lightning.pulse_intensity = 1;
     lightning.ground_inverse_depth = 1.0f / 1000.0f;
     Luminumbra::Rendering::RenderContext ctx;
+    ctx.registry = &registry;
+    ctx.fullscreen.scene = registry.lit_scene();
     ctx.screen_width = FullscreenFloatProbe::width;
     ctx.screen_height = 1;
     ctx.lightning_state = &lightning;
-    ctx.screen_quad_vao = static_cast<GLuint>(quad);
-    ctx.gbuffer_depth.id = static_cast<GLuint>(depth_texture);
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, static_cast<GLuint>(quad));
+    ctx.fullscreen.sampled_depth =
+        RenderProbe::Texture(ctx, "gbuffer_depth", static_cast<GLuint>(depth_texture));
     for (bool ladder : {false, true}) {
         const auto projection = Luminumbra::Rendering::ReversedZPerspective(
             glm::radians(70.0f), 1.0f, 0.1f, ladder ? 17408.0f : 3200.0f);
@@ -5937,27 +5945,28 @@ TEST(RenderSmokeTest, WaterVisibilityReplayRejectsSubmittedOccludedWaterAndEmpty
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STATIC_DRAW);
     Camera camera({0, 12, 16}, {0, 1, 0}, -90, -36.87f);
     RenderContext ctx;
+    ctx.registry = &resources;
     ctx.screen_width = 64;
     ctx.screen_height = 64;
-    ctx.screen_quad_vao = vao;
-    ctx.lit_scene = FboHandle{lighting.lighting_fbo().fbo_id, true};
-    ctx.lit_scene_depth = RenderbufferHandle{lighting.lighting_fbo().depth_texture};
-    ctx.opaque_scene = TextureHandle{lighting.lighting_fbo().opaque_color_texture};
-    ctx.gbuffer_depth = TextureHandle{gbuffer.gbuffer().depth_texture};
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, vao);
+    ctx.fullscreen.scene = lighting.lighting_fbo().scene;
+    ctx.fullscreen.sampled_depth = gbuffer.gbuffer().depth();
     ctx.sun.direction = glm::normalize(glm::vec3(0, -1, -1));
     ctx.sun.color = glm::vec3(1);
     ctx.sun.intensity = 1;
     WaterPassInput input;
-    input.draw_items.push_back({glm::mat4(1), vao, 6});
+    input.draw_items.push_back(
+        {glm::mat4(1), Rhi::Gl::Resources::import_geometry(resources, "water", vao), 6});
     const glm::vec4 sky(0.1f, 0.4f, 0.9f, 1.0f);
-    glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, &sky[0]);
+    glClearTexImage(
+        RenderProbe::Name(ctx, ctx.fullscreen.scene.opaque), 0, GL_RGBA, GL_FLOAT, &sky[0]);
     const auto draw = [&](double depth, bool capture, bool empty, double sampled_depth = 0.0) {
         glViewport(0, 0, 64, 64);
-        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.gbuffer().fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer.gbuffer()));
         glDepthMask(GL_TRUE);
         glClearDepth(sampled_depth);
         glClear(GL_DEPTH_BUFFER_BIT);
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glClearDepth(depth);
         glClearColor(0.1f, 0.4f, 0.9f, 1); // blue sky must never enter the mask
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -6006,7 +6015,7 @@ TEST(RenderSmokeTest, WaterVisibilityReplayRejectsSubmittedOccludedWaterAndEmpty
     draw(0, true, false);
     EXPECT_FALSE(water.visibility_mask().valid());
     ctx.internal_width = 0;
-    ctx.lit_scene_depth = {};
+    ctx.fullscreen.scene.depth = {};
     draw(0, true, false);
     EXPECT_FALSE(water.visibility_mask().valid());
     glDeleteBuffers(1, &ebo);
@@ -6441,10 +6450,13 @@ TEST(RenderSmokeTest, ControlledRainParticlePairRejectsZeroRainNegativeControl) 
     camera.Zoom = 60;
     const std::vector<PointLight> lights;
     RenderContext frame;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    frame.registry = &fixture_resources;
     frame.screen_width = ComparisonParticleTarget::width;
     frame.screen_height = ComparisonParticleTarget::height;
-    frame.lit_scene = {.id = target.fbo, .valid = true};
-    frame.gbuffer_depth = {.id = target.textures[1]};
+    frame.fullscreen.scene.target = RenderProbe::Target(frame, target.fbo);
+    frame.fullscreen.sampled_depth =
+        RenderProbe::Texture(frame, "gbuffer_depth", target.textures[1]);
     frame.point_lights = &lights;
     frame.sky_ambient_color = glm::vec3(0.3f);
     frame.time_seconds = 4;
@@ -7302,7 +7314,7 @@ TEST(RenderSmokeTest, EmissiveCalibrationMonotonic) {
     const GLuint environment_brdf = BindEnvironmentBrdf(program);
 
     constexpr int kRes = 16;
-    constexpr float kEmissiveLutScale = 8.0f; // must match RenderPipeline::kEmissiveLutScale
+    constexpr float kEmissiveLutScale = 8.0f; // must match SceneTextures::kEmissiveLutScale
 
     // Output FBO (RGBA16F: the lighting pass writes scene-linear HDR color).
     GLuint fbo = 0, color_tex = 0;
@@ -8574,7 +8586,9 @@ TEST(RenderSmokeTest, RenderFrameworkContractsEmitArtifacts) {
     EXPECT_NE(source.find("refresh_render_pass_metadata"), std::string::npos);
     EXPECT_NE(source.find("destroy_lighting_fbo"), std::string::npos);
     EXPECT_NE(source.find("using PassGl::label_gl_object;"), std::string::npos);
-    EXPECT_NE(source.find("make_terrain_fallback_texture"), std::string::npos);
+    const auto scene_textures =
+        ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
+    EXPECT_NE(scene_textures.find("make_terrain_fallback_texture"), std::string::npos);
     EXPECT_NE(source.find("terrain_texture_fallback_layers"), std::string::npos);
     EXPECT_NE(source.find("copy_lighting_color_to_opaque_texture"), std::string::npos);
     EXPECT_NE(source.find("lighting.opaque_color_copy"), std::string::npos);
@@ -11945,7 +11959,7 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
             ::testing::Test::RecordProperty(metric, std::to_string(elapsed[elapsed.size() / 2]));
         }
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(pass.gbuffer()));
         constexpr std::size_t pixels = size * size;
         std::vector<float> image(pixels * 21);
         glReadPixels(0, 0, size, size, GL_DEPTH_COMPONENT, GL_FLOAT, image.data());
@@ -12545,14 +12559,18 @@ struct LayoutPassTargets {
     ShadowMap shadow_map;
     const DebugViewPass::Controls saved_controls = DebugViewPass::controls();
     RenderContext ctx;
+
     GLuint vao = 0;
     LayoutPassTargets() {
+        ctx.registry = &registry;
         DebugViewPass::controls() = {};
+
         lighting.init_lighting_fbo(registry, 2, 2);
         glCreateVertexArrays(1, &vao);
         ctx.screen_width = 2;
         ctx.screen_height = 2;
-        ctx.screen_quad_vao = vao;
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, vao);
+
         ctx.camera = &camera;
         PassGl::set_default_shadow_cascade_splits(shadow_map);
         shadow_map.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
@@ -12561,13 +12579,10 @@ struct LayoutPassTargets {
                                        shadow_map.cascade_splits[3],
                                        shadow_map.cascade_splits[4]);
         ctx.light_space_matrices = &shadow_map.light_space_matrices;
-        ctx.lit_scene = FboHandle{lighting.lighting_fbo().fbo_id, true};
-        ctx.lit_scene_color = TextureHandle{lighting.lighting_fbo().color_texture};
-        ctx.lit_scene_depth = RenderbufferHandle{lighting.lighting_fbo().depth_texture};
-        ctx.opaque_scene = TextureHandle{lighting.lighting_fbo().opaque_color_texture};
-        ctx.gbuffer_position = ctx.opaque_scene;
-        ctx.gbuffer_depth = ctx.opaque_scene;
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        ctx.fullscreen.scene = lighting.lighting_fbo().scene;
+        ctx.gbuffer_position = ctx.fullscreen.scene.opaque;
+        ctx.fullscreen.sampled_depth = ctx.fullscreen.scene.opaque;
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glViewport(0, 0, 2, 2);
     }
     ~LayoutPassTargets() {
@@ -13003,10 +13018,8 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     input.tree_impostor_enabled = true;
     TextureDesc atlas;
     atlas.width = atlas.height = 1;
-    atlas.internal_format = GL_RGBA8;
-    atlas.format = GL_RGBA;
-    atlas.type = GL_UNSIGNED_BYTE;
-    atlas.min_filter = GL_NEAREST;
+    atlas.format = Rhi::StorageFormat::RGBA8Unorm;
+    atlas.min_filter = Rhi::SamplerFilter::Nearest;
     input.tree_impostor_images = {resources.create_texture("tree_impostor_albedo", atlas),
                                   resources.create_texture("tree_impostor_normal", atlas)};
     ASSERT_TRUE(input.tree_impostor_images.albedo && input.tree_impostor_images.normal);
@@ -14311,7 +14324,8 @@ TEST(RenderSmokeTest, RemainingPassLayoutsControlDrawSubmission) {
                     EXPECT_EQ(glIsEnabled(GL_BLEND), GL_TRUE);
                     GLint framebuffer = 0;
                     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-                    EXPECT_EQ(static_cast<GLuint>(framebuffer), targets.ctx.lit_scene.id);
+                    EXPECT_EQ(static_cast<GLuint>(framebuffer),
+                              RenderProbe::Name(targets.ctx, targets.ctx.fullscreen.scene.target));
                 }
             };
             if (entry->layout_name == "debug_view") {
@@ -14336,7 +14350,7 @@ TEST(RenderSmokeTest, RemainingPassLayoutsControlDrawSubmission) {
                 pass.destroy_buffers();
             } else if (entry->layout_name == "taau_resolve") {
                 // The shader mutation is the only invalid input in this fixture.
-                targets.ctx.motion_vectors = targets.ctx.opaque_scene;
+                targets.ctx.motion_vectors = targets.ctx.fullscreen.scene.opaque;
                 TaauPass pass;
                 pass.init_shader(root);
                 pass.init(targets.registry, 2, 2);
@@ -14388,7 +14402,8 @@ TEST(RenderSmokeTest, LightningLayoutFailureSkipsCopyAndDraw) {
             EXPECT_EQ(glIsEnabled(GL_BLEND), GL_TRUE);
             GLint framebuffer = 0;
             glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-            EXPECT_EQ(static_cast<GLuint>(framebuffer), targets.ctx.lit_scene.id);
+            EXPECT_EQ(static_cast<GLuint>(framebuffer),
+                      RenderProbe::Name(targets.ctx, targets.ctx.fullscreen.scene.target));
         }
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     });
@@ -14431,8 +14446,10 @@ TEST(RenderSmokeTest, GlassLayoutsRequireBothProgramsBeforeAccumulationAndResolv
                     }
                 } cleanup{pass};
                 const std::vector<GlassPaneItem> panes(1);
-                const GlassOitPassInput input{
-                    .glass_items = &panes, .glass_vao = targets.vao, .root_path = root};
+                const GlassOitPassInput input{.glass_items = &panes,
+                                              .pane =
+                                                  RenderProbe::Pane(targets.registry, targets.vao),
+                                              .root_path = root};
                 ProgramDeletionCapture deletions;
                 LayoutDrawCapture draws;
                 glEnable(GL_DEPTH_TEST);
@@ -14456,7 +14473,8 @@ TEST(RenderSmokeTest, GlassLayoutsRequireBothProgramsBeforeAccumulationAndResolv
                     EXPECT_EQ(glIsEnabled(GL_BLEND), GL_TRUE);
                     GLint framebuffer = 0;
                     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-                    EXPECT_EQ(static_cast<GLuint>(framebuffer), targets.ctx.lit_scene.id);
+                    EXPECT_EQ(static_cast<GLuint>(framebuffer),
+                              RenderProbe::Name(targets.ctx, targets.ctx.fullscreen.scene.target));
                 }
                 EXPECT_EQ(glGetError(), GL_NO_ERROR);
             });
@@ -14545,11 +14563,15 @@ struct BorrowedGlassScene {
                                     glm::vec3(0.65f, 0.7f, 1));
         panes[1].tint = glm::vec3(0.7f, 0.2f, 0.5f);
         panes[1].thickness = 0.7f;
-        input = {.glass_items = &panes, .glass_vao = vaos[0], .root_path = SourceRoot()};
+        input = {.glass_items = &panes,
+                 .pane = RenderProbe::Pane(registry, vaos[0]),
+                 .root_path = SourceRoot()};
         ctx.camera = &camera;
         ctx.screen_width = 64;
         ctx.screen_height = 64;
-        ctx.screen_quad_vao = vaos[1];
+        ctx.registry = &registry;
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, vaos[1]);
+
         ctx.projection[2][2] = -0.5f;
         ctx.projection[3][2] = 0.5f;
         resize(false);
@@ -14569,11 +14591,13 @@ struct BorrowedGlassScene {
         ctx.internal_height = static_cast<unsigned>(height);
         lighting.init_lighting_fbo(registry, ctx.internal_width, ctx.internal_height);
         const auto& target = lighting.lighting_fbo();
-        ctx.lit_scene = FboHandle{target.fbo_id};
-        ctx.lit_scene_depth = RenderbufferHandle{target.depth_texture};
-        ctx.opaque_scene = TextureHandle{target.opaque_color_texture};
+        ctx.fullscreen.scene = target.scene;
         constexpr std::array<float, 4> background{0.8f, 0.7f, 0.6f, 1};
-        glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, background.data());
+        glClearTexImage(RenderProbe::Name(ctx, ctx.fullscreen.scene.opaque),
+                        0,
+                        GL_RGBA,
+                        GL_FLOAT,
+                        background.data());
     }
     GLuint make_donor(bool enlarged) {
         GLuint& texture = donors[enlarged ? 1u : 0u];
@@ -14596,7 +14620,7 @@ struct BorrowedGlassScene {
         return pixels;
     }
     GLuint accumulate() {
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
         glClearDepth(0);
@@ -14638,7 +14662,7 @@ struct BorrowedGlassScene {
     ColorPixels composite() {
         glass.execute_resolve(ctx, input);
         ColorPixels pixels{};
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, pixels.data());
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
@@ -14655,7 +14679,8 @@ TEST(RenderSmokeTest, GlassBorrowedRevealAttachmentOwnershipAndResize) {
     BorrowedGlassScene scene;
     const GLuint borrowed = scene.make_donor(false);
     scene.poison(borrowed);
-    scene.glass.set_borrowed_reveal_target(borrowed);
+    scene.glass.set_borrowed_reveal_target(
+        RenderProbe::Texture(scene.ctx, "glass.donor", borrowed));
     ASSERT_EQ(scene.accumulate(), borrowed);
     ASSERT_TRUE(scene.glass.has_targets());
     const auto original_contents = BorrowedGlassScene::reveal_pixels(borrowed);
@@ -14683,7 +14708,8 @@ TEST(RenderSmokeTest, GlassBorrowedRevealAttachmentOwnershipAndResize) {
     const GLuint resized_borrowed = scene.make_donor(true);
     ASSERT_NE(resized_borrowed, borrowed);
     scene.poison(resized_borrowed);
-    scene.glass.set_borrowed_reveal_target(resized_borrowed);
+    scene.glass.set_borrowed_reveal_target(
+        RenderProbe::Texture(scene.ctx, "glass.donor", resized_borrowed));
     ASSERT_EQ(scene.accumulate(), resized_borrowed);
     ASSERT_TRUE(scene.glass.has_targets());
     const auto resized_contents = BorrowedGlassScene::reveal_pixels(resized_borrowed);
@@ -14729,7 +14755,8 @@ TEST(RenderSmokeTest, GlassBorrowedRevealCompositeMatchesPrivateAfterReuseAndRes
         EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
 
         const GLuint borrowed = scene.make_donor(enlarged);
-        scene.glass.set_borrowed_reveal_target(borrowed);
+        scene.glass.set_borrowed_reveal_target(
+            RenderProbe::Texture(scene.ctx, "glass.donor", borrowed));
         // First use and reuse must both clear the donor's spatially varying garbage.
         for (int frame = 0; frame < 2; ++frame) {
             SCOPED_TRACE(frame);
@@ -14778,7 +14805,8 @@ TEST(RenderSmokeTest, GlassBorrowedRevealMismatchedDonorIsRefused) {
             scene.donors[0] = 0;
             ASSERT_EQ(glIsTexture(donor), GL_FALSE);
         }
-        scene.glass.set_borrowed_reveal_target(donor);
+        scene.glass.set_borrowed_reveal_target(
+            RenderProbe::Texture(scene.ctx, "glass.donor", donor));
         const GLuint refused_reveal = scene.accumulate();
         ASSERT_NE(refused_reveal, 0u);
         EXPECT_NE(refused_reveal, donor);
@@ -14805,7 +14833,8 @@ TEST(RenderSmokeTest, GlassBorrowedRevealMismatchedDonorIsRefused) {
         }
         const GLuint matching = scene.make_donor(false);
         scene.poison(matching);
-        scene.glass.set_borrowed_reveal_target(matching);
+        scene.glass.set_borrowed_reveal_target(
+            RenderProbe::Texture(scene.ctx, "glass.donor", matching));
         EXPECT_EQ(scene.accumulate(), matching);
         EXPECT_TRUE(scene.glass.reveal_is_borrowed());
         const auto matching_pixels = scene.composite();
@@ -14852,8 +14881,10 @@ TEST(RenderSmokeTest, UnavailableGlassProgramsSkipBeforeAllocatingTargets) {
             }
         } cleanup{pass};
         const std::vector<GlassPaneItem> panes(1);
-        const GlassOitPassInput glass_input{
-            .glass_items = &panes, .glass_vao = targets.vao, .root_path = root};
+        const GlassOitPassInput glass_input{.glass_items = &panes,
+                                            .pane =
+                                                RenderProbe::Pane(targets.registry, targets.vao),
+                                            .root_path = root};
         ProgramDeletionCapture deletions;
         LayoutDrawCapture draws;
         glEnable(GL_DEPTH_TEST);
@@ -14881,7 +14912,8 @@ TEST(RenderSmokeTest, UnavailableGlassProgramsSkipBeforeAllocatingTargets) {
         EXPECT_EQ(glIsEnabled(GL_BLEND), GL_TRUE);
         GLint framebuffer = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-        EXPECT_EQ(static_cast<GLuint>(framebuffer), targets.ctx.lit_scene.id);
+        EXPECT_EQ(static_cast<GLuint>(framebuffer),
+                  RenderProbe::Name(targets.ctx, targets.ctx.fullscreen.scene.target));
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
 }
@@ -15408,7 +15440,7 @@ TEST(RenderSmokeTest, AllocationLedgerMipSizesAreBoundedAndSaturating) {
     desc.width = 5;
     desc.height = 3;
     desc.layers = 3;
-    desc.internal_format = GL_RGBA8;
+    desc.format = Rhi::StorageFormat::RGBA8Unorm;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 216u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 180u);
     desc.width = 1;
@@ -15419,35 +15451,41 @@ TEST(RenderSmokeTest, AllocationLedgerMipSizesAreBoundedAndSaturating) {
     desc.layers = 5;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 11), 27962020u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 0), 0u);
-    for (const auto& [format, bytes] :
-         std::array<std::pair<Luminumbra::u32, std::size_t>, 17>{{{GL_R8, 1},
-                                                                  {GL_R16F, 2},
-                                                                  {GL_RG8, 2},
-                                                                  {GL_RGB8, 3},
-                                                                  {GL_SRGB8, 3},
-                                                                  {GL_R32F, 4},
-                                                                  {GL_RG16F, 4},
-                                                                  {GL_RGBA8, 4},
-                                                                  {GL_SRGB8_ALPHA8, 4},
-                                                                  {GL_RGB10_A2, 4},
-                                                                  {GL_DEPTH_COMPONENT24, 4},
-                                                                  {GL_DEPTH_COMPONENT32F, 4},
-                                                                  {GL_RGB16F, 6},
-                                                                  {GL_RGBA16F, 8},
-                                                                  {GL_RG32F, 8},
-                                                                  {GL_RGB32F, 12},
-                                                                  {GL_RGBA32F, 16}}}) {
+    for (const auto& [format, bytes] : std::to_array<std::pair<Rhi::StorageFormat, std::size_t>>(
+             {{Rhi::StorageFormat::R8Unorm, 1},
+              {Rhi::StorageFormat::R16F, 2},
+              {Rhi::StorageFormat::RG8Unorm, 2},
+              {Rhi::StorageFormat::RGB8Unorm, 3},
+              {Rhi::StorageFormat::RGB8Srgb, 3},
+              {Rhi::StorageFormat::R32F, 4},
+              {Rhi::StorageFormat::RG16F, 4},
+              {Rhi::StorageFormat::RGBA8Unorm, 4},
+              {Rhi::StorageFormat::RGBA8Srgb, 4},
+              {Rhi::StorageFormat::RGB10A2Unorm, 4},
+              {Rhi::StorageFormat::Depth24, 4},
+              {Rhi::StorageFormat::Depth24Stencil8, 4},
+              {Rhi::StorageFormat::Depth32F, 4},
+              {Rhi::StorageFormat::RGB16F, 6},
+              {Rhi::StorageFormat::RGBA16F, 8},
+              {Rhi::StorageFormat::RG32F, 8},
+              {Rhi::StorageFormat::RGB32F, 12},
+              {Rhi::StorageFormat::RGBA32F, 16}})) {
         desc.width = desc.height = desc.layers = 1;
-        desc.internal_format = format;
+        desc.format = format;
         EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), bytes);
     }
     const auto maximum = std::numeric_limits<std::size_t>::max();
-    desc.internal_format = 0;
+    desc.format = Rhi::StorageFormat::BC7Unorm;
+    desc.width = 5;
+    desc.height = 3;
+    EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 32u);
+    EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 64u);
+    desc.format = Rhi::StorageFormat::Unknown;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), maximum);
-    desc.internal_format = GL_RGBA32F;
+    desc.format = Rhi::StorageFormat::RGBA32F;
     desc.width = desc.height = desc.layers = std::numeric_limits<Luminumbra::u32>::max();
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), maximum);
-    desc.internal_format = GL_R8;
+    desc.format = Rhi::StorageFormat::R8Unorm;
     desc.layers = 1;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), maximum);
     desc.width = 0;
@@ -15490,10 +15528,8 @@ TEST(RenderSmokeTest, VolumeTextureLedgerCountsDepthMipsAndRejectsInvalidExtents
     RenderResourceRegistry resources;
     TextureDesc desc;
     desc.width = desc.height = desc.depth = 4;
-    desc.internal_format = GL_RGBA16F;
-    desc.format = GL_RGBA;
-    desc.type = GL_FLOAT;
-    desc.wrap_r = GL_CLAMP_TO_EDGE;
+    desc.format = Rhi::StorageFormat::RGBA16F;
+    desc.wrap_r = Rhi::SamplerWrap::ClampToEdge;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 512u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 584u);
     const auto texture = resources.create_texture("volume", desc);
@@ -15609,7 +15645,7 @@ TEST(RhiMigration, ParityTargetUnwind) {
         expected_ao[i] = static_cast<float>(i + 1) / 128.f;
     glTextureSubImage2D(image, 0, 0, 0, 11, 7, GL_RED, GL_FLOAT, expected_ao.data());
 
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, pipeline.gbuffer().fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(pipeline.gbuffer()));
     glBindFramebuffer(GL_READ_FRAMEBUFFER, blur_fbo);
     glReadBuffer(GL_NONE);
     glActiveTexture(GL_TEXTURE3);
@@ -15630,7 +15666,7 @@ TEST(RhiMigration, ParityTargetUnwind) {
             EXPECT_FALSE(resources.owns_texture(key));
         }
         EXPECT_EQ(DiagnosticScene::state(GL_DRAW_FRAMEBUFFER_BINDING),
-                  static_cast<GLint>(pipeline.gbuffer().fbo_id));
+                  static_cast<GLint>(RenderProbe::Framebuffer(pipeline.gbuffer())));
         EXPECT_EQ(DiagnosticScene::state(GL_READ_FRAMEBUFFER_BINDING),
                   static_cast<GLint>(blur_fbo));
         EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_NONE);
@@ -15778,12 +15814,10 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
     TextureDesc desc;
     desc.width = 32;
     desc.height = 24;
-    desc.internal_format = GL_RGBA8;
-    desc.format = GL_RGBA;
-    desc.type = GL_UNSIGNED_BYTE;
+    desc.format = Rhi::StorageFormat::RGBA8Unorm;
     ASSERT_TRUE(targets.create_texture("actual", desc));
     FboDesc fbo;
-    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "actual"}};
+    fbo.attachments = {{Rhi::AttachmentAspect::Color0, "actual"}};
     ASSERT_TRUE(targets.create_fbo("actual", fbo));
     GLuint lut = 0;
     for (const auto& entry : pipeline.allocation_ledger())
@@ -15902,20 +15936,19 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
     TextureDesc desc;
     desc.width = 8;
     desc.height = 6;
-    desc.internal_format = GL_RGBA16F;
-    desc.format = GL_RGBA;
-    desc.type = GL_FLOAT;
+    desc.format = Rhi::StorageFormat::RGBA16F;
     desc.lifetime = ResourceLifetime::History;
     const auto texture = resources.create_texture("history", desc);
     ASSERT_TRUE(texture);
     RenderbufferDesc depth;
     depth.width = desc.width;
     depth.height = desc.height;
-    depth.internal_format = GL_DEPTH_COMPONENT32F;
+    depth.format = Rhi::StorageFormat::Depth32F;
     const auto renderbuffer = resources.create_renderbuffer("depth", depth);
     ASSERT_TRUE(renderbuffer);
     FboDesc fbo;
-    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "history"}, {GL_DEPTH_ATTACHMENT, "depth"}};
+    fbo.attachments = {{Rhi::AttachmentAspect::Color0, "history"},
+                       {Rhi::AttachmentAspect::Depth, "depth", Rhi::ResourceKind::DepthAttachment}};
     const auto target = resources.create_fbo("target", fbo);
     ASSERT_TRUE(target);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
@@ -15936,21 +15969,18 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
     desc.width = 0;
     EXPECT_FALSE(resources.create_texture("invalid", desc));
     desc.width = 8;
-    desc.internal_format = std::numeric_limits<Luminumbra::u32>::max();
-    glDisable(GL_DEBUG_OUTPUT); // This invalid format deliberately provokes a driver error.
+    desc.format = static_cast<Rhi::StorageFormat>(255);
     const auto failed_texture = resources.create_texture("failed", desc);
-    glEnable(GL_DEBUG_OUTPUT);
     EXPECT_FALSE(failed_texture);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
-    glDisable(GL_DEBUG_OUTPUT); // This invalid extent deliberately provokes a driver error.
     const bool resized =
         resources.resize_texture("history", std::numeric_limits<Luminumbra::u32>::max(), 6);
-    glEnable(GL_DEBUG_OUTPUT);
     EXPECT_FALSE(resized);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
 
-    const std::array replacement{RenderResourceRegistry::TargetExtent{"history", 12, 9},
-                                 RenderResourceRegistry::TargetExtent{"depth", 12, 9}};
+    const std::array replacement{
+        RenderResourceRegistry::TargetExtent{"history", 12, 9},
+        RenderResourceRegistry::TargetExtent{"depth", 12, 9, Rhi::ResourceKind::DepthAttachment}};
     ASSERT_TRUE(resources.replace_targets(replacement));
     EXPECT_EQ(resources.allocated_bytes(), 12u * 9u * 12u);
     ASSERT_TRUE(resources.resize_texture("history", 12, 9));
@@ -16045,7 +16075,7 @@ TEST(RenderSmokeTest, AllocationLedgerCountsOnlyAllocatedReplayAndBuffers) {
     array.width = 5;
     array.height = 3;
     array.layers = 3;
-    array.internal_format = GL_RGBA8;
+    array.format = Rhi::StorageFormat::RGBA8Unorm;
     resources.track_texture_allocation("external", external, array, 3);
     EXPECT_EQ(resources.allocated_bytes(), 0u);
     glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &external);
@@ -16054,7 +16084,9 @@ TEST(RenderSmokeTest, AllocationLedgerCountsOnlyAllocatedReplayAndBuffers) {
     resources.track_texture_allocation("external", external, array, 3);
     EXPECT_EQ(resources.allocated_bytes(), GlTextureAllocationBytes(external));
     EXPECT_EQ(resources.allocated_bytes(), 216u);
-    EXPECT_EQ(resources.allocation_ledger().size(), 1u);
+    const auto external_ledger = resources.allocation_ledger();
+    ASSERT_EQ(external_ledger.size(), 1u);
+    EXPECT_EQ(external_ledger.front().format, array.format);
     glDeleteTextures(1, &external);
     external = 0;
     EXPECT_TRUE(resources.allocation_ledger().empty());
@@ -16240,7 +16272,7 @@ TEST(RenderSmokeTest, SettledPreparationHasNoScratchAllocationsAndPreservesSubmi
     reference.resize(32);
     const auto read_albedo = [&] {
         std::array<unsigned char, 32 * 32 * 4> pixels{};
-        glGetTextureImage(pipeline.gbuffer().albedo_texture,
+        glGetTextureImage(RenderProbe::Name(pipeline.gbuffer(), pipeline.gbuffer().albedo()),
                           0,
                           GL_RGBA,
                           GL_UNSIGNED_BYTE,
@@ -16508,16 +16540,17 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
     ctx.screen_width = 96;
     ctx.screen_height = 64;
     ctx.registry = &passes.resources;
+    ctx.occlusion = passes.ssao.ssao().targets;
     ctx.isolation = &isolation;
     ctx.taau_jitter_ndc = jitter;
     ctx.light_space_matrices = &light_matrices;
-    ctx.screen_quad_vao = passes.quad;
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, passes.quad);
     ctx.point_lights = &point_lights;
-    ctx.lit_scene.id = passes.lighting.lighting_fbo().fbo_id;
-    ctx.gbuffer_depth.id = passes.gbuffer.gbuffer().depth_texture;
-    ctx.gbuffer_position.id = passes.gbuffer.gbuffer().position_texture;
-    ctx.gbuffer_normal.id = passes.gbuffer.gbuffer().normal_texture;
-    ctx.gbuffer_albedo.id = passes.gbuffer.gbuffer().albedo_texture;
+    ctx.fullscreen.scene = passes.lighting.lighting_fbo().scene;
+    ctx.fullscreen.sampled_depth = passes.gbuffer.gbuffer().depth();
+    ctx.gbuffer_position = passes.gbuffer.gbuffer().position();
+    ctx.gbuffer_normal = passes.gbuffer.gbuffer().normal();
+    ctx.gbuffer_albedo = passes.gbuffer.gbuffer().albedo();
     ctx.sky_lut_ready = true;
     // Change modes on this same camera/pipeline so the published planes must
     // follow a plane-only change. Preview/refusal policy is covered
@@ -16639,6 +16672,7 @@ struct ControlledSkyCapture {
     static constexpr int height = 180;
     static constexpr std::size_t channels = static_cast<std::size_t>(width) * height * 3u;
     DisplayProbe display{width, height};
+    RenderResourceRegistry sky_resources;
     SkyboxPass pass;
     SkyAtmosphereLut atmosphere;
     Camera camera;
@@ -16665,7 +16699,7 @@ struct ControlledSkyCapture {
     void Init(bool gpu) {
         pass.init_shader(SourceRoot());
         ASSERT_TRUE(pass.shader()->IsValid());
-        pass.init_geometry();
+        pass.init_geometry(&sky_resources);
         atmosphere.set_gpu_skyview_enabled(gpu);
         ASSERT_TRUE(atmosphere.initialize(-ComputeSunGeometry(0.04f, 0.0f).direction));
         glGenFramebuffers(1, &framebuffer);
@@ -16700,6 +16734,7 @@ struct ControlledSkyCapture {
         const auto sun = ComputeSunGeometry(time_of_day, declination);
         (void)atmosphere.refresh_sky_view(-sun.direction);
         RenderContext ctx;
+        ctx.registry = &sky_resources;
         ctx.screen_width = width;
         ctx.screen_height = height;
         ctx.sun.direction = sun.direction;
@@ -16709,8 +16744,10 @@ struct ControlledSkyCapture {
         ctx.moon_direction = -sun.direction;
         ctx.moon_illumination = moon_illumination;
         ctx.sky_lut_ready = use_lut;
-        ctx.sky_view_lut.id = bright ? bright_lut : atmosphere.sky_view_texture();
-        ctx.transmittance_lut.id = atmosphere.transmittance_texture();
+        ctx.sky_view = RenderProbe::Texture(
+            ctx, "sky_view_lut", bright ? bright_lut : atmosphere.sky_view_texture());
+        ctx.transmittance =
+            RenderProbe::Texture(ctx, "transmittance_lut", atmosphere.transmittance_texture());
         ctx.weather_state = &weather;
         ctx.isolation = &isolation;
         ctx.skybox_draw_counter = &draws;
@@ -17296,17 +17333,17 @@ TEST(RenderSmokeTest, DiagnosticReadbackDecodesAndNormalizesWhileRestoringState)
     glBindTexture(GL_TEXTURE_2D, targets.texture());
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 2, GL_RGBA_INTEGER, GL_UNSIGNED_INT, ids.data());
     const std::array<unsigned char, 8> normal{255, 128, 0, 17, 255, 255, 0, 251};
-    glBindTexture(GL_TEXTURE_2D, gbuffer.normal_texture);
+    glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(gbuffer, gbuffer.normal()));
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, normal.data());
     const std::array<unsigned char, 8> albedo{0, 51, 102, 255, 153, 204, 255, 255};
-    glBindTexture(GL_TEXTURE_2D, gbuffer.albedo_texture);
+    glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(gbuffer, gbuffer.albedo()));
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, albedo.data());
     const std::array<float, 2> depth{.25f, .75f};
-    glBindTexture(GL_TEXTURE_2D, gbuffer.depth_texture);
+    glBindTexture(GL_TEXTURE_2D, RenderProbe::DepthImage(gbuffer));
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 2, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
     glBindTexture(GL_TEXTURE_2D, 0);
     // Preserve both source FBO read-buffer choices and an unrelated caller FBO.
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
     glReadBuffer(GL_COLOR_ATTACHMENT3);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, targets.framebuffer());
     glReadBuffer(GL_NONE);
@@ -17365,7 +17402,8 @@ TEST(RenderSmokeTest, DiagnosticReadbackDecodesAndNormalizesWhileRestoringState)
     GLuint incomplete = 0;
     glGenFramebuffers(1, &incomplete);
     GBuffer missing;
-    missing.fbo_id = incomplete;
+    missing.owner = &resources;
+    missing.target = RenderProbe::Resources::import_target(resources, "incomplete", incomplete);
     DiagnosticGlSource refused(missing, targets, {1, 2});
     std::array<float, 2> refused_depth{};
     EXPECT_FALSE(refused.read_aov(DiagnosticAov::Depth, refused_depth));
@@ -17386,7 +17424,7 @@ TEST(RenderSmokeTest, DiagnosticReadbackDecodesAndNormalizesWhileRestoringState)
     EXPECT_EQ(static_cast<GLuint>(actual), pack);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glDeleteBuffers(1, &pack);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
     glGetIntegerv(GL_READ_BUFFER, &actual);
     EXPECT_EQ(actual, GL_COLOR_ATTACHMENT3);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, targets.framebuffer());
@@ -17613,16 +17651,15 @@ TEST(RenderSmokeTest, ScenarioCaptureRequiresForwardStorageOnlyForSubmittedGeome
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STATIC_DRAW);
     Camera camera;
     RenderContext ctx;
+    ctx.registry = &resources;
     ctx.screen_width = 32;
     ctx.screen_height = 32;
-    ctx.screen_quad_vao = vao;
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, vao);
     ctx.camera = &camera;
     ctx.view = camera.GetViewMatrix();
     ctx.projection = camera.GetProjectionMatrix(32, 32);
-    ctx.lit_scene = FboHandle{lighting.lighting_fbo().fbo_id, true};
-    ctx.lit_scene_depth = RenderbufferHandle{lighting.lighting_fbo().depth_texture};
-    ctx.opaque_scene = TextureHandle{lighting.lighting_fbo().opaque_color_texture};
-    ctx.gbuffer_depth = TextureHandle{gbuffer.gbuffer().depth_texture};
+    ctx.fullscreen.scene = lighting.lighting_fbo().scene;
+    ctx.fullscreen.sampled_depth = gbuffer.gbuffer().depth();
     const auto overflow_count = std::numeric_limits<Luminumbra::u32>::max();
     for (const auto& counts :
          std::array<std::vector<Luminumbra::u32>, 6>{{{},
@@ -17634,7 +17671,9 @@ TEST(RenderSmokeTest, ScenarioCaptureRequiresForwardStorageOnlyForSubmittedGeome
         WaterPassInput input;
         for (const auto count : counts) {
             input.draw_items.push_back(
-                {.model = glm::mat4(1), .vao_id = vao, .element_count = count});
+                {.model = glm::mat4(1),
+                 .geometry = Rhi::Gl::Resources::import_geometry(resources, "water", vao),
+                 .element_count = count});
         }
         // Use the same deferred-only owner as scenario capture. No forward
         // storage is available; an actual submission must still refuse.
@@ -17644,7 +17683,7 @@ TEST(RenderSmokeTest, ScenarioCaptureRequiresForwardStorageOnlyForSubmittedGeome
         ASSERT_TRUE(scope->attach(gbuffer.gbuffer(), {32, 32}));
         scope->detach();
         ASSERT_TRUE(frame.ready());
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glViewport(0, 0, 32, 32);
         const auto stats = water.execute(ctx, input, camera);
         const bool submitted = std::find(counts.begin(), counts.end(), 3u) != counts.end();
@@ -17667,7 +17706,7 @@ TEST(RenderSmokeTest, ScenarioCaptureRequiresForwardStorageOnlyForSubmittedGeome
     const std::vector<GlassPaneItem> panes(1);
     GlassOitPassInput glass_input;
     glass_input.glass_items = &panes;
-    glass_input.glass_vao = vao;
+    glass_input.pane = RenderProbe::Pane(resources, vao);
     glass_input.root_path = SourceRoot();
     for (const bool draw_glass : {false, true}) {
         DiagnosticFrameCapture frame({32, 32});
@@ -18203,7 +18242,9 @@ TEST(RenderSmokeTest, TimedScenarioPublicHookPublishesSiblingBundlesAndKeepsLega
         }
         auto started = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         RuntimeReadinessReport readiness;
+        Luminumbra::Rendering::Rhi::WindowHost window_host;
         auto runner = CreateScenarioRunner({.window = glfwGetCurrentContext(),
+                                            .window_host = window_host,
                                             .root_dir = root,
                                             .root_path_str = root_text,
                                             .scenario_config = config,
@@ -18373,7 +18414,9 @@ TEST(RenderSmokeTest, TimedScenarioLegacyWaterCoverageRequiresCurrentEvidenceOnl
         TimedCaptureResult result;
         auto started = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         RuntimeReadinessReport readiness;
+        Luminumbra::Rendering::Rhi::WindowHost window_host;
         auto runner = CreateScenarioRunner({.window = glfwGetCurrentContext(),
+                                            .window_host = window_host,
                                             .root_dir = root,
                                             .root_path_str = root_text,
                                             .scenario_config = config,
@@ -19450,8 +19493,9 @@ TEST(RenderSmokeTest, WaterPreparationCountsActualWritesForDryGlassCaptureAndWat
         nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
     entt::registry registry;
     Camera camera({8, 12, 8}, {0, 1, 0}, -90, -89);
-    WaterPreparationGlCalls calls(pipeline.water_caustics_texture(),
-                                  pipeline.lighting_fbo().opaque_color_texture);
+    WaterPreparationGlCalls calls(
+        pipeline.water_caustics_texture(),
+        RenderProbe::Name(pipeline.lighting_fbo(), pipeline.lighting_fbo().scene.opaque));
     const auto render = [&](unsigned caustics, unsigned copies) {
         calls.caustics_draws = 0;
         calls.opaque_copies = 0;
@@ -19508,9 +19552,10 @@ TEST(RenderSmokeTest, WaterCausticsRegenerateIdenticallyAfterSkippedFrames) {
     GLint quad_vao = 0;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &quad_vao);
     RenderContext ctx;
+    ctx.registry = &resources;
     ctx.screen_width = 32;
     ctx.screen_height = 32;
-    ctx.screen_quad_vao = static_cast<GLuint>(quad_vao);
+    ctx.fullscreen.quad = RenderProbe::Quad(ctx, static_cast<GLuint>(quad_vao));
     Camera camera;
     const auto sample = [&](float time, bool capture) {
         ctx.time_seconds = time;
@@ -19535,7 +19580,7 @@ TEST(RenderSmokeTest, WaterCausticsRegenerateIdenticallyAfterSkippedFrames) {
         WaterPassInput invalid;
         invalid.draw_items.push_back(
             {.model = glm::mat4(1),
-             .vao_id = 0,
+             .geometry = {},
              .element_count = std::numeric_limits<Luminumbra::u32>::max()});
         water.execute(ctx, invalid, camera);
         EXPECT_FALSE(water.caustics_valid());
@@ -20327,9 +20372,7 @@ TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
     TextureDesc texture_desc{};
     texture_desc.width = 8;
     texture_desc.height = 8;
-    texture_desc.internal_format = GL_RGBA8;
-    texture_desc.format = GL_RGBA;
-    texture_desc.type = GL_UNSIGNED_BYTE;
+    texture_desc.format = Rhi::StorageFormat::RGBA8Unorm;
     const auto texture = registry.create_texture("label_color", texture_desc);
     ASSERT_TRUE(texture);
     EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, Rhi::Gl::Resources::name(registry, texture)),
@@ -20340,15 +20383,16 @@ TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
     EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, Rhi::Gl::Resources::name(registry, explicit_texture)),
               "label.explicit_texture");
     const auto depth = registry.create_renderbuffer(
-        "label_depth", {.width = 8, .height = 8, .internal_format = GL_DEPTH_COMPONENT24});
+        "label_depth", {.width = 8, .height = 8, .format = Rhi::StorageFormat::Depth24});
     ASSERT_TRUE(depth);
     EXPECT_EQ(ReadGlObjectLabel(GL_RENDERBUFFER, Rhi::Gl::Resources::name(registry, depth)),
               "resource.label_depth");
     FboDesc fbo_desc{};
-    fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "label_color"},
-                            {GL_COLOR_ATTACHMENT1, "label_explicit"},
-                            {GL_DEPTH_ATTACHMENT, "label_depth"}};
-    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    fbo_desc.attachments = {
+        {Rhi::AttachmentAspect::Color0, "label_color"},
+        {Rhi::AttachmentAspect::Color1, "label_explicit"},
+        {Rhi::AttachmentAspect::Depth, "label_depth", Rhi::ResourceKind::DepthAttachment}};
+    fbo_desc.draw_buffers = {Rhi::AttachmentAspect::Color0, Rhi::AttachmentAspect::Color1};
     const auto framebuffer = registry.create_fbo("label_fbo", fbo_desc);
     ASSERT_TRUE(framebuffer);
     EXPECT_EQ(ReadGlObjectLabel(GL_FRAMEBUFFER, Rhi::Gl::Resources::name(registry, framebuffer)),

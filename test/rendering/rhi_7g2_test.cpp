@@ -1,6 +1,7 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
 #include "rendering/Mesh.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rhi_7g_fixture.h"
@@ -120,7 +121,8 @@ struct SkinScene : DeferredScene {
         bones = pose(animated);
         bones.resize(static_cast<std::size_t>(length));
         ctx.frozen_replay = external;
-        ctx.skinned_textures = {normal == -2 ? 0u : skin};
+        ctx.skinned_textures =
+            RenderProbe::Array(*ctx.registry, "skinned_textures", normal == -2 ? 0u : skin);
         ctx.skinned_normal_layer = normal;
         DiagnosticTargets targets;
         DiagnosticDrawTable table;
@@ -137,7 +139,7 @@ struct SkinScene : DeferredScene {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glEnable(GL_CULL_FACE);
-        SkinProbe probe(buffer, ctx.skinned_textures.id ? skin : layers);
+        SkinProbe probe(buffer, RenderProbe::Name(ctx, ctx.skinned_textures) ? skin : layers);
         const auto stats = external ? pass.execute_external(ctx, entities, input)
                                     : pass.execute(ctx, entities, input, {.cull_enabled = GL_TRUE});
         EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
@@ -176,7 +178,7 @@ struct SkinScene : DeferredScene {
             EXPECT_GT(pixels.depth[centre], 0);
             EXPECT_EQ(pixels.normal[centre][3], 17);
             EXPECT_NE(pixels.motion[centre], Pair{});
-            if (ctx.skinned_textures.id) {
+            if (RenderProbe::Name(ctx, ctx.skinned_textures)) {
                 EXPECT_EQ(pixels.albedo[centre][0], 44);
                 EXPECT_EQ(pixels.albedo[centre][1], 172);
                 EXPECT_EQ(pixels.albedo[centre][2], 224);
@@ -244,7 +246,8 @@ TEST(GBufferDraw, SkinLodSwitchesGeometryAndUploadsOnlyRetainedMatrices) {
     scene.resize(1);
     scene.select(FarWorldMode::Legacy);
     scene.camera.Position = glm::vec3(0.0f);
-    scene.ctx.skinned_textures = {scene.skin};
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
     const auto bones = SkinScene::pose(true);
     scene.entities.get<Player>(scene.visible).palette = bones;
     const auto buffer = scene.pass.joint_palette_ssbo();
@@ -278,7 +281,8 @@ TEST(LodCrossfade, SkinnedLodsCountBothLevelsUntilOptOut) {
     scene.resize(1);
     scene.select(FarWorldMode::Legacy);
     scene.camera.Position = glm::vec3(0.0f);
-    scene.ctx.skinned_textures = {scene.skin};
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
     scene.ctx.temporal_resolve = true;
     scene.ctx.lod_crossfade_all = true;
     const auto render = [&](float depth, unsigned draws, unsigned indices) {
@@ -360,7 +364,7 @@ TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {
     refused(missing);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     refused(valid);
-    glBindFramebuffer(GL_FRAMEBUFFER, scene.pass.gbuffer().fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(scene.pass.gbuffer()));
     // Restore a valid actor after rejection and verify the preallocated capacity.
     ASSERT_TRUE(encoder.draw_skinned(valid));
     EXPECT_EQ(joins, 1u);

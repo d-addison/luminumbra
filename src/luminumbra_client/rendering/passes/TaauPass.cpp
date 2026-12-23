@@ -2,6 +2,7 @@
 #include "../FarWorldReplay.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../PassShaderLayouts.h"
 #include "../RenderResourceRegistry.h"
@@ -43,7 +44,7 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
                                         Rhi::Sampling::LinearClamp,
                                         "taau.history",
                                         Rhi::ColorUse::History);
-        Rhi::publish_texture(registry, m_images[i], m_history[i]);
+        m_history[i] = Rhi::Gl::Resources::name(registry, m_images[i]);
     }
     m_history_write = 0;
     invalidate_history(HistoryReset::FirstVisibility);
@@ -81,7 +82,7 @@ bool TaauPass::prepare_replay(RenderResourceRegistry& registry) {
     replay.lifetime = ResourceLifetime::Persistent; // Replay scratch holds no frame history.
     replay.debug_label = "taau.replay_output";
     m_scratch = Rhi::create_scratch(registry, "taau_replay_output", replay);
-    Rhi::publish_texture(registry, m_scratch, m_replay_output);
+    m_replay_output = Rhi::Gl::Resources::name(registry, m_scratch);
     return replay_available();
 }
 

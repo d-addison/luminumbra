@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rendering/passes/ChunkGeometryPool.h"
 #include "rendering/rhi/GBufferDraw.h"
 #include "rendering/rhi/gl/Resources.h"
@@ -34,7 +35,7 @@ struct TerrainScene : DeferredScene {
         }
         input.submit_terrain_chunks = [this](const glm::vec4(&)[6]) {
             EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING),
-                      static_cast<GLint>(pass.gbuffer().fbo_id));
+                      static_cast<GLint>(RenderProbe::Framebuffer(pass.gbuffer())));
             EXPECT_EQ(state(GL_DEPTH_FUNC), GL_GREATER);
             EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
             EXPECT_EQ(state(GL_DEPTH_WRITEMASK), GL_TRUE);
@@ -74,12 +75,13 @@ struct TerrainScene : DeferredScene {
         ctx.frozen_replay = external;
         const auto& g = pass.gbuffer();
         // Simulate a previous decal pass narrowing the outputs, with stale motion and depth.
-        glNamedFramebufferDrawBuffer(g.fbo_id, GL_COLOR_ATTACHMENT2);
+        glNamedFramebufferDrawBuffer(RenderProbe::Framebuffer(g), GL_COLOR_ATTACHMENT2);
         constexpr std::array<float, 4> poison{1, 1, 1, 1};
-        glClearTexImage(g.motion_vector_texture, 0, GL_RG, GL_FLOAT, poison.data());
-        if (g.authored_texture)
-            glClearTexImage(g.authored_texture, 0, GL_RGBA, GL_FLOAT, poison.data());
-        glClearTexImage(g.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, poison.data());
+        glClearTexImage(RenderProbe::Name(g, g.motion()), 0, GL_RG, GL_FLOAT, poison.data());
+        if (RenderProbe::Name(g, g.authored()))
+            glClearTexImage(
+                RenderProbe::Name(g, g.authored()), 0, GL_RGBA, GL_FLOAT, poison.data());
+        glClearTexImage(RenderProbe::DepthImage(g), 0, GL_DEPTH_COMPONENT, GL_FLOAT, poison.data());
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         glClearDepth(1);
@@ -211,9 +213,10 @@ TEST(GBufferDraw, RefusesStaleForeignIncompleteAndFeedbackBeforeClear) {
     auto wrong_shape = stage;
     wrong_shape.samples.terrain = stage.samples.material;
     EXPECT_FALSE(encoder.begin_gbuffer(wrong_shape));
-    glNamedFramebufferTexture(g.fbo_id, GL_COLOR_ATTACHMENT4, 0, 0);
+    glNamedFramebufferTexture(RenderProbe::Framebuffer(g), GL_COLOR_ATTACHMENT4, 0, 0);
     EXPECT_FALSE(encoder.begin_gbuffer(stage));
-    glNamedFramebufferTexture(g.fbo_id, GL_COLOR_ATTACHMENT4, g.motion_vector_texture, 0);
+    glNamedFramebufferTexture(
+        RenderProbe::Framebuffer(g), GL_COLOR_ATTACHMENT4, RenderProbe::Name(g, g.motion()), 0);
     auto& shader = *scene.pass.geometry_shader();
     const auto original = *shader.DeclaredLayout();
     auto missing = original;

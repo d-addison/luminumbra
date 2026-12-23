@@ -3,6 +3,7 @@
 #include "HistoryStorage.h"
 #include "RenderResourceHandles.h"
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -12,9 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
-// The registry owns storage and typed handles on the context thread. GL-only
-// descriptors, allocation accounting and per-frame aliases remain for the
-// unconverted passes. Only checked handles cross the RHI command boundary.
+// The registry owns storage and typed handles on the context thread.
+// Backend allocation and attachment calls stay in the device implementation.
 
 namespace Luminumbra::Rendering {
 
@@ -30,19 +30,17 @@ enum class ResourceLifetime : u8 {
 struct TextureDesc {
     u32 width = 0;
     u32 height = 0;
-    u32 depth = 0;           // Nonzero selects GL_TEXTURE_3D; layers must then be 1.
-    u32 layers = 1;          // > 1 => GL_TEXTURE_2D_ARRAY (e.g. the shadow atlas)
-    u32 internal_format = 0; // raw GL internal format (e.g. GL_RGBA16F)
-    u32 format = 0;          // raw GL pixel format for the (null) upload
-    u32 type = 0;            // raw GL pixel type
-    u32 min_filter = 0;      // raw GL enums; 0 = leave default
-    u32 mag_filter = 0;
-    u32 wrap_s = 0;
-    u32 wrap_t = 0;
-    u32 wrap_r = 0;
-    bool depth_compare = false; // GL_COMPARE_REF_TO_TEXTURE (shadow atlas)
+    u32 depth = 0; // A nonzero volume depth requires a single layer.
+    u32 layers = 1;
+    Rhi::StorageFormat format = Rhi::StorageFormat::Unknown;
+    Rhi::SamplerFilter min_filter = Rhi::SamplerFilter::Default;
+    Rhi::SamplerFilter mag_filter = Rhi::SamplerFilter::Default;
+    Rhi::SamplerWrap wrap_s = Rhi::SamplerWrap::Default;
+    Rhi::SamplerWrap wrap_t = Rhi::SamplerWrap::Default;
+    Rhi::SamplerWrap wrap_r = Rhi::SamplerWrap::Default;
+    Rhi::SamplerCompare compare = Rhi::SamplerCompare::Disabled;
     bool has_border_color = false;
-    float border_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> border_color{};
     ResourceLifetime lifetime = ResourceLifetime::Persistent;
     // Descriptive metadata shared with the RHI-backed path.
     // load/store: what a frame does with the contents ("clear", "load", "dont_care").
@@ -52,28 +50,26 @@ struct TextureDesc {
     const char* debug_label = nullptr;
 };
 
-// A registry-owned renderbuffer descriptor (e.g. the lighting
-// FBO's GL_DEPTH_COMPONENT24 depth attachment). Renderbuffers are non-samplable
-// GPU storage attached via glFramebufferRenderbuffer.
+// Attachment-only depth storage cannot be sampled.
 struct RenderbufferDesc {
     u32 width = 0;
     u32 height = 0;
-    u32 internal_format = 0; // raw GL internal format (e.g. GL_DEPTH_COMPONENT24)
+    Rhi::StorageFormat format = Rhi::StorageFormat::Unknown;
     const char* expected_layout = "depth_attachment";
     const char* debug_label = nullptr;
 };
 
 struct FboAttachment {
-    u32 attachment_point = 0; // raw GL enum (GL_COLOR_ATTACHMENT0 + i / GL_DEPTH_ATTACHMENT /...)
-    std::string texture_name; // an OWNED texture OR renderbuffer name in this registry
-                              // (attach_fbo resolves textures first, then renderbuffers)
+    Rhi::AttachmentAspect aspect = Rhi::AttachmentAspect::Color0;
+    std::string name;
+    Rhi::ResourceKind kind = Rhi::ResourceKind::Texture;
 };
 
 struct FboDesc {
     std::vector<FboAttachment> attachments;
-    std::vector<u32>
-        draw_buffers;      // explicit glDrawBuffers order; empty + !no_color = single COLOR0
-    bool no_color = false; // depth-only FBO (glDrawBuffer(GL_NONE)), e.g. the shadow atlas
+    // Empty selects Color0 unless this is a depth-only target.
+    std::vector<Rhi::AttachmentAspect> draw_buffers;
+    bool no_color = false;
     const char* debug_label = nullptr;
 };
 
@@ -120,9 +116,12 @@ public:
         AllocationKind kind;
         u32 gl_id;
         std::size_t bytes;
+        Rhi::StorageFormat format = Rhi::StorageFormat::Unknown;
     };
     // Logical storage estimates exclude driver overhead. Unknown formats and
     // arithmetic overflow saturate to SIZE_MAX instead of undercounting.
+    // Bytes per texel, or per compressed block for block formats.
+    static std::size_t format_bytes(Rhi::StorageFormat format);
     static std::size_t texture_allocation_bytes(const TextureDesc& desc, u32 mip_levels = 1);
     // External owners retain GL lifetime. Tracked handles/counters must remain
     // alive at stable addresses during ledger queries. Zero means released.
@@ -131,6 +130,9 @@ public:
                                   const TextureDesc& desc,
                                   u32 mip_levels = 1);
     void track_buffer_allocation(std::string_view name, const u32& gl_id, std::size_t bytes);
+    // A typed buffer generation may be retired before the next ledger snapshot.
+    void
+    track_buffer_allocation(std::string_view name, Rhi::BufferHandle buffer, std::size_t bytes);
     void track_backing_allocation(std::string_view name, const std::size_t& bytes);
     void record_buffer_allocation(u32 gl_id, std::size_t bytes);
     void forget_buffer_allocation(u32 gl_id);
@@ -153,6 +155,7 @@ public:
         std::string_view name;
         u32 width;
         u32 height;
+        Rhi::ResourceKind kind = Rhi::ResourceKind::Texture;
     };
     // Render-thread transaction, bounded to 32 attachments. All referencing FBOs
     // must be wholly contained in this group. Failure retains every old object;
@@ -166,9 +169,8 @@ public:
     Rhi::TextureHandle create_texture(std::string_view name, const TextureDesc& desc);
     Rhi::DepthHandle create_renderbuffer(std::string_view name, const RenderbufferDesc& desc);
     Rhi::TargetHandle create_fbo(std::string_view name, const FboDesc& desc);
-    // Delete + recreate the named owned texture's storage at the new size
-    // (same desc otherwise) and re-attach every owned FBO that references it.
-    // Contents are NOT preserved (matches the pre-registry resize behavior).
+    // Redefine a standalone texture in place and refresh its target handles.
+    // Contents are discarded. Resize multi-attachment targets through replace_targets.
     bool resize_texture(std::string_view name, u32 new_width, u32 new_height);
     // Destroy one owned entry (texture or fbo) / all owned entries. Owned GL
     // objects are deleted HERE and nowhere else — the ownership contract.
@@ -230,6 +232,7 @@ private:
     };
 
     bool redefine_texture(OwnedTexture& owned, u32 width, u32 height);
+    bool valid_fbo(const FboDesc& desc) const;
     bool attach_fbo(OwnedFbo& fbo_entry); // (re)binds attachments per desc
 
     struct TrackedAllocation {
@@ -237,8 +240,11 @@ private:
         const u32* gl_id;
         const std::size_t* backing_bytes;
         std::size_t bytes;
+        Rhi::BufferHandle buffer{};
+        Rhi::StorageFormat format = Rhi::StorageFormat::Unknown;
+        u32 current_id() const;
         std::size_t current_bytes() const {
-            return backing_bytes ? *backing_bytes : (gl_id && *gl_id ? bytes : 0);
+            return backing_bytes ? *backing_bytes : (current_id() ? bytes : 0);
         }
     };
     std::unordered_map<std::string, TrackedAllocation> m_tracked_allocations;

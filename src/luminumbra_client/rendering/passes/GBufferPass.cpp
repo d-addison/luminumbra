@@ -191,7 +191,7 @@ GBufferPass::ShadowCasterMaterial
 GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
                                     const ShadowCasterView& view) {
     const auto* texture = view.static_model_tex ? view.static_model_tex(batch.basePath) : nullptr;
-    if (texture && view.static_model_texture_array != 0) {
+    if (texture && view.static_model_texture_array) {
         return {.alpha_test = texture->alphaTest ? 3 : 0,
                 .albedo_layer = texture->albedoLayer,
                 .two_sided = texture->doubleSided,
@@ -403,8 +403,9 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
     m_shadowCasterWork = {};
     if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid())
         return;
-    const auto albedo = m_instances.caster_texture(view.static_model_texture_array);
-    if (!Rhi::bind_casters(caster.handle(), m_instances.handle(), view.time_seconds, albedo))
+    const auto albedo = view.static_model_texture_array;
+    if (!Rhi::bind_casters(
+            caster.handle(), m_instances.handle(), view.time_seconds, m_gbuffer.owner, albedo))
         return;
     static_assert(kTreeCasterInstanceBudget / kTreeCasterCascades <= kStaticInstanceCapacity);
     m_shadowCasterWork.candidate_visits = m_shadowCasterPreparedVisits;
@@ -414,6 +415,7 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
         const Rhi::InstanceBatch instances{
             m_instances.handle(), batch.mesh->geometry(), batch.mesh->indexCount, batch.mats};
         if (encoder.draw_casters({caster.handle(),
+                                  m_gbuffer.owner,
                                   albedo,
                                   instances,
                                   material.alpha_test,
@@ -1156,7 +1158,8 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             capture->abort();
         return stats;
     };
-    if (!resources || (m_gbuffer.owner && m_gbuffer.owner != resources) ||
+    if (!resources || (ctx.gbuffer_fbo && ctx.gbuffer_fbo != m_gbuffer.target) ||
+        (m_gbuffer.owner && m_gbuffer.owner != resources) ||
         (m_gbuffer.target && !resources->valid(m_gbuffer.target)))
         return refuse_target();
     const bool authored = input.authored_draws && !input.authored_draws->draws.empty();
@@ -1165,7 +1168,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             ctx.internal_w() != ctx.screen_width || ctx.internal_h() != ctx.screen_height)
             throw std::invalid_argument(
                 "Authored static draws require exact view, scale 1 and TAAU disabled");
-        if (ctx.frozen_replay && (!m_authored_pass || !m_gbuffer.authored_texture))
+        if (ctx.frozen_replay && (!m_authored_pass || !m_gbuffer.authored()))
             throw std::logic_error("Replay cannot allocate authored resources");
         if (!m_authored_pass)
             m_authored_pass = std::make_unique<StaticDrawPass>(input.root_path);
@@ -1176,21 +1179,21 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     }
     // Instanced LMS4 draws use the same linear HDR plane as prefab draws
     // without requiring an inspection camera or disabling temporal rendering.
-    if ((authored || m_mesh_preparation->needsEmission) && !m_gbuffer.authored_texture) {
-        if (ctx.frozen_replay || (!authored && !m_gbuffer.fbo_id))
+    if ((authored || m_mesh_preparation->needsEmission) && !m_gbuffer.authored()) {
+        if (ctx.frozen_replay || (!authored && !m_gbuffer.target))
             return refuse_target();
         DestroyGBufferTargets(m_gbuffer, *resources);
         CreateGBufferTargets(m_gbuffer, *resources, ctx.internal_w(), ctx.internal_h(), true);
     }
     // An authored view can create the first target on entry.
-    if (!m_gbuffer.fbo_id)
+    if (!m_gbuffer.target)
         return refuse_target();
     const Camera& camera = *ctx.camera;
 
     const Rhi::GBufferBegin stage{*resources,
                                   m_gbuffer.target,
                                   {ctx.internal_w(), ctx.internal_h()},
-                                  m_gbuffer.authored_texture != 0,
+                                  static_cast<bool>(m_gbuffer.authored()),
                                   ctx.gbuffer_samples(*resources)};
     if (!Rhi::current_device().graphics().begin_gbuffer(stage))
         return refuse_target();
@@ -1848,8 +1851,9 @@ void GBufferPass::plan_held_shadows(std::span<const bool> active,
 }
 
 void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view) {
-    const auto albedo = m_instances.caster_texture(view.static_model_texture_array);
-    if (!Rhi::bind_casters(caster.handle(), m_instances.handle(), view.time_seconds, albedo)) {
+    const auto albedo = view.static_model_texture_array;
+    if (!Rhi::bind_casters(
+            caster.handle(), m_instances.handle(), view.time_seconds, m_gbuffer.owner, albedo)) {
         return;
     }
     auto& encoder = Rhi::current_device().graphics();
@@ -1868,6 +1872,7 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
         const Rhi::InstanceBatch batch{
             m_instances.handle(), mesh->geometry(), mesh->indexCount, {&prop.model, 1}};
         if (encoder.draw_casters({caster.handle(),
+                                  m_gbuffer.owner,
                                   albedo,
                                   batch,
                                   texture && texture->alphaTest ? 3 : 0,
@@ -2478,7 +2483,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                        shader->handle(),
                                        capture || surface,
                                        Rhi::GBufferProducer::Static,
-                                       Rhi::static_samples(*m_gbuffer.owner, input)};
+                                       Rhi::static_samples(input)};
     const glm::mat4 static_view = camera.GetViewMatrix();
     const glm::vec2 static_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 static_proj =

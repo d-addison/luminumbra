@@ -33,30 +33,25 @@ AssetTexture::upload(int width, int height, int channels, std::span<const unsign
     desc.height = static_cast<u32>(height);
     switch (channels) {
         case 1:
-            desc.format = GL_RED;
-            desc.internal_format = GL_R8;
+            desc.format = StorageFormat::R8Unorm;
             break;
         case 2:
-            desc.format = GL_RG;
-            desc.internal_format = GL_RG8;
+            desc.format = StorageFormat::RG8Unorm;
             break;
         case 3:
-            desc.format = GL_RGB;
-            desc.internal_format = GL_RGB8;
+            desc.format = StorageFormat::RGB8Unorm;
             break;
         case 4:
-            desc.format = GL_RGBA;
-            desc.internal_format = GL_RGBA8;
+            desc.format = StorageFormat::RGBA8Unorm;
             break;
         default:
             return {};
     }
     if (pixels.size() != RenderResourceRegistry::texture_allocation_bytes(desc))
         return {};
-    desc.type = GL_UNSIGNED_BYTE;
-    desc.min_filter = GL_LINEAR_MIPMAP_LINEAR;
-    desc.mag_filter = GL_LINEAR;
-    desc.wrap_s = desc.wrap_t = GL_REPEAT;
+    desc.min_filter = SamplerFilter::LinearMipmapLinear;
+    desc.mag_filter = SamplerFilter::Linear;
+    desc.wrap_s = desc.wrap_t = SamplerWrap::Repeat;
     desc.expected_layout = "sampled";
     desc.debug_label = "asset.texture";
 
@@ -69,8 +64,15 @@ AssetTexture::upload(int width, int height, int channels, std::span<const unsign
         return {};
     // Preserve the loader's successful binding on the active texture unit.
     glBindTexture(GL_TEXTURE_2D, name);
-    glTexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, width, height, desc.format, GL_UNSIGNED_BYTE, pixels.data());
+    glTexSubImage2D(GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    Gl::native_format(desc.format).pixels,
+                    GL_UNSIGNED_BYTE,
+                    pixels.data());
     if (glGetError() != GL_NO_ERROR || !Gl::Resources::generate_mips(resources, "asset", handle))
         return {};
     return asset;
