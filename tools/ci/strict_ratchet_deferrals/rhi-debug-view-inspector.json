@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "67e6a5c693079a937045ba00de4422312452bcc74ad1a5a9cb7e6ed5946bb7bd", "reason": "Registering the debug view adapter in the client CMake source list selects the full tree. The integration queue handles the changed rendering and console units separately."}

@@ -1,4 +1,6 @@
 #include "../ReadPixels.h"
+#include "../../PixelIo.h"
+#include "../DiagnosticTargets.h"
 #include "ReadPixels.h"
 #include "Resources.h"
 
@@ -173,6 +175,25 @@ bool texture_extent(const TextureSlice& slice, GLuint image, PixelFormat format,
     extent = {static_cast<u32>(w), static_cast<u32>(h)};
     return true;
 }
+
+void read_slice(GLuint image,
+                const TextureSlice& slice,
+                PixelRegion region,
+                Transfer layout,
+                std::span<std::byte> destination) {
+    glGetTextureSubImage(image,
+                         static_cast<GLint>(slice.mip),
+                         static_cast<GLint>(region.x),
+                         static_cast<GLint>(region.y),
+                         static_cast<GLint>(slice.layer),
+                         static_cast<GLsizei>(region.extent.width),
+                         static_cast<GLsizei>(region.extent.height),
+                         1,
+                         layout.format,
+                         layout.type,
+                         static_cast<GLsizei>(destination.size()),
+                         destination.data());
+}
 } // namespace
 
 bool read_pixels(PixelSource source,
@@ -221,18 +242,7 @@ bool read_pixels(PixelSource source,
 
     const Gl::ScopedPack pack(static_cast<GLint>(region.row_length));
     if (slice) {
-        glGetTextureSubImage(image,
-                             static_cast<GLint>(slice->mip),
-                             static_cast<GLint>(region.x),
-                             static_cast<GLint>(region.y),
-                             static_cast<GLint>(slice->layer),
-                             static_cast<GLsizei>(w),
-                             static_cast<GLsizei>(h),
-                             1,
-                             layout.format,
-                             layout.type,
-                             static_cast<GLsizei>(size),
-                             destination.data());
+        read_slice(image, *slice, region, layout, destination.first(size));
     } else {
         const Gl::ScopedReadBuffer read(framebuffer, buffer);
         glReadPixels(static_cast<GLint>(region.x),
@@ -244,5 +254,47 @@ bool read_pixels(PixelSource source,
                      destination.data());
     }
     return glGetError() == GL_NO_ERROR;
+}
+
+bool read_backbuffer_rgb8(int width, int height, std::vector<unsigned char>& destination) {
+    std::size_t bytes = 0;
+    if (!CapturePixelBytes(width, height, 3, bytes) || bytes > destination.max_size())
+        return false;
+    const Extent extent{static_cast<u32>(width), static_cast<u32>(height)};
+    destination.resize(bytes);
+    return read_pixels(WindowBackBuffer{extent}, {0, 0, extent}, PixelFormat::RGB8, destination);
+}
+
+bool read_texture_rgba8(TextureSlice source, std::vector<unsigned char>& destination) {
+    const auto image = Gl::Resources::name(source.resources, source.texture);
+    Extent extent{};
+    if (!texture_extent(source, image, PixelFormat::RGBA8, extent))
+        return false;
+    std::size_t bytes = 0;
+    if (!CapturePixelBytes(
+            static_cast<int>(extent.width), static_cast<int>(extent.height), 4, bytes))
+        return false;
+    destination.resize(bytes);
+    const Gl::ScopedPack pack;
+    read_slice(image,
+               source,
+               {0, 0, extent},
+               transfer(PixelFormat::RGBA8),
+               std::as_writable_bytes(std::span(destination)));
+    return glGetError() == GL_NO_ERROR;
+}
+
+bool read_capture_depth(const GBuffer& gbuffer, Extent extent, std::span<float> destination) {
+    const DiagnosticTargets unused_ids;
+    DiagnosticSource source(gbuffer, unused_ids, {extent.width, extent.height});
+    return source.read_aov(DiagnosticAov::Depth, destination);
+}
+
+void clear_capture_frame() {
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+bool capture_error() {
+    return glGetError() != GL_NO_ERROR;
 }
 } // namespace Luminumbra::Rendering::Rhi

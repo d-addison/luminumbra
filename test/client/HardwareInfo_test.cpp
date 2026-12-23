@@ -151,6 +151,39 @@ TEST_F(HardwareInfoTest, DrainsAllStaleErrorsBeforeProbing) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST_F(HardwareInfoTest, AdapterIdentityUnavailable) {
+    probes.nullIdentities = {true, false, true};
+    probes.identityErrors[1] = {GL_INVALID_ENUM, GL_INVALID_OPERATION};
+    probes.memoryErrors = {GL_INVALID_VALUE};
+    const auto unavailable = Detect();
+    EXPECT_TRUE(unavailable.inputs.vendor.empty());
+    EXPECT_TRUE(unavailable.inputs.renderer.empty());
+    EXPECT_TRUE(unavailable.inputs.version.empty());
+    EXPECT_EQ(unavailable.recommendation.reason.identityRule,
+              GraphicsIdentityRule::MissingIdentity);
+    EXPECT_EQ(unavailable.recommendation.preset, GraphicsPreset::Low);
+    EXPECT_TRUE(unavailable.nvxMemoryInfoAdvertised);
+    EXPECT_FALSE(unavailable.inputs.dedicatedVideoMemoryBytes.has_value());
+    EXPECT_TRUE(probes.pendingErrors.empty());
+
+    probes.nullIdentities = {};
+    probes.identityErrors = {};
+    probes.memoryErrors.clear();
+    probes.pendingErrors = {GL_INVALID_ENUM, GL_INVALID_VALUE};
+    const auto recovered = Detect();
+    EXPECT_EQ(recovered.inputs.vendor, probes.identities[0]);
+    EXPECT_EQ(recovered.inputs.renderer, probes.identities[1]);
+    EXPECT_EQ(recovered.inputs.version, probes.identities[2]);
+    EXPECT_EQ(recovered.inputs.framebufferWidth, 2560);
+    EXPECT_EQ(recovered.inputs.framebufferHeight, 1440);
+    EXPECT_EQ(recovered.inputs.dedicatedVideoMemoryBytes, 16 * kGiB);
+    EXPECT_EQ(recovered.recommendation.reason.identityRule, GraphicsIdentityRule::AllowlistedModel);
+    EXPECT_EQ(probes.identityQueries, 6);
+    EXPECT_EQ(probes.extensionQueries, 2);
+    EXPECT_EQ(probes.memoryQueries, 2);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST_F(HardwareInfoTest, FailedMemoryProbeRejectsEvenPositiveOutputAndDrainsEveryError) {
     for (const auto& errors : {std::vector<GLenum>{GL_INVALID_ENUM},
                                std::vector<GLenum>{GL_INVALID_ENUM, GL_INVALID_OPERATION}}) {
