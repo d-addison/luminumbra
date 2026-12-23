@@ -93,6 +93,8 @@ TEST_F(GameAssets, OptionalFoliageMustBeCompleteAndPinnedWhenPresent) {
     makePack();
     EXPECT_TRUE(VerifyGameAssets(root).empty());
     EXPECT_EQ(FoliageDirectory(root), root / "data/common/foliage");
+    EXPECT_NE(FoliageFallbackWarning(root).find("game-assets/foliage does not exist"),
+              std::string::npos);
     const fs::path pack = "game-assets/foliage/1.0.0";
     const auto base = pack / "data/common/foliage";
     write(base / "species/fixture.json", "fixture");
@@ -109,8 +111,10 @@ TEST_F(GameAssets, OptionalFoliageMustBeCompleteAndPinnedWhenPresent) {
     writeManifest();
     EXPECT_TRUE(VerifyGameAssets(root).empty());
     EXPECT_EQ(FoliageDirectory(root), root / base);
+    EXPECT_EQ(FoliageFallbackWarning(root), "");
     write(base / "species/extra.json", "fixture");
     EXPECT_FALSE(VerifyGameAssets(root).empty());
+    EXPECT_NE(FoliageFallbackWarning(root).find("Unexpected foliage entry"), std::string::npos);
     EXPECT_EQ(FoliageDirectory(root), root / "data/common/foliage");
     fs::remove(root / base / "species/extra.json");
     write(base / "species/fixture.json", "changed");

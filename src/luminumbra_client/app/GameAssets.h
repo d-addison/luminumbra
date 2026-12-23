@@ -15,6 +15,10 @@ std::string VerifyGameAssets(const std::filesystem::path& root);
 // Previews may run even when world entry is refused. Only select a verified pack.
 std::filesystem::path FoliageDirectory(const std::filesystem::path& root);
 
+// Why FoliageDirectory returns the bundled palette, with repair guidance to log at startup.
+// Empty when the pinned plant profiles are in use.
+std::string FoliageFallbackWarning(const std::filesystem::path& root);
+
 // "<name>/<version>" from the tree pack pin, so a re-pinned 1.x pack needs no code change.
 // Falls back to kDefaultTreePackId when the pin is absent or unsupported.
 std::string TreePackId(const std::filesystem::path& root);

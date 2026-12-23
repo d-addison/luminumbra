@@ -1,7 +1,7 @@
 # Game assets
 
 The engine builds, runs its unit tests and starts its menu or headless server
-without the game content pack. Entering a game world requires the authored tree
+without the game content packs. Entering a game world requires the authored tree
 meshes and materials. The client refuses missing or corrupt content before
 creating or replacing a world.
 
@@ -12,13 +12,19 @@ python3 tools/assets/acquire.py
 ```
 
 On Windows, use `py -3` instead of `python3`. Restart the client after setup.
-The pack is installed beneath `game-assets/tree-small-02/1.0.0/`; source releases
+This installs every pack that `config/game-asset-packs.json` marks
+`"required": true`. The tree pack is installed beneath `game-assets/tree-small-02/1.0.0/`; source releases
 contain the manifest and acquisition tool, while art is versioned separately in
 [luminumbra-game Releases](https://github.com/d-addison/luminumbra-game/releases).
 Game code extraction into that repository is a subsequent change.
 
 `config/game-asset-packs.json` pins each archive's URL, compressed and expanded
-sizes, SHA-256 and every required file. The cache contains only verified archives.
+sizes, SHA-256 and every file. Each pin must also set `required` to `true` or
+`false`; there is no default, and the pack's name has no meaning. Binary packages
+contain every required pack. CMake refuses to configure a package when a required
+file is missing or differs from its pin, and `tools/release/validate_package.py`
+refuses a finished archive that lacks one. To add a pack, add its pin. The
+workflows need no change. The cache contains only verified archives.
 Downloads have byte limits, a transfer deadline and socket timeouts. Extraction
 rejects links, traversal, duplicate or unexpected files and excess expanded data.
 Installation verifies all staged files before renaming the complete version
@@ -27,7 +33,7 @@ directory into place.
 For offline setup, copy the exact archive from another machine and run:
 
 ```sh
-python3 tools/assets/acquire.py --offline --archive tree-small-02-runtime-v1.0.0.tar.gz
+python3 tools/assets/acquire.py --pack tree-small-02-runtime --offline --archive tree-small-02-runtime-v1.0.0.tar.gz
 ```
 
 An already verified installation or cached archive can be reused with `--offline`.
@@ -35,13 +41,20 @@ Use `--repair` to replace a corrupt installation; the previous directory is
 preserved with a `.corrupt-` suffix. A failed transfer or extraction does not
 replace installed content. These directories and the cache are excluded from Git.
 
-## Optional foliage profiles {#optional-foliage-profiles}
+## Plant profiles {#optional-foliage-profiles}
 
 The engine supplies a synthetic annual, a perennial and a matching scatter
-palette under `data/common/foliage/`. The optional `foliage-profiles` pack
+palette under `data/common/foliage/`. The required `foliage-profiles` pack
 replaces the whole palette and species directory together. The client verifies
 the version, member sizes and SHA-256 pins before use. An incomplete or modified
 installation blocks world entry. Menu previews fall back to the engine data.
+
+When the pack is absent, the client still runs with the engine data and logs a
+warning at startup. Only the synthetic annual and perennial can be planted. A saved
+world that contains other species loads without loss: each plant's genome, growth,
+lifespan and species ID are stored in the save, so it keeps growing, seeding and
+saving. It is drawn with the default plant look and the farming display calls it
+"crop". Its name and look return when the pack is installed.
 The separate tree mesh requirement still applies.
 
 The v1.0.0 archive is published as the `foliage-profiles-v1.0.0` release of the

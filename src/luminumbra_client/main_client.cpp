@@ -3119,6 +3119,8 @@ int main(int argc, char* argv[]) {
     Luminumbra::Rendering::SetTreeImpostorAtlasName(TreePackId(root_dir));
     if (!game_asset_startup_error.empty())
         LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
+    if (const auto foliage_warning = FoliageFallbackWarning(root_dir); !foliage_warning.empty())
+        LUMINUMBRA_CORE_WARN("{}", foliage_warning);
     renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
     // Share the existing startup refusal/teardown path; no world exists yet.
     graphics_ready = graphics_ready && temporal_weather_ready;

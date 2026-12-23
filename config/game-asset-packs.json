@@ -2,6 +2,7 @@
   "schema": "luminumbra.game.asset-packs.v1",
   "packs": {
     "tree-small-02-runtime": {
+      "required": true,
       "version": "1.0.0",
       "install_dir": "game-assets/tree-small-02/1.0.0",
       "archive": {
@@ -196,6 +197,7 @@
       ]
     },
     "tree-small-02-source": {
+      "required": false,
       "version": "1.0.0",
       "install_dir": "game-assets/sources/tree-small-02/1.0.0",
       "archive": {
@@ -278,6 +280,7 @@
       ]
     },
     "foliage-profiles": {
+      "required": true,
       "version": "1.0.0",
       "install_dir": "game-assets/foliage/1.0.0",
       "archive": {
