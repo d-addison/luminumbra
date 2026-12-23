@@ -759,12 +759,15 @@ TEST(FarWorldPositionContract, EffectiveFrameProjectionAndPostOverrideDistanceSe
     const auto context = ReadShader("src/luminumbra_client/rendering/RenderContext.h");
     ExpectContains(context, "selected_projection[2][0] += jitter.x;");
     ExpectContains(context, "selected_projection[2][1] += jitter.y;");
-    const char* passes[]{
-        "SsaoPass", "AerialPass", "LightingPass", "GroundDecalPass", "DebugViewPass"};
-    for (const char* pass : passes) {
-        const auto source =
-            ReadShader(std::filesystem::path("src/luminumbra_client/rendering/passes") /
-                       (std::string(pass) + ".cpp"));
+    const std::array<const char*, 5> pass_paths{
+        "src/luminumbra_client/rendering/passes/SsaoPass.cpp",
+        "src/luminumbra_client/rendering/passes/AerialPass.cpp",
+        "src/luminumbra_client/rendering/passes/LightingPass.cpp",
+        "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+        "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp",
+    };
+    for (const char* path : pass_paths) {
+        const auto source = ReadShader(path);
         ExpectContains(source, "ctx.far_world_ladder ? 1 : 0");
         ExpectContains(source, "ctx.gbuffer_inverse_projection");
     }

@@ -7,6 +7,7 @@
 #include "rendering/Shader.h"
 #include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/RenderView.h>
+#include <luminumbra/rendering/StaticScene.h>
 
 namespace Luminumbra::Rendering {
 
@@ -60,7 +61,9 @@ void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
                        {"u_emissive", SamplerType::Sampler2D, -1},
                        {"u_metallicRoughness", SamplerType::Sampler2D, -1},
                        {"u_thicknessMap", SamplerType::Sampler2D, -1},
-                       {"u_transmissionMap", SamplerType::Sampler2D, -1}};
+                       {"u_transmissionMap", SamplerType::Sampler2D, -1},
+                       {"u_opaqueDepth", SamplerType::Sampler2D, -1},
+                       {"u_opaqueMotion", SamplerType::Sampler2D, -1}};
     m_accum_rejection.clear();
     if (!m_accum_shader->ValidateLayout(layout) && m_accum_shader->IsValid()) {
         // Keep the reason: the deleted program leaves the roster, and the reload report
@@ -77,7 +80,8 @@ void GlassOitPass::build_resolve_shader(const std::filesystem::path& root_path) 
     ExpectedLayout layout;
     layout.pass_name = "glass_oit_resolve";
     layout.samplers = {{"u_accum", SamplerType::Sampler2D, -1},
-                       {"u_reveal", SamplerType::Sampler2D, -1}};
+                       {"u_reveal", SamplerType::Sampler2D, -1},
+                       {"u_divergence", SamplerType::Sampler2D, -1}};
     m_resolve_rejection.clear();
     if (!m_resolve_shader->ValidateLayout(layout) && m_resolve_shader->IsValid()) {
         m_resolve_rejection = LayoutRejectionReason(*m_resolve_shader, layout);
@@ -173,6 +177,35 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         capture->unsupported(
             "glass_resolve_unavailable", 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
     }
+    // Runtime batches have no stable per-instance history key. A changed stream
+    // (including a reorder) cannot certify correspondence for its highlights.
+    if (ctx.transparency && !ctx.frozen_replay) {
+        bool changed = false;
+        const auto previous_count = m_previous_models.size();
+        std::size_t index = 0;
+        const auto track = [&](const glm::mat4& model) {
+            if (index < m_previous_models.size()) {
+                changed |= model != m_previous_models[index];
+                m_previous_models[index] = model;
+            } else {
+                m_previous_models.push_back(model);
+            }
+            ++index;
+        };
+        if (panes)
+            for (const auto& pane : *input.glass_items)
+                track(pane.model);
+        if (const auto snapshot = input.meshes.authored.snapshot.lock()) {
+            for (const auto& draw : snapshot->draws)
+                if (Rhi::history_class(draw) == HistoryClass::Transparent)
+                    track(glm::mat4(glm::make_mat4(draw.model.data())));
+        }
+        for (const auto& batch : input.meshes.runtime)
+            for (const auto& model : batch.models)
+                track(model);
+        m_transforms_changed = changed || (previous_count != 0 && index != previous_count);
+        m_previous_models.resize(index);
+    }
     m_accumulated = Rhi::current_device().graphics().draw_glass({
         .resources = registry,
         .targets = m_targets.handle(),
@@ -188,6 +221,11 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         .camera = ctx.camera ? ctx.camera->Position : glm::make_vec3(ctx.render_view->eye().data()),
         .diagnostic_source = capture ? m_accum_shader.get() : nullptr,
         .meshes = input.meshes,
+        .transparency = ctx.transparency,
+        .sampled_depth = inputs.shared.sampled_depth,
+        .motion = inputs.motion,
+        .previous_view_projection = ctx.prev_view_proj,
+        .transforms_changed = m_transforms_changed,
     });
     if (m_accumulated)
         pane_coverage.disarm();
@@ -211,6 +249,7 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
         .extent = {ctx.internal_w(), ctx.internal_h()},
         .program = m_resolve_shader->handle(),
         .preserve_alpha = ctx.static_studio,
+        .transparency = ctx.transparency,
     });
 }
 
@@ -226,6 +265,8 @@ void GlassOitPass::destroy() {
 
 void GlassOitPass::destroy_targets() {
     m_accumulated = false;
+    m_previous_models.clear();
+    m_transforms_changed = false;
     m_targets.reset();
     m_external.clear_adopted();
 }

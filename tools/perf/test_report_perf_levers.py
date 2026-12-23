@@ -1,6 +1,7 @@
 """Synthetic per-pass evidence, independent of the client and a GL context."""
 
 import contextlib
+from functools import partial
 import io
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report_perf_levers as tool
@@ -15,11 +17,13 @@ import report_perf_levers as tool
 
 IDS = ("static_prop_spatial", "water_caustics_skip", "opaque_copy_prune",
        "sky_lut_async_readback")
+HARDWARE = dict(vendor="NVIDIA Corporation", renderer="NVIDIA GeForce RTX 4070/PCIe/SSE2",
+                version="4.6.0 NVIDIA 580.0", software=False)
 
 
 def capture():
     report = dict(schema="luminumbra.perf_lever_timing.v1", preset="flat_lands",
-                  seed=424242, tick=0, eye=[1, 2, 3],
+                  gl_renderer=HARDWARE.copy(), seed=424242, tick=0, eye=[1, 2, 3],
                   path=[[yaw, -10, sun] for yaw, sun in
                         zip(range(-90, 61, 30), [.04, .04, .1, .1, .16, .16])],
                   rounds=[])
@@ -68,7 +72,8 @@ class LadderTest(unittest.TestCase):
         row.update(cpu_submit_ms=4, present_ms=5, frame_wall_ms=9, gpu_frame_ms=8,
                    cpu_far_session_ms=2)
         return dict(schema="luminumbra.render_benchmark.v3", frames=1, warmup_frames=400,
-                    gl_renderer="fixture", width=3840, height=1600, profile={"name": "quality"},
+                    gl_renderer=HARDWARE.copy(), width=3840, height=1600,
+                    profile={"name": "quality"},
                     avg=dict(sim_tick_ms=2, streaming_ms=1, render_frame_wall_ms=3),
                     settings={}, ssao_quality=3, cloud_quality=2,
                     debug_overrides=dict(active=work, declared=work.copy()),
@@ -84,6 +89,27 @@ class LadderTest(unittest.TestCase):
                         tier=i, draws=1, indices=6, draw_refusals=0, work=dict(uploaded=0))
                         for i in range(1, 6)])]))
 
+    def test_ladder_checks_every_adapter_even_for_structural_fixtures(self):
+        arms = [self.arm(off) for off in tool.ladder_order()]
+        arms[-1]["gl_renderer"]["version"] = "4.6.1"
+        with self.assertRaisesRegex(ValueError, "different host"):
+            tool.ladder_summary(arms, ticks=1)
+        del arms[-1]["gl_renderer"]
+        with self.assertRaisesRegex(ValueError, "missing gl_renderer"):
+            tool.ladder_summary(arms, ticks=1, allow_software_renderer=True)
+        for arm in arms:
+            arm["gl_renderer"] = dict(HARDWARE, renderer="D3D12 (NVIDIA GeForce RTX 4070)")
+        with self.assertRaisesRegex(ValueError, "D3D12"):
+            tool.ladder_summary(arms, ticks=1)
+        # Exercise the CLI with the same one-tick mirror as the direct checks.
+        output = io.StringIO()
+        with patch.object(tool, "read_reports", return_value=iter(arms)), \
+                patch.object(tool, "ladder_summary", partial(tool.ladder_summary, ticks=1)), \
+                contextlib.redirect_stdout(output):
+            status = tool.main(["--ladder", "--allow-software-renderer", "fixture"])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue())["gl_renderer"], arms[0]["gl_renderer"])
+
     def test_ladder_mirror_and_conditional_mdi_pair(self):
         order = tool.ladder_order()
         self.assertEqual(order, order[::-1])
@@ -94,6 +120,7 @@ class LadderTest(unittest.TestCase):
                                    "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll",
                                    "far_mdi", "far_unmapped_geometry"})
         result = tool.ladder_summary((self.arm(off) for off in order), ticks=1)
+        self.assertEqual(result["gl_renderer"], HARDWARE)
         self.assertEqual(result["levers"]["mdi/flat"]["gbuffer"]["delta"], 1)
         self.assertEqual(result["levers"]["uniform/flat"]["gbuffer"]["delta"], 0)
         self.assertEqual(result["levers"]["mdi/flat"]["matched_frames"], [1, 1])
@@ -135,6 +162,55 @@ def sky_capture(cpu_deltas, gpu_deltas):
 
 
 class PerfLeverReportTest(unittest.TestCase):
+    def run_report(self, report, *options):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perf-lever-timing.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            output, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                status = tool.main([str(path), *options])
+            return status, output.getvalue(), errors.getvalue()
+
+    def test_cli_requires_a_complete_adapter_even_for_fixtures(self):
+        report = capture()
+        del report["gl_renderer"]
+        for options in ([], ["--allow-software-renderer"]):
+            with self.subTest(options=options):
+                status, output, errors = self.run_report(report, *options)
+                self.assertEqual((status, output), (2, ""))
+                self.assertIn("missing gl_renderer", errors)
+        for key, bad in (("vendor", ""), ("renderer", None), ("version", " "), ("software", 0)):
+            with self.subTest(key=key):
+                report["gl_renderer"] = dict(HARDWARE, **{key: bad})
+                with self.assertRaisesRegex(ValueError, rf"gl_renderer\.{key}"):
+                    tool.summarize(report, allow_software_renderer=True)
+
+    def test_cli_software_and_translation_are_fixture_only(self):
+        for renderer, software, reason in (
+                ("llvmpipe (LLVM 18.1, 256 bits)", True, "software GL renderer"),
+                ("Mesa LLVMpipe", False, "software GL renderer"),
+                ("D3D12 (NVIDIA GeForce RTX 4070)", False, "D3D12"),
+                ("D3D12 (AMD Radeon RX 6800 XT)", True, "D3D12"),
+                ("Synthetic GPU", True, "software GL renderer")):
+            with self.subTest(renderer=renderer, software=software):
+                report = capture()
+                device = dict(vendor="Mesa", renderer=renderer, version="4.5 Mesa",
+                              software=software)
+                report["gl_renderer"] = device
+                status, output, errors = self.run_report(report)
+                self.assertEqual((status, output), (2, ""))
+                self.assertIn(reason, errors)
+                status, output, errors = self.run_report(report, "--allow-software-renderer")
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(json.loads(output)["gl_renderer"], device)
+
+    def test_cli_reports_native_adapter_alongside_deltas(self):
+        status, output, errors = self.run_report(capture())
+        self.assertEqual(status, 0, errors)
+        summary = json.loads(output)
+        self.assertEqual(summary["gl_renderer"], HARDWARE)
+        self.assertEqual(summary["levers"][IDS[0]]["gpu_ms"]["delta"], 0.25)
+
     def test_paired_run_band_and_zero_duration_delta_with_real_work(self):
         result = tool.summarize(capture())
         self.assertEqual(result["refused"], {})

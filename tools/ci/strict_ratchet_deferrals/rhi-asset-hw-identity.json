@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "c53ce2e6e52d71da04aef80c0ecc3141b324a76f0919b65509bdfb72a0c57918", "reason": "Adding the asset texture and adapter identity sources to the client and test manifests selects the full client tree. Keep the bounded local sample and the complete compiler matrix in CI."}

@@ -91,6 +91,12 @@ fs::path LibraryPack(const fs::path& cache, const std::string& pin) {
     return pack;
 }
 
+std::invalid_argument LibraryError(const std::string& context, const std::exception& error) {
+    return std::invalid_argument("matlib.placement " + context + ": " + error.what() +
+                                 ". Restore the pinned pack and rerun prepare_kit_browser.py "
+                                 "with --matlib DIR SHA256.");
+}
+
 void MeasureKit(BrowserKit& kit, const fs::path& cache) {
     for (const auto& [name, usage] : kit.manifest.glbUsage) {
         kit.glbBytes = SumBytes(kit.glbBytes, usage.glbBytes);
@@ -100,12 +106,16 @@ void MeasureKit(BrowserKit& kit, const fs::path& cache) {
     std::set<std::string> packs;
     for (const auto& [name, slots] : kit.manifest.librarySlots) {
         for (const auto& slot : slots) {
-            if (!Digest(slot.pin))
-                throw std::invalid_argument("matlib.pin: invalid digest for " + name);
-            if (packs.insert(slot.pin).second) {
+            if (!packs.insert(slot.pin).second)
+                continue;
+            try {
+                if (!Digest(slot.pin))
+                    throw std::invalid_argument("matlib.pin: invalid digest");
                 const auto pack = LibraryPack(cache, slot.pin);
                 const auto bytes = Rendering::MaterialLibrary::TextureBytes(pack, slot.pin);
                 kit.textureBytes = SumBytes(kit.textureBytes, bytes);
+            } catch (const std::exception& error) {
+                throw LibraryError(name + " (" + slot.id + ", " + slot.pin + ")", error);
             }
         }
     }
@@ -143,6 +153,54 @@ BrowserLod Receipt(const Json& index, const WorldContentKit& kit, const std::str
         result.digest = entry.at("sha256").get<std::string>();
     }
     return result;
+}
+
+using Libraries = std::map<std::string, Rendering::MaterialLibrary>;
+
+void AdmitLibraryLod(BrowserLod& lod,
+                     const std::vector<KitLibrarySlot>& slots,
+                     const std::optional<KitProp>& prop,
+                     const fs::path& cache,
+                     const fs::path& registry,
+                     Libraries& libraries) {
+    if (prop && prop->morph)
+        throw std::invalid_argument("matlib.profile: morph parts cannot use shared materials");
+    auto [packIt, inserted] = libraries.try_emplace(lod.libraryPin);
+    auto& library = packIt->second;
+    if (inserted) {
+        const auto pack = LibraryPack(cache, lod.libraryPin);
+        library = Rendering::MaterialLibrary::Load(pack, lod.libraryPin, registry);
+    }
+
+    // Several parts can share a GLB but assign different physical materials to its slots.
+    std::set<const Rendering::StaticMaterial*> allowed;
+    for (const auto& slot : slots) {
+        const auto& surface = library.Resolve(slot.id, slot.strip);
+        if (surface.finish != slot.finish)
+            throw std::invalid_argument("matlib.finish: " + slot.name + " expects " + slot.finish +
+                                        " but " + slot.id + " uses " + surface.finish);
+        if (prop) {
+            const auto it = prop->materialSlots.find(slot.name);
+            const auto& physical = it == prop->materialSlots.end() ? prop->materialId : it->second;
+            if (physical != surface.physical_id)
+                throw std::invalid_argument("matlib.physical: " + slot.name + " expects " +
+                                            physical + " but " + slot.id + " uses " +
+                                            surface.physical_id);
+        }
+        allowed.insert(surface.material.get());
+    }
+    if (lod.libraryDraws)
+        return;
+    const auto source = cache / "parts" / lod.source;
+    const auto directory = source / lod.bindings;
+    if (fs::is_symlink(source.parent_path()) || fs::is_symlink(source) || fs::is_symlink(directory))
+        throw std::invalid_argument("matlib.inventory: unexpected directory link");
+    auto snapshot = std::make_shared<Rendering::StaticDrawSnapshot>();
+    snapshot->draws = library.LoadPart(directory / "part.lmesh", "preview", lod.bindings);
+    for (const auto& draw : snapshot->draws)
+        if (!allowed.contains(draw.material.get()))
+            throw std::invalid_argument("matlib.bindings: undeclared material " + draw.material_id);
+    lod.libraryDraws = std::move(snapshot);
 }
 
 Rendering::StaticBounds Bounds(const Rendering::StaticDrawSnapshot& snapshot) {
@@ -214,6 +272,8 @@ void KitBrowser::Load(const fs::path& library,
     const auto bundles = Json::parse(Read(library / "bundles.json"));
     const auto index = Json::parse(Read(cache / "index.json"));
     std::map<std::string, BrowserKit> next;
+    Libraries libraries;
+    const auto registry = data / "physical_materials.json";
     KitResidency report;
     report.peak = residency.peak;
     // Json objects use sorted keys. A refusal never displaces an earlier admission.
@@ -238,54 +298,29 @@ void KitBrowser::Load(const fs::path& library,
         }
         if (!report.Admit(key, kit))
             continue;
-        for (const auto& [id, part] : kit.manifest.parts)
-            for (const auto& name : part.lodGlbs)
-                if (!kit.lods.contains(name))
-                    kit.lods.emplace(name, Receipt(index, kit.manifest, name));
+        for (const auto& [id, part] : kit.manifest.parts) {
+            for (const auto& name : part.lodGlbs) {
+                const auto slots = kit.manifest.librarySlots.find(name);
+                try {
+                    auto [it, inserted] = kit.lods.try_emplace(name);
+                    auto& lod = it->second;
+                    if (inserted)
+                        lod = Receipt(index, kit.manifest, name);
+                    if (slots != kit.manifest.librarySlots.end())
+                        AdmitLibraryLod(lod, slots->second, part.prop, cache, registry, libraries);
+                } catch (const std::exception& error) {
+                    if (slots == kit.manifest.librarySlots.end())
+                        throw;
+                    throw LibraryError(key + "/" + id + " (" + name + ")", error);
+                }
+            }
+        }
         next.emplace(key, std::move(kit));
     }
     Clear();
     project = cache;
-    registry = data / "physical_materials.json";
-    libraries.clear();
     kits.swap(next);
     residency = std::move(report);
-}
-
-std::shared_ptr<const Rendering::StaticDrawSnapshot>
-KitBrowser::LoadLibraryPart(const BrowserLod& lod,
-                            const std::vector<KitLibrarySlot>& slots,
-                            const std::optional<KitProp>& prop) {
-    const auto pack = LibraryPack(project, lod.libraryPin);
-    const auto source = project / "parts" / lod.source;
-    const auto directory = source / lod.bindings;
-    if (fs::is_symlink(source.parent_path()) || fs::is_symlink(source) || fs::is_symlink(directory))
-        throw std::invalid_argument("matlib.inventory: unexpected directory link");
-    auto& library = libraries[lod.libraryPin];
-    if (!library)
-        library = std::make_shared<Rendering::MaterialLibrary>(
-            Rendering::MaterialLibrary::Load(pack, lod.libraryPin, registry));
-    if (prop && prop->morph)
-        throw std::invalid_argument("matlib.profile: morph parts cannot use shared materials");
-    std::set<const Rendering::StaticMaterial*> allowed;
-    for (const auto& slot : slots) {
-        const auto& surface = library->Resolve(slot.id, slot.strip);
-        if (surface.finish != slot.finish)
-            throw std::invalid_argument("matlib.finish: " + slot.name);
-        if (prop) {
-            const auto it = prop->materialSlots.find(slot.name);
-            const auto& physical = it == prop->materialSlots.end() ? prop->materialId : it->second;
-            if (physical != surface.physical_id)
-                throw std::invalid_argument("matlib.physical: " + slot.name);
-        }
-        allowed.insert(surface.material.get());
-    }
-    auto snapshot = std::make_shared<Rendering::StaticDrawSnapshot>();
-    snapshot->draws = library->LoadPart(directory / "part.lmesh", "preview", lod.bindings);
-    for (const auto& draw : snapshot->draws)
-        if (!allowed.contains(draw.material.get()))
-            throw std::invalid_argument("matlib.bindings: undeclared material " + draw.material_id);
-    return snapshot;
 }
 
 void KitBrowser::Select(const std::string& key,
@@ -301,15 +336,8 @@ void KitBrowser::Select(const std::string& key,
     const auto& lod = kit.lods.at(name);
     if (!lod.unsupported.empty())
         throw std::invalid_argument(lod.unsupported);
-    std::shared_ptr<const Rendering::StaticDrawSnapshot> candidate;
-    if (!lod.libraryPin.empty()) {
-        try {
-            candidate = LoadLibraryPart(lod, kit.manifest.librarySlots.at(name), entry.prop);
-        } catch (const std::exception& error) {
-            throw std::invalid_argument("matlib.placement " + key + "/" + part + " (" + name +
-                                        "): " + error.what());
-        }
-    } else {
+    auto candidate = lod.libraryDraws;
+    if (!candidate) {
         const auto path = project.u8string();
         auto prefab =
             Rendering::StaticPrefab::Load({path.begin(), path.end()}, lod.generation, lod.digest);

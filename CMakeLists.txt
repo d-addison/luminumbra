@@ -474,6 +474,8 @@ include(cmake/first_party_exceptions.cmake)
 # default. Source releases are produced directly from Git and never traverse
 # this install graph.
 if(ENABLE_BINARY_RELEASES)
+  target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
+  target_compile_definitions(luminumbra_server_app PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   install(TARGETS luminumbra_client_app luminumbra_server_app
           RUNTIME DESTINATION bin)
   install(FILES config/game-asset-packs.json DESTINATION config)
@@ -485,6 +487,7 @@ if(ENABLE_BINARY_RELEASES)
   endforeach()
   install(DIRECTORY data res worlds
           DESTINATION .
+          REGEX "/worlds/saves(/|$)" EXCLUDE
           REGEX "/res/audio(/|$)" EXCLUDE
           REGEX "/captures(/|$)" EXCLUDE)
   install(FILES README.md LICENSE THIRD_PARTY_LICENSES.md SECURITY.md

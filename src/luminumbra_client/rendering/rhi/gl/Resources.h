@@ -5,6 +5,7 @@
 #include "LegacyResources.h"
 #include "ResourceTable.h"
 
+#include <array>
 #include <cstddef>
 #include <span>
 
@@ -15,6 +16,25 @@ class TerrainPool;
 
 namespace Luminumbra::Rendering::Rhi::Gl {
 
+// Scoped extra outputs on the lit scene. Keep the diagnostic ID routing intact.
+class MaskOutputs {
+public:
+    static bool valid(const RenderResourceRegistry&, TransparencyMasks, Extent);
+    MaskOutputs(const RenderResourceRegistry&, TransparencyMasks);
+    ~MaskOutputs();
+    MaskOutputs(const MaskOutputs&) = delete;
+    MaskOutputs& operator=(const MaskOutputs&) = delete;
+
+private:
+    struct BlendState {
+        bool enabled;
+        int src, dst, src_alpha, dst_alpha;
+    };
+    std::array<BlendState, 2> blend_{};
+    std::array<unsigned, 7> buffers_{};
+    bool active_;
+};
+
 struct TextureBinding {
     u32 image = 0;
     u32 target = 0;
@@ -24,7 +44,8 @@ bool validate_stage(const SceneDraw&);
 bool draw_scene(const SceneDraw&, std::span<const TextureBinding>);
 bool draw_waterfalls(const WaterfallDraw&);
 bool draw_particles(const ParticleDraw&, std::span<const TextureBinding>);
-WaterResult draw_water(const WaterDraw&, std::span<const TextureBinding>);
+WaterResult
+draw_water(const WaterDraw&, std::span<const TextureBinding>, std::span<const TextureBinding> = {});
 bool color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture);
 enum class AttachmentFormat {
     RGBA8,
@@ -63,6 +84,8 @@ public:
     // Takes one validated color from a completed bake without reallocating it.
     static TextureHandle
     adopt_atlas_image(RenderResourceRegistry& registry, const char* key, u32& name, u32 side);
+    // Complete an owned 2D image and account for the generated levels.
+    static bool generate_mips(RenderResourceRegistry&, std::string_view key, TextureHandle);
     // Borrow an already validated upload until its owner replaces the contents.
     static SceneGeometry borrow_indexed(u32 vao, u32 vertices, u32 indices);
 

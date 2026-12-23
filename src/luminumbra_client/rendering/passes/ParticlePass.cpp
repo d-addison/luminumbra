@@ -202,6 +202,19 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     }
 }
 
+void ParticlePass::init_geometry_shader(const std::filesystem::path& root_path) {
+    m_geometry_shader =
+        Shader::WithGeometry((root_path / "res/shaders/magical_particles.vert").string().c_str(),
+                             (root_path / "res/shaders/magical_particles.geom").string().c_str(),
+                             (root_path / "res/shaders/magical_particles.frag").string().c_str());
+    if (m_geometry_shader && m_geometry_shader->IsValid()) {
+        if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
+            layout && !m_geometry_shader->ValidateLayout(*layout)) {
+            m_geometry_shader.reset();
+        }
+    }
+}
+
 void ParticlePass::init_buffers() {
     m_particles.assign(kMaxInstances, Particle{});
     m_active_slots = std::make_unique<ActiveSlots>();
@@ -228,6 +241,7 @@ void ParticlePass::destroy_buffers() {
 
 void ParticlePass::reset_shader() {
     m_shader.reset();
+    m_geometry_shader.reset();
 }
 
 uint32_t ParticlePass::add_emitter(const std::filesystem::path& json_path,
@@ -319,13 +333,16 @@ void ParticlePass::clear_emitters() {
     m_splash_emitter_index = kNoSplashEmitter;
     // Kill any live particles so existing byte-stable visual gates render an
     // empty (no-op) particle pass.
-    for (auto& p : m_particles)
+    for (auto& p : m_particles) {
         p.alive = false;
+        p.has_prev_pos = false;
+    }
     if (m_active_slots) {
         *m_active_slots = ActiveSlots{};
     }
     m_ring_head = 0;
     m_live_count = 0;
+    m_have_view_basis = false;
 }
 
 void ParticlePass::clear_waterfall_spray() {
@@ -346,6 +363,7 @@ void ParticlePass::clear_waterfall_spray() {
         const auto replacement = remap[particle.emitter_index];
         if (replacement == kInvalidEmitter) {
             particle.alive = false;
+            particle.has_prev_pos = false;
             m_active_slots->erase(slot);
         } else {
             particle.emitter_index = replacement;
@@ -374,6 +392,19 @@ void ParticlePass::set_emitter_origin(uint32_t emitter_id, const glm::vec3& base
     for (ActiveEmitter& emitter : m_active_emitters) {
         if (emitter.id == emitter_id) {
             emitter.world_origin = base_origin + emitter.data.origin;
+            return;
+        }
+    }
+}
+
+void ParticlePass::set_emitter_spawn_scale(uint32_t emitter_id, float scale) {
+    const float clamped = std::isfinite(scale) ? std::max(scale, 0.0f) : 0.0f;
+    for (ActiveEmitter& emitter : m_active_emitters) {
+        if (emitter.id == emitter_id) {
+            emitter.spawn_scale = clamped;
+            if (clamped == 0.0f) {
+                emitter.spawn_accumulator = 0.0;
+            }
             return;
         }
     }
@@ -459,6 +490,7 @@ void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
         auto& particle = m_particles[slot];
         if (particle.alive && particle.emitter_index == emitter_index) {
             particle.alive = false;
+            particle.has_prev_pos = false;
             m_active_slots->erase(slot);
             --m_live_count;
         }
@@ -554,6 +586,7 @@ void ParticlePass::bind_waterfall_frame(std::span<const Falls::Spray> selected) 
             auto& particle = m_particles[slot];
             if (particle.alive && retire[particle.emitter_index]) {
                 particle.alive = false;
+                particle.has_prev_pos = false;
                 m_active_slots->erase(slot);
                 --m_live_count;
             }
@@ -658,6 +691,7 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
         }
         // else: oldest slot reused -> ring eviction (live count unchanged).
         p.alive = true;
+        p.has_prev_pos = false;
         m_active_slots->insert(m_ring_head);
         p.age = 0.0f;
         p.lifetime = emitter.data.lifetime;
@@ -665,6 +699,7 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
         p.pos = origin + glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
                                    rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
                                    rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
+        p.prev_pos = p.pos;
         p.vel = emitter.data.base_velocity + glm::vec3(rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state)) *
@@ -685,6 +720,7 @@ void ParticlePass::spawn_splash_burst(const glm::vec3& world_pos,
             ++m_live_count;
         }
         p.alive = true;
+        p.has_prev_pos = false;
         m_active_slots->insert(m_ring_head);
         p.age = 0.0f;
         p.lifetime = splash_template.data.lifetime;
@@ -692,6 +728,7 @@ void ParticlePass::spawn_splash_burst(const glm::vec3& world_pos,
         p.pos = world_pos + glm::vec3(rng_signed(splash_template.rng_state) * 0.15f,
                                       0.02f,
                                       rng_signed(splash_template.rng_state) * 0.15f);
+        p.prev_pos = p.pos;
         // Outward + upward spray (a tiny crown), no wind response.
         p.vel =
             splash_template.data.base_velocity + glm::vec3(rng_signed(splash_template.rng_state),
@@ -717,10 +754,11 @@ void ParticlePass::update(float dt) {
         spawn_from_emitter(emitter, dt);
     }
 
-    // 2. Integrate motion + age, build this frame's instance records.
+    // 2. Integrate motion + age, build this frame's instance and motion-history records.
     m_ring_cursor = (m_ring_cursor + 1) % kRingFrames;
     InstanceRecord* dst = m_buffers.mapping(m_ring_cursor);
-    if (dst == nullptr) {
+    HistoryRecord* history_dst = m_buffers.history_mapping(m_ring_cursor);
+    if (dst == nullptr || history_dst == nullptr) {
         return;
     }
 
@@ -738,6 +776,7 @@ void ParticlePass::update(float dt) {
         p.age += dt;
         if (p.age >= p.lifetime) {
             p.alive = false;
+            p.has_prev_pos = false;
             m_active_slots->erase(slot);
             continue;
         }
@@ -748,7 +787,15 @@ void ParticlePass::update(float dt) {
         // scaled by the emitter's wind_response, so rain/snow SLANT in storms.
         // wind_response == 0 leaves magical/splash particles unaffected.
         const glm::vec3 advected_vel = p.vel + m_wind_velocity * emitter.data.wind_response;
+        const bool had_prev = p.has_prev_pos;
+        if (had_prev) {
+            p.prev_pos = p.pos;
+        }
         p.pos += advected_vel * dt;
+        if (!had_prev) {
+            p.prev_pos = p.pos;
+            p.has_prev_pos = true;
+        }
 
         //  IMPACT SPLASH. A descending precip particle that crosses the
         // emitter's impact plane spawns a splash burst and dies (depth/ground
@@ -758,6 +805,7 @@ void ParticlePass::update(float dt) {
             p.pos.y <= emitter.data.impact_plane_y && m_splash_emitter_index != kNoSplashEmitter) {
             impacts.emplace_back(p.pos.x, emitter.data.impact_plane_y, p.pos.z);
             p.alive = false;
+            p.has_prev_pos = false;
             m_active_slots->erase(slot);
             continue;
         }
@@ -841,6 +889,11 @@ void ParticlePass::update(float dt) {
         }
         const float aspect_norm = std::clamp(effective_aspect / kMaxStreakAspect, 0.0f, 1.0f);
         rec.streak = static_cast<uint8_t>(std::lround(aspect_norm * 255.0f));
+        HistoryRecord& history = history_dst[written];
+        history.prev_pos[0] = p.prev_pos.x;
+        history.prev_pos[1] = p.prev_pos.y;
+        history.prev_pos[2] = p.prev_pos.z;
+        history.has_history = had_prev ? 1.0f : 0.0f;
         ++written;
         if (written >= kMaxInstances) {
             break;
@@ -879,9 +932,13 @@ std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camer
 std::size_t
 ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute");
+    const bool geometry_expanded =
+        m_geometry_expansion && m_geometry_shader && m_geometry_shader->IsValid();
+    Shader* active_shader = geometry_expanded ? m_geometry_shader.get() : m_shader.get();
     // No-op (zero draw work) when nothing to render: keeps existing visual gates
     // byte-stable.
-    if (!m_shader || !m_shader->IsValid() || m_frame_instance_count == 0 || !m_buffers.handle()) {
+    if (!active_shader || !active_shader->IsValid() || m_frame_instance_count == 0 ||
+        !m_buffers.handle()) {
         return 0;
     }
 
@@ -908,23 +965,41 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                ctx.shadow_depth_array.id && ctx.gbuffer_normal.id &&
                                ctx.gbuffer_albedo.id && ctx.light_space_matrices &&
                                ctx.light_space_matrices->size() >= matrix_names.size();
+    const bool motion_valid = static_cast<bool>(inputs.motion) && ctx.prev_view_proj_valid;
     const auto write = [&](Rhi::ProgramHandle program) {
-        const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
-                                                          static_cast<float>(ctx.screen_width) /
-                                                              static_cast<float>(ctx.screen_height),
-                                                          camera.GetNearPlane(),
-                                                          camera.GetFarPlane());
+        const glm::mat4 unjittered_projection = ReversedZPerspective(
+            glm::radians(camera.Zoom),
+            static_cast<float>(ctx.screen_width) / static_cast<float>(ctx.screen_height),
+            camera.GetNearPlane(),
+            camera.GetFarPlane());
+        glm::mat4 projection = unjittered_projection;
+        if (ctx.taau_jitter_ndc != glm::vec2(0.0f)) {
+            projection[2][0] += ctx.taau_jitter_ndc.x;
+            projection[2][1] += ctx.taau_jitter_ndc.y;
+        }
         const glm::mat4 view = camera.GetViewMatrix();
+        const glm::vec3 prev_right = m_have_view_basis ? m_view_right : camera.Right;
+        const glm::vec3 prev_up = m_have_view_basis ? m_view_up : camera.Up;
         // cache the camera screen basis so next frame's
         // update can orient rain streaks by SCREEN-projected velocity (kills the
         // grey vertical-veil haze when looking down). update->execute run back to
         // back on the same camera, so a one-frame-stale basis is imperceptible.
-        m_view_right = camera.Right;
-        m_view_up = camera.Up;
-        m_view_forward = camera.Front;
-        m_have_view_basis = true;
+        if (!ctx.frozen_replay) {
+            m_view_right = camera.Right;
+            m_view_up = camera.Up;
+            m_view_forward = camera.Front;
+            m_have_view_basis = true;
+        }
         Rhi::set_uniform(program, "u_view", view);
         Rhi::set_uniform(program, "u_projection", projection);
+        Rhi::set_uniform(program, "u_geomExpand", geometry_expanded ? 1 : 0);
+        Rhi::set_uniform(program, "u_motionValid", motion_valid ? 1 : 0);
+        if (motion_valid) {
+            Rhi::set_uniform(program, "u_unjitteredViewProj", unjittered_projection * view);
+            Rhi::set_uniform(program, "u_prevViewProj", ctx.prev_view_proj);
+            Rhi::set_uniform(program, "u_prevCameraRight", prev_right);
+            Rhi::set_uniform(program, "u_prevCameraUp", prev_up);
+        }
         Rhi::set_uniform(program, "u_cameraRight", camera.Right);
         Rhi::set_uniform(program, "u_cameraUp", camera.Up);
         Rhi::set_uniform(program, "u_cameraPos", camera.Position);
@@ -998,7 +1073,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
         .resources = registry,
         .target = inputs.shared.scene.target,
         .extent = {ctx.internal_w(), ctx.internal_h()},
-        .program = m_shader->handle(),
+        .program = active_shader->handle(),
         .geometry = m_buffers.handle(),
         .ring = m_ring_cursor,
         .count = m_frame_instance_count,
@@ -1017,7 +1092,10 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                     Rhi::ViewDimension::Image2D,
                                     !dust_lighting}},
         .write = Rhi::ParameterWriter(write),
-        .diagnostic_source = m_shader.get()};
+        .diagnostic_source = active_shader,
+        .motion_target = inputs.motion,
+        .topology = geometry_expanded ? Rhi::ParticleTopology::GeometryPoints
+                                      : Rhi::ParticleTopology::BillboardStrip};
     if (!Rhi::current_device().graphics().draw_particles(draw))
         return 0;
     return m_frame_instance_count;

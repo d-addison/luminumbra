@@ -255,6 +255,9 @@ public:
     // $XDG_CONFIG_HOME/luminumbra/settings.json (POSIX), with HOME fallbacks.
     [[nodiscard]] static std::filesystem::path DefaultUserOverlayPath();
 
+    // Parent of worlds/saves for packaged games. Empty if no absolute user root exists.
+    [[nodiscard]] static std::filesystem::path DefaultUserSaveRoot();
+
 private:
     static constexpr std::size_t kParamCount = static_cast<std::size_t>(SysParam::Count);
 

@@ -706,8 +706,25 @@ class TransparencyMotionPlanTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     self.validate(plan)
 
+    def test_rhi_allocations_match_reconstruction_masks(self):
+        masks = self.motion_schema["const"]["masks"]
+        self.assertEqual(self.committed_plan["upscaler_inputs"]["masks"], masks)
+        self.assertEqual((masks["format"], masks["extent"]), ("R8_UNORM", "render"))
+        resources = (RENDER / "rhi/gl/DrawResources.cpp").read_text(encoding="utf-8")
+        allocation = resources.split("prepare_transparency_masks(", 1)[1]
+        allocation = allocation.split("TargetHandle create_color_target(", 1)[0]
+        names = re.findall(r'prepare\("([a-z_]+)"\)', allocation)
+        self.assertCountEqual(names, masks.keys() - {"format", "extent"})
+        self.assertRegex(allocation, r"create_color\(\s*registry,\s*key,\s*extent,\s*ColorFormat::R8Unorm,")
+        self.assertRegex(resources, r"case ColorFormat::R8Unorm:\s*d.internal_format = GL_R8;\s*"
+                                    r"d.format = GL_RED;")
+        producer = (RENDER / "RenderPipeline.cpp").read_text(encoding="utf-8")
+        self.assertRegex(producer, r"prepare_transparency_masks\(\s*m_render_registry,\s*"
+                                   r"\{m_internal_width, m_internal_height\}")
+
     def test_mismatched_mask_or_motion_schema_fails(self):
         cases = (
+            ("mask_extent", lambda p: p["upscaler_inputs"]["masks"].__setitem__("extent", "output"), "masks"),
             ("mask_format", lambda p: p["upscaler_inputs"]["masks"].__setitem__("format", "R16F"), "masks"),
             ("motion_format", lambda p: p["upscaler_inputs"].__setitem__("motion_format", "RGBA16F"), "motion_format"),
             ("jitter_in_vectors", lambda p: p["upscaler_inputs"].__setitem__("jitter_in_vectors", True), "jitter_in_vectors"),
