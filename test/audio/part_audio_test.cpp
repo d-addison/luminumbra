@@ -283,13 +283,24 @@ TEST_F(PartAudio, AcousticRoomDrivesTheSameAmbientStageAsDiffuseControls) {
     const auto estimated = render();
     ASSERT_GT(Energy(estimated, 0), 0.0f);
 
+    // Estimated bands already include the absorption that hf_damping summarizes.
+    Client::Audio::DiffuseReverbParams direct{
+        .wet = 1.0f, .dry = 0.0f, .size = 0.8f, .rt60 = room.rt60_bands};
     ASSERT_NO_FATAL_FAILURE(StartMixer());
-    manager.SetGlobalReverb(Client::Audio::DiffuseReverbParams{.wet = 1.0f,
-                                                              .dry = 0.0f,
-                                                              .size = 0.8f,
-                                                              .damping = 0.4f,
-                                                              .rt60 = room.rt60_bands});
+    manager.SetGlobalReverb(direct);
     EXPECT_EQ(render(), estimated);
+
+    // Authored damping is a separate control on top of the authored bands.
+    ASSERT_NO_FATAL_FAILURE(StartMixer());
+    room.from_override = true;
+    manager.SetGlobalReverb(room);
+    const auto authored = render();
+    EXPECT_NE(authored, estimated);
+    ASSERT_NO_FATAL_FAILURE(StartMixer());
+    direct.damping = 0.4f;
+    manager.SetGlobalReverb(direct);
+    EXPECT_EQ(render(), authored);
+    room.from_override = false;
 
     ASSERT_NO_FATAL_FAILURE(StartMixer());
     room.rt60_bands.fill(room.decay);

@@ -1250,12 +1250,15 @@ void MiniaudioManager::SetGlobalReverb(const Audio::AcousticReverbParameters& pa
     m_reverbParameters.decay = std::max(0.0f, params.decay);
     // Keep the full estimate on the control thread. The DSP crossfades between
     // immediate and 25 ms taps and accepts only the numeric room controls.
+    // An estimated room already includes high-frequency absorption in its bands,
+    // so only authored damping may shorten the high band further.
     if (m_reverbNode) {
-        m_reverbNode->stage.set_parameters({.wet = m_reverbParameters.wet,
-                                            .dry = m_reverbParameters.dry,
-                                            .size = params.pre_delay_ms / 25.0f,
-                                            .damping = params.hf_damping,
-                                            .rt60 = params.rt60_bands});
+        m_reverbNode->stage.set_parameters(
+            {.wet = m_reverbParameters.wet,
+             .dry = m_reverbParameters.dry,
+             .size = params.pre_delay_ms / 25.0f,
+             .damping = params.from_override ? params.hf_damping : 0.0f,
+             .rt60 = params.rt60_bands});
     }
 }
 
