@@ -454,16 +454,16 @@ bool valid_target(const FoliageDraw& draw, GLuint target) {
 } // namespace
 
 FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& resources) {
-    if (ctx.registry != &resources)
-        return {};
-    return {ctx.fullscreen.scene,
+    // Handles from another registry are dropped; drawing refuses the empty target.
+    const bool owned = ctx.registry == &resources;
+    return {owned ? ctx.fullscreen.scene : LitScene{},
             ctx.sun,
             ctx.sky_ambient_color,
             ctx.moon_light_dir,
             ctx.moon_radiance,
             ctx.moon_illumination,
             ctx.cloud_state,
-            ctx.motion_vectors};
+            owned ? ctx.motion_vectors : TextureHandle{}};
 }
 
 bool foliage_feedback_supported() {
