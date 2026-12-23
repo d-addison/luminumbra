@@ -139,6 +139,33 @@ TEST(SpeciesPlacement, FixedSeedsChooseEveryPartUniformlyAndRepeatByteForByte) {
     }
 }
 
+// The kit and the profile are authored apart, so their variant counts may differ.
+TEST(SpeciesPlacement, TheShorterVariantListRepeatsSoEveryPartAndShapeIsUsed) {
+    using namespace Luminumbra::Rendering;
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    const auto doc = nlohmann::json::parse(std::ifstream(palette));
+    const auto shapes = doc["cover"]["profiles"]["fern"]["variants"].size();
+    for (const std::size_t parts : {std::size_t{1}, shapes, shapes + 2}) {
+        Luminumbra::Client::App::WorldContentKit kit;
+        auto& ids = kit.speciesVariants["fern"];
+        ids.push_back("fern");
+        while (ids.size() < parts)
+            ids.push_back("fern_" + std::to_string(ids.size()));
+        const auto cover = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+        std::map<std::string, std::size_t> seen;
+        for (const auto& card : cover.cards)
+            if (card.part.starts_with("fern"))
+                ++seen[card.part];
+        EXPECT_EQ(seen.size(), parts);
+        std::size_t cards = 0;
+        for (const auto& [part, count] : seen)
+            cards += count;
+        EXPECT_EQ(cards % std::max(parts, shapes), 0u);
+        EXPECT_GE(cards, std::max(parts, shapes));
+    }
+}
+
 class GroundCoverTest : public FoliageRebuildTest {
 protected:
     Luminumbra::World::BiomeTable atlas =
