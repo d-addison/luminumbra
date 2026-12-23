@@ -3156,6 +3156,13 @@ int main(int argc, char* argv[]) {
                    ? 2
                    : -1;
     }
+    // Only startup can compare a kit tree with its reference views. A mismatch blocks world
+    // entry with its message, like any other damaged kit.
+    if (const auto& refusal = renderPipeline.canopy_refusal(); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("World kit: {}", refusal);
+        if (game_asset_startup_error.empty())
+            game_asset_startup_error = "Invalid world kit: " + refusal;
+    }
     if (gpu_pass_timing_enabled) {
         const nlohmann::json report = {{"schema", "luminumbra.gpu_pass_timing.v1"},
                                        {"gl_renderer", gl_renderer.report()}};

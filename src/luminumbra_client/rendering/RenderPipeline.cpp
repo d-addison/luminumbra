@@ -392,6 +392,7 @@ void RenderPipeline::set_canopy(Canopy tree) {
     if (m_started)
         throw std::logic_error("canopy replacement requires startup");
     m_canopies = {std::make_shared<const Canopy>(std::move(tree))};
+    m_canopiesFromKit = false;
 }
 
 void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit,
@@ -412,7 +413,10 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
             throw std::invalid_argument("inconsistent species impostor range " + anchor);
         ordered.push_back(std::make_shared<const Canopy>(std::move(*match)));
     }
+    // The trees in use until now stay ready in case startup refuses these.
+    m_replacedCanopies = std::move(m_canopies);
     m_canopies = std::move(ordered);
+    m_canopiesFromKit = true;
 }
 
 float RenderPipeline::tree_height_bound() const {
@@ -586,13 +590,26 @@ bool RenderPipeline::startup(u32 screen_width,
         if (m_staticModelContentEnabled) {
             // Qualify every authored mesh chain against its pinned cameras,
             // even when only one representative will be resident.
-            for (const auto& tree : m_canopies) {
-                auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
-                const bool valid = ia.drawable();
-                ia.discard();
-                if (!valid)
-                    throw std::runtime_error("canopy refused " + tree->part + ": " + ia.error);
+            const auto refusal = [&]() -> std::string {
+                for (const auto& tree : m_canopies) {
+                    auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
+                    const bool valid = ia.drawable();
+                    ia.discard();
+                    if (!valid)
+                        return "canopy refused " + tree->part + ": " + ia.error;
+                }
+                return {};
+            };
+            auto refused = refusal();
+            // A kit tree cannot stop the client: keep the engine's trees and report it.
+            if (!refused.empty() && m_canopiesFromKit) {
+                m_canopyRefusal = std::exchange(refused, {});
+                m_canopies = std::move(m_replacedCanopies);
+                refused = refusal();
             }
+            m_replacedCanopies.clear();
+            if (!refused.empty())
+                throw std::runtime_error(refused);
             if (requested) {
                 auto pool = m_texture_pool;
                 pool.pinned = m_render_registry.tracked_texture_bytes();

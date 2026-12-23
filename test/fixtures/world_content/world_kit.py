@@ -182,19 +182,30 @@ def rocks(matlib_pin):
     return manifest, glbs, glow
 
 
+# Kit trees wear the engine's leaf cutout, and startup compares the silhouette with
+# views.alpha. The solid crown stays on a part of that texture without holes.
+LEAF = (.90, .46, .95, .51)
+LMSH_HEADER = 28
+
+
 def tree(directory, build, processor):
     build.mkdir()
     directory.mkdir(parents=True)
     for name, boxes in make_canopy.BOXES.items():
         for level, splits in enumerate((4, 2, 1)):
             source = build / f"{name}_{level}.glb"
-            make_canopy.export(source, boxes, splits)
+            make_canopy.export(source, boxes, splits,
+                               LEAF if name == "crown" else (0, 0, 1, 1))
             subprocess.run([processor, source, directory / f"{name}_{level}.lmesh"],
                            check=True, stdout=subprocess.DEVNULL)
     (directory / "views.alpha").write_bytes(make_canopy.reference())
     canopy = parse_json(Path(__file__).with_name("canopy.json").read_bytes())
     # The first trees ship without a sound.
     del canopy["sound_part"], canopy["sound_id"]
+    for level in canopy["levels"][:3]:
+        meshes = [directory / f"{canopy['roles'][role]}_{level['level']}.lmesh"
+                  for role in ("trunk", "branches", "leaves")]
+        level["mesh_sha256"] = digest(b"".join(m.read_bytes()[LMSH_HEADER:] for m in meshes))
     (directory / "canopy.json").write_bytes(canonical(canopy))
     return digest((directory / "canopy.json").read_bytes())
 

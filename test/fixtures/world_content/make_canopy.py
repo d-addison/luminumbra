@@ -20,7 +20,7 @@ BOXES = {
 }
 
 
-def export(path, boxes, splits):
+def export(path, boxes, splits, patch=(0, 0, 1, 1)):
     positions, normals, uvs, indices = [], [], [], []
     for lo, hi in boxes:
         for axis in range(3):
@@ -36,7 +36,8 @@ def export(path, boxes, splits):
                         p[v] += (hi[v] - lo[v]) * j / splits
                         positions.extend(p)
                         normals.extend(sign if k == axis else 0 for k in range(3))
-                        uvs.extend([i / splits, j / splits])
+                        uvs.extend([patch[0] + (patch[2] - patch[0]) * i / splits,
+                                    patch[1] + (patch[3] - patch[1]) * j / splits])
                         if i < splits and j < splits:
                             a = start + j * row + i
                             indices.extend([a, a+1, a+row, a+row, a+1, a+row+1])

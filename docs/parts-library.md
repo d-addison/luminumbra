@@ -254,7 +254,9 @@ average budget of `ModelDetail.h`. A part without one stays on cards and logs a 
 
 **Canopy.** One tree, or three to five variants of one species. `anchor` names the species
 group in the bundle. The generated tree species keep their placement rules. The sound fields
-are optional: leave out both for a silent tree.
+are optional: leave out both for a silent tree. Kit trees wear the engine's bark and leaf
+textures, so render `views.alpha` with the engine's leaf cutout. Startup compares the two. A
+mismatch keeps the engine's trees and blocks world entry with the part, level and view.
 
 **Rocks.** Prop parts that replace one in four generated dressing rocks. They keep glass,
 emission, subsurface and other finish classes, material library slots, LODs and variation.

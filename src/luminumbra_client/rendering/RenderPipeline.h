@@ -2106,8 +2106,16 @@ public:
         return m_treeImpostorCenter;
     }
 
+    // Why startup kept the engine's trees instead of a kit's. Empty when it did not.
+    const std::string& canopy_refusal() const {
+        return m_canopyRefusal;
+    }
+
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<std::shared_ptr<const Canopy>> m_replacedCanopies;
+    bool m_canopiesFromKit = false;
+    std::string m_canopyRefusal;
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
     std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
     TreeAtlasPlan m_treeAtlasPlan;
