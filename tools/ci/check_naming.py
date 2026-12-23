@@ -33,9 +33,12 @@ ROOTS = ("src", "include", "test", "tools", "res", "cmake", "scripts", "config",
 # names must match the SDK includes they stand in for.
 EXCLUDED = ("vendor/", "src/luminumbra_client/ui/gl3/", "test/support/net_sockets/steam/")
 EXCLUDED_PARTS = {"third_party", "_deps", "__pycache__"}
-# Permanent file-casing exceptions. The public C ABI header follows C naming
+# Permanent file-casing exceptions. The public C ABI headers follow C naming
 # (snake_case), not the C++ PascalCase rule. Other rules still apply here.
-CASING_EXCEPTIONS = {"include/luminumbra/abi/luminumbra_abi.h"}
+CASING_EXCEPTIONS = {
+    "include/luminumbra/abi/luminumbra_abi.h",
+    "include/luminumbra/abi/body_feature.h",
+}
 
 CPP = {".cpp", ".cc", ".h", ".hpp", ".inl", ".ipp"}
 SHADER_STAGES = {".vert", ".frag", ".comp", ".geom", ".tesc", ".tese"}
