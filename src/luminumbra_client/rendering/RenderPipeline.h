@@ -48,6 +48,7 @@
 #include "passes/ChunkGeometryPool.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
+#include "rhi/FrameStages.h"
 #include "rhi/ReadPixels.h"
 #include "rhi/SceneStorage.h"
 #include "rhi/SceneTextures.h"
@@ -481,6 +482,7 @@ public:
     // FBO. clear_offscreen_target restores the default-0 path (byte-identical
     // to the legacy behaviour). Render-only; nothing is hashed.
     void set_offscreen_target(u32 fbo, u32 fbo_w, u32 fbo_h);
+    void set_offscreen_target(Rhi::FrameStages::OffscreenTarget target);
     void clear_offscreen_target();
     // Render-only opt-in; every preset retains the original filtered blit by default.
     void set_post_lut_enabled(bool enabled) {
@@ -1597,15 +1599,10 @@ private:
     Rendering::TransientPoolTracker m_transient_pool;
     bool m_transient_plan_valid = false;
     u64 m_transient_plan_generation = 0;
-    //  offscreen render-target redirect for the live preview.
-    // When active, render_frame's final blit targets m_offscreen_target_fbo at
-    // m_offscreen_target_w/h instead of framebuffer 0. Default inactive == the
-    // legacy default-0 blit (byte-identical).
+    // Keep the redirect active on retirement until the host explicitly clears it.
     bool m_offscreen_target_active = false;
     bool m_legacy_far_enabled = true; // retained preview scheduling/submission hook
-    u32 m_offscreen_target_fbo = 0;
-    u32 m_offscreen_target_w = 0;
-    u32 m_offscreen_target_h = 0;
+    Rhi::FrameStages::OffscreenTarget m_offscreen_target;
     std::filesystem::path m_root_path;
 
     DirectionalLight m_sun;
@@ -1689,14 +1686,7 @@ private:
     // it into the lighting FBO. Render-only; never hashed.
     int m_cloud_quality = 0;
     int m_ssao_quality = 0; // render-optimization (ssao-gtao): 0 legacy SSAO, 1 GTAO High
-    struct HalfResCloudTarget {
-        u32 fbo = 0;
-        u32 color_texture = 0; // RGBA16F reduced-res sky dome
-        u32 width = 0;
-        u32 height = 0;
-        int scale = 0; // axis divisor the buffer is sized for (1=>off, 2, 4)
-    };
-    HalfResCloudTarget m_halfres_cloud;
+    Rhi::FrameStages::CloudTarget m_halfres_cloud;
     std::unique_ptr<Shader> m_cloud_composite_shader;
     // (Re)allocate m_halfres_cloud for the current screen size + m_cloud_quality.
     // No-op when quality 0 (releases any existing target). Idempotent if already

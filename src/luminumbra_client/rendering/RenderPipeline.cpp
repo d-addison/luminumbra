@@ -125,8 +125,6 @@ bool has_valid_shadow_cascade_splits(const ShadowMap& shadow_map) {
     return shadow_map.cascade_splits.size() >= ShadowMap::CASCADE_COUNT + 1;
 }
 
-using PassGl::label_gl_object;
-
 constexpr const char* kGpuTimerPassNames[] = {
     "shadow",          "gbuffer",       "ssao",
     "ssao_blur",       "lighting",      "water",
@@ -378,9 +376,7 @@ void RenderPipeline::refresh_tree_atlases(TexturePoolConfig pool, bool shared) {
 bool RenderPipeline::startup(u32 screen_width,
                              u32 screen_height,
                              const std::filesystem::path& root_path) {
-    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
-    glClearDepth(0.0);
-    glDepthFunc(GL_GREATER);
+    Rhi::FrameStages::startup();
     m_started = false;
     m_mid_frame_program_creations = 0;
     m_screen_width = screen_width;
@@ -764,9 +760,7 @@ public:
     explicit ParityDispatch(RenderPipeline& pipeline)
         : pipeline_(pipeline)
         , active_(pipeline.m_offscreen_target_active)
-        , fbo_(pipeline.m_offscreen_target_fbo)
-        , width_(pipeline.m_offscreen_target_w)
-        , height_(pipeline.m_offscreen_target_h)
+        , target_(pipeline.m_offscreen_target)
         , suppressed_(pipeline.m_gpu_timers_suppressed) {
         pipeline_.m_gpu_timers_suppressed = true;
     }
@@ -789,15 +783,13 @@ public:
 
     void restore_target() {
         pipeline_.m_offscreen_target_active = active_;
-        pipeline_.m_offscreen_target_fbo = fbo_;
-        pipeline_.m_offscreen_target_w = width_;
-        pipeline_.m_offscreen_target_h = height_;
+        pipeline_.m_offscreen_target = target_;
     }
 
 private:
     RenderPipeline& pipeline_;
     bool active_;
-    u32 fbo_, width_, height_;
+    Rhi::FrameStages::OffscreenTarget target_;
     bool suppressed_;
 };
 
@@ -2167,15 +2159,8 @@ RenderPipeline::get_render_health_snapshot(bool drain_gl_errors) const {
     };
 
     if (drain_gl_errors) {
-        constexpr size_t kMaxDrainedGlErrors = 256;
-        for (size_t drained = 0; drained < kMaxDrainedGlErrors; ++drained) {
-            const GLenum error = glGetError();
-            if (error == GL_NO_ERROR) {
-                break;
-            }
-            ++snapshot.gl_debug_errors;
-        }
-        if (snapshot.gl_debug_errors == kMaxDrainedGlErrors) {
+        snapshot.gl_debug_errors = Rhi::FrameStages::drain_errors();
+        if (snapshot.gl_debug_errors == Rhi::FrameStages::kErrorLimit) {
             fail("GL error drain reached the safety limit");
         }
     }
@@ -3040,7 +3025,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     }
     m_far_world_pair_taau_after = m_taau_pass->history_state();
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    Rhi::FrameStages::release_target();
     finish_gpu_pass_timer_frame();
     refresh_render_pass_metadata();
 
@@ -3097,9 +3082,9 @@ FarReplayCamera RenderPipeline::replay_camera(const Camera& camera) const {
     result.height = m_screen_height;
     result.internal_width = m_internal_width;
     result.internal_height = m_internal_height;
-    result.target = m_offscreen_target_fbo;
-    result.target_width = m_offscreen_target_w;
-    result.target_height = m_offscreen_target_h;
+    result.target = m_offscreen_target.framebuffer();
+    result.target_width = m_offscreen_target.extent.width;
+    result.target_height = m_offscreen_target.extent.height;
     result.offscreen = m_offscreen_target_active;
     return result;
 }
@@ -3473,18 +3458,7 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
                                                            m_far_world_paired)
                          : Rhi::TransparencyMasks{};
 
-    // Ensure no VAO is bound at start to prevent artifacts
-    glBindVertexArray(0);
-
-    glEnable(GL_DEPTH_TEST);
-
-    // The scene owns depth writes; transparent stages restore them before exit.
-    glDepthMask(GL_TRUE);
-
-    // The wireframe toggle now adds a depth-tested mask over the shaded frame.
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
+    Rhi::FrameStages::begin_frame();
 
     // reset the frame-graph stage trace, then record each stage id as it
     // dispatches. This is render_frame's REAL dispatch order -- the golden the declarative
@@ -3656,10 +3630,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
     }
     end_gpu_pass_timer(GpuTimerPass::Shadow);
     m_cpu_frame_shadow = std::chrono::steady_clock::now(); //
-    glViewport(0,
-               0,
-               static_cast<GLsizei>(m_internal_width),
-               static_cast<GLsizei>(m_internal_height)); // scene renders at internal res
+    Rhi::FrameStages::finish_shadow({m_internal_width, m_internal_height});
 }
 
 void RenderPipeline::load_surface_profiles() {
@@ -3882,28 +3853,13 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
         record_frame_stage("plant_procgen");
         if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
-            m_plant_procgen_pass->index_count() > 0) {
-            glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-            const GLenum pp_bufs[] = {GL_COLOR_ATTACHMENT0,
-                                      GL_COLOR_ATTACHMENT1,
-                                      GL_COLOR_ATTACHMENT2,
-                                      GL_COLOR_ATTACHMENT3,
-                                      GL_NONE,
-                                      GL_COLOR_ATTACHMENT5};
-            PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
-            // A nearer plant must also occlude any emission behind it.
-            glDrawBuffers(m_gbuffer_pass->gbuffer().authored_texture ? 6 : 4, pp_bufs);
-            glViewport(0,
-                       0,
-                       static_cast<GLsizei>(m_internal_width),
-                       static_cast<GLsizei>(m_internal_height)); // into internal G-buffer
-            glEnable(GL_DEPTH_TEST);
-            glDepthFunc(GL_GREATER);
-            glDepthMask(GL_TRUE);
-            glDisable(GL_CULL_FACE); // procgen branches/leaves are 2-sided
+            m_plant_procgen_pass->index_count() > 0 &&
+            Rhi::FrameStages::begin_plants(m_render_registry,
+                                           m_gbuffer_pass->gbuffer(),
+                                           {m_internal_width, m_internal_height})) {
             RenderContext plant_ctx = make_plant_context();
             m_plant_procgen_pass->execute(plant_ctx, camera);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            Rhi::FrameStages::release_target();
         }
     }
     finish_gbuffer_stage();
@@ -3911,8 +3867,7 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
 
 void RenderPipeline::finish_gbuffer_stage() {
     end_gpu_pass_timer(GpuTimerPass::GBuffer);
-    glBindVertexArray(0); // Unbind after gbuffer pass
-    glDisable(GL_CULL_FACE);
+    Rhi::FrameStages::finish_gbuffer();
 }
 
 void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
@@ -3920,36 +3875,17 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
     // Blend ground traces into albedo before the additive pheromone trails.
     // Both mirrors are client-only and share the G-buffer projection.
     record_frame_stage("ground_decals");
-    if (m_ground_decal_pass && m_ground_decal_pass->active()) {
-        glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-        const GLenum gd_bufs[1] = {GL_COLOR_ATTACHMENT2}; // albedo only
-        PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
-        glDrawBuffers(1, gd_bufs);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_internal_width),
-                   static_cast<GLsizei>(m_internal_height)); // into internal G-buffer
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        glDisable(GL_CULL_FACE);
-        glEnable(GL_BLEND);
+    if (m_ground_decal_pass && m_ground_decal_pass->active() &&
+        Rhi::FrameStages::begin_decals(
+            m_render_registry, m_gbuffer_pass->gbuffer(), {m_internal_width, m_internal_height})) {
         RenderContext decal_ctx = make_ground_decal_context(camera);
         for (const bool trace : {true, false}) {
             if (trace && !m_ground_decal_pass->traces_active())
                 continue;
-            glBlendFuncSeparate(GL_SRC_ALPHA,
-                                trace ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE,
-                                trace ? GL_ZERO : GL_SRC_ALPHA,
-                                GL_ONE);
+            Rhi::FrameStages::decal_blend(trace);
             m_ground_decal_pass->execute(decal_ctx, trace);
         }
-        glDisable(GL_BLEND);
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
-        const GLenum gd_restore[4] = {
-            GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
-        glDrawBuffers(4, gd_restore);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        Rhi::FrameStages::finish_decals();
     }
     // Box decals: albedo + reoriented normal + roughness delta (docs/decals.md, {#decals}).
     // active() is false for an empty set or quality Off, so such scenes issue no GL call here.
@@ -3971,7 +3907,7 @@ void RenderPipeline::execute_stage_ssao(const Camera& camera) {
         m_ssao_pass->execute_ssao(ctx);
         m_last_render_pass_stats.ssao_draws++;
         end_gpu_pass_timer(GpuTimerPass::Ssao);
-        glBindVertexArray(0); // Unbind after SSAO
+        Rhi::FrameStages::finish_geometry(); // Unbind after SSAO
     }
 }
 
@@ -3983,13 +3919,13 @@ void RenderPipeline::execute_stage_ssao_blur(const Camera& camera) {
         m_ssao_pass->execute_blur(ctx);
         m_last_render_pass_stats.ssao_blur_draws++;
         end_gpu_pass_timer(GpuTimerPass::SsaoBlur);
-        glBindVertexArray(0); // Unbind after SSAO blur
+        Rhi::FrameStages::finish_geometry(); // Unbind after SSAO blur
     }
 }
 
 void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     // 4. LIGHTING PASS (Renders to m_lighting_fbo) — -T12 RenderContext seam.
-    glEnable(GL_CULL_FACE);
+    Rhi::FrameStages::begin_lighting();
     // Built ONCE per dispatch and kept as m_frame_lighting_ctx: the same ctx is
     // reused by the opaque-copy (step 7) and lightning-overlay (step 8b) stages —
     // the fields they read are frame-stable, so reuse == rebuild (the pre-split
@@ -4002,11 +3938,11 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
     const LightingPass::CallerState caller{.depth_test_enabled = true};
-    const bool sky_replaces_color = m_cloud_quality > 0 && m_halfres_cloud.fbo &&
+    const bool sky_replaces_color = m_cloud_quality > 0 && m_halfres_cloud.target &&
                                     m_cloud_composite_shader && m_cloud_composite_shader->IsValid();
     m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);
     end_gpu_pass_timer(GpuTimerPass::Lighting);
-    glBindVertexArray(0); // Unbind after lighting pass
+    Rhi::FrameStages::finish_geometry(); // Unbind after lighting pass
 }
 
 void RenderPipeline::execute_stage_depth_blit_to_lighting(const Camera& camera) {
@@ -4036,7 +3972,7 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
     RenderContext skybox_ctx = make_skybox_context(camera);
     // Lighting explicitly enables culling; neither lighting nor the depth blit changes it.
     // Both cloud-resolution paths therefore enter the dome with culling enabled.
-    if (m_cloud_quality > 0 && m_halfres_cloud.fbo && m_cloud_composite_shader &&
+    if (m_cloud_quality > 0 && m_halfres_cloud.target && m_cloud_composite_shader &&
         m_cloud_composite_shader->IsValid()) {
         // Render-optimization (cloud-raymarch-optimization, ): raymarch the
         // sky dome at reduced resolution, then depth-mask-composite it into the
@@ -4048,21 +3984,17 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
         // (a) Dome -> reduced-res FBO. No depth attachment / depth test off: the
         //     dome fills every texel (the sky mask is reapplied at composite time).
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
-        const auto target =
-            GlResources::import_target(m_render_registry, "cloud_halfres", m_halfres_cloud.fbo);
-        const bool reused =
-            m_skybox_pass->execute_dome(skybox_ctx,
-                                        camera,
-                                        {.cull_enabled = true,
-                                         .target = target,
-                                         .extent = {m_halfres_cloud.width, m_halfres_cloud.height},
-                                         .reduced = true},
-                                        m_halfres_cloud.color_texture);
+        const auto cloud_key = GlResources::name(m_render_registry, m_halfres_cloud.color);
+        const bool reused = m_skybox_pass->execute_dome(skybox_ctx,
+                                                        camera,
+                                                        {.cull_enabled = true,
+                                                         .target = m_halfres_cloud.target,
+                                                         .extent = m_halfres_cloud.extent,
+                                                         .reduced = true},
+                                                        cloud_key);
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
         begin_gpu_pass_timer(GpuTimerPass::CloudComposite);
-        const auto clouds = GlResources::import_texture(
-            m_render_registry, "cloud_halfres", m_halfres_cloud.color_texture);
-        SkyboxPass::composite(skybox_ctx, *m_cloud_composite_shader, clouds);
+        SkyboxPass::composite(skybox_ctx, *m_cloud_composite_shader, m_halfres_cloud.color);
         // A reused dome still contributes one sky draw through the composite.
         if (reused)
             ++m_last_render_pass_stats.skybox_draws;
@@ -4147,8 +4079,9 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_water(const Camera& camera) {
-    glBindFramebuffer(GL_FRAMEBUFFER, m_lighting_pass->lighting_fbo().fbo_id);
     record_frame_stage("water");
+    if (!Rhi::FrameStages::begin_water(m_render_registry, m_render_registry.lit_scene().target))
+        return;
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
         // Consume the chunk-ordered list prepared before the opaque snapshot.
         RenderContext water_ctx = make_water_context(camera);
@@ -4159,7 +4092,7 @@ void RenderPipeline::execute_stage_water(const Camera& camera) {
         m_last_render_pass_stats.water_draws += water_stats.water_draws;
         m_last_render_pass_stats.water_indices_drawn += water_stats.water_indices;
         end_gpu_pass_timer(GpuTimerPass::Water);
-        glBindVertexArray(0); // Unbind after water pass
+        Rhi::FrameStages::finish_geometry(); // Unbind after water pass
     }
 }
 
@@ -4351,7 +4284,7 @@ void RenderPipeline::execute_stage_weather_overlay(const Camera& camera) {
     weather_ctx.transparency = m_transparency;
     record_frame_stage("weather_overlay");
     m_skybox_pass->execute_weather_overlay(weather_ctx, camera);
-    glBindVertexArray(0);
+    Rhi::FrameStages::finish_geometry();
 }
 
 void RenderPipeline::execute_stage_froxel_inject(const Camera& camera) {
@@ -4438,7 +4371,7 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
         begin_gpu_pass_timer(GpuTimerPass::Aerial);
         m_aerial_pass->execute(aerial_ctx);
         end_gpu_pass_timer(GpuTimerPass::Aerial);
-        glBindVertexArray(0);
+        Rhi::FrameStages::finish_geometry();
     }
 }
 
@@ -4484,7 +4417,7 @@ void RenderPipeline::execute_stage_foliage(const Camera& camera) {
                 m_foliage_pass->frame_instance_count_known();
         }
         end_gpu_pass_timer(GpuTimerPass::Foliage);
-        glBindVertexArray(0);
+        Rhi::FrameStages::finish_geometry();
     }
 }
 
@@ -4547,7 +4480,7 @@ void RenderPipeline::execute_stage_particles(const Camera& camera) {
             m_last_render_pass_stats.particle_draws++;
             m_last_render_pass_stats.particles_drawn += particles_drawn;
         }
-        glBindVertexArray(0);
+        Rhi::FrameStages::finish_geometry();
     }
 }
 
@@ -4562,7 +4495,7 @@ void RenderPipeline::execute_stage_lightning_overlay(const Camera& camera) {
     record_frame_stage("lightning_overlay");
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Lightning)) {
         m_lighting_pass->execute_lightning_overlay(m_frame_lighting_ctx);
-        glBindVertexArray(0);
+        Rhi::FrameStages::finish_geometry();
     }
 }
 
@@ -4580,36 +4513,29 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.screen_height = m_screen_height;
         ctx.internal_width = m_internal_width; //
         ctx.internal_height = m_internal_height;
-        ctx.offscreen_active = m_offscreen_target_active;
-        ctx.offscreen_fbo = m_offscreen_target_fbo;
-        ctx.offscreen_w = m_offscreen_target_w;
-        ctx.offscreen_h = m_offscreen_target_h;
         m_scene.populate_fullscreen(ctx);
-        ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
-        const auto destination =
-            GlResources::import_target(m_render_registry, "presentation", ctx.dest_fbo().id);
         ctx.exposure = m_frame_lighting_ctx.exposure;
-        m_post_pass->execute(ctx, destination, m_post_lut_enabled, m_bloom_quality);
+        if (Rhi::FrameStages::prepare_output(
+                ctx, m_offscreen_target_active ? &m_offscreen_target : nullptr) &&
+            m_post_pass->execute(ctx, ctx.presentation, m_post_lut_enabled, m_bloom_quality))
+            ++m_last_render_pass_stats.final_blits;
     }
-    m_last_render_pass_stats.final_blits++;
     end_gpu_pass_timer(GpuTimerPass::FinalBlit);
 }
 
 void RenderPipeline::execute_stage_debug_view(const Camera& camera) {
     PassGl::ScopedDebugGroup group("debug_view");
-    const GLuint draw_fbo = m_offscreen_target_active ? m_offscreen_target_fbo : 0u;
-    const u32 dst_w = m_offscreen_target_active ? m_offscreen_target_w : m_screen_width;
-    const u32 dst_h = m_offscreen_target_active ? m_offscreen_target_h : m_screen_height;
     // Render-only debug-view OVERRIDE: when enabled, redraw the bound target (screen or
     // offscreen) with a single-channel G-buffer view, REPLACING the composited image so a
     // human/frame-scan can tell "dark night" from a lighting/geometry bug. Gated on mode !=
     // None so the default path is byte-identical. Diagnostic; never touches sim/world_hash.
     record_frame_stage("debug_view");
     if (m_debug_view_pass && m_debug_view_pass->mode() != DebugViewPass::None) {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
-        glViewport(0, 0, static_cast<GLsizei>(dst_w), static_cast<GLsizei>(dst_h));
         RenderContext debug_ctx = make_debug_view_context(camera);
-        m_debug_view_pass->execute(debug_ctx);
+        if (Rhi::FrameStages::prepare_output(
+                debug_ctx, m_offscreen_target_active ? &m_offscreen_target : nullptr) &&
+            Rhi::FrameStages::begin_debug_view(debug_ctx))
+            m_debug_view_pass->execute(debug_ctx);
     }
 }
 
@@ -4648,6 +4574,9 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
         LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
         return;
     }
+    // A presentation import belongs to the old extent. Revalidate the redirect
+    // against its owner when the next frame reaches the output stages.
+    Rhi::FrameStages::clear_output(m_render_registry);
     m_render_registry.clear_palette_history();
     m_screen_width = new_width;
     m_screen_height = new_height;
@@ -4917,17 +4846,19 @@ void RenderPipeline::set_offscreen_target(u32 fbo, u32 fbo_w, u32 fbo_h) {
         clear_offscreen_target();
         return;
     }
+    set_offscreen_target({.extent = {fbo_w, fbo_h}, .external = fbo});
+}
+
+void RenderPipeline::set_offscreen_target(Rhi::FrameStages::OffscreenTarget target) {
+    Rhi::FrameStages::clear_output(m_render_registry);
+    m_offscreen_target = std::move(target);
     m_offscreen_target_active = true;
-    m_offscreen_target_fbo = fbo;
-    m_offscreen_target_w = fbo_w;
-    m_offscreen_target_h = fbo_h;
 }
 
 void RenderPipeline::clear_offscreen_target() {
+    Rhi::FrameStages::clear_output(m_render_registry);
     m_offscreen_target_active = false;
-    m_offscreen_target_fbo = 0;
-    m_offscreen_target_w = 0;
-    m_offscreen_target_h = 0;
+    m_offscreen_target = {};
 }
 
 void RenderPipeline::clear_all_chunk_data() {
@@ -5118,19 +5049,7 @@ void RenderPipeline::set_cloud_quality(int quality) {
 void RenderPipeline::destroy_halfres_cloud() {
     if (m_skybox_pass)
         m_skybox_pass->invalidate_dome();
-    GlResources::import_target(m_render_registry, "cloud_halfres", 0);
-    GlResources::import_texture(m_render_registry, "cloud_halfres", 0);
-    if (m_halfres_cloud.color_texture) {
-        glDeleteTextures(1, &m_halfres_cloud.color_texture);
-        m_halfres_cloud.color_texture = 0;
-    }
-    if (m_halfres_cloud.fbo) {
-        glDeleteFramebuffers(1, &m_halfres_cloud.fbo);
-        m_halfres_cloud.fbo = 0;
-    }
-    m_halfres_cloud.width = 0;
-    m_halfres_cloud.height = 0;
-    m_halfres_cloud.scale = 0;
+    Rhi::FrameStages::destroy_cloud(m_render_registry, m_halfres_cloud);
 }
 
 void RenderPipeline::init_halfres_cloud() {
@@ -5140,48 +5059,19 @@ void RenderPipeline::init_halfres_cloud() {
         return;
     }
     const int scale = (m_cloud_quality >= 2) ? 4 : 2;
-    u32 w = m_screen_width / static_cast<u32>(scale);
-    u32 h = m_screen_height / static_cast<u32>(scale);
-    if (w == 0)
-        w = 1;
-    if (h == 0)
-        h = 1;
-    // Already sized correctly -> nothing to do.
-    if (m_halfres_cloud.fbo && m_halfres_cloud.width == w && m_halfres_cloud.height == h &&
-        m_halfres_cloud.scale == scale) {
+    const auto divisor = static_cast<u32>(scale);
+    const Rhi::Extent extent{std::max(1u, m_screen_width / divisor),
+                             std::max(1u, m_screen_height / divisor)};
+    if (m_halfres_cloud.target && m_halfres_cloud.extent.width == extent.width &&
+        m_halfres_cloud.extent.height == extent.height && m_halfres_cloud.scale == scale)
         return;
-    }
     destroy_halfres_cloud();
-    glGenFramebuffers(1, &m_halfres_cloud.fbo);
-    glGenTextures(1, &m_halfres_cloud.color_texture);
-
-    glBindTexture(GL_TEXTURE_2D, m_halfres_cloud.color_texture);
-    label_gl_object(GL_TEXTURE, m_halfres_cloud.color_texture, "cloud_halfres.color");
-    // RGBA16F to match the HDR lighting target the dome normally writes into; LINEAR
-    // so the composite gets a free bilinear upsample.
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGBA16F,
-                 static_cast<GLsizei>(w),
-                 static_cast<GLsizei>(h),
-                 0,
-                 GL_RGBA,
-                 GL_FLOAT,
-                 nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindFramebuffer(GL_FRAMEBUFFER, m_halfres_cloud.fbo);
-    label_gl_object(GL_FRAMEBUFFER, m_halfres_cloud.fbo, "cloud_halfres.fbo");
-    glFramebufferTexture2D(
-        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_halfres_cloud.color_texture, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    m_halfres_cloud.width = w;
-    m_halfres_cloud.height = h;
-    m_halfres_cloud.scale = scale;
-    LUMINUMBRA_CORE_INFO("Half-res cloud target allocated {}x{} (1/{} per axis)", w, h, scale);
+    m_halfres_cloud = Rhi::FrameStages::create_cloud(m_render_registry, extent, scale);
+    if (m_halfres_cloud.target)
+        LUMINUMBRA_CORE_INFO("Half-res cloud target allocated {}x{} (1/{} per axis)",
+                             extent.width,
+                             extent.height,
+                             scale);
 }
 
 // ---  TAAU resolve (render.taau, default OFF) ---
@@ -5293,6 +5183,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_gbuffer_pass->reset_shaders();
     m_lighting_pass->reset_shader();
     m_lighting_pass->destroy_environment_brdf(m_render_registry);
+    clear_offscreen_target();
     m_render_registry.reset();
     m_skybox_pass->reset_shader();
     if (m_particle_pass) {

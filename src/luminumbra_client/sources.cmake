@@ -156,6 +156,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CoverageCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParityTargets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FrameStages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneTextures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp

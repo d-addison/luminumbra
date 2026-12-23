@@ -34,6 +34,7 @@ struct PositionMesh {
 PositionMesh create_dome(RenderResourceRegistry&, std::span<const float, 108> positions);
 void destroy_dome(RenderResourceRegistry&, PositionMesh&);
 
+TargetHandle presentation_target(RenderResourceRegistry&, u32 framebuffer);
 TargetHandle create_dynamic_target(RenderResourceRegistry&, const char* label);
 void destroy_dynamic_target(RenderResourceRegistry&, TargetHandle&);
 void detach_color(const RenderResourceRegistry&, TargetHandle);

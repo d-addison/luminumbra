@@ -7080,9 +7080,12 @@ class LaterDiagnosticSubmissionWiring(unittest.TestCase):
         self.assertIn("finish_gbuffer_stage();", block(source,
                       "void RenderPipeline::execute_stage_plant_procgen("))
         epilogue = block(source, "void RenderPipeline::finish_gbuffer_stage()")
-        for operation in ("end_gpu_pass_timer(GpuTimerPass::GBuffer);",
-                          "glBindVertexArray(0);", "glDisable(GL_CULL_FACE);"):
-            self.assertIn(operation, epilogue)
+        self.assertLess(epilogue.index("end_gpu_pass_timer(GpuTimerPass::GBuffer);"),
+                        epilogue.index("Rhi::FrameStages::finish_gbuffer();"))
+        stages = read(CLIENT / "rendering/rhi/gl/FrameStages.cpp")
+        cleanup = block(stages, "void finish_gbuffer()")
+        self.assertLess(cleanup.index("glBindVertexArray(0);"),
+                        cleanup.index("glDisable(GL_CULL_FACE);"))
         native = read(ROOT / "test/rendering/pass_context_test.cpp")
         self.assertIn("TEST(PassContext, DeferredOnlyDiagnosticPolicyOmitsUnsupportedDrawsForOneAdmittedFrame)",
                       compact(native))
@@ -8058,8 +8061,11 @@ class PassCallerStateContract(unittest.TestCase):
     def test_ordinary_pass_entry_state_producers_and_order_are_pinned(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         dispatch = block(pipeline, "void RenderPipeline::dispatch_stages(")
-        self.assertIn("glEnable(GL_DEPTH_TEST)", dispatch)
-        self.assertLess(dispatch.index("glEnable(GL_CULL_FACE)"),
+        backend = read(CLIENT / "rendering/rhi/gl/FrameStages.cpp")
+        begin = block(backend, "void begin_frame()")
+        self.assertIn("glEnable(GL_DEPTH_TEST)", begin)
+        self.assertIn("glEnable(GL_CULL_FACE)", begin)
+        self.assertLess(dispatch.index("Rhi::FrameStages::begin_frame();"),
                         dispatch.index("for (const std::string& node : kSchedule)"))
         shadow = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertIn(".cull_enabled = true", shadow)
@@ -8081,7 +8087,8 @@ class PassCallerStateContract(unittest.TestCase):
         positions = [stages.index(stage) for stage in ordered]
         self.assertEqual(positions, sorted(positions))
         lighting = block(pipeline, "void RenderPipeline::execute_stage_lighting(")
-        self.assertLess(lighting.index("glEnable(GL_CULL_FACE)"),
+        self.assertIn("glEnable(GL_CULL_FACE)", block(backend, "void begin_lighting()"))
+        self.assertLess(lighting.index("Rhi::FrameStages::begin_lighting();"),
                         lighting.index("m_lighting_pass->execute("))
         self.assertIn("glEnable(GL_CULL_FACE)", read(CLIENT / "rendering/rhi/gl/WaterDraw.cpp"))
         glass = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
@@ -8314,12 +8321,18 @@ class PassCallerStateContract(unittest.TestCase):
         startup = block(pipeline, "bool RenderPipeline::startup(")
         dispatch = block(pipeline, "void RenderPipeline::dispatch_stages(")
         stage = compact(block(pipeline, "void RenderPipeline::execute_stage_shadow("))
+        backend = read(CLIENT / "rendering/rhi/gl/FrameStages.cpp")
+        self.assertIn("Rhi::FrameStages::startup();", startup)
+        self.assertIn("Rhi::FrameStages::begin_frame();", dispatch)
         for call in ("glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE)",
                      "glClearDepth(0.0)", "glDepthFunc(GL_GREATER)"):
-            self.assertIn(call, startup)
+            self.assertIn(call, block(backend, "void startup()"))
         for call in ("glEnable(GL_DEPTH_TEST)", "glDepthMask(GL_TRUE)",
                      "glEnable(GL_CULL_FACE)", "glCullFace(GL_BACK)"):
-            self.assertIn(call, dispatch)
+            self.assertIn(call, block(backend, "void begin_frame()"))
+        self.assertLess(stage.index("end_gpu_pass_timer(GpuTimerPass::Shadow)"),
+                        stage.index("Rhi::FrameStages::finish_shadow({m_internal_width, m_internal_height})"))
+        self.assertIn("viewport(scene);", block(backend, "void finish_shadow("))
         for field in (".function = Rhi::DepthCompare::Greater", ".write_mask = true",
                       ".test_enabled = true", ".clip_origin = Rhi::ClipOrigin::LowerLeft",
                       ".clip_depth = Rhi::ClipDepth::ZeroToOne", ".clear_depth = 0.0",
