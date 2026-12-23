@@ -37,26 +37,27 @@ bool PreviewImage::ensure(int width, int height) {
     bool ok = false;
     if (texture()) {
         using TargetExtent = RenderResourceRegistry::TargetExtent;
-        const std::array extents{TargetExtent{"color", w, h}, TargetExtent{"depth", w, h}};
+        const std::array extents{TargetExtent{"color", w, h},
+                                 TargetExtent{"depth", w, h, ResourceKind::DepthAttachment}};
         ok = m_resources->replace_targets(std::span(extents).first(world ? 2u : 1u));
     } else {
         TextureDesc desc;
         desc.width = w;
         desc.height = h;
-        desc.internal_format = rgb ? GL_RGB8 : GL_RGBA8;
-        desc.format = rgb ? GL_RGB : GL_RGBA;
-        desc.type = GL_UNSIGNED_BYTE;
-        desc.min_filter = desc.mag_filter = backdrop ? GL_NEAREST : GL_LINEAR;
-        desc.wrap_s = desc.wrap_t = world ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+        desc.format = rgb ? StorageFormat::RGB8Unorm : StorageFormat::RGBA8Unorm;
+        desc.min_filter = desc.mag_filter =
+            backdrop ? SamplerFilter::Nearest : SamplerFilter::Linear;
+        desc.wrap_s = desc.wrap_t = world ? SamplerWrap::ClampToEdge : SamplerWrap::Repeat;
         desc.debug_label = "preview.color";
         ok = static_cast<bool>(m_resources->create_texture("color", desc));
         if (ok && !rgb) {
             FboDesc target;
-            target.attachments.push_back({GL_COLOR_ATTACHMENT0, "color"});
+            target.attachments.push_back({AttachmentAspect::Color0, "color"});
             if (world) {
-                ok = static_cast<bool>(
-                    m_resources->create_renderbuffer("depth", {w, h, GL_DEPTH24_STENCIL8}));
-                target.attachments.push_back({GL_DEPTH_STENCIL_ATTACHMENT, "depth"});
+                ok = static_cast<bool>(m_resources->create_renderbuffer(
+                    "depth", {w, h, StorageFormat::Depth24Stencil8}));
+                target.attachments.push_back(
+                    {AttachmentAspect::DepthStencil, "depth", ResourceKind::DepthAttachment});
             }
             ok = ok && m_resources->create_fbo("target", target);
         }

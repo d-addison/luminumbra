@@ -718,9 +718,7 @@ TEST_F(CanopyRender, AtlasTransferRollsBackOnlyItsOwnImages) {
     const auto normal = stand.atlas.normalTex;
     TextureDesc desc;
     desc.width = desc.height = 1;
-    desc.internal_format = GL_RGBA8;
-    desc.format = GL_RGBA;
-    desc.type = GL_UNSIGNED_BYTE;
+    desc.format = Rhi::StorageFormat::RGBA8Unorm;
     const auto other = stand.resources.create_texture("tree_impostor_normal", desc);
     ASSERT_TRUE(stand.resources.valid(other));
     const auto extent =

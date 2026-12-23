@@ -56,63 +56,51 @@ struct Attachment {
     const char* key;
     const char* label;
     u32 GBuffer::*alias;
-    GLenum point, storage, format, type;
+    AttachmentAspect aspect;
+    StorageFormat storage;
 };
 constexpr auto attachments = std::to_array<Attachment>({
     {"gbuffer_position",
      "gbuffer.position",
      &GBuffer::position_texture,
-     GL_COLOR_ATTACHMENT0,
-     GL_RGB16F,
-     GL_RGB,
-     GL_FLOAT},
+     AttachmentAspect::Color0,
+     StorageFormat::RGB16F},
     {"gbuffer_normal",
      "gbuffer.normal_material",
      &GBuffer::normal_texture,
-     GL_COLOR_ATTACHMENT1,
-     GL_RGBA8,
-     GL_RGBA,
-     GL_UNSIGNED_BYTE},
+     AttachmentAspect::Color1,
+     StorageFormat::RGBA8Unorm},
     {"gbuffer_albedo",
      "gbuffer.albedo_roughness",
      &GBuffer::albedo_texture,
-     GL_COLOR_ATTACHMENT2,
-     GL_RGBA8,
-     GL_RGBA,
-     GL_UNSIGNED_BYTE},
+     AttachmentAspect::Color2,
+     StorageFormat::RGBA8Unorm},
     {"gbuffer_material",
      "gbuffer.metallic_ao",
      &GBuffer::material_texture,
-     GL_COLOR_ATTACHMENT3,
-     GL_RG16F,
-     GL_RG,
-     GL_FLOAT},
+     AttachmentAspect::Color3,
+     StorageFormat::RG16F},
     {"gbuffer_motion",
      "gbuffer.motion_vectors",
      &GBuffer::motion_vector_texture,
-     GL_COLOR_ATTACHMENT4,
-     GL_RG16F,
-     GL_RG,
-     GL_FLOAT},
+     AttachmentAspect::Color4,
+     StorageFormat::RG16F},
     {"gbuffer_depth",
      "gbuffer.depth",
      &GBuffer::depth_texture,
-     GL_DEPTH_ATTACHMENT,
-     GL_DEPTH_COMPONENT32F,
-     GL_DEPTH_COMPONENT,
-     GL_FLOAT},
+     AttachmentAspect::Depth,
+     StorageFormat::Depth32F},
     {"gbuffer_authored",
      "gbuffer.authored_emission",
      &GBuffer::authored_texture,
-     GL_COLOR_ATTACHMENT5,
-     GL_RGBA16F,
-     GL_RGBA,
-     GL_FLOAT},
+     AttachmentAspect::Color5,
+     StorageFormat::RGBA16F},
 });
 
-GLenum storage_format(const Attachment& image, bool authored) {
+StorageFormat storage_format(const Attachment& image, bool authored) {
     // Authored views can exceed binary16's finite position range.
-    return authored && image.alias == &GBuffer::position_texture ? GL_RGB32F : image.storage;
+    return authored && image.alias == &GBuffer::position_texture ? StorageFormat::RGB32F
+                                                                 : image.storage;
 }
 
 bool bound_target(const GBufferBegin& stage) {
@@ -131,17 +119,18 @@ bool sampleable(GLuint name, GLenum dimension) {
     return static_cast<GLenum>(target) == dimension;
 }
 
-GLint atlas_side(GLuint image, u32* storage = nullptr) {
+GLint atlas_side(GLuint image, StorageFormat* storage = nullptr) {
     if (!sampleable(image, GL_TEXTURE_2D))
         return 0;
     GLint width = 0, height = 0, format = 0;
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    if (width != height || (format != GL_RGBA8 && format != GL_COMPRESSED_RGBA_BPTC_UNORM))
+        return 0;
     if (storage)
-        *storage = static_cast<u32>(format);
-    const bool supported = format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM;
-    return width == height && supported ? width : 0;
+        *storage = format == GL_RGBA8 ? StorageFormat::RGBA8Unorm : StorageFormat::BC7Unorm;
+    return width;
 }
 
 bool model_array(GLuint name, bool albedo) {
@@ -220,7 +209,6 @@ void create_gbuffer(GBuffer& gbuffer,
     pending.owner = &registry;
     FboDesc fbo;
     fbo.debug_label = "gbuffer.fbo";
-    fbo.draw_buffers.assign(outputs.begin(), outputs.begin() + (authored ? 6 : 5));
     static_assert(attachments.size() == pending.images.size());
     auto& created = pending.images;
     for (std::size_t i = 0; i < (authored ? 7u : 6u); ++i) {
@@ -228,17 +216,17 @@ void create_gbuffer(GBuffer& gbuffer,
         TextureDesc desc;
         desc.width = extent.width;
         desc.height = extent.height;
-        desc.internal_format = storage_format(image, authored);
-        desc.format = image.format;
-        desc.type = image.type;
-        desc.min_filter = desc.mag_filter = GL_NEAREST;
+        desc.format = storage_format(image, authored);
+        desc.min_filter = desc.mag_filter = SamplerFilter::Nearest;
         desc.debug_label = image.label;
         if (image.alias == &GBuffer::motion_vector_texture)
             desc.lifetime = ResourceLifetime::History;
-        if (image.point == GL_DEPTH_ATTACHMENT) {
-            desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_BORDER;
+        if (image.aspect == AttachmentAspect::Depth) {
+            desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToBorder;
             desc.has_border_color = true; // cleared sky depth, zero border
             desc.expected_layout = "depth_attachment";
+        } else {
+            fbo.draw_buffers.push_back(image.aspect);
         }
         created[i] = registry.create_texture(image.key, desc);
         if (!created[i]) {
@@ -246,7 +234,7 @@ void create_gbuffer(GBuffer& gbuffer,
             return;
         }
         publish_texture(registry, created[i], pending.*image.alias);
-        fbo.attachments.push_back({image.point, image.key});
+        fbo.attachments.push_back({image.aspect, image.key});
     }
     pending.target = registry.create_fbo("gbuffer_fbo", fbo);
     pending.fbo_id = Resources::name(registry, pending.target);
@@ -303,14 +291,14 @@ bool Gl::begin_gbuffer(const GBufferBegin& command) {
         glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         return false;
     for (const auto& image : attachments) {
-        if (!authored && image.point == GL_COLOR_ATTACHMENT5)
+        if (!authored && image.aspect == AttachmentAspect::Color5)
             continue;
         GLint attached = 0;
         glGetNamedFramebufferAttachmentParameteriv(
-            fbo, image.point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attached);
+            fbo, attachment_point(image.aspect), GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attached);
         const auto* desc = resources.owned_texture_desc(image.key);
         if (!desc || desc->width != extent.width || desc->height != extent.height ||
-            desc->internal_format != storage_format(image, authored) || !attached ||
+            desc->format != storage_format(image, authored) || !attached ||
             Resources::texture_name(resources, image.key) != static_cast<GLuint>(attached))
             return false;
     }
@@ -752,17 +740,16 @@ TextureHandle Gl::Resources::adopt_atlas_image(RenderResourceRegistry& registry,
                                                u32 side) {
     TextureDesc desc;
     desc.width = desc.height = side;
-    if (static_cast<u32>(atlas_side(name, &desc.internal_format)) != side)
+    if (static_cast<u32>(atlas_side(name, &desc.format)) != side)
         throw std::invalid_argument("Invalid atlas image");
-    const bool packed = desc.internal_format == GL_COMPRESSED_RGBA_BPTC_UNORM;
-    desc.format = GL_RGBA;
-    desc.type = GL_UNSIGNED_BYTE;
-    desc.min_filter = packed ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR;
-    desc.mag_filter = GL_LINEAR;
-    desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
+    const bool packed = desc.format == StorageFormat::BC7Unorm;
+    desc.min_filter = packed ? SamplerFilter::LinearMipmapLinear : SamplerFilter::Linear;
+    desc.mag_filter = SamplerFilter::Linear;
+    desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToEdge;
     desc.expected_layout = "sampled";
-    const auto bytes =
-        packed ? TreeAtlasBytes(side) : RenderResourceRegistry::texture_allocation_bytes(desc);
+    const auto bytes = RenderResourceRegistry::texture_allocation_bytes(desc, packed ? 32u : 1u);
+    if (registry.owns_renderbuffer(key))
+        throw std::logic_error("Duplicate impostor atlas image");
     const auto [it, inserted] = registry.m_owned_textures.try_emplace(key);
     if (!inserted)
         throw std::logic_error("Duplicate impostor atlas image");

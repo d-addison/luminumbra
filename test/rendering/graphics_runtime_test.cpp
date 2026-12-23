@@ -765,18 +765,18 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     TextureDesc scene_color;
     scene_color.width = 1920;
     scene_color.height = 1080;
-    scene_color.internal_format = GL_RGBA16F;
-    scene_color.format = GL_RGBA;
-    scene_color.type = GL_FLOAT;
+    scene_color.format = Rhi::StorageFormat::RGBA16F;
+    scene_color.lifetime = ResourceLifetime::History;
     const auto scene =
         Rhi::Gl::Resources::name(registry, registry.create_texture("scene", scene_color));
     auto depth = scene_color;
-    depth.internal_format = GL_DEPTH_COMPONENT32F;
-    depth.format = GL_DEPTH_COMPONENT;
+    depth.format = Rhi::StorageFormat::Depth32F;
+    depth.lifetime = ResourceLifetime::Persistent;
     const auto scene_depth =
         Rhi::Gl::Resources::name(registry, registry.create_texture("scene_depth", depth));
     FboDesc fbo;
-    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "scene"}, {GL_DEPTH_ATTACHMENT, "scene_depth"}};
+    fbo.attachments = {{Rhi::AttachmentAspect::Color0, "scene"},
+                       {Rhi::AttachmentAspect::Depth, "scene_depth"}};
     const auto scene_fbo =
         Rhi::Gl::Resources::name(registry, registry.create_fbo("scene_fbo", fbo));
     ASSERT_NE(scene_fbo, 0u);
@@ -787,8 +787,10 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
         RenderResourceRegistry::TargetExtent{"scene_depth", 1536, 864},
         RenderResourceRegistry::TargetExtent{"shadow_depth_cascades", 1024, 1024},
         RenderResourceRegistry::TargetExtent{"shadow_tint_cascades", 1024, 1024}};
+    const auto history = registry.history_storage();
     state().fail_check = state().checks + 3; // Fail the last of the three new FBOs.
     EXPECT_FALSE(registry.replace_targets(extents));
+    EXPECT_EQ(registry.history_storage(), history);
     EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "scene"), scene);
     EXPECT_EQ(Rhi::Gl::Resources::texture_name(registry, "scene_depth"), scene_depth);
     EXPECT_EQ(Rhi::Gl::Resources::target_name(registry, "scene_fbo"), scene_fbo);
@@ -798,6 +800,7 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     EXPECT_EQ(state().framebuffers.size(), 3u);
     state().fail_check = 0;
     ASSERT_TRUE(registry.replace_targets(extents));
+    EXPECT_EQ(registry.history_storage().allocations, history.allocations + 1);
     const auto allocations = state().allocations;
     ASSERT_TRUE(shadow.set_resolution(registry, 1024)); // Refresh, without another allocation.
     EXPECT_EQ(state().allocations, allocations);
@@ -816,13 +819,11 @@ TEST_F(GraphicsRuntime, LiveScaleResetsHistoryOnceAfterCompleteTargetsAndRetains
     TextureDesc desc;
     desc.width = 1920;
     desc.height = 1080;
-    desc.internal_format = GL_RGBA16F;
-    desc.format = GL_RGBA;
-    desc.type = GL_FLOAT;
+    desc.format = Rhi::StorageFormat::RGBA16F;
     const auto original =
         Rhi::Gl::Resources::name(owner.registry(), owner.registry().create_texture("scene", desc));
     FboDesc fbo;
-    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "scene"}};
+    fbo.attachments = {{Rhi::AttachmentAspect::Color0, "scene"}};
     ASSERT_TRUE(owner.registry().create_fbo("scene_fbo", fbo));
     float scale = 1.0f;
     bool history_valid = true;

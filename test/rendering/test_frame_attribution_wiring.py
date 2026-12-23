@@ -6785,8 +6785,11 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
 
     def test_authored_glow_bloom_knee_preserves_binary16_steps(self):
         storage = read(CLIENT / "rendering/rhi/gl/GBufferDraw.cpp")
-        self.assertIn("&GBuffer::authored_texture, GL_COLOR_ATTACHMENT5, GL_RGBA16F,",
+        self.assertIn("&GBuffer::authored_texture, AttachmentAspect::Color5, StorageFormat::RGBA16F}",
                       compact(storage))
+        backend = read(CLIENT / "rendering/rhi/gl/ResourceStorage.cpp")
+        self.assertIn("case StorageFormat::RGBA16F: return {GL_RGBA16F, GL_RGBA, GL_FLOAT};",
+                      compact(backend))
         self.assertIn("gAuthoredSurface = vec4(0.0);", self.fragment)
         post = read(ROOT / "res/shaders/post.frag")
         constants = dict(re.findall(r"const float BLOOM_(THRESHOLD|KNEE) = ([0-9.]+);", post))

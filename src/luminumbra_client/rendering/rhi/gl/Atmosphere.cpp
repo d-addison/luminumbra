@@ -42,13 +42,11 @@ TextureHandle allocate_texture(RenderResourceRegistry& textures, LutShape shape)
     return textures.create_texture(shape.label,
                                    {.width = static_cast<u32>(shape.width),
                                     .height = static_cast<u32>(shape.height),
-                                    .internal_format = GL_RGB16F,
-                                    .format = GL_RGB,
-                                    .type = GL_FLOAT,
-                                    .min_filter = GL_LINEAR,
-                                    .mag_filter = GL_LINEAR,
-                                    .wrap_s = GL_REPEAT,
-                                    .wrap_t = GL_CLAMP_TO_EDGE,
+                                    .format = StorageFormat::RGB16F,
+                                    .min_filter = SamplerFilter::Linear,
+                                    .mag_filter = SamplerFilter::Linear,
+                                    .wrap_s = SamplerWrap::Repeat,
+                                    .wrap_t = SamplerWrap::ClampToEdge,
                                     .debug_label = shape.label});
 }
 

@@ -196,39 +196,32 @@ TextureHandle create_color(RenderResourceRegistry& registry,
     d.depth = depth;
     switch (format) {
         case ColorFormat::R8Unorm:
-            d.internal_format = GL_R8;
-            d.format = GL_RED;
+            d.format = StorageFormat::R8Unorm;
             break;
         case ColorFormat::R16:
-            d.internal_format = GL_R16F;
-            d.format = GL_RED;
+            d.format = StorageFormat::R16F;
             break;
         case ColorFormat::RG16:
-            d.internal_format = GL_RG16F;
-            d.format = GL_RG;
+            d.format = StorageFormat::RG16F;
             break;
         case ColorFormat::RGB16:
-            d.internal_format = GL_RGB16F;
-            d.format = GL_RGB;
+            d.format = StorageFormat::RGB16F;
             break;
         case ColorFormat::RGBA16:
-            d.internal_format = GL_RGBA16F;
-            d.format = GL_RGBA;
+            d.format = StorageFormat::RGBA16F;
             break;
     }
-    d.type = format == ColorFormat::RG16 ? GL_HALF_FLOAT : GL_FLOAT;
-    if (format == ColorFormat::R8Unorm)
-        d.type = GL_UNSIGNED_BYTE;
     d.min_filter = d.mag_filter =
-        (sampling == Sampling::LinearClamp || sampling == Sampling::Linear) ? GL_LINEAR
-                                                                            : GL_NEAREST;
+        (sampling == Sampling::LinearClamp || sampling == Sampling::Linear)
+            ? SamplerFilter::Linear
+            : SamplerFilter::Nearest;
     if (sampling == Sampling::LinearClamp) {
-        d.wrap_s = d.wrap_t = GL_CLAMP_TO_EDGE;
+        d.wrap_s = d.wrap_t = SamplerWrap::ClampToEdge;
         if (depth)
-            d.wrap_r = GL_CLAMP_TO_EDGE;
+            d.wrap_r = SamplerWrap::ClampToEdge;
     }
     if (sampling == Sampling::NearestRepeat)
-        d.wrap_s = d.wrap_t = GL_REPEAT;
+        d.wrap_s = d.wrap_t = SamplerWrap::Repeat;
     if (use == ColorUse::History)
         d.lifetime = ResourceLifetime::History;
     if (use == ColorUse::Sampled)
@@ -244,7 +237,7 @@ bool Gl::MaskOutputs::valid(const RenderResourceRegistry& registry,
         return true;
     const auto matches = [&](const char* key, TextureHandle handle) {
         const auto* desc = registry.owned_texture_desc(key);
-        return desc && desc->internal_format == GL_R8 && desc->width == extent.width &&
+        return desc && desc->format == StorageFormat::R8Unorm && desc->width == extent.width &&
                desc->height == extent.height && registry.texture(key) == handle;
     };
     return masks && matches("reactive", masks.reactive) &&
@@ -310,7 +303,7 @@ prepare_transparency_masks(RenderResourceRegistry& registry, Extent extent, bool
             return create_color(
                 registry, key, extent, ColorFormat::R8Unorm, Sampling::Nearest, key);
         }
-        if (desc->internal_format != GL_R8)
+        if (desc->format != StorageFormat::R8Unorm)
             return {};
         if ((desc->width != extent.width || desc->height != extent.height) &&
             (frozen || !registry.resize_texture(key, extent.width, extent.height)))
@@ -334,9 +327,9 @@ TargetHandle create_color_target(RenderResourceRegistry& registry,
                                  const char* label,
                                  const char* depth) {
     FboDesc desc;
-    desc.attachments = {{GL_COLOR_ATTACHMENT0, color}};
+    desc.attachments = {{AttachmentAspect::Color0, color}};
     if (depth)
-        desc.attachments.push_back({GL_DEPTH_ATTACHMENT, depth});
+        desc.attachments.push_back({AttachmentAspect::Depth, depth, ResourceKind::DepthAttachment});
     desc.debug_label = label;
     return registry.create_fbo(key, desc);
 }
@@ -346,7 +339,7 @@ create_depth(RenderResourceRegistry& registry, const char* key, Extent extent, c
     RenderbufferDesc desc;
     desc.width = extent.width;
     desc.height = extent.height;
-    desc.internal_format = GL_DEPTH_COMPONENT32F;
+    desc.format = StorageFormat::Depth32F;
     desc.debug_label = label;
     return registry.create_renderbuffer(key, desc);
 }
@@ -398,8 +391,7 @@ bool upload_half_color(const RenderResourceRegistry& registry,
                        std::span<const std::uint16_t> data) {
     const auto* desc =
         handle && registry.texture(key) == handle ? registry.owned_texture_desc(key) : nullptr;
-    if (!desc || desc->internal_format != GL_RG16F || desc->type != GL_HALF_FLOAT ||
-        desc->layers != 1 || desc->depth ||
+    if (!desc || desc->format != StorageFormat::RG16F || desc->layers != 1 || desc->depth ||
         registry.texture_allocation_bytes(*desc) != data.size_bytes() || data.empty())
         return false;
     glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(registry, handle));
@@ -409,7 +401,7 @@ bool upload_half_color(const RenderResourceRegistry& registry,
                     0,
                     static_cast<GLsizei>(desc->width),
                     static_cast<GLsizei>(desc->height),
-                    desc->format,
+                    Gl::native_format(desc->format).pixels,
                     GL_HALF_FLOAT,
                     data.data());
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -421,8 +413,8 @@ bool upload_color(const RenderResourceRegistry& registry,
                   std::span<const float> data) {
     const auto* desc =
         handle && registry.texture(key) == handle ? registry.owned_texture_desc(key) : nullptr;
-    if (!desc || desc->type != GL_FLOAT || desc->layers != 1 ||
-        (desc->internal_format != GL_RGB16F && desc->internal_format != GL_RGBA16F) ||
+    if (!desc || desc->layers != 1 ||
+        (desc->format != StorageFormat::RGB16F && desc->format != StorageFormat::RGBA16F) ||
         registry.texture_allocation_bytes(*desc) != data.size_bytes() / 2 || data.empty())
         return false;
     const auto texture = Gl::Resources::name(registry, handle);
@@ -437,14 +429,22 @@ bool upload_color(const RenderResourceRegistry& registry,
                             width,
                             height,
                             static_cast<GLsizei>(desc->depth),
-                            desc->format,
+                            Gl::native_format(desc->format).pixels,
                             GL_FLOAT,
                             data.data());
         return glGetError() == GL_NO_ERROR;
     }
     glBindTexture(GL_TEXTURE_2D, texture);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, desc->format, GL_FLOAT, data.data());
-    if (desc->format != GL_RGB)
+    glTexSubImage2D(GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    Gl::native_format(desc->format).pixels,
+                    GL_FLOAT,
+                    data.data());
+    if (desc->format != StorageFormat::RGB16F)
         glBindTexture(GL_TEXTURE_2D, 0);
     return true;
 }

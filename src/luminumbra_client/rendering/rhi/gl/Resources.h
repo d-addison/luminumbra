@@ -16,6 +16,15 @@ class TerrainPool;
 
 namespace Luminumbra::Rendering::Rhi::Gl {
 
+struct NativeTextureFormat {
+    u32 storage;
+    u32 pixels;
+    u32 type;
+};
+
+NativeTextureFormat native_format(StorageFormat format);
+u32 attachment_point(AttachmentAspect aspect);
+
 // Scoped extra outputs on the lit scene. Keep the diagnostic ID routing intact.
 class MaskOutputs {
 public:

@@ -42,7 +42,7 @@ TEST(EnvironmentBrdf, UploadSurvivesFramebufferResizeAndRecreatesAfterCleanup) {
         ASSERT_NE(desc, nullptr);
         EXPECT_EQ(desc->width, 64u);
         EXPECT_EQ(desc->height, 64u);
-        EXPECT_EQ(desc->internal_format, static_cast<unsigned>(GL_RG16F));
+        EXPECT_EQ(desc->format, Rhi::StorageFormat::RG16F);
         EXPECT_EQ(desc->lifetime, ResourceLifetime::Persistent);
 
         for (const unsigned extent : {32u, 96u}) {

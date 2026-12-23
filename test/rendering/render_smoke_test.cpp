@@ -13009,10 +13009,8 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     input.tree_impostor_enabled = true;
     TextureDesc atlas;
     atlas.width = atlas.height = 1;
-    atlas.internal_format = GL_RGBA8;
-    atlas.format = GL_RGBA;
-    atlas.type = GL_UNSIGNED_BYTE;
-    atlas.min_filter = GL_NEAREST;
+    atlas.format = Rhi::StorageFormat::RGBA8Unorm;
+    atlas.min_filter = Rhi::SamplerFilter::Nearest;
     input.tree_impostor_images = {resources.create_texture("tree_impostor_albedo", atlas),
                                   resources.create_texture("tree_impostor_normal", atlas)};
     ASSERT_TRUE(input.tree_impostor_images.albedo && input.tree_impostor_images.normal);
@@ -15414,7 +15412,7 @@ TEST(RenderSmokeTest, AllocationLedgerMipSizesAreBoundedAndSaturating) {
     desc.width = 5;
     desc.height = 3;
     desc.layers = 3;
-    desc.internal_format = GL_RGBA8;
+    desc.format = Rhi::StorageFormat::RGBA8Unorm;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 216u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 180u);
     desc.width = 1;
@@ -15425,35 +15423,41 @@ TEST(RenderSmokeTest, AllocationLedgerMipSizesAreBoundedAndSaturating) {
     desc.layers = 5;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 11), 27962020u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 0), 0u);
-    for (const auto& [format, bytes] :
-         std::array<std::pair<Luminumbra::u32, std::size_t>, 17>{{{GL_R8, 1},
-                                                                  {GL_R16F, 2},
-                                                                  {GL_RG8, 2},
-                                                                  {GL_RGB8, 3},
-                                                                  {GL_SRGB8, 3},
-                                                                  {GL_R32F, 4},
-                                                                  {GL_RG16F, 4},
-                                                                  {GL_RGBA8, 4},
-                                                                  {GL_SRGB8_ALPHA8, 4},
-                                                                  {GL_RGB10_A2, 4},
-                                                                  {GL_DEPTH_COMPONENT24, 4},
-                                                                  {GL_DEPTH_COMPONENT32F, 4},
-                                                                  {GL_RGB16F, 6},
-                                                                  {GL_RGBA16F, 8},
-                                                                  {GL_RG32F, 8},
-                                                                  {GL_RGB32F, 12},
-                                                                  {GL_RGBA32F, 16}}}) {
+    for (const auto& [format, bytes] : std::to_array<std::pair<Rhi::StorageFormat, std::size_t>>(
+             {{Rhi::StorageFormat::R8Unorm, 1},
+              {Rhi::StorageFormat::R16F, 2},
+              {Rhi::StorageFormat::RG8Unorm, 2},
+              {Rhi::StorageFormat::RGB8Unorm, 3},
+              {Rhi::StorageFormat::RGB8Srgb, 3},
+              {Rhi::StorageFormat::R32F, 4},
+              {Rhi::StorageFormat::RG16F, 4},
+              {Rhi::StorageFormat::RGBA8Unorm, 4},
+              {Rhi::StorageFormat::RGBA8Srgb, 4},
+              {Rhi::StorageFormat::RGB10A2Unorm, 4},
+              {Rhi::StorageFormat::Depth24, 4},
+              {Rhi::StorageFormat::Depth24Stencil8, 4},
+              {Rhi::StorageFormat::Depth32F, 4},
+              {Rhi::StorageFormat::RGB16F, 6},
+              {Rhi::StorageFormat::RGBA16F, 8},
+              {Rhi::StorageFormat::RG32F, 8},
+              {Rhi::StorageFormat::RGB32F, 12},
+              {Rhi::StorageFormat::RGBA32F, 16}})) {
         desc.width = desc.height = desc.layers = 1;
-        desc.internal_format = format;
+        desc.format = format;
         EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), bytes);
     }
     const auto maximum = std::numeric_limits<std::size_t>::max();
-    desc.internal_format = 0;
+    desc.format = Rhi::StorageFormat::BC7Unorm;
+    desc.width = 5;
+    desc.height = 3;
+    EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 32u);
+    EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 64u);
+    desc.format = Rhi::StorageFormat::Unknown;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), maximum);
-    desc.internal_format = GL_RGBA32F;
+    desc.format = Rhi::StorageFormat::RGBA32F;
     desc.width = desc.height = desc.layers = std::numeric_limits<Luminumbra::u32>::max();
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), maximum);
-    desc.internal_format = GL_R8;
+    desc.format = Rhi::StorageFormat::R8Unorm;
     desc.layers = 1;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), maximum);
     desc.width = 0;
@@ -15496,10 +15500,8 @@ TEST(RenderSmokeTest, VolumeTextureLedgerCountsDepthMipsAndRejectsInvalidExtents
     RenderResourceRegistry resources;
     TextureDesc desc;
     desc.width = desc.height = desc.depth = 4;
-    desc.internal_format = GL_RGBA16F;
-    desc.format = GL_RGBA;
-    desc.type = GL_FLOAT;
-    desc.wrap_r = GL_CLAMP_TO_EDGE;
+    desc.format = Rhi::StorageFormat::RGBA16F;
+    desc.wrap_r = Rhi::SamplerWrap::ClampToEdge;
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 512u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 584u);
     const auto texture = resources.create_texture("volume", desc);
@@ -15784,12 +15786,10 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
     TextureDesc desc;
     desc.width = 32;
     desc.height = 24;
-    desc.internal_format = GL_RGBA8;
-    desc.format = GL_RGBA;
-    desc.type = GL_UNSIGNED_BYTE;
+    desc.format = Rhi::StorageFormat::RGBA8Unorm;
     ASSERT_TRUE(targets.create_texture("actual", desc));
     FboDesc fbo;
-    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "actual"}};
+    fbo.attachments = {{Rhi::AttachmentAspect::Color0, "actual"}};
     ASSERT_TRUE(targets.create_fbo("actual", fbo));
     GLuint lut = 0;
     for (const auto& entry : pipeline.allocation_ledger())
@@ -15908,20 +15908,19 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
     TextureDesc desc;
     desc.width = 8;
     desc.height = 6;
-    desc.internal_format = GL_RGBA16F;
-    desc.format = GL_RGBA;
-    desc.type = GL_FLOAT;
+    desc.format = Rhi::StorageFormat::RGBA16F;
     desc.lifetime = ResourceLifetime::History;
     const auto texture = resources.create_texture("history", desc);
     ASSERT_TRUE(texture);
     RenderbufferDesc depth;
     depth.width = desc.width;
     depth.height = desc.height;
-    depth.internal_format = GL_DEPTH_COMPONENT32F;
+    depth.format = Rhi::StorageFormat::Depth32F;
     const auto renderbuffer = resources.create_renderbuffer("depth", depth);
     ASSERT_TRUE(renderbuffer);
     FboDesc fbo;
-    fbo.attachments = {{GL_COLOR_ATTACHMENT0, "history"}, {GL_DEPTH_ATTACHMENT, "depth"}};
+    fbo.attachments = {{Rhi::AttachmentAspect::Color0, "history"},
+                       {Rhi::AttachmentAspect::Depth, "depth", Rhi::ResourceKind::DepthAttachment}};
     const auto target = resources.create_fbo("target", fbo);
     ASSERT_TRUE(target);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
@@ -15942,21 +15941,18 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
     desc.width = 0;
     EXPECT_FALSE(resources.create_texture("invalid", desc));
     desc.width = 8;
-    desc.internal_format = std::numeric_limits<Luminumbra::u32>::max();
-    glDisable(GL_DEBUG_OUTPUT); // This invalid format deliberately provokes a driver error.
+    desc.format = static_cast<Rhi::StorageFormat>(255);
     const auto failed_texture = resources.create_texture("failed", desc);
-    glEnable(GL_DEBUG_OUTPUT);
     EXPECT_FALSE(failed_texture);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
-    glDisable(GL_DEBUG_OUTPUT); // This invalid extent deliberately provokes a driver error.
     const bool resized =
         resources.resize_texture("history", std::numeric_limits<Luminumbra::u32>::max(), 6);
-    glEnable(GL_DEBUG_OUTPUT);
     EXPECT_FALSE(resized);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
 
-    const std::array replacement{RenderResourceRegistry::TargetExtent{"history", 12, 9},
-                                 RenderResourceRegistry::TargetExtent{"depth", 12, 9}};
+    const std::array replacement{
+        RenderResourceRegistry::TargetExtent{"history", 12, 9},
+        RenderResourceRegistry::TargetExtent{"depth", 12, 9, Rhi::ResourceKind::DepthAttachment}};
     ASSERT_TRUE(resources.replace_targets(replacement));
     EXPECT_EQ(resources.allocated_bytes(), 12u * 9u * 12u);
     ASSERT_TRUE(resources.resize_texture("history", 12, 9));
@@ -16051,7 +16047,7 @@ TEST(RenderSmokeTest, AllocationLedgerCountsOnlyAllocatedReplayAndBuffers) {
     array.width = 5;
     array.height = 3;
     array.layers = 3;
-    array.internal_format = GL_RGBA8;
+    array.format = Rhi::StorageFormat::RGBA8Unorm;
     resources.track_texture_allocation("external", external, array, 3);
     EXPECT_EQ(resources.allocated_bytes(), 0u);
     glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &external);
@@ -16060,7 +16056,9 @@ TEST(RenderSmokeTest, AllocationLedgerCountsOnlyAllocatedReplayAndBuffers) {
     resources.track_texture_allocation("external", external, array, 3);
     EXPECT_EQ(resources.allocated_bytes(), GlTextureAllocationBytes(external));
     EXPECT_EQ(resources.allocated_bytes(), 216u);
-    EXPECT_EQ(resources.allocation_ledger().size(), 1u);
+    const auto external_ledger = resources.allocation_ledger();
+    ASSERT_EQ(external_ledger.size(), 1u);
+    EXPECT_EQ(external_ledger.front().format, array.format);
     glDeleteTextures(1, &external);
     external = 0;
     EXPECT_TRUE(resources.allocation_ledger().empty());
@@ -20335,9 +20333,7 @@ TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
     TextureDesc texture_desc{};
     texture_desc.width = 8;
     texture_desc.height = 8;
-    texture_desc.internal_format = GL_RGBA8;
-    texture_desc.format = GL_RGBA;
-    texture_desc.type = GL_UNSIGNED_BYTE;
+    texture_desc.format = Rhi::StorageFormat::RGBA8Unorm;
     const auto texture = registry.create_texture("label_color", texture_desc);
     ASSERT_TRUE(texture);
     EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, Rhi::Gl::Resources::name(registry, texture)),
@@ -20348,15 +20344,16 @@ TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
     EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, Rhi::Gl::Resources::name(registry, explicit_texture)),
               "label.explicit_texture");
     const auto depth = registry.create_renderbuffer(
-        "label_depth", {.width = 8, .height = 8, .internal_format = GL_DEPTH_COMPONENT24});
+        "label_depth", {.width = 8, .height = 8, .format = Rhi::StorageFormat::Depth24});
     ASSERT_TRUE(depth);
     EXPECT_EQ(ReadGlObjectLabel(GL_RENDERBUFFER, Rhi::Gl::Resources::name(registry, depth)),
               "resource.label_depth");
     FboDesc fbo_desc{};
-    fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "label_color"},
-                            {GL_COLOR_ATTACHMENT1, "label_explicit"},
-                            {GL_DEPTH_ATTACHMENT, "label_depth"}};
-    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    fbo_desc.attachments = {
+        {Rhi::AttachmentAspect::Color0, "label_color"},
+        {Rhi::AttachmentAspect::Color1, "label_explicit"},
+        {Rhi::AttachmentAspect::Depth, "label_depth", Rhi::ResourceKind::DepthAttachment}};
+    fbo_desc.draw_buffers = {Rhi::AttachmentAspect::Color0, Rhi::AttachmentAspect::Color1};
     const auto framebuffer = registry.create_fbo("label_fbo", fbo_desc);
     ASSERT_TRUE(framebuffer);
     EXPECT_EQ(ReadGlObjectLabel(GL_FRAMEBUFFER, Rhi::Gl::Resources::name(registry, framebuffer)),

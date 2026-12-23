@@ -4043,11 +4043,12 @@ class SkyLutContinuity(unittest.TestCase):
                     self.assertIn("sampleLutLinear(u_multiscatter, vec2(msU, msV))", shader)
         # Linear filtering is required in both CPU-upload and GPU-allocation paths.
         allocation = body(self.adapter, "TextureHandle allocate_texture(")
-        self.assertIn(".min_filter = GL_LINEAR", allocation)
-        self.assertIn(".mag_filter = GL_LINEAR", allocation)
-        storage = body(read(RENDERING / "rhi/gl/ResourceStorage.cpp"), "bool allocate_texture_storage(")
+        backend = read(RENDERING / "rhi/gl/ResourceStorage.cpp")
+        storage = body(backend, "bool allocate_texture_storage(")
+        self.assertIn("case Linear: return GL_LINEAR;", compact(body(backend, "GLint native_filter(")))
         for field in ("min_filter", "mag_filter"):
-            self.assertIn(f"GL_TEXTURE_{field.upper()}, static_cast<GLint>(desc.{field})", storage)
+            self.assertIn(f".{field} = SamplerFilter::Linear", allocation)
+            self.assertIn(f"GL_TEXTURE_{field.upper()}, native_filter(desc.{field})", storage)
 
     def test_production_bilinear_mapping_centres_edges_and_every_old_cell_boundary(self):
         # These are the two bounded LUT dimensions, not a per-frame allocation.

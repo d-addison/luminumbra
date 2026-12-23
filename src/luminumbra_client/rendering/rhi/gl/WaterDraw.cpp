@@ -277,11 +277,9 @@ WaterTextures create_water_textures(RenderResourceRegistry& registry, u32 resolu
 
     TextureDesc caustics;
     caustics.width = caustics.height = resolution;
-    caustics.internal_format = GL_RGBA8;
-    caustics.format = GL_RGBA;
-    caustics.type = GL_UNSIGNED_BYTE;
-    caustics.min_filter = caustics.mag_filter = GL_LINEAR;
-    caustics.wrap_s = caustics.wrap_t = GL_MIRRORED_REPEAT;
+    caustics.format = StorageFormat::RGBA8Unorm;
+    caustics.min_filter = caustics.mag_filter = SamplerFilter::Linear;
+    caustics.wrap_s = caustics.wrap_t = SamplerWrap::MirroredRepeat;
     caustics.debug_label = "water.caustics.texture";
     result.pattern = registry.create_texture("water_caustics", caustics);
     if (!result.pattern)

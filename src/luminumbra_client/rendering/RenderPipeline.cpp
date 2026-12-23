@@ -20,7 +20,7 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
-#include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
 #include "TreeAtlasBake.h"
 #include "UploadBudget.h"
@@ -4165,12 +4165,15 @@ void RenderPipeline::refresh_transient_target_plan() {
                         desc.height,
                         desc.depth,
                         desc.layers,
-                        desc.internal_format,
+                        desc.format,
                         desc.min_filter,
                         desc.mag_filter,
                         desc.wrap_s,
                         desc.wrap_t,
-                        desc.wrap_r};
+                        desc.wrap_r,
+                        desc.compare,
+                        desc.has_border_color,
+                        desc.border_color};
         target.bytes = RenderResourceRegistry::texture_allocation_bytes(desc);
         target.history = desc.lifetime == ResourceLifetime::History;
         targets.push_back(std::move(target));
@@ -4187,14 +4190,11 @@ void RenderPipeline::refresh_transient_target_plan() {
     TextureDesc oit;
     oit.width = m_internal_width;
     oit.height = m_internal_height;
-    oit.min_filter = GL_NEAREST;
-    oit.mag_filter = GL_NEAREST;
-    oit.internal_format = GL_RGBA16F;
-    oit.format = GL_RGBA;
-    oit.type = GL_FLOAT;
+    oit.min_filter = Rhi::SamplerFilter::Nearest;
+    oit.mag_filter = Rhi::SamplerFilter::Nearest;
+    oit.format = Rhi::StorageFormat::RGBA16F;
     add("oit.accum", oit);
-    oit.internal_format = GL_R16F;
-    oit.format = GL_RED;
+    oit.format = Rhi::StorageFormat::R16F;
     add("oit.reveal", oit);
     // The froxel volumes keep their own storage: scatter and integrated overlap in the
     // integrate stage, and nothing else shares their shape.
@@ -4202,9 +4202,7 @@ void RenderPipeline::refresh_transient_target_plan() {
     froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
     froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
     froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
-    froxel.internal_format = GL_RGBA16F;
-    froxel.format = GL_RGBA;
-    froxel.type = GL_FLOAT;
+    froxel.format = Rhi::StorageFormat::RGBA16F;
     add("froxel.scatter", froxel);
     add("froxel.integrated", froxel);
 
@@ -4683,21 +4681,22 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             const u32 half_height = std::max(1u, height / 2u);
             using Extent = RenderResourceRegistry::TargetExtent;
             // Twelve scene attachments, optional authored data and two shadow arrays.
-            std::array extents{Extent{"gbuffer_position", width, height},
-                               Extent{"gbuffer_normal", width, height},
-                               Extent{"gbuffer_albedo", width, height},
-                               Extent{"gbuffer_material", width, height},
-                               Extent{"gbuffer_motion", width, height},
-                               Extent{"gbuffer_depth", width, height},
-                               Extent{"lighting_color", width, height},
-                               Extent{"lighting_opaque_color", width, height},
-                               Extent{"lighting_depth", width, height},
-                               Extent{"ssao_raw", width, height},
-                               Extent{"ssao_blur", width, height},
-                               Extent{"ssao_half", half_width, half_height},
-                               Extent{},
-                               Extent{},
-                               Extent{}};
+            std::array extents{
+                Extent{"gbuffer_position", width, height},
+                Extent{"gbuffer_normal", width, height},
+                Extent{"gbuffer_albedo", width, height},
+                Extent{"gbuffer_material", width, height},
+                Extent{"gbuffer_motion", width, height},
+                Extent{"gbuffer_depth", width, height},
+                Extent{"lighting_color", width, height},
+                Extent{"lighting_opaque_color", width, height},
+                Extent{"lighting_depth", width, height, Rhi::ResourceKind::DepthAttachment},
+                Extent{"ssao_raw", width, height},
+                Extent{"ssao_blur", width, height},
+                Extent{"ssao_half", half_width, half_height},
+                Extent{},
+                Extent{},
+                Extent{}};
             auto& gbuffer = m_gbuffer_pass->gbuffer();
             std::size_t extent_count = 12;
             if (gbuffer.authored_texture)
