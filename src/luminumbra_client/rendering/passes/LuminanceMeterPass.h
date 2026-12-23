@@ -2,6 +2,7 @@
 
 #include "../AsyncReadbackRing.h"
 #include "../RenderContext.h"
+#include "../RenderHistory.h"
 #include "../rhi/Compute.h"
 #include "../rhi/Program.h"
 
@@ -34,8 +35,16 @@ public:
     bool initialized() const {
         return m_readback.initialized();
     }
-    bool consume(const void** out_ptr, std::size_t* out_bytes) {
-        return m_readback.consume(out_ptr, out_bytes);
+    bool consume(const void** out_ptr, std::size_t* out_bytes);
+    HistoryState history_state() const {
+        return m_history.state(HistoryResource::Exposure);
+    }
+    bool history_valid() const {
+        return history_state().key.has_value();
+    }
+    void invalidate_history(HistoryReset reason) {
+        if (InvalidatesHistory(HistoryResource::Exposure, reason))
+            m_history.reset(reason);
     }
     void destroy();
 
@@ -45,6 +54,7 @@ private:
     Rhi::Program m_reduce_program{};
     Rhi::StorageBuffer m_reduce_ssbo;
     AsyncReadbackRing m_readback;
+    RenderHistory m_history{1};
 };
 
 } // namespace Luminumbra::Rendering

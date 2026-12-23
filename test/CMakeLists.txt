@@ -1050,9 +1050,11 @@ add_executable(motion_history_test
     rendering/ghosting_metrics_test.cpp
     rendering/foliage_sway_test.cpp
     rendering/water_motion_test.cpp)
-target_include_directories(motion_history_test PRIVATE ../src)
+target_include_directories(motion_history_test PRIVATE ../src ../include)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE
+    gtest_main entt motion_fixture_support glm::glm nlohmann_json::nlohmann_json
+    asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -1772,6 +1774,7 @@ add_executable(pass_context_test
     rendering/rhi_7w_test.cpp
     rendering/rhi_7g1_test.cpp
     rendering/rhi_7g2_test.cpp
+    rendering/motion_draw_test.cpp
     rendering/rhi_7g3_test.cpp
     rendering/rhi_7g4_test.cpp
     rendering/rhi_8u_test.cpp
@@ -2955,6 +2958,7 @@ add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
 # the real PhysicsSystem + a headless SHIELD_WorldSystem -- no GL needed.
 add_executable(surface_query_test
     physics/CaveCollision_test.cpp
+    physics/CaveRoute_test.cpp
     physics/surface_query_test.cpp
 )
 
