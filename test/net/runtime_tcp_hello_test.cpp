@@ -1,19 +1,26 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
-#include <future>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
-#include "../support/SystemConfigVariants.h"
+#include "luminumbra_common/network/NetworkLoopbackAuthority.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
+#include "support/SystemConfigVariants.h"
+#include "support/UniqueTempPath.h"
 
 namespace {
 
 using Luminumbra::Net::EncodeHello;
 using Luminumbra::Net::HelloMsg;
-using Luminumbra::Net::TcpListener;
+using Luminumbra::Net::ReplicationClient;
+using Luminumbra::Net::ReplicationServer;
 using Luminumbra::Net::TcpTransport;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
@@ -25,87 +32,73 @@ bool WaitUntil(Predicate ready) {
     const auto deadline = Clock::now() + 5s;
     while (Clock::now() < deadline) {
         if (ready()) {
-            return true;
+            return Clock::now() < deadline;
         }
         std::this_thread::sleep_for(5ms);
     }
     return false;
 }
 
+bool Closed(TcpTransport& peer) {
+    std::vector<std::uint8_t> frame;
+    (void)peer.TryReceiveFrame(frame);
+    return !peer.IsPeerConnected();
+}
+
 class RuntimeTcpHelloTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        TcpListener listener;
-        ASSERT_TRUE(listener.Listen(/*port=*/0));
-        slot.port = listener.port();
-        ASSERT_NE(slot.port, 0);
-        slot.client_id = 7;
-        expected.client_id = slot.client_id;
+        ServerCliOptions options;
+        options.port = 0;
+        ASSERT_TRUE(host.Listen(options, 1));
+        ASSERT_NE(host.port(), 0);
+        expected.client_id = 1;
         expected.system_config_identity = "runtime-test-config";
         expected.preset_content_hash = "runtime-test-preset";
-        ASSERT_TRUE(peer.Connect("127.0.0.1", slot.port, /*timeout_ms=*/1000));
-        slot.transport = listener.AcceptOneBlocking(/*timeout_ms=*/1000);
-        ASSERT_NE(slot.transport, nullptr);
-        listener.Close();
-
-        // Feed an already completed real loopback accept through the same
-        // future transition as StartRuntimeTcpAccept, without a fixed port.
-        std::promise<bool> accepted;
-        slot.accept_result = accepted.get_future();
-        slot.accepting = true;
-        accepted.set_value(true);
-        ASSERT_FALSE(PollRuntimeTcpAccept(slot, expected, accepted_at));
-        ASSERT_TRUE(slot.awaiting_hello);
-        ASSERT_FALSE(slot.accepting);
-        ASSERT_EQ(slot.hello_deadline, accepted_at + RuntimeTcpClientSlot::kHelloTimeout);
+        ASSERT_TRUE(peer.Connect(options.host, host.port(), 1000));
+        ASSERT_TRUE(WaitUntil([&]() {
+            EXPECT_FALSE(Poll(accepted_at));
+            return host.pending_count() == 1;
+        }));
     }
 
-    void TearDown() override {
-        CloseRuntimeTcpSlot(slot);
-        peer.Close();
+    bool Poll(Clock::time_point now) {
+        return !host.Poll(expected, 0, now).empty();
     }
 
     void ExpectReleased() {
-        EXPECT_EQ(slot.transport, nullptr);
-        EXPECT_FALSE(slot.awaiting_hello);
-        EXPECT_FALSE(slot.accepting);
-        EXPECT_FALSE(slot.accepted);
-        EXPECT_FALSE(slot.connected);
+        EXPECT_EQ(host.pending_count(), 0u);
+        EXPECT_EQ(host.slots().front().transport, nullptr);
+        EXPECT_FALSE(host.slots().front().accepted);
     }
 
-    RuntimeTcpClientSlot slot;
+    RuntimeTcpHost host;
     TcpTransport peer;
     HelloMsg expected;
     const Clock::time_point accepted_at{100s};
+    const Clock::time_point deadline = accepted_at + RuntimeTcpHost::kHelloTimeout;
 };
 
 TEST_F(RuntimeTcpHelloTest, SilentPeerExpiresAndFreesSlot) {
-    EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, slot.hello_deadline - 1ms));
-    ASSERT_NE(slot.transport, nullptr);
-    EXPECT_TRUE(slot.transport->IsPeerConnected());
-    EXPECT_TRUE(slot.awaiting_hello);
-
-    EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, slot.hello_deadline));
+    EXPECT_FALSE(Poll(deadline - 1ms));
+    EXPECT_EQ(host.pending_count(), 1u);
+    EXPECT_FALSE(Closed(peer));
+    EXPECT_FALSE(Poll(deadline));
     ExpectReleased();
-    ASSERT_TRUE(WaitUntil([&]() {
-        std::vector<std::uint8_t> frame;
-        (void)peer.TryReceiveFrame(frame);
-        return !peer.IsPeerConnected();
-    })) << "expired peer must observe the transport closing";
+    ASSERT_TRUE(WaitUntil([&]() { return Closed(peer); }));
 }
 
 TEST_F(RuntimeTcpHelloTest, HelloBeforeDeadlineIsAcceptedAndRetainsFollowingFrame) {
     ASSERT_TRUE(peer.SendFrame(EncodeHello(expected)));
-    const std::vector<std::uint8_t> following_frame{1, 2, 3};
+    // The small first-frame limit must leave subsequent replication frames intact.
+    const std::vector<std::uint8_t> following_frame(8192, 42);
     ASSERT_TRUE(peer.SendFrame(following_frame));
-    ASSERT_TRUE(WaitUntil(
-        [&]() { return PollRuntimeTcpAccept(slot, expected, slot.hello_deadline - 1ms); }));
+    ASSERT_TRUE(WaitUntil([&]() { return Poll(deadline - 1ms); }));
+    const auto& slot = host.slots().front();
     EXPECT_TRUE(slot.accepted);
-    EXPECT_TRUE(slot.connected);
-    EXPECT_FALSE(slot.awaiting_hello);
+    EXPECT_EQ(host.pending_count(), 0u);
     ASSERT_NE(slot.transport, nullptr);
-
-    EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, slot.hello_deadline + 1s));
+    EXPECT_FALSE(Poll(deadline + 1s));
     EXPECT_TRUE(slot.transport->IsPeerConnected());
     std::vector<std::uint8_t> received;
     ASSERT_TRUE(WaitUntil([&]() { return slot.transport->TryReceiveFrame(received); }));
@@ -113,48 +106,36 @@ TEST_F(RuntimeTcpHelloTest, HelloBeforeDeadlineIsAcceptedAndRetainsFollowingFram
 }
 
 TEST_F(RuntimeTcpHelloTest, SlotAcceptsNewConnectionAfterExpiryWithFreshDeadline) {
-    const auto expired_at = slot.hello_deadline;
-    ASSERT_FALSE(PollRuntimeTcpAccept(slot, expected, expired_at));
+    ASSERT_FALSE(Poll(deadline));
     ExpectReleased();
     peer.Close();
 
-    const auto reaccepted_at = expired_at + 1s;
-    ASSERT_FALSE(PollRuntimeTcpAccept(slot, expected, reaccepted_at));
-    EXPECT_TRUE(slot.accepting);
-    EXPECT_TRUE(slot.accept_result.valid());
+    const auto reaccepted_at = deadline + 1s;
     TcpTransport replacement;
-    auto connected = std::async(std::launch::async, [&replacement, port = slot.port]() {
-        return WaitUntil(
-            [&]() { return replacement.Connect("127.0.0.1", port, /*timeout_ms=*/100); });
-    });
-    // Keep polling to re-arm any 250 ms listen attempt that times out while
-    // the connector retries. Only the connector thread touches replacement.
+    ASSERT_TRUE(replacement.Connect("127.0.0.1", host.port(), 1000));
     ASSERT_TRUE(WaitUntil([&]() {
-        (void)PollRuntimeTcpAccept(slot, expected, reaccepted_at);
-        return slot.awaiting_hello;
+        EXPECT_FALSE(Poll(reaccepted_at));
+        return host.pending_count() == 1;
     }));
-    ASSERT_TRUE(connected.get());
-    EXPECT_EQ(slot.hello_deadline, reaccepted_at + RuntimeTcpClientSlot::kHelloTimeout);
     ASSERT_TRUE(replacement.SendFrame(EncodeHello(expected)));
-    ASSERT_TRUE(WaitUntil(
-        [&]() { return PollRuntimeTcpAccept(slot, expected, slot.hello_deadline - 1ms); }));
-    EXPECT_TRUE(slot.accepted);
-    EXPECT_TRUE(slot.connected);
-    EXPECT_FALSE(slot.awaiting_hello);
+    const auto new_deadline = reaccepted_at + RuntimeTcpHost::kHelloTimeout;
+    ASSERT_TRUE(WaitUntil([&]() { return Poll(new_deadline - 1ms); }));
+    EXPECT_TRUE(host.slots().front().accepted);
+    EXPECT_EQ(host.pending_count(), 0u);
 }
 
 TEST_F(RuntimeTcpHelloTest, DisconnectBeforeDeadlineReleasesSlot) {
     peer.Close();
     ASSERT_TRUE(WaitUntil([&]() {
-        (void)PollRuntimeTcpAccept(slot, expected, accepted_at + 1s);
-        return slot.transport == nullptr;
+        EXPECT_FALSE(Poll(accepted_at + 1s));
+        return host.pending_count() == 0;
     }));
     ExpectReleased();
 }
 
 TEST_F(RuntimeTcpHelloTest, HelloAtDeadlineCannotReviveExpiredSlot) {
     ASSERT_TRUE(peer.SendFrame(EncodeHello(expected)));
-    EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, slot.hello_deadline));
+    EXPECT_FALSE(Poll(deadline));
     ExpectReleased();
 }
 
@@ -163,8 +144,8 @@ TEST_F(RuntimeTcpHelloTest, MismatchedIdentityBeforeDeadlineStillReleasesSlot) {
     hello.preset_content_hash = "incompatible";
     ASSERT_TRUE(peer.SendFrame(EncodeHello(hello)));
     ASSERT_TRUE(WaitUntil([&]() {
-        (void)PollRuntimeTcpAccept(slot, expected, accepted_at + 1s);
-        return slot.transport == nullptr;
+        EXPECT_FALSE(Poll(accepted_at + 1s));
+        return host.pending_count() == 0;
     }));
     ExpectReleased();
 }
@@ -177,8 +158,8 @@ TEST_F(RuntimeTcpHelloTest, CurrentAuthorityRefusesLegacyPeerBeforeAdmission) {
     ASSERT_NE(hello.system_config_identity, expected.system_config_identity);
     ASSERT_TRUE(peer.SendFrame(EncodeHello(hello)));
     ASSERT_TRUE(WaitUntil([&]() {
-        EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, accepted_at + 1s));
-        return slot.transport == nullptr;
+        EXPECT_FALSE(Poll(accepted_at + 1s));
+        return host.pending_count() == 0;
     }));
     ExpectReleased();
 }
@@ -191,8 +172,8 @@ TEST_F(RuntimeTcpHelloTest, LegacyAuthorityRefusesCurrentPeerBeforeAdmission) {
     ASSERT_NE(hello.system_config_identity, expected.system_config_identity);
     ASSERT_TRUE(peer.SendFrame(EncodeHello(hello)));
     ASSERT_TRUE(WaitUntil([&]() {
-        EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, accepted_at + 1s));
-        return slot.transport == nullptr;
+        EXPECT_FALSE(Poll(accepted_at + 1s));
+        return host.pending_count() == 0;
     }));
     ExpectReleased();
 }
@@ -210,15 +191,11 @@ TEST_F(RuntimeTcpHelloTest, SpeciesBrainMismatchRefusesAdmissionAndClosesPeer) {
     hello.preset_content_hash = changed.preset_content_hash;
     ASSERT_TRUE(peer.SendFrame(EncodeHello(hello)));
     ASSERT_TRUE(WaitUntil([&]() {
-        EXPECT_FALSE(PollRuntimeTcpAccept(slot, expected, accepted_at + 1s));
-        return slot.transport == nullptr;
+        EXPECT_FALSE(Poll(accepted_at + 1s));
+        return host.pending_count() == 0;
     }));
     ExpectReleased();
-    ASSERT_TRUE(WaitUntil([&]() {
-        std::vector<std::uint8_t> frame;
-        (void)peer.TryReceiveFrame(frame);
-        return !peer.IsPeerConnected();
-    }));
+    ASSERT_TRUE(WaitUntil([&]() { return Closed(peer); }));
 }
 
 TEST_F(RuntimeTcpHelloTest, IdenticalSpeciesBytesFromAnotherRootAreAdmitted) {
@@ -231,11 +208,11 @@ TEST_F(RuntimeTcpHelloTest, IdenticalSpeciesBytesFromAnotherRootAreAdmitted) {
     auto hello = expected;
     hello.preset_content_hash = peer_identity.preset_content_hash;
     ASSERT_TRUE(peer.SendFrame(EncodeHello(hello)));
-    ASSERT_TRUE(WaitUntil(
-        [&]() { return PollRuntimeTcpAccept(slot, expected, slot.hello_deadline - 1ms); }));
-    EXPECT_TRUE(slot.accepted);
-    EXPECT_TRUE(slot.connected);
-    EXPECT_FALSE(slot.awaiting_hello);
+    ASSERT_TRUE(WaitUntil([&]() { return Poll(deadline - 1ms); }));
+    EXPECT_TRUE(host.slots().front().accepted);
+    ASSERT_NE(host.slots().front().transport, nullptr);
+    EXPECT_TRUE(host.slots().front().transport->IsPeerConnected());
+    EXPECT_EQ(host.pending_count(), 0u);
 }
 
 TEST_F(RuntimeTcpHelloTest, WrongClientIdBeforeDeadlineStillReleasesSlot) {
@@ -243,10 +220,280 @@ TEST_F(RuntimeTcpHelloTest, WrongClientIdBeforeDeadlineStillReleasesSlot) {
     hello.client_id += 1;
     ASSERT_TRUE(peer.SendFrame(EncodeHello(hello)));
     ASSERT_TRUE(WaitUntil([&]() {
-        (void)PollRuntimeTcpAccept(slot, expected, accepted_at + 1s);
-        return slot.transport == nullptr;
+        EXPECT_FALSE(Poll(accepted_at + 1s));
+        return host.pending_count() == 0;
     }));
     ExpectReleased();
+}
+
+TEST_F(RuntimeTcpHelloTest, RejectsTrailingBytesAndClosesPeer) {
+    auto frame = EncodeHello(expected);
+    frame.push_back(0);
+    ASSERT_TRUE(peer.SendFrame(frame));
+    ASSERT_TRUE(WaitUntil([&]() {
+        EXPECT_FALSE(Poll(accepted_at));
+        return Closed(peer);
+    }));
+    ExpectReleased();
+}
+
+class RuntimeTcpHostTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        options.port = 0;
+        options.artifact_path = discovery.Path().string();
+        ASSERT_TRUE(host.Listen(options, 2));
+        ASSERT_NE(host.port(), 0);
+        std::ifstream input(discovery.Path());
+        ASSERT_TRUE(input);
+        const auto record = nlohmann::json::parse(input);
+        const auto& endpoint = record.at("endpoint");
+        ASSERT_EQ(endpoint.at("transport"), "tcp");
+        address = endpoint.at("host").get<std::string>();
+        port = endpoint.at("port").get<std::uint16_t>();
+        ASSERT_EQ(address, options.host);
+        ASSERT_EQ(port, host.port());
+        expected.system_config_identity = "runtime-test-config";
+        expected.preset_content_hash = "runtime-test-preset";
+    }
+
+    bool Join(TcpTransport& peer, std::uint32_t id) const {
+        auto hello = expected;
+        hello.client_id = id;
+        return peer.Connect(address, port, 1000) && peer.SendFrame(EncodeHello(hello));
+    }
+
+    void Pump() {
+        server.PumpInbound();
+        leaves += host.Prune(server, tick, [&](std::uint32_t id) { stopped.push_back(id); });
+        for (const auto* slot : host.Poll(expected, tick, now)) {
+            server.AddClient(slot->client_id, slot->transport.get());
+            ++joins;
+        }
+    }
+
+    void Advance() {
+        Pump();
+        Luminumbra::Net::ReplEntityState avatar;
+        avatar.entity_id = 1;
+        server.BroadcastSnapshot(++tick, {avatar});
+    }
+
+    bool Mirrored(ReplicationClient& client) {
+        return WaitUntil([&]() {
+            client.PumpInbound();
+            return client.has_snapshot() && client.snapshot().server_tick == tick;
+        });
+    }
+
+    Luminumbra::TestSupport::ScopedTempFile discovery{"tcp-", ".json"};
+    ServerCliOptions options;
+    RuntimeTcpHost host;
+    ReplicationServer server;
+    HelloMsg expected;
+    std::string address;
+    std::uint16_t port = 0;
+    Clock::time_point now{100s};
+    std::uint64_t tick = 0;
+    std::uint32_t joins = 0;
+    std::uint32_t leaves = 0;
+    std::vector<std::uint32_t> stopped;
+};
+
+TEST_F(RuntimeTcpHostTest, DirectAndDiscoveredClientsJoinLateLeaveAndReconnectOnOnePort) {
+    Advance();
+    for (std::uint32_t cycle = 1; cycle <= 2; ++cycle) {
+        // Dial the direct endpoint in reverse id order. A port-offset listener cannot
+        // admit player two here, even while player one's slot is vacant.
+        TcpTransport direct;
+        auto hello = expected;
+        hello.client_id = 2;
+        ASSERT_TRUE(direct.Connect(options.host, host.port(), 1000));
+        ASSERT_TRUE(direct.SendFrame(EncodeHello(hello)));
+        ReplicationClient second(2, &direct);
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.has_client(2);
+        }));
+        EXPECT_FALSE(server.has_client(1));
+        EXPECT_EQ(server.AckedSnapshotSeq(2), 0u);
+        EXPECT_EQ(server.LatestUsercmd(2), nullptr);
+        Advance();
+        ASSERT_TRUE(Mirrored(second));
+        Luminumbra::Net::UsercmdMsg cmd;
+        cmd.tick = tick;
+        cmd.player_id = 2;
+        second.SendUsercmd(cmd);
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.LatestUsercmd(2) && server.AckedSnapshotSeq(2) > 0;
+        }));
+
+        TcpTransport discovered;
+        ASSERT_TRUE(Join(discovered, 1));
+        ReplicationClient first(1, &discovered);
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 2;
+        }));
+        EXPECT_EQ(host.slots().front().joined_tick, tick);
+        EXPECT_LT(host.slots().back().joined_tick, tick);
+        Advance();
+        ASSERT_TRUE(Mirrored(first));
+        ASSERT_TRUE(Mirrored(second));
+        EXPECT_EQ(joins, 2 * cycle);
+
+        direct.Close();
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return !server.has_client(2);
+        }));
+        EXPECT_EQ(host.slots().back().left_tick, tick);
+        EXPECT_EQ(host.slots().back().transport, nullptr);
+        EXPECT_GT(host.slots().back().last_ack, 0u);
+        Advance();
+        ASSERT_TRUE(Mirrored(first));
+        discovered.Close();
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 0;
+        }));
+        EXPECT_EQ(leaves, 2 * cycle);
+        Advance();
+    }
+    EXPECT_EQ(stopped, (std::vector<std::uint32_t>{2, 1, 2, 1}));
+}
+
+TEST_F(RuntimeTcpHostTest, StalledAndIncompatiblePeersCannotDelayAdmissionOrSnapshots) {
+    TcpTransport stalled;
+    ASSERT_TRUE(stalled.Connect(address, port, 1000));
+    ASSERT_TRUE(WaitUntil([&]() {
+        Pump();
+        return host.pending_count() == 1;
+    }));
+    const auto expires = now + RuntimeTcpHost::kHelloTimeout;
+    Advance();
+    now += 1s;
+    TcpTransport incompatible;
+    ASSERT_TRUE(incompatible.Connect(address, port, 1000));
+    auto hello = expected;
+    hello.client_id = 1;
+    ++hello.protocol_version;
+    ASSERT_TRUE(incompatible.SendFrame(EncodeHello(hello)));
+    TcpTransport healthy;
+    ASSERT_TRUE(Join(healthy, 1));
+    ReplicationClient client(1, &healthy);
+    ASSERT_TRUE(WaitUntil([&]() {
+        Pump();
+        return Closed(incompatible) && server.has_client(1);
+    }));
+    ASSERT_EQ(joins, 1u);
+    ASSERT_EQ(server.client_count(), 1u);
+    for (int i = 0; i < 3; ++i) {
+        Advance();
+        ASSERT_TRUE(Mirrored(client));
+        EXPECT_EQ(host.pending_count(), 1u);
+        EXPECT_FALSE(Closed(stalled));
+    }
+    now = expires;
+    Advance();
+    EXPECT_EQ(host.pending_count(), 0u);
+    ASSERT_TRUE(WaitUntil([&]() { return Closed(stalled); }));
+    ASSERT_TRUE(Mirrored(client));
+    EXPECT_EQ(leaves, 0u);
+}
+
+TEST_F(RuntimeTcpHostTest, FullPendingPoolStillAdmitsHealthyClient) {
+    std::array<TcpTransport, 32> stalled{};
+    for (auto& peer : stalled) {
+        ASSERT_TRUE(peer.Connect(address, port, 1000));
+        Pump();
+    }
+    ASSERT_TRUE(WaitUntil([&]() {
+        Pump();
+        return host.pending_count() == stalled.size();
+    }));
+    TcpTransport healthy;
+    ASSERT_TRUE(Join(healthy, 2));
+    ASSERT_TRUE(WaitUntil([&]() {
+        Pump();
+        return server.has_client(2);
+    }));
+    EXPECT_LE(host.pending_count(), stalled.size());
+    ReplicationClient client(2, &healthy);
+    Advance();
+    ASSERT_TRUE(Mirrored(client));
+}
+
+TEST_F(RuntimeTcpHostTest, DuplicateAndReservedIdsCannotReplaceLiveClient) {
+    TcpTransport owner;
+    ASSERT_TRUE(Join(owner, 2));
+    ReplicationClient client(2, &owner);
+    ASSERT_TRUE(WaitUntil([&]() {
+        Pump();
+        return server.has_client(2);
+    }));
+    TcpTransport duplicate;
+    TcpTransport reserved;
+    ASSERT_TRUE(Join(duplicate, 2));
+    ASSERT_TRUE(Join(reserved, 0));
+    ASSERT_TRUE(WaitUntil([&]() {
+        Pump();
+        return Closed(duplicate) && Closed(reserved);
+    }));
+    EXPECT_EQ(joins, 1u);
+    EXPECT_EQ(server.client_count(), 1u);
+    Advance();
+    ASSERT_TRUE(Mirrored(client));
+}
+
+TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
+    Luminumbra::TestSupport::ScopedTempFile discovery{"tcp-", ".json"};
+    ServerCliOptions options;
+    options.port = 0;
+    options.host = "invalid";
+    options.artifact_path = discovery.Path().string();
+    RuntimeTcpHost host;
+    EXPECT_FALSE(host.Listen(options, 2));
+    EXPECT_FALSE(std::filesystem::exists(discovery.Path()));
+}
+
+TEST(RuntimeTcpEndpointTest, FirstFrameLimitRejectsOversizedPayloadBeforeDelivery) {
+    Luminumbra::Net::TcpListener listener;
+    ASSERT_TRUE(listener.Listen(0));
+    TcpTransport peer;
+    ASSERT_TRUE(peer.Connect("127.0.0.1", listener.port(), 1000));
+    std::unique_ptr<TcpTransport> accepted;
+    ASSERT_TRUE(WaitUntil([&]() {
+        accepted = listener.AcceptOne(64);
+        return accepted != nullptr;
+    }));
+    ASSERT_TRUE(peer.SendFrame(std::vector<std::uint8_t>(65, 1)));
+    std::vector<std::uint8_t> received;
+    ASSERT_TRUE(WaitUntil([&]() {
+        EXPECT_FALSE(accepted->TryReceiveFrame(received));
+        return !accepted->IsPeerConnected();
+    }));
+    EXPECT_TRUE(received.empty());
+}
+
+TEST(RuntimeTcpEndpointTest, ReportsShareOneTcpPortAndKeepUdpOffsets) {
+    using namespace luminumbra::network;
+    auto report = BuildNetworkMultiClientAcceptFixture(2, 27015);
+    ASSERT_TRUE(report.passed);
+    EXPECT_EQ(report.tcpAcceptPorts, (std::vector<std::uint16_t>{27015, 27015}));
+    EXPECT_EQ(report.udpAcceptPorts, (std::vector<std::uint16_t>{27015, 27016}));
+    report.tcpAcceptPorts = report.udpAcceptPorts;
+    EXPECT_FALSE(NetworkMultiClientAcceptMeetsBaseline(report));
+
+    // A shared TCP endpoint works even when there is no room for a second port.
+    auto runtime = BuildNetworkRuntimeJoinLeaveFixture(2, 65535);
+    ASSERT_TRUE(runtime.passed);
+    ASSERT_EQ(runtime.clients.size(), 2u);
+    EXPECT_EQ(runtime.clients.front().acceptPort, 65535);
+    EXPECT_EQ(runtime.clients.back().acceptPort, 65535);
+    runtime.clients.back().acceptPort = 1;
+    EXPECT_FALSE(NetworkRuntimeJoinLeaveMeetsBaseline(runtime));
 }
 
 } // namespace

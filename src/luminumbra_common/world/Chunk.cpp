@@ -31,6 +31,55 @@ Chunk::Chunk(const IVec3& coords)
     , m_id(calculate_id(coords))
     , m_state(ChunkState::Unloaded) {}
 
+// Keep the same payload inputs as VisitChunkSnapshotInputs, plus region selection flags.
+std::shared_ptr<Chunk> Chunk::capture_save_snapshot() const {
+    auto copy = std::make_shared<Chunk>(m_coords);
+    copy->m_state.store(get_state());
+    copy->sdf_data = sdf_data;
+    copy->heightmap_data = heightmap_data;
+    copy->material_data = material_data;
+    copy->mesh_vertices = mesh_vertices;
+    copy->mesh_indices = mesh_indices;
+    copy->water_mesh_vertices = water_mesh_vertices;
+    copy->water_mesh_indices = water_mesh_indices;
+    copy->pending_mesh_vertices = pending_mesh_vertices;
+    copy->pending_mesh_indices = pending_mesh_indices;
+    copy->pending_water_mesh_vertices = pending_water_mesh_vertices;
+    copy->pending_water_mesh_indices = pending_water_mesh_indices;
+    copy->water_level_data = water_level_data;
+    copy->water_flow_data = water_flow_data;
+    copy->water_sim_terrain_height = water_sim_terrain_height;
+    copy->water_depth_mm = water_depth_mm;
+    copy->water_bed_mm = water_bed_mm;
+    copy->water_edge_flux = water_edge_flux;
+    copy->water_rest_level = water_rest_level;
+    copy->max_water_delta_last_tick = max_water_delta_last_tick;
+    copy->ticks_below_threshold = ticks_below_threshold;
+    copy->water_mesh_dirty_ticks = water_mesh_dirty_ticks;
+    copy->has_collision.store(has_collision.load());
+    copy->current_lod.store(current_lod.load());
+    copy->pending_lod.store(pending_lod.load());
+    copy->pending_mesh_ready.store(pending_mesh_ready.load());
+    copy->pending_mesh_failed.store(pending_mesh_failed.load());
+    copy->mesh_version.store(mesh_version.load());
+    copy->water_mesh_version.store(water_mesh_version.load());
+    copy->has_water_sim.store(has_water_sim.load());
+    copy->water_mesh_generated.store(water_mesh_generated.load());
+    copy->current_water_resolution.store(current_water_resolution.load());
+    copy->is_water_sleeping.store(is_water_sleeping.load());
+    copy->m_voxel_data_dirty.store(m_voxel_data_dirty.load());
+    copy->m_save_request_generation.store(save_request_generation());
+    copy->m_voxel_revision.store(voxel_revision());
+    copy->m_water_revision.store(water_revision());
+    copy->m_hash_revision.store(authority_hash_revision());
+    copy->m_sdf_provenance.store(m_sdf_provenance.load());
+    copy->m_water_state_dirty.store(m_water_state_dirty.load());
+    copy->m_water_authority.store(m_water_authority.load());
+    copy->m_pending_water_retirement.store(m_pending_water_retirement.load());
+    copy->m_terrain_authority.store(m_terrain_authority.load());
+    return copy;
+}
+
 bool Chunk::has_complete_water_state() const {
     const auto& chunk = *this;
     const int resolution = chunk.current_water_resolution.load();

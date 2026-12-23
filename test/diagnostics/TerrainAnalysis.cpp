@@ -134,11 +134,14 @@ Region Sample(const Generator& world) {
         const float l = world.GetTerrainHeightAt(x - 1, z), r = world.GetTerrainHeightAt(x + 1, z);
         const float b = world.GetTerrainHeightAt(x, z - 1), f = world.GetTerrainHeightAt(x, z + 1);
         const float residual = std::max(std::abs(h - (l + r) * 0.5f), std::abs(h - (b + f) * 0.5f));
-        grid.push_back({h,
-                        TerrainSlopeDegrees(h, l, r, b, f),
-                        residual,
-                        world.WaterLevelAt(x, z),
-                        world.BiomeIdAt(x, z)});
+        const auto water = world.GeneratedWaterAt(x, z);
+        grid.push_back({.height = h,
+                        .slope = TerrainSlopeDegrees(h, l, r, b, f),
+                        .residual = residual,
+                        .water = water.level,
+                        .biome = world.BiomeIdAt(x, z),
+                        .water_source = water.source,
+                        .downhill = {l - r, b - f}});
     }
     return grid;
 }
