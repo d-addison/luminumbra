@@ -34,16 +34,24 @@ layout (location = 5) in float aStreak;      // normalized: aspect = aStreak * 1
 // Raw rotation code: -128 is reserved for radial ambient dust; all authored
 // atlas layers and non-dust rotation codes remain independent of this tag.
 layout (location = 6) in int aAmbientMote;
+// Per-instance previous world position (xyz) and history validity flag (w > 0.5).
+layout (location = 7) in vec4 aPrevPos;
 
 uniform mat4  u_view;
 uniform mat4  u_projection;
+uniform mat4  u_unjitteredViewProj = mat4(1.0);
+uniform mat4  u_prevViewProj = mat4(1.0);
 uniform vec3  u_cameraRight;
 uniform vec3  u_cameraUp;
+uniform vec3  u_prevCameraRight = vec3(0.0);
+uniform vec3  u_prevCameraUp = vec3(0.0);
 uniform vec3  u_cameraPos;
 uniform float u_time;
 uniform vec2  u_screenSize;
 uniform float u_nearPlane;
 uniform float u_farPlane;
+uniform int   u_motionValid = 0;
+uniform int   u_geomExpand = 0;
 
 // Shared interface block. Consumed directly by the fragment stage in the live
 // (vert+frag) path, and re-emitted by the geometry stage in the inventory link.
@@ -56,41 +64,60 @@ out VS_OUT {
     float viewDepth;   // positive linear view-space depth of the billboard centre
     vec3  worldPos;    // billboard corner world position (soft-particle depth)
     flat float streakAspect;  // >1 = elongated rain streak; 1 = round sprite
+    flat float particleSize;
+    flat float particleAngle;
+    vec4  currClip;    // unjittered current clip position
+    vec4  prevClip;    // unjittered previous clip position
+    flat uint hasMotion;
 } vs_out;
 
 const float PI_PARTICLE = 3.14159265358979323846;
 const float MAX_STREAK_ASPECT = 16.0;
 
 void main() {
-    // Quad corner from gl_VertexID for a triangle strip:
-    //   0 -> (-1,-1), 1 -> (+1,-1), 2 -> (-1,+1), 3 -> (+1,+1)
-    vec2 corner = vec2(
-        (gl_VertexID == 1 || gl_VertexID == 3) ? 1.0: -1.0,
-        (gl_VertexID == 2 || gl_VertexID == 3) ? 1.0: -1.0);
-
     // Decode the packed rotation (snorm8 angle/pi) + streak aspect (unorm8).
     float angle = aRotation * PI_PARTICLE;
     float aspect = max(1.0, aStreak * MAX_STREAK_ASPECT);
 
-    // ELONGATE the local quad along its streak axis
-    // (local Y) by the aspect, and SLIM it across (local X) so the on-screen area
-    // stays modest -- a thin tall streak rather than a fat dot. The subsequent
-    // rotation aligns the streak to the screen-projected velocity (set on the CPU
-    // as atan2(horiz, vert)), so a wind-slanted velocity renders a slanted streak.
-    float widthScale = (aspect > 1.0) ? (1.0 / sqrt(aspect)): 1.0;
-    vec2 shaped = vec2(corner.x * widthScale, corner.y * aspect);
-
-    // Rotate the (elongated) billboard in its own plane.
-    float c = cos(angle);
-    float s = sin(angle);
-    vec2 rotated = vec2(shaped.x * c - shaped.y * s,
-                        shaped.x * s + shaped.y * c);
-
     vec3 right = normalize(u_cameraRight);
     vec3 up    = normalize(u_cameraUp);
-    vec3 worldCorner = aPos + (right * rotated.x + up * rotated.y) * aSize;
+    vec3 prevRight = dot(u_prevCameraRight, u_prevCameraRight) > 0.0
+                         ? normalize(u_prevCameraRight)
+                         : right;
+    vec3 prevUp = dot(u_prevCameraUp, u_prevCameraUp) > 0.0
+                      ? normalize(u_prevCameraUp)
+                      : up;
+
+    vec2 corner = vec2(0.0);
+    vec3 worldCorner = aPos;
+    vec3 prevWorldCorner = aPrevPos.xyz;
+    if (u_geomExpand == 0) {
+        // Quad corner from gl_VertexID for a triangle strip:
+        //   0 -> (-1,-1), 1 -> (+1,-1), 2 -> (-1,+1), 3 -> (+1,+1)
+        corner = vec2(
+            (gl_VertexID == 1 || gl_VertexID == 3) ? 1.0: -1.0,
+            (gl_VertexID == 2 || gl_VertexID == 3) ? 1.0: -1.0);
+
+        // ELONGATE the local quad along its streak axis
+        // (local Y) by the aspect, and SLIM it across (local X) so the on-screen area
+        // stays modest -- a thin tall streak rather than a fat dot. The subsequent
+        // rotation aligns the streak to the screen-projected velocity (set on the CPU
+        // as atan2(horiz, vert)), so a wind-slanted velocity renders a slanted streak.
+        float widthScale = (aspect > 1.0) ? (1.0 / sqrt(aspect)): 1.0;
+        vec2 shaped = vec2(corner.x * widthScale, corner.y * aspect);
+
+        // Rotate the (elongated) billboard in its own plane.
+        float c = cos(angle);
+        float s = sin(angle);
+        vec2 rotated = vec2(shaped.x * c - shaped.y * s,
+                            shaped.x * s + shaped.y * c);
+
+        worldCorner = aPos + (right * rotated.x + up * rotated.y) * aSize;
+        prevWorldCorner = aPrevPos.xyz + (prevRight * rotated.x + prevUp * rotated.y) * aSize;
+    }
 
     vec4 viewPos = u_view * vec4(worldCorner, 1.0);
+    vec4 clipPos = u_projection * viewPos;
 
     vs_out.texCoord = corner * 0.5 + 0.5;
     vs_out.color = aColor;
@@ -100,6 +127,11 @@ void main() {
     vs_out.viewDepth = -viewPos.z;
     vs_out.worldPos = worldCorner;
     vs_out.streakAspect = aspect;
+    vs_out.particleSize = aSize;
+    vs_out.particleAngle = angle;
+    vs_out.currClip = (u_motionValid != 0) ? (u_unjitteredViewProj * vec4(worldCorner, 1.0)) : clipPos;
+    vs_out.prevClip = (u_motionValid != 0) ? (u_prevViewProj * vec4(prevWorldCorner, 1.0)) : clipPos;
+    vs_out.hasMotion = (u_motionValid != 0 && aPrevPos.w > 0.5) ? 1u : 0u;
 
-    gl_Position = u_projection * viewPos;
+    gl_Position = clipPos;
 }

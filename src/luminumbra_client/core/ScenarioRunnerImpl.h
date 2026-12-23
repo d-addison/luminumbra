@@ -73,6 +73,7 @@ private:
         }
         return written;
     }
+    bool readScenarioPixels(int width, int height, std::vector<unsigned char>& pixels);
     bool writeScenarioPixels(const std::filesystem::path& path,
                              int width,
                              int height,

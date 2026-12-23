@@ -2066,8 +2066,8 @@ void UploadStaticFrameUniforms(Shader* shader,
     shader->setMat4("u_prev_view_proj",
                     ctx.prev_view_proj); //  TAAU motion vectors
     shader->setVec2("u_inv_screen_size",
-                    glm::vec2(1.0f / (float)ctx.screen_width, 1.0f / (float)ctx.screen_height));
-    shader->setVec2("u_jitter_ndc", static_taau_jit);
+                    glm::vec2(1.0f / (float)ctx.internal_w(), 1.0f / (float)ctx.internal_h()));
+    shader->setVec2("u_jitter_ndc", ctx.far_world_ladder ? -static_taau_jit : static_taau_jit);
     shader->setBool("u_mipDebug", input.texture_pool.debug);
     shader->setFloat("u_lodBias", //  render-scale mip bias
                      ctx.screen_width > 0u

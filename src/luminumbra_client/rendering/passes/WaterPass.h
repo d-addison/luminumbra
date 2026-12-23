@@ -2,6 +2,7 @@
 
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
+#include "../WaterMotion.h"
 #include "../WaterVisibility.h"
 #include "../rhi/WaterDraw.h"
 
@@ -93,6 +94,15 @@ public:
     const std::unique_ptr<Shader>& shader() const {
         return m_water_shader;
     }
+    const std::unique_ptr<Shader>& motion_shader() const {
+        return m_water_motion_shader;
+    }
+    WaterMotionPolicy last_motion_policy() const {
+        return m_last_motion_policy;
+    }
+    bool motion_written() const {
+        return m_motion_written;
+    }
     u32 flat_normal_texture() const {
         return m_inventory.normal;
     }
@@ -115,6 +125,9 @@ public:
     u32 caustics_texture() const {
         return m_inventory.pattern;
     }
+    Rhi::TextureHandle caustics_handle() const {
+        return m_textures.pattern;
+    }
     u32 caustics_fbo() const {
         return m_inventory.generator;
     }
@@ -127,11 +140,14 @@ public:
 private:
     WaterVisibilityMask m_visibility_mask;
     std::unique_ptr<Shader> m_water_shader;
+    std::unique_ptr<Shader> m_water_motion_shader;
     std::unique_ptr<Shader> m_caustics_shader;
     RenderResourceRegistry* m_registry = nullptr;
     Rhi::WaterTextures m_textures{};
     Rhi::WaterInventory m_inventory{};
     bool m_caustics_valid = false;
+    bool m_motion_written = false;
+    WaterMotionPolicy m_last_motion_policy = WaterMotionPolicy::RejectInvalidHistory;
 };
 
 } // namespace Luminumbra::Rendering

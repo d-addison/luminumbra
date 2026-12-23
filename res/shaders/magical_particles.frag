@@ -12,10 +12,8 @@
 // (inventory vert->geom->frag link), so the fragment stage links in both.
 // ===========================================================================
 
-#ifdef LUMIN_DIAG_IDS
-layout (location = 0)
-#endif
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
+layout (location = 1) out vec2 gMotionVector;
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 6) out uvec4 gDiagnosticIds;
@@ -31,6 +29,11 @@ in VS_OUT {
     float viewDepth;
     vec3  worldPos;
     flat float streakAspect;
+    flat float particleSize;
+    flat float particleAngle;
+    vec4  currClip;
+    vec4  prevClip;
+    flat uint hasMotion;
 } fs_in;
 
 uniform float u_time;
@@ -215,6 +218,15 @@ void main() {
     finalColor.rgb *= finalColor.a;
     finalColor.a = isAmbientMote ? -finalColor.a : (u_alphaBlendBatch != 0 ? finalColor.a : 0.0);
     FragColor = finalColor;
+
+    // Emit v1 render-pixel motion vectors (previous - current, top-left right/down, unjittered).
+    vec2 motion = vec2(0.0);
+    if (fs_in.hasMotion != 0u && fs_in.currClip.w > 1e-5 && fs_in.prevClip.w > 1e-5) {
+        vec2 currNdc = fs_in.currClip.xy / fs_in.currClip.w;
+        vec2 prevNdc = fs_in.prevClip.xy / fs_in.prevClip.w;
+        motion = (prevNdc - currNdc) * u_screenSize * vec2(0.5, -0.5);
+    }
+    gMotionVector = motion;
 
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

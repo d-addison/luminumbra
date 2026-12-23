@@ -11,6 +11,7 @@ namespace Luminumbra::Rendering::Rhi {
 struct WaterTextures {
     TextureHandle normal, flow, black, underwater, pattern;
     TargetHandle generator;
+    TargetHandle motion_target;
     TextureHandle caustics() const {
         return pattern ? pattern : black;
     }
@@ -34,6 +35,16 @@ struct CausticsDraw {
     float time = 0;
 };
 
+struct WaterMotionDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Water;
+
+    ProgramHandle program;
+    TargetHandle target;
+    TextureHandle motion_vectors;
+    std::span<const SampledTexture> textures;
+    ParameterWriter write;
+};
+
 // WaterDrawItem borrows the pipeline's mesh slots until 10M. The encoder
 // consumes both spans synchronously. The attribution hook runs only on the
 // first traversal, after setting the per-chunk transform.
@@ -50,6 +61,7 @@ struct WaterDraw {
     ParameterWriter write;
     void (*attribute)(const WaterDrawItem&);
     CausticsDraw caustics;
+    WaterMotionDraw motion{};
     bool capture_visibility;
 };
 
@@ -57,6 +69,7 @@ struct WaterResult {
     WaterDrawStats stats;
     WaterVisibilityMask visibility;
     bool generated = false;
+    bool motion_written = false;
 };
 
 void water_shader_unavailable();

@@ -3,7 +3,7 @@ layout (location = 0) in vec3 aPos;
 
 // Per-instance data
 layout (location = 1) in mat4 aInstanceMatrix; // Model matrix for each chunk cube
-layout (location = 2) in vec4 aInstanceColor;  // Color (and alpha) for each chunk cube
+layout (location = 5) in vec4 aInstanceColor;  // Color (and alpha) for each chunk cube
 
 out VS_OUT {
     vec4 color;
