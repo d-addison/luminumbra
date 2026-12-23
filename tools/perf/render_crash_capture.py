@@ -413,7 +413,11 @@ def monitored_run(command, *, cwd, env, stdout, stderr, timeout, check, receipt,
     initial_breakpoint = True
     captured = False
     try:
-        child = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
+        # DEBUG_ONLY_THIS_PROCESS causes ntdll to enable the Windows Debug Heap
+        # unless _NO_DEBUG_HEAP=1 is set, making Mesa llvmpipe JIT startup ~10x slower.
+        child_env = dict(os.environ if env is None else env)
+        child_env.setdefault('_NO_DEBUG_HEAP', '1')
+        child = subprocess.Popen(command, cwd=cwd, env=child_env, stdout=stdout, stderr=stderr,
                                  creationflags=0x00000002)  # DEBUG_ONLY_THIS_PROCESS
         while True:
             remaining = deadline - time.monotonic()

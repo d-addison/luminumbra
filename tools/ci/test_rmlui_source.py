@@ -352,6 +352,18 @@ def remove_source_fixture(directory, expected_directory, sources):
     shutil.rmtree(directory, onerror=retry)
 
 
+def remove_teardown_fixture(directory, expected_directory, sources, *, retries=8, delay=0.1):
+    """Retry transient Windows sharing violations (WinError 32) during fixture teardown."""
+    for attempt in range(retries + 1):
+        try:
+            remove_source_fixture(directory, expected_directory, sources)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32 or attempt == retries:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
 class BorrowedSource:
     """Return only the enrolled tree; failed recovery forbids ancestor cleanup."""
 
@@ -503,8 +515,8 @@ class SourceFiles(unittest.TestCase):
             current = cls.workspace.stage if cls.workspace.stage.exists() else cls.workspace.source
             M.verify_git(current, cls.spec)
             cls.spec.verify_files(current, False)
-        remove_source_fixture(cls.directory, cls.directory_identity,
-                              (cls.workspace.stage, cls.workspace.source))
+        remove_teardown_fixture(cls.directory, cls.directory_identity,
+                                (cls.workspace.stage, cls.workspace.source))
 
     def test_full_pin_publication_and_readonly_repeat(self):
         w = self.workspace
@@ -5095,6 +5107,40 @@ class FixtureCleanupCustody(unittest.TestCase):
                 self.assertFalse(root.exists())
         else:
             self.test_readonly_object_retry_requires_exact_custody_attributes_and_unlink()
+
+    def test_teardown_fixture_retries_only_transient_winerror_32(self):
+        busy = PermissionError("transient sharing violation")
+        busy.winerror = 32
+        denied = PermissionError("access denied")
+        denied.winerror = 5
+        calls = []
+        sleeps = []
+
+        def recover(*args):
+            calls.append(args)
+            if len(calls) < 3:
+                raise busy
+
+        with mock.patch(__name__ + ".remove_source_fixture", side_effect=recover), \
+                mock.patch.object(time, "sleep", side_effect=sleeps.append):
+            remove_teardown_fixture(Path("root"), (1, 2), (), retries=4, delay=0.05)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [0.05, 0.1])
+
+        calls.clear()
+        sleeps.clear()
+        with mock.patch(__name__ + ".remove_source_fixture", side_effect=denied), \
+                mock.patch.object(time, "sleep", side_effect=sleeps.append):
+            with self.assertRaises(PermissionError):
+                remove_teardown_fixture(Path("root"), (1, 2), (), retries=4, delay=0.05)
+        self.assertEqual(sleeps, [])
+
+        sleeps.clear()
+        with mock.patch(__name__ + ".remove_source_fixture", side_effect=busy), \
+                mock.patch.object(time, "sleep", side_effect=sleeps.append):
+            with self.assertRaises(PermissionError):
+                remove_teardown_fixture(Path("root"), (1, 2), (), retries=2, delay=0.05)
+        self.assertEqual(sleeps, [0.05, 0.1])
 
 
 
