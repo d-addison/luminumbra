@@ -20,8 +20,10 @@
 // frame that wrote it.
 
 #include "RenderGraph.h"
+#include "RenderResourceHandles.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -35,12 +37,15 @@ struct TransientTargetShape {
     std::uint32_t height = 0;
     std::uint32_t depth = 0; // nonzero selects a 3D volume
     std::uint32_t layers = 1;
-    std::uint32_t internal_format = 0; // raw GL enum
-    std::uint32_t min_filter = 0;      // raw GL enums; sampler state lives on the texture object
-    std::uint32_t mag_filter = 0;
-    std::uint32_t wrap_s = 0;
-    std::uint32_t wrap_t = 0;
-    std::uint32_t wrap_r = 0;
+    Rhi::StorageFormat format = Rhi::StorageFormat::Unknown;
+    Rhi::SamplerFilter min_filter = Rhi::SamplerFilter::Default;
+    Rhi::SamplerFilter mag_filter = Rhi::SamplerFilter::Default;
+    Rhi::SamplerWrap wrap_s = Rhi::SamplerWrap::Default;
+    Rhi::SamplerWrap wrap_t = Rhi::SamplerWrap::Default;
+    Rhi::SamplerWrap wrap_r = Rhi::SamplerWrap::Default;
+    Rhi::SamplerCompare compare = Rhi::SamplerCompare::Disabled;
+    bool has_border_color = false;
+    std::array<float, 4> border_color{};
 
     bool operator==(const TransientTargetShape&) const = default;
 };

@@ -23,11 +23,9 @@ TextureDesc cascade_desc(u32 resolution, bool depth) {
     TextureDesc desc;
     desc.width = desc.height = resolution;
     desc.layers = ShadowMap::CASCADE_COUNT;
-    desc.internal_format = depth ? GL_DEPTH_COMPONENT32F : GL_RGBA8;
-    desc.format = depth ? GL_DEPTH_COMPONENT : GL_RGBA;
-    desc.type = depth ? GL_FLOAT : GL_UNSIGNED_BYTE;
-    desc.min_filter = desc.mag_filter = depth ? GL_NEAREST : GL_LINEAR;
-    desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_BORDER;
+    desc.format = depth ? StorageFormat::Depth32F : StorageFormat::RGBA8Unorm;
+    desc.min_filter = desc.mag_filter = depth ? SamplerFilter::Nearest : SamplerFilter::Linear;
+    desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToBorder;
     desc.has_border_color = true;
     std::ranges::fill(desc.border_color, 1.f);
     desc.expected_layout = depth ? "depth_attachment" : "color_attachment";
@@ -43,14 +41,14 @@ bool resolve(const RenderResourceRegistry& registry,
              ShadowTargets targets,
              u32 size,
              Atlas& atlas) {
-    const auto matches = [&](const char* key, TextureHandle texture, GLenum format) {
+    const auto matches = [&](const char* key, TextureHandle texture, StorageFormat format) {
         const auto* desc = registry.owned_texture_desc(key);
         return desc && desc->width == size && desc->height == size &&
-               desc->layers == ShadowMap::CASCADE_COUNT && desc->internal_format == format &&
+               desc->layers == ShadowMap::CASCADE_COUNT && desc->format == format &&
                registry.texture(key) == texture;
     };
-    if (!matches(depth_key, targets.depth, GL_DEPTH_COMPONENT32F) ||
-        !matches(tint_key, targets.tint, GL_RGBA8) ||
+    if (!matches(depth_key, targets.depth, StorageFormat::Depth32F) ||
+        !matches(tint_key, targets.tint, StorageFormat::RGBA8Unorm) ||
         registry.fbo("shadow_fbo") != targets.depth_target ||
         registry.fbo("shadow_tint_fbo") != targets.tint_target)
         return false;
@@ -240,7 +238,7 @@ bool init_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
     if (!targets.depth)
         return false;
     FboDesc depth;
-    depth.attachments = {{GL_DEPTH_ATTACHMENT, depth_key}};
+    depth.attachments = {{AttachmentAspect::Depth, depth_key}};
     depth.no_color = true;
     depth.debug_label = "shadow.fbo";
     targets.depth_target = registry.create_fbo("shadow_fbo", depth);
@@ -255,7 +253,7 @@ bool init_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
         return false;
     }
     FboDesc tint;
-    tint.attachments = {{GL_COLOR_ATTACHMENT0, tint_key}, {GL_DEPTH_ATTACHMENT, depth_key}};
+    tint.attachments = {{AttachmentAspect::Color0, tint_key}, {AttachmentAspect::Depth, depth_key}};
     tint.debug_label = "shadow.tint_fbo";
     targets.tint_target = registry.create_fbo("shadow_tint_fbo", tint);
     if (!targets.tint_target || !publish(registry, map, map.resolution)) {

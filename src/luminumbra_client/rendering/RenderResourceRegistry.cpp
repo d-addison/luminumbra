@@ -1,11 +1,10 @@
 #include "RenderResourceRegistry.h"
 
-#include "rhi/gl/FrameBuffers.h"
 #include "rhi/gl/ResourceTable.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cstddef>
-#include <glad/glad.h>
 #include <limits>
 #include <span>
 #include <string>
@@ -21,47 +20,48 @@ std::size_t add_allocation_bytes(std::size_t total, std::size_t bytes) {
                : total + bytes;
 }
 
-std::size_t format_bytes(u32 format) {
-    switch (format) {
-        case GL_R8:
-            return 1;
-        case GL_R16F:
-        case GL_RG8:
-            return 2;
-        case GL_RGB8:
-        case GL_SRGB8:
-            return 3;
-        case GL_R32F:
-        case GL_RG16F:
-        case GL_RGBA8:
-        case GL_SRGB8_ALPHA8:
-        case GL_RGB10_A2:
-        case GL_DEPTH_COMPONENT24: // Estimate the 32-bit depth storage slot.
-        case GL_DEPTH_COMPONENT32F:
-            return 4;
-        case GL_RGB16F:
-            return 6;
-        case GL_RG32F:
-        case GL_RGBA16F:
-            return 8;
-        case GL_RGB32F:
-            return 12;
-        case GL_RGBA32F:
-            return 16;
-        default:
-            return std::numeric_limits<std::size_t>::max();
-    }
-}
-
 std::size_t target_bytes(const RenderbufferDesc& desc) {
-    TextureDesc texture;
-    texture.width = desc.width;
-    texture.height = desc.height;
-    texture.internal_format = desc.internal_format;
-    return RenderResourceRegistry::texture_allocation_bytes(texture);
+    return RenderResourceRegistry::texture_allocation_bytes(
+        {.width = desc.width, .height = desc.height, .format = desc.format});
 }
 
 } // namespace
+
+std::size_t RenderResourceRegistry::format_bytes(Rhi::StorageFormat format) {
+    using enum Rhi::StorageFormat;
+    switch (format) {
+        case R8Unorm:
+            return 1;
+        case R16F:
+        case RG8Unorm:
+            return 2;
+        case RGB8Unorm:
+        case RGB8Srgb:
+            return 3;
+        case R32F:
+        case RG16F:
+        case RGBA8Unorm:
+        case RGBA8Srgb:
+        case RGB10A2Unorm:
+        case Depth24: // Estimate the 32-bit depth storage slot.
+        case Depth24Stencil8:
+        case Depth32F:
+            return 4;
+        case RGB16F:
+            return 6;
+        case RG32F:
+        case RGBA16F:
+            return 8;
+        case RGB32F:
+            return 12;
+        case BC7Unorm: // One 4x4 block.
+        case RGBA32F:
+            return 16;
+        case Unknown:
+            break;
+    }
+    return std::numeric_limits<std::size_t>::max();
+}
 
 std::size_t RenderResourceRegistry::texture_allocation_bytes(const TextureDesc& desc,
                                                              u32 mip_levels) {
@@ -71,21 +71,23 @@ std::size_t RenderResourceRegistry::texture_allocation_bytes(const TextureDesc& 
     const auto maximum = std::numeric_limits<std::size_t>::max();
     if (desc.depth != 0 && desc.layers != 1)
         return maximum;
-    const auto texel_bytes = format_bytes(desc.internal_format);
-    if (texel_bytes == maximum) {
+    const auto block_bytes = format_bytes(desc.format);
+    if (block_bytes == maximum) {
         return maximum;
     }
+    const u32 block = desc.format == Rhi::StorageFormat::BC7Unorm ? 4u : 1u;
     std::size_t total = 0;
     u32 width = desc.width;
     u32 height = desc.height;
     u32 slices = desc.depth != 0 ? desc.depth : desc.layers;
     // A u32 extent has at most 32 mip levels; volume depth shrinks, array layers do not.
     for (u32 mip = 0; mip < std::min(mip_levels, 32u); ++mip) {
-        if (static_cast<std::size_t>(width) > maximum / height / slices / texel_bytes) {
+        const std::size_t columns = 1u + (width - 1u) / block;
+        const auto rows = 1u + (height - 1u) / block;
+        if (columns > maximum / rows / slices / block_bytes) {
             return maximum;
         }
-        total = add_allocation_bytes(
-            total, static_cast<std::size_t>(width) * height * slices * texel_bytes);
+        total = add_allocation_bytes(total, columns * rows * slices * block_bytes);
         if (width == 1 && height == 1 && (desc.depth == 0 || slices == 1)) {
             break;
         }
@@ -103,8 +105,12 @@ void RenderResourceRegistry::track_texture_allocation(std::string_view name,
                                                       u32 mip_levels) {
     m_tracked_allocations.insert_or_assign(
         std::string(name),
-        TrackedAllocation{
-            AllocationKind::Texture, &gl_id, nullptr, texture_allocation_bytes(desc, mip_levels)});
+        TrackedAllocation{AllocationKind::Texture,
+                          &gl_id,
+                          nullptr,
+                          texture_allocation_bytes(desc, mip_levels),
+                          {},
+                          desc.format});
 }
 
 void RenderResourceRegistry::track_buffer_allocation(std::string_view name,
@@ -120,10 +126,6 @@ void RenderResourceRegistry::track_buffer_allocation(std::string_view name,
     m_tracked_allocations.insert_or_assign(
         std::string(name),
         TrackedAllocation{AllocationKind::Buffer, nullptr, nullptr, bytes, buffer});
-}
-
-u32 RenderResourceRegistry::TrackedAllocation::current_id() const {
-    return buffer ? Rhi::Gl::buffer_name(buffer) : (gl_id ? *gl_id : 0);
 }
 
 void RenderResourceRegistry::track_backing_allocation(std::string_view name,
@@ -204,15 +206,23 @@ RenderResourceRegistry::allocation_ledger() const {
         result.push_back(
             {"palette_history", AllocationKind::Buffer, m_palette_buffer, m_palette_bytes});
     for (const auto& [name, texture] : m_owned_textures) {
-        result.push_back({name, AllocationKind::Texture, texture.gl_id, texture.allocation_bytes});
+        result.push_back({name,
+                          AllocationKind::Texture,
+                          texture.gl_id,
+                          texture.allocation_bytes,
+                          texture.desc.format});
     }
     for (const auto& [name, buffer] : m_owned_renderbuffers) {
-        result.push_back(
-            {name, AllocationKind::Renderbuffer, buffer.gl_id, target_bytes(buffer.desc)});
+        result.push_back({name,
+                          AllocationKind::Renderbuffer,
+                          buffer.gl_id,
+                          target_bytes(buffer.desc),
+                          buffer.desc.format});
     }
     for (const auto& [name, allocation] : m_tracked_allocations) {
         if (const auto bytes = allocation.current_bytes(); bytes != 0) {
-            result.push_back({name, allocation.kind, allocation.current_id(), bytes});
+            result.push_back(
+                {name, allocation.kind, allocation.current_id(), bytes, allocation.format});
         }
     }
     for (const auto& [id, bytes] : m_buffer_allocations) {
@@ -224,33 +234,119 @@ RenderResourceRegistry::allocation_ledger() const {
     return result;
 }
 
+bool RenderResourceRegistry::valid_fbo(const FboDesc& desc) const {
+    using enum Rhi::AttachmentAspect;
+    using Rhi::StorageFormat;
+    std::bitset<8> colors;
+    bool depth = false;
+    std::optional<bool> layered;
+    u32 width = 0, height = 0;
+    for (const auto& attachment : desc.attachments) {
+        StorageFormat format{};
+        u32 w = 0, h = 0;
+        bool image_layered = false;
+        if (attachment.kind == Rhi::ResourceKind::Texture) {
+            // A staged motion image still has the old extent. The transaction
+            // checks its new size against all siblings before staging.
+            const bool borrowed = m_borrowed_motion && attachment.name == "gbuffer_motion";
+            const auto* image =
+                borrowed ? &m_borrowed_motion->desc : owned_texture_desc(attachment.name);
+            if (!image || image->format == StorageFormat::BC7Unorm)
+                return false;
+            format = image->format;
+            image_layered = image->depth != 0 || image->layers > 1;
+            if (!borrowed) {
+                w = image->width;
+                h = image->height;
+            }
+        } else if (attachment.kind == Rhi::ResourceKind::DepthAttachment) {
+            const auto buffer = m_owned_renderbuffers.find(attachment.name);
+            if (buffer == m_owned_renderbuffers.end())
+                return false;
+            const auto& storage = buffer->second.desc;
+            format = storage.format;
+            w = storage.width;
+            h = storage.height;
+        } else {
+            return false;
+        }
+        if (layered && *layered != image_layered)
+            return false;
+        layered = image_layered;
+        if (w != 0) {
+            if (width && (w != width || h != height))
+                return false;
+            width = w;
+            height = h;
+        }
+        if (attachment.aspect == Depth || attachment.aspect == DepthStencil) {
+            if (depth)
+                return false;
+            const bool compatible =
+                attachment.aspect == DepthStencil
+                    ? format == StorageFormat::Depth24Stencil8
+                    : format == StorageFormat::Depth24 || format == StorageFormat::Depth32F;
+            if (!compatible)
+                return false;
+            depth = true;
+        } else {
+            const auto slot = static_cast<std::size_t>(attachment.aspect);
+            if (slot >= colors.size() || colors.test(slot) || format == StorageFormat::Depth24 ||
+                format == StorageFormat::Depth32F || format == StorageFormat::Depth24Stencil8)
+                return false;
+            colors.set(slot);
+        }
+    }
+    if (desc.no_color)
+        return depth && colors.none() && desc.draw_buffers.empty();
+    if (desc.draw_buffers.empty())
+        return colors.test(0);
+    for (const auto aspect : desc.draw_buffers) {
+        const auto slot = static_cast<std::size_t>(aspect);
+        if (slot >= colors.size() || !colors.test(slot))
+            return false;
+        colors.reset(slot);
+    }
+    return true;
+}
+
 bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> extents) {
     if (extents.empty() || extents.size() > 32)
         return false;
-    // Validate the complete request before allocating. The maximum scalar
-    // extent fits GLsizei; division checks avoid overflow in width*height*layers.
-    for (std::size_t i = 0; i < extents.size(); ++i) {
-        const auto& e = extents[i];
-        if (e.width == 0 || e.height == 0 ||
-            e.width > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
-            e.height > static_cast<u32>(std::numeric_limits<GLsizei>::max()))
+    // Validate every dependency before staging storage, including shared attachments.
+    constexpr auto maximum = static_cast<u32>(std::numeric_limits<i32>::max());
+    for (const auto& e : extents) {
+        if (!e.width || !e.height || e.width > maximum || e.height > maximum ||
+            std::ranges::count(extents, e.name, &TargetExtent::name) != 1)
             return false;
-        const auto key = std::string(e.name);
-        const auto texture = m_owned_textures.find(key);
-        const auto buffer = m_owned_renderbuffers.find(key);
-        if (texture == m_owned_textures.end() && buffer == m_owned_renderbuffers.end())
-            return false;
-        const auto layers = texture == m_owned_textures.end()
-                                ? 1u
-                                : (texture->second.desc.depth != 0 ? texture->second.desc.depth
-                                                                   : texture->second.desc.layers);
-        if (layers == 0 || layers > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
-            static_cast<std::size_t>(e.width) >
-                std::numeric_limits<std::size_t>::max() / e.height / layers / 16u)
-            return false; // At most 16 bytes/texel for these render targets.
-        for (std::size_t j = 0; j < i; ++j)
-            if (e.name == extents[j].name)
+        if (e.kind == Rhi::ResourceKind::Texture) {
+            const auto* image = owned_texture_desc(e.name);
+            if (!image || image->format == Rhi::StorageFormat::BC7Unorm)
                 return false;
+            auto desc = *image;
+            desc.width = e.width;
+            desc.height = e.height;
+            if (texture_allocation_bytes(desc) == std::numeric_limits<std::size_t>::max())
+                return false;
+        } else if (e.kind != Rhi::ResourceKind::DepthAttachment || !owns_renderbuffer(e.name)) {
+            return false;
+        }
+    }
+    for (const auto& [name, fbo] : m_owned_fbos) {
+        const TargetExtent* first = nullptr;
+        std::size_t found = 0;
+        for (const auto& attachment : fbo.desc.attachments) {
+            const auto it = std::ranges::find(extents, attachment.name, &TargetExtent::name);
+            if (it == extents.end())
+                continue;
+            if (it->kind != attachment.kind ||
+                (first && (it->width != first->width || it->height != first->height)))
+                return false;
+            first = &*it;
+            ++found;
+        }
+        if (found && found != fbo.desc.attachments.size())
+            return false;
     }
     RenderResourceRegistry replacement;
     const TargetExtent* motion = nullptr;
@@ -269,8 +365,6 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
             desc.height = e.height;
             if (!replacement.create_texture(e.name, desc))
                 return false;
-            if (desc.lifetime == ResourceLifetime::History)
-                ++m_history_allocations;
         } else {
             auto desc = m_owned_renderbuffers.at(key).desc;
             desc.width = e.width;
@@ -280,14 +374,8 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         }
     }
     for (const auto& [name, fbo] : m_owned_fbos) {
-        const auto contained = [&](const FboAttachment& attachment) {
-            return (motion && attachment.texture_name == motion->name) ||
-                   replacement.m_owned_textures.contains(attachment.texture_name) ||
-                   replacement.m_owned_renderbuffers.contains(attachment.texture_name);
-        };
-        if (!std::any_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained))
-            continue;
-        if (!std::all_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained) ||
+        const auto& attachment = fbo.desc.attachments.front();
+        if (std::ranges::find(extents, attachment.name, &TargetExtent::name) != extents.end() &&
             !replacement.create_fbo(name, fbo.desc))
             return false;
     }
@@ -317,6 +405,7 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
             replacement.m_table->replace(candidate.handle, candidate.gl_id);
         }
     };
+    m_history_allocations += replacement.m_history_allocations;
     publish(m_owned_textures, replacement.m_owned_textures);
     publish(m_owned_renderbuffers, replacement.m_owned_renderbuffers);
     publish(m_owned_fbos, replacement.m_owned_fbos);

@@ -61,11 +61,11 @@ void repeat_with_mips() {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
 }
 
-TextureDesc array_description(u32 side, u32 layers, u32 format) {
+TextureDesc array_description(u32 side, u32 layers, StorageFormat format) {
     TextureDesc desc;
     desc.width = desc.height = side;
     desc.layers = layers;
-    desc.internal_format = format;
+    desc.format = format;
     return desc;
 }
 } // namespace
@@ -201,10 +201,10 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-    auto desc =
-        array_description(static_cast<u32>(res), static_cast<u32>(layer_count), GL_SRGB8_ALPHA8);
+    auto desc = array_description(
+        static_cast<u32>(res), static_cast<u32>(layer_count), StorageFormat::RGBA8Srgb);
     m_render_registry.track_texture_allocation("terrain_albedo", m_terrainTextureArray, desc, 11);
-    desc.internal_format = GL_RGBA8;
+    desc.format = StorageFormat::RGBA8Unorm;
     m_render_registry.track_texture_allocation("terrain_normal", m_terrainNormalArray, desc, 11);
     m_render_registry.track_texture_allocation(
         "terrain_roughness", m_terrainRoughnessArray, desc, 11);
@@ -248,10 +248,11 @@ void SceneTextures::init_skinned_texture_array() {
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
-    m_render_registry.track_texture_allocation("skinned_array",
-                                               m_skinnedTextureArray,
-                                               array_description(res, layer_count, GL_SRGB8_ALPHA8),
-                                               9);
+    m_render_registry.track_texture_allocation(
+        "skinned_array",
+        m_skinnedTextureArray,
+        array_description(res, layer_count, StorageFormat::RGBA8Srgb),
+        9);
     LUMINUMBRA_CORE_INFO("Skinned texture array allocated ({} layers, {}x{}, flat fallback).",
                          layer_count,
                          res,
@@ -317,33 +318,37 @@ void SceneTextures::init_static_model_texture_array() {
         glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE) {
         anisotropy = Gl::query_max_texture_anisotropy(8.0f);
     }
-    const auto allocate =
-        [&](u32& texture, const char* key, const char* label, GLenum format, Texel fallback) {
-            glGenTextures(1, &texture);
-            glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
-            Gl::label_gl_object(GL_TEXTURE, texture, label);
-            glTexStorage3D(GL_TEXTURE_2D_ARRAY, 10, format, res, res, layers);
-            fill_layers(res, 0, layers, fallback);
-            repeat_with_mips();
-            Gl::set_bound_texture_array_anisotropy(anisotropy);
-            glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-            m_render_registry.track_texture_allocation(
-                key, texture, array_description(res, layers, format), 10);
-        };
+    const auto allocate = [&](u32& texture,
+                              const char* key,
+                              const char* label,
+                              StorageFormat format,
+                              Texel fallback) {
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+        Gl::label_gl_object(GL_TEXTURE, texture, label);
+        glTexStorage3D(
+            GL_TEXTURE_2D_ARRAY, 10, Gl::native_format(format).storage, res, res, layers);
+        fill_layers(res, 0, layers, fallback);
+        repeat_with_mips();
+        Gl::set_bound_texture_array_anisotropy(anisotropy);
+        glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+        m_render_registry.track_texture_allocation(
+            key, texture, array_description(res, layers, format), 10);
+    };
     allocate(m_staticModelTextureArray,
              "static_model_albedo",
              "static_model.albedo_array",
-             GL_SRGB8_ALPHA8,
+             StorageFormat::RGBA8Srgb,
              {120, 120, 120, 255});
     allocate(m_staticModelNormalArray,
              "static_model_normal",
              "static_model.normal_array",
-             GL_RGBA8,
+             StorageFormat::RGBA8Unorm,
              kFlatNormal);
     allocate(m_staticModelSurfaceArray,
              "static_model_surface",
              "static_model.surface_array",
-             GL_RGBA8,
+             StorageFormat::RGBA8Unorm,
              {255, 217, 0, 255});
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
     m_staticModelNextLayer = 0;
@@ -447,7 +452,7 @@ void SceneTextures::init_material_lut(const MaterialTextureLut& materials) {
     TextureDesc desc;
     desc.width = width;
     desc.height = height;
-    desc.internal_format = GL_RGBA8;
+    desc.format = StorageFormat::RGBA8Unorm;
     m_render_registry.track_texture_allocation("material_lut", m_materialLUT, desc, 1);
     LUMINUMBRA_CORE_INFO("Material LUT initialized ({} materials x {} rows).", width, height);
 }
@@ -543,7 +548,7 @@ std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip)
     // All pinned arrays use four bytes per texel, including the sRGB arrays.
     const auto bytes = [](u32 side, u32 layers) {
         return RenderResourceRegistry::texture_allocation_bytes(
-            array_description(side, layers, GL_RGBA8), 32);
+            array_description(side, layers, StorageFormat::RGBA8Unorm), 32);
     };
     const auto terrain = static_cast<u32>(kTerrainTextureResolution) >> std::min(first_mip, 1u);
     const auto models =
@@ -554,8 +559,8 @@ std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip)
 
 std::size_t SceneTextures::static_model_texture_bytes() const {
     std::size_t bytes = 0;
-    const auto model_array =
-        array_description(kStaticModelTextureResolution, kStaticModelTextureLayers, GL_RGBA8);
+    const auto model_array = array_description(
+        kStaticModelTextureResolution, kStaticModelTextureLayers, StorageFormat::RGBA8Unorm);
     for (const GLuint texture :
          {m_staticModelTextureArray, m_staticModelNormalArray, m_staticModelSurfaceArray}) {
         if (texture) {
@@ -642,11 +647,9 @@ void SceneTextures::upload_field(
             (void)m_render_registry.release(m_field);
         TextureDesc desc;
         desc.width = desc.height = static_cast<u32>(extent);
-        desc.internal_format = dual ? GL_RG32F : GL_R32F;
-        desc.format = format;
-        desc.type = GL_FLOAT;
-        desc.min_filter = desc.mag_filter = GL_LINEAR;
-        desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
+        desc.format = dual ? StorageFormat::RG32F : StorageFormat::R32F;
+        desc.min_filter = desc.mag_filter = SamplerFilter::Linear;
+        desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToEdge;
         desc.expected_layout = "sampled";
         desc.debug_label = "render_pipeline.aetherfieldtexture";
         m_field = m_render_registry.create_texture("aether_field", desc);

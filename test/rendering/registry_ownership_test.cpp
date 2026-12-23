@@ -20,6 +20,7 @@
 
 namespace {
 
+namespace Rhi = Luminumbra::Rendering::Rhi;
 using Luminumbra::Rendering::FboAttachment;
 using Luminumbra::Rendering::FboDesc;
 using Luminumbra::Rendering::RenderbufferDesc;
@@ -86,13 +87,11 @@ TextureDesc ColorTargetDesc(Luminumbra::u32 w, Luminumbra::u32 h) {
     TextureDesc desc;
     desc.width = w;
     desc.height = h;
-    desc.internal_format = GL_RGBA8;
-    desc.format = GL_RGBA;
-    desc.type = GL_UNSIGNED_BYTE;
-    desc.min_filter = GL_NEAREST;
-    desc.mag_filter = GL_NEAREST;
-    desc.wrap_s = GL_CLAMP_TO_EDGE;
-    desc.wrap_t = GL_CLAMP_TO_EDGE;
+    desc.format = Rhi::StorageFormat::RGBA8Unorm;
+    desc.min_filter = Rhi::SamplerFilter::Nearest;
+    desc.mag_filter = Rhi::SamplerFilter::Nearest;
+    desc.wrap_s = Rhi::SamplerWrap::ClampToEdge;
+    desc.wrap_t = Rhi::SamplerWrap::ClampToEdge;
     desc.lifetime = ResourceLifetime::Persistent;
     desc.debug_label = "registry_ownership_test.color";
     return desc;
@@ -108,8 +107,8 @@ TEST(RegistryOwnership, OwnedEntriesSurviveFrameBoundariesAndWinLookups) {
     ASSERT_TRUE(static_cast<bool>(tex));
 
     FboDesc fbo_desc;
-    fbo_desc.attachments.push_back(FboAttachment{GL_COLOR_ATTACHMENT0, "owned_color"});
-    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
+    fbo_desc.attachments.push_back(FboAttachment{Rhi::AttachmentAspect::Color0, "owned_color"});
+    fbo_desc.draw_buffers = {Rhi::AttachmentAspect::Color0};
     fbo_desc.debug_label = "registry_ownership_test.fbo";
     const auto fbo = registry.create_fbo("owned_fbo", fbo_desc);
     ASSERT_TRUE(static_cast<bool>(fbo));
@@ -142,8 +141,8 @@ TEST(RegistryOwnership, ResizeRespecifiesReattachesAndStaysRenderable) {
     const auto tex = registry.create_texture("resize_color", ColorTargetDesc(16, 16));
     ASSERT_TRUE(static_cast<bool>(tex));
     FboDesc fbo_desc;
-    fbo_desc.attachments.push_back(FboAttachment{GL_COLOR_ATTACHMENT0, "resize_color"});
-    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
+    fbo_desc.attachments.push_back(FboAttachment{Rhi::AttachmentAspect::Color0, "resize_color"});
+    fbo_desc.draw_buffers = {Rhi::AttachmentAspect::Color0};
     const auto fbo = registry.create_fbo("resize_fbo", fbo_desc);
     ASSERT_TRUE(static_cast<bool>(fbo));
 
@@ -207,16 +206,17 @@ TEST(RegistryOwnership, RenderbufferDepthAttachmentIsCompleteAndReleases) {
     RenderbufferDesc depth_desc;
     depth_desc.width = 32;
     depth_desc.height = 32;
-    depth_desc.internal_format = GL_DEPTH_COMPONENT24;
+    depth_desc.format = Rhi::StorageFormat::Depth24;
     depth_desc.debug_label = "registry_ownership_test.depth_rb";
     const auto depth = registry.create_renderbuffer("rb_depth", depth_desc);
     ASSERT_TRUE(static_cast<bool>(depth));
     EXPECT_TRUE(registry.owns_renderbuffer("rb_depth"));
 
     FboDesc fbo_desc;
-    fbo_desc.attachments.push_back(FboAttachment{GL_COLOR_ATTACHMENT0, "rb_color"});
-    fbo_desc.attachments.push_back(FboAttachment{GL_DEPTH_ATTACHMENT, "rb_depth"});
-    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
+    fbo_desc.attachments.push_back(FboAttachment{Rhi::AttachmentAspect::Color0, "rb_color"});
+    fbo_desc.attachments.push_back(FboAttachment{
+        Rhi::AttachmentAspect::Depth, "rb_depth", Rhi::ResourceKind::DepthAttachment});
+    fbo_desc.draw_buffers = {Rhi::AttachmentAspect::Color0};
     fbo_desc.debug_label = "registry_ownership_test.rb_fbo";
     const auto fbo = registry.create_fbo("rb_fbo", fbo_desc);
     ASSERT_TRUE(static_cast<bool>(fbo))
@@ -254,7 +254,7 @@ TEST(RegistryOwnership, ReleaseTargetsOnlyTheSpecifiedKindAndRetiresAliases) {
     const auto alias =
         Resources::import_texture(registry, "alias", Resources::name(registry, texture));
     FboDesc desc;
-    desc.attachments.push_back({GL_COLOR_ATTACHMENT0, "shared"});
+    desc.attachments.push_back({Rhi::AttachmentAspect::Color0, "shared"});
     const auto target = registry.create_fbo("shared", desc);
     ASSERT_TRUE(target);
     EXPECT_TRUE(registry.release(target));
@@ -399,15 +399,18 @@ TEST(RegistryOwnership, LitSceneReplacementPublishesOnlyCompleteGenerations) {
     ASSERT_TRUE(registry.create_texture("lighting_color", ColorTargetDesc(8, 8)));
     ASSERT_TRUE(registry.create_texture("lighting_opaque_color", ColorTargetDesc(8, 8)));
     ASSERT_TRUE(registry.create_renderbuffer(
-        "lighting_depth", {.width = 8, .height = 8, .internal_format = GL_DEPTH_COMPONENT32F}));
+        "lighting_depth", {.width = 8, .height = 8, .format = Rhi::StorageFormat::Depth32F}));
     FboDesc desc;
-    desc.attachments = {{GL_COLOR_ATTACHMENT0, "lighting_color"},
-                        {GL_DEPTH_ATTACHMENT, "lighting_depth"}};
+    desc.attachments = {
+        {Rhi::AttachmentAspect::Color0, "lighting_color"},
+        {Rhi::AttachmentAspect::Depth, "lighting_depth", Rhi::ResourceKind::DepthAttachment}};
     ASSERT_TRUE(registry.create_fbo("lighting_fbo", desc));
     const auto before = registry.lit_scene();
     using Extent = RenderResourceRegistry::TargetExtent;
-    const Extent resize[] = {
-        {"lighting_color", 16, 12}, {"lighting_opaque_color", 16, 12}, {"lighting_depth", 16, 12}};
+    const auto resize =
+        std::to_array<Extent>({{"lighting_color", 16, 12},
+                               {"lighting_opaque_color", 16, 12},
+                               {"lighting_depth", 16, 12, Rhi::ResourceKind::DepthAttachment}});
     EXPECT_FALSE(registry.replace_targets(std::span(resize).first(2)));
     EXPECT_TRUE(registry.valid(before.target));
     EXPECT_TRUE(registry.valid(before.color));

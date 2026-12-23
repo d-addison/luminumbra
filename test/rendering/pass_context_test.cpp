@@ -3666,7 +3666,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
             ASSERT_NE(desc, nullptr);
             EXPECT_EQ(desc->width, output_width);
             EXPECT_EQ(desc->height, 8u);
-            EXPECT_EQ(desc->internal_format, static_cast<unsigned>(GL_RGBA16F));
+            EXPECT_EQ(desc->format, Rhi::StorageFormat::RGBA16F);
             EXPECT_EQ(ReplayTargetBytes(resources), output_width * 8u * 8u);
             pass.execute(ctx, &frozen);
             EXPECT_EQ(pass.history_state(), after_normal);
@@ -4656,20 +4656,19 @@ TEST(RegistryOwnership, HeterogeneousOwnedLookupsWinOverAdoptedEntries) {
     } cleanup{registry};
     const TextureDesc desc{.width = 16,
                            .height = 16,
-                           .internal_format = GL_RGBA8,
-                           .format = GL_RGBA,
-                           .type = GL_UNSIGNED_BYTE,
-                           .min_filter = GL_NEAREST,
-                           .mag_filter = GL_NEAREST};
+                           .format = Rhi::StorageFormat::RGBA8Unorm,
+                           .min_filter = Rhi::SamplerFilter::Nearest,
+                           .mag_filter = Rhi::SamplerFilter::Nearest};
     const auto texture = registry.create_texture("owned_color", desc);
     const auto depth = registry.create_renderbuffer(
-        "owned_depth", {.width = 16, .height = 16, .internal_format = GL_DEPTH_COMPONENT24});
+        "owned_depth", {.width = 16, .height = 16, .format = Rhi::StorageFormat::Depth24});
     ASSERT_TRUE(static_cast<bool>(texture));
     ASSERT_TRUE(static_cast<bool>(depth));
     FboDesc fbo_desc;
-    fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "owned_color"},
-                            {GL_DEPTH_ATTACHMENT, "owned_depth"}};
-    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
+    fbo_desc.attachments = {
+        {Rhi::AttachmentAspect::Color0, "owned_color"},
+        {Rhi::AttachmentAspect::Depth, "owned_depth", Rhi::ResourceKind::DepthAttachment}};
+    fbo_desc.draw_buffers = {Rhi::AttachmentAspect::Color0};
     const auto fbo = registry.create_fbo("owned_fbo", fbo_desc);
     ASSERT_TRUE(static_cast<bool>(fbo));
     Rhi::Gl::Resources::import_texture(registry, "owned_color", 999999u);
@@ -6522,13 +6521,10 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     image.width = 8;
     image.height = 6;
     image.lifetime = ResourceLifetime::History;
-    image.internal_format = GL_RGBA16F;
-    image.format = GL_RGBA;
-    image.type = GL_FLOAT;
+    image.format = Rhi::StorageFormat::RGBA16F;
     ASSERT_TRUE(registry.create_texture("first", image));
     ASSERT_TRUE(registry.create_texture("second", image));
-    image.internal_format = GL_RG16F;
-    image.format = GL_RG;
+    image.format = Rhi::StorageFormat::RG16F;
     ASSERT_TRUE(registry.create_texture("velocity", image));
     const auto bound = HistoryStorageBound(8, 6, 1.0f, 2);
     ASSERT_TRUE(bound);
@@ -6885,3 +6881,229 @@ TEST(RhiMigration, UploadRollbackAndQuads) {
         SceneUploadProbe::array_draws + SceneUploadProbe::draws, 0, "retired", glGetError());
 }
 } // namespace
+
+TEST(RhiMigration, DescriptorRoundTrip) {
+    using namespace Luminumbra::Rendering;
+    using Rhi::AttachmentAspect;
+    using Rhi::ResourceKind;
+    using Rhi::StorageFormat;
+    using Rhi::Gl::Resources;
+    using AllocationKind = RenderResourceRegistry::AllocationKind;
+    using TargetExtent = RenderResourceRegistry::TargetExtent;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    Luminumbra::TestSupport::MigrationCapture capture(
+        reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+        reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    RenderResourceRegistry registry;
+    TextureDesc image{.width = 7,
+                      .height = 5,
+                      .format = StorageFormat::RGBA16F,
+                      .min_filter = Rhi::SamplerFilter::Nearest,
+                      .mag_filter = Rhi::SamplerFilter::Nearest,
+                      .wrap_s = Rhi::SamplerWrap::ClampToEdge,
+                      .wrap_t = Rhi::SamplerWrap::ClampToEdge,
+                      .lifetime = ResourceLifetime::History};
+    const auto color = registry.create_texture("color", image);
+    ASSERT_TRUE(color);
+    image.compare = Rhi::SamplerCompare::LessEqual;
+    EXPECT_FALSE(registry.create_texture("invalid_compare", image));
+    image.compare = Rhi::SamplerCompare::Disabled;
+    image.format = StorageFormat::Depth32F;
+    image.lifetime = ResourceLifetime::Persistent;
+    image.expected_layout = "depth_attachment";
+    const auto depth = registry.create_texture("depth", image);
+    ASSERT_TRUE(depth);
+    image.compare = Rhi::SamplerCompare::LessEqual;
+    const auto shadow = registry.create_texture("compare", image);
+    ASSERT_TRUE(shadow);
+    GLint mode = 0, function = 0;
+    glGetTextureParameteriv(Resources::name(registry, shadow), GL_TEXTURE_COMPARE_MODE, &mode);
+    glGetTextureParameteriv(Resources::name(registry, shadow), GL_TEXTURE_COMPARE_FUNC, &function);
+    EXPECT_EQ(mode, GL_COMPARE_REF_TO_TEXTURE);
+    EXPECT_EQ(function, GL_LEQUAL);
+    ASSERT_TRUE(registry.release(shadow));
+    const RenderbufferDesc packed{7, 5, StorageFormat::Depth24Stencil8};
+    const auto stencil = registry.create_renderbuffer("packed", packed);
+    ASSERT_TRUE(stencil);
+    FboDesc scene;
+    scene.attachments = {{AttachmentAspect::Color0, "color"}, {AttachmentAspect::Depth, "depth"}};
+    scene.draw_buffers = {AttachmentAspect::Color0};
+    const auto target = registry.create_fbo("scene", scene);
+    ASSERT_TRUE(target);
+    // A second target depends on the same color, with attachment-only depth.
+    auto shared = scene;
+    shared.attachments.back() = {
+        AttachmentAspect::DepthStencil, "packed", ResourceKind::DepthAttachment};
+    const auto dependent = registry.create_fbo("dependent", shared);
+    ASSERT_TRUE(dependent);
+    const auto original = registry.history_storage();
+    EXPECT_EQ(original.allocations, 1u);
+    EXPECT_EQ(RenderResourceRegistry::format_bytes(StorageFormat::RGBA16F), 8u);
+    EXPECT_EQ(RenderResourceRegistry::format_bytes(StorageFormat::Depth32F), 4u);
+    EXPECT_EQ(RenderResourceRegistry::format_bytes(StorageFormat::Depth24Stencil8), 4u);
+
+    constexpr auto clear_color = std::to_array<float>({0.125f, 0.5f, 0.75f, 1.0f});
+    constexpr float clear_depth = 0.375f;
+    const auto clear = [&] {
+        const auto fbo = Resources::target_name(registry, "scene");
+        glClearNamedFramebufferfv(fbo, GL_COLOR, 0, clear_color.data());
+        glClearNamedFramebufferfv(fbo, GL_DEPTH, 0, &clear_depth);
+    };
+    clear();
+
+    const auto resize = std::to_array<TargetExtent>({
+        {"color", 13, 9},
+        {"depth", 13, 9},
+        {"packed", 13, 9, ResourceKind::DepthAttachment},
+    });
+    auto swapped = resize;
+    swapped[1].kind = ResourceKind::DepthAttachment;
+    EXPECT_FALSE(registry.replace_targets(swapped));
+    EXPECT_FALSE(registry.create_renderbuffer("depth", {7, 5, StorageFormat::Depth32F}));
+    EXPECT_FALSE(registry.create_renderbuffer("color_buffer", {7, 5, StorageFormat::RGBA16F}));
+    shared.attachments.back().aspect = AttachmentAspect::Depth;
+    EXPECT_FALSE(registry.create_fbo("wrong_aspect", shared));
+    shared.attachments.back().aspect = AttachmentAspect::DepthStencil;
+    shared.attachments.back().kind = ResourceKind::Texture;
+    EXPECT_FALSE(registry.create_fbo("sampled_renderbuffer", shared));
+    scene.draw_buffers = {AttachmentAspect::Color1};
+    EXPECT_FALSE(registry.create_fbo("missing_output", scene));
+    EXPECT_FALSE(registry.replace_targets(std::span(resize).first(2)));
+    auto mismatched = resize;
+    mismatched.back().height = 8;
+    EXPECT_FALSE(registry.replace_targets(mismatched));
+    EXPECT_FALSE(registry.resize_texture("color", 13, 9));
+    EXPECT_EQ(registry.history_storage(), original);
+    EXPECT_TRUE(registry.valid(color));
+    EXPECT_TRUE(registry.valid(depth));
+    EXPECT_TRUE(registry.valid(stencil));
+    EXPECT_TRUE(registry.valid(target));
+    EXPECT_TRUE(registry.valid(dependent));
+
+    const std::string vertex = R"(#version 450 core
+void main() {
+    vec2 position = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(position * 2.0 - 1.0, 0.0, 1.0);
+})";
+    const std::string fragment = R"(#version 450 core
+layout(binding = 0) uniform sampler2D sceneColor;
+layout(binding = 1) uniform sampler2D sceneDepth;
+layout(location = 0) out vec4 result;
+void main() {
+    vec2 uv = gl_FragCoord.xy / vec2(textureSize(sceneColor, 0));
+    result = vec4(texture(sceneColor, uv).rgb, texture(sceneDepth, uv).r);
+})";
+    std::string error;
+    auto program = Rhi::Program::graphics({vertex, fragment, {}, "sample", "sample"}, error);
+    ASSERT_TRUE(program) << error;
+    GLuint vao = 0;
+    glCreateVertexArrays(1, &vao);
+    ASSERT_NE(vao, 0u);
+    glBindVertexArray(vao);
+    program.use();
+    unsigned draws = 0;
+    const auto check = [&](unsigned width, unsigned height, const std::string& label) {
+        const auto pixels = static_cast<std::size_t>(width) * height;
+        const auto ledger = registry.allocation_ledger();
+        ASSERT_EQ(ledger.size(), 3u);
+        EXPECT_EQ(registry.allocated_bytes(), pixels * 16);
+        EXPECT_EQ(registry.history_storage().texture_bytes, pixels * 8);
+        EXPECT_EQ(registry.history_storage().targets, 1u);
+        const auto output =
+            MakeTarget(static_cast<int>(width), static_cast<int>(height), GL_RGBA32F);
+        for (const auto& entry : ledger) {
+            SCOPED_TRACE(entry.name);
+            const bool is_color = entry.name == "color";
+            EXPECT_EQ(entry.bytes, pixels * (is_color ? 8u : 4u));
+            GLint w = 0, h = 0, format = 0;
+            if (entry.name == "packed") {
+                EXPECT_EQ(entry.kind, AllocationKind::Renderbuffer);
+                EXPECT_EQ(entry.format, StorageFormat::Depth24Stencil8);
+                EXPECT_EQ(entry.gl_id, Resources::depth_name(registry, entry.name));
+                glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_WIDTH, &w);
+                glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_HEIGHT, &h);
+                glGetNamedRenderbufferParameteriv(
+                    entry.gl_id, GL_RENDERBUFFER_INTERNAL_FORMAT, &format);
+                EXPECT_EQ(format, GL_DEPTH24_STENCIL8);
+            } else {
+                ASSERT_TRUE(is_color || entry.name == "depth");
+                EXPECT_EQ(entry.kind, AllocationKind::Texture);
+                const auto* desc = registry.owned_texture_desc(entry.name);
+                ASSERT_NE(desc, nullptr);
+                EXPECT_EQ(desc->width, width);
+                EXPECT_EQ(desc->height, height);
+                EXPECT_EQ(entry.format, desc->format);
+                EXPECT_EQ(desc->format,
+                          is_color ? StorageFormat::RGBA16F : StorageFormat::Depth32F);
+                const auto id = Resources::sampled_name(
+                    registry, registry.texture(entry.name), Rhi::ViewDimension::Image2D);
+                ASSERT_NE(id, 0u);
+                EXPECT_EQ(entry.gl_id, id);
+                glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_WIDTH, &w);
+                glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_HEIGHT, &h);
+                glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+                EXPECT_EQ(format, is_color ? GL_RGBA16F : GL_DEPTH_COMPONENT32F);
+                GLint filter = 0, wrap = 0;
+                glGetTextureParameteriv(id, GL_TEXTURE_MIN_FILTER, &filter);
+                glGetTextureParameteriv(id, GL_TEXTURE_WRAP_T, &wrap);
+                EXPECT_EQ(filter, GL_NEAREST);
+                EXPECT_EQ(wrap, GL_CLAMP_TO_EDGE);
+                std::vector<std::byte> plane(entry.bytes);
+                glGetTextureImage(id,
+                                  0,
+                                  is_color ? GL_RGBA : GL_DEPTH_COMPONENT,
+                                  is_color ? GL_HALF_FLOAT : GL_FLOAT,
+                                  static_cast<GLsizei>(plane.size()),
+                                  plane.data());
+                capture.plane(label + "_" + entry.name,
+                              width,
+                              height,
+                              is_color ? "RGBA16F" : "Depth32F",
+                              entry.bytes / height,
+                              plane);
+                glBindTextureUnit(is_color ? 0u : 1u, id);
+            }
+            EXPECT_EQ(w, static_cast<GLint>(width));
+            EXPECT_EQ(h, static_cast<GLint>(height));
+        }
+        for (const auto* key : {"scene", "dependent"}) {
+            const auto fbo = Resources::target_name(registry, key);
+            ASSERT_NE(fbo, 0u);
+            EXPECT_EQ(glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++draws;
+        std::vector<std::array<float, 4>> samples(pixels);
+        glReadPixels(0, 0, output.w, output.h, GL_RGBA, GL_FLOAT, samples.data());
+        for (const auto& sample : samples)
+            EXPECT_EQ(sample, std::to_array<float>({0.125f, 0.5f, 0.75f, clear_depth}));
+        capture.plane(label,
+                      width,
+                      height,
+                      "RGBA32F",
+                      width * sizeof(samples.front()),
+                      std::as_bytes(std::span(samples)));
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTextureUnit(0, 0);
+        glBindTextureUnit(1, 0);
+        glDeleteFramebuffers(1, &output.fbo);
+        glDeleteTextures(1, &output.tex);
+    };
+    ASSERT_NO_FATAL_FAILURE(check(7, 5, "retained"));
+    ASSERT_TRUE(registry.replace_targets(resize));
+    EXPECT_FALSE(registry.valid(color));
+    EXPECT_FALSE(registry.valid(depth));
+    EXPECT_FALSE(registry.valid(stencil));
+    EXPECT_FALSE(registry.valid(target));
+    EXPECT_FALSE(registry.valid(dependent));
+    EXPECT_EQ(registry.history_storage().allocations, original.allocations + 1);
+    // History is invalidated on resize. Populate new storage with the same known inputs.
+    clear();
+    ASSERT_NO_FATAL_FAILURE(check(13, 9, "resized"));
+    glBindVertexArray(0);
+    glDeleteVertexArrays(1, &vao);
+    glUseProgram(0);
+    EXPECT_EQ(draws, 2u);
+    capture.finish(draws, 0, "default framebuffer, program and vertex array unbound", glGetError());
+}
