@@ -361,9 +361,10 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Includes the per-instance variation and story inputs and their G-buffer application.
+    // Includes the per-instance variation and story inputs, their G-buffer application, and the
+    // distant cutout leaf roughening.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0xb4b752d5c911c44cull);
+              0xca1ca54e89da1edaull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway motion
     // vectors.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
