@@ -364,9 +364,10 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Includes the per-instance variation and story inputs and their G-buffer application.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0xb4b752d5c911c44cull);
-    // Foliage separates diffuse sky attenuation from direct cloud shadows at low sun.
+    // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway motion
+    // vectors.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x1cb794c663e0bbbaull);
+              0x0dddd272c1e09019ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x10eb1292a31dbee1ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
@@ -4146,8 +4147,8 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x030eeac19a87770dull);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2ad9ede0c164588full);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x5f062759ca8e0303ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0xc8af396b298fc9acull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x9687a8e5734fd353ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
@@ -4520,7 +4521,7 @@ TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalD
                            "bool Gl::draw_particles(");
     const auto shader = Read("res/shaders/magical_particles.frag");
     ForwardSubmissionContract(draw, shader);
-    Contains(host, "m_frame_instance_count == 0 || !m_buffers.handle()");
+    Contains(WithoutWhitespace(host), "m_frame_instance_count==0||!m_buffers.handle()");
     Before(host, "if (!ctx.lit_scene.id)", "graphics().draw_particles(draw)");
     Before(draw, "color_attachment(target, 0, extent, color)", "diagnostic_attachment.emplace(");
     Contains(draw, "diagnostic_attachment.emplace(target, color,");
@@ -4533,16 +4534,17 @@ TEST(DiagnosticAttribution, ParticleBatchAttributesAllEmitterKindsAtTheOriginalD
     Contains(draw, ".generated_mesh = \"particles/instanced-billboards\"");
     Contains(draw, "glBindVertexBuffer(0, storage->buffers[draw.ring], 0, sizeof(InstanceRecord))");
     Contains(WithoutWhitespace(draw),
-             "AttributedGl::Submit(glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,"
-             "static_cast<GLsizei>(draw.count))");
+             "AttributedGl::Submit(glDrawArraysInstanced,"
+             "geometry_points?GLenum{GL_POINTS}:GLenum{GL_TRIANGLE_STRIP},0,"
+             "geometry_points?1:4,static_cast<GLsizei>(draw.count))");
     EXPECT_EQ(Count(draw, "glDrawArraysInstanced,"), 1u);
     Contains(shader, "if (shape <= 0.0)");
     Contains(shader, "if (finalColor.a < 0.01)");
     EXPECT_EQ(Count(shader, "discard;"), 2u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_LT(shader.find("FragColor = finalColor;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x419397c1f0e8a360ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xd605807f6f03e791ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(host + draw)), 0x797a6e3660f30f08ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 2)), 0x9106d730f3662efaull);
 }
 
 TEST(DiagnosticAttribution, WeatherOverlayAttributesItsOriginalOpaqueCompositeDraw) {

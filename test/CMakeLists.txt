@@ -750,6 +750,20 @@ add_custom_command(OUTPUT ${kit_material_files}
     VERBATIM)
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
+# Bounded acoustic occlusion and transmission compiles once for every test target
+# that needs the solver or the device-free audio manager.
+add_library(acoustic_occlusion_test_support STATIC
+    ../src/luminumbra_client/audio/AcousticOcclusion.cpp)
+target_include_directories(acoustic_occlusion_test_support PUBLIC
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include)
+target_link_libraries(acoustic_occlusion_test_support PUBLIC
+    luminumbra_common
+    glm)
+luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
+
 # The audio manager and its spatial cluster compile once for every test that needs
 # a device-free manager (constructor only; Init() never opens a device).
 add_library(audio_manager_test_support STATIC
@@ -761,6 +775,7 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_common
     ../include)
 target_link_libraries(audio_manager_test_support PUBLIC
+    acoustic_occlusion_test_support
     luminumbra_common
     miniaudio
     nlohmann_json
@@ -995,7 +1010,9 @@ add_executable(motion_history_test
     rendering/render_history_test.cpp
     rendering/motion_vectors_test.cpp
     rendering/motion_fixtures_test.cpp
-    rendering/ghosting_metrics_test.cpp)
+    rendering/ghosting_metrics_test.cpp
+    rendering/foliage_sway_test.cpp
+    rendering/water_motion_test.cpp)
 target_include_directories(motion_history_test PRIVATE ../src)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
@@ -1007,6 +1024,12 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
 set_tests_properties(TransparencyMotionPlan PROPERTIES TIMEOUT 30)
+add_test(NAME FoliageMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_foliage_motion_wiring.py")
+set_tests_properties(FoliageMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
+add_test(NAME ParticleMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_particle_motion_wiring.py")
+set_tests_properties(ParticleMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 
 # Render-owned history isolation proof against simulation, replay, and lockstep hashes.
 add_executable(render_history_ownership_test
@@ -1017,6 +1040,33 @@ target_compile_definitions(render_history_ownership_test PRIVATE
 target_link_libraries(render_history_ownership_test PRIVATE
     gtest_main luminumbra_common glm::glm)
 luminumbra_configure_first_party_target(render_history_ownership_test)
+
+# Software-GL particle motion vector and zero-allocation history tests.
+add_executable(particle_motion_test
+    support/AllocationScope.cpp
+    rendering/particle_motion_test.cpp)
+target_compile_definitions(particle_motion_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(particle_motion_test PRIVATE
+    ../src
+    ../src/luminumbra_client)
+target_link_libraries(particle_motion_test PRIVATE
+    gtest_main
+    luminumbra_client
+    motion_fixture_support
+    nlohmann_json::nlohmann_json
+    glfw
+    glad)
+if(WIN32)
+    target_link_libraries(particle_motion_test PRIVATE opengl32)
+elseif(APPLE)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(particle_motion_test PRIVATE ${OPENGL_LIBRARIES})
+else()
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(particle_motion_test PRIVATE OpenGL::GL)
+endif()
+luminumbra_configure_first_party_target(particle_motion_test)
 
 # Native sweep deck scoring uses display pixels without a client or GL link.
 add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
@@ -1650,6 +1700,7 @@ set_tests_properties(glass-over-moving-object glass-history-rejection PROPERTIES
 add_executable(pass_context_test
     rendering/pass_context_test.cpp
     rendering/draw_history_test.cpp
+    rendering/water_motion_gl_test.cpp
     rendering/rhi_fullscreen_test.cpp
     rendering/rhi_compute_test.cpp
     rendering/rhi_draw_test.cpp
@@ -1689,6 +1740,8 @@ add_executable(pass_context_test
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
+    # Consolidated foliage sway motion vectors and ghosting threshold verification on software-GL.
+    rendering/foliage_motion_gl_test.cpp
     # Hi-Z depth pyramid: CPU reference unit tests and the GPU-vs-CPU bit-exact check.
     rendering/hiz_pyramid_test.cpp
     rendering/instance_submission_test.cpp
@@ -1710,6 +1763,8 @@ target_include_directories(pass_context_test PRIVATE
 target_link_libraries(pass_context_test PRIVATE
     gtest_main
     luminumbra_client
+    motion_fixture_support
+    nlohmann_json::nlohmann_json
 )
 
 if(WIN32)
@@ -2881,6 +2936,52 @@ target_link_libraries(audio_occlusion_test PRIVATE
     luminumbra_common
 )
 
+# Bounded library occlusion, multi-wall transmission, doorway diffraction, ray budget,
+# hysteresis, and device-free miniaudio level + low-pass DSP verification.
+add_executable(acoustic_occlusion_test
+    audio/acoustic_occlusion_test.cpp
+)
+target_compile_definitions(acoustic_occlusion_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(acoustic_occlusion_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_occlusion_test PRIVATE
+    gtest_main
+    audio_manager_test_support
+    luminumbra_common
+    miniaudio
+    nlohmann_json
+    glm
+)
+luminumbra_configure_first_party_target(acoustic_occlusion_test)
+
+# Bounded ray-probe acoustic environment estimator (synthetic room ordering,
+# material-table absorption, amortised per-frame ray budget, hysteresis,
+# authored biome/zone overrides, and Jolt PhysicsSystem probe integration).
+add_executable(acoustic_environment_estimator_test
+    audio/acoustic_environment_estimator_test.cpp
+    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
+)
+target_compile_definitions(acoustic_environment_estimator_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(acoustic_environment_estimator_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_environment_estimator_test PRIVATE
+    gtest_main
+    luminumbra_common
+)
+luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
+
 # Metrics regressions exercise the production propagation API without an audio device.
 add_executable(audio_propagation_metrics_test
     audio/audio_propagation_metrics_test.cpp
@@ -3270,6 +3371,7 @@ target_link_libraries(eventbus_order_gate_test PRIVATE
 
 add_executable(prop_foundations_test
     common/Ecotope_test.cpp
+    common/EcotopeLandmarks_test.cpp
     common/EcotopePreview_test.cpp
     common/PropIslandFoundation_test.cpp
     common/PropStateFoundation_test.cpp
@@ -3758,6 +3860,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     rhi_backend_test
     waterfall_visual_test
     particle_determinism_test
+    particle_motion_test
     far_lod_worker_test
     ui_smoke_test
     ui_layout_test
@@ -3784,6 +3887,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     destruction_test
     surface_query_test
     audio_occlusion_test
+    acoustic_occlusion_test
+    acoustic_environment_estimator_test
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
@@ -3828,6 +3933,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     shader_reflection_test
     waterfall_visual_test
     particle_determinism_test
+    particle_motion_test
     far_lod_worker_test
     ui_smoke_test
     ui_page_load_test
@@ -3882,6 +3988,10 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/native-plugins/$<CONFIG>"
             TEST_LIST ${_lum_gtest_target}_TESTS)
+    elseif(_lum_gtest_target STREQUAL acoustic_occlusion_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            PROPERTIES TIMEOUT 30
+            TEST_LIST ${_lum_gtest_target}_TESTS)
     elseif(_lum_gtest_target STREQUAL world_load_bounded_test)
         # This machine-sensitive latency observation is opt-in. Keep it out of
         # normal correctness lanes; the paired relative workflow is the gate.
@@ -3922,6 +4032,17 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)
+    elseif(_lum_gtest_target STREQUAL acoustic_environment_estimator_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES TIMEOUT 30)
+    elseif(_lum_gtest_target STREQUAL particle_motion_test)
+        gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
+            TEST_LIST ${_lum_gtest_target}_TESTS
+            PROPERTIES RESOURCE_LOCK luminumbra_gl_context
+                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0"
+                       TIMEOUT 30)
     elseif(_lum_gtest_target STREQUAL canopy_render_test OR _lum_gtest_target STREQUAL ui_smoke_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             ${_lum_discovery_filter}

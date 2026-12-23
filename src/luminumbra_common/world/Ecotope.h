@@ -79,22 +79,41 @@ struct EcotopeRuleInfo {
     std::vector<std::string> fields; // Influence channels read or written.
 };
 
+struct EcotopePartBounds {
+    double heightM{};          // Part height above support in metres (>= 0).
+    double footprintRadiusM{}; // Conservative yaw-invariant prop-kit v2 exclusion radius in metres.
+
+    static constexpr std::size_t maxFootprintVertices = 32;
+
+    // Derive conservative yaw-invariant exclusion radius around the contact centroid
+    // from a prop-kit v2 footprint polygon (metres).
+    [[nodiscard]] static EcotopePartBounds
+    FromPropFootprint(std::span<const std::array<double, 2>> footprint,
+                      std::array<double, 2> contactCentroid,
+                      double heightM);
+};
+
 class EcotopeRules {
 public:
     // The pinned kit supplies the classification independently of the rule author.
     // Return SimData for any collision, interaction, loot or persistent part.
     using Classify = std::function<luminumbra::mods::ModTier(const std::string&)>;
+    // Optional kit bounds for landmark protect volumes and prop-kit v2 exclusions.
+    // When omitted, parts evaluated against a protect volume conservatively count as tall.
+    using Measure = std::function<EcotopePartBounds(const std::string&)>;
     // Load lowers .luau sources once, then admits all documents together as JSON.
     // Empty paths opt out. Invalid files, joins or dependency ranges throw invalid_argument.
     static EcotopeRules Load(std::span<const std::filesystem::path> paths,
                              const BiomeTable& biomes,
                              const Authoring::VariationSets& pools,
                              const Classify& classify,
-                             const WorldgenFileReader& read = ReadWorldgenFile);
+                             const WorldgenFileReader& read = ReadWorldgenFile,
+                             const Measure& measure = {});
     static EcotopeRules Compile(std::span<const std::string> files,
                                 const BiomeTable& biomes,
                                 const Authoring::VariationSets& pools,
-                                const Classify& classify);
+                                const Classify& classify,
+                                const Measure& measure = {});
 
     // Admitted JSON in file ID order, ready for packaging or replay through Compile.
     [[nodiscard]] std::span<const std::string> canonicalFiles() const;
@@ -116,6 +135,7 @@ public:
 
 private:
     friend class EcotopePlacement;
+    friend struct EcotopeProgramAccess;
     static constexpr std::size_t maxFileBytes = 64 * 1024;
     static std::string LowerLuau(const std::string& source);
     struct Program;

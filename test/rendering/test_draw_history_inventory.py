@@ -43,7 +43,7 @@ FIXED = {
     "rigid": "Submission Command DiagnosticTerrainDraw StaticBatch",
     "skinned": "SkinnedDraw SkinnedCasterDraw",
     "foliage": "ImpostorDraw FoliageDraw PlantDraw",
-    "water": "WaterDraw WaterDrawItem WaterfallDraw CausticsDraw",
+    "water": "WaterDraw WaterDrawItem WaterMotionDraw WaterfallDraw CausticsDraw",
     "particles": "ParticleDraw",
     "transparent": ("GlassAccum GlassResolve GlassPaneItem StaticGlass RuntimeGlassBatch "
                     "Overlay ShadowDraw"),
