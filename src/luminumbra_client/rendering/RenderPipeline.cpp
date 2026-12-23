@@ -117,6 +117,23 @@ constexpr size_t kMaxFreeChunkRenderSlots = 2048;
 constexpr size_t kMaxFreeWaterRenderSlots = 1024;
 constexpr int kTerrainFallbackTileSize = 32;
 
+// Dispatch, liveness and allocation must use the same declaration. Both G-buffer layouts
+// have the same stage order but only the authored layout has the extra surface attachment.
+struct FrameSchedule {
+    RenderGraph graph;
+    std::vector<std::string> order = graph.schedule();
+    RenderGraphPlan initial = graph.plan_frame(order, {});
+};
+
+const FrameSchedule& frame_schedule(bool authored) {
+    if (authored) {
+        static const FrameSchedule with_surface{.graph = BuildLuminumbraFrameGraph(true)};
+        return with_surface;
+    }
+    static const FrameSchedule ordinary{.graph = BuildLuminumbraFrameGraph()};
+    return ordinary;
+}
+
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
     shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
     shadow_map.cascade_splits[0] = 0.1f;
@@ -3353,6 +3370,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                     jitter = m_taau_jitter_ndc,
                     cursor = m_mdi_stream.cursor(),
                     trace = m_frame_stage_trace,
+                    plan = m_frame_plan,
+                    deferred_only = m_frame_deferred_only,
+                    rays = m_frame_god_rays_ctx,
                     commands = m_mdi_command_scratch,
                     origins = m_mdi_origin_scratch,
                     residents = m_mdi_resident_scratch,
@@ -3375,6 +3395,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                 m_taau_jitter_ndc = jitter;
                 m_mdi_stream.restore_cursor(cursor);
                 m_frame_stage_trace.swap(trace);
+                std::swap(m_frame_plan, plan);
+                m_frame_deferred_only = deferred_only;
+                std::swap(m_frame_god_rays_ctx, rays);
                 m_mdi_command_scratch.swap(commands);
                 m_mdi_origin_scratch.swap(origins);
                 m_mdi_resident_scratch.swap(residents);
@@ -3693,18 +3716,13 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
     // each stage's slot (a conditional stage that does no GL work still holds its place in the
     // order). Pure CPU observability: never a GL call, never world_hash.
     m_frame_stage_trace.clear();
-    m_frame_pruned_passes.clear();
+    m_frame_deferred_only = deferred_only_capture;
 
-    //  -c3/c4 —  EXECUTION MIGRATION COMPLETE: the graph DRIVES
-    // the passes. The order comes from the DECLARATION (schedule over
-    // BuildLuminumbraFrameGraph, computed once — the graph is static data); the
-    // executor table maps each node name to its extracted body. The RenderHealth
-    // drift guard compares the schedule with the emitted trace; whole-frame parity
-    // and the real-shader composition regressions cover observable ordering effects.
-    // A new render feature adds a RenderGraphNode + an executor entry + its
-    // record_frame_stage slot — the locks fail loudly on any of the three missing.
-    static const std::vector<std::string> kSchedule =
-        Rendering::BuildLuminumbraFrameGraph().schedule();
+    // Static glass meshes become known in the G-buffer, and the chunk-ordered water list
+    // is ready at the first snapshot. Until then only unconditional pruning is safe.
+    const auto& schedule = frame_schedule(m_gbuffer_pass->gbuffer().authored_texture != 0);
+    const auto& kSchedule = schedule.order;
+    const auto* plan = &schedule.initial;
     for (const std::string& node : kSchedule) {
         void (RenderPipeline::*fn)(const Camera&) = nullptr;
         for (const auto& entry : stage_executor_table()) {
@@ -3735,8 +3753,16 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
             }
             continue;
         }
+        // Dry water still establishes the lighting binding and services visibility captures
+        // and timing probes. Its draw list is empty, so it does not demand the snapshot.
+        if (!plan->runs(node) && fn != &RenderPipeline::execute_stage_water) {
+            record_frame_stage(node.c_str());
+            continue;
+        }
         if (fn)
             (this->*fn)(camera);
+        if (fn == &RenderPipeline::execute_stage_opaque_snapshot)
+            plan = &m_frame_plan;
         if (diagnostic_frame && node == "ground_decals") {
             // Include later deferred surfaces and decal contributors, then retire
             // attribution before SSAO, lighting and post-processing.
@@ -4281,8 +4307,7 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
 }
 
 Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
-    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
-    static const std::vector<std::string> kOrder = kGraph.schedule();
+    const auto& schedule = frame_schedule(m_gbuffer_pass->gbuffer().authored_texture != 0);
     Rendering::FrameGraphFacts facts;
     facts.water_has_draws = !m_frame_water_input.draw_items.empty();
     facts.glass_has_work =
@@ -4297,12 +4322,17 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;
     facts.snapshot_read_outside = m_terrain_coverage_enabled || m_water_visibility_capture_enabled;
     facts.weather_overlay_runs = weather_overlay_will_run();
-    return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));
+    facts.god_rays_run = m_god_rays_pass->can_execute(m_frame_god_rays_ctx);
+    facts.aerial_runs = m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial);
+    facts.froxels_enabled = m_volumetric_quality > 0;
+    facts.lighting_readback = m_terrain_coverage_enabled;
+    facts.force_snapshot = !PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune);
+    facts.deferred_only = m_frame_deferred_only;
+    return schedule.graph.plan_frame(schedule.order, Rendering::BuildFrameGraphInputs(facts));
 }
 
 void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL opaque_snapshot");
-    (void)camera;
     // Prepare once in the original chunk order, before deciding whether to copy.
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     // The timing fixture needs a dry input even if a distant streamed chunk
@@ -4333,13 +4363,21 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     // Water and glass read this pre-water snapshot; rays and weather refresh it at their own
     // stages. Terrain capture reads it from outside the graph. The graph declares those reads,
     // so the copy is pruned exactly when no live stage consumes it.
-    const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
-    m_frame_pruned_passes = frame_plan.pruned;
-    // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
+    m_frame_god_rays_ctx = make_god_rays_context(camera);
+    m_frame_god_rays_ctx.transparency = m_transparency;
+    auto frame_plan = plan_frame_passes();
+    // Frozen replay borrows the already admitted targets and restores the original plan.
+    if (!m_far_world_paired && (frame_plan.live != m_frame_plan.live ||
+                                frame_plan.external_outputs != m_frame_plan.external_outputs ||
+                                frame_plan.unknown_inputs != m_frame_plan.unknown_inputs)) {
+        m_transient_plan_valid = false;
+    }
+    m_frame_plan = std::move(frame_plan);
+    if (!m_far_world_paired)
+        refresh_transient_target_plan();
+
     const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::OpaqueSnapshot);
-    const bool snapshot_pruned = PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune) &&
-                                 frame_plan.unknown_inputs.empty() &&
-                                 frame_plan.prunes("opaque_snapshot");
+    const bool snapshot_pruned = m_frame_plan.prunes("opaque_snapshot");
     if (!snapshot_pruned) {
         begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);
         m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_lighting_ctx);
@@ -4384,8 +4422,7 @@ void RenderPipeline::refresh_transient_target_plan() {
     if (m_transient_plan_valid && m_transient_plan_generation == m_resize_generation) {
         return;
     }
-    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
-    static const std::vector<std::string> kOrder = kGraph.schedule();
+    const auto& schedule = frame_schedule(m_gbuffer_pass->gbuffer().authored_texture != 0);
     std::vector<Rendering::TransientTargetDesc> targets;
     auto add = [&targets](const char* resource, const TextureDesc& desc) {
         Rendering::TransientTargetDesc target;
@@ -4425,56 +4462,62 @@ void RenderPipeline::refresh_transient_target_plan() {
     oit.internal_format = GL_R16F;
     oit.format = GL_RED;
     add("oit.reveal", oit);
-    // The froxel volumes keep their own storage: scatter and integrated overlap in the
-    // integrate stage, and nothing else shares their shape.
-    TextureDesc froxel;
-    froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
-    froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
-    froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
-    froxel.internal_format = GL_RGBA16F;
-    froxel.format = GL_RGBA;
-    froxel.type = GL_FLOAT;
-    add("froxel.scatter", froxel);
-    add("froxel.integrated", froxel);
+    // Aerial's optional volume read uses no storage when the analytic path runs alone.
+    // Both volumes overlap in the integrate stage when enabled.
+    if (m_frame_plan.runs("froxel_integrate")) {
+        TextureDesc froxel;
+        froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
+        froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
+        froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
+        froxel.internal_format = GL_RGBA16F;
+        froxel.format = GL_RGBA;
+        froxel.type = GL_FLOAT;
+        add("froxel.scatter", froxel);
+        add("froxel.integrated", froxel);
+    }
 
-    m_transient_plan = Rendering::PlanTransientTargetsChecked(kGraph, kOrder, targets);
+    m_transient_plan = Rendering::PlanFrameTransientTargets(schedule.graph, m_frame_plan, targets);
     for (const std::string& violation : m_transient_plan.violations) {
         LUMINUMBRA_CORE_ERROR("Transient render targets refused: {}", violation);
     }
+    const auto previous_peak = m_transient_pool.stats().peak_unaliased_targets;
+    const bool resized = m_transient_plan_generation != m_resize_generation;
     m_transient_pool.record(m_transient_plan);
     m_transient_plan_valid = true;
     m_transient_plan_generation = m_resize_generation;
+    if (!resized && m_transient_pool.stats().peak_unaliased_targets == previous_peak)
+        return;
     LUMINUMBRA_CORE_INFO("Transient render targets: {}, pooled bytes {} (high water {}), "
-                         "declared bytes {}, physical bytes {} (high water {})",
+                         "declared bytes {}, physical bytes {} (high water {}), "
+                         "peak objects {} / {} unaliased",
                          m_transient_plan.describe(),
                          m_transient_pool.stats().pooled_bytes,
                          m_transient_pool.stats().high_water_pooled_bytes,
                          m_transient_pool.stats().declared_bytes,
                          m_transient_pool.stats().physical_bytes,
-                         m_transient_pool.stats().high_water_physical_bytes);
+                         m_transient_pool.stats().high_water_physical_bytes,
+                         m_transient_pool.stats().peak_allocations,
+                         m_transient_pool.stats().peak_unaliased_targets);
 }
 
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     PassGl::ScopedDebugGroup group("glass_oit_accum");
     record_frame_stage("glass_oit_accum");
-    refresh_transient_target_plan();
     RenderContext ctx = make_glass_oit_context(camera);
-    // The graph skips the accumulation when it is idle or when nothing reads its targets. A
-    // plan with unknown names is a declaration bug: run the pass rather than skip it.
-    const Rendering::RenderGraphPlan plan = plan_frame_passes();
-    if (plan.unknown_inputs.empty() && !plan.runs("glass_oit_accum")) {
-        return;
-    }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
     input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
-    // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
-    // do not overlap. Offered every frame because a resize recreates the texture.
-    const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
-    m_glass_oit_pass->set_borrowed_reveal_target(
-        reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
+    // A donor offer only applies at target creation. Retire an invalidated loan before
+    // accumulation, even when the extent did not change. Replay uses its admitted MRT.
+    if (!m_far_world_paired) {
+        const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
+        if (!reveal_reuses_ssao && m_glass_oit_pass->reveal_is_borrowed())
+            m_glass_oit_pass->destroy_targets();
+        m_glass_oit_pass->set_borrowed_reveal_target(
+            reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
+    }
     m_glass_oit_pass->execute_accum(ctx, input);
     if (m_glass_oit_pass->accumulated()) {
         m_last_render_pass_stats.static_prop_draws += m_gbuffer_pass->prop_glass_draws();
@@ -4494,10 +4537,6 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     PassGl::ScopedDebugGroup group("glass_oit_resolve");
     record_frame_stage("glass_oit_resolve");
     RenderContext ctx = make_glass_oit_context(camera);
-    const Rendering::RenderGraphPlan plan = plan_frame_passes();
-    if (plan.unknown_inputs.empty() && !plan.runs("glass_oit_resolve")) {
-        return;
-    }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
@@ -4521,26 +4560,14 @@ void RenderPipeline::execute_stage_weather_opaque_snapshot(const Camera& camera)
     // Snapshot the resolved scene including rays and grass for the common weather grade.
     RenderContext weather_ctx = make_skybox_context(camera);
     record_frame_stage("weather_opaque_snapshot");
-    const Rendering::RenderGraphPlan plan = plan_frame_passes();
-    if (plan.unknown_inputs.empty() ? plan.runs("weather_opaque_snapshot")
-                                    : weather_overlay_will_run()) {
-        m_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx);
-    }
+    m_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx);
 }
 
-void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera& camera) {
+void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera&) {
     PassGl::ScopedDebugGroup group("god_rays_opaque_snapshot");
     LUMIN_PROFILE_ZONE_N("GL god_rays_opaque_snapshot");
     record_frame_stage("god_rays_opaque_snapshot");
-    RenderContext ctx = make_god_rays_context(camera);
-    // Reuse the existing color snapshot without framebuffer feedback or an additional
-    // allocation. Keep resolved water/glass color available as before on weather frames.
-    // The source mask remains G-buffer depth: transparent depth is an approximation.
-    const auto& [scene, depth, quad] = ctx.fullscreen;
-    if (ctx.sun_visible > 0.002f && m_god_rays_pass->shader() &&
-        m_god_rays_pass->shader()->IsValid() && quad && scene.target && scene.opaque && depth) {
-        m_lighting_pass->copy_lighting_color_to_opaque_texture(ctx);
-    }
+    m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_god_rays_ctx);
 }
 
 void RenderPipeline::execute_stage_weather_overlay(const Camera& camera) {
@@ -4630,30 +4657,20 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     // SAME sky-view/transmittance LUT the skybox uses so the fog palette stays
     // coherent with the sky (warm pinks/oranges at low sun). Budget ≤ 0.3 ms.
     record_frame_stage("aerial");
-    if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
-        RenderContext aerial_ctx = make_aerial_context(camera);
-        aerial_ctx.transparency = m_transparency;
-        if (!m_far_world_paired)
-            m_aerial_pass->set_froxel_input(m_volumetric_quality,
-                                            m_froxel_pass->integrated_texture());
-        begin_gpu_pass_timer(GpuTimerPass::Aerial);
-        m_aerial_pass->execute(aerial_ctx);
-        end_gpu_pass_timer(GpuTimerPass::Aerial);
-        glBindVertexArray(0);
-    }
+    RenderContext aerial_ctx = make_aerial_context(camera);
+    aerial_ctx.transparency = m_transparency;
+    if (!m_far_world_paired)
+        m_aerial_pass->set_froxel_input(m_volumetric_quality, m_froxel_pass->integrated_texture());
+    begin_gpu_pass_timer(GpuTimerPass::Aerial);
+    m_aerial_pass->execute(aerial_ctx);
+    end_gpu_pass_timer(GpuTimerPass::Aerial);
+    glBindVertexArray(0);
 }
 
-void RenderPipeline::execute_stage_god_rays(const Camera& camera) {
+void RenderPipeline::execute_stage_god_rays(const Camera&) {
     PassGl::ScopedDebugGroup group("god_rays");
-    // 7b2. GOD RAYS (screen-space crepuscular rays): additive shafts fanning from the
-    // sun around occluders (clouds/terrain). Only when the sun is above the horizon
-    // and on screen (zero cost otherwise). Reads the post-sky opaque snapshot.
-    {
-        record_frame_stage("god_rays");
-        RenderContext godray_ctx = make_god_rays_context(camera);
-        godray_ctx.transparency = m_transparency;
-        m_god_rays_pass->execute(godray_ctx);
-    }
+    record_frame_stage("god_rays");
+    m_god_rays_pass->execute(m_frame_god_rays_ctx);
 }
 
 void RenderPipeline::execute_stage_foliage(const Camera& camera) {

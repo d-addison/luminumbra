@@ -1180,21 +1180,34 @@ target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClo
 | --- | --- |
 | `Luminumbra::ABI` | C plugin procedure tables and the inline C++ body feature helper |
 | `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
-| `Luminumbra::Runtime` | `ModuleRegistry`, `LifecycleGraph`, `PhaseScheduler` and execution traces |
+| `Luminumbra::Runtime` | `ModuleRegistry`, `PhaseScheduler`, execution traces and the inline behavior helpers |
 | `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
 | `Luminumbra::Commands` | Local command dispatch via `luminumbra/core/CommandRegistry.h` |
 | `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
 
-For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF` at
-standalone configure time. Use the C ABI for native plugins across toolchains.
+The standalone build enables all services by default. Set any of
+`LUMINUMBRA_SDK_SIMULATION_CLOCK`, `LUMINUMBRA_SDK_COMMANDS` or
+`LUMINUMBRA_SDK_FIELDS` to `OFF` when configuring the producer to omit that
+service and its headers. Install into a fresh prefix when changing selections.
+For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF`.
+Use the C ABI for native plugins across toolchains.
 
 The independent project in `test/sdk/runtime_hosts/` builds a headless command
-host and an X11 window host. Configure with `-DBUILD_GRAPHICAL_HOST=OFF` to
-omit X11. On Linux, `python3 -I -B test/sdk/test_installed_sdk.py --hosts`
-builds a minimal producer, relocates its installation, deletes the producer
-and builds both consumers. It runs each executable twice from an empty directory
-after removing the installation. The graphical check uses `xvfb-run` for
-window creation and pixel readback.
+host, an X11 window host and an in-memory surface host. The surface needs only
+the runtime and clock. To build it without X11, commands or fields, point the
+consumer at the relocated installation and disable the other samples.
+
+```sh
+cmake -S test/sdk/runtime_hosts -B build/hosts -DCMAKE_PREFIX_PATH="$PWD/build/prefix" \
+  -DBUILD_HEADLESS_HOST=OFF -DBUILD_GRAPHICAL_HOST=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build/hosts --config Release --target surface
+```
+
+On Linux, `python3 -I -B test/sdk/test_installed_sdk.py --hosts` builds the
+headless and X11 hosts and uses `xvfb-run` for window creation and pixel readback.
+Use `--surface` for the display-free check with commands and fields omitted.
+Both checks relocate the SDK, delete the producer, build the selected hosts
+and remove the installation before running each executable twice.
 
 ### Host a headless game session {#sdk-session-host}
 

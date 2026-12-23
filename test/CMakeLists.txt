@@ -1145,8 +1145,10 @@ target_compile_definitions(capture_verdict_test PRIVATE LUMINUMBRA_SOURCE_ROOT="
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
 
-# RGB8 defect analysis and verdict propagation require no GL context.
-add_executable(frame_health_test rendering/frame_health_test.cpp)
+# Frame diagnostics and render graph planning require no GL context.
+add_executable(frame_health_test
+    rendering/frame_health_test.cpp
+    rendering/render_graph_frame_test.cpp)
 target_include_directories(frame_health_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(frame_health_test PRIVATE gtest_main frame_health_test_support)
 luminumbra_configure_first_party_target(frame_health_test)
@@ -3645,8 +3647,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
     set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_test(NAME InstalledSdkSurface COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --surface)
+    set_tests_properties(InstalledSdkSurface PROPERTIES TIMEOUT 300)
     add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
-        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp sdk/runtime_hosts/surface.cpp)
     target_link_libraries(installed_sdk_hosts_compile PRIVATE
         Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
     luminumbra_configure_first_party_target(installed_sdk_hosts_compile)

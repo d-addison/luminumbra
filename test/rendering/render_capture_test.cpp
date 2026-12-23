@@ -2699,7 +2699,7 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
               std::string::npos);
     EXPECT_NE(pipeline.find("set_borrowed_reveal_target("), std::string::npos);
     EXPECT_NE(glass.find("m_reveal_tex && !m_reveal_borrowed"), std::string::npos);
-    EXPECT_NE(pipeline.find("PlanTransientTargetsChecked(kGraph, kOrder, targets)"),
+    EXPECT_NE(pipeline.find("PlanFrameTransientTargets(schedule.graph, m_frame_plan, targets)"),
               std::string::npos);
     EXPECT_NE(pipeline.find("m_transient_plan.violations"), std::string::npos);
     EXPECT_NE(pipeline.find("LUMINUMBRA_CORE_ERROR(\"Transient render targets refused:"),
@@ -2709,7 +2709,8 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
               std::string::npos);
     EXPECT_NE(pipeline.find("bool RenderPipeline::weather_overlay_will_run() const"),
               std::string::npos);
-    EXPECT_NE(pipeline.find("plan.runs(\"weather_opaque_snapshot\")"), std::string::npos);
+    EXPECT_NE(pipeline.find("plan = &m_frame_plan;"), std::string::npos);
+    EXPECT_NE(pipeline.find("!plan->runs(node)"), std::string::npos);
     EXPECT_NE(glass.find("glIsTexture(offered)"), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureLevelParameteriv("), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureParameteriv("), std::string::npos);
