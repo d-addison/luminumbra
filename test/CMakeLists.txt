@@ -752,6 +752,20 @@ add_custom_command(OUTPUT ${kit_material_files}
     VERBATIM)
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
+# Share the exact table parser and bounded strike solver across device-free consumers.
+add_library(acoustic_material_test_support OBJECT
+    ../src/luminumbra_client/audio/AcousticMaterialTable.cpp)
+target_include_directories(acoustic_material_test_support PRIVATE ../include ../src)
+target_link_libraries(acoustic_material_test_support PRIVATE nlohmann_json)
+luminumbra_configure_first_party_target(acoustic_material_test_support)
+
+add_library(thunder_propagation_test_support OBJECT
+    ../src/luminumbra_client/audio/ThunderPropagation.cpp)
+target_include_directories(thunder_propagation_test_support PRIVATE
+    ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
+target_link_libraries(thunder_propagation_test_support PRIVATE luminumbra_common glm::glm)
+luminumbra_configure_first_party_target(thunder_propagation_test_support)
+
 # Bounded acoustic occlusion and transmission compiles once for every test target
 # that needs the solver or the device-free audio manager.
 add_library(acoustic_occlusion_test_support STATIC
@@ -766,9 +780,8 @@ target_link_libraries(acoustic_occlusion_test_support PUBLIC
     glm)
 luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
 
-# The audio manager and its spatial cluster compile once for every test that needs
-# a device-free manager (constructor only; Init() never opens a device).
-add_library(audio_manager_test_support STATIC
+# Share the production graph across the device-free audio tests.
+add_library(audio_manager_test_support OBJECT
     ../src/luminumbra_client/audio/MiniaudioManager.cpp
     ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
 target_include_directories(audio_manager_test_support PUBLIC
@@ -776,6 +789,9 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_client
     ../src/luminumbra_common
     ../include)
+target_link_libraries(audio_manager_test_support PRIVATE
+    acoustic_material_test_support
+    thunder_propagation_test_support)
 target_link_libraries(audio_manager_test_support PUBLIC
     acoustic_occlusion_test_support
     luminumbra_common
@@ -783,6 +799,13 @@ target_link_libraries(audio_manager_test_support PUBLIC
     nlohmann_json
     glm
     spdlog::spdlog)
+luminumbra_configure_first_party_target(audio_manager_test_support)
+
+add_executable(headless_audio_harness_test
+    audio/headless_audio_harness_test.cpp
+    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp)
+target_link_libraries(headless_audio_harness_test PRIVATE gtest_main audio_manager_test_support)
+luminumbra_configure_first_party_target(headless_audio_harness_test)
 
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
@@ -1356,11 +1379,11 @@ luminumbra_configure_first_party_target(audio_loudness_spectral_regression_test)
 # GL-free, device-free acoustic material table and dynamic-body classification.
 add_executable(acoustic_material_table_test
     audio/acoustic_material_table_test.cpp
-    ../src/luminumbra_client/audio/AcousticMaterialTable.cpp
 )
 target_compile_definitions(acoustic_material_table_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(acoustic_material_table_test PRIVATE ../include ../src)
-target_link_libraries(acoustic_material_table_test PRIVATE gtest_main nlohmann_json)
+target_link_libraries(acoustic_material_table_test PRIVATE
+    gtest_main nlohmann_json acoustic_material_test_support)
 luminumbra_configure_first_party_target(acoustic_material_table_test)
 
 # Truthful audio settings and device-change recovery without a client or audio device.
@@ -3022,6 +3045,17 @@ target_link_libraries(acoustic_environment_estimator_test PRIVATE
 )
 luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
 
+# Exercise real weather records and physics hits without a renderer or audio device.
+add_executable(thunder_propagation_test audio/thunder_propagation_test.cpp)
+target_compile_definitions(thunder_propagation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(thunder_propagation_test PRIVATE
+    ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
+target_link_libraries(thunder_propagation_test PRIVATE
+    gtest_main luminumbra_common glm::glm nlohmann_json
+    acoustic_material_test_support thunder_propagation_test_support)
+luminumbra_configure_first_party_target(thunder_propagation_test)
+
 # Metrics regressions exercise the production propagation API without an audio device.
 add_executable(audio_propagation_metrics_test
     audio/audio_propagation_metrics_test.cpp
@@ -3033,6 +3067,8 @@ target_include_directories(audio_propagation_metrics_test PRIVATE
     ../src/luminumbra_common
 )
 target_link_libraries(audio_propagation_metrics_test PRIVATE
+    acoustic_material_test_support
+    thunder_propagation_test_support
     gtest_main
     luminumbra_common
     miniaudio
@@ -3935,7 +3971,9 @@ set(LUMINUMBRA_GTEST_TARGETS
     surface_query_test
     audio_occlusion_test
     acoustic_occlusion_test
+    headless_audio_harness_test
     acoustic_environment_estimator_test
+    thunder_propagation_test
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
@@ -4071,11 +4109,13 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
-    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test)
+    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test OR
+           _lum_gtest_target STREQUAL headless_audio_harness_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES LABELS "audio" TIMEOUT 30
             TEST_LIST ${_lum_gtest_target}_TESTS)
-    elseif(_lum_gtest_target STREQUAL voice_mix_policy_test)
+    elseif(_lum_gtest_target STREQUAL voice_mix_policy_test OR
+           _lum_gtest_target STREQUAL thunder_propagation_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)

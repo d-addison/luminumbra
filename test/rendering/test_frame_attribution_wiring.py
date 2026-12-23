@@ -4747,7 +4747,10 @@ class StormLightningWiring(unittest.TestCase):
         self.assertIn("continue;", block(bridge, "if (!view.visible)"))
         gate = bridge.index("if (!view.visible)")
         self.assertLess(bridge.index("Rendering::EvaluateLiveStrike("), gate)
-        self.assertLess(gate, bridge.index("thunder.push_back({strike, now_seconds, distance})"))
+        self.assertLess(gate, bridge.index(
+            "thunder.push_back({strike, now_seconds, distance, ground_y, listener})"))
+        self.assertLess(live.index("g_app.audio.pendingThunder);"),
+                        live.index("g_app.audio.DispatchThunder(*audioManager, glfwGetTime());"))
         self.assertLess(gate, bridge.index("frame.strikes.push_back({strike, ground_y})"))
         self.assertIn("flash_only.source = consumed[index];", live)
         self.assertIn("BuildLightningBolt( consumed[index])", compact(live))
