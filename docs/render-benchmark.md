@@ -326,19 +326,20 @@ the four phases and the session once from `render_frame_wall_ms` to inspect
 remaining overhead. Swap is outside `cpu_submit_ms`. GPU timestamps can
 overlap CPU work. Cloud dome and composite are children of skybox.
 
-The default far path submits per-tile uniforms and uses unmapped pooled
-geometry. Compare these switches in separate processes with the same
-surface-flight traversal and ladder diagnostic declaration. Pool creation
-precedes rendering. The four-arm flat-lands sweep remains unchanged.
+The default far path submits the visible pooled prefix with one multi-draw
+indirect call and uses unmapped pooled geometry. Capture and immediate
+fallbacks preserve tile order. Compare these switches in separate processes
+with the same surface-flight traversal and ladder diagnostic declaration.
+Pool creation precedes rendering. The four-arm flat-lands sweep remains unchanged.
 
 | Token in `LUMIN_PERF_LEVERS_OFF` | Effect |
 |---|---|
-| `far_uniform_draws` | Use multi-draw indirect for the eligible pooled prefix. Diagnostics and immediate fallbacks keep their original submission order. |
+| `far_mdi` | Use per-tile uniforms for the ladder. The old `far_uniform_draws` token still requests indirect draws and cannot be combined with `far_mdi`. |
 | `far_unmapped_geometry` | Request persistent coherent geometry mapping where supported. |
-| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. Use with `far_uniform_draws`. |
+| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. |
 | `far_copy_wait` | Restore the earlier pre-pump worker drain, including camera requests during planning or admission. |
 | `far_wait_prune` | With `far_copy_wait` also off, drain even on readiness-only pumps. |
-| `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
+| `far_flat_records` | Restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
 | `far_visibility` | Submit every serving tile, including those outside the view or completely masked by settled children. |
 | `shadow_reuse` | Restore the original cascade schedule without checking for identical opaque caster and transform inputs. |
@@ -367,8 +368,8 @@ the ordered immediate fallback. The MDI shader now fetches the record in the
 vertex stage and passes flat values to the fragment stage. Geometry and live
 cell reads still implement exact ownership, including constant-axis handling
 at half-open boundaries. A single run comparing MDI with uniform submission
-cannot separate shader cost from mapping cost. Keep uniform draws as the
-default until the native comparison demonstrates a gain.
+cannot separate shader cost from mapping cost. Use the uniform control
+to measure the change on each driver.
 
 The session handoff checks decoded bounds including water against the
 jittered zero-to-one frustum. A tile also qualifies for rejection when its
@@ -436,7 +437,7 @@ Use one native Release build and a quiet Windows RTX host. Keep the original
 Ultra revision 1 settings, scale 1, grass density 2, grass fade 159–160 m
 and near refinement enabled. Run from the repository root in PowerShell.
 The order starts with every lever enabled, then disables one lever per arm.
-Additional MDI arms isolate mapping, record lookup and pool split. The
+Additional arms isolate mapping, record lookup and pool split. The
 second half reverses the entire first half.
 
 ```powershell

@@ -10901,6 +10901,40 @@ private:
 
 } // namespace
 
+TEST(RenderSmokeTest, UnchangedFarBatchStagesAndReusesCommandsWithoutPollingErrors) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto defaults = PerfLeverSwitches::Parse("");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(defaults, ids, [](std::uint32_t) {});
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    const auto first = UploadFarVolumeGpu(meshes[0], driver);
+    const auto second = UploadFarVolumeGpu(meshes[1], driver);
+    ASSERT_TRUE(first && second);
+    const auto stage = [&] {
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        std::uint32_t expected = 0;
+        for (const auto* resource : {second.get(), first.get()}) {
+            const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*resource);
+            std::uint32_t record = 99;
+            ASSERT_TRUE(
+                driver.AppendFarDrawRecord(tile.pool_slot(), {}, tile.index_count(), record));
+            EXPECT_EQ(record, expected);
+            ++expected;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(stage());
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    {
+        GlErrorReadScope reads;
+        ASSERT_NO_FATAL_FAILURE(stage());
+        ASSERT_TRUE(driver.UploadFarDrawRecords());
+        EXPECT_EQ(reads.calls(), 0u);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, FarDrawRecordErrorsAfterSubmissionInvalidateThePass) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -11767,6 +11801,48 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
     glDeleteVertexArrays(1, &vao);
 }
 
+TEST(RenderSmokeTest, FarTileStagingAndDiagnosticDrawsAvoidGlQueries) {
+    const auto root = SourceRoot() / "src/luminumbra_client/rendering";
+    const auto backend = ReadSourceFile(root / "rhi/gl/FarDraw.cpp");
+    const auto pass = ReadSourceFile(root / "passes/GBufferPass.cpp");
+    const auto body = [](const std::string& source, std::string_view signature) {
+        const auto start = source.find(signature);
+        const auto end = source.find("\n}", start);
+        if (start == std::string::npos || end == std::string::npos)
+            return std::string{};
+        return source.substr(start, end - start);
+    };
+    const auto chunks = body(pass, "void GBufferPass::geometry_pass_chunks(");
+    ASSERT_NE(chunks.find("prepare_far.allow_records = !capture &&"), std::string::npos);
+    EXPECT_NE(chunks.find("Enabled(PerfLever::FarMultiDraw)"), std::string::npos);
+    EXPECT_NE(chunks.find("FarWorldDiagnosticDraw diagnostic_draw(capture, shader)"),
+              std::string::npos);
+    EXPECT_NE(chunks.find("diagnostic_draw.prepare(command)"), std::string::npos);
+    for (const auto* name : {"BeginFarDrawRecords", "DrawOwnedFarDrawRecords"}) {
+        const auto method = body(backend, std::string("bool FarVolumeGlDriver::") + name + "(");
+        EXPECT_NE(method.find("GBufferDiagnosticCapture::Current()"), std::string::npos);
+    }
+    for (const auto* signature : {"bool FarVolumeGlDriver::AppendFarDrawRecord(",
+                                  "bool FarVolumeGlDriver::DrawOwnedTile(",
+                                  "bool FarVolumeGlDriver::DrawOwnedPooledTile(",
+                                  "bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(",
+                                  "bool FarParameters::Prepare(",
+                                  "void FarWorldDiagnosticDraw::prepare(",
+                                  "bool FarWorldDiagnosticDraw::Write("}) {
+        SCOPED_TRACE(signature);
+        const auto method = body(backend, signature);
+        ASSERT_FALSE(method.empty());
+        for (const auto* query : {"glGet", "HasError", "glIsEnabled"})
+            EXPECT_EQ(method.find(query), std::string::npos) << query;
+    }
+    for (const auto* name : {"DrawOwnedTile", "DrawOwnedPooledTile"}) {
+        const auto draw = body(backend, std::string("bool FarVolumeGlDriver::") + name + "(");
+        const auto submit = draw.find("AttributedGl::Submit(");
+        ASSERT_NE(submit, std::string::npos);
+        EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"), submit);
+    }
+}
+
 TEST(RenderSmokeTest, OwnedTileDrawsNeverPollErrors) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -11864,10 +11940,10 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     constexpr int size = 32;
     RenderResourceRegistry resources;
     GBufferPass pass;
+    const auto switches = PerfLeverSwitches::Parse("");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
     {
-        const auto selected = PerfLeverSwitches::Parse("far_uniform_draws");
-        const PerfLeverProbe::Queries queries{};
-        PerfLeverProbe variant(selected, queries, [](std::uint32_t) {});
         pass.init_geometry_shader(SourceRoot());
         const auto* ladder = pass.geometry_shader(FarWorldMode::Ladder).get();
         ASSERT_NE(ladder, nullptr);
@@ -11964,12 +12040,6 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         return image;
     };
     const auto reference = render(true, false);
-    const auto ordinary = render(false, false);
-    EXPECT_EQ(std::memcmp(reference.data(), ordinary.data(), reference.size() * sizeof(float)), 0);
-    const auto switches = PerfLeverSwitches::Parse("far_uniform_draws");
-    ASSERT_TRUE(switches.Error().empty()) << switches.Error();
-    const PerfLeverProbe::Queries ids{};
-    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
     if (pooled) {
         // Upload errors must discard all provisional draws and leave the next pass usable.
         input.submit_ladder = [&](const FarWorldPrepareDraw& prepare) {
@@ -11990,6 +12060,8 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
+    const auto ordinary = render(false, true);
+    EXPECT_EQ(std::memcmp(reference.data(), ordinary.data(), reference.size() * sizeof(float)), 0);
     const auto actual = render(false, true, false, "mdi_flat_ns");
     EXPECT_EQ(std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), 0);
     if constexpr (std::is_same_v<Renderer, FarWorldHandoffRenderer>) {
@@ -12001,13 +12073,13 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         input.session_visibility = false;
     }
     // Keep a separate shader link for the original fragment record lookup.
-    const auto legacy = PerfLeverSwitches::Parse("far_uniform_draws,far_flat_records");
+    const auto legacy = PerfLeverSwitches::Parse("far_flat_records");
     PerfLeverProbe old_records(legacy, ids, [](std::uint32_t) {});
     pass.init_geometry_shader(SourceRoot());
     const auto original = render(false, true, false, "mdi_reference_ns");
     EXPECT_EQ(std::memcmp(reference.data(), original.data(), reference.size() * sizeof(float)), 0);
-    const auto defaults = PerfLeverSwitches::Parse("");
-    PerfLeverProbe uniform(defaults, ids, [](std::uint32_t) {});
+    const auto immediate = PerfLeverSwitches::Parse("far_mdi");
+    PerfLeverProbe uniform(immediate, ids, [](std::uint32_t) {});
     const auto baseline = render(false, false, false, "uniform_ns");
     EXPECT_EQ(std::memcmp(reference.data(), baseline.data(), reference.size() * sizeof(float)), 0);
     pass.destroy_instanced_static_mesh();
@@ -20508,6 +20580,20 @@ TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
             pipeline.shutdown();
         }
     } cleanup{pipeline};
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    Camera camera(glm::vec3(8, 56, 8));
+    pipeline.set_time_of_day_hold(true);
+    pipeline.set_time_of_day(0.1f); // Zero is noon.
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    // The graph prunes god rays unless the sun is on screen, so look straight at it.
+    const glm::vec3 to_sun = -glm::normalize(pipeline.sun_direction());
+    ASSERT_GT(to_sun.y, 0.2f);
+    camera = Camera(camera.Position,
+                    glm::vec3(0, 1, 0),
+                    glm::degrees(std::atan2(to_sun.z, to_sun.x)),
+                    std::min(glm::degrees(std::asin(to_sun.y)), 89.0f));
     struct Groups {
         // Fixed inventory: callback work and storage are bounded by these six names.
         const std::array<std::string_view, 6> names{
@@ -20566,10 +20652,6 @@ TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
                               nullptr,
                               GL_TRUE);
     }
-    Luminumbra::Systems::SHIELD_WorldSystem world(
-        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
-    entt::registry registry;
-    Camera camera(glm::vec3(8, 56, 8));
     pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
     ASSERT_FALSE(pipeline.frame_stage_trace().empty());
     if (debug_supported) {

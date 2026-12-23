@@ -65,6 +65,13 @@ class PublicApiCompatibility(unittest.TestCase):
         self.assertIn("LumBodyFeatureTable", self.old["abi"][BODY]["structs"])
         self.assertIn("world.sample_energy_field", self.old["lua"]["entries"][1]["signature"])
 
+    def test_conditional_sdk_header_lists_are_published(self):
+        services = {"Behavior", "SimulationClock", "OrderedEventBus", "CommandRegistry", "FieldService"}
+        self.assertLessEqual({f"include/luminumbra/core/{name}.h" for name in services},
+                             set(self.old["headers"]))
+        self.tree.replace(api.SDK, "runtime_headers FieldService.h", "runtime_headers")
+        self.assertIn("removed header include/luminumbra/core/FieldService.h", self.run_gate(1))
+
     def run_gate(self, status):
         output = io.StringIO()
         with patch.object(ratchet, "Tree", return_value=self.tree), redirect_stderr(output):

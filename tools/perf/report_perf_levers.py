@@ -157,20 +157,22 @@ LADDER_CLOCKS = ("cpu_far_session_ms", "cpu_far_wait_ms", "cpu_far_pump_ms",
                  "cpu_far_submit_ms", "cpu_submit_ms", "present_ms", "gpu_frame_ms", "frame_wall_ms")
 LADDER_PASSES = ("gbuffer", "shadow", "lighting", "depth_blit_to_lighting", "cloud_dome",
                  "cloud_composite", "ssao", "ssao_blur")
-MDI = "far_uniform_draws"
+UNIFORM = "far_mdi"
 MAPPED = "far_unmapped_geometry"
 REFERENCE = "far_flat_records"
 SINGLES = ("far_copy_wait", REFERENCE, "far_pool_split", "far_visibility", "shadow_reuse",
-           "ladder_sky_skip", "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll", MDI, MAPPED)
-# A flat-record switch alone is a negative control under uniform submission.
+           "ladder_sky_skip", "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll", UNIFORM, MAPPED)
 PAIRS = {name: ("", name) for name in SINGLES}
 PAIRS.update({
-    "mdi/flat": (MDI, MDI + "," + REFERENCE),
-    "mdi/pool": (MDI, MDI + ",far_pool_split"),
-    "mdi/storage": (MDI, MDI + "," + MAPPED),
-    "mdi/reference-storage": (MDI + "," + REFERENCE, MDI + "," + REFERENCE + "," + MAPPED),
-    "mdi/mapped-flat": (MDI + "," + MAPPED, MDI + "," + REFERENCE + "," + MAPPED),
-    "mdi/reference-vs-uniform": ("", MDI + "," + REFERENCE),
+    "mdi/flat": ("", REFERENCE),
+    "mdi/pool": ("", "far_pool_split"),
+    "mdi/storage": ("", MAPPED),
+    "mdi/reference-storage": (REFERENCE, REFERENCE + "," + MAPPED),
+    "mdi/mapped-flat": (MAPPED, REFERENCE + "," + MAPPED),
+    "mdi/reference-vs-uniform": (UNIFORM, REFERENCE),
+    "uniform/flat": (UNIFORM, UNIFORM + "," + REFERENCE),
+    "uniform/pool": (UNIFORM, UNIFORM + ",far_pool_split"),
+    "uniform/storage": (UNIFORM, UNIFORM + "," + MAPPED),
 })
 
 
@@ -252,7 +254,7 @@ def ladder_run(report, off, ticks, *, allow_software_renderer=False):
                 and indices >= 3 * commands and bool(commands) == bool(indices), "bad MDI counts")
         counters["mdi_commands"] += commands
         counters["mdi_indices"] += indices
-    require(counters["indices"] and bool(counters["mdi_commands"]) == (MDI in off.split(",")),
+    require(counters["indices"] and bool(counters["mdi_commands"]) == (UNIFORM not in off.split(",")),
             "no submitted indices or unexpected MDI participation")
     stats = {k: distribution(v) for k, v in clocks.items()}
     for name in ("sim_tick_ms", "streaming_ms", "render_frame_wall_ms"):

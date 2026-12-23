@@ -1,13 +1,15 @@
 cmake_minimum_required(VERSION 3.21)
 
 foreach(_required IN ITEMS NETWORK_TEST_ROOT NETWORK_TEST_GENERATOR NETWORK_TEST_COMPILER
-                           NETWORK_TEST_COMPILER_INFO)
+                           NETWORK_TEST_COMPILER_INFO NETWORK_TEST_LAUNCHERS)
     if(NOT ${_required})
         message(FATAL_ERROR "Pass ${_required} for the networking build fixture")
     endif()
 endforeach()
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef _run)
-set(_root "${NETWORK_TEST_ROOT}/run-${_run}")
+set(_generator "${NETWORK_TEST_GENERATOR}")
+string(MAKE_C_IDENTIFIER "${_generator}" _generator_key)
+set(_build "${NETWORK_TEST_ROOT}/run-${_run}-${_generator_key}")
 set(_source "${CMAKE_CURRENT_LIST_DIR}/networking_runtime_fixture")
 string(TIMESTAMP _started "%s")
 set(_phases "")
@@ -21,7 +23,7 @@ function(run_step DESCRIPTION)
         OUTPUT_VARIABLE _stdout ERROR_VARIABLE _stderr TIMEOUT 25)
     string(TIMESTAMP _end "%s")
     math(EXPR _elapsed "${_end} - ${_begin}")
-    message(STATUS "networking-runtime-step: ${DESCRIPTION}: ${_elapsed}s")
+    message(NOTICE "networking-runtime-step: ${DESCRIPTION}: ${_elapsed}s")
     if(NOT "${_result}" STREQUAL "0")
         message(FATAL_ERROR "${DESCRIPTION} failed (${_result}):\n${_stdout}\n${_stderr}")
     endif()
@@ -43,7 +45,7 @@ function(report_phases)
     endforeach()
     string(TIMESTAMP _finish "%s")
     math(EXPR _wall "${_finish} - ${_started}")
-    message(STATUS "networking-runtime-phases:${_summary} total=${_wall}s")
+    message(NOTICE "networking-runtime-phases:${_summary} total=${_wall}s (${_generator})")
 endfunction()
 
 function(assert_staged SOURCE RUNTIME_DIR)
@@ -59,40 +61,51 @@ function(assert_staged SOURCE RUNTIME_DIR)
     endif()
 endfunction()
 
-# CI uses single-config Ninja. Also generate a real multi-config build graph
-# there so Debug/Release isolation is covered on every Windows test run.
-set(_generators "${NETWORK_TEST_GENERATOR}" "Ninja Multi-Config")
-list(REMOVE_DUPLICATES _generators)
-foreach(_generator IN LISTS _generators)
-    string(MAKE_C_IDENTIFIER "${_generator}" _generator_key)
-    set(_build "${_root}/${_generator_key}")
-    set(_configure_args -S "${_source}" -B "${_build}" -G "${_generator}"
-        "-DCMAKE_CXX_COMPILER=${NETWORK_TEST_COMPILER}"
-        "-DNETWORK_TEST_COMPILER_INFO=${NETWORK_TEST_COMPILER_INFO}"
-        "-DCMAKE_OBJDUMP=${NETWORK_TEST_OBJDUMP}"
-        "-DCMAKE_DUMPBIN=${NETWORK_TEST_DUMPBIN}"
-        "-DCMAKE_NM=${NETWORK_TEST_NM}"
-        -DCMAKE_BUILD_TYPE=Release)
-    # Preserve the host generator's platform/toolset, but do not pass those
-    # options to Ninja Multi-Config (which does not accept them).
-    if(_generator STREQUAL NETWORK_TEST_GENERATOR)
-        if(NETWORK_TEST_PLATFORM)
-            list(APPEND _configure_args -A "${NETWORK_TEST_PLATFORM}")
-        endif()
-        if(NETWORK_TEST_TOOLSET)
-            list(APPEND _configure_args -T "${NETWORK_TEST_TOOLSET}")
-        endif()
-        if(NETWORK_TEST_MAKE_PROGRAM)
-            list(APPEND _configure_args "-DCMAKE_MAKE_PROGRAM=${NETWORK_TEST_MAKE_PROGRAM}")
-        endif()
+set(_configure_args -S "${_source}" -B "${_build}" -G "${_generator}"
+    -C "${NETWORK_TEST_LAUNCHERS}"
+    "-DCMAKE_CXX_COMPILER=${NETWORK_TEST_COMPILER}"
+    "-DNETWORK_TEST_COMPILER_INFO=${NETWORK_TEST_COMPILER_INFO}"
+    "-DCMAKE_OBJDUMP=${NETWORK_TEST_OBJDUMP}"
+    "-DCMAKE_DUMPBIN=${NETWORK_TEST_DUMPBIN}"
+    "-DCMAKE_NM=${NETWORK_TEST_NM}"
+    -DCMAKE_BUILD_TYPE=Release)
+if(NETWORK_TEST_PLATFORM)
+    list(APPEND _configure_args -A "${NETWORK_TEST_PLATFORM}")
+endif()
+if(NETWORK_TEST_TOOLSET)
+    list(APPEND _configure_args -T "${NETWORK_TEST_TOOLSET}")
+endif()
+foreach(_tool IN ITEMS MAKE_PROGRAM RC_COMPILER)
+    if(NETWORK_TEST_${_tool})
+        list(APPEND _configure_args "-DCMAKE_${_tool}=${NETWORK_TEST_${_tool}}")
     endif()
-    run_step("Configure ${_generator}" "${CMAKE_COMMAND}" ${_configure_args})
-    file(STRINGS "${_build}/CMakeCache.txt" _config_types REGEX "^CMAKE_CONFIGURATION_TYPES:")
-    if(_config_types)
+endforeach()
+run_step("Configure ${_generator}" "${CMAKE_COMMAND}" ${_configure_args})
+file(STRINGS "${_build}/CMakeCache.txt" _config_types REGEX "^CMAKE_CONFIGURATION_TYPES:")
+if(_generator STREQUAL "Ninja Multi-Config")
+    # A single Ninja process owns the build log and schedules both configurations.
+    set(_batches all)
+elseif(_config_types)
+    set(_batches Debug Release)
+else()
+    set(_batches Release)
+endif()
+foreach(_batch IN LISTS _batches)
+    set(_build_command "${CMAKE_COMMAND}" --build "${_build}" --parallel 2)
+    if(_batch STREQUAL "all")
         set(_configs Debug Release)
+        set(_stage_targets luminumbra_network_runtime:Debug luminumbra_network_runtime:Release)
+        set(_preview_targets network_preview:Debug network_preview:Release)
+        list(APPEND _build_command --config Release)
     else()
-        set(_configs Release)
+        set(_configs "${_batch}")
+        set(_stage_targets luminumbra_network_runtime)
+        set(_preview_targets network_preview)
+        list(APPEND _build_command --config "${_batch}")
     endif()
+
+    # Staging alone must build both DLLs in a fresh tree, before any preview link.
+    run_step("Stage ${_generator} ${_batch}" ${_build_command} --target ${_stage_targets})
     foreach(_config IN LISTS _configs)
         include("${_build}/manifest-${_config}.cmake")
         if(FIXTURE_LEAF IN_LIST FIXTURE_TARGET_DLLS)
@@ -101,10 +114,6 @@ foreach(_generator IN LISTS _generators)
         if(_config_types AND NOT FIXTURE_RUNTIME_DIR STREQUAL "${_build}/bin/${_config}")
             message(FATAL_ERROR "Executable output directory is not isolated for ${_config}")
         endif()
-        # Build the real staging target before the executable: its DLL
-        # prerequisites must be sufficient even in a freshly configured tree.
-        run_step("Stage ${_generator} ${_config}" "${CMAKE_COMMAND}" --build "${_build}"
-            --config "${_config}" --target luminumbra_network_runtime --parallel 1)
         assert_staged("${FIXTURE_BACKEND}" "${FIXTURE_RUNTIME_DIR}")
         assert_staged("${FIXTURE_LEAF}" "${FIXTURE_RUNTIME_DIR}")
         set(_state "${_build}/network-runtime/${_config}")
@@ -113,15 +122,18 @@ foreach(_generator IN LISTS _generators)
         endif()
         file(STRINGS "${_state}/inputs.txt" _inputs)
         if(NOT FIXTURE_BACKEND IN_LIST _inputs OR FIXTURE_LEAF IN_LIST _inputs)
-            message(FATAL_ERROR "Generated inputs must select the backend, leaving its import to the scanner")
+            message(FATAL_ERROR "Expected only the backend as a direct fixture input")
         endif()
         foreach(_input IN LISTS _inputs)
             if(_input MATCHES "package files/" AND NOT _input STREQUAL FIXTURE_BACKEND)
-                message(FATAL_ERROR "Generated inputs contain another configuration's DLL: ${_input}")
+                message(FATAL_ERROR "Input DLL belongs to another configuration: ${_input}")
             endif()
         endforeach()
-        run_step("Build preview ${_generator} ${_config}" "${CMAKE_COMMAND}" --build "${_build}"
-            --config "${_config}" --target network_preview --parallel 1)
+    endforeach()
+
+    run_step("Build preview ${_generator} ${_batch}" ${_build_command} --target ${_preview_targets})
+    foreach(_config IN LISTS _configs)
+        include("${_build}/manifest-${_config}.cmake")
         run_step("Run preview ${_generator} ${_config}" "${FIXTURE_EXECUTABLE}")
 
         file(SHA256 "${FIXTURE_EXECUTABLE}" _executable_hash)
@@ -144,21 +156,21 @@ foreach(_generator IN LISTS _generators)
         set(_backend_${_config} "${FIXTURE_BACKEND}")
         set(_leaf_${_config} "${FIXTURE_LEAF}")
     endforeach()
-    if(_config_types)
-        if(_leaf_hash_Debug STREQUAL _leaf_hash_Release)
-            message(FATAL_ERROR "Debug and Release fixture DLLs must have distinct contents")
-        endif()
-        # Recheck Debug after Release and then rebuild Debug once more: neither
-        # build may overwrite the other configuration's staged DLLs.
-        assert_staged("${_backend_Debug}" "${_runtime_Debug}")
-        assert_staged("${_leaf_Debug}" "${_runtime_Debug}")
-        run_step("Restage Debug after Release" "${CMAKE_COMMAND}" --build "${_build}"
-            --config Debug --target luminumbra_network_runtime --parallel 1)
-        assert_staged("${_backend_Release}" "${_runtime_Release}")
-        assert_staged("${_leaf_Release}" "${_runtime_Release}")
-    endif()
 endforeach()
+if(_config_types)
+    if(_leaf_hash_Debug STREQUAL _leaf_hash_Release)
+        message(FATAL_ERROR "Debug and Release fixture DLLs must have distinct contents")
+    endif()
+    # Recheck Debug after Release and then rebuild Debug once more: neither
+    # build may overwrite the other configuration's staged DLLs.
+    assert_staged("${_backend_Debug}" "${_runtime_Debug}")
+    assert_staged("${_leaf_Debug}" "${_runtime_Debug}")
+    run_step("Restage Debug after Release" "${CMAKE_COMMAND}" --build "${_build}"
+        --config Debug --target luminumbra_network_runtime --parallel 1)
+    assert_staged("${_backend_Release}" "${_runtime_Release}")
+    assert_staged("${_leaf_Release}" "${_runtime_Release}")
+endif()
 
-file(REMOVE_RECURSE "${_root}")
+file(REMOVE_RECURSE "${_build}")
 report_phases()
-message(STATUS "Networking runtime build integration passed")
+message(NOTICE "Networking runtime build integration passed (${_generator})")

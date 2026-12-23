@@ -224,6 +224,7 @@ def verify_sdk(root):
                                                "Luminumbra::Commands", "Luminumbra::Fields"}),
         "graphical": ({HOSTS + "graphical.cpp"}, {"Luminumbra::Runtime", "Luminumbra::SimulationClock",
                                                  "X11::X11"}),
+        "surface": ({HOSTS + "surface.cpp"}, {"Luminumbra::Runtime", "Luminumbra::SimulationClock"}),
     }
     for alias, target in (("ABI", "luminumbra_abi"), ("ModuleContracts", "luminumbra_module_contracts"),
                           ("Runtime", "luminumbra_runtime"), ("SimulationClock", "luminumbra_simulation_clock"),
@@ -267,7 +268,7 @@ class EngineGameBoundary(unittest.TestCase):
 
     def test_sdk_refuses_game_dependencies_without_an_allowance(self):
         with tempfile.TemporaryDirectory(prefix="sdk-boundary-") as directory:
-            root = SDK["copy_fixture_source"](Path(directory), version_probe=False, runtime=True)
+            root = SDK["copy_fixture_source"](Path(directory), version_probe=False, archives=SDK["ARCHIVES"])
             shutil.copytree(ROOT / HOSTS, root / HOSTS)
             verify_sdk(root)
             for path, violation, reason in (
@@ -281,6 +282,9 @@ class EngineGameBoundary(unittest.TestCase):
                 ("tools/sdk/CMakeLists.txt", "target_link_libraries(luminumbra_runtime PRIVATE luminumbra_common)",
                  "unexpected SDK sources or links"),
                 (HOSTS + "CMakeLists.txt", "target_link_libraries(headless PRIVATE game)", "unexpected SDK sources or links"),
+                (HOSTS + "CMakeLists.txt", "target_link_libraries(surface PRIVATE Luminumbra::Fields)",
+                 "unexpected SDK sources or links"),
+                (HOSTS + "surface.cpp", "#include <X11/Xlib.h>", "forbidden SDK include"),
                 (SDK["CORE"] + "ModuleRegistry.cpp", 'auto file = fopen("data/game.json", "r");',
                  "startup file or content"),
                 (HOSTS + "graphical.cpp", 'auto preset = "worlds/atlas/presets.json";', "startup file or content"),
@@ -360,6 +364,8 @@ class EngineGameBoundary(unittest.TestCase):
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn('add_test(NAME InstalledSdkRuntime COMMAND', cmake)
         self.assertIn('test/sdk/test_installed_sdk.py" --hosts --prepared)', cmake)
+        self.assertIn('add_test(NAME InstalledSdkSurface COMMAND', cmake)
+        self.assertIn('test/sdk/test_installed_sdk.py" --surface)', cmake)
         self.assertIn('add_test(NAME EngineGameBoundarySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
                       '    ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_game_boundary.py)', cmake)
 
