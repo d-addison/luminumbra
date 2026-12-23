@@ -83,6 +83,9 @@ struct WorldDressingParams {
     // A diagnostic consumer can request just the nearby props. Zero keeps the
     // full horizon. The radius filters emissions after all scatter draws.
     float prop_radius_m = 0;
+    // No tree stands this close to the spawn anchor, so a new player never starts
+    // inside a crown. The filter runs after all scatter draws. Zero turns it off.
+    float spawn_clear_radius_m = 16.0f;
     // Optional content snapshot. Tops are local Y maxima before placement scale
     // and settling. An unavailable bound is treated as tall inside protection.
     std::shared_ptr<const Rendering::LandmarkVolumes> landmarks{};

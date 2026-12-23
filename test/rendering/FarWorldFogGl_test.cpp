@@ -340,8 +340,11 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
                         EXPECT_LE(actual.a, devel_alpha + 2e-5f);
                     }
                     const auto mist = LitValleyMist(glm::vec3(radiance), glm::vec3(1));
+                    // Mist supplies the colour in proportion to the opacity it supplies.
+                    const float fog =
+                        std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f));
                     const auto expected_color = glm::mix(
-                        glm::vec3(radiance), mist, std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
+                        glm::vec3(radiance), mist, std::clamp(ground_fog / fog, 0.0f, 1.0f));
                     for (int channel = 0; channel < 3; ++channel) {
                         EXPECT_NEAR(actual[channel], expected_color[channel], 2e-5f);
                     }

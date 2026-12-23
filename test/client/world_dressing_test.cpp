@@ -233,6 +233,41 @@ TEST(WorldDressing, LocalSupportFilterPreservesTheHorizonScatterStream) {
         EXPECT_NEAR(callbacks.density_at(t.position.x, t.position.y, t.position.z), 0, 0.00001f);
 }
 
+// The spawn search does not know about trees. Without the clearing a crown can
+// fill the first view. Every other placement must stay where it was.
+TEST(WorldDressing, NoTreeStandsInTheSpawnClearing) {
+    const auto callbacks = SyntheticCallbacks();
+    std::size_t removed = 0;
+    for (int i = 0; i < 16; ++i) {
+        auto params = SyntheticParams();
+        params.anchor_x = 8.0f + 16.0f * static_cast<float>(i);
+        const auto cleared = ComputeWorldDressing(params, callbacks);
+        params.spawn_clear_radius_m = 0.0f;
+        const auto all = ComputeWorldDressing(params, callbacks);
+
+        std::size_t next = 0;
+        for (const auto& tree : all.trees) {
+            if (std::hypot(tree.position.x - params.anchor_x, tree.position.z - params.anchor_z) <
+                16.0f) {
+                ++removed;
+                continue;
+            }
+            ASSERT_LT(next, cleared.trees.size());
+            EXPECT_EQ(cleared.trees[next].position, tree.position);
+            EXPECT_EQ(cleared.trees[next].rotation, tree.rotation);
+            ++next;
+        }
+        EXPECT_EQ(cleared.trees.size(), next);
+
+        auto cleared_others = cleared;
+        auto all_others = all;
+        cleared_others.trees.clear();
+        all_others.trees.clear();
+        EXPECT_EQ(HashPlacements(cleared_others), HashPlacements(all_others));
+    }
+    EXPECT_GT(removed, 0u);
+}
+
 // Same params + same callbacks twice -> byte-identical placement stream (hash
 // AND field-by-field), non-empty in every lane, order stable by construction
 // (the hash covers the stream in vector order, so any reorder changes it).
