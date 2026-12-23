@@ -458,10 +458,14 @@ TEST_P(SimBudgetAutosave, StationaryCaptureStaysSettledAcrossAutosaves) {
         EXPECT_EQ(growth.growth_points, 0u);
         EXPECT_EQ(growth.stress_points, 0u);
     }
-    const auto report = runner.RunFixedTicks(ticks);
-    ASSERT_EQ(report.ticks_executed, ticks);
-    EXPECT_FALSE(report.region_fault) << report.region_fault_message;
-    EXPECT_EQ(report.autosave_passes, ticks / config.autosave_interval_ticks);
+    // Drain between intervals so even a slow filesystem exercises each scheduled save.
+    for (std::uint64_t tick = 0; tick < ticks; tick += config.autosave_interval_ticks) {
+        auto report = runner.RunFixedTicks(config.autosave_interval_ticks);
+        ASSERT_EQ(report.ticks_executed, config.autosave_interval_ticks);
+        EXPECT_FALSE(report.region_fault) << report.region_fault_message;
+        runner.DrainAutosave(report);
+        EXPECT_EQ(report.autosave_passes, 1u);
+    }
     EXPECT_EQ(runner.Session()->GetPersistenceStatus().failures, 0u);
     // Exercise the shipping no-avatar configuration without supplying anchors or pinning
     // regions here. Candidate counts alone used to report work for plants that never grew.

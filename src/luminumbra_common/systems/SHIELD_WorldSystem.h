@@ -337,7 +337,7 @@ public:
     // Owner-thread atomic data publication, at most 128 full live lattices plus optional
     // full material channels. Validates identity, finiteness, sizes, shared nodes and canonical
     // capacity before either copy. Callers notify other observers after publication,
-    // under SaveOwnership.
+    // under LiveSaveOwnership.
     // Without the service this preserves the historical live-only edit behavior.
     [[nodiscard]] world::SimulationTerrain::Admission
     PublishTerrainVoxelEdits(std::span<const TerrainVoxelReplacement> replacements);
@@ -563,6 +563,8 @@ public:
     // callbacks or live-world pointers escape; exact immutable noise nodes,
     // parameters and warm hydro regions are retained. Only derived caches mutate.
     [[nodiscard]] std::shared_ptr<const SHIELD_WorldSystem> capture_water_seed_sampler() const;
+    // Includes the resolved surface palettes used by the saved far overlay.
+    [[nodiscard]] std::shared_ptr<const SHIELD_WorldSystem> capture_save_sampler() const;
 
     // Changes with seed/terrain parameters, independently of worker completion.
     [[nodiscard]] std::uint64_t water_seed_terrain_generation() const {
@@ -605,7 +607,32 @@ public:
     // Generated initial surface: sea, lake, or river bed plus generated river
     // depth, bounded by its carved bank. Pure; finite hydrology seeds this once
     // and subsequently evolves saved integer volumes without restoring the surface.
+    enum class WaterSource {
+        Sea,
+        Lake,
+        River,
+        Resident
+    };
+    struct GeneratedWater {
+        WaterSource source;
+        float level;
+    };
+    GeneratedWater GeneratedWaterAt(float world_x, float world_z) const;
     float WaterLevelAt(float world_x, float world_z) const;
+
+    static constexpr std::int64_t kImmersionMarginMm = 50;
+    static bool ValidWaterPosition(float x, float z);
+    struct ResidentWater {
+        std::int64_t bed_mm, level_mm;
+        Vec2 flow;
+        u32 revision;
+
+        bool wet() const {
+            return level_mm > bed_mm;
+        }
+    };
+    // Copy one fixed-point cell on the owner thread. A dry cell is a valid observation.
+    std::optional<ResidentWater> ResidentWaterAt(float world_x, float world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
     // a column's water grid is ready. A dry cave below a lake bed is not water.
@@ -1051,7 +1078,7 @@ public:
     // sphere of radius_m into the voxel terrain at world_pos, remesh + rebuild colliders, and
     // couple the water bed (dig drains, fill dams). Deterministic + persisted (edits sdf_data).
     // Returns the number of chunks modified.
-    // Observers run under SaveOwnership and must not dispatch or wait for jobs.
+    // Observers run under LiveSaveOwnership and must not dispatch or wait for jobs.
     // Owner-boundary render source binding; independent of durable residency.
     bool set_far_world_authority_changes(std::shared_ptr<World::FarWorldAuthorityChanges> changes);
     void SetVoxelEditObserver(std::function<void(const IVec3&)> observer) {
@@ -1281,6 +1308,9 @@ public:
     ParkingStatus parking_status() const;
     bool persistence_save_requested() const {
         return m_persistence_save_requested;
+    }
+    [[nodiscard]] std::uint64_t persistence_request_generation() const {
+        return m_persistence_request_generation;
     }
     void clear_persistence_save_request() {
         m_persistence_save_requested = false;
@@ -1648,6 +1678,11 @@ private:
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
     std::size_t m_parked_bytes_limit = World::kDefaultParkedBytesLimit;
+    void request_persistence_save() {
+        ++m_persistence_request_generation;
+        m_persistence_save_requested = true;
+    }
+    std::uint64_t m_persistence_request_generation = 0;
     bool m_persistence_save_requested = false;
     std::int64_t m_persistence_tick = -1;
     std::size_t m_parking_blocked_dirty = 0;

@@ -1541,14 +1541,13 @@ Capture-only rendering uses `Client capture frame` and `Client capture` marks.
 The queue plot measures from ring insertion to execution start for both priority
 lanes and both single and batch dispatch. Its timestamp storage and clock reads
 exist only in profile builds. Worker thread names identify the job pool, world
-preview, audio propagation and saved-world catalog workers. Disposable TCP accept
-threads retain their `TCP accept worker job` zone without explicit thread names,
-which Tracy retains for the process lifetime.
+preview, audio propagation and saved-world catalog workers. The server's `TCP admission poll`
+zone covers nonblocking accepts and pending Hello processing on the host thread.
 
 `Job queue lock wait`, `Job completion lock wait`, `World chunks lock wait`,
 `Chunk state lock wait`, `Worldgen epoch lock wait`, the hydrology and far-build
-lock zones cover acquisition only. Condition waits, job completion waits, TCP
-future waits and `Client present wait` have separate scopes. File zones cover
+lock zones cover acquisition only. Condition waits, job completion waits and
+`Client present wait` have separate scopes. File zones cover
 world/save reads, durable writes and replacement on Windows and POSIX, and both
 preset loading paths. `Shader compile` and `Shader link` cover driver calls in
 the material, compute, foliage, impostor and both UI shader paths.

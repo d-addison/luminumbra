@@ -13,6 +13,9 @@ inline constexpr int pitch = 8;
 struct Column {
     float height, slope, residual, water;
     u8 biome;
+    Systems::SHIELD_WorldSystem::WaterSource water_source =
+        Systems::SHIELD_WorldSystem::WaterSource::Sea;
+    Vec2 downhill{};
 };
 using Region = std::vector<Column>;
 using Generator = Systems::SHIELD_WorldSystem;
