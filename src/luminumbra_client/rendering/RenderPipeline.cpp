@@ -20,7 +20,7 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
-#include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
+#include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
 #include "TreeAtlasBake.h"
 #include "UploadBudget.h"
