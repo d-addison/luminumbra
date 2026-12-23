@@ -23,14 +23,6 @@
       "key": "c1713a48913aa0ab9d707a2bfcee7aa0d61f020d7dc1222c8e2e901afef39b52",
       "rule": "owner-blocking-wait",
       "symbol": "Luminumbra::world::GameSession::RunRegionScheduler( std :: uint64_t current_tick )"
-    },
-    {
-      "construct": "glGetIntegerv ( GL_POLYGON_MODE , polygon_mode . data ( ) )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/DebugViewPass.cpp",
-      "key": "cb8e44c63e7753d29b485da107f886a2d5ab30214ddaa0415b626a87a0a39a3f",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::DebugViewPass::execute( const RenderContext & ctx )"
     }
   ],
   "schema": 1

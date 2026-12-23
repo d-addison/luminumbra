@@ -12,7 +12,8 @@ int RunServer(const ServerCliOptions& options) {
         return 1;
     }
 
-    const Luminumbra::Server::ServerTickReport report = runner.RunFixedTicks(options.ticks);
+    auto report = runner.RunFixedTicks(options.ticks);
+    runner.DrainAutosave(report);
     LUMINUMBRA_CORE_INFO("Headless server run complete: {} ticks ({:.2f}s simulated) in {:.2f}s "
                          "wall, {} autosave passes",
                          report.ticks_executed,

@@ -1,16 +1,16 @@
 #include "LightingPass.h"
-#include "../FarWorldRenderer.h"
 #include "../FarWorldReplay.h"
+#include "../FarWorldTerrainCoverage.h"
 #include "../IndexedUniformNames.h"
 #include "../PerfLeverEnvironment.h"
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
-#include "LuminanceMeterPass.h"
 #include "PassGlHelpers.h"
 #include "app/FrameAttribution.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "rendering/PerfLeverProbe.h"
+#include "rendering/rhi/Compute.h"
 #include "rendering/rhi/DrawResources.h"
 #include "rendering/rhi/GraphicsDevice.h"
 
@@ -257,8 +257,11 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
         // field only for the first daylight draw with submitted ladder terrain.
         const Client::Attribution::PhaseScope shader_phase(Client::Attribution::Phase::ShaderLoad);
         auto sun = std::make_unique<FarSunResources>();
-        if (sun->init(create_compute_program(FarSunResources::kSource)))
+        auto compiled = CreateCachedComputeProgram(FarSunResources::kSource);
+        if (sun->init(std::move(compiled.program)))
             m_far_sun = std::move(sun);
+        else
+            LUMINUMBRA_CORE_ERROR("Far terrain sun initialization failed: {}", compiled.log);
     }
 }
 

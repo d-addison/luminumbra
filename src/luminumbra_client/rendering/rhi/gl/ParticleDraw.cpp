@@ -15,6 +15,7 @@ namespace Luminumbra::Rendering::Rhi {
 namespace {
 
 using InstanceRecord = ParticleInstance;
+using HistoryRecord = ParticleMotionHistory;
 constexpr auto kMaxInstances = ParticleBuffers::kMaxInstances;
 constexpr auto kRingFrames = ParticleBuffers::kRingFrames;
 
@@ -22,17 +23,25 @@ struct BillboardStorage {
     GLuint vao = 0;
     std::array<GLuint, kRingFrames> buffers{};
     std::array<InstanceRecord*, kRingFrames> mapped{};
+    std::array<GLuint, kRingFrames> history_buffers{};
+    std::array<HistoryRecord*, kRingFrames> history_mapped{};
 
     ~BillboardStorage() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
         for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
-            if (!buffers[ring])
-                continue;
-            glBindBuffer(GL_ARRAY_BUFFER, buffers[ring]);
-            if (mapped[ring])
-                glUnmapBuffer(GL_ARRAY_BUFFER);
-            glDeleteBuffers(1, &buffers[ring]);
+            if (buffers[ring]) {
+                glBindBuffer(GL_ARRAY_BUFFER, buffers[ring]);
+                if (mapped[ring])
+                    glUnmapBuffer(GL_ARRAY_BUFFER);
+                glDeleteBuffers(1, &buffers[ring]);
+            }
+            if (history_buffers[ring]) {
+                glBindBuffer(GL_ARRAY_BUFFER, history_buffers[ring]);
+                if (history_mapped[ring])
+                    glUnmapBuffer(GL_ARRAY_BUFFER);
+                glDeleteBuffers(1, &history_buffers[ring]);
+            }
         }
     }
 };
@@ -63,6 +72,61 @@ bool valid_sample(const Gl::TextureBinding& binding, GLuint color) {
            property(GL_TEXTURE_DEPTH_SIZE) > 0;
 }
 
+bool valid_motion_target(GLuint image,
+                         GLuint color,
+                         Extent extent,
+                         std::span<const Gl::TextureBinding> inputs) {
+    if (!image || image == color || !glIsTexture(image))
+        return false;
+    for (const auto& binding : inputs) {
+        if (binding.image == image)
+            return false;
+    }
+    GLint dimension = 0;
+    glGetTextureParameteriv(image, GL_TEXTURE_TARGET, &dimension);
+    if (static_cast<GLenum>(dimension) != GL_TEXTURE_2D)
+        return false;
+    GLint width = 0, height = 0, format = 0;
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    return width == static_cast<GLint>(extent.width) &&
+           height == static_cast<GLint>(extent.height) && format == GL_RG16F;
+}
+
+// Temporarily attaches the render-sized RG16F motion image to COLOR_ATTACHMENT1
+// without blending so surviving particle fragments emit unblended velocity.
+class ParticleMotionAttachment {
+public:
+    ParticleMotionAttachment(GLuint framebuffer, GLuint motion_image)
+        : framebuffer_(framebuffer)
+        , active_(framebuffer != 0 && motion_image != 0) {
+        if (!active_)
+            return;
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, motion_image, 0);
+        constexpr std::array<GLenum, 2> buffers{GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
+        glDisablei(GL_BLEND, 1);
+        glColorMaski(1, GL_TRUE, GL_TRUE, GL_FALSE, GL_FALSE);
+    }
+    ParticleMotionAttachment(const ParticleMotionAttachment&) = delete;
+    ParticleMotionAttachment& operator=(const ParticleMotionAttachment&) = delete;
+    ~ParticleMotionAttachment() {
+        if (!active_)
+            return;
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0);
+        constexpr GLenum single = GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &single);
+        glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+
+private:
+    GLuint framebuffer_ = 0;
+    bool active_ = false;
+};
+
 } // namespace
 
 ParticleBuffers::~ParticleBuffers() {
@@ -73,6 +137,7 @@ void ParticleBuffers::reset() {
     if (handle_)
         billboards().retire(std::exchange(handle_, {}));
     mappings_ = {};
+    history_mappings_ = {};
 }
 
 u32 ParticleBuffers::vao() const {
@@ -85,11 +150,17 @@ u32 ParticleBuffers::instance_buffer(std::size_t ring) const {
     return storage ? storage->buffers.at(ring) : 0;
 }
 
+u32 ParticleBuffers::history_buffer(std::size_t ring) const {
+    const auto* storage = billboards().find(handle_);
+    return storage ? storage->history_buffers.at(ring) : 0;
+}
+
 void ParticleBuffers::init() {
     reset();
     auto next = std::make_unique<BillboardStorage>();
     auto& vao = next->vao;
     auto& buffers = next->buffers;
+    auto& history_buffers = next->history_buffers;
     glGenVertexArrays(1, &vao);
 
     glBindVertexArray(vao);
@@ -97,6 +168,7 @@ void ParticleBuffers::init() {
 
     const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
+    const GLsizeiptr history_bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(HistoryRecord));
 
     for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
         glGenBuffers(1, &buffers[ring]);
@@ -106,6 +178,16 @@ void ParticleBuffers::init() {
             glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, storage_flags));
         Gl::label_gl_object(
             GL_BUFFER, buffers[ring], "particles.instances." + std::to_string(ring));
+
+        glGenBuffers(1, &history_buffers[ring]);
+        glBindBuffer(GL_ARRAY_BUFFER, history_buffers[ring]);
+        glBufferStorage(GL_ARRAY_BUFFER, history_bytes, nullptr, storage_flags);
+        next->history_mapped[ring] = static_cast<HistoryRecord*>(
+            glMapBufferRange(GL_ARRAY_BUFFER, 0, history_bytes, storage_flags));
+        Gl::label_gl_object(
+            GL_BUFFER, history_buffers[ring], "particles.history." + std::to_string(ring));
+        if (next->history_mapped[ring])
+            ++history_allocations_;
     }
 
     // Bind ring slot 0's layout into the VAO; execute rebinds the live ring
@@ -145,16 +227,26 @@ void ParticleBuffers::init() {
     glVertexAttribBinding(6, 0);
     glBindVertexBuffer(0, buffers[0], 0, sizeof(InstanceRecord));
 
+    // Binding 1 carries per-instance previous world position and history validity.
+    glBindBuffer(GL_ARRAY_BUFFER, history_buffers[0]);
+    glVertexBindingDivisor(1, 1);
+    glEnableVertexAttribArray(7);
+    glVertexAttribFormat(7, 4, GL_FLOAT, GL_FALSE, offsetof(HistoryRecord, prev_pos));
+    glVertexAttribBinding(7, 1);
+    glBindVertexBuffer(1, history_buffers[0], 0, sizeof(HistoryRecord));
+
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     // A mapping backed by an owned buffer cannot outlive its VAO generation.
-    if (!vao && (buffers[0] || buffers[1]))
+    if (!vao && (buffers[0] || buffers[1] || history_buffers[0] || history_buffers[1]))
         return;
     const auto mappings = next->mapped;
+    const auto history_mappings = next->history_mapped;
     const auto name = vao;
     handle_ = billboards().insert(name, std::move(next));
     mappings_ = mappings;
+    history_mappings_ = history_mappings;
 }
 
 void apply_particle_blend(bool mark_coverage) {
@@ -171,8 +263,9 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
     Extent extent{};
     GLuint color = 0;
     if (inputs.size() != draw.textures.size() || !storage || draw.ring >= kRingFrames ||
-        !storage->mapped[draw.ring] || !storage->buffers[draw.ring] || !draw.count ||
-        draw.count > kMaxInstances || !color_attachment(target, 0, extent, color) ||
+        !storage->mapped[draw.ring] || !storage->buffers[draw.ring] ||
+        !storage->history_mapped[draw.ring] || !storage->history_buffers[draw.ring] ||
+        !draw.count || draw.count > kMaxInstances || !color_attachment(target, 0, extent, color) ||
         extent.width != draw.extent.width || extent.height != draw.extent.height ||
         !inputs[0].image ||
         (GBufferDiagnosticCapture::Current() &&
@@ -186,6 +279,13 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
         if (binding.image && !valid_sample(binding, color))
             return false;
     }
+    GLuint motion_image = 0;
+    if (draw.motion_target) {
+        motion_image =
+            Resources::sampled_name(draw.resources, draw.motion_target, ViewDimension::Image2D);
+        if (!valid_motion_target(motion_image, color, extent, inputs))
+            return false;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, target);
     glViewport(0, 0, static_cast<GLsizei>(extent.width), static_cast<GLsizei>(extent.height));
     glEnable(GL_DEPTH_TEST);
@@ -196,6 +296,7 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
     if (draw.cull_enabled)
         glDisable(GL_CULL_FACE);
 
+    ParticleMotionAttachment motion_attachment(target, motion_image);
     auto program = draw.program;
     std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
@@ -214,6 +315,7 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
     glBindVertexArray(storage->vao);
     PreserveReplayObject(ReplayObjectKind::VertexArray, storage->vao);
     glBindVertexBuffer(0, storage->buffers[draw.ring], 0, sizeof(InstanceRecord));
+    glBindVertexBuffer(1, storage->history_buffers[draw.ring], 0, sizeof(HistoryRecord));
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
         // All emitter kinds share this original batch, not separate emitter draws.
         // The generated quad has four vertices; instance data remains in the live ring.
@@ -226,8 +328,13 @@ bool Gl::draw_particles(const ParticleDraw& draw, std::span<const TextureBinding
                                 .provenance = DiagnosticProvenance::Mesh,
                                 .generated_mesh = "particles/instanced-billboards"});
     }
-    Luminumbra::Rendering::AttributedGl::Submit(
-        glDrawArraysInstanced, GLenum{GL_TRIANGLE_STRIP}, 0, 4, static_cast<GLsizei>(draw.count));
+    const bool geometry_points = draw.topology == ParticleTopology::GeometryPoints;
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstanced,
+                                                geometry_points ? GLenum{GL_POINTS}
+                                                                : GLenum{GL_TRIANGLE_STRIP},
+                                                0,
+                                                geometry_points ? 1 : 4,
+                                                static_cast<GLsizei>(draw.count));
     glBindVertexArray(0);
 
     glBindTextures(0, dust_lighting ? 4 : 1, nullptr);

@@ -26,9 +26,16 @@ python3 -B tools/perf/report_perf_levers.py build/lever-run/perf-lever-timing.js
 The QA client writes `perf-lever-timing.json` (schema
 `luminumbra.perf_lever_timing.v1`) alongside `last-known-runtime.json`,
 `streaming-telemetry.json` and `shutdown.json`. The Python tool writes
-`perf-lever-deltas.json` (schema `luminumbra.perf_lever_deltas.v1`). Exit 0
-means every lever had evidence, 1 leaves valid results in `levers` and reasons
-in `refused`, and 2 indicates unreadable or structurally invalid input.
+`perf-lever-deltas.json` (schema `luminumbra.perf_lever_deltas.v1`). Both files
+and the client log identify the adapter in `gl_renderer` with `vendor`,
+`renderer`, `version` and a boolean `software` flag.
+
+Exit 0 means all levers passed. Exit 1 preserves measured deltas in `levers`
+and lists `regressions` and `refused` attributions. Exit 2 means invalid input
+or an ineligible adapter. For structural fixtures only, pass
+`--allow-software-renderer` to both the client and the report tool to inspect
+software or Mesa D3D12 runs. The tool still requires a complete adapter record
+and checks that all runs in a mirrored ladder sweep use the same adapter.
 
 The scenario creates one `flat_lands` world with seed `424242`, settles uploads,
 then holds the simulation tick and material animation time. It disables far

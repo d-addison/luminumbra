@@ -896,25 +896,32 @@ class NamedPassWiring(unittest.TestCase):
     def test_sky_lut_objects_are_labelled_after_their_first_bind(self):
         # glObjectLabel is skipped for a generated name that was never bound, so a
         # label placed between glGen and glBind leaves the object unnamed in captures.
-        source = read(CLIENT / 'rendering/SkyAtmosphereLut.ipp')
-        sites = list(re.finditer(r'glGen(Buffers|Textures)\(1,\s*&([\w.]+)\);', source))
-        self.assertEqual(len(sites), 4, 'name every new sky LUT allocation here')
-        for site in sites:
-            kind, name = site.groups()
-            bind, identifier = (('glBindBuffer', 'GL_BUFFER') if kind == 'Buffers'
-                                else ('glBindTexture', 'GL_TEXTURE'))
-            end = source.find('\n}\n', site.end())
-            body = source[site.end():end]
-            with self.subTest(name=name):
-                bound = re.search(re.escape(bind) + r'\([^;]*\b' + re.escape(name) + r'\);', body)
-                self.assertIsNotNone(bound, f'{name}: bind after generation')
-                labelled = re.search(r'label_gl_object\(\s*' + identifier + r',\s*' + re.escape(name) + r'\s*,', body)
-                self.assertIsNotNone(labelled, f'{name}: label the object')
-                self.assertGreater(labelled.start(), bound.start(), f'{name}: label after the first bind')
+        backend = CLIENT / 'rendering/rhi/gl'
+        source = read(backend / 'Atmosphere.cpp')
+        self.assertEqual(source.count('glGenBuffers('), 1)
+        self.assertNotIn('glGenTextures(', source)
+        deferred = block(source, 'bool allocate()')
+        self.assertLess(deferred.index('glGenBuffers(1, &buffer)'),
+                        deferred.index('glBindBuffer(GL_COPY_WRITE_BUFFER, buffer)'))
+        self.assertLess(deferred.index('glBindBuffer(GL_COPY_WRITE_BUFFER, buffer)'),
+                        deferred.index('label_gl_object(GL_BUFFER, buffer, "sky.lut.deferred_readback")'))
+        self.assertIn('m_output.allocate(kSkyViewBytes, "sky.lut.compute_ssbo")', source)
+        storage = block(read(backend / 'Compute.cpp'), 'bool StorageBuffer::allocate(')
+        self.assertLess(storage.index('glBindBuffer(GL_SHADER_STORAGE_BUFFER, name)'),
+                        storage.index('label_gl_object(GL_BUFFER, name, label)'))
+        for label in ('transmittance', 'multiscatter', 'skyview'):
+            self.assertIn(f'"sky.lut.{label}"', source)
+        self.assertEqual(block(source, 'bool Atmosphere::ensure_textures(').count('allocate_texture('), 3)
+        self.assertIn('.debug_label = shape.label', block(source, 'TextureHandle allocate_texture('))
+        registry = read(backend / 'ResourceStorage.cpp')
+        create = compact(block(registry, 'RenderResourceRegistry::create_texture('))
+        self.assertIn('glBindTexture(target, gl_id)', block(registry, 'bool allocate_texture_storage('))
+        self.assertLess(create.index('allocate_texture_storage(owned.gl_id, owned.desc)'),
+                        create.index('label_gl_object( GL_TEXTURE, owned.gl_id, desc.debug_label'))
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
-        build = block(shader, 'Rhi::Program Shader::buildProgram(')
+        build = block(shader, 'Shader::buildProgram(')
         self.assertIn('Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem())', build)
         self.assertIn('Rhi::Program::graphics(', build)
         build = block(read(CLIENT / 'rendering/rhi/gl/Program.cpp'), 'Program Program::graphics(')
@@ -1550,7 +1557,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_shader('),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_lighting_pass->init_shader('),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::init_shader'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::init_shader'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_debug_view_pass->init_shader('),
         ('rendering/passes/SsaoPass.cpp', 'SsaoPass::init_shaders'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ssao_pass->init_shaders('),
@@ -1564,16 +1571,15 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
         ('rendering/passes/FoliagePass.cpp', 'compile_compute_program'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'compile_compute'):
+        ('rendering/rhi/gl/Atmosphere.cpp', 'compile_compute'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::ensure_skyview_compute_resources'):
+        ('rendering/rhi/gl/Atmosphere.cpp', 'Atmosphere::ensure_skyview_compute_resources'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::prewarm_gpu_compute'):
+        ('rendering/rhi/gl/Atmosphere.cpp', 'Atmosphere::ensure_base_programs'):
             ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::build_sky_lut_gpu_init'):
-            ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
-        ("rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup"):
-            ("startup", "main_client.cpp", "main", "g_loading_visualizer->Startup("),
+        ("rendering/rhi/gl/LoadingDraw.cpp", "LoadingDraw::startup"):
+            ("startup", "rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup",
+             "m_loading.startup("),
         ('rendering/passes/FroxelPass.cpp', 'FroxelPass::ensure_initialized'):
             ("prewarm", 'm_froxel_pass->prewarm('),
         ('rendering/passes/GlassOitPass.cpp', 'GlassOitPass::build_accum_shader'):
@@ -1592,11 +1598,11 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
         ('rendering/rhi/gl/DiagnosticTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::SurfaceState::variant'):
             ("exempt", 'Opt-in diagnostic surface variant; developer diagnostics are off by default.'),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::begin_frame'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::begin_frame'):
             ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
-        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::execute'):
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::execute'):
             ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
@@ -1664,6 +1670,8 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertLess(prewarm.index("if (ctx.frozen_replay)"), prewarm.index("group.prewarm(*this, ctx);"))
 
     def test_direct_entry_and_menu_prewarm_before_the_first_frame(self):
+        main = block(mask_cpp(read(CLIENT / "main_client.cpp")), "int main(")
+        self.assertIn("g_loading_visualizer->Startup(", main)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         startup = compact(mask_cpp(block(pipeline, "bool RenderPipeline::startup(")))
         # Menu previews, runtime boot and direct world entry can all render without
@@ -2460,7 +2468,7 @@ class FrameAttributionWiring(unittest.TestCase):
         compute_factory = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"),
                                 "ComputeProgramResult CreateCachedComputeProgram(")
         self.assertIn("Phase::ShaderLoad", compute_factory)
-        for path, marker in (("rendering/SkyAtmosphereLut.ipp", "Rhi::Program compile_compute("),
+        for path, marker in (("rendering/rhi/gl/Atmosphere.cpp", "Program compile_compute("),
                              ("rendering/passes/LuminanceMeterPass.cpp", "Rhi::Program create_compute_program("),
                              ("rendering/passes/FoliagePass.cpp", "Rhi::Program compile_compute_program(")):
             wrapper = block(read(CLIENT / path), marker)
@@ -2473,7 +2481,7 @@ class FrameAttributionWiring(unittest.TestCase):
         device = read(CLIENT / "rendering/rhi/gl/GraphicsDevice.cpp")
         self.assertRegex(block(device, "bool draw_ui("), r"AttributedGl::Submit\(\s*glDrawElements,")
         shader = read(CLIENT / "rendering/Shader.cpp")
-        self.assertIn("Phase::ShaderLoad", block(shader, "Rhi::Program Shader::buildProgram("))
+        self.assertIn("Phase::ShaderLoad", block(shader, "Shader::buildProgram("))
         self.assertIn("m_program.use();", block(shader, "void Shader::use()"))
         backend = read(CLIENT / "rendering/rhi/gl/Program.cpp")
         self.assertIn("bind_program(m_handle);", block(backend, "void Program::use()"))
@@ -2584,9 +2592,6 @@ class FrameAttributionWiring(unittest.TestCase):
             ("rendering/passes/FoliagePass.h", ("m_compute_prog", "m_prefix_prog")),
             ("rendering/passes/FroxelPass.h", ("m_inject_program", "m_integrate_program")),
             ("rendering/passes/LuminanceMeterPass.h", ("m_reduce_program",)),
-            ("rendering/SkyAtmosphereLut.h", ("m_skyview_compute_prog",
-                                           "m_transmittance_compute_prog",
-                                           "m_multiscatter_compute_prog")),
         ):
             source = read(CLIENT / path)
             for member in members:
@@ -2596,8 +2601,16 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("AttributedGl::DeleteProgram(glDeleteProgram, native)", storage)
         programs = read(CLIENT / "rendering/rhi/gl/UiPrograms.cpp")
         self.assertIn("EnumArray<Program, ProgramId>", programs)
-        self.assertIn("const Rhi::Program& prog",
-                      read(CLIENT / "rendering/SkyAtmosphereLut.ipp"))
+        atmosphere = read(CLIENT / "rendering/rhi/Atmosphere.h")
+        for member in ("m_skyview_compute_prog", "m_transmittance_compute_prog",
+                       "m_multiscatter_compute_prog"):
+            self.assertIn(f"Program {member}{{}};", atmosphere)
+        backend = read(CLIENT / "rendering/rhi/gl/Atmosphere.cpp")
+        self.assertIn("dispatch_lut(const Program& program", backend)
+        self.assertIn("Gl::dispatch({.program = program.handle()", block(backend, "bool dispatch_lut("))
+        self.assertIn("m_atmosphere.prewarm(kAtmosphereKernels)",
+                      block(read(CLIENT / "rendering/SkyAtmosphereLut.ipp"),
+                            "void SkyAtmosphereLut::prewarm_gpu_compute("))
         # Helpers must not erase the retained bit by converting creation to GLuint.
         for path in CLIENT.rglob("*"):
             if path.suffix in (".cpp", ".h", ".ipp"):
@@ -4298,9 +4311,10 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("m_far_world_paired ? &m_far_world_pair_taau : nullptr", stage)
         execute = compact(block(read(CLIENT / "rendering/passes/TaauPass.cpp"), "void TaauPass::execute("))
         self.assertIn("const auto& [scene, depth, quad] = inputs.shared", execute)
-        bindings = block(execute, "const Rhi::SampledTexture textures[]")
+        bindings = block(execute, "std::to_array<Rhi::SampledTexture>")
         self.assertEqual(re.findall(r'\{"(\w+)"', bindings),
-                         ["u_current", "u_history", "u_motion", "u_sceneDepth"])
+                         ["u_current", "u_history", "u_motion", "u_sceneDepth",
+                          "u_reactive", "u_composition", "u_disocclusion"])
         self.assertIn('{"u_sceneDepth", depth}', bindings)
         self.assertIn(".textures = textures", execute)
 
@@ -4350,7 +4364,8 @@ class CloudRenderingWiring(unittest.TestCase):
         accumulation = main[main.index(early) + len(early) + 1:]
         offscreen = re.search(r"if \((histUV.x < .*?)\)\s*\{", accumulation).group(1)
         self.assertFalse(cpp_expression(offscreen, **{"histUV.x": 0.5, "histUV.y": 0.5}))
-        for x, y in ((-0.01, 0.5), (1.01, 0.5), (0.5, -0.01), (0.5, 1.01)):
+        for x, y in ((-0.01, 0.5), (1.0, 0.5), (1.01, 0.5),
+                     (0.5, -0.01), (0.5, 1.0), (0.5, 1.01)):
             self.assertTrue(cpp_expression(offscreen, **{"histUV.x": x, "histUV.y": y}))
         offscreen_body = block(accumulation, "if (" + offscreen + ")")
         self.assertEqual(accumulation.count("return;"), offscreen_body.count("return;"))
@@ -5151,7 +5166,10 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("presentation_clock().set_capture_tick(presentation_frames, 60);", drive)
         complete = compact(block(self.backend, "bool render_completed("))
         self.assertIn("actual_tick() != step.simulation_tick", complete)
-        self.assertIn("glGetError() != GL_NO_ERROR", complete)
+        self.assertIn("Rendering::Rhi::capture_error()", complete)
+        adapter = read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp")
+        self.assertEqual(compact(block(adapter, "bool capture_error(")),
+                         "return glGetError() != GL_NO_ERROR;")
         self.assertIn("width != kCapturePinnedWidth", complete)
         self.assertIn("height != kCapturePinnedHeight", complete)
         self.assertIn("heartbeat->fetch_add(1, std::memory_order_relaxed);", complete)
@@ -5166,7 +5184,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
                        ".ids.bin", ".draws.json", ".diagnostics.json", ".probe-"):
             self.assertIn(suffix, capture)
         self.assertIn("CaptureManifestPath(path)", capture)
-        self.assertIn("glGetError() != GL_NO_ERROR", capture)
+        self.assertIn("Rendering::Rhi::capture_error()", capture)
         self.assertLess(self.main.index("scenario_runner->onPostRenderCapture(deltaTime)"),
                         self.main.rindex("glfwSwapBuffers(window)"))
 
@@ -5524,21 +5542,24 @@ class WorldVisualSweepWiring(unittest.TestCase):
     def test_capture_and_analysis_refuse_partial_or_unaddressable_rgb_buffers(self):
         callback = block(self.capture, "deps.render_and_read =")
         measure = block(self.sweep, "void MeasureSweepFrame(")
-        for source, width, height, size in ((callback, "w", "h", "out_pixels.max_size()"),
-                                           (measure, "width", "height", "pixels.size()")):
-            checked = re.search(r"if \(([^{}]+(?:max_size|pixels.size)[^{}]+)\) \{", source)
-            self.assertIsNotNone(checked, "RGB storage must be checked before multiplication")
-            guard = checked.group(1)
-            guard = guard.replace(f"static_cast<std::size_t>({width})", width)
-            guard = guard.replace(f"static_cast<std::size_t>({height})", height)
-            guard = guard.replace("3u", "3")
-            for w, h, n, refused in ((0, 2, 12, True), (2, 0, 12, True),
-                                      (-1, 2, 12, True), (2, -1, 12, True),
-                                      (2, 2, 0, True), (2, 2, 11, True),
-                                      (2, 2, 12, False), (2, 2, 13, False),
-                                      (2**31-1, 2**31-1, 2**64-1, False),
-                                      (2**31-1, 2**31-1, 2**63-1, True)):
-                self.assertEqual(cpp_expression(guard, **{width: w, height: h, size: n}), refused)
+        self.assertIn("!Rendering::Rhi::read_backbuffer_rgb8(w, h, out_pixels)", callback)
+        adapter = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"),
+                        "bool read_backbuffer_rgb8(")
+        self.assertIn("if (!CapturePixelBytes(width, height, 3, bytes) || "
+                      "bytes > destination.max_size()) return false;", compact(adapter))
+        self.assertLess(adapter.index("destination.max_size()"), adapter.index("destination.resize("))
+        checked = re.search(r"if \(([^{}]+pixels.size[^{}]+)\) \{", measure)
+        self.assertIsNotNone(checked, "RGB storage must be checked before multiplication")
+        guard = checked.group(1).replace("static_cast<std::size_t>(width)", "width")
+        guard = guard.replace("static_cast<std::size_t>(height)", "height").replace("3u", "3")
+        for w, h, n, refused in ((0, 2, 12, True), (2, 0, 12, True),
+                                  (-1, 2, 12, True), (2, -1, 12, True),
+                                  (2, 2, 0, True), (2, 2, 11, True),
+                                  (2, 2, 12, False), (2, 2, 13, False),
+                                  (2**31-1, 2**31-1, 2**64-1, False),
+                                  (2**31-1, 2**31-1, 2**63-1, True)):
+            self.assertEqual(cpp_expression(guard, **{"width": w, "height": h, "pixels.size()": n}),
+                             refused)
 
 
 class ParticleContributorTests(unittest.TestCase):
@@ -5569,8 +5590,10 @@ class ParticleContributorTests(unittest.TestCase):
         self.assertLess(draw.index("capture->write_current("), draw.index("AttributedGl::Submit("))
         self.assertEqual(draw.count("capture->write_current("), 1)
         self.assertEqual(draw.count("AttributedGl::Submit("), 1)
-        self.assertIn("glDrawArraysInstanced,GLenum{GL_TRIANGLE_STRIP},0,4,static_cast<GLsizei>(draw.count)",
-                      re.sub(r"\s+", "", draw))
+        compact_draw = re.sub(r"\s+", "", draw)
+        self.assertIn("glDrawArraysInstanced,geometry_points?GLenum{GL_POINTS}:GLenum{GL_TRIANGLE_STRIP},"
+                      "0,geometry_points?1:4,static_cast<GLsizei>(draw.count)",
+                      compact_draw)
         # Both refusal paths keep the original identity but block publication.
         shared = read(CLIENT / "rendering/rhi/gl/DiagnosticTargets.cpp")
         current = block(shared, "void GBufferDiagnosticCapture::write_current(")
@@ -5603,7 +5626,7 @@ class ParticleContributorTests(unittest.TestCase):
                 self.assertEqual(cpp_expression(predicate, **{name: value}), expected)
         # Strip only diagnostic blocks, retaining the original color declaration.
         directive = "#ifdef LUMIN_DIAG_IDS\n"
-        self.assertEqual(shader.count(directive), 3)
+        self.assertEqual(shader.count(directive), 2)
         while directive in shader:
             start = shader.index(directive)
             end = shader.index("#endif\n", start) + len("#endif\n")
@@ -5611,7 +5634,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "2374f014f263999dd5134b0ae26070d3be54c3c2547f50f5e9310a7e7ca03184")
+                         "3accb87fa960df721ecd524af6ddf569e11b66595e96f04b68507c5a7a979eae")
         host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
         draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5625,7 +5648,7 @@ class ParticleContributorTests(unittest.TestCase):
         self.assertIn('apply_particle_blend(draw.target == draw.resources.fbo("lighting_fbo"));',
                       draw)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "b5881e26c32e5c54671770d3038a366a6df3f0836ccec3c052af63d3a9dacb08")
+                         "50d6bfb52ab9080c8ace37e639860eb1a189cce7fda222e310bef64b196125ca")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
@@ -5715,7 +5738,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
             shader = shader[:start] + shader[end:]
         self.assertNotIn("discard;", shader)
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "6eafc493e8dd5c644def485b7ba9893277f5cbd066b79105cc687002ae709492")
+                         "c037420b41a99fca706131615ac84b8b17026f3fc9d97429a75d9679975fa5e4")
         draw = self.draw()
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
         setup = draw.index("Shader* draw_shader = m_weather_shader.get();")
@@ -5729,7 +5752,7 @@ class WeatherOverlayContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_weather_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "3bb69638de5d081e3284b8bb22415cfc80ac72c4e428ea58e575db65a08aacdb")
+                         "bb2dc6c44e19422155eb2f4f12b406785a0b425e4e9228ab183140d405231974")
 
     def test_inactive_weather_and_missing_resources_skip_before_capture_setup(self):
         source = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
@@ -6008,7 +6031,7 @@ class ComparisonAtmosphereWiring(unittest.TestCase):
             body = block(capture, "void ScenarioRunnerImpl::" + function)
             assignment = "stats.atmosphere = ResolvedAtmosphereToJson(renderPipeline);"
             self.assertIn(assignment, body)
-            self.assertLess(body.index("glReadPixels("), body.index(assignment))
+            self.assertLess(body.index("!readScenarioPixels("), body.index(assignment))
             self.assertLess(body.index(assignment), body.index("writeScenarioPixels("))
         for file, function in (("WeatherVisual.cpp", "WeatherPixelStatsToJson("),
                                ("TimeOfDaySeasonSweep.cpp", "TimeOfDayPixelStatsToJson(")):
@@ -6080,18 +6103,18 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
             self.assertIn("abort();", block(self.targets, marker))
 
     def test_partial_snapshot_display_preserves_strict_publication_identity(self):
-        source = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
-        finish = block(block(source, "class DebugViewPass::Frame"), "void finish(")
+        source = read(CLIENT / "rendering/rhi/gl/DebugView.cpp")
+        finish = block(block(source, "class DebugView::Frame"), "void finish(")
         self.assertIn("const bool ready = capture_->snapshot_ready();", finish)
         self.assertIn("identity_complete = capture_->complete();", finish)
         self.assertLess(finish.index("snapshot_ready()"), finish.index("capture_.reset()"))
         self.assertIn("return;", block(finish, "if (!ready)"))
         self.assertNotIn("if (!complete)", finish)
-        gather = block(source, "void DebugViewPass::finish_frame(")
+        gather = block(source, "void DebugView::finish_frame(")
         self.assertIn('"Identity snapshot (incomplete coverage)"', gather)
-        inspect = block(source, "void DebugViewPass::inspect_snapshot(")
+        inspect = block(source, "void DebugView::inspect_snapshot(")
         self.assertIn('{"identity_complete", m_snapshot->identity_complete}', inspect)
-        self.assertIn("m_snapshot->identity_complete && kind != ProducerKind::Unsupported", gather)
+        self.assertIn("m_snapshot->identity_complete && kind != Pass::ProducerKind::Unsupported", gather)
         readback = block(read(CLIENT / "rendering/DiagnosticReadback.h"),
                          "class DiagnosticFrameCapture")
         self.assertIn("return scope_ ? scope_->complete() : identity_complete_;", readback)
@@ -6152,7 +6175,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
 
     def test_uninstrumented_capture_wraps_original_fragment_and_separates_cache_modes(self):
         shader = block(read(CLIENT / "rendering/Shader.cpp"),
-                       "Rhi::Program Shader::buildProgram(")
+                       "Shader::buildProgram(")
         self.assertIn('"LUMIN_DIAG_ZERO_IDS 1"', shader)
         rename = block(shader, "if (zero_ids && source == &fragmentCode)")
         self.assertIn('defines.emplace_back("main lumin_diagnostic_original_main")', rename)
@@ -6213,7 +6236,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.lighting = read(ROOT / "res/shaders/lighting_pass.frag")
         self.fragment = read(ROOT / "res/shaders/g_buffer.frag")
         self.overlay = read(ROOT / "res/shaders/debug_view.frag")
-        self.debug = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
+        self.debug = read(CLIENT / "rendering/rhi/gl/DebugView.cpp")
         self.gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
 
     def test_shadow_filter_keeps_scalar_taps(self):
@@ -6406,8 +6429,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         attach = block(self.debug, "void attach(")
         detach = block(self.debug, "void detach()")
         self.assertIn("glPolygonMode(GL_FRONT_AND_BACK, view == Overdraw ? GL_FILL : GL_LINE);", attach)
-        self.assertIn("DebugViewPass::replay_depth_policy();", attach)
-        self.assertIn("glDepthMask(GL_FALSE);", block(self.debug, "void DebugViewPass::replay_depth_policy()"))
+        self.assertIn("DebugView::replay_depth_policy();", attach)
+        self.assertIn("glDepthMask(GL_FALSE);", block(self.debug, "void DebugView::replay_depth_policy()"))
         self.assertLess(attach.index("std::make_unique<ReplayStateGuard>"),
                         attach.index("glPolygonMode("))
         self.assertIn('entry.shader->setInt("u_surfaceMode", view == Wireframe ? RawFinite : view);',
@@ -6416,14 +6439,14 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                       self.fragment)
         self.assertIn("replay_guard.reset();", detach)
         self.assertLess(detach.index("glFramebufferTexture2D("), detach.index("replay_guard.reset();"))
-        policy = block(self.debug, "void DebugViewPass::replay_depth_policy()")
+        policy = block(self.debug, "void DebugView::replay_depth_policy()")
         self.assertIn("glDepthFunc(GL_GEQUAL);", policy)
         self.assertIn("glDepthMask(GL_FALSE);", policy)
         chunks = block(self.gbuffer, "void GBufferPass::geometry_pass_chunks(")
         self.assertLess(chunks.index("uniforms.Prepare(command)"),
                         chunks.index("DebugViewPass::replay_depth_policy();"))
         self.assertIn("replay.a >= texelFetch(gDepth, pixel, 0).r", self.overlay)
-        execute = block(self.debug, "void DebugViewPass::execute(")
+        execute = block(self.debug, "void DebugView::execute(")
         self.assertIn("overlay_guard = std::make_unique<ReplayStateGuard>", execute)
         self.assertIn("GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE", execute)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -6462,7 +6485,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                           "glBlendFuncSeparatei(6, GL_ONE, GL_ONE, GL_ONE, GL_ONE);",
                           "glBlendEquationSeparatei(6, GL_FUNC_ADD, GL_FUNC_ADD);"):
             self.assertIn(statement, additive)
-        policy = block(self.debug, "void DebugViewPass::replay_depth_policy()")
+        policy = block(self.debug, "void DebugView::replay_depth_policy()")
         self.assertIn("glDisable(GL_DEPTH_TEST);", block(policy,
                       "if (controls().surface_owner->m_surface->view == Overdraw)"))
         self.assertIn("glDepthMask(GL_FALSE);", policy)
@@ -6491,20 +6514,22 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("texelFetch(gContribution, pixel, 0).r", count)
         for source in ("gAlbedo", "gDepth", "gPosition", "gNormalMaterial"):
             self.assertNotIn(source, count)
-        legend = block(self.debug, "std::string_view DebugViewPass::contribution_legend(")
+        legend = block(read(CLIENT / "rendering/passes/DebugViewPass.cpp"),
+                       "std::string_view DebugViewPass::contribution_legend(")
         for label in ("depth test OFF", ">=16=cyan saturation", "authored/impostor/forward/sky unavailable"):
             self.assertIn(label, legend)
 
     def test_overdraw_inspection_reads_one_live_top_left_pixel_and_refuses_stale_values(self):
         count = block(self.overlay, "if (u_mode == 37)")
-        execute = block(self.debug, "void DebugViewPass::execute(")
-        begin = block(self.debug, "DebugViewPass::begin_frame(")
-        geometry = block(begin, "if (geometry_requested())")
+        execute = block(self.debug, "void DebugView::execute(")
+        begin = block(self.debug, "DebugView::begin_frame(")
+        geometry = block(begin, "if (Pass::geometry_requested())")
         self.assertIn("return {};", geometry)
         self.assertNotIn("inspect_requested", geometry)
-        self.assertLess(begin.index("if (geometry_requested())"),
+        self.assertLess(begin.index("if (Pass::geometry_requested())"),
                         begin.index("std::exchange(control.inspect_requested, false)"))
-        self.assertIn("mode() == Overdraw && std::exchange(controls().inspect_requested, false)", execute)
+        self.assertIn("!ctx.frozen_replay && view == Overdraw && "
+                      "std::exchange(controls().inspect_requested, false)", compact(execute))
         self.assertNotIn("inspector_open", execute)
         self.assertIn("all(equal(ivec2(gl_FragCoord.xy), ivec2(0)))", count)
         self.assertIn("texelFetch(gContribution, ivec2(u_pixelX, u_pixelY), 0).r", count)
@@ -6512,26 +6537,29 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("static_cast<int>(ctx.internal_h()) - 1 - controls().y", execute)
         self.assertIn("contribution_extent(ctx.internal_w(), ctx.internal_h())", execute)
         self.assertIn("glNamedBufferSubData(m_snapshot->sample_buffer, 0, sizeof(empty), &empty);", execute)
-        self.assertIn("read_inspector_pixel(m_snapshot->sample_buffer, pixel);", execute)
-        self.assertIn("if (pixel.normal_depth[3] == 1.0f)", execute)
+        self.assertIn("Gl::read_inspector_pixel(m_snapshot->sample_buffer, pixel)", execute)
+        self.assertIn("pixel.normal_depth[3] == 1.0f", execute)
         self.assertIn("Overdraw count >=16 (saturated); depth test OFF", execute)
         self.assertIn("Overdraw count unavailable (producer, target or selected pixel)", execute)
-        self.assertIn('if (mode() != Overdraw || !controls().result.starts_with("Overdraw count "))', execute)
-        self.assertIn("controls().result.clear();", block(execute, "if (mode() != Overdraw"))
+        self.assertIn('if (view != Overdraw || !controls().result.starts_with("Overdraw count "))', execute)
+        self.assertIn("controls().result.clear();", block(execute, "if (view != Overdraw"))
         self.assertLess(execute.index("glNamedBufferSubData("), execute.index("AttributedGl::Submit("))
-        self.assertLess(execute.index("glMemoryBarrier("), execute.index("read_inspector_pixel("))
+        self.assertLess(execute.index("AttributedGl::Submit("), execute.index("Gl::read_inspector_pixel("))
+        readback = block(self.debug, "bool Gl::read_inspector_pixel(")
+        self.assertIn("GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT", readback)
+        self.assertLess(readback.index("glMemoryBarrier("), readback.index("glGetBufferSubData("))
 
     def test_replay_refusal_matrix_precedes_every_allocation_and_gl_call(self):
         import itertools
 
-        scope = block(self.debug, "DebugViewPass::SurfaceFrame::SurfaceFrame(")
+        scope = block(self.debug, "DebugView::SurfaceFrame::SurfaceFrame(")
         guard = re.search(r"if \((.*?)\) \{\s*return;", scope, re.S)
         self.assertIsNotNone(guard)
         for requested, selected_replay, replay, frozen, capture, owner in itertools.product(
                 (False, True), repeat=6):
             actual = cpp_expression(guard.group(1), **{
-                "geometry_requested()": requested,
-                "replay_mode(geometry_view())": selected_replay, "replay": replay,
+                "Pass::geometry_requested()": requested,
+                "Pass::replay_mode(Pass::geometry_view())": selected_replay, "replay": replay,
                 "ctx.frozen_replay": frozen, "GBufferDiagnosticCapture::Current()": capture,
                 "control.surface_owner": owner})
             self.assertEqual(actual, not requested or selected_replay != replay
@@ -6548,8 +6576,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertEqual(replay.count(producer), 1)
 
     def test_snapshot_lifecycle_keeps_current_context_and_single_lease_check(self):
-        begin = block(self.debug, "DebugViewPass::begin_frame(")
-        finish = block(self.debug, "void DebugViewPass::end_frame(")
+        begin = block(self.debug, "DebugView::begin_frame(")
+        finish = block(self.debug, "void DebugView::end_frame(")
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         dispatch = block(pipeline, "void RenderPipeline::dispatch_stages(")
         self.assertIn("auto diagnostic_frame =", dispatch)
@@ -6570,8 +6598,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertNotIn('capture->unsupported("authored_static_surface")', self.gbuffer)
 
     def test_fresh_live_overlays_prepare_and_restore_bounded_inspector_storage(self):
-        execute = block(self.debug, "void DebugViewPass::execute(")
-        prepare = block(self.debug, "bool DebugViewPass::prepare_inspector_storage()")
+        execute = block(self.debug, "void DebugView::execute(")
+        prepare = block(self.debug, "bool DebugView::prepare_inspector_storage()")
         self.assertIn("if (contribution_view && !prepare_inspector_storage())", execute)
         refusal = block(execute, "if (contribution_view && !prepare_inspector_storage())")
         self.assertEqual(compact(refusal), "return;")
@@ -6586,7 +6614,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                     for contribution in (False, True):
                         self.assertEqual(cpp_expression(predicate, **{
                             "controls().enabled": enabled, "controls().wireframe": wireframe,
-                            "mode()": mode, "DrawId": 6, "contribution_view": contribution}),
+                            "view": mode, "DrawId": 6, "contribution_view": contribution}),
                             (enabled or wireframe) and mode >= 6 and not contribution)
         self.assertIn("InspectorStorageBinding bindings;", prepare)
         self.assertIn("if (m_snapshot->sample_buffer == 0)", prepare)
@@ -6605,7 +6633,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         execute.index("AttributedGl::Submit("))
 
     def test_per_frame_mode_update_retains_storage_for_the_wireframe_toggle(self):
-        setter = block(self.debug, "void DebugViewPass::set_mode(")
+        host = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
+        self.assertIn("m_view.release_if_disabled();", block(host, "void DebugViewPass::set_mode("))
+        setter = block(self.debug, "void DebugView::release_if_disabled(")
         guard = re.search(r"if \((.*?)\) \{", setter).group(1)
         for snapshot in (False, True):
             for enabled in (False, True):
@@ -6660,7 +6690,11 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("ctx.exposure = m_frame_lighting_ctx.exposure;", final)
         self.assertIn("m_bloom_quality", final)
         preview = read(CLIENT / "rendering/static_preview/StaticRenderer.cpp")
-        self.assertLess(preview.index("impl.post.execute("), preview.index("glReadPixels("))
+        self.assertLess(preview.index("impl.post.execute("), preview.index("impl.host.read_frame("))
+        adapter = read(CLIENT / "rendering/rhi/gl/StaticPreview.cpp")
+        capture = block(adapter, "void StaticPreview::read_frame(")
+        self.assertLess(capture.index("glReadBuffer(GL_COLOR_ATTACHMENT0)"),
+                        capture.index("glReadPixels("))
 
     def test_display_probes_run_the_production_post_shader(self):
         directory = ROOT / "test/rendering"
@@ -7370,22 +7404,25 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
     def setUp(self):
         self.source = read(CLIENT / "rendering/TerrainCoverageCapture.cpp")
         self.capture = block(self.source, "bool RenderPipeline::capture_terrain_coverage(")
-        self.replay = block(self.source, "bool CaptureFog(")
+        self.adapter = read(CLIENT / "rendering/rhi/gl/CoverageCapture.cpp")
+        self.sources = block(self.adapter, "bool capture_coverage_sources(")
+        self.replay = block(self.adapter, "bool CaptureFog(")
+        self.writer = block(self.source, "bool WriteCoveragePlane(")
 
     def test_manifest_retains_lighting_sources_and_uploaded_uniform_snapshots(self):
-        capture = compact(self.capture)
+        capture = re.sub(r"\(\s+", "(", compact(self.capture))
         records = (
             'receipt["lighting_sources"] = std::move(sources);',
-            'receipt["lighting_uniforms"] = CaptureUniforms('
-            'm_lighting_pass ? m_lighting_pass->shader().get() : nullptr);',
-            'receipt["fog_uniforms"] = CaptureUniforms('
-            'm_aerial_pass ? m_aerial_pass->shader().get() : nullptr);',
+            'receipt["lighting_uniforms"] = Rhi::capture_coverage_uniforms('
+            'ProgramOf(m_lighting_pass ? m_lighting_pass->shader().get() : nullptr));',
+            'const auto aerial = ProgramOf(m_aerial_pass ? m_aerial_pass->shader().get() : nullptr);',
+            'receipt["fog_uniforms"] = Rhi::capture_coverage_uniforms(aerial);',
         )
         for record in records:
             with self.subTest(record=record):
                 self.assertIn(record, capture)
                 self.assertLess(capture.index(record), capture.index('receipt["complete"] = true'))
-        uniforms = block(self.source, "Json CaptureUniforms(")
+        uniforms = block(self.adapter, "Json capture_coverage_uniforms(")
         for readback in ("glGetActiveUniform(", "glGetUniformfv(", "glGetUniformiv("):
             self.assertIn(readback, uniforms)
         refusal = block(self.capture, 'if (receipt["lighting_uniforms"].contains("status")')
@@ -7407,14 +7444,16 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertEqual(assignments.get(field), expression)
                 self.assertLess(self.capture.index(f"context.{field} ="),
-                                self.capture.index("CaptureTexture("))
+                                self.capture.index("Rhi::capture_coverage_sources("))
                 self.assertGreater(cpp_expression(assignments[field], **{expression: handle}), 0)
         for name, field in (("lit-scene", "lit_scene_color"), ("opaque-scene", "opaque_scene"),
                             ("sky-view", "sky_view_lut"), ("transmittance", "transmittance_lut")):
-            self.assertIn(f'"{name}", context.{field}.id', compact(self.capture))
-        texture = block(self.source, "bool CaptureTexture(")
-        self.assertIn('{"texture", texture}', texture)
-        self.assertIn('{"status", "captured"}', texture)
+            self.assertIn(f'"{name}", context.{field}.id', compact(self.sources))
+        texture = block(self.adapter, "bool CaptureTexture(")
+        self.assertIn("!write({name, texture, extent,", compact(texture))
+        self.assertIn("WriteCoveragePlane(out_dir, plane, sources)", self.capture)
+        self.assertIn('{"texture", plane.texture}', self.writer)
+        self.assertIn('{"status", "captured"}', self.writer)
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         lighting = block(pipeline, "RenderContext RenderPipeline::make_lighting_context(")
         for field in owners:
@@ -7422,7 +7461,7 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertIn("m_frame_lighting_ctx = make_lighting_context(camera);", pipeline)
 
     def has_storage(self, texture, allocated=True, width=8, height=8, depth=1, error=0):
-        helper = block(self.source, "bool HasTextureStorage(")
+        helper = block(self.adapter, "bool HasTextureStorage(")
         guard = re.search(r"if \((.*?)\) \{", compact(helper)).group(1)
         self.assertIn("return false;", block(helper, "if ("))
         if cpp_expression(guard, texture=texture, **{
@@ -7445,11 +7484,13 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
                         self.replay.index("FogReadback restore;"))
         self.assertLess(self.replay.index("FogReadback restore;"),
                         self.replay.index("AttributedGl::Submit("))
-        self.assertIn("if (!m_sky_lut.ready() || !CaptureFog(", compact(self.capture))
-        refusal = block(self.capture, "if (!m_sky_lut.ready()")
-        self.assertEqual(compact(refusal), "return false;")
-        self.assertLess(self.capture.index("if (!m_sky_lut.ready()"),
-                        self.capture.index('receipt["complete"] = true'))
+        capture = compact(self.capture)
+        self.assertIn("if (aerial_available && !m_sky_lut.ready()) return false;", capture)
+        self.assertLess(capture.index("!m_sky_lut.ready()"), capture.index("Rhi::capture_coverage_sources("))
+        self.assertIn("if (program && !CaptureFog(write, program, context, froxel)) return false;",
+                      compact(self.sources))
+        self.assertLess(capture.index("if (!Rhi::capture_coverage_sources("),
+                        capture.index('receipt["complete"] = true'))
         available = re.search(r"const bool aerial_available =\s*(.*?);", self.capture, re.S).group(1)
         self.assertNotIn("m_sky_lut.ready()", available)
         # Each required slot: zero name, generated/deleted name, or empty storage.
@@ -7464,8 +7505,8 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertTrue(all(self.has_storage(handle) for handle in (11, 13, 14)))
 
     def test_volume_is_required_only_when_uploaded_shader_mode_samples_it(self):
-        self.assertIn('glGetUniformLocation(shader.Id(), "u_volumetricMode")', self.replay)
-        self.assertRegex(compact(self.replay), r"glGetUniformiv\(\s*shader.Id\(\), .*?&volumetric_mode\);")
+        self.assertIn('glGetUniformLocation(program, "u_volumetricMode")', self.replay)
+        self.assertIn("glGetUniformiv(program, location, &volumetric_mode);", self.replay)
         guard = re.search(r"if \((glGetError\(\).*?)\) \{", compact(self.replay)).group(1)
         self.assertEqual(compact(block(self.replay, "if (glGetError()")), "return false;")
         self.assertLess(self.replay.index(guard), self.replay.index("FogReadback restore;"))
@@ -7492,13 +7533,14 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertNotIn("screen_quad_vao", available)
 
     def test_optional_absence_stays_unavailable(self):
-        texture = block(self.source, "bool CaptureTexture(")
-        absent = compact(block(texture, "if (texture == 0)"))
-        self.assertEqual(absent, 'sources[name] = {{"status", "unavailable"}}; return true;')
+        texture = block(self.adapter, "bool CaptureTexture(")
+        self.assertEqual(compact(block(texture, "if (texture == 0)")), "return write({name});")
+        absent = compact(block(self.writer, "if (!plane.texture)"))
+        self.assertEqual(absent, 'source = {{"status", "unavailable"}}; return true;')
         self.assertLess(texture.index("if (texture == 0)"), texture.index("glGetTextureLevelParameteriv("))
-        unavailable = block(self.capture, "if (aerial_available)")
-        self.assertIn("CaptureFog(", unavailable)
-        self.assertIn('sources["aerial"] = {{"status", "unavailable"}};', self.capture)
+        self.assertIn("aerial_available ? aerial : Rhi::ProgramHandle{}", self.capture)
+        self.assertIn('if (!aerial_available) sources["aerial"] = {{"status", "unavailable"}};',
+                      compact(self.capture))
         available = re.search(r"const bool aerial_available =\s*(.*?);", self.capture, re.S).group(1)
         for mask in range(16):
             flags = [bool(mask & (1 << bit)) for bit in range(4)]
@@ -7517,10 +7559,18 @@ class TerrainCaptureResourceWiring(unittest.TestCase):
         self.assertIn(".preserve_for_replay = true", integrate)
         adapter = compact(read(CLIENT / "rendering/rhi/gl/Compute.cpp"))
         self.assertIn("if (uses(view.after, NextUse::Sample)) out.barriers |= GL_TEXTURE_FETCH_BARRIER_BIT;", adapter)
-        barrier = self.capture.index("glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT)")
+        self.assertIn("m_froxel_pass->integrated_texture()", self.capture)
+        self.assertIn("Gl::copy_image_name(integrated, ViewDimension::Volume3D, ImageFormat::Rgba16Float)",
+                      compact(self.sources))
+        self.assertIn("if (integrated && !froxel) return false;", compact(self.sources))
+        copy = block(read(CLIENT / "rendering/rhi/gl/Compute.cpp"), "u32 Gl::copy_image_name(")
+        self.assertLess(copy.index("images().find(handle)"), copy.index("glMemoryBarrier("))
+        self.assertLess(copy.index("glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT)"),
+                        copy.index("return slot->object;"))
+        barrier = self.sources.index("Gl::copy_image_name(")
         for name in ("fog-inscatter", "fog-transmittance"):
-            self.assertLess(barrier, self.capture.index(f'"{name}"'))
-        self.assertLess(barrier, self.capture.index("CaptureFog("))
+            self.assertLess(barrier, self.sources.index(f'"{name}"'))
+        self.assertLess(barrier, self.sources.index("CaptureFog("))
         # The capture hook is after the finished render, before presentation.
         hook = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                      "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
@@ -7785,15 +7835,15 @@ class DiagnosticSnapshotStageWiring(unittest.TestCase):
         self.assertIn("DebugViewPass::controls().enabled)", dispatch)
 
     def test_snapshot_owns_distinct_lazy_contributor_storage_and_resets_both_planes(self):
-        source = read(CLIENT / "rendering/passes/DebugViewPass.cpp")
-        snapshot = block(source, "struct DebugViewPass::Snapshot")
+        source = read(CLIENT / "rendering/rhi/gl/DebugView.cpp")
+        snapshot = block(source, "struct DebugView::Snapshot")
         self.assertIn("DiagnosticTargets targets;", snapshot)
         self.assertIn("DiagnosticTargets contributors;", snapshot)
-        frame = compact(block(source, "class DebugViewPass::Frame"))
+        frame = compact(block(source, "class DebugView::Frame"))
         self.assertRegex(frame, r"std::make_unique<GBufferDiagnosticCapture>\(\s*"
                          r"pass\.m_snapshot->targets, pass\.m_snapshot->draws, "
                          r"&pass\.m_snapshot->contributors\)")
-        begin = block(source, "DebugViewPass::begin_frame(")
+        begin = block(source, "DebugView::begin_frame(")
         reset = "if (!m_snapshot->targets.reset() || !m_snapshot->contributors.reset())"
         self.assertIn('control.status = control.result = "Identity attachment still leased";',
                       block(begin, reset))
@@ -7836,8 +7886,14 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         self.assertIn("if (!WritePixelBufferPpm(path, width, height, pixels)) {", writer)
         self.assertIn("return false;", block(writer, "if (!WritePixelBufferPpm("))
         self.assertNotIn("std::ofstream", writer)
-        self.assertLess(writer.index("CapturePixelBytes(width, height, 3, bytes)"),
-                        writer.index("std::vector<unsigned char> pixels(bytes)"))
+        self.assertLess(writer.index("!Rendering::Rhi::read_backbuffer_rgb8("),
+                        writer.index("if (!WritePixelBufferPpm("))
+        adapter = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"),
+                        "bool read_backbuffer_rgb8(")
+        self.assertLess(adapter.index("CapturePixelBytes(width, height, 3, bytes)"),
+                        adapter.index("destination.resize(bytes)"))
+        self.assertIn("return read_pixels(WindowBackBuffer{extent}, {0, 0, extent}, "
+                      "PixelFormat::RGB8, destination);", compact(adapter))
         pixels = read(CLIENT / "rendering/PixelIo.cpp")
         checked = block(pixels, "bool WritePixelBufferPpm(")
         self.assertIn("const bool written = WritePixelBufferPpmStream(output, width, height, pixels);", checked)
@@ -8355,7 +8411,8 @@ class GlassRevealTargetWiring(unittest.TestCase):
 class GlassUniformLocationWiring(unittest.TestCase):
     def test_glass_resolves_the_selected_generation_once_before_the_pane_loop(self):
         adapter = read(CLIENT / "rendering/rhi/gl/GlassDraw.cpp")
-        draw = compact(block(adapter, "bool Gl::draw_glass("))
+        raw_draw = block(adapter, "bool Gl::draw_glass(")
+        draw = compact(re.sub(r"//[^\n]*", "", raw_draw))
         loop = "for (const GlassPaneItem& pane : draw.panes)"
         self.assertLess(draw.index("capture->variant(draw.diagnostic_source, false)->handle()"),
                         draw.index("bind_program(program);"))
@@ -8366,7 +8423,7 @@ class GlassUniformLocationWiring(unittest.TestCase):
                       "diagnostic_pane_locations, program)", draw)
         self.assertEqual(draw.count("pane_locations("), 1)
         self.assertLess(draw.index("pane_locations("), draw.index(loop))
-        self.assertIn('"u_model", "u_tint", "u_thickness"', adapter)
+        self.assertIn('"u_model", "u_tint", "u_thickness", "u_opacity"', adapter)
         cache = block(adapter, "const auto& pane_locations(")
         refresh = block(cache, "if (cache.program != program)")
         self.assertIn("Gl::program_name(program)", refresh)
@@ -8377,7 +8434,8 @@ class GlassUniformLocationWiring(unittest.TestCase):
         self.assertNotIn("glGetUniformLocation", panes)
         for call in ("glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);",
                      "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);",
-                     "glUniform1f(pane_loc[kPaneThickness], pane.thickness);"):
+                     "glUniform1f(pane_loc[kPaneThickness], pane.thickness);",
+                     "glUniform1f(pane_loc[kPaneOpacity], pane.opacity);"):
             self.assertIn(call, panes)
         source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
         self.assertIn(".bindings = m_pane_locations", block(source, "void GlassOitPass::execute_accum("))
@@ -8461,7 +8519,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
                 self.assertEqual(required, include_water and water_layer and water_draws != 0)
         # Dry frames still need readable depth; submitted water never bypasses
         # validity or extent checks, including a missing or stale replay.
-        self.assertLess(reader.index("!source.read_aov("), reader.index("if (include_water"))
+        self.assertLess(reader.index("!Rhi::read_capture_depth("), reader.index("if (include_water"))
         water = block(reader, "if (include_water")
         self.assertIn("!water.valid() || water.width != width || water.height != height", water)
         self.assertIn("return {};", water)
@@ -8486,8 +8544,13 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
     def test_capture_reads_matching_depth_before_colour_and_replay(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
         reader = block(capture, "SkyPixelMask ReadScenarioSkyMask(")
-        self.assertIn("DiagnosticGlSource source", reader)
-        self.assertIn("DiagnosticAov::Depth", reader)
+        self.assertIn("!Rhi::read_capture_depth(pipeline.gbuffer(),", reader)
+        depth = block(read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp"), "bool read_capture_depth(")
+        self.assertIn("DiagnosticSource source(gbuffer,", depth)
+        self.assertIn("return source.read_aov(DiagnosticAov::Depth, destination);", depth)
+        colour = block(capture, "bool ScenarioRunnerImpl::readScenarioPixels(")
+        self.assertIn("!Rendering::Rhi::read_backbuffer_rgb8(width, height, pixels)", colour)
+        self.assertIn('return refuseScenarioCapture("scenario_color_readback_unavailable")', colour)
         self.assertLess(reader.index("DiagnosticReadbackBudget("), reader.index("std::vector<float> depth"))
         self.assertIn("pipeline.internal_width()", reader)
         self.assertIn("pipeline.internal_height()", reader)
@@ -8495,7 +8558,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         for method in ("capturePlayerView", "captureFarLodHorizon", "captureCreatureSlice",
                        "captureSkinnedMeshVisual"):
             body = block(capture, "void ScenarioRunnerImpl::" + method + "(")
-            self.assertLess(body.index("ReadScenarioSkyMask("), body.index("glReadPixels("))
+            self.assertLess(body.index("ReadScenarioSkyMask("), body.index("!readScenarioPixels("))
             self.assertIn('refuseScenarioCapture("scenario_geometry_readback_unavailable")', body)
         paired = block(capture, "void ScenarioRunnerImpl::captureFarLodHorizon(")
         self.assertLess(paired.index("ReadScenarioSkyMask("), paired.index("render_far_world_off_pair("))
@@ -8518,7 +8581,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertEqual(paired.count("writeScenarioPixels("), 1)
         replay = paired.index("render_far_world_off_pair(")
         # The distant-ON RGB read, then its diagnostic publication, then the replay.
-        self.assertLess(paired.index("glReadPixels("), paired.index("writeScenarioPixels("))
+        self.assertLess(paired.index("!readScenarioPixels("), paired.index("writeScenarioPixels("))
         self.assertLess(paired.index("writeScenarioPixels("), replay)
         self.assertIn("far_on_published", paired[:replay])
         self.assertIn("if (far_on_published)", paired[replay:])
@@ -8651,8 +8714,8 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         writer = block(harness, "bool WriteBackbufferPpm(")
         self.assertIn("sky_mask == nullptr", writer)
         self.assertIn("!sky_mask->valid_for(width, height)", writer)
-        self.assertLess(writer.index("sky_mask == nullptr"), writer.index("glReadPixels("))
-        self.assertLess(writer.index("!sky_mask->valid_for(width, height)"), writer.index("glReadPixels("))
+        self.assertLess(writer.index("sky_mask == nullptr"), writer.index("!Rendering::Rhi::read_backbuffer_rgb8("))
+        self.assertLess(writer.index("!sky_mask->valid_for(width, height)"), writer.index("!Rendering::Rhi::read_backbuffer_rgb8("))
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_stats = stats"))
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_lod_hole_stats = hole_stats"))
 

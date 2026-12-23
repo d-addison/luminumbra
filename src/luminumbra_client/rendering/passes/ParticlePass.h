@@ -84,6 +84,9 @@ public:
     using InstanceRecord = Rhi::ParticleInstance;
     static_assert(sizeof(InstanceRecord) == kInstanceStride,
                   "particle instance must be 24 bytes (documented design)");
+    using HistoryRecord = Rhi::ParticleMotionHistory;
+    static_assert(sizeof(HistoryRecord) == 16,
+                  "particle history record must stay a fixed 16-byte POD");
 
     // Engine-generic curve over normalized life [0,1] sampled at N control
     // points (the emitter DATA owns the values; the engine only knows the
@@ -152,6 +155,7 @@ public:
     ~ParticlePass();
 
     void init_shader(const std::filesystem::path& root_path);
+    void init_geometry_shader(const std::filesystem::path& root_path);
     void init_buffers();
     void destroy_buffers();
     void reset_shader();
@@ -159,11 +163,29 @@ public:
     const std::unique_ptr<Shader>& shader() const {
         return m_shader;
     }
+    const std::unique_ptr<Shader>& geometry_shader() const {
+        return m_geometry_shader;
+    }
+    void set_geometry_expansion(bool enabled) {
+        m_geometry_expansion = enabled;
+    }
+    bool geometry_expansion() const {
+        return m_geometry_expansion;
+    }
     u32 vao() const {
         return m_buffers.vao();
     }
     u32 instance_buffer(std::size_t ring) const {
         return m_buffers.instance_buffer(ring % kRingFrames);
+    }
+    u32 history_buffer(std::size_t ring) const {
+        return m_buffers.history_buffer(ring % kRingFrames);
+    }
+    uint64_t history_allocations() const {
+        return m_buffers.history_allocations();
+    }
+    uint64_t history_storage_bytes() const {
+        return m_buffers.history_storage_bytes();
     }
     bool has_emitters() const {
         return !m_active_emitters.empty();
@@ -221,6 +243,9 @@ public:
     // straight past it, while in-flight drops keep their existing trajectories.
     // No-op for an unknown id. Touches only render state -- never world_hash.
     void set_emitter_origin(uint32_t emitter_id, const glm::vec3& base_origin);
+    // Render-only presentation intensity scale for an existing emitter (0 pauses new spawns
+    // while keeping live particles in flight). No-op for unknown ids; never touches world_hash.
+    void set_emitter_spawn_scale(uint32_t emitter_id, float scale);
 
     // Live weather owns at most one rain and one snow emitter. Changing intensity
     // stops/starts emission without clearing unrelated particles; in-flight drops
@@ -339,11 +364,13 @@ private:
     // Render-only particle (motion state lives here, NEVER snapshotted).
     struct Particle {
         glm::vec3 pos{0.0f};
+        glm::vec3 prev_pos{0.0f};
         glm::vec3 vel{0.0f};
         float age = 0.0f;
         float lifetime = 1.0f;
         uint32_t emitter_index = 0;
         bool alive = false;
+        bool has_prev_pos = false;
     };
 
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
@@ -354,6 +381,8 @@ private:
     void spawn_splash_burst(const glm::vec3& world_pos, int count, ActiveEmitter& splash_template);
 
     std::unique_ptr<Shader> m_shader;
+    std::unique_ptr<Shader> m_geometry_shader;
+    bool m_geometry_expansion = false;
     Rhi::ParticleBuffers m_buffers;
     RenderResourceRegistry m_external;
     std::size_t m_ring_cursor = 0;

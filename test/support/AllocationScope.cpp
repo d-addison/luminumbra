@@ -1,5 +1,6 @@
 #include "AllocationScope.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <new>
 
@@ -54,8 +55,9 @@ void* operator new(std::size_t size, std::align_val_t alignment) {
 #if defined(_WIN32)
     storage = ::_aligned_malloc(size == 0 ? 1 : size, static_cast<std::size_t>(alignment));
 #else
-    if (::posix_memalign(&storage, static_cast<std::size_t>(alignment), size == 0 ? 1 : size) !=
-        0) {
+    const std::size_t valid_alignment =
+        std::max(static_cast<std::size_t>(alignment), sizeof(void*));
+    if (::posix_memalign(&storage, valid_alignment, size == 0 ? 1 : size) != 0) {
         storage = nullptr;
     }
 #endif

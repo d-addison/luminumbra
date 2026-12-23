@@ -7,16 +7,14 @@
 #include <luminumbra/rendering/StaticScene.h>
 #include <memory>
 
-namespace Luminumbra::Rendering {
-class MaterialLibrary;
-}
-
 namespace Luminumbra::Client::App {
 
 struct BrowserLod {
     std::string source, generation, digest, unsupported;
     std::string libraryPin, bindings;
     std::map<std::string, std::string> finishes;
+    // Linked LODs retain the exact meshes and shared arrays checked at admission.
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> libraryDraws;
 };
 
 struct BrowserKit {
@@ -104,12 +102,7 @@ public:
 
 private:
     Placement place;
-    std::shared_ptr<const Rendering::StaticDrawSnapshot>
-    LoadLibraryPart(const BrowserLod& lod,
-                    const std::vector<KitLibrarySlot>& slots,
-                    const std::optional<KitProp>& prop);
-    std::filesystem::path project, registry;
-    std::map<std::string, std::shared_ptr<const Rendering::MaterialLibrary>> libraries;
+    std::filesystem::path project;
     std::map<std::string, BrowserKit> kits;
     KitResidency residency;
     std::string selectedKit, selectedPart;

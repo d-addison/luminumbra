@@ -1,0 +1,1 @@
+{"schema": 1, "full_tree_inputs": "e5169e8f43fef427f92e834787eb55e62bb9ce8a590c4e341867ea8d1cecde13", "reason": "Registering the loading adapter and its GL fixture in the client and test manifests selects all compiler units. The integrated verification queue covers the changed sources."}

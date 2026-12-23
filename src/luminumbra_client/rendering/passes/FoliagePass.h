@@ -384,6 +384,12 @@ public:
         m_sway_amplitude = amplitude;
         m_sway_speed = speed;
     }
+    void set_sway_motion_enabled(bool enabled) {
+        m_sway_motion_enabled = enabled;
+    }
+    bool sway_motion_enabled() const {
+        return m_sway_motion_enabled;
+    }
 
     // One visible chunk's placement input, including an immutable climate
     // grid when the biome table enables border blending.
@@ -679,6 +685,7 @@ private:
     glm::vec2 m_wind_xz{0.0f, 0.0f};
     float m_sway_amplitude = 0.25f;
     float m_sway_speed = 1.6f;
+    bool m_sway_motion_enabled = true;
     float m_configured_start_m = 96.0f;
     float m_configured_end_m = 160.0f;
     float m_fade_start_m = m_configured_start_m;

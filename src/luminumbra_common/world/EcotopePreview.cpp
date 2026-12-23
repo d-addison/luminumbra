@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -131,7 +132,8 @@ EcotopePreview EcotopePreview::Open(const std::filesystem::path& scene,
                                     EcotopeWindow bounds,
                                     std::uint64_t initialSeed) {
     const auto config = Parse(Read(scene));
-    Fields(config, {"biomes", "pools", "kit_id", "parts", "rules", "sample"});
+    FieldsOptional(
+        config, {"biomes", "pools", "kit_id", "parts", "rules", "sample"}, {"part_bounds"});
     const auto path = [&](const Json& value) {
         return scene.parent_path() / Filesystem::PathFromUtf8(value.get<std::string>());
     };
@@ -152,6 +154,54 @@ EcotopePreview EcotopePreview::Open(const std::filesystem::path& scene,
     source.classify = [inventory = std::move(tiers)](const std::string& part) {
         return inventory.at(part);
     };
+    if (config.contains("part_bounds")) {
+        const auto& boundsMap = config.at("part_bounds");
+        Require(boundsMap.is_object(), "expected preview part_bounds object");
+        std::map<std::string, EcotopePartBounds> measured;
+        for (const auto& [part, entry] : boundsMap.items()) {
+            Require(entry.is_object(), "invalid preview part_bounds entry");
+            if (entry.contains("footprint")) {
+                Fields(entry, {"height_m", "footprint", "contact_centroid"});
+                const double h = Number(entry.at("height_m"), 0.0, 1000.0, "height_m");
+                const auto& fp = entry.at("footprint");
+                Require(fp.is_array() && fp.size() >= 3 &&
+                            fp.size() <= EcotopePartBounds::maxFootprintVertices,
+                        "invalid preview footprint");
+                std::vector<std::array<double, 2>> poly;
+                poly.reserve(fp.size());
+                for (const auto& vertex : fp) {
+                    Require(vertex.is_array() && vertex.size() == 2,
+                            "invalid preview footprint vertex");
+                    poly.push_back({Number(vertex[0], -1000.0, 1000.0, "footprint"),
+                                    Number(vertex[1], -1000.0, 1000.0, "footprint")});
+                }
+                const auto& centroid = entry.at("contact_centroid");
+                Require(centroid.is_array() && centroid.size() == 2,
+                        "invalid preview contact_centroid");
+                measured.emplace(part,
+                                 EcotopePartBounds::FromPropFootprint(
+                                     poly,
+                                     {Number(centroid[0], -1000.0, 1000.0, "contact_centroid"),
+                                      Number(centroid[1], -1000.0, 1000.0, "contact_centroid")},
+                                     h));
+            } else {
+                FieldsOptional(entry, {"height_m"}, {"footprint_radius_m"});
+                const double h = Number(entry.at("height_m"), 0.0, 1000.0, "height_m");
+                const double r =
+                    entry.contains("footprint_radius_m")
+                        ? Number(entry.at("footprint_radius_m"), 0.0, 1000.0, "footprint_radius_m")
+                        : 0.0;
+                measured.emplace(part, EcotopePartBounds{h, r});
+            }
+        }
+        source.measure = [measured = std::move(measured)](const std::string& part) {
+            const auto found = measured.find(part);
+            if (found != measured.end()) {
+                return found->second;
+            }
+            return EcotopePartBounds{std::numeric_limits<double>::infinity(), 0.0};
+        };
+    }
     const auto& local = config.at("sample");
     Fields(local, {"biome", "culture", "weights"});
     EcotopeSample sample;
@@ -202,7 +252,8 @@ bool EcotopePreview::reload() {
             irFiles.push_back(contents);
         }
     }
-    auto compiled = EcotopeRules::Compile(irFiles, input.biomes, input.pools, input.classify);
+    auto compiled =
+        EcotopeRules::Compile(irFiles, input.biomes, input.pools, input.classify, input.measure);
     if (!bytes.empty() && SameCanonicalFiles(rules.canonicalFiles(), compiled.canonicalFiles())) {
         bytes = std::move(next);
         return false;

@@ -130,6 +130,20 @@ int Rule(lua_State* state) {
     return 1;
 }
 
+int Landmark(lua_State* state) {
+    CheckTable(state);
+    for (const auto* field : {"protect", "frame", "attract"}) {
+        lua_getfield(state, 1, field);
+        const bool missing = lua_isnil(state, -1);
+        lua_pop(state, 1);
+        if (missing) {
+            lua_newtable(state);
+            lua_setfield(state, 1, field);
+        }
+    }
+    return 1;
+}
+
 std::uint64_t SeedWord(lua_State* state, int index) {
     luaL_checktype(state, index, LUA_TNUMBER);
     const double value = lua_tonumber(state, index);
@@ -158,6 +172,8 @@ void Install(lua_State* state, Budget& budget) {
     lua_setfield(state, -2, "file");
     lua_pushcfunction(state, Rule, "ecotope.rule");
     lua_setfield(state, -2, "rule");
+    lua_pushcfunction(state, Landmark, "ecotope.landmark");
+    lua_setfield(state, -2, "landmark");
     lua_pushcfunction(state, Random, "ecotope.random");
     lua_setfield(state, -2, "random");
     lua_setglobal(state, "ecotope");
@@ -209,9 +225,9 @@ struct Table {
 std::string ReadResult(lua_State* state, std::size_t limit) {
     Require(lua_gettop(state) == 1 && lua_istable(state, 1),
             "Luau must return exactly one ecotope document");
-    // At most seven nested tables through a rule's predicate. Each active
+    // At most eight nested tables through a landmark spline waypoint. Each active
     // table keeps just the table and its iteration key on the Luau stack.
-    constexpr std::size_t maxDepth = 7;
+    constexpr std::size_t maxDepth = 8;
     std::array<Table, maxDepth> stack{};
     static_assert(2 * maxDepth + 1 <= LUA_MINSTACK);
     Json document = Json::array();

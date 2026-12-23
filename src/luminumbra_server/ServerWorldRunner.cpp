@@ -303,6 +303,14 @@ bool ServerWorldRunner::Boot() {
     if (m_booted) {
         return true;
     }
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+    const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
+    if (save_root.empty()) {
+        m_bootError = "No absolute user data directory for server worlds.";
+        LUMINUMBRA_CORE_ERROR("{}", m_bootError);
+        return false;
+    }
+#endif
 
     // optional worker-count override (LUMINUMBRA_JOB_WORKERS). The
     // streamed-chunk world_hash is INVARIANT to worker count (hashes are computed
@@ -349,6 +357,9 @@ bool ServerWorldRunner::Boot() {
     m_session->SetSimBudgetTelemetryEnabled(m_config.sim_budget);
     m_session->SetJobSystem(&m_jobSystem);
     m_session->SetRootPath(m_config.root_path);
+#if defined(LUMINUMBRA_PACKAGED_RUNTIME)
+    m_session->SetSaveRootPath(save_root);
+#endif
     if (m_config.region_scheduler)
         m_session->SetRegionSchedulerConfig(*m_config.region_scheduler);
     // host==peer: the headless host must run the SAME water-sim resolution the
@@ -1561,47 +1572,10 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                                             world_system->debug_water_state_hash().hash);
         }
 
-        std::uint64_t autosave_interval = m_config.autosave_interval_ticks;
-        if (autosave_interval == 0 && m_config.autosave_default_when_unset &&
-            m_session->ActiveRegionsEnabled()) {
-            autosave_interval = kDefaultActiveRegionsAutosaveTicks;
-        }
-        bool autosave_due = autosave_interval > 0 && simulation_tick > 0 &&
-                            (simulation_tick % autosave_interval) == 0;
-        if (m_autosave_retry_countdown > 0) {
-            m_autosave_retry_countdown -= 1;
-            if (m_autosave_retry_countdown == 0)
-                autosave_due = autosave_interval > 0;
-        }
-        if (autosave_due) {
-            const auto save_start = std::chrono::steady_clock::now();
-            // Synchronous host-thread save. Snapshot/shutdown run between RunFixedTicks calls.
-            world::WorldStateSaveReport save_report;
-            if (m_session->SaveWorldState(&save_report)) {
-                m_autosave_retry_countdown = 0;
-                report.autosave_passes += 1;
-                if (save_report.saved && save_report.chunks_dirty > 0) {
-                    report.autosave_writes += 1;
-                }
-            } else {
-                m_autosave_retry_countdown = kAutosaveRetryTicks;
-            }
-            timing.autosave_ms += ElapsedMs(save_start);
-        }
-
-        // Byte-limit pressure: a dirty authoritative chunk could not be parked, so persist now.
-        if (m_session->PersistenceSaveRequested()) {
-            const auto save_start = std::chrono::steady_clock::now();
-            world::WorldStateSaveReport pressure_report;
-            if (m_session->SaveWorldState(&pressure_report)) {
-                m_autosave_retry_countdown = 0;
-                report.autosave_passes += 1;
-                if (pressure_report.saved && pressure_report.chunks_dirty > 0) {
-                    report.autosave_writes += 1;
-                }
-            }
-            timing.autosave_ms += ElapsedMs(save_start);
-        }
+        const auto save_start = std::chrono::steady_clock::now();
+        // The streaming tick can restart with each batch when regions are disabled.
+        ServiceAutosave(report, m_session->GetSimulationTickCount());
+        timing.autosave_ms += ElapsedMs(save_start);
         timing.ticks += advanced;
 
         // One server tick == one frame: delimit it for the profiler timeline.
@@ -1811,8 +1785,54 @@ void ServerWorldRunner::ComputeWorldHashAndSubHashes(
         timing->replay_checkpoint_ms += ElapsedMs(start);
 }
 
+void ServerWorldRunner::CollectAutosave(ServerTickReport& report, bool wait) {
+    if (!m_session)
+        return;
+    world::WorldStateSaveReport saved;
+    const auto outcome = m_session->CollectAutosave(saved, wait);
+    if (!outcome)
+        return;
+    m_autosave_retry = m_autosave_scheduled && !*outcome;
+    if (*outcome) {
+        ++report.autosave_passes;
+        if (saved.saved && saved.chunks_dirty > 0)
+            ++report.autosave_writes;
+    }
+}
+
+void ServerWorldRunner::DrainAutosave(ServerTickReport& report) {
+    CollectAutosave(report, true);
+}
+
+void ServerWorldRunner::ServiceAutosave(ServerTickReport& report, std::uint64_t tick) {
+    auto interval = m_config.autosave_interval_ticks;
+    if (interval == 0 && m_config.autosave_default_when_unset && m_session->ActiveRegionsEnabled())
+        interval = kDefaultActiveRegionsAutosaveTicks;
+    const bool scheduled = interval > 0 && tick > 0 && tick % interval == 0;
+    if (m_config.sim_budget) {
+        // Keep periodic autosaves asynchronous off the tick thread while collecting completions
+        // at deterministic scheduled boundaries so replay SimBudget work traces match identically.
+        if (m_session->AutosavePending() && (scheduled || m_session->PersistenceSaveRequested()))
+            CollectAutosave(report, true);
+    } else {
+        CollectAutosave(report, false);
+    }
+    if (m_session->AutosavePending())
+        return;
+
+    if (m_autosave_retry) {
+        if (tick < m_autosave_tick || tick - m_autosave_tick < kAutosaveRetryTicks)
+            return;
+    } else if (!scheduled && !m_session->PersistenceSaveRequested()) {
+        return;
+    }
+    // Pressure alone retains the session's own retry policy.
+    m_autosave_scheduled = scheduled || m_autosave_retry;
+    m_autosave_tick = tick;
+    m_autosave_retry = !m_session->StartAutosave() && m_autosave_scheduled;
+}
+
 std::size_t ServerWorldRunner::SaveFullSnapshot() {
-    // Host-thread-only, after RunFixedTicks returns; never dispatch a save to workers.
     // write the FULL in-memory streamed-chunk set (not dirty-gated) so
     // a loaded session can adopt exactly this set. Reuses WorldSaveService.
     if (!m_booted || !m_session || !m_session->GetWorldSystem() ||
@@ -1823,6 +1843,8 @@ std::size_t ServerWorldRunner::SaveFullSnapshot() {
     if (save_dir.empty()) {
         return 0;
     }
+    ServerTickReport completed;
+    DrainAutosave(completed);
     if (!m_session->SavedPresetCompatible(save_dir)) {
         LUMINUMBRA_CORE_ERROR(
             "SaveFullSnapshot failed: destination preset or identity is incompatible");
@@ -1877,7 +1899,8 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
     m_shutdown = true;
 
     if (m_booted && m_session) {
-        // The host tick loop has returned, so this cannot overlap autosave/snapshot.
+        ServerTickReport completed;
+        DrainAutosave(completed);
         // Save on shutdown via WorldSaveService (incremental contract: a
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;

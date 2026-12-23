@@ -6,12 +6,17 @@
 #include "world/GroundObjectStore.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <fstream>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
 #include <luminumbra/rendering/StaticRenderer.h>
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <string_view>
+#include <utility>
 
 namespace {
 using namespace Luminumbra;
@@ -469,9 +474,9 @@ TEST(KitBrowser, RuntimeRootJoinLoadsTheReviewedLibraryAndShippedItems) {
 
 const auto materials = fixture / "materials";
 
-void LoadTrim(KitBrowser& browser, const fs::path& cache) {
-    browser.Load(materials / "library",
-                 materials / "installed",
+void LoadTrim(KitBrowser& browser, const fs::path& cache, const fs::path& root = materials) {
+    browser.Load(root / "library",
+                 root / "installed",
                  cache,
                  fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common");
 }
@@ -499,6 +504,30 @@ TEST(KitBrowser, LibraryLodsSharePixelsAndFinishOverlayIsTemporary) {
     EXPECT_EQ(rail.draws->draws.front().material, first);
 }
 
+TEST(KitBrowser, LibraryAdmissionChecksEveryPartAndLodBeforeReplacingThePreview) {
+    KitBrowser browser;
+    LoadTrim(browser, materials / "cache");
+    browser.Select("trim-kit-v1", "trim");
+    const auto preview = browser.Frame(glm::dmat4(1), 0, false);
+    const auto pin = browser.Kits().at("trim-kit-v1").pin;
+    const auto check = [&](const char* source, const char* part, const char* reason) {
+        SCOPED_TRACE(source);
+        try {
+            LoadTrim(browser, materials / "cache", materials / source);
+            FAIL() << "Admitted an inconsistent library slot";
+        } catch (const std::invalid_argument& error) {
+            const std::string_view message(error.what());
+            EXPECT_NE(message.find(part), std::string_view::npos) << message;
+            EXPECT_NE(message.find(reason), std::string_view::npos) << message;
+            EXPECT_NE(message.find("--matlib"), std::string_view::npos) << message;
+        }
+        EXPECT_EQ(browser.Kits().at("trim-kit-v1").pin, pin);
+        EXPECT_EQ(browser.Frame(glm::dmat4(1), 0, false).draws, preview.draws);
+    };
+    check("unknown", "trim-kit-v1/trim (bead.glb)", "matlib.id: unknown entry absent_trim");
+    check("physical", "trim-kit-v1/wrong_handle (rail.glb)", "matlib.physical: handle");
+}
+
 TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
     using Json = nlohmann::json;
     const auto pins = Json::parse(std::ifstream(materials / "library/pins.json"));
@@ -513,6 +542,8 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
                                                    {"strip", "matlib.bindings"},
                                                    {"digest", "matlib.bindings digest mismatch"},
                                                    {"receipt", "matlib.required"},
+                                                   {"stale", "matlib.pin"},
+                                                   {"pack", "matlib.pin"},
                                                    {"map", "matlib.map"}};
     for (const auto& [mutation, rule] : cases) {
         SCOPED_TRACE(mutation);
@@ -534,6 +565,12 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
             entry.erase("matlib");
             entry.erase("bindings");
             std::ofstream(cache / "index.json") << index;
+        } else if (change == "stale") {
+            entry["matlib"] = std::string(64, '0');
+            std::ofstream(cache / "index.json") << index;
+        } else if (change == "pack") {
+            const auto pack = cache / "matlib" / entry.at("matlib").get<std::string>();
+            std::ofstream(pack / "matlib.json", std::ios::app) << '\n';
         } else if (change == "map") {
             fs::remove(cache / "matlib" / entry.at("matlib").get<std::string>() /
                        "wood_trim.orm.rgb8");
@@ -565,17 +602,185 @@ TEST(KitBrowser, BrokenLibraryBindingsNeverReachThePlacementHandler) {
         });
         try {
             LoadTrim(browser, cache);
-            browser.Select("trim-kit-v1", "trim");
-            browser.Frame(glm::dmat4(1), 0, false);
-            (void)browser.Place();
-            ADD_FAILURE() << "Accepted stale library data";
+            ADD_FAILURE() << "Accepted stale library data at admission";
         } catch (const std::invalid_argument& error) {
-            EXPECT_NE(std::string_view(error.what()).find(rule), std::string_view::npos)
-                << error.what();
+            const std::string_view message(error.what());
+            EXPECT_NE(message.find(rule), std::string_view::npos) << message;
+            EXPECT_NE(message.find("trim-kit-v1"), std::string_view::npos) << message;
+            EXPECT_NE(message.find("prepare_kit_browser.py"), std::string_view::npos) << message;
         }
+        EXPECT_TRUE(browser.Kits().empty());
+        EXPECT_EQ(browser.Residency().loaded.kits, 0u);
         EXPECT_FALSE(browser.Active());
+        EXPECT_FALSE(browser.Place());
         EXPECT_EQ(requests, 0u);
     }
+}
+
+TEST(KitBrowser, PlacedGroundPropsPreserveSeedVariationAcrossSettlement) {
+    const Rendering::PropVariationRanges ranges{.125f, .5f, .25f};
+    const auto place_pair = [&](bool load_trim,
+                                const char* bundle,
+                                const char* part,
+                                Client::App::KitGroundDraws& placed,
+                                world::GroundObjectStore& ground) {
+        std::uint64_t next_id = 1;
+        KitBrowser browser([&](const Client::App::KitPlacement& request) {
+            const auto id = next_id++;
+            if (!ground.insert({.id = id,
+                                .type = 7,
+                                .x_mm = std::llround(request.position.x * 1000),
+                                .y_mm = std::llround(request.position.y * 1000),
+                                .z_mm = std::llround(request.position.z * 1000)})) {
+                return false;
+            }
+            placed.Track(id, request);
+            return true;
+        });
+        if (load_trim) {
+            LoadTrim(browser, materials / "cache");
+        } else {
+            Load(browser);
+        }
+        for (const std::uint64_t seed : {3ull, 14ull}) {
+            browser.Select(bundle, part, 0, seed);
+            browser.Frame(glm::dmat4(1), 0, false);
+            EXPECT_TRUE(browser.Place());
+        }
+    };
+
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    place_pair(false, "salvage-v1", "tin_cup", placed, ground);
+    const auto before = placed.Snapshot(&ground);
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->draws.size(), 2u);
+    EXPECT_EQ(before->draws[0].variation, ranges.Sample(3));
+    EXPECT_EQ(before->draws[1].variation, ranges.Sample(14));
+    EXPECT_NE(before->draws[0].variation, before->draws[1].variation);
+
+    const auto* first = ground.find(1);
+    ASSERT_NE(first, nullptr);
+    ground.age_region(world::GroundObjectStore::region_of(*first), [](auto& item) {
+        if (item.id == 1) {
+            item.y_mm -= 500;
+            item.flags = world::GroundObject::kSettled;
+            return true;
+        }
+        return false;
+    });
+    const auto settled = placed.Snapshot(&ground);
+    ASSERT_TRUE(settled);
+    ASSERT_EQ(settled->draws.size(), 2u);
+    EXPECT_EQ(settled->draws[0].variation, ranges.Sample(3));
+    EXPECT_EQ(settled->draws[1].variation, ranges.Sample(14));
+
+    Client::App::KitGroundDraws plain_placed;
+    world::GroundObjectStore plain_ground;
+    place_pair(true, "trim-kit-v1", "twin", plain_placed, plain_ground);
+    const auto plain = plain_placed.Snapshot(&plain_ground);
+    ASSERT_TRUE(plain);
+    ASSERT_EQ(plain->draws.size(), 2u);
+    EXPECT_EQ(plain->draws[0].variation, Rendering::PropVariation{});
+    EXPECT_EQ(plain->draws[1].variation, Rendering::PropVariation{});
+}
+
+TEST(KitBrowser, PlacementRetainsAdmittedMeshesAndSharedArrayLayers) {
+    std::vector<Client::App::KitPlacement> accepted;
+    KitBrowser browser([&](const auto& request) {
+        accepted.push_back(request);
+        return true;
+    });
+    LoadTrim(browser, materials / "cache");
+    const auto& lods = browser.Kits().at("trim-kit-v1").lods;
+    for (const auto level : {0u, 1u, 0u}) {
+        const auto& lod = lods.at(level == 0 ? "rail.glb" : "bead.glb");
+        ASSERT_TRUE(lod.libraryDraws);
+        ASSERT_EQ(lod.libraryDraws->draws.size(), 1u);
+        const auto& admitted = lod.libraryDraws->draws.front();
+        browser.Select("trim-kit-v1", "trim", level);
+        const auto overlay = browser.Frame(glm::dmat4(1), 45, true);
+        ASSERT_TRUE(browser.Place());
+        ASSERT_FALSE(accepted.empty());
+        const auto& request = accepted.back();
+        EXPECT_EQ(request.position, overlay.pivot);
+        ASSERT_TRUE(request.draws);
+        ASSERT_EQ(request.draws->draws.size(), 1u);
+        const auto& draw = request.draws->draws.front();
+        EXPECT_EQ(draw.key.instance_id, "placed");
+        EXPECT_EQ(draw.lod_level, level);
+        EXPECT_EQ(draw.mesh, admitted.mesh);
+        EXPECT_EQ(draw.material, admitted.material);
+        EXPECT_EQ(draw.material_id, "wood_trim");
+        ASSERT_TRUE(draw.material);
+        ASSERT_TRUE(draw.material->library);
+        EXPECT_EQ(draw.material->library->identity, lod.libraryPin);
+        EXPECT_EQ(draw.material->library_entry, 1u);
+        EXPECT_EQ(draw.material->strip_v,
+                  std::to_array<float>({level == 0 ? .0625f : .5625f, .375f}));
+    }
+    ASSERT_EQ(accepted.size(), 3u);
+    const auto& rail = accepted.front().draws->draws.front();
+    const auto& bead = accepted.at(1).draws->draws.front();
+    EXPECT_EQ(rail.material->library, bead.material->library);
+    EXPECT_EQ(rail.mesh, accepted.back().draws->draws.front().mesh);
+    EXPECT_EQ(rail.material, accepted.back().draws->draws.front().material);
+}
+
+Rendering::RenderView TrimView(unsigned columns) {
+    Rendering::RenderViewDescription camera;
+    camera.width = 64 * columns;
+    camera.height = 64;
+    camera.revision = 1;
+    camera.near_plane = .1;
+    camera.far_plane = 100;
+    const double half = .5 * columns;
+    const auto projection =
+        glm::orthoRH_ZO(-half, half, -.5, .5, camera.far_plane, camera.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, camera.projection.begin());
+    return Rendering::RenderView::Validate(camera);
+}
+
+TEST(KitBrowserCapture, PlacedLibraryStripsShareOnePairOfArrays) {
+    using namespace Rendering;
+    world::GroundObjectStore ground;
+    Client::App::KitGroundDraws placed;
+    KitBrowser browser([&](const auto& request) {
+        const std::uint64_t id = ground.size() + 1;
+        if (!ground.insert(
+                {.id = id, .type = 1, .x_mm = id == 1 ? -1000 : 0, .y_mm = -500, .z_mm = -3000}))
+            return false;
+        placed.Track(id, request);
+        return true;
+    });
+    LoadTrim(browser, materials / "cache");
+    for (const auto level : {0u, 1u}) {
+        browser.Select("trim-kit-v1", "trim", level);
+        browser.Frame(glm::dmat4(1), 0, true);
+        ASSERT_TRUE(browser.Place());
+    }
+    const auto scene = placed.Snapshot(&ground);
+    ASSERT_TRUE(scene);
+    ASSERT_EQ(scene->draws.size(), 2u);
+    StaticRenderer renderer(LUMINUMBRA_SOURCE_ROOT, true);
+    const auto view = TrimView(2);
+    StaticRenderOptions options;
+    options.read_material_planes = true;
+    const auto frame = renderer.Render(view, scene, options);
+    EXPECT_EQ(frame.draw_count, 2u);
+    EXPECT_EQ(frame.uploaded_textures, 2u);
+    constexpr std::size_t rail = 8 * 128 + 8;
+    constexpr std::size_t bead = rail + 64;
+    ASSERT_TRUE(frame.coverage8.at(rail));
+    ASSERT_TRUE(frame.coverage8.at(bead));
+    // The two strips differ in both the sRGB base layer and the linear ORM layer.
+    EXPECT_NEAR(frame.material.albedo_rgb.at(3 * rail), .188, .005);
+    EXPECT_NEAR(frame.material.albedo_rgb.at(3 * bead), .246, .005);
+    EXPECT_NEAR(frame.material.roughness.at(rail), 192. / 255, .005);
+    EXPECT_NEAR(frame.material.roughness.at(bead), 208. / 255, .005);
+    const auto repeated = renderer.Render(view, scene, options);
+    EXPECT_EQ(repeated.uploaded_textures, 0u);
+    EXPECT_EQ(repeated.rgba8, frame.rgba8);
 }
 
 TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
@@ -608,14 +813,7 @@ TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
     });
     LoadTrim(browser, materials / "cache");
     StaticRenderer renderer(LUMINUMBRA_SOURCE_ROOT, true);
-    RenderViewDescription camera;
-    camera.width = camera.height = 64;
-    camera.revision = 1;
-    camera.near_plane = .1;
-    camera.far_plane = 100;
-    const auto projection = glm::orthoRH_ZO(-.5, .5, -.5, .5, camera.far_plane, camera.near_plane);
-    std::copy_n(glm::value_ptr(projection), 16, camera.projection.begin());
-    const auto view = RenderView::Validate(camera);
+    const auto view = TrimView(1);
     StaticRenderOptions options;
     options.read_material_planes = true;
     const auto place = [&](const char* part) {
@@ -627,10 +825,11 @@ TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
         EXPECT_EQ(snapshot, placed.Snapshot(&ground));
         EXPECT_TRUE(ground.erase(1));
         EXPECT_FALSE(placed.Snapshot(&ground));
-        return renderer.Render(view, snapshot, options);
+        return snapshot;
     };
-    const auto twin = place("twin");
-    const auto linked = place("trim");
+    const auto twin = renderer.Render(view, place("twin"), options);
+    const auto trim = place("trim");
+    const auto linked = renderer.Render(view, trim, options);
     ASSERT_EQ(accepted.size(), 2u);
     EXPECT_EQ(accepted.front().position, accepted.back().position);
     ASSERT_EQ(accepted.front().draws->draws.size(), 1u);
@@ -659,14 +858,28 @@ TEST(KitBrowserCapture, PlacedLibraryTrimMatchesOrdinaryTwin) {
                 displayError, std::abs(linked.rgba8.at(4 * i + c) - twin.rgba8.at(4 * i + c)));
         }
     }
-    EXPECT_LE(materialError, 1.01f / 255);
+    constexpr float tolerance = 1.01f / 255;
+    EXPECT_LE(materialError, tolerance);
     EXPECT_LE(displayError, 2);
 
-    // The untextured decoy used by the old placement path must fail parity.
-    const auto plain = place("plain");
-    ASSERT_EQ(plain.coverage8, twin.coverage8);
+    // Keep the placement and geometry identical and disable only library sampling.
+    auto disabled = std::make_shared<StaticDrawSnapshot>(*trim);
+    auto unbound = std::make_shared<StaticMaterial>(*disabled->draws.front().material);
+    unbound->library.reset();
+    disabled->draws.front().material = std::move(unbound);
+    const auto control = renderer.Render(view, disabled, options);
+    ASSERT_EQ(control.coverage8, twin.coverage8);
     constexpr std::size_t sample = 8 * 64 + 8;
     ASSERT_TRUE(twin.coverage8.at(sample));
+    EXPECT_GT(std::abs(control.material.albedo_rgb.at(3 * sample) -
+                       twin.material.albedo_rgb.at(3 * sample)),
+              tolerance);
+    EXPECT_GT(std::abs(control.material.roughness.at(sample) - twin.material.roughness.at(sample)),
+              tolerance);
+
+    // The untextured decoy used by the old placement path must fail parity.
+    const auto plain = renderer.Render(view, place("plain"), options);
+    ASSERT_EQ(plain.coverage8, twin.coverage8);
     EXPECT_GT(plain.material.albedo_rgb.at(3 * sample) - twin.material.albedo_rgb.at(3 * sample),
               .4f);
 }
@@ -710,5 +923,99 @@ TEST(KitBrowserCapture, PinnedCardIsVisibleAndCleanupRestoresBackground) {
     RecordProperty("proxy_pixels", std::to_string(proxyPixels));
     browser.Clear();
     EXPECT_EQ(render().rgba8, empty.rgba8);
+}
+
+TEST(KitBrowserCapture, PlacedGroundPropsRenderDistinctSeedSwatchesAndRepeatBytes) {
+    using namespace Rendering;
+    StaticRenderer renderer(LUMINUMBRA_SOURCE_ROOT, true);
+    RenderViewDescription camera;
+    camera.width = camera.height = 128;
+    camera.revision = 1;
+    const auto projection =
+        glm::perspectiveRH_ZO(glm::radians(60.0), 1.0, camera.far_plane, camera.near_plane);
+    std::copy_n(glm::value_ptr(projection), 16, camera.projection.begin());
+    const auto view = RenderView::Validate(camera);
+    StaticRenderOptions options;
+    options.read_material_planes = true;
+
+    const auto render_placed = [&](bool load_trim,
+                                   const char* bundle,
+                                   const char* part,
+                                   std::uint64_t seed,
+                                   std::string& authority_bytes) {
+        world::GroundObjectStore ground;
+        Client::App::KitGroundDraws placed;
+        KitBrowser browser([&](const Client::App::KitPlacement& request) {
+            if (!ground.insert({.id = 1,
+                                .type = 7,
+                                .x_mm = std::llround(request.position.x * 1000),
+                                .y_mm = std::llround(request.position.y * 1000),
+                                .z_mm = std::llround(request.position.z * 1000)})) {
+                return false;
+            }
+            placed.Track(1, request);
+            return true;
+        });
+        if (load_trim) {
+            LoadTrim(browser, materials / "cache");
+        } else {
+            Load(browser);
+        }
+        browser.Select(bundle, part, 0, seed);
+        browser.Frame(glm::dmat4(1), 0, false);
+        EXPECT_TRUE(browser.Place());
+        authority_bytes = ground.serialize();
+        const auto snapshot = placed.Snapshot(&ground);
+        EXPECT_TRUE(snapshot);
+        return renderer.Render(view, snapshot, options);
+    };
+
+    std::string authority_first, authority_repeat, authority_second;
+    const auto first = render_placed(false, "salvage-v1", "tin_cup", 3, authority_first);
+    const auto repeat = render_placed(false, "salvage-v1", "tin_cup", 3, authority_repeat);
+    const auto second = render_placed(false, "salvage-v1", "tin_cup", 14, authority_second);
+    ASSERT_GT(std::ranges::count(first.coverage8, 1), 2000);
+    EXPECT_EQ(repeat.coverage8, first.coverage8);
+    EXPECT_EQ(repeat.rgba8, first.rgba8);
+    EXPECT_EQ(repeat.material.albedo_rgb, first.material.albedo_rgb);
+    EXPECT_EQ(repeat.material.roughness, first.material.roughness);
+    EXPECT_EQ(second.coverage8, first.coverage8);
+    EXPECT_NE(second.rgba8, first.rgba8);
+    EXPECT_EQ(authority_repeat, authority_first);
+    EXPECT_EQ(authority_second, authority_first);
+
+    float max_albedo_delta = 0.0f;
+    float max_roughness_delta = 0.0f;
+    int max_display_delta = 0;
+    for (std::size_t i = 0; i < first.coverage8.size(); ++i) {
+        if (!first.coverage8[i]) {
+            continue;
+        }
+        max_roughness_delta =
+            std::max(max_roughness_delta,
+                     std::abs(second.material.roughness[i] - first.material.roughness[i]));
+        for (std::size_t c = 0; c < 3; ++c) {
+            max_albedo_delta = std::max(max_albedo_delta,
+                                        std::abs(second.material.albedo_rgb[3 * i + c] -
+                                                 first.material.albedo_rgb[3 * i + c]));
+            max_display_delta = std::max(max_display_delta,
+                                         std::abs(static_cast<int>(second.rgba8[4 * i + c]) -
+                                                  static_cast<int>(first.rgba8[4 * i + c])));
+        }
+    }
+    EXPECT_GT(max_albedo_delta, 0.02f);
+    EXPECT_GT(max_roughness_delta, 0.01f);
+    EXPECT_GT(max_display_delta, 2);
+
+    // Negative control: a part without variation ranges renders byte-identical across seeds.
+    std::string plain_first_auth, plain_second_auth;
+    const auto plain_first = render_placed(true, "trim-kit-v1", "twin", 3, plain_first_auth);
+    const auto plain_second = render_placed(true, "trim-kit-v1", "twin", 14, plain_second_auth);
+    ASSERT_GT(std::ranges::count(plain_first.coverage8, 1), 100);
+    EXPECT_EQ(plain_second.coverage8, plain_first.coverage8);
+    EXPECT_EQ(plain_second.rgba8, plain_first.rgba8);
+    EXPECT_EQ(plain_second.material.albedo_rgb, plain_first.material.albedo_rgb);
+    EXPECT_EQ(plain_second.material.roughness, plain_first.material.roughness);
+    EXPECT_EQ(plain_second_auth, plain_first_auth);
 }
 } // namespace

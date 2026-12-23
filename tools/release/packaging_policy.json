@@ -1,0 +1,40 @@
+{
+  "schema": "luminumbra.packaging.v1",
+  "release": "1.0.0",
+  "platforms": {
+    "windows": {
+      "format": "Portable ZIP",
+      "extension": ".zip",
+      "excluded": "Installer",
+      "worlds": "%LOCALAPPDATA%/Luminumbra/worlds/saves",
+      "settings": "%APPDATA%/Luminumbra/settings.json",
+      "shader_cache": "%LOCALAPPDATA%/Luminumbra/cache/shaders"
+    },
+    "linux": {
+      "format": "Gzip tarball",
+      "extension": ".tar.gz",
+      "excluded": "AppImage",
+      "worlds": "$XDG_DATA_HOME/luminumbra/worlds/saves",
+      "settings": "$XDG_CONFIG_HOME/luminumbra/settings.json",
+      "shader_cache": "$XDG_CACHE_HOME/luminumbra/shaders",
+      "fallback": {
+        "worlds": "$HOME/.local/share/luminumbra/worlds/saves",
+        "settings": "$HOME/.config/luminumbra/settings.json",
+        "shader_cache": "$HOME/.cache/luminumbra/shaders"
+      }
+    }
+  },
+  "install": "separate-version-directory",
+  "updates": {
+    "mode": "manual",
+    "background": false,
+    "silent": false,
+    "in_place": false,
+    "verification": ["SHA-256", "signed provenance", "SBOM attestation"]
+  },
+  "uninstall": {
+    "remove": "install-directory-only",
+    "preserve_saves": true,
+    "preserve_settings": true
+  }
+}

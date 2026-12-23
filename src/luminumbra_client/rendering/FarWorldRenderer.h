@@ -6,46 +6,9 @@
 #include "FarWorldCaveSelection.h"
 #include "FarWorldDiagnostics.h"
 #include "FarWorldSelection.h"
+#include "FarWorldTerrainCoverage.h"
 
 namespace Luminumbra::Rendering {
-
-// Render-thread-only coverage of successful terrain submissions. No GPU pointers
-// escape submission. The clipped window is at most eight cells per axis per tier;
-// off-window draws cannot overwrite its direct-mapped cells, even with explicit
-// manifests. Full key checks prevent absent cells from aliasing resident ones.
-// Storage is fixed at five tiers * 64 cells and charged with the renderer owner.
-class FarWorldTerrainCoverage {
-public:
-    // Only immutable CPU summaries survive the draw. A missing slot clears its
-    // previous occupant even if a subsequent tile maps to the same bucket.
-    // std430 prefix shared by compute and deferred lighting.
-    struct alignas(16) SunTiles {
-        static constexpr std::size_t kCount = 64 * World::kFarTierCount;
-        std::array<decltype(FarSunTile::origin_edge), kCount> origins{};
-        std::array<decltype(FarSunTile::columns), kCount> heights{};
-    };
-    bool UpdateSunTiles(SunTiles& tiles) const noexcept;
-    void Clear() noexcept;
-    void Begin(const std::array<double, 3>& camera) noexcept;
-    // Call only after the current, spanning allocation was successfully drawn.
-    void RecordSubmitted(const FarVolumeDrawRecord& record) noexcept;
-    // Five direct cell probes, independent of tree count, resident count and
-    // world size. The clip/span/arrival tests mirror terrain fragment ownership.
-    bool Covers(const std::array<double, 3>& position) const noexcept;
-
-private:
-    struct Entry {
-        World::FarTileKey key;
-        World::FarVolumeSpan span;
-        FarWorldArrival arrival;
-        double outer_radius = 0;
-        bool present = false;
-        std::shared_ptr<const FarSunTile> sun_tile;
-    };
-    static std::size_t Slot(std::int64_t tile_x, std::int64_t tile_z) noexcept;
-    std::array<std::array<Entry, 64>, World::kFarTierCount> entries_{};
-    std::array<double, 3> camera_{};
-};
 
 class FarWorldHandoffRenderer;
 struct FarSessionHandoffTile;

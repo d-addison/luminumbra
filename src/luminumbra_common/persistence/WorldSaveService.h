@@ -244,6 +244,24 @@ private:
 // Obsolete disk formats are refused; migration is not supported.
 class WorldSaveService {
 public:
+    // Simulation edits and synchronous writers share this fence. A detached writer
+    // has no live inputs and only needs the disk fence, including in nested writers.
+    class LiveSaveOwnership {
+    public:
+        LiveSaveOwnership();
+
+    private:
+        std::unique_lock<std::recursive_mutex> m_live;
+    };
+
+    class DetachedWriterScope {
+    public:
+        DetachedWriterScope();
+        ~DetachedWriterScope();
+        DetachedWriterScope(const DetachedWriterScope&) = delete;
+        DetachedWriterScope& operator=(const DetachedWriterScope&) = delete;
+    };
+
     // Compose multiple persistence operations under the same process ownership.
     // Acquire only after quiescing jobs: a job may itself need a persistence writer.
     // Recursive acquisition lets the ordinary writers retain their own guards.
@@ -254,6 +272,7 @@ public:
 
     private:
         std::unique_lock<std::recursive_mutex> m_lock;
+        std::optional<LiveSaveOwnership> m_live;
     };
 
     // LMR payload wire version; metadata envelopes have their own version boundary.
@@ -730,9 +749,14 @@ public:
     static bool remove_file_and_staging(const std::filesystem::path& destination,
                                         std::vector<std::string>* errors = nullptr);
 
-    // Const diagnostic: number of operations waiting for process save ownership
-    // or indexed snapshot publication. Includes all destinations; does not inspect or mutate the
-    // disk.
+    // Count explicit drains alongside waits for save ownership and indexed publication.
+    class WriterWait {
+    public:
+        WriterWait();
+        ~WriterWait();
+        WriterWait(const WriterWait&) = delete;
+        WriterWait& operator=(const WriterWait&) = delete;
+    };
     static std::size_t waiting_save_writers();
 
     // Called after ledger staging and ownership are flushed, before replacement. Returning

@@ -1059,29 +1059,63 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
     return Luminumbra::Persistence::WorldSaveService::write_file_durably(path, serialized);
 }
 
-std::filesystem::path SystemConfig::DefaultUserOverlayPath() {
+namespace {
 #if defined(_WIN32)
+std::filesystem::path UserDirectory(const wchar_t* name) {
     // The environment path is native UTF-16, independent of the active code page.
-    const DWORD required = ::GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
-    if (required != 0) {
-        // Allocate exactly the reported capacity, including its terminator. A
-        // changed value must still fit that bound in the second call below.
-        std::wstring appdata(required, L'\0');
-        const DWORD length = ::GetEnvironmentVariableW(L"APPDATA", appdata.data(), required);
-        if (length != 0 && length < required) {
-            appdata.resize(length);
-            return std::filesystem::path(appdata) / "Luminumbra" / "settings.json";
-        }
+    const DWORD required = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (required == 0)
+        return {};
+    std::wstring value(required, L'\0');
+    const DWORD length = ::GetEnvironmentVariableW(name, value.data(), required);
+    if (length == 0 || length >= required)
+        return {};
+    value.resize(length);
+    const std::filesystem::path path(value);
+    return Luminumbra::Filesystem::IsAbsolutePath(path) ? path : std::filesystem::path{};
+}
+#else
+std::filesystem::path UserDirectory(const char* name) {
+    if (const auto value = Luminumbra::Core::ReadEnvironment(name)) {
+        const std::filesystem::path path(*value);
+        if (path.is_absolute())
+            return path;
+    }
+    return {};
+}
+#endif
+} // namespace
+
+std::filesystem::path SystemConfig::DefaultUserSaveRoot() {
+#if defined(_WIN32)
+    if (const auto local = UserDirectory(L"LOCALAPPDATA"); !local.empty()) {
+        return local / "Luminumbra";
     }
 #else
-    if (const auto xdg = Luminumbra::Core::ReadEnvironment("XDG_CONFIG_HOME")) {
-        return (std::filesystem::path(*xdg) / "luminumbra" / "settings.json");
+    if (const auto xdg = UserDirectory("XDG_DATA_HOME"); !xdg.empty()) {
+        return xdg / "luminumbra";
     }
-    if (const auto home = Luminumbra::Core::ReadEnvironment("HOME")) {
-        return (std::filesystem::path(*home) / ".config" / "luminumbra" / "settings.json");
+    if (const auto home = UserDirectory("HOME"); !home.empty()) {
+        return home / ".local" / "share" / "luminumbra";
     }
 #endif
-    return "settings.json"; // last-resort: cwd
+    return {};
+}
+
+std::filesystem::path SystemConfig::DefaultUserOverlayPath() {
+#if defined(_WIN32)
+    if (const auto appdata = UserDirectory(L"APPDATA"); !appdata.empty()) {
+        return appdata / "Luminumbra" / "settings.json";
+    }
+#else
+    if (const auto xdg = UserDirectory("XDG_CONFIG_HOME"); !xdg.empty()) {
+        return xdg / "luminumbra" / "settings.json";
+    }
+    if (const auto home = UserDirectory("HOME"); !home.empty()) {
+        return home / ".config" / "luminumbra" / "settings.json";
+    }
+#endif
+    return "settings.json"; // Source builds only. Packaged startup requires an absolute path.
 }
 
 } // namespace luminumbra::core

@@ -745,20 +745,20 @@ std::recursive_mutex& SaveMutex() {
     return mutex;
 }
 
+std::recursive_mutex& LiveSaveMutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
+unsigned& DetachedWriterDepth() {
+    thread_local unsigned depth = 0;
+    return depth;
+}
+
 std::atomic<std::size_t>& WaitingSaveWriters() {
     static std::atomic<std::size_t> waiting{0};
     return waiting;
 }
-
-class WaitingSaveWriter {
-public:
-    WaitingSaveWriter() {
-        WaitingSaveWriters().fetch_add(1, std::memory_order_release);
-    }
-    ~WaitingSaveWriter() {
-        WaitingSaveWriters().fetch_sub(1, std::memory_order_release);
-    }
-};
 
 using SaveGuard = WorldSaveService::SaveOwnership;
 
@@ -5185,7 +5185,7 @@ std::size_t& SnapshotWriteDepth() {
 detail::SnapshotReadOwnership::SnapshotReadOwnership() {
     if (SnapshotReadDepth() == 0 && SnapshotWriteDepth() == 0) {
         if (!SnapshotPublicationMutex().try_lock_shared()) {
-            const WaitingSaveWriter waiting;
+            const WorldSaveService::WriterWait waiting;
             SnapshotPublicationMutex().lock_shared();
         }
         m_locked = true;
@@ -5200,7 +5200,7 @@ detail::SnapshotReadOwnership::~SnapshotReadOwnership() {
 detail::SnapshotWriteOwnership::SnapshotWriteOwnership()
     : m_lock(SnapshotPublicationMutex(), std::defer_lock) {
     if (SnapshotWriteDepth() == 0 && !m_lock.try_lock()) {
-        const WaitingSaveWriter waiting;
+        const WorldSaveService::WriterWait waiting;
         m_lock.lock();
     }
     ++SnapshotWriteDepth();
@@ -5209,12 +5209,38 @@ detail::SnapshotWriteOwnership::~SnapshotWriteOwnership() {
     --SnapshotWriteDepth();
 }
 
+WorldSaveService::WriterWait::WriterWait() {
+    WaitingSaveWriters().fetch_add(1, std::memory_order_release);
+}
+
+WorldSaveService::WriterWait::~WriterWait() {
+    WaitingSaveWriters().fetch_sub(1, std::memory_order_release);
+}
+
+WorldSaveService::LiveSaveOwnership::LiveSaveOwnership()
+    : m_live(LiveSaveMutex(), std::defer_lock) {
+    if (!m_live.try_lock()) {
+        const WorldSaveService::WriterWait waiting;
+        m_live.lock();
+    }
+}
+
+WorldSaveService::DetachedWriterScope::DetachedWriterScope() {
+    ++DetachedWriterDepth();
+}
+
+WorldSaveService::DetachedWriterScope::~DetachedWriterScope() {
+    --DetachedWriterDepth();
+}
+
 WorldSaveService::SaveOwnership::SaveOwnership()
     : m_lock(SaveMutex(), std::defer_lock) {
     if (!m_lock.try_lock()) {
-        const WaitingSaveWriter waiting;
+        const WorldSaveService::WriterWait waiting;
         m_lock.lock();
     }
+    if (DetachedWriterDepth() == 0)
+        m_live.emplace();
 }
 
 std::filesystem::path
@@ -10421,6 +10447,7 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
         u32 voxel;
         u32 water;
         u64 authority;
+        u64 request;
         bool voxel_dirty;
     };
     std::vector<Revision> revisions;
@@ -10432,11 +10459,12 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
         // an unowned chunk's dirt stays for sync_water_authority() to claim.
         const bool voxel_dirty = chunk->is_voxel_data_dirty();
         if (voxel_dirty || (chunk->is_water_state_dirty() && chunk->has_water_authority()))
-            revisions.push_back({chunk,
-                                 chunk->voxel_revision(),
-                                 chunk->water_revision(),
-                                 chunk->authority_hash_revision(),
-                                 voxel_dirty});
+            revisions.push_back({.chunk = chunk,
+                                 .voxel = chunk->voxel_revision(),
+                                 .water = chunk->water_revision(),
+                                 .authority = chunk->authority_hash_revision(),
+                                 .request = chunk->save_request_generation(),
+                                 .voxel_dirty = voxel_dirty});
     }
     return [revisions = std::move(revisions)]() {
         for (const auto& revision : revisions)
@@ -10444,7 +10472,8 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
                 revision.water != std::numeric_limits<u32>::max() &&
                 revision.chunk->voxel_revision() == revision.voxel &&
                 revision.chunk->water_revision() == revision.water &&
-                revision.chunk->authority_hash_revision() == revision.authority) {
+                revision.chunk->authority_hash_revision() == revision.authority &&
+                revision.chunk->save_request_generation() == revision.request) {
                 if (revision.voxel_dirty) {
                     revision.chunk->acknowledge_water_retirement();
                     revision.chunk->clear_voxel_data_dirty();

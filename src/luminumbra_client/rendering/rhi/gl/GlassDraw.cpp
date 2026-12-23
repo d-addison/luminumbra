@@ -113,7 +113,7 @@ bool valid_stream(GLuint vao, GLuint index, GLint components, GLint vertices) {
                relative + static_cast<GLint64>(vertices - 1) * stride + components * 4;
 }
 
-bool valid_image(GLuint image, Extent extent) {
+bool valid_image(GLuint image, Extent extent, bool sampled_depth = false) {
     if (!image || !glIsTexture(image))
         return false;
     GLint target = 0, width = 0, height = 0, type = 0;
@@ -123,6 +123,8 @@ bool valid_image(GLuint image, Extent extent) {
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_RED_TYPE, &type);
+    if (sampled_depth && type == GL_NONE)
+        glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_DEPTH_TYPE, &type);
     return width == static_cast<GLint>(extent.width) &&
            height == static_cast<GLint>(extent.height) &&
            (type == GL_FLOAT || type == GL_UNSIGNED_NORMALIZED || type == GL_SIGNED_NORMALIZED);
@@ -165,9 +167,11 @@ bool valid_program(ProgramHandle program,
 enum PaneUniform : std::size_t {
     kPaneModel,
     kPaneTint,
-    kPaneThickness
+    kPaneThickness,
+    kPaneOpacity
 };
-constexpr std::array kPaneUniformNames{"u_model", "u_tint", "u_thickness"};
+constexpr auto kPaneUniformNames =
+    std::to_array<const char*>({"u_model", "u_tint", "u_thickness", "u_opacity"});
 
 const auto& pane_locations(GlassPaneBindings& cache, ProgramHandle program) {
     if (cache.program != program) {
@@ -258,12 +262,13 @@ void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandl
 } // namespace
 
 GlassInputs glass_inputs(const RenderContext& ctx, RenderResourceRegistry& registry, u32 pane) {
-    auto shared = draw_inputs(ctx, registry).shared;
+    auto inputs = draw_inputs(ctx, registry);
+    auto& shared = inputs.shared;
     if (!ctx.fullscreen.quad && !ctx.fullscreen.scene.target && ctx.lit_scene_depth &&
         Resources::name(registry, shared.scene.depth) != ctx.lit_scene_depth.id)
         shared.scene.depth =
             Resources::import_depth(registry, "glass.depth", ctx.lit_scene_depth.id);
-    return {shared, Resources::import_geometry(registry, "glass.pane", pane)};
+    return {shared, Resources::import_geometry(registry, "glass.pane", pane), inputs.motion};
 }
 
 bool GlassStorage::create_targets(GLuint shared_depth, GLuint offered) {
@@ -397,7 +402,16 @@ bool Gl::draw_glass(const GlassAccum& draw) {
     const auto pane_vao = Resources::name(draw.resources, draw.pane);
     const auto opaque =
         Resources::sampled_name(draw.resources, draw.opaque, ViewDimension::Image2D);
+    const auto divergence = Resources::name(draw.resources, draw.transparency.disocclusion);
+    const auto depth =
+        Resources::sampled_name(draw.resources, draw.sampled_depth, ViewDimension::Image2D);
+    const auto motion =
+        Resources::sampled_name(draw.resources, draw.motion, ViewDimension::Image2D);
     if (!storage || storage->depth != draw.depth ||
+        !MaskOutputs::valid(draw.resources, draw.transparency, draw.extent) ||
+        (draw.transparency &&
+         (!valid_image(depth, draw.extent, true) || !valid_image(motion, draw.extent) ||
+          divergence == opaque || divergence == depth || divergence == motion)) ||
         !valid_program(draw.program,
                        "glass_oit",
                        {"u_opaqueScene",
@@ -405,7 +419,9 @@ bool Gl::draw_glass(const GlassAccum& draw) {
                         "u_emissive",
                         "u_metallicRoughness",
                         "u_thicknessMap",
-                        "u_transmissionMap"}) ||
+                        "u_transmissionMap",
+                        "u_opaqueDepth",
+                        "u_opaqueMotion"}) ||
         (!draw.meshes && draw.panes.empty()) ||
         (draw.meshes.authored && !valid_static_glass(draw.meshes.authored)) ||
         !std::ranges::all_of(draw.meshes.runtime, valid_runtime_glass) ||
@@ -420,14 +436,23 @@ bool Gl::draw_glass(const GlassAccum& draw) {
 
     glBindFramebuffer(GL_FRAMEBUFFER, storage->m_fbo);
     PreserveReplayObject(ReplayObjectKind::Framebuffer, storage->m_fbo);
-    constexpr GLenum bufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glDrawBuffers(2, bufs);
+    // Disocclusion is generated later. Borrow its R8 storage for the additive
+    // layer count and rejection signal until glass resolve has consumed it.
+    if (divergence)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, divergence, 0);
+    constexpr auto bufs =
+        std::to_array<GLenum>({GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2});
+    glDrawBuffers(divergence ? 3 : 2, bufs.data());
     glViewport(
         0, 0, static_cast<GLsizei>(draw.extent.width), static_cast<GLsizei>(draw.extent.height));
-    constexpr GLfloat clear_accum[4] = {};
-    constexpr GLfloat clear_reveal[4] = {1, 1, 1, 1};
-    glClearBufferfv(GL_COLOR, 0, clear_accum);
-    glClearBufferfv(GL_COLOR, 1, clear_reveal);
+    constexpr std::array<GLfloat, 4> clear_accum{};
+    constexpr auto clear_reveal = std::to_array<GLfloat>({1, 1, 1, 1});
+    glClearBufferfv(GL_COLOR, 0, clear_accum.data());
+    glClearBufferfv(GL_COLOR, 1, clear_reveal.data());
+    if (divergence) {
+        glClearBufferfv(GL_COLOR, 2, clear_accum.data());
+        glBlendFunci(2, GL_ONE, GL_ONE);
+    }
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_GREATER);
     glDepthMask(GL_FALSE);
@@ -453,6 +478,15 @@ bool Gl::draw_glass(const GlassAccum& draw) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, opaque);
     set_uniform(program, "u_opaqueScene", 0);
+    set_uniform(program, "u_trackGlass", divergence != 0);
+    set_uniform(program, "u_opaqueDepth", divergence ? 6 : 0);
+    set_uniform(program, "u_opaqueMotion", divergence ? 7 : 0);
+    if (divergence) {
+        glBindTextureUnit(6, depth);
+        glBindTextureUnit(7, motion);
+        set_uniform(program, "u_previousViewProjection", draw.previous_view_projection);
+        set_uniform(program, "u_transformsChanged", draw.transforms_changed);
+    }
     set_uniform(program, "u_screenSize", Vec2(draw.extent.width, draw.extent.height));
     set_uniform(program, "u_cameraPos", draw.camera);
     set_uniform(program, "u_refractionStrength", .35f);
@@ -465,6 +499,7 @@ bool Gl::draw_glass(const GlassAccum& draw) {
         glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);
         glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);
         glUniform1f(pane_loc[kPaneThickness], pane.thickness);
+        glUniform1f(pane_loc[kPaneOpacity], pane.opacity);
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
             capture->write_current({.mesh_path = {},
                                     .shader_variant = "glass_oit",
@@ -482,6 +517,11 @@ bool Gl::draw_glass(const GlassAccum& draw) {
     if (!draw.meshes.runtime.empty())
         draw_runtime_glass(draw.meshes.runtime, program);
     glBindVertexArray(0);
+    if (divergence) {
+        diagnostic_attachment.reset();
+        glDrawBuffers(2, bufs.data());
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
+    }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
@@ -494,7 +534,9 @@ bool Gl::resolve_glass(const GlassResolve& draw) {
     const auto* storage = resolve_targets(draw.resources, draw.targets, draw.extent);
     const auto quad = Resources::name(draw.resources, draw.quad);
     const auto destination = Resources::name(draw.resources, draw.destination);
-    if (!storage || !valid_program(draw.program, "glass_oit_resolve", {"u_accum", "u_reveal"}) ||
+    if (!storage || !MaskOutputs::valid(draw.resources, draw.transparency, draw.extent) ||
+        !valid_program(
+            draw.program, "glass_oit_resolve", {"u_accum", "u_reveal", "u_divergence"}) ||
         !quad || !glIsVertexArray(quad) || !valid_stream(quad, 0, draw.preserve_alpha ? 2 : 3, 4) ||
         !valid_stream(quad, 1, 2, 4) || !valid_destination(destination, *storage))
         return false;
@@ -516,8 +558,14 @@ bool Gl::resolve_glass(const GlassResolve& draw) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, storage->m_reveal_tex);
     set_uniform(draw.program, "u_reveal", 1);
+    set_uniform(draw.program, "u_divergence", draw.transparency ? 2 : 0);
+    if (draw.transparency)
+        glBindTextureUnit(2, Resources::name(draw.resources, draw.transparency.disocclusion));
     glBindVertexArray(quad);
-    AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
+    {
+        MaskOutputs masks(draw.resources, draw.transparency);
+        AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
+    }
     glBindVertexArray(0);
     if (draw.preserve_alpha)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
