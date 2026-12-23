@@ -239,7 +239,7 @@ bool emit_water_motion(const WaterDraw& draw,
             set_uniform(
                 draw.motion.program, draw.motion.textures[i].name, static_cast<int>(binding.unit));
         }
-        (void)submit(draw.items, motion_model_location, nullptr);
+        (void)submit(draw.resources, draw.items, motion_model_location, nullptr);
         glEnable(GL_BLEND);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_fbo));
         complete = true;

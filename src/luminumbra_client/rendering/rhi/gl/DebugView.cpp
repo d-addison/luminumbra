@@ -728,7 +728,7 @@ void DebugView::end_frame(std::shared_ptr<Frame>& frame, const RenderContext& ct
     }
 }
 
-bool Gl::read_inspector_pixel(GLuint buffer, DebugView::InspectorPixel& pixel) {
+bool Gl::read_inspector_pixel(std::uint32_t buffer, DebugView::InspectorPixel& pixel) {
     using InspectorPixel = DebugView::InspectorPixel;
     if (!buffer || !glIsBuffer(buffer)) {
         return false;
