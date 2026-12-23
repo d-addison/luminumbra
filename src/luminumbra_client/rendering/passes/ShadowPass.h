@@ -137,8 +137,8 @@ public:
     // the tinted-transmission cascade array (RGBA8,
     // CASCADE_COUNT layers). Init-cleared to WHITE, so with no glass the lighting
     // pass multiplies by 1.0 — pixel-identical to the pre-C1 render.
-    unsigned int tint_texture_array() const {
-        return m_shadow_map.tint_texture_array;
+    Rhi::TextureHandle tint_texture_array() const {
+        return m_shadow_map.targets.tint;
     }
 
 private:

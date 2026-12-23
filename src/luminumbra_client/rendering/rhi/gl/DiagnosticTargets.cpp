@@ -345,10 +345,7 @@ bool GBufferDiagnosticCapture::attach_forward(std::uint32_t framebuffer,
         abort();
         return false;
     }
-    GBuffer target{};
-    target.fbo_id = framebuffer;
-    target.position_texture = color_texture;
-    if (!attach_target(target, extent, true)) {
+    if (!attach_target(framebuffer, color_texture, false, extent, true)) {
         abort();
         const auto reason = std::exchange(state_->failure, {});
         unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
@@ -358,7 +355,11 @@ bool GBufferDiagnosticCapture::attach_forward(std::uint32_t framebuffer,
 }
 
 bool GBufferDiagnosticCapture::attach(const GBuffer& gbuffer, const DiagnosticExtent& extent) {
-    if (!attach_target(gbuffer, extent)) {
+    if (!attach_target(Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.target),
+                       Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.position()),
+                       static_cast<bool>(gbuffer.authored()),
+                       extent,
+                       false)) {
         abort();
         const auto reason = std::exchange(state_->failure, {});
         unsupported(reason);
@@ -379,7 +380,9 @@ void GBufferDiagnosticCapture::detach() {
     }
 }
 
-bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
+bool GBufferDiagnosticCapture::attach_target(std::uint32_t framebuffer,
+                                             std::uint32_t position,
+                                             bool authored,
                                              const DiagnosticExtent& extent,
                                              bool forward) {
     if (state_->framebuffer != 0 || (forward ? !state_->captured : state_->forward_captured)) {
@@ -390,10 +393,7 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
         state_->failure = "diagnostic_target_storage_unavailable";
         return false;
     }
-    if (!gbuffer.fbo_id || !gbuffer.position_texture ||
-        glIsFramebuffer(gbuffer.fbo_id) != GL_TRUE || !glIsTexture(gbuffer.position_texture) ||
-        (gbuffer.owner &&
-         Rhi::Gl::Resources::name(*gbuffer.owner, gbuffer.target) != gbuffer.fbo_id)) {
+    if (!framebuffer || !position || !glIsFramebuffer(framebuffer) || !glIsTexture(position)) {
         state_->failure = "missing_gbuffer";
         return false;
     }
@@ -410,7 +410,7 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
     GLint width = 0;
     GLint height = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &saved_texture);
-    glBindTexture(GL_TEXTURE_2D, gbuffer.position_texture);
+    glBindTexture(GL_TEXTURE_2D, position);
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(saved_texture));
@@ -422,7 +422,7 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
     GLint saved_framebuffer = 0;
     GLint attachment_type = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &saved_framebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
                                           GL_COLOR_ATTACHMENT6,
                                           GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
@@ -447,11 +447,14 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
         state_->failure = "diagnostic_continuation_extent_mismatch";
         return false;
     }
-    // Preserve the continuation's extent refusal before checking the donor alias.
-    if (gbuffer.owner &&
-        Rhi::Gl::Resources::name(*gbuffer.owner, gbuffer.images[0]) != gbuffer.position_texture) {
-        state_->failure = "missing_gbuffer";
-        return false;
+    if (!forward) {
+        GLint attached = 0;
+        glGetNamedFramebufferAttachmentParameteriv(
+            framebuffer, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attached);
+        if (static_cast<GLuint>(attached) != position) {
+            state_->failure = "missing_gbuffer";
+            return false;
+        }
     }
     if (!targets.ensure(true, extent, 7)) {
         state_->failure = "diagnostic_integer_target_unsupported";
@@ -462,7 +465,7 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
         state_->failure = "diagnostic_attachment_lease_unavailable";
         return false;
     }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
     glGetBooleani_v(GL_COLOR_WRITEMASK, 6, state_->color_mask.data());
     glColorMaski(6, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,
@@ -475,8 +478,7 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
                                         GL_COLOR_ATTACHMENT2,
                                         GL_COLOR_ATTACHMENT3,
                                         GL_COLOR_ATTACHMENT4,
-                                        gbuffer.authored_texture ? GLenum{GL_COLOR_ATTACHMENT5}
-                                                                 : GLenum{GL_NONE},
+                                        authored ? GLenum{GL_COLOR_ATTACHMENT5} : GLenum{GL_NONE},
                                         GL_COLOR_ATTACHMENT6};
     if (forward || already_captured) {
         auto forward_buffers = state_->buffers;
@@ -486,7 +488,7 @@ bool GBufferDiagnosticCapture::attach_target(const GBuffer& gbuffer,
         glDrawBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
     }
     const bool complete = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    state_->framebuffer = gbuffer.fbo_id;
+    state_->framebuffer = framebuffer;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(saved_framebuffer));
     if (!complete) {
         detach_target();
@@ -598,7 +600,8 @@ void GBufferDiagnosticCapture::sample_forward_presence() noexcept {
 }
 
 void GBufferDiagnosticCapture::before_destroy(const GBuffer& gbuffer) {
-    if (state_->framebuffer && state_->framebuffer == gbuffer.fbo_id) {
+    if (state_->framebuffer &&
+        state_->framebuffer == Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.target)) {
         detach_target();
         state_->failed = true;
         state_->snapshot_failed = true;

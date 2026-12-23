@@ -9,6 +9,7 @@
 #include "luminumbra_client/rendering/rhi/DrawResources.h"
 #include "luminumbra_client/rendering/rhi/GraphicsDevice.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
+#include "pass_resource_probe.h"
 
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/AllocationScope.h"
@@ -31,13 +32,12 @@
 namespace {
 
 using Luminumbra::Rendering::Camera;
-using Luminumbra::Rendering::FboHandle;
 using Luminumbra::Rendering::ParticlePass;
 using Luminumbra::Rendering::PointLight;
 using Luminumbra::Rendering::RenderContext;
 using Luminumbra::Rendering::RenderResourceRegistry;
 using Luminumbra::Rendering::ReversedZPerspective;
-using Luminumbra::Rendering::TextureHandle;
+using Luminumbra::Rendering::Rhi::TextureHandle;
 namespace Motion = Luminumbra::Rendering::Motion;
 namespace Rhi = Luminumbra::Rendering::Rhi;
 
@@ -124,9 +124,9 @@ struct ParticleMotionRig {
         ctx.screen_height = static_cast<Luminumbra::u32>(height);
         ctx.internal_width = ctx.screen_width;
         ctx.internal_height = ctx.screen_height;
-        ctx.lit_scene = FboHandle{fbo};
-        ctx.gbuffer_depth = TextureHandle{sampled_depth};
-        ctx.motion_vectors = TextureHandle{motion};
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
+        ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", sampled_depth);
+        ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
         ctx.point_lights = &lights;
         ctx.sky_ambient_color = glm::vec3(1.0f);
         ctx.sun.direction = {0.0f, -1.0f, 0.0f};
@@ -286,7 +286,9 @@ RunBurstSequence(ParticleMotionRig& rig, bool geometry_expanded, bool emit_parti
         }
         EXPECT_EQ(rig.pass.frame_instance_count(), 4u);
         rig.ClearTargets();
-        rig.ctx.motion_vectors = emit_particle_motion ? TextureHandle{rig.motion} : TextureHandle{};
+        rig.ctx.motion_vectors = emit_particle_motion
+                                     ? RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion)
+                                     : TextureHandle{};
         rig.ctx.prev_view_proj = vp;
         rig.ctx.prev_view_proj_valid = frame > 0;
         rig.ctx.taau_jitter_ndc = glm::vec2(0.0f);
@@ -391,7 +393,7 @@ TEST(ParticleMotionGl, StationaryParticleIsExactZeroAcrossHaltonJitterWrap) {
             }
             rig.ClearTargets();
             const glm::dvec2 jitter_px = Motion::JitterPixels(frame);
-            rig.ctx.motion_vectors = TextureHandle{rig.motion};
+            rig.ctx.motion_vectors = RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion);
             rig.ctx.prev_view_proj = vp;
             rig.ctx.prev_view_proj_valid = frame > 0;
             rig.ctx.taau_jitter_ndc =
@@ -418,7 +420,7 @@ TEST(ParticleMotionGl, StationaryParticleIsExactZeroAcrossHaltonJitterWrap) {
     rig.pass.update(kBurstDt);
     rig.ClearTargets();
     const glm::dvec2 jitter_px = Motion::JitterPixels(5);
-    rig.ctx.motion_vectors = TextureHandle{rig.motion};
+    rig.ctx.motion_vectors = RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion);
     rig.ctx.prev_view_proj = vp;
     rig.ctx.prev_view_proj_valid = true;
     rig.ctx.taau_jitter_ndc = glm::vec2(static_cast<float>(-jitter_px.x * 2.0 / kBurstWidth),
@@ -464,7 +466,7 @@ TEST(ParticleMotionGl, ParticleHistoryAllocationCounterAndHeapStayFlatAcrossFram
         EXPECT_EQ(rig.pass.history_storage_bytes(), Rhi::ParticleBuffers::kTotalHistoryBytes);
 
         rig.ClearTargets();
-        rig.ctx.motion_vectors = TextureHandle{rig.motion};
+        rig.ctx.motion_vectors = RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion);
         rig.ctx.prev_view_proj = vp;
         rig.ctx.prev_view_proj_valid = frame > 0;
         ASSERT_GT(rig.pass.execute(rig.ctx, rig.camera, caller), 0u);
@@ -529,10 +531,10 @@ TEST(ParticleMotionGl, ParticleDrawRefusesInvalidMotionTargetBeforeBinding) {
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     };
 
-    check_refused(TextureHandle{wrong_format});
-    check_refused(TextureHandle{wrong_extent});
-    check_refused(TextureHandle{rig.color});
-    check_refused(TextureHandle{rig.sampled_depth});
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", wrong_format));
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", wrong_extent));
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", rig.color));
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", rig.sampled_depth));
 
     glDeleteTextures(1, &wrong_format);
     glDeleteTextures(1, &wrong_extent);

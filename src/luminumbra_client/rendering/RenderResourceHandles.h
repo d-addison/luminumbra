@@ -57,6 +57,11 @@ struct TransparencyMasks {
     }
 };
 
+struct OcclusionTargets {
+    TargetHandle raw_target, blur_target, half_target;
+    TextureHandle raw, blur, half;
+};
+
 struct LitScene {
     TargetHandle target;
     TextureHandle color;

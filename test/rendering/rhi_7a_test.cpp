@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
@@ -129,7 +130,7 @@ struct Scene {
     }
 
     void resize(const RenderView& view) {
-        if (pass.gbuffer().fbo_id)
+        if (RenderProbe::Framebuffer(pass.gbuffer()))
             pass.destroy_gbuffer(resources);
         ctx.screen_width = view.description().width;
         ctx.screen_height = view.description().height;
@@ -168,8 +169,13 @@ struct Scene {
         EXPECT_EQ(Rhi::debug_group_depth(), 0);
         ASSERT_EQ(diagnostic.complete(), !isolated);
         ASSERT_TRUE(diagnostic.snapshot_ready());
-        Panels::read_panels(
-            capture, label, ctx.screen_height, pass.gbuffer().fbo_id, targets, table, isolated);
+        Panels::read_panels(capture,
+                            label,
+                            ctx.screen_height,
+                            RenderProbe::Framebuffer(pass.gbuffer()),
+                            targets,
+                            table,
+                            isolated);
     }
 };
 
@@ -296,7 +302,7 @@ TEST(RhiMigration, StaticRejectsPartialBatch) {
         restored();
         trace.events.clear();
         auto wrong = target;
-        wrong.normal_texture = target.albedo_texture;
+        wrong.images[1] = target.albedo();
         EXPECT_THROW(pass.Render(view, snapshot, wrong), std::invalid_argument);
         EXPECT_TRUE(trace.events.empty());
         restored();

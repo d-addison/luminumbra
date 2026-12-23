@@ -17,16 +17,12 @@ class Shader;
 
 namespace Rhi {
 
-// Direct hosts can still lend a native pane. Never replace a captured generation.
 struct GlassInputs {
     FullscreenInputs shared;
     GeometryHandle pane;
     TextureHandle motion{};
 };
-GlassInputs glass_inputs(const RenderContext&,
-                         RenderResourceRegistry&,
-                         u32 legacy_pane,
-                         GeometryHandle pane = {});
+GlassInputs glass_inputs(const RenderContext&, RenderResourceRegistry&, GeometryHandle pane);
 
 // One generation covers both colors and the framebuffer sharing lighting depth.
 // A failed private allocation stays disabled until the next target rebuild.
@@ -38,7 +34,7 @@ public:
     GlassTargets(const GlassTargets&) = delete;
     GlassTargets& operator=(const GlassTargets&) = delete;
 
-    void offer(u32 donor) {
+    void offer(TextureHandle donor) {
         offer_ = donor;
     }
     bool create(RenderResourceRegistry&, const LitScene&, Extent);
@@ -53,7 +49,7 @@ public:
 
 private:
     TargetHandle handle_;
-    u32 offer_ = 0;
+    TextureHandle offer_{};
     std::unique_ptr<GlassStorage> incomplete_;
 };
 

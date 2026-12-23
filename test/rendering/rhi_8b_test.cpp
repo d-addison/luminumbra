@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rendering/DiagnosticReadback.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rhi_8_fixture.h"
@@ -110,11 +111,11 @@ TEST(RhiMigration, BundleShortPlane) {
         auto* variant = capture.variant(scene.shader.get(), false);
         ASSERT_NE(variant, scene.shader.get());
         capture.write(*variant, opaque);
-        scene.draw(gb.fbo_id, extent.width, extent.height, *variant);
+        scene.draw(RenderProbe::Framebuffer(gb), extent.width, extent.height, *variant);
         capture.detach();
         ASSERT_TRUE(capture.complete());
     }
-    glNamedFramebufferReadBuffer(gb.fbo_id, GL_COLOR_ATTACHMENT3);
+    glNamedFramebufferReadBuffer(RenderProbe::Framebuffer(gb), GL_COLOR_ATTACHMENT3);
     glNamedFramebufferReadBuffer(targets.framebuffer(), GL_NONE);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glReadBuffer(GL_FRONT);
@@ -138,7 +139,7 @@ TEST(RhiMigration, BundleShortPlane) {
         EXPECT_EQ(DiagnosticScene::state(GL_PIXEL_PACK_BUFFER_BINDING), static_cast<GLint>(pbo));
         for (std::size_t i = 0; i < keys.size(); ++i)
             EXPECT_EQ(DiagnosticScene::state(keys[i]), values[i]);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, gb.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
         EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_COLOR_ATTACHMENT3);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, targets.framebuffer());
         EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_NONE);
@@ -206,7 +207,7 @@ TEST(RhiMigration, BundleShortPlane) {
         auto* variant = scope->variant(scene.shader.get(), false);
         ASSERT_NE(variant, scene.shader.get());
         scope->write(*variant, opaque);
-        scene.draw(gb.fbo_id, extent.width, extent.height, *variant);
+        scene.draw(RenderProbe::Framebuffer(gb), extent.width, extent.height, *variant);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         ASSERT_TRUE(frame.ready());
         BundleDestination last;

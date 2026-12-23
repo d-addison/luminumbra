@@ -150,6 +150,9 @@ public:
     // the GPU path is off or already warmed. Call once before initialize.
     void prewarm_gpu_compute();
 
+    void populate_sky(RenderContext& ctx) const {
+        m_atmosphere.populate_sky(ctx);
+    }
     unsigned int transmittance_texture() const {
         return m_atmosphere.transmittance_texture();
     }

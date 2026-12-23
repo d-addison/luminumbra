@@ -1,4 +1,5 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/GhostingMetrics.h"
 #include "rendering/passes/GlassOitPass.h"
@@ -97,7 +98,7 @@ protected:
         ctx.registry = &registry;
         ctx.camera = &camera;
         ctx.fullscreen = Resources::fullscreen_inputs(registry, arrays[1]);
-        ctx.motion_vectors = TextureHandle{motion};
+        ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
         panes.front().opacity = 0.5f;
         panes.front().model[0][0] = 18.0f / width;
         panes.front().model[1][1] = 16.0f / height;
@@ -154,7 +155,8 @@ protected:
             const auto masks = Rhi::prepare_transparency_masks(registry, extent, false);
             ASSERT_TRUE(masks);
             ctx.transparency = enabled ? masks : Rhi::TransparencyMasks{};
-            const GlassOitPassInput input{&panes, arrays.front(), LUMINUMBRA_SOURCE_ROOT};
+            const GlassOitPassInput input{
+                &panes, RenderProbe::Pane(registry, arrays.front()), LUMINUMBRA_SOURCE_ROOT};
             glass.execute_accum(ctx, input);
             ASSERT_TRUE(glass.accumulated());
             glass.execute_resolve(ctx, input);
@@ -254,7 +256,8 @@ TEST_F(GlassMotion, StableWeightAndRejectionAtOpaqueDepthEdges) {
             glClearTexImage(motion, 0, GL_RG, GL_FLOAT, vector.data());
             ctx.transparency = Rhi::prepare_transparency_masks(registry, extent, false);
             EXPECT_TRUE(ctx.transparency);
-            const GlassOitPassInput input{&panes, arrays.front(), LUMINUMBRA_SOURCE_ROOT};
+            const GlassOitPassInput input{
+                &panes, RenderProbe::Pane(registry, arrays.front()), LUMINUMBRA_SOURCE_ROOT};
             glass.execute_accum(ctx, input);
             EXPECT_TRUE(glass.accumulated());
             glass.execute_resolve(ctx, input);

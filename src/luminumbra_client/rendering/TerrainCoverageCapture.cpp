@@ -495,15 +495,9 @@ bool RenderPipeline::capture_terrain_coverage(const std::filesystem::path& out_d
 
     // These are source attachments, not independent additive lighting AOVs.
     // Fog is replayed separately; canopy visibility has no standalone target.
-    // Lighting's context contains its reads, not scene outputs or aerial LUTs.
-    // Wrap the frame owners here without changing ordinary lighting dispatch.
     auto context = m_frame_lighting_ctx;
-    context.lit_scene_color =
-        adopt_texture(m_lighting_pass ? m_lighting_pass->lighting_fbo().color_texture : 0);
-    context.opaque_scene =
-        adopt_texture(m_lighting_pass ? m_lighting_pass->lighting_fbo().opaque_color_texture : 0);
-    context.sky_view_lut = adopt_texture(m_sky_lut.sky_view_texture());
-    context.transmittance_lut = adopt_texture(m_sky_lut.transmittance_texture());
+    context.sky_view = m_render_registry.texture("sky_view_lut");
+    context.transmittance = m_render_registry.texture("transmittance_lut");
     Json sources = Json::object();
     const auto integrated =
         m_froxel_pass ? m_froxel_pass->integrated_texture() : Rhi::TextureHandle{};

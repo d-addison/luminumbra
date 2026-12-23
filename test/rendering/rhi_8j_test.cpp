@@ -2,6 +2,7 @@
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/GBuffer.h"
 #include "rendering/RenderPipeline.h"
@@ -177,9 +178,10 @@ void gbuffer_planes(MigrationCapture& capture,
                     Frame& result) {
     const auto& g = pipeline.gbuffer();
     ASSERT_NE(g.owner, nullptr);
-    ASSERT_NE(g.fbo_id, 0u);
-    EXPECT_EQ(Rhi::Gl::Resources::name(*g.owner, g.target), g.fbo_id);
-    EXPECT_EQ(glCheckNamedFramebufferStatus(g.fbo_id, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    ASSERT_NE(RenderProbe::Framebuffer(g), 0u);
+    EXPECT_EQ(g.owner->fbo("gbuffer_fbo"), g.target);
+    EXPECT_EQ(glCheckNamedFramebufferStatus(RenderProbe::Framebuffer(g), GL_FRAMEBUFFER),
+              GL_FRAMEBUFFER_COMPLETE);
     std::size_t index = 0;
     const auto plane = [&](GLuint texture,
                            const char* name,
@@ -207,17 +209,18 @@ void gbuffer_planes(MigrationCapture& capture,
                       stride,
                       bytes);
     };
-    if (g.authored_texture)
-        plane(g.position_texture, "_position", GL_RGB, GL_FLOAT, "RGB32F", 12);
+    if (RenderProbe::Name(g, g.authored()))
+        plane(RenderProbe::Name(g, g.position()), "_position", GL_RGB, GL_FLOAT, "RGB32F", 12);
     else
-        plane(g.position_texture, "_position", GL_RGB, GL_HALF_FLOAT, "RGB16F", 6);
-    plane(g.normal_texture, "_normal", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
-    plane(g.albedo_texture, "_albedo", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
-    plane(g.material_texture, "_material", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
-    plane(g.motion_vector_texture, "_motion", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
-    plane(g.depth_texture, "_depth", GL_DEPTH_COMPONENT, GL_FLOAT, "D32F", 4);
-    if (g.authored_texture)
-        plane(g.authored_texture, "_authored", GL_RGBA, GL_HALF_FLOAT, "RGBA16F", 8);
+        plane(RenderProbe::Name(g, g.position()), "_position", GL_RGB, GL_HALF_FLOAT, "RGB16F", 6);
+    plane(RenderProbe::Name(g, g.normal()), "_normal", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
+    plane(RenderProbe::Name(g, g.albedo()), "_albedo", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
+    plane(RenderProbe::Name(g, g.material()), "_material", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
+    plane(RenderProbe::Name(g, g.motion()), "_motion", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
+    plane(RenderProbe::DepthImage(g), "_depth", GL_DEPTH_COMPONENT, GL_FLOAT, "D32F", 4);
+    if (RenderProbe::Name(g, g.authored()))
+        plane(
+            RenderProbe::Name(g, g.authored()), "_authored", GL_RGBA, GL_HALF_FLOAT, "RGBA16F", 8);
 }
 
 enum class ResizeOrder {

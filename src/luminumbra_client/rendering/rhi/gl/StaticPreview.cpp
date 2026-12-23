@@ -47,10 +47,10 @@ void ConfigureOutput() {
 }
 
 GLuint GeometryTarget(const GBuffer& gbuffer) {
-    if (!gbuffer.owner || !gbuffer.fbo_id ||
-        Gl::Resources::name(*gbuffer.owner, gbuffer.target) != gbuffer.fbo_id)
+    const auto target = Gl::Resources::name(gbuffer.owner, gbuffer.target);
+    if (!target)
         throw std::runtime_error("Static preview geometry target is unavailable");
-    return gbuffer.fbo_id;
+    return target;
 }
 } // namespace
 
@@ -182,13 +182,15 @@ void StaticPreview::begin_frame(RenderContext& context, const GBuffer& gbuffer) 
     glClearDepth(0);
     glDepthMask(GL_TRUE);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    context.screen_quad_vao = m_state->quad;
-    context.gbuffer_position = adopt_texture(gbuffer.position_texture);
-    context.gbuffer_normal = adopt_texture(gbuffer.normal_texture);
-    context.gbuffer_albedo = adopt_texture(gbuffer.albedo_texture);
-    context.gbuffer_material = adopt_texture(gbuffer.material_texture);
-    context.gbuffer_depth = adopt_texture(gbuffer.depth_texture);
-    context.authored_surface = adopt_texture(gbuffer.authored_texture);
+    context.registry = gbuffer.owner;
+    context.fullscreen = Gl::Resources::fullscreen_inputs(*gbuffer.owner, m_state->quad);
+    context.gbuffer_fbo = gbuffer.target;
+    context.gbuffer_position = gbuffer.position();
+    context.gbuffer_normal = gbuffer.normal();
+    context.gbuffer_albedo = gbuffer.albedo();
+    context.gbuffer_material = gbuffer.material();
+    context.fullscreen.sampled_depth = gbuffer.depth();
+    context.authored_surface = gbuffer.authored();
 }
 
 void StaticPreview::read_specular(StaticInspection& inspection, Extent extent) const {

@@ -1,4 +1,5 @@
 #include "foliage_rebuild_fixture.h"
+#include "pass_resource_probe.h"
 
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
@@ -179,8 +180,10 @@ protected:
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
         RenderContext ctx;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        ctx.registry = &fixture_resources;
         ctx.screen_width = ctx.screen_height = 32;
-        ctx.lit_scene = {fbo, true};
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
         glEnable(GL_RASTERIZER_DISCARD);
         GLuint submitted = 0;
         glGenQueries(1, &submitted);

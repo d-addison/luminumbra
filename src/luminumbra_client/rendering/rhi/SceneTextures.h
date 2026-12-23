@@ -78,6 +78,9 @@ public:
 
     void populate_lighting(RenderContext& ctx) const;
     void populate_gbuffer(RenderContext& ctx) const;
+    TextureHandle model_albedo() const;
+    TextureHandle model_normal() const;
+    TextureHandle model_surface() const;
     void destroy();
 
     bool has_terrain() const {

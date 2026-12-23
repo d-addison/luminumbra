@@ -454,33 +454,16 @@ bool valid_target(const FoliageDraw& draw, GLuint target) {
 } // namespace
 
 FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& resources) {
-    // The pipeline supplies only the lit target. Importing a fullscreen quad
-    // here would invalidate the one captured by other passes in this frame.
-    auto scene = ctx.fullscreen.scene;
-    if (!scene.target && !ctx.fullscreen.quad) {
-        scene = resources.lit_scene();
-        if (Gl::Resources::name(resources, scene.target) != ctx.lit_scene.id) {
-            scene = {};
-            scene.target =
-                Gl::Resources::import_target(resources, "foliage.scene", ctx.lit_scene.id);
-        }
-    }
-    TextureHandle motion{};
-    if (ctx.motion_vectors.id != 0) {
-        motion = resources.texture("gbuffer_motion");
-        if (Gl::Resources::name(resources, motion) != ctx.motion_vectors.id) {
-            motion = Gl::Resources::import_texture(
-                resources, "foliage.motion_vectors", ctx.motion_vectors.id);
-        }
-    }
-    return {scene,
+    if (ctx.registry != &resources)
+        return {};
+    return {ctx.fullscreen.scene,
             ctx.sun,
             ctx.sky_ambient_color,
             ctx.moon_light_dir,
             ctx.moon_radiance,
             ctx.moon_illumination,
             ctx.cloud_state,
-            motion};
+            ctx.motion_vectors};
 }
 
 bool foliage_feedback_supported() {

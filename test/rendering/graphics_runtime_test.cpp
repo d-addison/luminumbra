@@ -19,6 +19,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "pass_resource_probe.h"
 
 #include <gtest/gtest.h>
 
@@ -707,18 +708,25 @@ TEST_F(GraphicsRuntime, ShadowResizePublishesCompleteDepthAndTintBeforeRetiringO
     EXPECT_EQ(state().clears, 4);
     EXPECT_TRUE(state().scissor_enabled);
     EXPECT_EQ(state().color_mask, (std::array<GLboolean, 4>{GL_TRUE, GL_FALSE, GL_TRUE, GL_FALSE}));
-    const auto original = shadow.shadow_map().depth_texture_array;
+    const auto original = RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth);
     for (const std::uint32_t size : {1024u, 1536u, 2048u, 1024u}) {
-        const auto depth = shadow.shadow_map().depth_texture_array;
-        const auto tint = shadow.tint_texture_array();
+        const auto depth =
+            RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth);
+        const auto tint = RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.tint);
         ASSERT_TRUE(shadow.set_resolution(owner.registry(), size));
-        EXPECT_NE(shadow.shadow_map().depth_texture_array, depth);
-        EXPECT_NE(shadow.tint_texture_array(), tint);
+        EXPECT_NE(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth), depth);
+        EXPECT_NE(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.tint), tint);
         EXPECT_FALSE(state().textures.contains(depth));
         EXPECT_FALSE(state().textures.contains(tint));
-        EXPECT_EQ(state().textures.at(shadow.shadow_map().depth_texture_array).width,
+        EXPECT_EQ(state()
+                      .textures
+                      .at(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth))
+                      .width,
                   static_cast<GLsizei>(size));
-        EXPECT_EQ(state().textures.at(shadow.tint_texture_array()).height,
+        EXPECT_EQ(state()
+                      .textures
+                      .at(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.tint))
+                      .height,
                   static_cast<GLsizei>(size));
         EXPECT_EQ(state().textures.size(), 2u);
         EXPECT_EQ(state().framebuffers.size(), 2u);
@@ -737,9 +745,9 @@ TEST_F(GraphicsRuntime, ShadowAllocationAndFramebufferFailuresRetainUsableOldAtl
     Targets owner;
     ShadowPass shadow;
     ASSERT_TRUE(shadow.init_shadow_map(owner.registry()));
-    const auto depth = shadow.shadow_map().depth_texture_array;
-    const auto tint = shadow.tint_texture_array();
-    const auto framebuffer = shadow.shadow_map().fbo_id;
+    const auto depth = RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth);
+    const auto tint = RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.tint);
+    const auto framebuffer = RenderProbe::Framebuffer(shadow.shadow_map());
     state().fail_storage = true;
     EXPECT_FALSE(shadow.set_resolution(owner.registry(), 1024));
     state().fail_storage = false;
@@ -747,9 +755,9 @@ TEST_F(GraphicsRuntime, ShadowAllocationAndFramebufferFailuresRetainUsableOldAtl
         state().fail_check = state().checks + check_offset;
         EXPECT_FALSE(shadow.set_resolution(owner.registry(), 1024));
         EXPECT_EQ(shadow.shadow_map().resolution, 2048u);
-        EXPECT_EQ(shadow.shadow_map().depth_texture_array, depth);
-        EXPECT_EQ(shadow.tint_texture_array(), tint);
-        EXPECT_EQ(shadow.shadow_map().fbo_id, framebuffer);
+        EXPECT_EQ(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth), depth);
+        EXPECT_EQ(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.tint), tint);
+        EXPECT_EQ(RenderProbe::Framebuffer(shadow.shadow_map()), framebuffer);
         EXPECT_EQ(state().textures.size(), 2u);
         EXPECT_EQ(state().framebuffers.size(), 2u);
     }
@@ -780,8 +788,10 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     const auto scene_fbo =
         Rhi::Gl::Resources::name(registry, registry.create_fbo("scene_fbo", fbo));
     ASSERT_NE(scene_fbo, 0u);
-    const auto shadow_depth = shadow.shadow_map().depth_texture_array;
-    const auto shadow_tint = shadow.tint_texture_array();
+    const auto shadow_depth =
+        RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth);
+    const auto shadow_tint =
+        RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.tint);
     const std::array extents{
         RenderResourceRegistry::TargetExtent{"scene", 1536, 864},
         RenderResourceRegistry::TargetExtent{"scene_depth", 1536, 864},
@@ -804,7 +814,7 @@ TEST_F(GraphicsRuntime, SceneAndShadowReplacementRollBackTogetherOnIncompleteFra
     const auto allocations = state().allocations;
     ASSERT_TRUE(shadow.set_resolution(registry, 1024)); // Refresh, without another allocation.
     EXPECT_EQ(state().allocations, allocations);
-    EXPECT_EQ(shadow.shadow_map().depth_texture_array,
+    EXPECT_EQ(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth),
               Rhi::Gl::Resources::texture_name(registry, "shadow_depth_cascades"));
     EXPECT_FALSE(state().textures.contains(scene));
     EXPECT_FALSE(state().textures.contains(scene_depth));
