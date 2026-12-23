@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -261,7 +262,10 @@ class BundleTests(unittest.TestCase):
 
     def test_missing_job_evidence_is_blocked_not_zero(self):
         other = Fixture(self)
-        shutil.rmtree(proc.job_dir(other.root, CAPTURE))
+        target = proc.job_dir(other.root, CAPTURE)
+        for entry in (target, *target.rglob("*")):
+            os.chmod(entry, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if entry.is_dir() else 0))
+        shutil.rmtree(target)
         manifest = other.collect()
         self.assertEqual(manifest["jobs"][CAPTURE]["state"], "blocked")
         self.assertEqual(manifest["issues"]["2227"]["state"], "blocked")

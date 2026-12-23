@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 from pathlib import Path
 import sys
@@ -151,10 +152,12 @@ def receipt_for(members):
             "total_bytes": sum(f["size"] for f in files), "tree_digest": checksum, "files": files}
 
 
-def make_bundle(root):
+@functools.lru_cache(maxsize=1)
+def _bundle_template():
     manifest = {"schema": "luminumbra.active_region_tour_bundle.v1",
                 "identity": {"revision": "a" * 40, "source_dirty": True, "binary_sha256": "b" * 64},
                 "workers": [1, 2, 4], "runs": [], "files": {}}
+    blobs = {}
     for worker in (1, 2, 4):
         packet = quiet_packet(worker)
         prefix = f"w{worker}/"
@@ -164,16 +167,23 @@ def make_bundle(root):
                      prefix + "stdout.log": b"ok\n",
                      **{prefix + "save/" + name: raw for name, raw in members.items()}}
         for name, raw in artifacts.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(raw)
+            blobs[name] = raw
             manifest["files"][name] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         manifest["runs"].append({"workers": worker, "packet": prefix + "packet.json",
                                  "save_receipt": prefix + "save-receipt.json", "save_root": prefix + "save",
                                  "ledger_sha256": hashlib.sha256(members[tour.LEDGER]).hexdigest(),
                                  "commands": [["active_region_tour", "--workers", str(worker)]], "returncode": 0})
-    (root / "tour-bundle.json").write_text(check.canonical(manifest), encoding="utf-8")
-    return manifest
+    return manifest, blobs, check.canonical(manifest)
+
+
+def make_bundle(root):
+    template_manifest, blobs, manifest_text = _bundle_template()
+    for name, raw in blobs.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    (root / "tour-bundle.json").write_text(manifest_text, encoding="utf-8")
+    return copy.deepcopy(template_manifest)
 
 
 def structure(value, path="", result=None):

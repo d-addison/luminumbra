@@ -303,7 +303,7 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
     // already-emitted site crest. The steepest lip in a cluster wins (it is the
     // true cliff face). This is order-stable: the sort key is a pure function of
     // the lip fields.
-    std::sort(lips.begin(), lips.end(), [](const LipCandidate& a, const LipCandidate& b) {
+    std::stable_sort(lips.begin(), lips.end(), [](const LipCandidate& a, const LipCandidate& b) {
         if (a.drop != b.drop)
             return a.drop > b.drop;
         const int32_t ax = quant_mm(a.crest.x), bx = quant_mm(b.crest.x);
@@ -312,7 +312,27 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
         const int32_t az = quant_mm(a.crest.z), bz = quant_mm(b.crest.z);
         if (az != bz)
             return az < bz;
-        return quant_mm(a.crest.y) < quant_mm(b.crest.y);
+        const int32_t ay = quant_mm(a.crest.y), by = quant_mm(b.crest.y);
+        if (ay != by)
+            return ay < by;
+        if (a.lake_outlet != b.lake_outlet)
+            return !a.lake_outlet;
+        const int32_t afx = quant_mm(a.foot.x), bfx = quant_mm(b.foot.x);
+        if (afx != bfx)
+            return afx < bfx;
+        const int32_t afz = quant_mm(a.foot.z), bfz = quant_mm(b.foot.z);
+        if (afz != bfz)
+            return afz < bfz;
+        const int32_t afy = quant_mm(a.foot.y), bfy = quant_mm(b.foot.y);
+        if (afy != bfy)
+            return afy < bfy;
+        const int32_t arun = quant_mm(a.run), brun = quant_mm(b.run);
+        if (arun != brun)
+            return arun < brun;
+        const int32_t aw = quant_mm(a.width), bw = quant_mm(b.width);
+        if (aw != bw)
+            return aw < bw;
+        return quant_mm(a.steepness) < quant_mm(b.steepness);
     });
 
     const float cluster_r2 = params.cluster_radius * params.cluster_radius;

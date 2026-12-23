@@ -97,11 +97,11 @@ TEST(BiomeEnvironment, ListenerCrossfadesWithoutRestartingOrStoppingGlobalBeds) 
     RecordingAudio backend;
     frame.UpdateBiomeBeds(backend, {}, {});
     EXPECT_TRUE(backend.biomeGains.empty());
-    frame.UpdateBiomeBeds(backend, {}, {{"ambient_wind", 1}});
+    frame.UpdateBiomeBeds(backend, {}, {{"ambient_wind", 1.0f}});
     const std::map<AudioEventID, float> border{{"ambient_wind", .5f}, {"frogs", .5f}};
     frame.UpdateBiomeBeds(backend, {}, border);
     frame.UpdateBiomeBeds(backend, {}, border);
-    EXPECT_EQ(backend.biomeGains, (std::vector<float>{1, .5f, .5f}));
+    EXPECT_EQ(backend.biomeGains, (std::vector<float>{1.0f, .5f, .5f}));
     frame.UpdateBiomeBeds(backend, {}, {{"frogs", .5f}});
     EXPECT_EQ(backend.retired, (std::vector<AudioEventHandle>{7}));
     frame.Reset(&backend);
