@@ -450,15 +450,17 @@ std::size_t TcpTransport::ReceiveBytesNeeded() {
     std::uint32_t frame_len = 0;
     for (std::size_t i = 0; i < 4; ++i)
         frame_len |= static_cast<std::uint32_t>(m_recv_buffer[m_recv_offset + i]) << (8 * i);
-    if (frame_len > kMaxFramePayloadBytes) {
+    if (frame_len > m_first_frame_limit) {
         Close();
         return 0;
     }
     const std::size_t buffered_payload = buffered - 4;
     // Read-ahead may contain later frames. Inspect only the front prefix so valid
     // frames are delivered before an oversized prefix or EOF behind them.
-    if (buffered_payload >= frame_len)
+    if (buffered_payload >= frame_len) {
+        m_first_frame_limit = kMaxFramePayloadBytes;
         return 0;
+    }
     return static_cast<std::size_t>(frame_len) - buffered_payload;
 }
 
@@ -488,6 +490,10 @@ bool TcpTransport::IsPeerConnected() const {
     return frame_len <= kMaxFramePayloadBytes && frame_len <= buffered - 4;
 }
 
+std::unique_ptr<ILockstepTransport> TcpListener::AcceptOne() {
+    return AcceptOne(kMaxFramePayloadBytes);
+}
+
 #ifdef _WIN32
 
 namespace {
@@ -513,7 +519,7 @@ bool TcpTransport::PumpRecv() {
         // Read beyond the current frame, bounded even for a maximum-size payload.
         // Stop pumping once the front frame is complete; drain buffered frames first.
         const std::size_t want =
-            std::min(sizeof(buf), kTcpReceiveBufferBytes - m_recv_buffer.size());
+            std::min(sizeof(buf), 4 + m_first_frame_limit - m_recv_buffer.size());
         const int n = ::recv(static_cast<SOCKET>(m_socket), buf, static_cast<int>(want), 0);
         if (n > 0) {
             if (m_recv_buffer.size() + static_cast<std::size_t>(n) > m_recv_buffer.capacity())
@@ -698,6 +704,7 @@ bool TcpTransport::TryReceiveFrame(std::vector<std::uint8_t>& out) {
 }
 
 void TcpTransport::Close() {
+    m_first_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t>().swap(m_recv_buffer);
     m_recv_offset = 0;
     if (m_socket >= 0) {
@@ -712,15 +719,18 @@ void TcpTransport::Close() {
 }
 
 // ---: single-listen-socket fan-out (TcpTransport::FromAcceptedSocket + TcpListener)
-std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t sock) {
+std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t sock,
+                                                               std::size_t first_frame_limit) {
     if (sock < 0)
         return nullptr;
     auto t = std::make_unique<TcpTransport>();
     t->m_socket = sock;
+    t->m_first_frame_limit = std::min(kMaxFramePayloadBytes, first_frame_limit);
     // Windows does not reliably inherit non-blocking from the listen socket; set it here
     // so the accepted transport behaves exactly like a Connect/Listen-produced one.
     u_long nonblock = 1;
-    ::ioctlsocket(static_cast<SOCKET>(sock), FIONBIO, &nonblock);
+    if (::ioctlsocket(static_cast<SOCKET>(sock), FIONBIO, &nonblock) != 0)
+        return nullptr;
     return t;
 }
 
@@ -734,7 +744,7 @@ TcpListener::~TcpListener() {
     ::WSACleanup();
 }
 
-bool TcpListener::Listen(std::uint16_t port, int backlog) {
+bool TcpListener::Listen(std::uint16_t port, int backlog, const std::string& address) {
     m_listen_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (m_listen_socket < 0)
         return false;
@@ -746,7 +756,10 @@ bool TcpListener::Listen(std::uint16_t port, int backlog) {
                  sizeof(reuse));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
+        Close();
+        return false;
+    }
     addr.sin_port = ::htons(port);
     if (::bind(static_cast<SOCKET>(m_listen_socket),
                reinterpret_cast<sockaddr*>(&addr),
@@ -766,22 +779,26 @@ bool TcpListener::Listen(std::uint16_t port, int backlog) {
                       &bound_len) == 0) {
         m_port = ::ntohs(bound.sin_port);
     } else {
-        m_port = port;
+        Close();
+        return false;
     }
     // Non-blocking listen socket so AcceptOne never blocks the server tick.
     u_long nonblock = 1;
-    ::ioctlsocket(static_cast<SOCKET>(m_listen_socket), FIONBIO, &nonblock);
+    if (::ioctlsocket(static_cast<SOCKET>(m_listen_socket), FIONBIO, &nonblock) != 0) {
+        Close();
+        return false;
+    }
     return true;
 }
 
-std::unique_ptr<ILockstepTransport> TcpListener::AcceptOne() {
+std::unique_ptr<TcpTransport> TcpListener::AcceptOne(std::size_t first_frame_limit) {
     if (m_listen_socket < 0)
         return nullptr;
     const std::intptr_t sock = static_cast<std::intptr_t>(
         ::accept(static_cast<SOCKET>(m_listen_socket), nullptr, nullptr));
     if (sock < 0)
         return nullptr; // WSAEWOULDBLOCK (nothing pending) or error -> none now
-    return TcpTransport::FromAcceptedSocket(sock);
+    return TcpTransport::FromAcceptedSocket(sock, first_frame_limit);
 }
 
 std::unique_ptr<TcpTransport> TcpListener::AcceptOneBlocking(int timeout_ms) {
@@ -801,6 +818,7 @@ std::unique_ptr<TcpTransport> TcpListener::AcceptOneBlocking(int timeout_ms) {
 }
 
 void TcpListener::Close() {
+    m_port = 0;
     if (m_listen_socket >= 0) {
         ::closesocket(static_cast<SOCKET>(m_listen_socket));
         m_listen_socket = -1;
@@ -842,7 +860,7 @@ bool TcpTransport::PumpRecv() {
             return m_socket >= 0;
         CompactReceiveBuffer();
         const std::size_t want =
-            std::min(sizeof(buf), kTcpReceiveBufferBytes - m_recv_buffer.size());
+            std::min(sizeof(buf), 4 + m_first_frame_limit - m_recv_buffer.size());
         const ssize_t n = ::recv(static_cast<int>(m_socket), buf, want, 0);
         if (n > 0) {
             if (m_recv_buffer.size() + static_cast<std::size_t>(n) > m_recv_buffer.capacity())
@@ -1008,6 +1026,7 @@ bool TcpTransport::TryReceiveFrame(std::vector<std::uint8_t>& out) {
 }
 
 void TcpTransport::Close() {
+    m_first_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t>().swap(m_recv_buffer);
     m_recv_offset = 0;
     if (m_socket >= 0)
@@ -1016,7 +1035,8 @@ void TcpTransport::Close() {
     CloseSocket(m_listen_socket);
 }
 
-std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t socket) {
+std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t socket,
+                                                               std::size_t first_frame_limit) {
     if (socket < 0 || !SetNonBlocking(socket)) {
         if (socket >= 0)
             ::close(static_cast<int>(socket));
@@ -1024,6 +1044,7 @@ std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t soc
     }
     auto transport = std::make_unique<TcpTransport>();
     transport->m_socket = socket;
+    transport->m_first_frame_limit = std::min(kMaxFramePayloadBytes, first_frame_limit);
     return transport;
 }
 
@@ -1032,7 +1053,7 @@ TcpListener::~TcpListener() {
     Close();
 }
 
-bool TcpListener::Listen(std::uint16_t port, int backlog) {
+bool TcpListener::Listen(std::uint16_t port, int backlog, const std::string& address) {
     m_listen_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listen_socket < 0)
         return false;
@@ -1041,7 +1062,10 @@ bool TcpListener::Listen(std::uint16_t port, int backlog) {
         static_cast<int>(m_listen_socket), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
+        Close();
+        return false;
+    }
     addr.sin_port = htons(port);
     if (::bind(static_cast<int>(m_listen_socket),
                reinterpret_cast<sockaddr*>(&addr),
@@ -1057,7 +1081,8 @@ bool TcpListener::Listen(std::uint16_t port, int backlog) {
                       &bound_len) == 0) {
         m_port = ntohs(bound.sin_port);
     } else {
-        m_port = port;
+        Close();
+        return false;
     }
     if (!SetNonBlocking(m_listen_socket)) {
         Close();
@@ -1066,13 +1091,13 @@ bool TcpListener::Listen(std::uint16_t port, int backlog) {
     return true;
 }
 
-std::unique_ptr<ILockstepTransport> TcpListener::AcceptOne() {
+std::unique_ptr<TcpTransport> TcpListener::AcceptOne(std::size_t first_frame_limit) {
     if (m_listen_socket < 0)
         return nullptr;
     const std::intptr_t socket = ::accept(static_cast<int>(m_listen_socket), nullptr, nullptr);
     if (socket < 0)
         return nullptr;
-    return TcpTransport::FromAcceptedSocket(socket);
+    return TcpTransport::FromAcceptedSocket(socket, first_frame_limit);
 }
 
 std::unique_ptr<TcpTransport> TcpListener::AcceptOneBlocking(int timeout_ms) {

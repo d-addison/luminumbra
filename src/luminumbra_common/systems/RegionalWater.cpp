@@ -1175,7 +1175,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
         if (volume != m_expectedVolume) {
             Refuse();
         }
-        const Persistence::WorldSaveService::SaveOwnership ownership;
+        const Persistence::WorldSaveService::LiveSaveOwnership ownership;
         std::optional<SHIELD_WorldSystem::WaterAuthorityPublication> authority;
         if (shield) {
             std::vector<Chunk*> changed;
@@ -1253,7 +1253,7 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
         m_rain_mm_per_tick < 0 || m_evap_mm_per_tick < 0 || m_weather_rain_scale_mm < 0) {
         throw std::invalid_argument("Regional water simulation context refused");
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     std::array<Vec3, RegionalWater::kMaxSimulationSources> sources{};
     std::size_t source_count = 0;
     std::vector<RegionalWater::SourceInput> source_inputs;
@@ -1399,7 +1399,7 @@ void WaterSystem::UpdateRegional(entt::registry& registry,
     if (!m_regional_scheduling || m_boot_paused) {
         return;
     }
-    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const Persistence::WorldSaveService::LiveSaveOwnership ownership;
     if (!m_shield_system || m_shield_system->durable_read_failed() ||
         resident.size() > RegionalWater::kMaxResidents ||
         completed.size() > world::ActiveRegionLedger::kMaxRegions ||

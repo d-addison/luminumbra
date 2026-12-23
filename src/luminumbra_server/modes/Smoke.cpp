@@ -41,6 +41,7 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     result.effective_simulation["weather_rain"] = session->WeatherRainEnabled();
 
     result.ticks = runner.RunFixedTicks(options.ticks);
+    runner.DrainAutosave(result.ticks);
     if (session->SimulationHostIntegrationEnabled() && runner.Avatars().empty() &&
         !options.regional_cadence_workload) {
         const auto& anchor = runner.SimulationSmokeAnchor();

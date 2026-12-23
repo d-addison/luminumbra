@@ -1,5 +1,5 @@
 #include "TerrainAnalysis.h"
-#include "luminumbra_client/rendering/LiquidBody.h"
+#include "luminumbra_client/rendering/LiquidReport.h"
 #include "world/FarLodStore.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -46,11 +46,14 @@ int main(int argc, char** argv) try {
     // Keep the aggregate report and its historical pins byte-compatible.
     std::ofstream liquids(std::string(argv[1]) + ".liquid.jsonl");
     liquids.exceptions(std::ios::badbit | std::ios::failbit);
-    for (const auto& entry : fs::directory_iterator(presets)) {
-        if (entry.path().extension() != ".json")
-            continue;
-        const auto name = entry.path().stem().string();
-        const auto loaded = world::LoadTerrainPreset(entry.path(), root / "data");
+    std::vector<fs::path> paths;
+    for (const auto& entry : fs::directory_iterator(presets))
+        if (entry.path().extension() == ".json")
+            paths.push_back(entry.path());
+    std::ranges::sort(paths);
+    for (const auto& path : paths) {
+        const auto name = path.stem().string();
+        const auto loaded = world::LoadTerrainPreset(path, root / "data");
         if (!loaded.ok)
             throw std::runtime_error(loaded.errors.front());
         for (int seed : seeds) {
@@ -64,46 +67,28 @@ int main(int argc, char** argv) try {
             row["terrain_identity"] = std::to_string(identity);
             row["content_hash"] = loaded.preset_content_hash;
             Liquid::Grid observed;
-            constexpr auto sources =
-                std::to_array<const char*>({"sea", "lake", "river", "resident"});
+            Liquid::Grid reference;
             for (std::size_t i = 0; i < grid.size(); ++i) {
                 const int x = (static_cast<int>(i % side) - static_cast<int>(side / 2)) * pitch;
                 const int z = (static_cast<int>(i / side) - static_cast<int>(side / 2)) * pitch;
                 const auto column = Liquid::Observe(
                     generator, static_cast<float>(x), static_cast<float>(z), identity);
-                if (column.bed != Liquid::Millimetres(grid[i].height) ||
-                    std::abs(column.level - Liquid::Millimetres(grid[i].water)) > 1)
-                    throw std::runtime_error("liquid disagreement at " + std::to_string(x) + "," +
-                                             std::to_string(z));
-                observed.emplace(Liquid::Cell{x / pitch, z / pitch}, column);
+                const Liquid::Cell cell{x / pitch, z / pitch};
+                observed.emplace(cell, column);
+                const auto& terrain = grid[i];
+                Vec2 flow(0);
+                if (terrain.water_source == Liquid::Source::River &&
+                    terrain.water > terrain.height && glm::length(terrain.downhill) > 0)
+                    flow = glm::normalize(terrain.downhill);
+                reference.emplace(cell,
+                                  Liquid::Column{.source = terrain.water_source,
+                                                 .identity = identity,
+                                                 .bed = Liquid::Millimetres(terrain.height),
+                                                 .level = Liquid::Millimetres(terrain.water),
+                                                 .flow = flow});
             }
             const auto body = Liquid::Build(std::move(observed), pitch);
-            if (!body.faces.empty())
-                (void)Liquid::Validate(body, body.columns);
-            for (const auto& [cell, column] : body.columns) {
-                nlohmann::json component = nullptr;
-                if (const auto found = body.component.find(cell); found != body.component.end())
-                    component = {found->second.x, found->second.z};
-                liquids << nlohmann::json{{"schema", "luminumbra.liquid_body.v1"},
-                                          {"preset", name},
-                                          {"seed", seed},
-                                          {"terrain_identity", std::to_string(identity)},
-                                          {"kind", "water"},
-                                          {"source",
-                                           sources.at(static_cast<std::size_t>(column.source))},
-                                          {"component", component},
-                                          {"x_m", cell.x * pitch},
-                                          {"z_m", cell.z * pitch},
-                                          {"pitch_m", pitch},
-                                          {"bed_mm", column.bed},
-                                          {"level_mm", column.level},
-                                          {"depth_mm", column.depth()},
-                                          {"flow_m_s", {column.flow.x, column.flow.y}},
-                                          {"material", "Water"},
-                                          {"sound_id", "ambient_stream"}}
-                               .dump()
-                        << '\n';
-            }
+            Liquid::WriteReport(liquids, name, seed, body, reference);
             if (argc == 4)
                 Map(fs::path(argv[3]) / (name + "-" + std::to_string(seed) + ".png"), grid);
         }
