@@ -78,7 +78,8 @@ public:
         Deferred
     };
 
-    // Unknown callers stay synchronous; only ordinary interactive play opts in.
+    // Gameplay defaults to same-frame publication. The timing sweep can opt
+    // into the interactive path to measure deferred submission and adoption.
     struct RefreshPolicy {
         bool interactive = false;
         bool replay = false;
