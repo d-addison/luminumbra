@@ -2281,7 +2281,7 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_client_uses_only_the_opt_in_profiler_interface(self):
         targets = read(ROOT / "src/CMakeLists.txt")
-        links = re.search(r"target_link_libraries\(luminumbra_client\s+(.*?)\)", targets, re.S)
+        links = re.search(r"target_link_libraries\(luminumbra_client_engine\s+(.*?)\)", targets, re.S)
         self.assertIsNotNone(links)
         self.assertIn("luminumbra_profiler", links.group(1))
         self.assertNotIn("TracyClient", links.group(1))

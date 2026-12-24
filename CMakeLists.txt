@@ -462,14 +462,15 @@ luminumbra_pin_fp_determinism(asset_processor)
 # retroactively turning those warnings into hard errors, instrument it for
 # coverage ONLY (no warning-as-error flags). This is a no-op unless the
 # `coverage` preset set LUMINUMBRA_ENABLE_COVERAGE.
-foreach(CLIENT_LIBRARY IN ITEMS luminumbra_client_engine luminumbra_client)
-  luminumbra_enable_coverage(${CLIENT_LIBRARY})
-  luminumbra_enable_frame_pointers(${CLIENT_LIBRARY})
-  # Avoid unoptimized upload-queue scans in the GCC ASan test lane.
-  if(LUMINUMBRA_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(${CLIENT_LIBRARY} PRIVATE $<$<CONFIG:Debug>:-O1>)
-  endif()
-endforeach()
+luminumbra_enable_coverage(luminumbra_client_engine)
+luminumbra_enable_coverage(luminumbra_client)
+luminumbra_enable_frame_pointers(luminumbra_client_engine)
+luminumbra_enable_frame_pointers(luminumbra_client)
+# Avoid unoptimized upload-queue scans in the GCC ASan test lane.
+if(LUMINUMBRA_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(luminumbra_client_engine PRIVATE $<$<CONFIG:Debug>:-O1>)
+  target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
+endif()
 # The QA harness library carries the RuntimeScenarioHarness TU that used to
 # compile inside luminumbra_client, so it keeps the same coverage-only
 # treatment (same pre-existing-warnings rationale as above).
