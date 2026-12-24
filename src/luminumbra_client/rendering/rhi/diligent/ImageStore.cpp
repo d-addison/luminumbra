@@ -312,6 +312,12 @@ ITextureView* ImageStore::empty(ViewDimension dimension) {
             return nullptr;
         texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE)
             ->SetSampler(sampler(Filter::Nearest, Wrap::Clamp));
+        // A compute dispatch only moves the images it was given to a readable state.
+        const StateTransitionDesc readable(texture,
+                                           RESOURCE_STATE_UNKNOWN,
+                                           RESOURCE_STATE_SHADER_RESOURCE,
+                                           STATE_TRANSITION_FLAG_UPDATE_STATE);
+        device_.context().TransitionResourceStates(1, &readable);
     }
     return texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
 }

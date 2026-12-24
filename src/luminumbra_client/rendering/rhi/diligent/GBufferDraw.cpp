@@ -285,7 +285,7 @@ bool FullscreenDevice::plan_indirect(
     const auto find =
         [&](BufferHandle handle, BufferUsage usage, NextUse next, std::uint64_t bytes) {
             const auto* found = compute_.find(handle);
-            const bool ready = found && found->usage == usage && found->after == next &&
+            const bool ready = found && found->usage == usage && (found->after | next) == found->after &&
                                found->buffer->GetDesc().Size >= bytes;
             return ready ? found->buffer.RawPtr() : nullptr;
         };

@@ -50,6 +50,7 @@ bool FullscreenDevice::plan_waterfalls(const WaterfallDraw& draw, Program& progr
                               BLEND_FACTOR_INV_SRC_ALPHA};
     // A sheet hugs the cliff behind it. This pulls it toward the camera.
     step.state.depth_bias = 1;
+    step.state.slope_bias = 1;
     const Views views(program.source.samplers.size());
     for (const auto& [index, uniforms] : draw.sheets) {
         const auto write = [&, &values = uniforms](ProgramHandle handle) {

@@ -60,6 +60,7 @@ struct AtlasImages final : BakedAtlas::Images {
 bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
                                    ITexture* albedo,
                                    ITexture* normal,
+                                   ITexture* depth,
                                    Steps& steps) {
     Views views;
     const SampledTexture inputs[] = {
@@ -73,16 +74,6 @@ bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
     // The first step clears the whole atlas and keeps what the others share.
     Step first;
     const auto side = static_cast<std::uint32_t>(bake.grid * bake.tile);
-    Diligent::TextureDesc desc;
-    desc.Name = "Tree atlas depth";
-    desc.Type = RESOURCE_DIM_TEX_2D;
-    desc.Width = desc.Height = side;
-    desc.Format = TEX_FORMAT_D32_FLOAT;
-    desc.BindFlags = BIND_DEPTH_STENCIL;
-    Ref<ITexture> depth;
-    device_.device().CreateTexture(desc, nullptr, &depth);
-    if (!depth)
-        return refuse("the atlas depth image could not be created");
     std::array<Step, 3> parts;
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const auto& part = bake.parts[i];
@@ -153,8 +144,18 @@ BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake& bake, std::string& erro
     auto normal = device_.create_target("Tree atlas normal", side, side, TEX_FORMAT_RGBA8_UNORM);
     if (!albedo || !normal)
         return fail("the atlas images could not be created");
+    Diligent::TextureDesc desc;
+    desc.Name = "Tree atlas depth";
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = desc.Height = side;
+    desc.Format = TEX_FORMAT_D32_FLOAT;
+    desc.BindFlags = BIND_DEPTH_STENCIL;
+    Ref<ITexture> depth;
+    device_.device().CreateTexture(desc, nullptr, &depth);
+    if (!depth)
+        return fail("the atlas depth image could not be created");
     Steps steps;
-    if (!atlas_steps(bake, albedo, normal, steps)) {
+    if (!atlas_steps(bake, albedo, normal, depth, steps)) {
         error = refusal_;
         return {};
     }
