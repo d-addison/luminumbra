@@ -156,6 +156,10 @@ Recovery verifies identities again, refuses removal of foreign and unknown artif
 Receipt streams write journal v6 with stable_volume as two unsigned 64-bit words encoding exact Windows volume GUID bits from the verified open handle independent of drive-letter remounts and filename aliases, or POSIX {st_dev, 1}, reserve {0, 0} for unavailable identity, retain v5 decoding, preserve immutable receipt identities across phase records, retain the 16 MiB journal limit, reserve completion capacity before forward publication, and bound save-root discovery by the existing member ceiling.
 NTFS abrupt VM reset qualification remains pending in a later native slice.
 World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324.
+
+Removals outside world saves, chiefly deleting a user graphics preset (`user_<slug>.json` through `remove_file_and_staging`), are not covered by the recovery journal or its receipts.
+On Windows the directory barrier after such a removal does nothing, so their crash durability is unqualified: after a crash or power loss a deleted preset, or its staging file, can reappear.
+Version 0.3.x adds no standalone receipt inventory for these artifacts and keeps the existing removal behaviour; adding one would be a journal format change that needs owner approval.
 Client periodic and pressure saves use the same entry, digest and capture-content refusal gate as exit saves.
 Region digest operations copy only each region's inputs and admit the index once per operation, invalidating that admission on publication while checking actual region bytes on every read, and water authority synchronization visits only queued dirty chunks.
 
