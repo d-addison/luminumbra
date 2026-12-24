@@ -133,8 +133,8 @@ constexpr float kAntDrawDistance = 48.0f;
 constexpr float kAntLane = 0.12f; // half the gap between the two directions
 constexpr Vec3 kAntColor{0.045f, 0.022f, 0.012f};
 constexpr Vec3 kCrumbColor{0.75f, 0.42f, 0.10f};
-constexpr std::array<std::array<std::uint32_t, 3>, 8> kOctahedron{
-    {{0, 2, 3}, {0, 3, 4}, {0, 4, 5}, {0, 5, 2}, {1, 3, 2}, {1, 4, 3}, {1, 5, 4}, {1, 2, 5}}};
+constexpr auto kOctahedron = std::to_array<std::array<std::uint32_t, 3>>(
+    {{0, 2, 3}, {0, 3, 4}, {0, 4, 5}, {0, 5, 2}, {1, 3, 2}, {1, 4, 3}, {1, 5, 4}, {1, 2, 5}});
 
 void AppendOctahedron(AntMesh& mesh,
                       const Vec3& centre,
