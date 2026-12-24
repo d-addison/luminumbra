@@ -857,6 +857,8 @@ bool ServerWorldRunner::PrepareBodyPlan() {
 // The session needs the saved group before it opens the world. Player K owns the
 // body key at index K, whatever order the plan listed its owners in.
 bool ServerWorldRunner::BindExactBodies() {
+    if (!m_config.body_plan)
+        return false;
     auto& plan = *m_config.body_plan;
     if (!plan.durable_world || !plan.biped || m_continuationOptions.body_plan ||
         !plan.spawn.geometry.empty())
@@ -877,6 +879,8 @@ bool ServerWorldRunner::BindExactBodies() {
 }
 
 bool ServerWorldRunner::ResumeBodies() {
+    if (!m_config.body_plan)
+        return false;
     const auto& plan = *m_config.body_plan;
     if (m_avatars.size() != plan.owners.size() ||
         m_session->BodyRoster().size() != plan.owners.size()) {
@@ -995,6 +999,8 @@ bool ServerMovementSender::Setup(Net::ReplicationClient& client) {
 bool ServerMovementSender::SendTick(Net::ReplicationClient& client,
                                     const Net::UsercmdMsg& move,
                                     std::uint64_t tick) {
+    if (!m_first)
+        return false;
     auto command = *m_first;
     const auto offset = tick - 1;
     if (offset >= UINT32_MAX - command.command_sequence || offset > UINT64_MAX - command.tick)

@@ -157,7 +157,11 @@ private:
         std::uint32_t attempt = 0;
         std::uint64_t started = 0;
         std::uint64_t heard = 0;
+        // The last progress or resend, and the last progress alone.
         std::uint64_t progress = 0;
+        std::uint64_t advanced = 0;
+        // It has a world to apply ticks to.
+        bool restored = false;
         bool accept_sent = false;
         JoinCheckpoint source;
         SessionJoinAccept accept;
@@ -194,7 +198,8 @@ private:
     void Admit(Connection& connection);
     // False once the connection belongs to a member or is refused.
     [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
-    void Readmit(Connection& connection, const SessionProof& proof);
+    void
+    Readmit(Connection& connection, const SessionJoinRequest& request, const SessionProof& proof);
     [[nodiscard]] SessionJoinAccept Answer(std::uint64_t player, const Member& member) const;
     void Attach(Member& member, Connection& connection);
     void Receive(Member& member);
@@ -214,6 +219,7 @@ private:
     void Pump(Member& member);
     void Sweep();
     [[nodiscard]] bool Covered(std::uint64_t completed) const;
+    [[nodiscard]] bool Stalled(const Member& member) const;
     [[nodiscard]] const History* Find(std::uint64_t tick) const;
     [[nodiscard]] std::size_t Joining() const;
 
@@ -256,6 +262,8 @@ struct SessionResume {
     std::uint64_t completed_tick = 0;
     // Authority hash after that tick. Zero when the host did not ask for one there.
     std::uint64_t completed_hash = 0;
+    // The player has had its avatar. Until then a host that forgot it cost it nothing.
+    bool entered = false;
 };
 
 struct SessionJoinClientConfig {
@@ -326,8 +334,12 @@ public:
     // cannot forget to. It stays suspended while the avatar is not active, and after a
     // reset until the next full correction.
     void BindPrediction(std::weak_ptr<BodyPrediction> prediction);
-    // Empty until the host has accepted the player, and after Leave.
+    // Empty until the host has accepted the player, after Leave, and when forgotten().
     [[nodiscard]] std::optional<SessionResume> resume() const;
+    // The host no longer knows a player that never had its avatar. It can join as a new one.
+    [[nodiscard]] bool forgotten() const {
+        return m_forgotten;
+    }
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
     }
@@ -364,6 +376,8 @@ private:
     // The caller has a world at m_completed.
     bool m_hasWorld = false;
     bool m_left = false;
+    bool m_entered = false;
+    bool m_forgotten = false;
     std::optional<SessionTickAck> m_verified;
     std::uint32_t m_epoch = 0;
     std::uint32_t m_sequence = 0;

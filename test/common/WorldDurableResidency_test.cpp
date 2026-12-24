@@ -1002,6 +1002,52 @@ TEST(WorldDurableResidency, EmptyCommittedLookupRefusesAuthority) {
     EXPECT_EQ(fx.world->find_streamed_chunk(coords), nullptr);
 }
 
+TEST(WorldDurableResidency, GroundObjectsReadSavedTerrainOnce) {
+    using Status = Luminumbra::world::SimulationTerrain::Status;
+    DurableFixture fx(/*durable=*/true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    const IVec3 coords(128, 0, 128);
+    int loads = 0;
+    float surface = 5.0f;
+    const auto loader = [&](const IVec3& requested) {
+        ++loads;
+        auto saved = std::make_shared<Chunk>(requested);
+        for (int z = 0; z < 17; ++z)
+            for (int y = 0; y < 17; ++y)
+                for (int x = 0; x < 17; ++x)
+                    saved->sdf_data.push_back(static_cast<float>(y) - surface);
+        saved->mark_sdf_loaded_or_edited();
+        return saved;
+    };
+    fx.world->set_durable_chunk_loader(loader, [](const std::string& why) { FAIL() << why; });
+    // An object that falls from the top of the chunk, over lower generated ground.
+    const auto ground = [&](std::int64_t offset) {
+        const auto corner = std::int64_t{128} * 16 * 1000;
+        const auto hit =
+            fx.world->ground_object_surface(corner + offset, 15000, corner + offset, -1000.0);
+        EXPECT_EQ(hit.status, Status::Surface);
+        return hit.y_mm;
+    };
+    fx.world->remember_durable_chunks({coords});
+    for (int tick = 0; tick < 20; ++tick)
+        EXPECT_EQ(ground(4000 + tick * 100), 5000);
+    EXPECT_EQ(loads, 1);
+
+    // A new save, a new loader and a forgotten record each end what was held.
+    surface = 9.0f;
+    fx.world->remember_durable_chunks({coords});
+    EXPECT_EQ(ground(4000), 9000);
+    EXPECT_EQ(ground(4100), 9000);
+    EXPECT_EQ(loads, 2);
+    surface = 3.0f;
+    fx.world->set_durable_chunk_loader(loader, [](const std::string& why) { FAIL() << why; });
+    EXPECT_EQ(ground(4000), 3000);
+    EXPECT_EQ(loads, 3);
+    fx.world->forget_durable_chunks({coords});
+    EXPECT_EQ(ground(4000), -1000);
+    EXPECT_EQ(loads, 3);
+}
+
 TEST(WorldDurableResidency, UnreadableRemeshNeighbourRefusesEditBeforeSdfChange) {
     DurableFixture fx(/*durable=*/true);
     ASSERT_TRUE(fx.created) << fx.error;

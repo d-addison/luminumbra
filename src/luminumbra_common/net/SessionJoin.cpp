@@ -151,7 +151,7 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
         SessionProof proof;
         if (!DecodeSessionProof(frame, proof))
             return refuse(SessionJoinRefusal::Protocol);
-        Readmit(connection, proof);
+        Readmit(connection, *connection.request, proof);
         return false;
     }
     SessionJoinRequest request;
@@ -208,8 +208,9 @@ void SessionJoinHost::Attach(Member& member, Connection& connection) {
     member.verified = 0;
 }
 
-void SessionJoinHost::Readmit(Connection& connection, const SessionProof& proof) {
-    const auto request = *connection.request;
+void SessionJoinHost::Readmit(Connection& connection,
+                              const SessionJoinRequest& request,
+                              const SessionProof& proof) {
     const auto found = m_members.find(request.player);
     const bool known = found != m_members.end() && !found->second.departing;
     // An unknown player costs the same work and gets the same answer.
@@ -292,7 +293,7 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
                 member.piece_acked = ack.next;
                 member.piece_probe = false;
                 member.piece_next = std::max(member.piece_next, ack.next);
-                member.progress = m_completed;
+                member.progress = member.advanced = m_completed;
             }
             if (member.phase == Phase::Transfer && member.piece_acked == member.pieces) {
                 member.phase = Phase::Stream;
@@ -315,10 +316,12 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
                 ack.tick > member.tick_sent)
                 return invalid();
             member.heard = m_completed;
+            if (!std::exchange(member.restored, true))
+                member.advanced = m_completed;
             if (ack.tick > member.tick_acked) {
                 member.tick_acked = ack.tick;
                 member.tick_next = std::max(member.tick_next, ack.tick + 1);
-                member.progress = m_completed;
+                member.progress = member.advanced = m_completed;
             }
             const auto* history = Find(ack.tick);
             if (!ack.hash || !history || !history->hash)
@@ -447,8 +450,7 @@ void SessionJoinHost::EndTick(std::optional<std::uint64_t> hash) {
         (void)player;
         if (!member.link)
             continue;
-        if (m_completed - member.heard >= limits.stall_ticks &&
-            member.phase != Phase::AwaitCheckpoint)
+        if (Stalled(member))
             Lose(member, SessionJoinRefusal::Timeout);
         else if (!member.driven && m_completed - member.started >= limits.join_ticks)
             Lose(member, SessionJoinRefusal::Timeout);
@@ -456,6 +458,18 @@ void SessionJoinHost::EndTick(std::optional<std::uint64_t> hash) {
             Pump(member);
     }
     Sweep();
+}
+
+// True for a player that says nothing, or only repeats what it already has.
+bool SessionJoinHost::Stalled(const Member& member) const {
+    if (member.phase == Phase::AwaitCheckpoint)
+        return false;
+    const auto limit = m_config.limits.stall_ticks;
+    if (m_completed - member.heard >= limit)
+        return true;
+    // Having every piece, a player shows no progress until its restore ends. join_ticks limits it.
+    const bool restoring = member.phase == Phase::Stream && !member.restored;
+    return !restoring && m_completed - member.advanced >= limit;
 }
 
 // True when the records after that tick can still be streamed.
@@ -537,7 +551,8 @@ void SessionJoinHost::StartTransfer(std::uint64_t player,
     member.tick_next = source.tick + 1;
     member.tick_sent = member.tick_acked = source.tick;
     member.verified = 0;
-    member.heard = member.progress = m_completed;
+    member.heard = member.progress = member.advanced = m_completed;
+    member.restored = false;
     member.phase = Phase::Transfer;
 }
 
@@ -551,7 +566,8 @@ void SessionJoinHost::StartReplay(std::uint64_t player, Member& member, std::uin
     member.accept_sent = false;
     member.tick_next = completed + 1;
     member.tick_sent = member.tick_acked = completed;
-    member.progress = m_completed;
+    member.progress = member.advanced = m_completed;
+    member.restored = true;
     member.phase = Phase::Stream;
 }
 
@@ -654,19 +670,20 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
         m_request.completed_tick = m_completed = config.resume->completed_tick;
         m_request.completed_hash = config.resume->completed_hash;
         m_hasWorld = m_completed != 0;
+        m_entered = config.resume->entered;
     }
     if (m_link->IsPublicPlaintext() && !config.allow_public_plaintext)
         Fail(SessionJoinRefusal::Unprotected);
 }
 
 std::optional<SessionResume> SessionJoinClient::resume() const {
-    if (m_request.player == 0 || m_left)
+    if (m_request.player == 0 || m_left || m_forgotten)
         return std::nullopt;
-    SessionResume result{m_request.player, m_credential, 0, 0};
+    SessionResume result{m_request.player, m_credential, 0, 0, m_entered};
     if (m_hasWorld) {
         result.completed_tick = m_completed;
         if (m_verified && m_verified->tick == m_completed)
-            result.completed_hash = *m_verified->hash;
+            result.completed_hash = m_verified->hash.value_or(0);
         else if (m_request.completed_tick == m_completed)
             result.completed_hash = m_request.completed_hash;
     }
@@ -774,6 +791,8 @@ void SessionJoinClient::Handle(const SessionFrame& frame) {
         if (!DecodeSessionJoinRefuseDetail(frame, reason, detail))
             return Fail(SessionJoinRefusal::Protocol);
         m_refusalDetail = std::move(detail);
+        // The host drops a join that ends before its avatar, so nothing is left to return to.
+        m_forgotten = m_config.resume && !m_entered && reason == SessionJoinRefusal::Credential;
         return Fail(reason);
     }
     if (tag == SessionJoinTag::Challenge) {
@@ -897,6 +916,7 @@ void SessionJoinClient::Apply() {
             const bool active =
                 event.kind == SessionEventKind::Activate || event.kind == SessionEventKind::Resume;
             m_phase = active ? SessionJoinPhase::Active : SessionJoinPhase::CatchingUp;
+            m_entered = m_entered || active;
             SetEpoch(active ? event.epoch : 0);
             m_sequence = 0;
         }

@@ -8694,6 +8694,7 @@ void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
     m_water_columns_generated = 0;
     m_parked_columns.clear();
     m_durable_chunks.clear();
+    m_saved_ground.clear();
     m_collision_columns.clear();
     for (auto& sample : m_collision_samples) {
         sample.valid = false;
@@ -8831,6 +8832,34 @@ bool SHIELD_WorldSystem::capture_resident_chunk_ids(std::vector<ChunkID>& ids,
     return true;
 }
 
+bool SHIELD_WorldSystem::saved_ground(const IVec3& coords,
+                                      std::shared_ptr<const world::SimulationTerrain>& out) const {
+    using Terrain = world::SimulationTerrain;
+    const auto id = Chunk::calculate_id(coords);
+    if (m_durable_read_failed || !m_durable_chunks.contains(id))
+        return false;
+    const auto held = std::ranges::find(m_saved_ground, id, &SavedGround::id);
+    if (held != m_saved_ground.end()) {
+        out = held->terrain;
+        return true;
+    }
+    const auto chunk = read_committed_chunk(coords, false);
+    if (!chunk || !chunk->has_simulation_authority())
+        return false;
+    out.reset();
+    if (chunk->has_terrain_authority()) {
+        auto terrain = std::make_shared<Terrain>(Terrain::Limits{.lattices = 1});
+        if (terrain->admit({coords.x, coords.y, coords.z}, chunk->sdf_data) !=
+            Terrain::Admission::Accepted)
+            return false;
+        out = std::move(terrain);
+    }
+    if (m_saved_ground.size() == kSavedGroundLimit)
+        m_saved_ground.erase(m_saved_ground.begin());
+    m_saved_ground.push_back({id, out});
+    return true;
+}
+
 world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
     std::int64_t x_mm, std::int64_t start_mm, std::int64_t z_mm, double procedural_mm) const {
     using Terrain = world::SimulationTerrain;
@@ -8874,16 +8903,13 @@ world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
                 continue;
             edit = slab->ground_edit.get();
         }
-        Terrain saved(Terrain::Limits{.lattices = 1});
+        std::shared_ptr<const Terrain> saved;
         if (!edit) {
-            const auto chunk = read_committed_chunk({x, y, z}, false);
-            if (!chunk || !chunk->has_simulation_authority())
+            if (!saved_ground({x, y, z}, saved))
                 return {};
-            if (!chunk->has_terrain_authority())
+            if (!saved)
                 continue; // A water-only record does not replace the procedural surface.
-            if (saved.admit({x, y, z}, chunk->sdf_data) != Terrain::Admission::Accepted)
-                return {};
-            edit = &saved;
+            edit = saved.get();
         }
         const auto hit = edit->first_surface(x_mm, z_mm, std::min(start_mm, top), bottom);
         if (hit.status != Terrain::Status::NoSurface)
@@ -8955,6 +8981,8 @@ std::optional<float> SHIELD_WorldSystem::LoadedSurfaceHeightAt(i32 world_x, i32 
 void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
                                                const std::shared_ptr<Chunk>& source,
                                                std::span<const bool> changed) const {
+    std::erase_if(m_saved_ground,
+                  [id = Chunk::calculate_id(coords)](const auto& held) { return held.id == id; });
     const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
     if (source && !source->has_terrain_authority()) {
         // Generated SDF cannot affect collision. Only revisit a prior authority
@@ -10655,6 +10683,7 @@ SHIELD_WorldSystem::snapshot_authoritative_chunks() const {
 void SHIELD_WorldSystem::set_durable_chunk_loader(
     std::function<std::shared_ptr<Chunk>(const IVec3&)> loader,
     std::function<void(std::string)> fault) {
+    m_saved_ground.clear();
     for (auto& sample : m_collision_samples) {
         sample.valid = false;
     }
@@ -10866,6 +10895,7 @@ std::vector<std::pair<i32, i32>> SHIELD_WorldSystem::authority_region_keys() con
 
 void SHIELD_WorldSystem::remember_durable_chunks(const std::vector<IVec3>& coords) {
     // Called after each committed save generation, even for already known ids.
+    m_saved_ground.clear();
     for (auto& sample : m_collision_samples) {
         sample.valid = false;
     }
@@ -10954,6 +10984,7 @@ void SHIELD_WorldSystem::replace_durable_chunks(const std::vector<IVec3>& coords
         }
     }
     m_durable_chunks.clear();
+    m_saved_ground.clear();
     remember_durable_chunks(coords);
     // The inventory now comes from a validated snapshot; a read fault against the
     // replaced inventory no longer blocks reads, edits or generation.

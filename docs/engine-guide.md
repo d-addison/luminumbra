@@ -624,6 +624,14 @@ An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` 
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
 
+The host also forgets the credential of such a join. When it refuses that credential,
+`SessionJoinClient::forgotten()` is true and `resume()` is empty, so the next connection
+joins as a new player. A player that has had its avatar keeps its credential instead, and
+the refusal stands.
+
+`stall_ticks` limits the time without progress, not only the time without an answer.
+During a restore, which shows no progress, only `join_ticks` applies.
+
 A player that is lost after its activation keeps its avatar and its place for
 `reserve_ticks` (five minutes at 30 Hz). One tick record suspends the avatar, which then has
 neutral input. To return, the client starts with `SessionResume` from `resume()`:
