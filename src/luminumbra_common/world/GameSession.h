@@ -1003,6 +1003,8 @@ public:
         body::BodyLoad load{};
         std::shared_ptr<const luminumbra::game::BipedPolicy> biped =
             nullptr; // null: default motion
+        // Applied by the composed modules on top of `load`. Never saved.
+        body::BodyCondition condition{};
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -1034,6 +1036,12 @@ public:
     // body has a policy, so no key can ever gain a second motion writer.
     bool ComposeBiped(const body::BodyKey& key,
                       std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
+    // Holds until the next call. A module sets it before bodies.step in every tick, from
+    // state that it saves itself. False if the body does not participate.
+    bool SetBodyCondition(const body::BodyKey& key, const body::BodyCondition& condition);
+    // Metres of water above a body's feet, from the water sampled for the tick's body step.
+    // Zero on dry ground and without a sample.
+    [[nodiscard]] float BodyWaterDepth(const body::BodyKey& key) const;
     // Presentation and input callbacks of a local host, run on the tick thread
     // around each roster step. `before` may admit the tick's intent. `after`
     // reads the settled states and may gather cover from the tick's own view.
