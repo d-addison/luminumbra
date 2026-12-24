@@ -1,0 +1,103 @@
+{
+  "schema": "luminumbra.distant_policy.v1",
+  "creature_species": {
+    "ashen_corvid": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 8,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "dusk_heron": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 6,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "ember_skink": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 2,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "glimmer_finch": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 8,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "gloomstalker": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 6,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "grovestrider": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 4,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "lumen_moth": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 2,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "mire_lurker": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 2,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "ridgeback_stalker": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 6,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "tide_grazer": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 3,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    }
+  },
+  "population": {
+    "max_creatures": 4096,
+    "max_per_species": 1024,
+    "max_per_region": 24,
+    "founders": [
+      "grovestrider",
+      "grovestrider",
+      "dusk_heron",
+      "dusk_heron",
+      "tide_grazer",
+      "tide_grazer",
+      "glimmer_finch",
+      "glimmer_finch",
+      "glimmer_finch",
+      "lumen_moth",
+      "lumen_moth",
+      "lumen_moth",
+      "ashen_corvid",
+      "ashen_corvid",
+      "ashen_corvid",
+      "ember_skink",
+      "ember_skink",
+      "ember_skink",
+      "gloomstalker",
+      "ridgeback_stalker",
+      "mire_lurker"
+    ]
+  }
+}

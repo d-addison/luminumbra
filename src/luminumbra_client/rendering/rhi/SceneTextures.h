@@ -56,12 +56,20 @@ public:
 
     void init_terrain_textures(const std::filesystem::path& root, unsigned first_mip);
     void init_material_lut(const MaterialTextureLut& materials);
-    void init_skinned_texture_array();
+    // Growing respecifies the same texture name, so handles held elsewhere stay valid.
+    void init_skinned_texture_array(int set_count = 1);
     void init_static_model_texture_array();
     bool load_skinned_texture_set(const std::filesystem::path& albedo_path,
                                   const std::filesystem::path& normal_path,
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
+
+    struct SkinnedTextureFiles {
+        std::filesystem::path albedo;
+        std::filesystem::path normal;
+    };
+    // Set i fills layers 2i and 2i + 1. False if any file did not load.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     bool load_static_model_texture_set(const std::filesystem::path& albedo_path,
                                        const std::filesystem::path& normal_path,
@@ -81,6 +89,18 @@ public:
                                   glm::vec2 origin,
                                   int extent,
                                   float cell_size);
+
+    // Linear mean colour of each terrain albedo layer, from its smallest mip.
+    const std::vector<glm::vec4>& terrain_layer_means() const {
+        return m_terrain_layer_means;
+    }
+    // Ground colour and height read by prop contact shading.
+    static constexpr u32 kGroundPatchUnit = 14;
+    bool upload_ground_patch(std::span<const glm::vec4> texels, int side);
+    void bind_ground_patch() const;
+    bool has_ground_patch() const {
+        return m_groundPatch != 0;
+    }
 
     void populate_lighting(RenderContext& ctx) const;
     void populate_gbuffer(RenderContext& ctx) const;
@@ -124,6 +144,7 @@ public:
 
 private:
     static constexpr int kSkinnedTextureResolution = 256;
+    static bool upload_skinned_texture(const std::filesystem::path& path, int layer);
     static constexpr int kStaticModelTextureLayers = 4;
     static constexpr float kEmissiveLutScale = 8.0f;
 
@@ -148,6 +169,8 @@ private:
     u32 m_terrainRoughnessArray = 0;
     int m_terrainRoughnessValid = 0;
     std::size_t m_terrain_texture_fallback_layers = 0;
+    std::vector<glm::vec4> m_terrain_layer_means;
+    u32 m_groundPatch = 0;
     u32 m_materialLUT = 0;
     u32 m_skinnedTextureArray = 0;
     u32 m_staticModelTextureArray = 0;

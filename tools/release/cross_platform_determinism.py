@@ -44,7 +44,7 @@ def load_contract() -> dict:
     }
     check_fields(pins, required, "contract")
     check_fields(pins.get("historical"), {
-        "authority_rules_revision": 20, "release_world_hash": "045f7c2f0645bcce",
+        "authority_rules_revision": 21, "release_world_hash": "045f7c2f0645bcce",
         "seed": "424242", "surface_radius": 4, "collision_radius": 2,
         "systems": "test/fixtures/historical-defaults-off.json",
         "preset": "worlds/atlas/presets-rev6/default.json",

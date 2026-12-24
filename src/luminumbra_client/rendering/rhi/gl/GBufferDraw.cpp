@@ -549,7 +549,8 @@ bool valid_surface_layout(GLuint program) {
             return false;
         GLint values[3]{};
         glGetProgramResourceiv(program, GL_PROGRAM_INPUT, index, 3, properties, 3, nullptr, values);
-        if (values[0] != location || values[1] != GL_FLOAT_VEC3 || values[2] != 1)
+        const GLint expected = location >= 10 ? GL_FLOAT_VEC4 : GL_FLOAT_VEC3;
+        if (values[0] != location || values[1] != expected || values[2] != 1)
             return false;
     }
     return true;
@@ -954,7 +955,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         const auto attribute = [&](GLuint location, GLenum type, std::size_t field) {
             glEnableVertexAttribArray(location);
             glVertexAttribPointer(location,
-                                  3,
+                                  type == GL_FLOAT ? 3 : 4,
                                   type,
                                   type == GL_FLOAT ? GL_FALSE : GL_TRUE,
                                   stride,
@@ -965,7 +966,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         attribute(9, GL_FLOAT, offsetof(StaticInstanceSurface, variation));
         constexpr auto story = offsetof(StaticInstanceSurface, story);
         attribute(10, GL_UNSIGNED_BYTE, story);
-        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, flood_line));
+        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, damage));
         if (draw.indirect) {
             Gl::submit_elements(storage->counted,
                                 indirect.commands,

@@ -355,6 +355,8 @@ void ParticlePass::clear_emitters() {
     m_ambient_emitter_index = kMaxEmitters;
     m_precip_emitters.fill(kInvalidEmitter);
     m_precip_load_attempted.fill(false);
+    m_splash_load_attempted = false;
+    m_rain_ground.clear();
     m_splash_emitter_index = kNoSplashEmitter;
     // Kill any live particles so existing byte-stable visual gates render an
     // empty (no-op) particle pass.
@@ -379,6 +381,7 @@ void ParticlePass::set_world_seed(uint64_t world_seed) {
     }
     m_world_seeded = true;
     m_world_seed = world_seed;
+    m_rain_ground.clear();
     for (auto& emitter : m_active_emitters) {
         emitter.rng_state = std::max<uint64_t>(derive_emitter_seed(world_seed, 0, emitter.id), 1);
     }
@@ -565,6 +568,7 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
         const float intensity = intensities[i];
         if (intensity > 0.0f && !m_precip_load_attempted[i]) {
             m_precip_load_attempted[i] = true;
+            m_precip_root = particle_data_root;
             m_precip_emitters[i] = add_emitter(particle_data_root / files[i], camera_position);
             if (m_precip_emitters[i] != kInvalidEmitter) {
                 m_active_emitters.back().category = ParticleCategory::Weather;
@@ -582,6 +586,20 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
     }
     // Retirement is decided in update() from the final per-frame state, so a layered
     // override that calls this setter again in the same frame cannot churn particles.
+}
+
+void ParticlePass::follow_rain_ground(const glm::vec3& camera_position,
+                                      const ImpactSurface::Sampler& sample) {
+    const auto rain =
+        std::ranges::find(m_active_emitters, m_precip_emitters[0], &ActiveEmitter::id);
+    if (rain == m_active_emitters.end() || rain->spawn_scale <= 0.0f) {
+        return;
+    }
+    if (m_splash_emitter_index == kNoSplashEmitter && !m_splash_load_attempted) {
+        m_splash_load_attempted = true;
+        add_splash_emitter(m_precip_root / "precip_splash.json"); // invalidates `rain`
+    }
+    m_rain_ground.follow(camera_position, sample);
 }
 
 void ParticlePass::retire_switched_precipitation() {
@@ -928,10 +946,16 @@ void ParticlePass::update(float dt) {
         // emitter's impact plane spawns a splash burst and dies (depth/ground
         // impact -- the soft-particle depth fade in the frag shader handles the
         // G-buffer surface intersection visually; this is the spray response).
-        if (emitter.data.impact_splash && advected_vel.y < 0.0f &&
-            p.pos.y <= emitter.data.impact_plane_y && m_splash_emitter_index != kNoSplashEmitter) {
-            impacts.push_back(
-                {.pos = {p.pos.x, emitter.data.impact_plane_y, p.pos.z}, .source = p.category});
+        // Live rain lands on the followed ground; where that is unknown the
+        // height is NaN and the drop keeps falling.
+        const float impact_y = emitter.data.impact_splash &&
+                                       p.category == ParticleCategory::Weather &&
+                                       m_rain_ground.active()
+                                   ? m_rain_ground.height(p.pos.x, p.pos.z)
+                                   : emitter.data.impact_plane_y;
+        if (emitter.data.impact_splash && advected_vel.y < 0.0f && p.pos.y <= impact_y &&
+            m_splash_emitter_index != kNoSplashEmitter) {
+            impacts.push_back({.pos = {p.pos.x, impact_y, p.pos.z}, .source = p.category});
             release_slot(slot);
             continue;
         }

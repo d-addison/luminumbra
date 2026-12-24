@@ -1,0 +1,19 @@
+{
+  "schema": "luminumbra.particle_emitter.v1",
+  "name": "biome_frost",
+  "type": 0,
+  "spawn_rate": 8.0,
+  "lifetime": 7.0,
+  "origin": [0.0, 2.0, 0.0],
+  "origin_extent": [22.0, 4.0, 22.0],
+  "base_velocity": [0.04, -0.12, 0.02],
+  "velocity_jitter": 0.08,
+  "size_curve": [0.0, 0.02, 0.025, 0.02, 0.0],
+  "color_r_curve": [0.82, 0.82, 0.82, 0.82, 0.82],
+  "color_g_curve": [0.9, 0.9, 0.9, 0.9, 0.9],
+  "color_b_curve": [1.0, 1.0, 1.0, 1.0, 1.0],
+  "color_a_curve": [0.0, 0.1, 0.16, 0.08, 0.0],
+  "atlas_layer": 0,
+  "blend": "additive",
+  "wind_response": 0.25
+}

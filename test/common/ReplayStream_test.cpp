@@ -3778,7 +3778,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, regions ? 25u : 20u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, regions ? 25u : 21u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3892,7 +3892,7 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
                     EXPECT_EQ(matching.authority_boot->authority_rules_revision,
-                              regions ? 25u : 20u);
+                              regions ? 25u : 21u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));

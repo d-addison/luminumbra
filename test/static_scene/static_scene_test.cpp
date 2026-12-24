@@ -235,6 +235,36 @@ TEST_F(StaticSceneTest, CompiledEyePreservesSpecularCoatAndRejectsInvalidBinding
     EXPECT_THROW(Load(), std::runtime_error);
 }
 
+TEST_F(StaticSceneTest, CompiledIridescentMetalKeepsItsFilmAndStaysMetal) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    material["metallic"] = 1;
+    auto& finish = material["finish"];
+    finish = {{"class", "iridescent_metal"},
+              {"iridescenceFactor", .8},
+              {"iridescenceIor", 1.4},
+              {"iridescenceThicknessMinimum", 100},
+              {"iridescenceThicknessMaximum", 420}};
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "film", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = *snapshot->draws.front().material;
+    EXPECT_EQ(decoded.finish.kind, StaticFinishKind::Pearl);
+    EXPECT_EQ(decoded.metallic, 1);
+    EXPECT_DOUBLE_EQ(decoded.finish.iridescence, .8);
+    EXPECT_DOUBLE_EQ(decoded.finish.film_ior, 1.4);
+    EXPECT_DOUBLE_EQ(decoded.finish.thickness_nm, 420);
+    material["metallic"] = 0;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    material["metallic"] = 1;
+    finish["ior"] = 1.5;
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
 TEST_F(StaticSceneTest, CompiledWaxAndEmissionRemainIndependentAndBounded) {
     auto& material = descriptor["materials"]["mat.copper"];
     material["metallic"] = 0;
@@ -609,6 +639,7 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     ASSERT_EQ(old->draws.size(), 4u);
     instances.resize(1);
     instances[0].appearance = PropAppearance::Cosmetic({}, 7, 17);
+    instances[0].appearance.surface = {.5f, .25f, .75f};
     instances[0].placement[13] = 3;
     instances[0].locals[0].local[12] += 7;
     scene.ReplaceAll(instances, 1);
@@ -620,8 +651,13 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     for (const auto& draw : next->draws) {
         EXPECT_EQ(draw.story, instances[0].appearance.story);
         EXPECT_EQ(draw.story_origin_y, 3);
+        EXPECT_EQ(draw.surface, instances[0].appearance.surface);
     }
     EXPECT_EQ(old->draws[0].story, Luminumbra::Props::StoryPlacement{});
+    EXPECT_EQ(old->draws[0].surface, PropSurfaceState{});
+    instances[0].appearance.surface.char_fraction = 2;
+    EXPECT_THROW(scene.ReplaceAll(instances, 2), std::exception);
+    EXPECT_EQ(scene.Snapshot(), next) << "invalid char must not change the scene";
     scene.ReplaceAll({}, 2);
     EXPECT_TRUE(scene.Snapshot()->draws.empty());
     EXPECT_EQ(old->draws.size(), 4u);

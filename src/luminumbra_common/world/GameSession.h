@@ -804,6 +804,13 @@ public:
     [[nodiscard]] const ExploredAreaRecord& GetExploredAreas() const {
         return m_exploredAreas;
     }
+    // The terrain generator revision that must make a column: the recorded one where players have
+    // been, `current` elsewhere. Generation does not ask yet, because only one revision exists;
+    // a change that adds a second must choose the generator here for every column.
+    [[nodiscard]] std::uint32_t TerrainGeneratorFor(ChunkColumn column,
+                                                    std::uint32_t current) const {
+        return m_exploredAreas.generator_for(column, current);
+    }
     // The local-player and anchor setters call this; hosts that use neither call it directly.
     void RecordExploredAreas(std::span<const Vec3> players);
     void SetSimulatedTracesEnabled(bool enabled) {

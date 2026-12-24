@@ -1577,7 +1577,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         panel = mask_cpp(read(ROOT / panel_file))
         # Feeding happens in Submit only; Restore clears the draws again.
         self.assertIn("renderer.set_authored_static_draws(std::move(draws));",
-                      block(panel, "void KitBrowserPanel::Submit("))
+                      block(panel, "bool KitBrowserPanel::Submit("))
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
         begin = compact(block(panel, "void KitBrowserPanel::BeginFrame("))
@@ -1592,7 +1592,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertEqual(main.count("g_app.kits.Draws("), 1)
         self.assertEqual(panel.count("set_authored_static_draws("), 3)
         self.assertIn("renderer.set_authored_static_draws(std::move(world));",
-                      block(panel, "void KitBrowserPanel::Submit("))
+                      block(panel, "bool KitBrowserPanel::Submit("))
         # Without these calls an installed kit loads but never appears.
         structures = "g_app.kits.UpdateStructures(*world, g_camera->Position);"
         self.assertEqual(main.count(structures), 1)
@@ -4741,11 +4741,14 @@ class TerrainMaterialWiring(unittest.TestCase):
                 self.assertIn(f"vs_out.PropVariation = {variation};", source)
                 self.assertIn("flat vec3 PropStory;", fragment_interface)
                 self.assertIn("flat vec4 PropMarks;", fragment_interface)
+                self.assertIn("flat vec2 PropFire;", fragment_interface)
                 instanced = name == "instanced_mesh.vert"
-                story = "aPropStory" if instanced else "vec3(0.0)"
-                marks = "vec4(aPropMarks, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                story = "aPropStory.xyz" if instanced else "vec3(0.0)"
+                marks = "vec4(aPropStory.w, aPropMarks.xy, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                fire = "aPropMarks.zw" if instanced else "vec2(0.0)"
                 self.assertIn(f"vs_out.PropStory = {story};", source)
                 self.assertIn(f"vs_out.PropMarks = {marks};", source)
+                self.assertIn(f"vs_out.PropFire = {fire};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -5523,7 +5526,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "3accb87fa960df721ecd524af6ddf569e11b66595e96f04b68507c5a7a979eae")
+                         "b0d22aa4af604ff60d8828abaf02aae6da5033a034b12a61db7e952828a95605")
         host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
         draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -6639,6 +6642,32 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         "u_shadowTint", "u_highlightTint", "u_splitToneStrength"):
             self.assertIn(f'"{uniform}"', helper)
 
+    def test_lighting_requests_reach_the_passes_that_draw_them(self):
+        self.assertEqual(self.lighting.count("ambient *= u_ambientLook;"), 1)
+        rendering = CLIENT / "rendering"
+        lighting = compact(read(rendering / "passes/LightingPass.cpp"))
+        self.assertIn("ctx.static_studio ? RuntimeLighting::kUnit : ctx.lighting.ambient", lighting)
+        post = compact(read(rendering / "passes/PostPass.h"))
+        self.assertIn('{"u_bloomGain", bloom ? look.bloom_intensity : 0.f}', post)
+        self.assertIn('{"u_exposure", presented_exposure(ctx) * look.exposure_scale}', post)
+        # Sky and haze divide this out, so the bias would cancel if it were here.
+        self.assertNotIn("exposure_scale", block(
+            read(rendering / "passes/PostPass.h"), "static float presented_exposure("))
+        pipeline = read(rendering / "RenderPipeline.cpp")
+        flat = compact(pipeline)
+        self.assertIn("refresh_runtime_lighting();", block(pipeline, "void RenderPipeline::prepare_frame("))
+        self.assertIn("ctx.lighting = m_runtime_lighting;", flat)
+        self.assertIn("ctx.lighting = m_frame_lighting_ctx.lighting;", flat)
+        self.assertIn("atmo.inscatter_strength * m_runtime_lighting.scatter_scale", flat)
+        for reader in ("ctx.volumetric_quality = drawn_volumetric_quality(); ctx.sun",
+                       "facts.froxels_enabled = drawn_volumetric_quality() > 0",
+                       "set_froxel_input(drawn_volumetric_quality(),"):
+            self.assertIn(reader, flat)
+        gather = compact(block(pipeline, "std::size_t RenderPipeline::gather_lights("))
+        append = gather.index("AppendSubmittedLights(m_light_submissions->accepted()")
+        self.assertLess(append, gather.index("m_light_submissions->reset_frame();"))
+        self.assertLess(append, gather.index("GatherFramePointLights("))
+
     def test_gbuffer_finish_codec_preserves_legacy_channels(self):
         static = read(ROOT / "res/shaders/static_asset.frag")
         self.assertIn('#include "gbuffer_finish.glsl"', static)
@@ -6694,9 +6723,63 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x5275941418c4d8e0)
+                         0x101b09c8ff12b2e3)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x7a966ebb20b6b510)
+                         0x65895f7493be0de3)
+
+    def test_ground_contact_runs_on_solid_props_only(self):
+        pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+        stage = block(pipeline, "void RenderPipeline::execute_stage_gbuffer(")
+        self.assertLess(stage.index("prepare_ground_contact(camera);"), stage.index("make_gbuffer_context("))
+        prepare = block(pipeline, "void RenderPipeline::prepare_ground_contact(")
+        self.assertIn("!m_far_world_paired &&", prepare)
+        self.assertLess(prepare.index("m_scene_textures.bind_ground_patch();"), prepare.rindex("contact = {"))
+        passes = ROOT / "src/luminumbra_client/rendering/passes"
+        instanced = block(read(passes / "GBufferPass.cpp"), "void UploadStaticFrameUniforms(")
+        self.assertIn("UploadGroundContact(*shader, ctx.surface_weather, kInstancedContactBand);", instanced)
+        self.assertEqual(read(passes / "GBufferPass.cpp").count("UploadGroundContact("), 1,
+                         "terrain and creatures must not take on a soil skirt")
+        self.assertIn("UploadGroundContact(", read(passes / "StaticDrawPass.cpp"))
+        shader = read(ROOT / "res/shaders/g_buffer.frag")
+        self.assertRegex(shader, r"if \(u_alphaTest == 0 &&\s+propContact\(")
+
+    def test_grain_is_set_on_every_solid_static_draw(self):
+        source = read(ROOT / "src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp")
+        solid = source[source.index("const LibraryObject* bound = nullptr;"):]
+        solid = solid[:solid.index("++batch.stats.draws;")]
+        # Unconditional, so one draw's grain never carries over to the next.
+        self.assertRegex(solid, r"\n        upload_grain\(program, grain\);\n        submit\(batch,")
+        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("upload_grain("))
+        restore = block(source, "~GlState()")
+        self.assertIn("GL_TEXTURE0 + grain_unit", restore)
+
+    def test_creature_coat_is_set_on_every_skinned_draw(self):
+        client = ROOT / "src/luminumbra_client"
+        skinned = block(read(client / "rendering/passes/GBufferPass.cpp"),
+                        "void GBufferPass::geometry_pass_skinned_meshes(")
+        # Unconditional, so one creature's coat never carries over to the next.
+        self.assertRegex(skinned, r"\n            shader->setVec4\(\s*\"u_coat\",")
+        self.assertLess(skinned.index('"u_coat"'), skinned.index("encoder.draw_skinned("))
+        for path in ("main_client.cpp", "core/scenarios/CreatureSliceSmoke.cpp",
+                     "core/scenarios/SkinnedMeshVisualSmoke.cpp"):
+            source = read(client / path)
+            self.assertEqual(source.count("tintB ="), source.count("coatStrength = coat.strength;"), path)
+        # A coat must not cost the creature its settled snow or change its occlusion.
+        lighting = read(ROOT / "res/shaders/lighting_pass.frag")
+        self.assertIn("if ((!authored || finish.kind == COATED) && u_snowCover", lighting)
+        self.assertIn("if (authored && finish.kind != COATED) ao *=", lighting)
+
+    def test_live_prop_fire_reaches_cached_instances(self):
+        source = read(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")
+        refresh = block(source, "void GBufferPass::refresh_prop_fire(")
+        self.assertIn("ApplyPropFire(cp.surface, registry, cp.entity, cp.authored_state);", refresh)
+        self.assertRegex(source, r"prepare_static_props\([^;]*;[^{}]*(?:\{[^{}]*)?refresh_prop_fire\(registry\);")
+        # The cache reuses slots, so a slot is recorded with its entry and leaves with it.
+        self.assertRegex(source, r"m_staticPropSlots\.emplace\(entity, index\);"
+                                 r"\s+if \(cp\.live_fire\)\s+m_fireProps\.push_back\(index\);")
+        removed = block(source, "void GBufferPass::remove_static_prop(")
+        self.assertRegex(removed, r"if \(cp\.live_fire\)\s+std::erase\(m_fireProps, slot\);\s+cp = \{\};")
+        self.assertIn("m_fireProps.clear();", block(source, "void GBufferPass::clear_static_prop_cache("))
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -8176,6 +8259,13 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("request_mesh(", body)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        # Animals use the same pass, preset gate and near cascades.
+        creatures = stage.index("prepare_creature_casters(")
+        self.assertLess(creatures, stage.index("m_shadow_pass->execute("))
+        self.assertIn("m_shadow_pass->tree_casters_enabled()", stage[creatures:creatures + 300])
+        self.assertIn("shadow_input.creature_casters = m_gbuffer_pass.get();", stage)
+        self.assertIn("m_gbuffer_pass->init_skinned_mesh(m_root_path, true);",
+                      block(pipeline, "bool RenderPipeline::startup("))
         native = read(ROOT / "test/rendering/pass_context_test.cpp")
         for name in ("ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps",
                      "ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations",

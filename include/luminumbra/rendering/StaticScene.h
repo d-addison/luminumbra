@@ -193,6 +193,7 @@ struct StaticDraw {
     PropVariation variation{};
     Props::StoryPlacement story{};
     double story_origin_y = 0; // Shared across all nodes of the placement.
+    PropSurfaceState surface{};
     bool hero_held = false;
     std::uint8_t lod_level = 0;
     bool merged_proxy = false; // One replacement instance, even when reusing a member key.

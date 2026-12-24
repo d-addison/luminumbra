@@ -30,6 +30,7 @@ float GroundWarmth(float sun_elevation_rad,
 // Runs once per in-world frame, before the renderer advances its particles.
 // `simulation_tick` drives the effect clock.
 void UpdateEffectFrame(ClientAppContext& app,
+                       const std::filesystem::path& root_dir,
                        const Luminumbra::Systems::SHIELD_WorldSystem* world,
                        std::uint64_t simulation_tick,
                        const glm::vec3& camera,

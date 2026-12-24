@@ -1,3 +1,4 @@
+#include "app/CaveContent.h"
 #include "app/GameAssets.h"
 #include "app/WorldKits.h"
 
@@ -293,7 +294,7 @@ TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
     ASSERT_TRUE(draws);
     std::map<std::string, Rendering::StaticMatrix4> drawn;
     for (const auto& draw : draws->draws)
-        drawn.emplace(draw.key.instance_id, draw.world);
+        drawn.emplace(draw.key.instance_id, draw.model);
     ASSERT_EQ(drawn.size(), column->poses.size());
     for (const auto& pose : column->poses) {
         const auto& world = drawn.at("world:rock:" + std::to_string(pose.id));
@@ -307,7 +308,7 @@ TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
 
 TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
     ASSERT_EQ(Content().structures.size(), 4u);
-    auto params = Test::SyntheticTerrainParams();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_frequency = .01f;
     params.base_amplitude = 4;
     params.height_offset = 40;
@@ -337,9 +338,9 @@ TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
                 if (draw.key.instance_id == id) {
                     ++count;
                     // No turn and no scale, so the part covers the stamped voxels.
-                    EXPECT_NEAR(draw.world[0], 1, 1e-9);
+                    EXPECT_NEAR(draw.model[0], 1, 1e-9);
                     for (int axis = 0; axis < 3; ++axis)
-                        EXPECT_NEAR(draw.world[12 + axis], cairn->origin[axis], 1e-5);
+                        EXPECT_NEAR(draw.model[12 + axis], cairn->origin[axis], 1e-5);
                 }
         return count;
     };
@@ -465,6 +466,32 @@ TEST_F(WorldKitRefusal, ADamagedMissingOrUnlistedFileNamesTheRepair) {
 
     fs::remove_all(pack);
     EXPECT_TRUE(InstalledKitPacks(root).empty());
+}
+
+TEST_F(WorldKitRefusal, AKitCaveSetIsLoadedCompleteOrRefused) {
+    const auto original = ReadJson(pack / "kit.json");
+    const auto caves = [&](Json part) {
+        return RefuseKit([&](Json& kit) {
+            kit = original;
+            kit["caves"] = {{"bundle", "rocks-v1"}, {"parts", Json::array({std::move(part)})}};
+        });
+    };
+    const Json boulder = {{"part", "boulder"}, {"role", "floor"}, {"attachment", "root"}};
+    EXPECT_EQ(caves(boulder), "");
+    const auto content = Load(root);
+    ASSERT_NE(content.caves, nullptr);
+    ASSERT_EQ(content.caves->parts.size(), 1u);
+    EXPECT_EQ(content.caves->assets.models.size(),
+              content.caves->kit.parts.at("boulder").lodGlbs.size());
+
+    auto wrong = boulder;
+    wrong["attachment"] = "hook";
+    Has(caves(wrong), "has no socket hook");
+    Json geode = {{"part", "geode"}, {"role", "wall"}, {"attachment", "root"}};
+    Has(caves(geode), "emits light without a glow profile");
+    geode["glow"] = original.at("rocks").at("glow").at(0);
+    EXPECT_EQ(caves(geode), "");
+    EXPECT_NE(Load(root).caves->parts.front().light, nullptr);
 }
 
 TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {

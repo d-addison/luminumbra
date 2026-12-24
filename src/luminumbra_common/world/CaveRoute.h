@@ -2,6 +2,7 @@
 
 #include "luminumbra/core/Types.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,20 @@ enum class CaveAccess {
     Walkable
 };
 
+// Additional surface contacts around a surveyed floor socket. Local Y points into air.
+enum class CaveRole {
+    Floor,
+    Ceiling,
+    Wall
+};
+struct CaveMount {
+    std::size_t socket;
+    CaveRole role;
+    Vec3 point, x, y, z;
+};
+
+struct CaveRouteEvidence;
+
 // A certified subgraph. Edge i joins nodes i and i+1. Node zero is the
 // dry exterior exit. Reversing the edges leads back to that same exit.
 struct CaveRoute {
@@ -57,13 +72,19 @@ struct CaveRoute {
     std::vector<CaveEdge> edges;
     // Off-path floor contacts with an independently cleared standing volume.
     std::vector<CaveNode> sockets;
+    std::vector<CaveMount> mounts;
+    std::shared_ptr<const CaveRouteEvidence> evidence;
     float round_trip_metres() const {
         return 2 * kCavePitch * static_cast<float>(edges.size());
     }
 };
 
-// Engine evidence includes the graph. The producer gets only local floor
+// Engine evidence includes the graph. The producer gets only local
 // frames and the reserved capsule envelopes, keyed to the same opening.
+std::string CaveOpeningKey(const CaveRoute& route);
+std::string CaveMountManifest(const CaveRoute& route);
+// Owner-thread presentation check. Only a successfully consumed survey has evidence.
+bool CaveRouteCurrent(const CaveRoute& route, const Systems::SHIELD_WorldSystem& world);
 std::string CaveRouteManifest(const CaveRoute& route);
 std::string CaveSocketManifest(const CaveRoute& route);
 

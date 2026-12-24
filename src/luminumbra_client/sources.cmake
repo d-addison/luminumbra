@@ -21,7 +21,10 @@ endif()
 set(CLIENT_INTERNAL_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveContent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveFlourishes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BackgroundWorldScanState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CrashHandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
@@ -29,6 +32,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/EffectFrame.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
@@ -50,6 +54,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeRoot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WildlifeLibrary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WindowModeControls.cpp
 
@@ -222,8 +227,10 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShadowAtlasBudget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ShadowPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/SkyboxPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/EffectAnchors.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/EffectHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ParticlePass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ParticleAnchors.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GroundCover.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FoliagePass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/FroxelPass.cpp
@@ -354,7 +361,11 @@ if(NOT TARGET luminumbra_hybrid_lighting)
     luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
 endif()
-list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>)
+list(APPEND CLIENT_INTERNAL_SOURCES
+    $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingReport.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

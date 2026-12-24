@@ -3116,6 +3116,85 @@ TEST(WaterSeedInputs, SourceColumnRoutingIsOptInAndWaterMutationsPreserveVoxels)
     }
 }
 
+// Each source must fill the cell that contains it, on both sides of zero and at chunk borders.
+TEST(WaterSeedInputs, SourcesFillTheirOwnCellAcrossSignsAndChunkBorders) {
+    const float before_zero = std::nextafter(0.0f, -1.0f);
+    const std::array positions{-32.0f,
+                               -31.5f,
+                               -17.0f,
+                               -16.5f,
+                               -16.0f,
+                               -15.5f,
+                               -1.5f,
+                               -1.0f,
+                               -0.5f,
+                               before_zero,
+                               0.0f,
+                               0.5f,
+                               1.5f,
+                               15.0f,
+                               15.5f,
+                               16.0f,
+                               16.5f,
+                               31.75f};
+    for (const bool deterministic_authority : {false, true}) {
+        for (const int resolution : {4, 8, 16}) {
+            for (const float along : positions) {
+                for (const bool swap : {false, true}) {
+                    // 5.5 lies in chunk 0 on the other axis.
+                    const Vec3 position = swap ? Vec3(5.5f, 0, along) : Vec3(along, 0, 5.5f);
+                    SCOPED_TRACE(::testing::Message()
+                                 << "x " << position.x << " z " << position.z << " resolution "
+                                 << resolution << " admitted " << deterministic_authority);
+                    SHIELD_WorldSystem world(nullptr, nullptr, SeedParams(), 777);
+                    WaterSystem water(nullptr, &world);
+                    water.SetSimResolution(resolution);
+                    const auto cells = static_cast<std::size_t>(resolution * resolution);
+                    const std::vector<float> terrain(cells, 100.0f);
+                    std::unordered_map<ChunkID, std::shared_ptr<Chunk>> chunks;
+                    for (int c = -2; c <= 1; ++c) {
+                        auto chunk =
+                            std::make_shared<Chunk>(swap ? IVec3(0, 0, c) : IVec3(c, 0, 0));
+                        water.InitializeGeneratedWater(*chunk, terrain);
+                        chunk->water_depth_mm.assign(cells, 0);
+                        chunk->is_water_sleeping.store(true);
+                        chunks.emplace(chunk->get_id(), std::move(chunk));
+                    }
+                    entt::registry registry;
+                    const auto source = registry.create();
+                    registry.emplace<Components::TransformComponent>(source).position = position;
+                    // One metre in one cell. A tick moves about a tenth of it over each edge, so
+                    // the source cell stays the deepest.
+                    const float cell = 16.0f / static_cast<float>(resolution);
+                    registry.emplace<Components::FlowingWaterSourceComponent>(source).flow_rate =
+                        30.0f * cell * cell;
+                    water.update(registry, chunks, deterministic_authority);
+                    ASSERT_EQ(water.debug_source_injected_mm(), 1000);
+                    std::int32_t deepest = 0;
+                    Vec3 corner(0);
+                    for (const auto& [id, chunk] : chunks) {
+                        (void)id;
+                        ASSERT_EQ(chunk->water_depth_mm.size(), cells);
+                        for (std::size_t i = 0; i < cells; ++i) {
+                            if (chunk->water_depth_mm[i] <= deepest)
+                                continue;
+                            deepest = chunk->water_depth_mm[i];
+                            const auto column = static_cast<int>(i) % resolution;
+                            const auto row = static_cast<int>(i) / resolution;
+                            corner =
+                                Vec3(chunk->get_coords() * 16) +
+                                Vec3(static_cast<float>(column), 0, static_cast<float>(row)) * cell;
+                        }
+                    }
+                    EXPECT_GT(deepest, 500);
+                    EXPECT_TRUE(position.x >= corner.x && position.x < corner.x + cell);
+                    EXPECT_TRUE(position.z >= corner.z && position.z < corner.z + cell);
+                }
+            }
+        }
+    }
+}
+
 TEST(WaterSeedInputs, AdmittedEditedHeightmapsIgnoreRendererLodAndInsertionOrder) {
     for (const int resolution : {2, 4, 8, 16}) {
         SeedFixture forward(10), reverse(10);

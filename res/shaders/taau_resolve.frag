@@ -61,6 +61,27 @@ ivec2 historyTexel(vec2 uv, ivec2 extent) {
     return ivec2(uv.x * float(extent.x), ceil(uv.y * float(extent.y)) - 1.0);
 }
 
+// Prior-camera depth change across one pixel on each axis. Jitter moves the sample
+// by up to a pixel, so a slope stores a different depth for the same surface. The
+// flatter neighbour on each axis is the surface itself: at a silhouette the other
+// one belongs to something else. Reversed-Z depth is linear in screen space on a plane.
+float jitterDepthStep(float depth, ivec2 surface, ivec2 size, vec4 prior, float expected) {
+    float total = 0.0;
+    for (int axis = 0; axis < 2; ++axis) {
+        ivec2 offset = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
+        bool hasBack = surface[axis] > 0;
+        bool hasNext = surface[axis] + 1 < size[axis];
+        float back = hasBack ? depth - texelFetch(u_sceneDepth, surface - offset, 0).r : 0.0;
+        float next = hasNext ? texelFetch(u_sceneDepth, surface + offset, 0).r - depth : 0.0;
+        float slope = !hasBack || (hasNext && abs(next) < abs(back)) ? next : back;
+        vec4 moved = prior + u_previousClip[axis] * (2.0 / float(size[axis])) +
+                     u_previousClip[2] * slope;
+        total += moved.w > 0.0 ? abs(moved.z / moved.w - expected) : 0.0;
+    }
+    // Steeper than this is an edge, not a surface that can be told from one.
+    return min(total, expected / 16.0);
+}
+
 void main() {
     // Keep the actual surface even when reactive coverage rejects color history.
     ivec2 size = textureSize(u_sceneDepth, 0);
@@ -81,10 +102,14 @@ void main() {
             // of sign marks a silhouette entering or leaving the composition.
             vec4 clip = u_previousClip * vec4(TexCoords * 2.0 - 1.0, HistoryDepth, 1.0);
             float z = clip.w > 0.0 ? clip.z / clip.w : 0.0;
-            float rounded = unpackHalf2x16(packHalf2x16(vec2(z, 0.0))).x;
             ivec2 prior = historyTexel(prev, textureSize(u_history, 0));
-            reject = !(rounded > 0.0 && z <= 1.0) ||
-                     texelFetch(u_history, prior, 0).a != (covered ? -rounded : rounded);
+            float stored = texelFetch(u_history, prior, 0).a * (covered ? -1.0 : 1.0);
+            // Half-float rounding: relative, plus one denormal step far away.
+            float tolerance = z / 1024.0 + exp2(-24.0);
+            reject = !(z > 0.0 && z <= 1.0 && stored > 0.0);
+            if (!reject && abs(stored - z) > tolerance)
+                reject = abs(stored - z) >
+                         tolerance + jitterDepthStep(HistoryDepth, surface, size, clip, z);
         }
         FragColor = vec4(reject ? 1.0 : 0.0);
         return;
@@ -147,6 +172,8 @@ void main() {
     float stored = texelFetch(u_historyDepth, previous, 0).r;
     // Relative tolerance keeps clear distinct from even very distant geometry.
     float tolerance = max(expected, stored) / 1024.0;
+    if (HistoryDepth > 0.0 && stored > 0.0 && expected > 0.0 && abs(stored - expected) > tolerance)
+        tolerance += jitterDepthStep(HistoryDepth, surface, size, prior, expected);
     if ((HistoryDepth > 0.0 && expected <= 0.0) ||
         !(expected >= 0.0 && expected <= 1.0 && abs(stored - expected) <= tolerance)) {
         FragColor = vec4(curr, domeMask);

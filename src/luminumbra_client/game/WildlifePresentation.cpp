@@ -1,6 +1,5 @@
 #include "game/WildlifePresentation.h"
 
-#include "core/Log.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/ai/DecompositionSystem.h"
@@ -10,6 +9,7 @@
 #include "luminumbra_common/components/ForagingComponents.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "rendering/kit/CreatureCoat.h"
 #include "rendering/passes/PlantProcgenPass.h"
 
 #include <algorithm>
@@ -17,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <tuple>
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -34,13 +35,7 @@ constexpr float kPositionSmoothing = 0.05f;
 // Farther than any animal walks in one frame: a respawn or a restored save.
 constexpr float kTeleportDistance = 3.0f;
 constexpr float kTurnRate = 6.0f; // radians per second
-// Ground speed at which the walk clip's feet do not slide: a 0.6 m leg swings
-// 50 degrees in 0.4 s (tools/generate_grovestrider_gltf.py).
-constexpr float kWalkClipSpeed = 1.3f;
 constexpr float kFallSeconds = 0.6f;
-// Body centre height and half width of the placeholder, for lying on its side.
-constexpr float kBodyHeight = 0.85f;
-constexpr float kBodyHalfWidth = 0.35f;
 
 // Distant animals advance by whole steps with no body, so they are not drawn.
 bool IsDistant(const entt::registry& registry, entt::entity entity) {
@@ -91,13 +86,14 @@ void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
             std::atan2(motion.velocity.x, motion.velocity.y) - motion.yaw, glm::two_pi<float>());
         motion.yaw += std::clamp(turn, -kTurnRate * dt, kTurnRate * dt);
     }
-    const float rate = std::clamp(speed / (kWalkClipSpeed * std::max(scale, 0.1f)), 0.6f, 2.5f);
-    motion.idle_time = Wrapped(motion.idle_time + dt, motion.rig->idle.duration);
-    motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.rig->walk.duration);
+    const float rate =
+        std::clamp(speed / (motion.look->gait_speed * std::max(scale, 0.1f)), 0.6f, 2.5f);
+    motion.idle_time = Wrapped(motion.idle_time + dt, motion.look->rig->idle.duration);
+    motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.look->rig->walk.duration);
 }
 
-void SampleGait(const WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
-    const auto& rig = *motion.rig;
+void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
+    const auto& rig = *motion.look->rig;
     const auto sample = [&](const anim::AnimationClip& clip, double time) {
         return anim::SamplePose(rig.skeleton, clip, static_cast<float>(time));
     };
@@ -109,22 +105,66 @@ void SampleGait(const WildlifeMotion& motion, anim::AnimationPlayerComponent& pl
         player.pose = anim::BlendPoses(sample(rig.idle, motion.idle_time),
                                        sample(rig.walk, motion.walk_time),
                                        motion.walk_weight);
+    ApplyProportions(*motion.look, player.pose);
     anim::ComputeJointPalette(rig.skeleton, player.pose, player.palette);
+    motion.pose_age = 0;
+}
+
+struct PoseCandidate {
+    float distance = 0.0f; // squared
+    std::uint32_t age = 0;
+    entt::entity entity = entt::null;
+};
+
+// Puts the animals to pose this frame first and returns how many they are. Ties
+// break on the entity, so the choice does not depend on storage order.
+std::size_t ChoosePoses(std::vector<PoseCandidate>& animals) {
+    if (animals.size() <= kDetailedWildlife)
+        return animals.size();
+    const auto nearer = [](const PoseCandidate& a, const PoseCandidate& b) {
+        return std::tie(a.distance, a.entity) < std::tie(b.distance, b.entity);
+    };
+    const auto longer = [&](const PoseCandidate& a, const PoseCandidate& b) {
+        return a.age != b.age ? a.age > b.age : nearer(a, b);
+    };
+    const auto rest =
+        animals.begin() + static_cast<std::ptrdiff_t>(kDetailedWildlife - kRotatingWildlife);
+    std::nth_element(animals.begin(), rest, animals.end(), nearer);
+    std::nth_element(
+        rest, rest + static_cast<std::ptrdiff_t>(kRotatingWildlife), animals.end(), longer);
+    return kDetailedWildlife;
+}
+
+// Reports each foot that landed while the walk clip went from phase `from` to `to`.
+void AddContacts(entt::entity entity,
+                 const WildlifeMotion& motion,
+                 const Vec3& scale,
+                 float from,
+                 float to,
+                 std::vector<WildlifeContact>& contacts) {
+    const Quat facing = glm::angleAxis(motion.yaw, Vec3(0.0f, 1.0f, 0.0f));
+    for (const auto& foot : motion.look->feet)
+        for (const float event : foot.events)
+            if (from <= to ? from < event && event <= to : from < event || event <= to)
+                contacts.push_back(
+                    {entity, motion.drawn_position + facing * (foot.rest * scale), &foot});
 }
 
 // The renderer draws translate(position) * rotation * drawOffset * scale. Undo the
 // simulated rotation so the drawn pose replaces it without writing it.
 Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& transform, float sink) {
+    const WildlifeLook& look = *motion.look;
+    const Vec3 scale = transform.scale * look.scale;
     const float roll = motion.fallen * glm::half_pi<float>();
     const float tipped = std::sin(roll);
     Mat4 drawn = glm::translate(Mat4(1.0f), motion.drawn_position - transform.position);
     drawn = glm::rotate(drawn, motion.yaw, Vec3(0.0f, 1.0f, 0.0f));
     drawn = glm::translate(drawn,
-                           Vec3(kBodyHeight * transform.scale.y * tipped,
-                                kBodyHalfWidth * transform.scale.x * (tipped - 2.0f * sink),
+                           Vec3(look.centre_height * scale.y * tipped,
+                                look.half_width * scale.x * (tipped - 2.0f * sink),
                                 0.0f));
     drawn = glm::rotate(drawn, roll, Vec3(0.0f, 0.0f, 1.0f));
-    return glm::mat4_cast(glm::inverse(transform.rotation)) * drawn;
+    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale);
 }
 
 // --- Ants ---
@@ -156,51 +196,53 @@ void AppendOctahedron(AntMesh& mesh,
 }
 } // namespace
 
-bool LoadWildlifeRig(const std::filesystem::path& root, const WildlifeModel& model, GaitRig& rig) {
-    anim::SkinnedMeshAsset mesh;
-    anim::AnimClipAsset idle;
-    anim::AnimClipAsset walk;
-    // Try every file, so one report names everything that is missing.
-    bool loaded = true;
-    const auto report = [&](bool ok, const char* file) {
-        if (!ok)
-            LUMINUMBRA_CORE_ERROR("No animals will appear: cannot load {}", (root / file).string());
-        loaded = loaded && ok;
-    };
-    report(anim::LoadSkinnedMeshAsset((root / model.mesh).string(), mesh), model.mesh);
-    report(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
-    report(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
-    if (loaded)
-        rig = {anim::BuildSkeleton(mesh), anim::BuildClip(idle), anim::BuildClip(walk)};
-    return loaded;
+bool LoadWildlife(const std::filesystem::path& root,
+                  const luminumbra::ai::CreatureSpeciesRegistry& species,
+                  WildlifeLibrary& library,
+                  std::vector<std::string>& errors) {
+    std::vector<WildlifeKind> kinds;
+    for (const auto& kind : species.all())
+        kinds.push_back({kind.species_id(),
+                         kind.id,
+                         Vec3(kind.base_color[0], kind.base_color[1], kind.base_color[2])});
+    return library.Load(root, kinds, errors);
 }
 
 void AttachWildlifeModel(entt::registry& registry,
                          entt::entity entity,
                          const luminumbra::ai::CreatureSpecies& species,
-                         const GaitRig& rig,
+                         const WildlifeLibrary& library,
                          float phase) {
+    const WildlifeLook* look = library.Find(species.species_id());
+    if (!look)
+        return; // only without any models: the library holds every registered species
     C::SkinnedMeshComponent mesh;
-    mesh.meshPath = WildlifeModelFor(species.species_id()).mesh;
+    mesh.meshPath = look->mesh;
     mesh.materialId = 3u;
-    mesh.tintR = species.base_color[0];
-    mesh.tintG = species.base_color[1];
-    mesh.tintB = species.base_color[2];
+    mesh.tintR = look->tint.r;
+    mesh.tintG = look->tint.g;
+    mesh.tintB = look->tint.b;
+    mesh.textureSet = look->texture_set;
+    const auto coat = Luminumbra::Rendering::SurfaceStateModel::CoatFor(species.id);
+    mesh.coatStrength = coat.strength;
+    mesh.coatLay = coat.lay;
     registry.emplace<C::SkinnedMeshComponent>(entity, std::move(mesh));
 
     // No clip on the player: the simulation tick must not advance or resample it.
     // UpdateWildlifePresentation writes the pose.
-    registry.emplace<anim::AnimationPlayerComponent>(entity).skeleton = &rig.skeleton;
+    registry.emplace<anim::AnimationPlayerComponent>(entity).skeleton = &look->rig->skeleton;
 
     auto& motion = registry.emplace<WildlifeMotion>(entity);
-    motion.rig = &rig;
-    motion.idle_time = static_cast<double>(phase * rig.idle.duration);
-    motion.walk_time = static_cast<double>(phase * rig.walk.duration);
+    motion.look = look;
+    motion.idle_time = static_cast<double>(phase * look->rig->idle.duration);
+    motion.walk_time = static_cast<double>(phase * look->rig->walk.duration);
 }
 
 std::size_t DressNewbornWildlife(entt::registry& registry,
                                  const luminumbra::ai::CreatureSpeciesRegistry& species,
-                                 const GaitRig& rig) {
+                                 const WildlifeLibrary& library) {
+    if (library.empty())
+        return 0;
     std::vector<entt::entity> newborns;
     for (const auto entity :
          registry
@@ -215,7 +257,7 @@ std::size_t DressNewbornWildlife(entt::registry& registry,
         if (!kind)
             continue;
         const float phase = static_cast<float>(entt::to_entity(entity) % 16u) / 16.0f;
-        AttachWildlifeModel(registry, entity, *kind, rig, phase);
+        AttachWildlifeModel(registry, entity, *kind, library, phase);
         ++dressed;
     }
     return dressed;
@@ -223,7 +265,7 @@ std::size_t DressNewbornWildlife(entt::registry& registry,
 
 void DressRegionalWildlife(entt::registry& registry,
                            const luminumbra::ai::CreatureSpeciesRegistry& species,
-                           const GaitRig& rig,
+                           const WildlifeLibrary& library,
                            std::size_t& cursor) {
     const auto& owners = registry.storage<C::CreatureRegionComponent>();
     const std::size_t visits = std::min(owners.size(), kRegionalDressBudget);
@@ -250,12 +292,31 @@ void DressRegionalWildlife(entt::registry& registry,
         if (!kind)
             continue;
         const float phase = static_cast<float>(entt::to_entity(entity) % 16u) / 16.0f;
-        AttachWildlifeModel(registry, entity, *kind, rig, phase);
+        AttachWildlifeModel(registry, entity, *kind, library, phase);
     }
 }
 
-void UpdateWildlifePresentation(entt::registry& registry, float dt) {
+std::vector<WildlifeFootfall>
+HeardFootfalls(std::span<const WildlifeContact> contacts,
+               const Vec3& listener,
+               const std::function<std::string(const Vec3&)>& surface_event) {
+    std::vector<WildlifeFootfall> heard;
+    for (const auto& contact : contacts)
+        if (glm::distance(contact.position, listener) <= kAudibleFootfallDistance)
+            heard.push_back({contact.foot->sound == kSurfaceSound ? surface_event(contact.position)
+                                                                  : contact.foot->sound,
+                             contact.position});
+    return heard;
+}
+
+std::size_t UpdateWildlifePresentation(entt::registry& registry,
+                                       float dt,
+                                       const Vec3& viewer,
+                                       std::vector<WildlifeContact>* contacts) {
     std::vector<entt::entity> gone;
+    std::vector<PoseCandidate> unposed;
+    if (contacts)
+        contacts->clear();
     auto view = registry.view<WildlifeMotion,
                               const C::TransformComponent,
                               C::SkinnedMeshComponent,
@@ -280,19 +341,36 @@ void UpdateWildlifePresentation(entt::registry& registry, float dt) {
                                        static_cast<float>(decay->decay_duration);
                 sink = std::clamp(progress * 2.0f - 1.0f, 0.0f, 1.0f);
             }
-            if (player.palette.empty())
-                SampleGait(motion, player); // otherwise hold the last living pose
         } else {
             motion.fallen = 0.0f;
+            const float walk = std::max(motion.look->rig->walk.duration, 1e-3f);
+            const auto phase = [&] {
+                return static_cast<float>(motion.walk_time) / walk;
+            };
+            const float from = phase();
             UpdateGait(motion, transform.scale.y, dt);
-            SampleGait(motion, player);
+            if (contacts && motion.walking && dt > 0.0f)
+                AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
+        }
+        // The dead hold their last living pose, and so does everything while paused.
+        const bool posed = !player.palette.empty();
+        if (!posed || (motion.fallen <= 0.0f && dt > 0.0f)) {
+            const Vec3 away = motion.drawn_position - viewer;
+            unposed.push_back({glm::dot(away, away), motion.pose_age, entity});
+            if (posed)
+                ++motion.pose_age;
         }
         view.get<C::SkinnedMeshComponent>(entity).drawOffset = DrawOffset(motion, transform, sink);
     }
+    const std::size_t posed = ChoosePoses(unposed);
+    for (std::size_t i = 0; i < posed; ++i)
+        SampleGait(view.get<WildlifeMotion>(unposed[i].entity),
+                   view.get<anim::AnimationPlayerComponent>(unposed[i].entity));
     // A finished carcass of a founder stays in the simulation; stop drawing it.
     for (const auto entity : gone)
         registry.remove<WildlifeMotion, C::SkinnedMeshComponent, anim::AnimationPlayerComponent>(
             entity);
+    return posed;
 }
 
 AntPose AntPoseAt(double time, std::size_t index, std::size_t count, Vec2 nest, Vec2 food) {

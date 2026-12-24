@@ -655,4 +655,38 @@ TEST(GameSessionCreatures, PlantZeroResumePreventsUptakeAcrossRestart) {
     EXPECT_EQ(other.get<C::SoilFeederComponent>(restored).absorbed, 2 * draw);
     EXPECT_EQ(other.get<C::MortalComponent>(restored).age_ticks, 12u);
 }
+
+TEST(GameSessionCreatures, AShippedNewWorldHasPersistentAnimals) {
+    const TestSupport::HeadlessRoot root;
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common";
+    for (const auto* folder : {"creatures/species", "sim"}) {
+        std::filesystem::create_directories(root.path() / "data/common" / folder);
+        std::filesystem::copy(source / folder, root.path() / "data/common" / folder);
+    }
+    JobSystem jobs;
+    jobs.startup(1);
+    const auto configure = [&](GameSession& game) {
+        game.SetRootPath(root.root_string());
+        game.SetJobSystem(&jobs);
+        game.SetActiveRegionsEnabled(true);
+    };
+    GameSession game;
+    configure(game);
+    ASSERT_TRUE(game.CreateWorld("Wildlife", "1337", "default")) << game.GetWorldOpenError();
+    game.SetReplicatedSimulationAnchors({});
+    for (int x = -2; x < 2; ++x)
+        for (int z = -2; z < 2; ++z)
+            game.PinActiveRegion({x, z}, true);
+    // Eight regions are populated on each tick.
+    for (int tick = 0; tick < 3; ++tick)
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+    const auto animals = game.GetRegistry().view<C::CreatureRegionComponent>().size();
+    EXPECT_GT(animals, 16u);
+
+    ASSERT_TRUE(game.SaveWorldState());
+    GameSession restored;
+    configure(restored);
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    EXPECT_EQ(restored.GetRegistry().view<C::CreatureRegionComponent>().size(), animals);
+}
 } // namespace

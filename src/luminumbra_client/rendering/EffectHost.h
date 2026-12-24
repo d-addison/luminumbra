@@ -33,7 +33,7 @@ struct EffectHostFrame {
 
 struct EffectHostStats {
     std::size_t tiles = 0;       // field tiles held
-    std::size_t tiles_built = 0; // tiles sampled by this update
+    std::size_t tiles_built = 0; // new tiles sampled by this update
     std::size_t work_units = 0;  // cells and particles evaluated for the current time
     std::size_t instances = 0;   // instances handed to the particle pass
 };
@@ -76,9 +76,11 @@ private:
     struct Tile {
         int x = 0;
         int z = 0;
+        std::uint64_t sampled = 0; // order of the latest sampling
         std::array<float, kCorners * kCorners> heights{};
     };
 
+    void sample_tile(Tile& tile, const GroundSampler& ground);
     void refresh_tiles(const glm::vec3& camera, const GroundSampler& ground);
     void append_tile(const Tile& tile, const EffectHostFrame& frame, bool has_previous);
 
@@ -87,6 +89,7 @@ private:
     std::vector<Tile> m_tiles; // nearest first
     std::vector<ParticlePass::EffectInstance> m_instances;
     std::uint64_t m_world_seed = 0;
+    std::uint64_t m_samplings = 0;
     double m_previous_time_s = 0.0;
     bool m_was_active = false;
     bool m_refusal_reported = false;

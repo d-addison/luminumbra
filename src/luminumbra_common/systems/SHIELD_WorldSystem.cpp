@@ -8816,6 +8816,39 @@ world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
     return fallback;
 }
 
+float SHIELD_WorldSystem::CollisionColumn::project(float generated, std::size_t index) const {
+    float height = generated;
+    const double layer = std::floor(static_cast<double>(height) / CHUNK_SIZE_Y);
+    if (layer >= Chunk::kPackedMinY && layer <= static_cast<double>(Chunk::kPackedMaxY) + 1) {
+        auto run = runs.upper_bound(static_cast<i32>(layer));
+        if (run != runs.begin()) {
+            --run;
+            if (height <= static_cast<float>((run->second + 1) * CHUNK_SIZE_Y))
+                height = static_cast<float>(run->first * CHUNK_SIZE_Y);
+        }
+    }
+    return samples ? std::max(height, samples->highest[index]) : height;
+}
+
+std::optional<float> SHIELD_WorldSystem::LoadedSurfaceHeightAt(i32 world_x, i32 world_z) const {
+    const i32 chunk_x = Core::FloorDiv(world_x, CHUNK_SIZE_X);
+    const i32 chunk_z = Core::FloorDiv(world_z, CHUNK_SIZE_Z);
+    const auto found =
+        m_collision_columns.find(World::ActivationResidencyIndex::column_key(chunk_x, chunk_z));
+    const bool edited = found != m_collision_columns.end();
+    if (edited && (!found->second.pending.empty() || found->second.invalid != 0))
+        return std::nullopt;
+    const float generated =
+        GetTerrainHeightAt(static_cast<float>(world_x), static_cast<float>(world_z));
+    if (!std::isfinite(generated))
+        return std::nullopt;
+    if (!edited || found->second.runs.empty())
+        return generated;
+    const auto index = static_cast<std::size_t>(
+        (world_z - chunk_z * CHUNK_SIZE_Z) * (CHUNK_SIZE_X + 1) + world_x - chunk_x * CHUNK_SIZE_X);
+    return found->second.project(generated, index);
+}
+
 void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
                                                const std::shared_ptr<Chunk>& source,
                                                std::span<const bool> changed) const {
@@ -10049,19 +10082,7 @@ bool SHIELD_WorldSystem::sample_simulation_collision(
                 auto& height = heights[index];
                 if (!std::isfinite(height))
                     return false;
-                const double baseline_layer =
-                    std::floor(static_cast<double>(height) / CHUNK_SIZE_Y);
-                if (baseline_layer >= Chunk::kPackedMinY &&
-                    baseline_layer <= static_cast<double>(Chunk::kPackedMaxY) + 1) {
-                    auto run = column.runs.upper_bound(static_cast<i32>(baseline_layer));
-                    if (run != column.runs.begin()) {
-                        --run;
-                        if (height <= static_cast<float>((run->second + 1) * CHUNK_SIZE_Y))
-                            height = static_cast<float>(run->first * CHUNK_SIZE_Y);
-                    }
-                }
-                if (column.samples)
-                    height = std::max(height, column.samples->highest[index]);
+                height = column.project(height, index);
             }
         }
         if (cached.sdf) {

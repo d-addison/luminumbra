@@ -116,6 +116,23 @@ public:
         return m_bodyCaster != nullptr;
     }
     void draw_shadow_casters(const glm::mat4& light_space);
+    // Animated animals share the tree caster range and cascades. Each caster is one
+    // skinned draw per near cascade, so the nearest animals win a small fixed budget.
+    static constexpr std::size_t kCreatureCasterBudget = 32;
+    // Replaces last frame's selection. Resident meshes only; an empty selection when
+    // disabled, during replay, or when no animal is near.
+    void prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
+    bool has_creature_casters() const {
+        return !m_creatureCasters.empty();
+    }
+    std::size_t creature_caster_count() const {
+        return m_creatureCasters.size();
+    }
+    // Returns the number of animals submitted to this light view.
+    std::size_t draw_creature_casters(const glm::mat4& light_space, const glm::vec4 (&planes)[6]);
+    const std::unique_ptr<Shader>& skinned_caster_shader() const {
+        return m_bodyShader;
+    }
     struct ShadowCasterWork {
         std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
         std::size_t submitted_instances = 0;
@@ -252,6 +269,7 @@ public:
     // Returns the number of instances rebuilt (zero for an unchanged registry). Only
     // changed entities are rebuilt, except on the first call and after a large change.
     std::size_t prepare_static_props(entt::registry& registry, bool frozen = false);
+    void refresh_prop_fire(const entt::registry& registry);
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
@@ -351,6 +369,16 @@ private:
     glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
+    struct CreatureCaster {
+        const Mesh* mesh = nullptr;
+        std::size_t level = 0;
+        glm::mat4 model{1.0f};
+        glm::vec4 morph{0.0f};
+        // Owned by the animation component; valid for the frame that selected it.
+        std::span<const float> palette;
+        float distance = 0.0f;
+    };
+    std::vector<CreatureCaster> m_creatureCasters;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
@@ -378,9 +406,11 @@ private:
         glm::vec3 position; // transform.position (distance + sphere center)
         StaticInstanceSurface surface;
         std::uint64_t placement_tick = 0;
-        float maxScale = 1.0f;          // largest model basis length for the cull radius
-        std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
-        std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
+        PropSurfaceState authored_state; // floor under the live fire below
+        bool live_fire = false;          // read the fire simulation every frame
+        float maxScale = 1.0f;           // largest model basis length for the cull radius
+        std::uint64_t baseMeshHash = 0;  // fnv64(meshPath) — resolve memo / group key seed
+        std::uint32_t pathIndex = 0;     // index into m_propMeshPaths (stable storage)
         std::uint32_t materialId = 0;
         //  impostors: classified ONCE at cache build (not per-frame string search). 1 = this prop
         // is a tree part replaced by the LOD3 impostor; impostorLeaf = the per-tree representative.
@@ -468,6 +498,7 @@ private:
     void clear_static_prop_cache();
     void remove_static_prop(std::size_t slot);
     void index_tree_region(StaticPropRegionKey key);
+    std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we

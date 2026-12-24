@@ -222,6 +222,15 @@ TEST(TimelapseVista, SettleFramesStayWithinDefaultAndOneMinute) {
               TV::kMaxSettleFrames);
 }
 
+TEST(TimelapseVista, SnowCoverIsPinnedOnlyWhenRequested) {
+    EXPECT_FALSE(TV::SettledSnow(false, 100));
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 100).value(), 1.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 40).value(), 0.4f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 0).value(), 0.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 900).value(), 1.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, -5).value(), 0.0f);
+}
+
 TEST(TimelapseVista, PanParsesFiniteValuesAndClampsToTwoDegrees) {
     EXPECT_EQ(TV::ParsePanDegrees("0.5"), std::optional<float>(0.5f));
     EXPECT_EQ(TV::ParsePanDegrees("-1.25"), std::optional<float>(-1.25f));

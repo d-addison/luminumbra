@@ -26,11 +26,13 @@ uniform int u_matlibEntry; // One-based. Zero selects the original 2D samplers.
 uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform bool u_mipDebug = false;
+uniform float u_snowCover = 0.0; // the lighting pass snows only surfaces without authored data
 uniform bool u_temporal = false;
 uniform mat4 u_prev_view_proj;
 uniform vec2 u_inv_screen_size;
 uniform vec2 u_jitter_ndc; // Raster offset removed from the current position.
 uniform float u_firstMip;
+uniform vec4 u_propState = vec4(0.0); // live char, ember glow, grime darkening, grime matting
 uniform sampler2D u_metallicRoughness;
 uniform sampler2D u_normalMap;
 uniform sampler2D u_occlusion;
@@ -145,22 +147,35 @@ void main() {
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
     float texelLength = 1.0;
-    if (u_hasNormal != 0) {
-        vec3 tangentNormal = (sharedTile ? libraryMap(u_matlibData, 2 * entry)
-                                         : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
-        // BC5 kit normals store XY only, so their rebuilt Z is unit length and
-        // only the screen-space term of specular AA widens them.
-        if (!sharedTile && u_hasNormal == 2)
-            tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
-        // Mip-filtered normals shorten where texels disagree (Toksvig).
-        texelLength = length(tangentNormal);
-        tangentNormal.xy *= u_normalScale;
+    float baseRoughness = mr.g * u_roughnessFactor;
+    bool grained = u_grainDetail.x >= 0.0 && u_grainRelief.w > 0.0;
+    if (u_hasNormal != 0 || grained) {
+        vec3 tangentNormal = vec3(0.0, 0.0, 1.0);
+        if (u_hasNormal != 0) {
+            tangentNormal = (sharedTile ? libraryMap(u_matlibData, 2 * entry)
+                                        : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
+            // BC5 kit normals store XY only, so their rebuilt Z is unit length and
+            // only the screen-space term of specular AA widens them.
+            if (!sharedTile && u_hasNormal == 2)
+                tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
+            // Mip-filtered normals shorten where texels disagree (Toksvig).
+            texelLength = length(tangentNormal);
+            tangentNormal.xy *= u_normalScale;
+        }
         vec3 dp1 = dFdx(worldPosition), dp2 = dFdy(worldPosition);
         vec2 duv1 = dFdx(rawUv), duv2 = dFdy(rawUv);
         vec3 p2 = cross(dp2, normal), p1 = cross(normal, dp1);
         vec3 tangent = p2 * duv1.x + p1 * duv2.x;
         vec3 bitangent = p2 * duv1.y + p1 * duv2.y;
         float extent = max(dot(tangent, tangent), dot(bitangent, bitangent));
+        if (grained) {
+            vec3 toEye = transpose(u_normalView) * -normalize(viewPosition);
+            float across = max(dot(tangent, tangent), 1e-24), along = max(dot(bitangent, bitangent), 1e-24);
+            vec3 tangentView = vec3(dot(toEye, tangent) * inversesqrt(across),
+                                    dot(toEye, bitangent) * inversesqrt(along), dot(toEye, normal));
+            applyGrain(u_grain, u_grainDetail, u_grainRelief, rawUv, tangentView, tangentNormal,
+                       baseRoughness);
+        }
         if (extent > 1e-12) {
             float scale = inversesqrt(extent);
             vec3 mapped = tangent * tangentNormal.x * scale
@@ -171,8 +186,8 @@ void main() {
     if (u_doubleSided != 0 && !gl_FrontFacing) normal = -normal;
     // Specular AA: widen roughness by the normal variance inside the pixel.
     // Derivatives run before the alpha-mask discard so the quad stays complete.
-    float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
-                                        u_hasNormal != 0);
+    float roughness = filteredRoughness(baseRoughness, normal, texelLength,
+                                        u_hasNormal != 0 || grained);
     vec3 worldDx = dFdx(worldPosition), worldDy = dFdy(worldPosition);
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
@@ -193,11 +208,24 @@ void main() {
     float side = u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0;
     propDeposits(worldPosition, side * normalize(worldNormal).y, ao, metallic,
                  u_propStory, u_propMarks, albedo, roughness);
+    albedo *= 1.0 - u_propState.z;
+    roughness += (1.0 - roughness) * u_propState.w;
+    vec3 ember = propFire(worldPosition, u_propState.xy, albedo, roughness, metallic);
+    if (propContact(worldPosition, side * normalize(worldNormal).y, albedo, roughness, metallic,
+                    normal) > 0.0)
+        gNormalMaterial.xy = octahedral(normalize(u_normalView * normal)) * .5 + .5;
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(metallic, ao);
     applySurfaceWeather(gAlbedoRoughness, worldPosition,
                         normalize(worldNormal).y * (u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0),
                         ao, u_surfaceResponse, 1.0, false);
+    applyFrozenWater(gAlbedoRoughness, gMetallicAO.x, worldPosition, side * normal.y);
+    // Same colour, slope and roof rules as snow on the ground in lighting_pass.frag.
+    float snow = u_snowCover > 0.001 ? localSnowCover(u_snowCover, worldPosition, normal.y) : 0.0;
+    if (snow > 0.0) {
+        gAlbedoRoughness = mix(gAlbedoRoughness, vec4(0.88, 0.91, 0.96, 0.95), snow);
+        gMetallicAO.x *= 1.0 - snow;
+    }
     if (u_mipDebug) {
         float mip = sharedTile ? (u_matlibStrip.y < 1.0 ? 0.0
                                                          : textureQueryLod(u_matlibBase, rawUv).x)
@@ -213,10 +241,11 @@ void main() {
         vec4 previous = u_prev_view_proj * vec4(previousWorldPosition, 1.0);
         if (previous.w > 1e-5) gMotionVector = current - previous.xy / previous.w;
     }
-    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
+    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor + ember * (1.0 - snow),
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.
-    if (u_finishKind != 0) writeFinish(normal);
+    // Under settled snow the coat, film or sheen is buried.
+    if (u_finishKind != 0 && snow < 0.5) writeFinish(normal);
     if (u_mask != 0 && base.a < u_alphaCutoff) discard;
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

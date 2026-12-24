@@ -5,9 +5,34 @@
 #include "rendering/RenderPipeline.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace Luminumbra::Client::App {
+
+namespace {
+
+struct GroundAndWater {
+    float ground; // NaN while the column has saved edits that are not loaded
+    float water;
+};
+
+// Terrain with edits plus the live water level, from memory only.
+GroundAndWater
+LoadedGround(const Luminumbra::Systems::SHIELD_WorldSystem& world, float x, float z) {
+    const auto ground = world.LoadedSurfaceHeightAt(static_cast<int>(std::lround(x)),
+                                                    static_cast<int>(std::lround(z)));
+    const auto live = world.ResidentWaterAt(x, z);
+    float water = -std::numeric_limits<float>::infinity();
+    if (!live) {
+        water = world.WaterLevelAt(x, z);
+    } else if (live->wet()) {
+        water = static_cast<float>(live->level_mm) * 0.001f;
+    }
+    return {ground.value_or(std::numeric_limits<float>::quiet_NaN()), water};
+}
+
+} // namespace
 
 float GroundWarmth(float sun_elevation_rad,
                    const Luminumbra::Rendering::WeatherRenderState& weather,
@@ -25,6 +50,7 @@ float GroundWarmth(float sun_elevation_rad,
 }
 
 void UpdateEffectFrame(ClientAppContext& app,
+                       const std::filesystem::path& root_dir,
                        const Luminumbra::Systems::SHIELD_WorldSystem* world,
                        std::uint64_t simulation_tick,
                        const glm::vec3& camera,
@@ -46,10 +72,28 @@ void UpdateEffectFrame(ClientAppContext& app,
                                       app.weather.snow.cover01),
     };
     app.effects.update(*particles, frame, [world](float x, float z) {
-        const float ground = world->GetTerrainHeightAt(x, z);
-        return ground > world->WaterLevelAt(x, z) ? ground
-                                                  : std::numeric_limits<float>::quiet_NaN();
+        const GroundAndWater here = LoadedGround(*world, x, z);
+        return here.ground > here.water ? here.ground : std::numeric_limits<float>::quiet_NaN();
     });
+    particles->follow_rain_ground(camera, [world](int x, int z) {
+        const GroundAndWater here =
+            LoadedGround(*world, static_cast<float>(x), static_cast<float>(z));
+        return here.ground < here.water ? here.water : here.ground;
+    });
+
+    const auto particle_root = root_dir / "data" / "common" / "particles";
+    if (app.capture.place_motes) {
+        PlaceMotes::OfferLandmarks(app.effectAnchors, pipeline.prepared_landmarks());
+        app.placeMotes.offer_biomes(
+            app.effectAnchors,
+            particle_root,
+            camera,
+            frame.world_seed,
+            [world](float x, float z) { return world->SurfaceBiomeIdAt(x, z); },
+            [world](std::uint8_t biome) { return world->biome_table().name_for(biome); });
+    }
+    // Also while nothing is offered: that retires the anchors of the last frame.
+    particles->bind_effect_anchors(particle_root, app.effectAnchors.select(camera));
 }
 
 } // namespace Luminumbra::Client::App

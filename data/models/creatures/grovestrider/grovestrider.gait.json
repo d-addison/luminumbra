@@ -1,0 +1,105 @@
+{
+  "schema": "luminumbra.creature_visual.v1",
+  "species": {
+    "ashen_corvid": {
+      "contact_sound": "creature_footstep_light",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "dusk_heron": {
+      "contact_sound": "creature_footstep_light",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "ember_skink": {
+      "contact_sound": "creature_footstep_light",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "glimmer_finch": {
+      "contact_sound": "creature_footstep_light",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "gloomstalker": {
+      "contact_sound": "creature_grovestrider_footstep",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "grovestrider": {
+      "contact_sound": "creature_grovestrider_footstep",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "lumen_moth": {
+      "contact_sound": "creature_footstep_light",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "mire_lurker": {
+      "contact_sound": "creature_grovestrider_footstep",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "ridgeback_stalker": {
+      "contact_sound": "creature_grovestrider_footstep",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    },
+    "tide_grazer": {
+      "contact_sound": "creature_grovestrider_footstep",
+      "profile": "ground",
+      "feet": {
+        "leg_fl": {"stance": [[0.5, 1.0]], "events": [0.5]},
+        "leg_fr": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_bl": {"stance": [[0.0, 0.5]], "events": [0.0]},
+        "leg_br": {"stance": [[0.5, 1.0]], "events": [0.5]}
+      }
+    }
+  }
+}

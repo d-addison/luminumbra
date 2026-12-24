@@ -634,6 +634,10 @@ public:
     };
     // Copy one fixed-point cell on the owner thread. A dry cell is a valid observation.
     std::optional<ResidentWater> ResidentWaterAt(float world_x, float world_z) const;
+    // Owner-thread presentation query: highest solid terrain at a whole-metre
+    // corner, including edits. Reads memory only; empty while the column has
+    // saved edits that are not loaded or an incomplete lattice.
+    std::optional<float> LoadedSurfaceHeightAt(i32 world_x, i32 world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
     // a column's water grid is ready. A dry cave below a lake bed is not water.
@@ -1651,6 +1655,8 @@ private:
         std::unique_ptr<CollisionColumnSamples> samples;
         u64 revision = 0;
         std::size_t invalid = 0;
+        // Applies the projected slabs to a finite generated height at one lattice corner.
+        float project(float generated, std::size_t index) const;
     };
     mutable std::unordered_map<u64, CollisionColumn> m_collision_columns;
     void update_collision_slab(const IVec3& coords,

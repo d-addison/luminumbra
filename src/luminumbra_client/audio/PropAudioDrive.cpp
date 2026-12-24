@@ -1,4 +1,5 @@
 #include "audio/PropAudioDrive.h"
+#include "rendering/kit/SurfaceStateModel.h"
 
 #include <glm/geometric.hpp>
 
@@ -280,7 +281,13 @@ FirePresentation PresentFire(const PartSound& sound,
     const bool burning = fuel.state() == Components::BurnState::Burning;
     const float heat = static_cast<float>(prop.heat_milli) * 0.001f;
     if (draw) {
-        output.char_fraction = static_cast<float>(prop.char_milli) * 0.001f;
+        const auto surface = Rendering::SurfaceStateModel::Combustion(
+            heat,
+            static_cast<float>(prop.char_milli) * 0.001f,
+            burning,
+            fuel.state() == Components::BurnState::Burnt && prop.ember_ticks_remaining != 0);
+        output.char_fraction = surface.char_fraction;
+        output.ember_glow = surface.ember_glow;
         output.flame = burning ? heat : 0;
         output.smoke = burning || prop.ember_ticks_remaining ? heat * 0.5f : 0;
         if (burning && light_available)
