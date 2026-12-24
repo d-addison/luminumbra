@@ -4,6 +4,90 @@ For v0.3.3, issue #133 gates deterministic far-tier counts in CI. Native
 timing belongs to the v0.8.0 profiling tracker #2367. The separate production
 qualification workflow still requires native captures and independent approval.
 
+## Portable read scheduling {#far-read-scheduling}
+
+The [DirectStorage guidance](https://github.com/microsoft/DirectStorage/blob/main/Docs/DeveloperGuidance.md)
+groups reads by queue priority, submits many at once and budgets staging in RAM
+and VRAM. [Tagged cancellation](https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nn-dstorage-idstoragequeue)
+is best effort. GPU GDeflate is useful for data headed to GPU resources.
+Our saved terrain needs CPU validation, JSON decoding and authority checks
+before meshing. Keep LMR1 and LZ4 on Linux and Windows.
+
+### Baseline costs
+
+Previously the live controller submitted one saved window per pump to a
+two-worker FIFO. LZ4 ran there during play, but loading and benchmark warmup
+could read and decompress on the render thread. The synchronous session path
+already used a persistence worker boundary. A window verifies the envelope
+twice and reads every intersecting region, including its halo. Two overlapping
+windows can validate and decode the same region twice.
+
+Warm-cache component measurements in microseconds, median / p95 per burst,
+on Linux under WSL2. The larger burst models repeated load work and the
+smaller one estimates synchronous exposure during a frame.
+
+| Work | 4 records | 512 records |
+| --- | ---: | ---: |
+| Open, separate reads, EOF, close | 10.4 / 49.2 | 1594 / 5267 |
+| Open, one read, EOF, close | 8.3 / 9.6 | 1232 / 3907 |
+| LZ4 decode alone | 3.9 / 4.2 | 492 / 2001 |
+| Separate reads plus LZ4 | 14.4 / 18.0 | 2155 / 7098 |
+
+Each row used one warmup and 201 timed bursts with Python 3.12
+`perf_counter_ns`. Reopen `test/fixtures/active-regions/devel-off/r.0.0.lmr`
+per record. Use `os.read` for 8, 18 and 903 bytes as in `ReadRegionFile`,
+or 929 together, then probe one byte for EOF. Decode the 903-byte block with
+system LZ4 1.9.4 `LZ4_decompress_safe` into a reused 2446-byte buffer.
+Timings include Python and foreign call overhead and exclude path admission,
+JSON, validation, worker waits and rendering. The 7.10 ms combined tail is
+a component measurement on one cached file. Native cold loads and frame
+hitches remain unmeasured. Compare cold fill and traversal p95/p99
+`cpu_far_pump_ms` and `frame_wall_ms` on the same world, tracking
+`source_read_bytes`, `source_decode_work` and peak pool bytes.
+
+### Ranked changes
+
+1. **Batch worker reads** (implemented in the producer, session controller
+   and their tests, five files including the producer header). Submit up to four
+   consecutive windows per task, clipped to remaining operations. At full
+   batches 512 windows need 128 submissions. Keep one parser active per
+   producer and charge controls, scratch and outputs to the shared V5 pool.
+   Each receipt reduces the remaining compressed and decoded allowance.
+   Cancellation skips queued work or stops after the running window. The
+   owner consumes only its current serial in plan order. Loading can wait
+   for a batch. Live pumps yield, including on queue saturation.
+2. **Prioritize residency work** (implemented in both executor files, the
+   producer and the streaming hardening tests). Blocking owners precede
+   first coverage, which precedes refreshes with a serving capture. All
+   share 64 waiting slots. After four bypasses the oldest task runs next.
+   These are dispatch priorities. Owner publication, simulation availability
+   and replay hashes remain independent of worker order.
+3. **Coalesce small payload reads** (proposed in `WorldSaveService.cpp`,
+   `SavedInputFile.h` and persistence tests). Batch submission currently
+   preserves all physical reads. Try a bounded contiguous payload buffer
+   after manifest validation, retaining per-record checks and charging
+   overlap. Compare against the separate-read baseline before changing codecs.
+
+### Windows decision and licensing
+
+Defer an optional Windows backend until Diligent D3D12 supports staging
+accounting, fence retirement and device loss. Trial GPU-ready immutable assets
+behind the same submission and cancellation contract. Require repeatable
+cold-fill and tail-frame gains against the portable path within the same
+CPU/GPU budgets, identical decoded content and fallback on unavailable
+hardware or runtime. Linux keeps the portable path. Any saved-format change
+needs separate approval and a migration plan.
+
+The [SDK package](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0)
+separates header and binary terms. The [Microsoft binary terms](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0/License)
+fall outside the [permissive allowlist](security-threat-model.md).
+The [sample repository](https://github.com/microsoft/DirectStorage) is MIT,
+the [CPU decoder](https://github.com/microsoft/DirectStorage/blob/main/GDeflate/GDeflate/GDeflateDecompress.cpp)
+declares Apache-2.0 and the [libdeflate fork](https://github.com/NVIDIA/libdeflate/blob/master/COPYING)
+has an MIT notice. These source licenses are allowed. Check every selected
+file and submodule at immutable pins, retain notices and update the SBOM
+before importing any code. No SDK or codec is vendored here.
+
 ## Headless count gate {#far-headless-counts}
 
 `tools/perf/qualification/far-counts.json` records one measurement per world

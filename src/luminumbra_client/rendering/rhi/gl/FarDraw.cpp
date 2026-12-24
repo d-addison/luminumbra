@@ -1,15 +1,23 @@
 #include "rendering/rhi/FarDraw.h"
+#include "Compute.h"
 #include "FarTilePool.h"
 #include "FarVolumeGlBackend.h"
+#include "LegacyLabels.h"
 #include "LegacyResources.h"
+#include "app/FrameAttribution.h"
+#include "core/Log.h"
+#include "luminumbra_common/core/CaptureContentPaths.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/FarWorldSelection.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/PerfLeverEnvironment.h"
+#include "rendering/ShadowCascadeSchedule.h"
+#include "rendering/passes/HizPyramidPass.h"
+#include "rendering/passes/LuminanceMeterPass.h"
 #include "rendering/passes/PassGlHelpers.h"
 #include "rendering/rhi/Program.h"
-#include <cmath>
+#include "rendering/rhi/TerrainPool.h"
 
 #include <glad/glad.h>
 #define GLFW_INCLUDE_NONE
@@ -17,15 +25,594 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <new>
+#include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 namespace Luminumbra::Rendering {
+namespace Rhi {
+namespace Gl {
+
+using CountedElements = void(GLAPIENTRY*)(GLenum, GLenum, const void*, GLintptr, GLsizei, GLsizei);
+CountedElements terrain_count_entry();
+void submit_elements(
+    CountedElements counted, GLuint commands, GLuint counts, u32 first, u32 capacity, u32 bin);
+
+// The command remains byte-identical to the validated input. In particular
+// baseInstance is an index in the original origin or tile record store.
+struct TerrainCandidate {
+    Vec4 center{}, radius{};
+    TerrainStream::Command command{};
+    u32 bucket = 0, first = 0, deferred = 0;
+
+    void enclose(Vec3 origin, Vec3 lo, Vec3 hi);
+};
+static_assert(sizeof(TerrainCandidate) == 64 && offsetof(TerrainCandidate, command) == 32);
+
+class TerrainOcclusion final : public TerrainStream::Occlusion {
+public:
+    using View = TerrainStream::OcclusionView;
+    static constexpr auto camera = static_cast<std::size_t>(ShadowMap::CASCADE_COUNT);
+    struct PyramidHistory {
+        bool valid = false;
+        u64 frame = 0, resize = 0;
+        Vec3 eye{}, forward{};
+        Mat4 matrix{1.f};
+        Hiz::Extent extent{};
+        StorageImage shadow;
+        bool consecutive(const View& view) const;
+    };
+
+    bool prepare(const std::filesystem::path& root);
+    bool available() const override {
+        return counted != nullptr;
+    }
+    void reset() override;
+    void begin(const View& view) override;
+    void seed() override;
+    bool submit_visible(TerrainPool& pool,
+                        const TerrainStream::Submission& submission,
+                        std::span<const u32> arrays,
+                        u32 origins) override;
+    void bind_far() override {
+        ladder = fresh ? this : nullptr;
+    }
+    bool select_layer();
+    bool build();
+    bool upload(std::span<const TerrainCandidate> items);
+    enum class TerrainCullStep {
+        Predict,
+        Confirm,
+        Far,
+        Scatter
+    };
+    bool compact(TerrainCullStep step);
+    void issue(u32 first, u32 capacity, u32 bucket) const;
+    bool begin_primitives() override;
+    bool submit_far(std::size_t count) noexcept;
+
+    static thread_local TerrainOcclusion* ladder;
+    std::array<TerrainCandidate, kFarDrawRecordCapacity> tiles{};
+    std::vector<TerrainCandidate> chunks;
+    std::array<PyramidHistory, camera + 1> history;
+    std::size_t layer = camera;
+    bool enabled = false, fresh = false, diagnostics = false;
+    CountedElements counted = nullptr;
+    StorageBuffer candidates, commands, counts;
+
+private:
+    bool build_shadow(PyramidHistory& target);
+    std::filesystem::path m_root;
+    View m_view{};
+    std::array<Mat4, camera> m_lights{};
+    Mat4 m_matrix{1.f};
+    HizPyramidPass m_camera;
+    Program m_shadow, m_cull;
+    std::size_t m_capacity = 0;
+    u32 m_count = 0;
+    GLuint m_commands = 0, m_counts = 0;
+    struct PrimitiveSample {
+        GLuint id = 0;
+        u64 frame = 0;
+        ~PrimitiveSample() {
+            if (id)
+                glDeleteQueries(1, &id);
+        }
+    };
+    std::array<std::array<PrimitiveSample, 4>, 2> m_queries{};
+};
+
+namespace {
+// The compute encoder unbinds its inputs on exit. Preserve the active raster
+// program, material textures and borrowed storage ranges across both dispatches.
+struct TerrainBindings {
+    bool pending = true;
+    GLint program{}, generic{};
+    struct SavedStorageRange {
+        GLint name{};
+        GLint64 offset{}, bytes{};
+    };
+    std::array<SavedStorageRange, 3> buffers{};
+    // Binding zero with DSA releases every texture target on that unit.
+    static constexpr std::array<GLenum, 5> targets{GL_TEXTURE_BINDING_2D,
+                                                   GL_TEXTURE_BINDING_2D_ARRAY,
+                                                   GL_TEXTURE_BINDING_3D,
+                                                   GL_TEXTURE_BINDING_CUBE_MAP,
+                                                   GL_TEXTURE_BINDING_BUFFER};
+    std::array<std::array<GLint, targets.size()>, 2> textures{};
+    std::array<GLint, 2> samplers{};
+    GLint image{}, level{}, layered{}, layer{}, access{}, format{};
+
+    TerrainBindings() {
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+        for (GLuint i = 0; i < buffers.size(); ++i) {
+            auto& slot = buffers[i];
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, i, &slot.name);
+            if (slot.name) {
+                glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, i, &slot.offset);
+                glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, i, &slot.bytes);
+            }
+        }
+        GLint active = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        for (GLuint i = 0; i < textures.size(); ++i) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            for (std::size_t j = 0; j < targets.size(); ++j)
+                glGetIntegerv(targets[j], &textures[i][j]);
+            glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
+        }
+        glActiveTexture(static_cast<GLenum>(active));
+        glGetIntegeri_v(GL_IMAGE_BINDING_NAME, 0, &image);
+        if (!image)
+            return;
+        glGetIntegeri_v(GL_IMAGE_BINDING_LEVEL, 0, &level);
+        glGetIntegeri_v(GL_IMAGE_BINDING_LAYERED, 0, &layered);
+        glGetIntegeri_v(GL_IMAGE_BINDING_LAYER, 0, &layer);
+        glGetIntegeri_v(GL_IMAGE_BINDING_ACCESS, 0, &access);
+        glGetIntegeri_v(GL_IMAGE_BINDING_FORMAT, 0, &format);
+    }
+
+    void restore() const {
+        AttributedGl::UseProgram(glUseProgram, static_cast<GLuint>(program));
+        for (GLuint i = 0; i < buffers.size(); ++i) {
+            const auto& slot = buffers[i];
+            const auto name = static_cast<GLuint>(slot.name);
+            if (name && slot.bytes > 0)
+                glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
+                                  i,
+                                  name,
+                                  static_cast<GLintptr>(slot.offset),
+                                  static_cast<GLsizeiptr>(slot.bytes));
+            else
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, name);
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic));
+        for (GLuint i = 0; i < textures.size(); ++i) {
+            for (const auto texture : textures[i]) {
+                if (texture)
+                    glBindTextureUnit(i, static_cast<GLuint>(texture));
+            }
+            glBindSampler(i, static_cast<GLuint>(samplers[i]));
+        }
+        if (image)
+            glBindImageTexture(0,
+                               static_cast<GLuint>(image),
+                               level,
+                               static_cast<GLboolean>(layered),
+                               layer,
+                               static_cast<GLenum>(access),
+                               static_cast<GLenum>(format));
+    }
+
+    void finish() {
+        restore();
+        pending = false;
+    }
+
+    ~TerrainBindings() {
+        if (pending)
+            restore();
+    }
+};
+
+Program
+terrain_variant(const std::filesystem::path& path, const char* define, ComputeLayout layout) {
+    const Client::Attribution::PhaseScope phase(Client::Attribution::Phase::ShaderLoad);
+    const Filesystem::ContentInput file(path);
+    if (!file)
+        return {};
+    std::ostringstream stream;
+    stream << file.rdbuf();
+    auto source = stream.str();
+    const auto line = source.find('\n');
+    if (line == std::string::npos)
+        return {};
+    source.insert(line + 1, std::string("#define ") + define + "\n");
+    auto program = create_compute_program(source.c_str());
+    if (!program)
+        return {};
+    program.label(layout.name);
+    if (!prepare_compute(program.handle(), std::move(layout)))
+        return {};
+    return program;
+}
+} // namespace
+
+thread_local TerrainOcclusion* TerrainOcclusion::ladder = nullptr;
+
+void TerrainCandidate::enclose(Vec3 origin, Vec3 lo, Vec3 hi) {
+    if (!glm::all(glm::lessThanEqual(lo, hi))) {
+        radius = Vec4(0.f);
+        return;
+    }
+    // Include rounding of the translation, projection and camera-relative
+    // subtraction even when two large values nearly cancel.
+    const Vec3 scale = glm::abs(origin) + glm::max(glm::abs(lo), glm::abs(hi));
+    const float guard =
+        64.f * std::numeric_limits<float>::epsilon() * (1.f + scale.x + scale.y + scale.z);
+    center = Vec4(origin + (lo + hi) * .5f, 1.f);
+    radius = Vec4((hi - lo) * .5f + guard, 1.f);
+}
+
+bool TerrainOcclusion::PyramidHistory::consecutive(const View& view) const {
+    return valid && frame + 1 == view.frame && resize == view.resize &&
+           extent == Hiz::Extent{view.width, view.height} &&
+           glm::distance(view.eye, eye) < ShadowCascadeSchedule::kJumpDistanceM &&
+           glm::dot(view.forward, forward) >= ShadowCascadeSchedule::kSnapTurnCosine;
+}
+
+// Prefix of four reserved words, one count per block, then a bit per command.
+static_assert(TerrainPool::kMaxBlocks == 16);
+constexpr std::size_t count_bytes(std::size_t commands) {
+    return (4 + TerrainPool::kMaxBlocks + (commands + 31) / 32) * sizeof(u32);
+}
+
+bool TerrainOcclusion::prepare(const std::filesystem::path& root) {
+    counted = terrain_count_entry();
+    if (!counted)
+        return false;
+    m_root = root;
+    m_camera.set_enabled(true);
+    if (!m_camera.prewarm(root))
+        return false;
+    if (!m_shadow)
+        m_shadow =
+            terrain_variant(root / "res/shaders/hiz_pyramid.comp",
+                            "HIZ_CASCADES",
+                            {.name = "shadow_pyramid",
+                             .samples = {{"u_src", ViewDimension::Image2D, true, "u_src_level"},
+                                         {"u_cascades", ViewDimension::Array2D, true}},
+                             .images = {{ImageFormat::R32Float, Access::Write}},
+                             .constants = {{"u_src_size", ValueType::Int2},
+                                           {"u_dst_size", ValueType::Int2},
+                                           {"u_copy", ValueType::Int}}});
+    if (!m_cull)
+        m_cull = terrain_variant(root / "res/shaders/instance_cull.comp",
+                                 "TERRAIN_CULL",
+                                 {.name = "terrain_cull",
+                                  .samples = {{"u_depth", ViewDimension::Image2D}},
+                                  .buffers = {{0, Access::ReadWrite, sizeof(TerrainCandidate)},
+                                              {1, Access::Write, sizeof(TerrainStream::Command)},
+                                              {2, Access::ReadWrite, count_bytes(1)}},
+                                  .constants = {{"u_matrix", ValueType::Matrix4},
+                                                {"u_count", ValueType::Uint},
+                                                {"u_shadow", ValueType::Int},
+                                                {"u_step", ValueType::Int}}});
+    return m_shadow && m_cull;
+}
+
+void TerrainOcclusion::reset() {
+    enabled = fresh = false;
+    for (auto& item : history)
+        item.valid = false;
+}
+
+void TerrainOcclusion::begin(const View& view) {
+    fresh = false;
+    enabled = view.resources && view.depth && view.width && view.height &&
+              (view.cascades.empty() || view.cascades.size() == camera);
+    if (!enabled) {
+        reset();
+        return;
+    }
+    m_view = view;
+    layer = camera;
+    m_matrix = view.projection * view.view;
+    if (!view.cascades.empty()) {
+        std::ranges::copy(view.cascades, m_lights.begin());
+        m_view.cascades = m_lights;
+    }
+}
+
+bool TerrainOcclusion::select_layer() {
+    if (!enabled || !counted)
+        return false;
+    if (m_view.cascades.empty())
+        return true;
+    GLint index = -1;
+    glGetFramebufferAttachmentParameteriv(
+        GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER, &index);
+    if (index < 0 || static_cast<std::size_t>(index) >= camera)
+        return false;
+    layer = static_cast<std::size_t>(index);
+    m_matrix = m_lights[layer];
+    return true;
+}
+
+bool TerrainOcclusion::build_shadow(PyramidHistory& target) {
+    const auto width = m_view.width, height = m_view.height;
+    const auto levels = Hiz::LevelCount(width, height);
+    if (!target.shadow.handle() || target.extent != Hiz::Extent{width, height}) {
+        if (!target.shadow.allocate({ImageFormat::R32Float, width, height, 1, levels},
+                                    "shadow.pyramid"))
+            return false;
+        target.extent = {width, height};
+    }
+    const auto pyramid = target.shadow.handle();
+    auto source = target.extent;
+    for (u32 mip = 0; mip < levels; ++mip) {
+        const auto dst = Hiz::LevelExtent(width, height, mip);
+        const SampleView samples[]{{mip ? pyramid : TextureHandle{}, mip ? mip - 1 : 0},
+                                   {mip ? TextureHandle{} : m_view.depth}};
+        const StorageView images[]{{pyramid, mip, NextUse::Sample | NextUse::Storage}};
+        const ComputeValue constants[]{glm::ivec2(source.width, source.height),
+                                       glm::ivec2(dst.width, dst.height),
+                                       mip ? 0 : static_cast<int>(layer + 1)};
+        if (!dispatch({.program = m_shadow.handle(),
+                       .x = (dst.width + 7) / 8,
+                       .y = (dst.height + 7) / 8,
+                       .resources = m_view.resources,
+                       .samples = samples,
+                       .images = images,
+                       .constants = constants,
+                       .exit = ComputeExit::UnbindAll}))
+            return false;
+        source = dst;
+    }
+    return true;
+}
+
+bool TerrainOcclusion::build() {
+    auto& target = history[layer];
+    target.valid = false;
+    glBindSampler(0, 0);
+    glBindSampler(1, 0);
+    // Finish all previous texture reads before reusing the same pyramid.
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    const HizPyramidPass::Input input{m_view.depth, m_view.width, m_view.height, m_view.resources};
+    if (layer == camera ? m_camera.execute(input, m_root) != HizPyramidPass::Status::Built
+                        : !build_shadow(target))
+        return false;
+    target.frame = m_view.frame;
+    target.resize = m_view.resize;
+    target.eye = m_view.eye;
+    target.forward = m_view.forward;
+    target.extent = {m_view.width, m_view.height};
+    target.matrix = m_matrix;
+    target.valid = true;
+    fresh = layer == camera;
+    return true;
+}
+
+bool TerrainOcclusion::upload(std::span<const TerrainCandidate> items) {
+    if (items.empty() || items.size() > TerrainStreamRing::kMaxCommands)
+        return false;
+    if (items.size() > m_capacity) {
+        const auto capacity = std::bit_ceil(items.size());
+        if (!candidates.allocate(capacity * sizeof(TerrainCandidate), "terrain.candidates") ||
+            !commands.allocate(capacity * sizeof(TerrainStream::Command),
+                               "terrain.compacted",
+                               BufferUsage::Indirect) ||
+            !counts.allocate(count_bytes(capacity), "terrain.counts", BufferUsage::Indirect))
+            return false;
+        m_capacity = capacity;
+    }
+    m_count = static_cast<u32>(items.size());
+    return candidates.update(0, items.size_bytes(), items.data());
+}
+
+bool TerrainOcclusion::compact(TerrainCullStep step) {
+    const auto& target = history[layer];
+    const bool predict = step == TerrainCullStep::Predict;
+    if (!target.valid || (predict && !target.consecutive(m_view)) ||
+        (!predict && target.frame != m_view.frame))
+        return false;
+    const auto pyramid = layer == camera ? m_camera.pyramid_texture() : target.shadow.handle();
+    const Mat4 matrix = step == TerrainCullStep::Far
+                            ? m_view.projection * Mat4(glm::mat3(m_view.view))
+                            : target.matrix;
+    ComputeValue constants[]{
+        matrix, m_count, static_cast<int>(layer != camera), static_cast<int>(step)};
+    const SampleView samples[]{{pyramid}};
+    constexpr auto args = NextUse::Indirect | NextUse::CopySource | NextUse::Storage;
+    const BufferView buffers[]{{candidates.handle(), NextUse::Storage | NextUse::CopySource},
+                               {commands.handle(), args},
+                               {counts.handle(), args}};
+    glBindSampler(0, 0);
+    counts.clear();
+    ComputeDispatch command{.program = m_cull.handle(),
+                            .x = (m_count + 63) / 64,
+                            .samples = samples,
+                            .buffers = buffers,
+                            .constants = constants,
+                            .exit = ComputeExit::UnbindAll};
+    if (!dispatch(command))
+        return false;
+    constants[3] = static_cast<int>(TerrainCullStep::Scatter);
+    command.x = (m_count + 2047) / 2048;
+    if (!dispatch(command))
+        return false;
+    m_commands = transitioned_buffer(commands.handle(),
+                                     BufferUsage::Indirect,
+                                     NextUse::Indirect,
+                                     m_count * sizeof(TerrainStream::Command));
+    m_counts = transitioned_buffer(
+        counts.handle(), BufferUsage::Indirect, NextUse::Indirect, count_bytes(m_count));
+    return m_commands && m_counts;
+}
+
+void TerrainOcclusion::issue(u32 first, u32 capacity, u32 bucket) const {
+    submit_elements(counted, m_commands, m_counts, first, capacity, bucket);
+}
+
+bool TerrainOcclusion::begin_primitives() {
+    if (!diagnostics || !enabled)
+        return false;
+    GLint active = 0;
+    glGetQueryiv(GL_PRIMITIVES_GENERATED, GL_CURRENT_QUERY, &active);
+    if (active)
+        return false;
+    const bool shadow = !m_view.cascades.empty();
+    auto& ring = m_queries[shadow ? 1 : 0];
+    auto& sample = ring[m_view.frame % ring.size()];
+    if (!sample.id) {
+        glCreateQueries(GL_PRIMITIVES_GENERATED, 1, &sample.id);
+        if (!sample.id)
+            return false;
+        label_gl_object(GL_QUERY, sample.id, shadow ? "shadow.triangles" : "gbuffer.triangles");
+    } else {
+        GLint ready = GL_FALSE;
+        glGetQueryObjectiv(sample.id, GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (!ready)
+            return false;
+        GLuint64 value = 0;
+        glGetQueryObjectui64v(sample.id, GL_QUERY_RESULT_NO_WAIT, &value);
+        LUMINUMBRA_CORE_INFO("Hi-Z enabled={} frame={} pass={} triangles={}",
+                             counted != nullptr,
+                             sample.frame,
+                             shadow ? "shadow" : "gbuffer",
+                             value);
+    }
+    sample.frame = m_view.frame;
+    glBeginQuery(GL_PRIMITIVES_GENERATED, sample.id);
+    return true;
+}
+
+bool TerrainOcclusion::submit_far(std::size_t count) noexcept try {
+    if (!fresh || count > tiles.size())
+        return false;
+    TerrainBindings bindings;
+    if (!upload(std::span(tiles).first(count)) || !compact(TerrainCullStep::Far))
+        return false;
+    bindings.finish();
+    issue(0, static_cast<u32>(count), 0);
+    return true;
+} catch (const std::bad_alloc&) {
+    // The pooled driver owns a complete fallback stream even under pressure.
+    return false;
+}
+
+bool TerrainOcclusion::submit_visible(TerrainPool& pool,
+                                      const TerrainStream::Submission& submission,
+                                      std::span<const GLuint> arrays,
+                                      GLuint origins) {
+    if (!select_layer() || !history[layer].consecutive(m_view))
+        return false;
+    TerrainBindings bindings;
+    chunks.resize(submission.commands.size());
+    std::size_t first = 0;
+    for (std::size_t b = 0; b < arrays.size(); ++b) {
+        const auto count = submission.per_block_count[b];
+        for (auto i = first; i < first + count; ++i) {
+            auto& item = chunks[i];
+            const auto& slice = pool.allocation(submission.residents[i].index);
+            item.enclose(Vec3(submission.origins[i]), slice.minimum, slice.maximum);
+            item.command = submission.commands[i];
+            item.first = static_cast<u32>(first);
+            item.bucket = static_cast<u32>(b);
+        }
+        first += count;
+    }
+    if (!upload(chunks) || !compact(TerrainCullStep::Predict))
+        return false;
+    const auto emit = [&] {
+        u32 offset = 0;
+        for (std::size_t b = 0; b < arrays.size(); ++b) {
+            const auto count = static_cast<u32>(submission.per_block_count[b]);
+            if (!count)
+                continue;
+            glBindVertexArray(arrays[b]);
+            glBindVertexBuffer(1, origins, 0, sizeof(Vec4));
+            issue(offset, count, static_cast<u32>(b));
+            pool.mark_submitted(static_cast<u32>(b));
+            offset += count;
+        }
+    };
+    bindings.restore();
+    emit();
+    // No stale prediction can remove a draw. If rebuilding or confirming
+    // fails, the original validated MDI stream covers the entire bucket.
+    if (!build() || !compact(TerrainCullStep::Confirm))
+        return false;
+    bindings.finish();
+    emit();
+    return true;
+}
+
+void TerrainOcclusion::seed() {
+    // Cold start or failed prediction. Seed history from a complete draw.
+    if (select_layer()) {
+        const TerrainBindings bindings;
+        build();
+    }
+}
+} // namespace Gl
+
+bool TerrainStream::prewarm_occlusion(const std::filesystem::path& root, bool enabled) {
+    if (m_occlusion)
+        return m_occlusion->available();
+    const bool diagnostics = Core::ReadEnvironment("LUMIN_HIZ_STATS") == "1";
+    if (!enabled && !diagnostics)
+        return false;
+    auto pass = std::make_unique<Gl::TerrainOcclusion>();
+    pass->diagnostics = diagnostics;
+    const bool ready = enabled && pass->prepare(root);
+    if (!ready) {
+        if (!diagnostics)
+            return false;
+        pass->counted = nullptr;
+    }
+    m_occlusion = std::move(pass);
+    return ready;
+}
+
+TerrainStream::PrimitiveScope::PrimitiveScope(TerrainStream& stream)
+    : m_active(stream.m_occlusion && stream.m_occlusion->begin_primitives()) {}
+
+TerrainStream::PrimitiveScope::~PrimitiveScope() {
+    if (m_active)
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+}
+
+void TerrainStream::begin_occlusion(const OcclusionView& view) {
+    if (m_occlusion)
+        m_occlusion->begin(view);
+}
+
+void TerrainStream::reset_occlusion() {
+    if (m_occlusion)
+        m_occlusion->reset();
+}
+
+TerrainStream::FarScope::FarScope(TerrainStream& stream) {
+    if (stream.m_occlusion)
+        stream.m_occlusion->bind_far();
+}
+
+TerrainStream::FarScope::~FarScope() {
+    Gl::TerrainOcclusion::ladder = nullptr;
+}
+
+} // namespace Rhi
 namespace {
 FarWorldDiagnosticDraw*& ActiveDiagnosticDraw() {
     static thread_local FarWorldDiagnosticDraw* draw = nullptr;
@@ -197,6 +784,22 @@ bool FarVolumeGlDriver::AppendFarDrawRecord(const FarVolumePoolSlot& slot,
         pool_->resident_commands = std::min(pool_->resident_commands, pool_->staged_count);
         pool_->commands[index] = command;
     }
+    if (auto* cull = Rhi::Gl::TerrainOcclusion::ladder) {
+        auto& tile = cull->tiles[index];
+        tile = {};
+        tile.radius.w = 0.f;
+        tile.command = {command.count,
+                        command.instance_count,
+                        command.first_index,
+                        static_cast<u32>(command.base_vertex),
+                        command.base_instance};
+        // A positive ray bias moves depth away from the camera. Missing
+        // bounds or a bias towards the camera cannot prove occlusion.
+        if (values.bounds && record.tier_values[3] >= 0.f) {
+            const auto& o = record.relative_origin;
+            tile.enclose({o[0], o[1], o[2]}, values.bounds->min, values.bounds->max);
+        }
+    }
     ++pool_->staged_count;
     pool_->command_count = pool_->staged_count;
     pool_->uploaded_count = 0;
@@ -269,12 +872,14 @@ bool FarVolumeGlDriver::DrawOwnedFarDrawRecords() noexcept {
     if (HasError()) {
         return false;
     }
-    AttributedGl::Submit(glMultiDrawElementsIndirect,
-                         static_cast<GLenum>(GL_TRIANGLES),
-                         static_cast<GLenum>(GL_UNSIGNED_INT),
-                         nullptr,
-                         static_cast<GLsizei>(pool_->uploaded_commands),
-                         GLsizei{0});
+    auto* cull = Rhi::Gl::TerrainOcclusion::ladder;
+    if (!cull || !cull->submit_far(pool_->uploaded_commands))
+        AttributedGl::Submit(glMultiDrawElementsIndirect,
+                             static_cast<GLenum>(GL_TRIANGLES),
+                             static_cast<GLenum>(GL_UNSIGNED_INT),
+                             nullptr,
+                             static_cast<GLsizei>(pool_->uploaded_commands),
+                             GLsizei{0});
     draw_since_error_read_ = true;
     return true;
 }

@@ -5,6 +5,16 @@ luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/startup/RuntimeEntry.cp
 # --- Common Library (Core Engine Logic) ---
 add_subdirectory(luminumbra_common)
 
+# Shared device-free DSP for both the client and offline renders.
+add_library(steam_audio_reverb STATIC ../vendor/steam-audio/reverb_effect.cpp)
+target_include_directories(steam_audio_reverb SYSTEM PUBLIC ../vendor)
+add_library(luminumbra_reverb STATIC luminumbra_client/audio/DiffuseReverb.cpp)
+target_include_directories(luminumbra_reverb PUBLIC luminumbra_client)
+target_link_libraries(luminumbra_reverb PRIVATE steam_audio_reverb)
+luminumbra_configure_first_party_target(luminumbra_reverb)
+luminumbra_pin_fp_determinism(luminumbra_reverb)
+luminumbra_pin_fp_determinism(steam_audio_reverb)
+
 # --- Client Library (Rendering, UI, Input) ---
 # The shared manifest includes the developer registry and widget adapters in every
 # client build configuration, including Release and the QA client.
@@ -59,6 +69,7 @@ target_link_libraries(luminumbra_client PUBLIC
     imgui
     stb_headers
     PRIVATE
+    luminumbra_reverb
     kit_texture
     lod_deviation
 )

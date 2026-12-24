@@ -3924,6 +3924,7 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
     glUniform1i(glGetUniformLocation(program, "u_history"), 1);
     glUniform1i(glGetUniformLocation(program, "u_motion"), 2);
     glUniform1i(glGetUniformLocation(program, "u_sceneDepth"), 3);
+    glUniform1i(glGetUniformLocation(program, "u_historyDepth"), 3);
     glUniform2f(glGetUniformLocation(program, "u_texel"), 1.0f / 32.0f, 1.0f);
     glUniform1f(glGetUniformLocation(program, "u_blend"), 0.9f);
     // Include sharpening in the test: bypass must precede both temporal operations.
@@ -3956,8 +3957,19 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
             }
         }
     }
-    // Off-screen reprojection still rejects history for positive-depth geometry.
-    probe.texture(2, {glm::vec4(4.0f, 0.0f, 0.0f, 0.0f)});
+    // Four pixels right takes column 24 to 28 and column 28 out of bounds.
+    glUniform1f(glGetUniformLocation(program, "u_sharpness"), 0.f);
+    std::vector<glm::vec4> history(32, glm::vec4(.25f));
+    history[28] = glm::vec4(.75f);
+    probe.texture(1, history);
+    probe.texture(2, {glm::vec4(4.f, 0.f, 0.f, 0.f)});
+    const auto shifted = probe.draw();
+    EXPECT_GT(shifted[24].r, current[24].r + .1f);
+    EXPECT_FLOAT_EQ(shifted[28].r, current[28].r);
+
+    // One full render width rejects history everywhere.
+    probe.texture(1, {glm::vec4(.5f)});
+    probe.texture(2, {glm::vec4(32.f, 0.f, 0.f, 0.f)});
     const auto offscreen = probe.draw();
     for (std::size_t x = 0; x < offscreen.size(); ++x) {
         EXPECT_FLOAT_EQ(offscreen[x].r, current[x].r);
@@ -16341,14 +16353,16 @@ TEST(RenderSmokeTest, AllocationLedgerCountsOnlyAllocatedReplayAndBuffers) {
     EXPECT_TRUE(resources.allocation_ledger().empty());
     for (const Luminumbra::u32 width : {8u, 12u}) {
         pass.init(resources, width, 6);
-        const auto history_bytes = static_cast<std::size_t>(width) * 6u * 8u;
-        EXPECT_EQ(resources.allocated_bytes(), history_bytes * 2u);
+        const auto pixels = static_cast<std::size_t>(width) * 6u;
+        const auto history_bytes = pixels * 2u * (8u + 4u);
+        const auto scratch_bytes = pixels * 8u;
+        EXPECT_EQ(resources.allocated_bytes(), history_bytes);
         EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "taau_replay_output"), 0u);
         ASSERT_TRUE(pass.prepare_replay(resources));
-        EXPECT_EQ(resources.allocated_bytes(), history_bytes * 3u);
-        EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "taau_replay_output"), history_bytes);
+        EXPECT_EQ(resources.allocated_bytes(), history_bytes + scratch_bytes);
+        EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "taau_replay_output"), scratch_bytes);
         ASSERT_TRUE(pass.prepare_replay(resources));
-        EXPECT_EQ(resources.allocated_bytes(), history_bytes * 3u);
+        EXPECT_EQ(resources.allocated_bytes(), history_bytes + scratch_bytes);
         for (const auto& entry : resources.allocation_ledger()) {
             EXPECT_EQ(entry.bytes, GlTextureAllocationBytes(entry.gl_id));
         }
@@ -16411,6 +16425,8 @@ TEST(RenderSmokeTest, AllocationLedgerPipelineReconcilesTexturesAtEachRenderScal
         EXPECT_EQ(LedgerBytes(ledger, "terrain_roughness"), 27962020u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_0"), 32u * 24u * 8u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_1"), 32u * 24u * 8u);
+        EXPECT_EQ(LedgerBytes(ledger, "taau_depth_0"), 32u * 24u * 4u);
+        EXPECT_EQ(LedgerBytes(ledger, "taau_depth_1"), 32u * 24u * 4u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_replay_output"), 0u);
         std::size_t reconciled = 0;
         for (const auto& entry : ledger) {

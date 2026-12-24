@@ -1,3 +1,4 @@
+#include "app/GameScreens.h"
 #include "ui/Rml_UIManager.h"
 
 #include <gtest/gtest.h>
@@ -38,6 +39,7 @@ protected:
         ASSERT_TRUE(gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)));
         ui = std::make_unique<Luminumbra::Client::Rml_UIManager>(
             std::string(LUMINUMBRA_SOURCE_ROOT) + "/");
+        ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui->Documents()));
         ui->Init(window, nullptr);
         ASSERT_NE(ui->GetContext(), nullptr);
     }
