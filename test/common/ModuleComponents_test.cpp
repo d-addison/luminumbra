@@ -458,6 +458,9 @@ TEST_F(ModuleComponentTest, CheckpointsCarryValuesAndRefuseAnotherSchema) {
     EXPECT_EQ(Hash(world->session()), hash);
 
     EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, Session(false), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'camp.warmth' (version 1, required) is not "
+              "registered here");
     receiver = Session(false);
     auto newer = Codec(received, "camp.warmth");
     newer.version = 2;
@@ -465,6 +468,45 @@ TEST_F(ModuleComponentTest, CheckpointsCarryValuesAndRefuseAnotherSchema) {
     received = {{1, "own"}};
     EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(receiver), m_root.path(), report));
     EXPECT_EQ(received, (Values{{1, "own"}}));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'camp.warmth' is version 1, required in the "
+              "checkpoint and version 2, required here");
+}
+
+TEST_F(ModuleComponentTest, CheckpointNamesAnOptionalComponentThatOneSideLacks) {
+    Values note{{7, "note"}}, own;
+    auto host = Session(false);
+    RuntimeCheckpointReport report;
+    std::string plain, bytes;
+    auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    ASSERT_TRUE(frozen->Encode(plain, report)) << report.error;
+    ASSERT_EQ(host->RegisterModule("notes", Module({Codec(note, "notes.text", false)})),
+              SessionModuleResult::Ok);
+    frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+
+    // Missing on the receiver, on the sender, and a different one on each side.
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, Session(false), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'notes.text' (version 1, optional) is not "
+              "registered here");
+    auto receiver = Session(false);
+    ASSERT_EQ(receiver->RegisterModule("marks", Module({Codec(own, "marks.pins", false)})),
+              SessionModuleResult::Ok);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(plain, std::move(receiver), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'marks.pins' (version 1, optional) is not in the "
+              "checkpoint");
+    receiver = Session(false);
+    ASSERT_EQ(receiver->RegisterModule("marks", Module({Codec(own, "marks.pins", false)})),
+              SessionModuleResult::Ok);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(receiver), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'notes.text' (version 1, optional) is not "
+              "registered here, 'marks.pins' (version 1, optional) is not in the checkpoint");
+    EXPECT_TRUE(own.empty());
 }
 
 struct Peer {

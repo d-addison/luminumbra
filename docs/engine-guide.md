@@ -492,7 +492,8 @@ The engine checks a whole save before it restores any of it, so a refusal leaves
 session and the files unchanged. A session also refuses to save over a world whose
 required components it cannot read. Register modules before you open a world. Creating
 a world clears all component values. Both sides of a checkpoint need the same component
-ids and versions, including the optional ones.
+ids and versions, including the optional ones. If only the components differ, the
+receiver refuses the checkpoint and `RuntimeCheckpointReport::error` names them.
 
 Values are stored in `chunks/region/components.cmp`. `ComponentRegistry.h` describes
 the format. The file exists only when an entity has a value, so a world without module
