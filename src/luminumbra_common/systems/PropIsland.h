@@ -50,7 +50,9 @@ struct PropScene {
     std::vector<PropBody> bodies;
     std::vector<PropLink> links;
     std::string floor_material_id;
-    float floor_y{};
+    float floor_y{}; // of the plane above the island's own origin
+    // Unit length and mostly up, for an island that rests on a slope.
+    PropVector floor_normal{0, 1, 0};
 };
 enum class PropWake : std::uint8_t {
     None,

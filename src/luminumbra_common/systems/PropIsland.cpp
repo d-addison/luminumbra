@@ -202,11 +202,22 @@ struct PropIsland::Impl final : JPH::ContactListener {
         Body floor;
         floor.rows.push_back(material(scene.floor_material_id));
         w.real(scene.floor_y);
+        const auto normal = Vec(scene.floor_normal);
+        const bool level = scene.floor_normal == PropVector{0, 1, 0};
+        Require(normal.IsNormalized(0.00001f) && normal.GetY() >= 0.5f);
+        // A level floor keeps the recipe, and so the snapshots, it always had.
+        if (!level)
+            Write(w, scene.floor_normal);
+        const auto tilt =
+            level ? JPH::Quat::sIdentity()
+                  : JPH::Quat(normal.GetZ(), 0, -normal.GetX(), 1 + normal.GetY()).Normalized();
         JPH::Ref<JPH::Shape> base = new JPH::BoxShape({2048, 0.05f, 2048}, 0.0f);
         register_body(std::move(floor),
                       JPH::BodyCreationSettings(base,
-                                                JPH::RVec3(0, scene.floor_y - 0.05f, 0),
-                                                JPH::Quat::sIdentity(),
+                                                JPH::RVec3(-0.05f * normal.GetX(),
+                                                           scene.floor_y - 0.05f * normal.GetY(),
+                                                           -0.05f * normal.GetZ()),
+                                                tilt,
                                                 JPH::EMotionType::Static,
                                                 0),
                       false);
@@ -547,7 +558,7 @@ struct PropIsland::Impl final : JPH::ContactListener {
             const auto i = queue[cursor];
             visited[i] = true;
             const float reach = bodies[i].radius + dt * max_speed + 0.05f;
-            if (centers[i].GetY() - reach <= scene.floor_y)
+            if ((centers[i] - JPH::Vec3(0, scene.floor_y, 0)).Dot(Vec(scene.floor_normal)) <= reach)
                 charge(bodies[i].rows.size());
             for (std::size_t j = 1; j < bodies.size(); ++j) {
                 if (visited[j])
