@@ -298,6 +298,7 @@ int RunNetJoin(const ServerCliOptions& options) {
     // Then both sides agree on the body rules before any body traffic.
     Luminumbra::Net::AdmittedReplicationTransport gate(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, hello, 0);
+    gate.AllowHostLoading();
     if (!AwaitBodyAdmission(gate, RuntimeBodyIdentityFrom(options), [] {})) {
         transport.Close();
         return 1;

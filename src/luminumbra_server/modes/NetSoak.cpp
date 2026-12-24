@@ -283,6 +283,7 @@ int RunNetSoakClient(const ServerCliOptions& options) {
         }
         Luminumbra::Net::AdmittedReplicationTransport gate(
             transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, hello, 0);
+        gate.AllowHostLoading();
         if (!AwaitBodyAdmission(gate, identity, [] {})) {
             transport.Close();
             continue;

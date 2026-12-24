@@ -103,17 +103,22 @@ void ReplicationAdmissionState::OnBodyReplySendResult(bool sent) {
         m_phase = ReplicationAdmissionPhase::Admitted;
 }
 
+void ReplicationAdmissionState::AllowHostLoading() {
+    if (m_role == ReplicationAdmissionRole::Joiner)
+        m_limit = kHostLoadingTimeoutTicks;
+}
+
 void ReplicationAdmissionState::CheckDeadline(std::uint64_t now) {
     if ((m_phase == ReplicationAdmissionPhase::AwaitBodyHello ||
          m_phase == ReplicationAdmissionPhase::AwaitBodyReply) &&
-        now >= m_started && now - m_started >= kAdmissionTimeoutTicks) {
+        now >= m_started && now - m_started >= m_limit) {
         Fail("body handshake timeout");
         return;
     }
     if ((m_phase == ReplicationAdmissionPhase::AwaitHello ||
          m_phase == ReplicationAdmissionPhase::AwaitAck ||
          m_phase == ReplicationAdmissionPhase::SendingAck) &&
-        now >= m_started && now - m_started >= kAdmissionTimeoutTicks) {
+        now >= m_started && now - m_started >= m_limit) {
         Fail(m_role == ReplicationAdmissionRole::Host ? "admission Hello timeout"
                                                       : "admission ack timeout");
     }
