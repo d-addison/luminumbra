@@ -780,8 +780,11 @@ void GBufferPass::request_mesh(const std::string& key,
     auto& cache = skinned ? m_skinnedMeshCache : m_meshCache;
     if (cache.contains(key))
         return;
-    if (key.starts_with("procgen://")) {
-        // Procedural meshes live only in memory; never probe the filesystem for missing LODs.
+    if (key.starts_with("procgen://") ||
+        (!skinned && !m_canopies.empty() &&
+         (key.starts_with(TreeMeshPrefix()) || key.starts_with("canopy/")))) {
+        // These meshes live only in memory; never probe the filesystem for missing LODs. Bound
+        // trees supply three levels, so their fourth has no mesh.
         cache.emplace(key, nullptr);
         return;
     }
