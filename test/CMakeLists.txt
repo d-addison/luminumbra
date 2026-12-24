@@ -2108,12 +2108,10 @@ else()
 endif()
 
 # async GPU readback ring. Exercises the ring's submit/poll/
-# consume contract against a real hidden GL context. Links the ring TU under test
-# directly (GL-only, no luminumbra_client dependency — same shape as the reflection
-# test below).
+# consume contract against a real hidden GL context. The ring asks the current device
+# for its storage, so this links the client library.
 add_executable(async_readback_ring_test
     rendering/async_readback_ring_test.cpp
-../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
 )
 
 target_compile_definitions(async_readback_ring_test PRIVATE
@@ -2128,7 +2126,7 @@ target_include_directories(async_readback_ring_test PRIVATE
 )
 
 target_link_libraries(async_readback_ring_test PRIVATE
-    gl_debug_groups_test_support
+    luminumbra_client
     glm::glm
     entt
     gtest_main
@@ -2202,16 +2200,6 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" -I -B
 add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
     rendering/rhi_shader_abi_test.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/ShaderBlock.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/GpuFrameArena.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/Program.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp
-    ../src/luminumbra_common/core/Log.cpp
-    ../src/luminumbra_common/core/BoundedConsoleSink.cpp
-    ../src/luminumbra_common/core/FilesystemPath.cpp
-../src/luminumbra_client/rendering/ShaderReflection.cpp
-../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
-../src/luminumbra_client/rendering/PassShaderLayouts.cpp
 )
 
 target_compile_definitions(shader_reflection_test PRIVATE
@@ -2228,9 +2216,7 @@ target_include_directories(shader_reflection_test PRIVATE
 )
 
 target_link_libraries(shader_reflection_test PRIVATE
-    program_binary_cache_test_support
-    gl_debug_groups_test_support
-    frame_attribution_test_support
+    luminumbra_client
     spdlog::spdlog
     entt
     glm::glm

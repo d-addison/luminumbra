@@ -22,7 +22,9 @@ public:
     ImGuiOverlay& operator=(const ImGuiOverlay&) = delete;
 
     // Null while OpenGL draws ImGui.
-    static ImGuiOverlay* current();
+    static ImGuiOverlay* current() {
+        return current_;
+    }
     // Needs an ImGui context and a device with a UI. False if its program does not compile.
     static bool start();
     static void stop();
@@ -42,6 +44,7 @@ private:
     void draw(const ImDrawData& data, const ImDrawList& list);
     [[nodiscard]] TextureHandle image(std::uint64_t id) const;
 
+    inline static ImGuiOverlay* current_ = nullptr;
     UiBackend& backend_;
     std::unique_ptr<ResourceTable> handles_;
     RenderResourceRegistry resources_; // Commands name one. It holds nothing.
