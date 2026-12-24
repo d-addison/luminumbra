@@ -3,6 +3,7 @@
 #include "luminumbra_client/app/HearthDraws.h"
 #include "luminumbra_client/app/HearthLook.h"
 #include "luminumbra_client/app/HearthSounds.h"
+#include "luminumbra_client/audio/WorldSounds.h"
 #include "luminumbra_client/rendering/EffectAnchors.h"
 
 #include <gtest/gtest.h>
