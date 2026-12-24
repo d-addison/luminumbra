@@ -208,7 +208,9 @@ voice stream.
 
 ## 2. Biomass and vegetation
 
-**Today.** `client/WorldDressing.cpp` computes tree, rock and bush placements.
+**Today.** `client/WorldScatter.cpp` computes tree, rock and bush placements
+per 128 m cell from the world seed, by biome. `client/WorldScatterStreamer.cpp`
+loads and unloads the cells around the camera.
 `client/rendering/passes/FoliagePass.cpp`, `FoliageSurface.cpp` and
 `res/shaders/grass_scatter.comp` use cached ground support, deterministic
 candidates and GPU or CPU scatter. `data/common/foliage/scatter_set.json`

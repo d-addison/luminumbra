@@ -2159,7 +2159,8 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_fallible_world_open_waits_without_discarding_until_revision_changes(self):
         wait = compact(body(self.main, "auto wait_for_world_entry_readers ="))
         self.assertEqual(wait, "renderPipeline.wait_for_world_readers(); "
-                         "WaitForBackgroundWorldScan(jobSystem); jobSystem.wait(s_worldDressingHandle);")
+                         "WaitForBackgroundWorldScan(jobSystem); jobSystem.wait(s_worldDressingHandle); "
+                         "if (world_scatter) world_scatter->wait_for_jobs();")
         cleanup = body(self.main, "auto finish_world_replacement =")
         guard = "if (gameSession->WorldRevision() != entry_world_revision)"
         self.assertIn(guard, cleanup)

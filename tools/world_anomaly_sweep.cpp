@@ -28,7 +28,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
-#include "../src/luminumbra_client/WorldDressing.h"
+#include "../src/luminumbra_client/WorldScatter.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/BiomeTable.h"
 #include "world/FarTierTable.h"
@@ -45,55 +45,40 @@ using Luminumbra::StationDiscoveryCli::UsageError;
 // Shared by the CLI and its headless engine regression, with no client library.
 std::vector<SweepProp>
 DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double anchor_z) {
-    Client::WorldDressingParams params;
-    params.anchor_x = static_cast<float>(anchor_x);
-    params.anchor_z = static_cast<float>(anchor_z);
-    params.prop_radius_m = static_cast<float>(kSweepPropRadiusM);
-    params.tree_palette_count = 1;
-    params.rock_palette_count = 1;
-    params.bush_palette_count = 1;
-    params.compute_wildlife = false;
-    Client::WorldDressingCallbacks callbacks;
-    callbacks.terrain_height = [&world](float x, float z) {
-        return world.GetTerrainHeightAt(x, z);
-    };
-    callbacks.water_level = [&world](float x, float z) {
-        return world.WaterLevelAt(x, z);
-    };
+    auto queries = Client::ScatterWorldQueries(world);
+    queries.read_scope = {}; // the sweep already holds the generator
     std::size_t density_queries = 0;
-    callbacks.density_at = [&world, &density_queries](float x, float y, float z) {
+    queries.density_at = [&world, &density_queries](float x, float y, float z) {
         if (density_queries == kSweepMaxDensitySamples) {
             throw std::runtime_error("placement density budget exhausted");
         }
         ++density_queries;
         return world.get_density_at({x, y, z});
     };
-    callbacks.structure_in_cell = [&world](int x, int z) {
-        return world.StructureOccupiesSurfaceCell(x, z);
-    };
-    callbacks.vegetation_density = [&world](float x, float z) {
-        return world.biomes_enabled() ? world.BiomeBlendAt(x, z).density : 0.3f;
-    };
-    const auto placements = Client::ComputeWorldDressing(params, callbacks);
-    // Check each addend before summing; the output vector is bounded to 65536 props.
-    if (placements.trees.size() > kSweepMaxPropsPerAnchor ||
-        placements.rocks.size() > kSweepMaxPropsPerAnchor - placements.trees.size() ||
-        placements.bushes.size() >
-            kSweepMaxPropsPerAnchor - placements.trees.size() - placements.rocks.size()) {
-        throw std::runtime_error("placement count exceeds sweep budget");
-    }
+    Client::ScatterParams params;
+    params.seed = static_cast<std::uint64_t>(world.get_seed());
+    params.biome_names = Client::ScatterBiomeNames(world);
+    params.spawn_clear_radius_m = 0; // an anchor is not a spawn point
+    params.parts = {{.layer = Client::ScatterLayer::Tree},
+                    {.layer = Client::ScatterLayer::Rock},
+                    {.layer = Client::ScatterLayer::Bush}};
+    const Client::WorldScatter scatter(std::move(params), std::move(queries));
+    const glm::vec2 anchor(static_cast<float>(anchor_x), static_cast<float>(anchor_z));
+    const auto radius = static_cast<float>(kSweepPropRadiusM);
     std::vector<SweepProp> props;
-    props.reserve(placements.trees.size() + placements.rocks.size() + placements.bushes.size());
-    for (const auto& tree : placements.trees) {
-        props.push_back({"tree", tree.position.x, tree.position.y, tree.position.z, 0});
-    }
-    for (const auto& rock : placements.rocks) {
-        props.push_back(
-            {"rock", rock.position.x, rock.position.y, rock.position.z, 0.35f * rock.scale.x});
-    }
-    for (const auto& bush : placements.bushes) {
-        props.push_back(
-            {"bush", bush.position.x, bush.position.y, bush.position.z, 0.12f * bush.scale.x});
+    for (const auto& [layer, name] : {std::pair{Client::ScatterLayer::Tree, "tree"},
+                                      {Client::ScatterLayer::Rock, "rock"},
+                                      {Client::ScatterLayer::Bush, "bush"}}) {
+        for (const auto& cell : Client::ScatterCellsInReach(layer, anchor, radius)) {
+            for (const auto& prop : scatter.cell(cell)) {
+                const auto& p = prop.position;
+                if (glm::distance(glm::vec2(p.x, p.z), anchor) > radius)
+                    continue;
+                if (props.size() == kSweepMaxPropsPerAnchor)
+                    throw std::runtime_error("placement count exceeds sweep budget");
+                props.push_back({name, p.x, p.y, p.z, prop.settle});
+            }
+        }
     }
     return props;
 }

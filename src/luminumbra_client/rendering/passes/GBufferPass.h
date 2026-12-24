@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../LodFade.h"
-#include "../StaticPropSpatialIndex.h"
+#include "../StaticPropRegions.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
 #include "../rhi/GlassDraw.h"
@@ -25,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -237,7 +238,8 @@ public:
 
     // CPU preparation shared by direct hosts and the draw path. Runtime edits
     // must use registry.patch/replace so EnTT emits its component update signal.
-    // Returns the number of instances rebuilt (zero for an unchanged registry).
+    // Returns the number of instances rebuilt (zero for an unchanged registry). Only
+    // changed entities are rebuilt, except on the first call and after a large change.
     std::size_t prepare_static_props(entt::registry& registry, bool frozen = false);
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
@@ -366,9 +368,11 @@ private:
         bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
+        bool leafPart = false;        // a leaf mesh, before one is chosen to represent its tree
         bool terrainAnchored = false; // procedural rocks/shrubs retain their generated support
         // Index into m_anchorChunks for terrain-anchored props, resolved at cache build.
         std::uint32_t anchorSlot = std::numeric_limits<std::uint32_t>::max();
+        StaticPropRegionKey region{};
         // Draw-time memo of the support answer for the slot generation it was
         // evaluated at (0 = never); it never changes what the prop is.
         mutable std::uint32_t supportGeneration = 0;
@@ -378,7 +382,11 @@ private:
     std::vector<std::array<std::string, 3>> m_canopyPaths;
     LodChoice
     prop_level(const CachedStaticProp& prop, float distance, bool atlas, const LodView& view) const;
+    // Slots are stable while a prop is cached. A vacated slot holds a default prop
+    // (null entity) until reused, so a streamed cell never renumbers its neighbours.
     std::vector<CachedStaticProp> m_staticPropCache;
+    std::vector<std::size_t> m_staticPropFreeSlots;
+    std::unordered_map<entt::entity, std::size_t> m_staticPropSlots;
     std::vector<HeldItemDraw> m_heldMain;
     std::vector<HeldItemDraw> m_heldShadows;
     HeldItemStats m_heldStats;
@@ -391,7 +399,7 @@ private:
     bool m_heldAiming = false;
     const Mesh* held_mesh(const CachedStaticProp& prop, int level) const;
     bool held_visible(const HeldItemDraw& draw, const glm::vec4* planes) const;
-    StaticPropSpatialIndex m_staticPropIndex;
+    StaticPropRegionIndex m_staticPropIndex;
     std::vector<std::size_t> m_staticPropAllCandidates;
     StaticPropSpatialIndex::Work m_staticPropWork{};
     bool m_staticPropIndexValid = false;
@@ -413,14 +421,24 @@ private:
         std::uint32_t supportRevision = 0;
         const float* supportSdf = nullptr;
         std::uint32_t supportGeneration = 1; // never 0, so new props evaluate once
+        std::size_t users = 0;               // cached props; an unused slot is recycled
     };
     std::vector<AnchorChunkSlot> m_anchorChunks;
     std::vector<std::uint32_t> m_resolvedAnchorSlots; // capacity reserved at cache build
+    std::vector<std::uint32_t> m_freeAnchorSlots;
+    std::map<std::tuple<int, int, int>, std::uint32_t> m_anchorSlots;
     // Resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
     std::vector<std::array<std::string, kStaticPropLodCount>> m_propLodPaths;
-    std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
+    std::vector<std::string> m_propMeshPaths; // interned unique mesh paths
+    std::unordered_map<std::string, std::uint32_t> m_propPathSlots;
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
-    void build_static_prop_cache(entt::registry& registry);
+    // Caches every prop, or replaces only `changed` when given.
+    void build_static_prop_cache(entt::registry& registry,
+                                 const std::vector<entt::entity>* changed,
+                                 std::size_t& cached);
+    void clear_static_prop_cache();
+    void remove_static_prop(std::size_t slot);
+    void index_tree_region(StaticPropRegionKey key);
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we

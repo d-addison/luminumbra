@@ -52,6 +52,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -65,8 +66,9 @@
 
 namespace Luminumbra::Rendering {
 
-// Render-only point BVH. Keys must describe content, independently of insertion order.
-// Equal keys describe interchangeable instances. No GL or registry access in queries.
+// Render-only point BVH per prop region. Keys must describe content, independently of
+// insertion order. Equal keys describe interchangeable instances. No GL or registry
+// access in queries.
 class TreeShadowCasterIndex {
 public:
     struct Item {
@@ -74,34 +76,39 @@ public:
         std::size_t key = 0;
         std::size_t prop = 0;
     };
-    void Build(std::vector<Item> items) {
-        if (items.size() > m_nodes.max_size() / 2)
+    void Clear() {
+        m_parts.clear();
+    }
+    void Build(StaticPropRegionKey region, std::vector<Item> items) {
+        if (items.empty()) {
+            m_parts.erase(region);
+            return;
+        }
+        Part replacement;
+        if (items.size() > replacement.nodes.max_size() / 2)
             throw std::length_error("Tree caster index too large");
-        TreeShadowCasterIndex replacement;
-        replacement.m_items = std::move(items);
-        if (!replacement.m_items.empty())
-            replacement.BuildNode(0, replacement.m_items.size());
-        m_items.swap(replacement.m_items);
-        m_nodes.swap(replacement.m_nodes);
+        replacement.items = std::move(items);
+        replacement.BuildNode(0, replacement.items.size());
+        m_parts.insert_or_assign(region, std::move(replacement));
     }
 
     // Every popped node, including internal nodes and rejected leaves, consumes one
-    // work unit. At most budget nodes are popped and at most 2*budget+1 entries are
-    // pushed; the frontier holds at most budget+1 entries, regardless of population.
-    // Nodes sort by horizontal distance lower bound then minimum content key. Leaves
-    // therefore reach the visitor in exact distance/key order, even at a work cutoff.
+    // work unit. At most budget nodes are popped and at most 2*budget entries are pushed
+    // beyond one root per region in range, regardless of the population of a region.
+    // Nodes sort by horizontal distance lower bound, then region, then minimum content
+    // key. Leaves therefore reach the visitor in exact order, even at a work cutoff.
     template<class Visitor>
     std::size_t Visit(const std::array<float, 2>& camera,
                       float distance,
                       std::size_t budget,
                       Visitor&& visitor) {
         m_frontier.clear();
-        if (m_nodes.empty() || !std::isfinite(camera[0]) || !std::isfinite(camera[1]) ||
-            !std::isfinite(distance) || distance < 0 || budget == 0)
+        if (!std::isfinite(camera[0]) || !std::isfinite(camera[1]) || !std::isfinite(distance) ||
+            distance < 0 || budget == 0)
             return 0;
         const double limit = double{distance} * distance;
-        const auto enqueue = [&](std::size_t node) {
-            const auto& bounds = m_nodes[node];
+        const auto enqueue = [&](const PartEntry& part, std::size_t node) {
+            const auto& bounds = part.second.nodes[node];
             double squared = 0;
             for (std::size_t axis = 0; axis < 2; ++axis) {
                 const double delta = std::max({0.0,
@@ -110,24 +117,25 @@ public:
                 squared += delta * delta;
             }
             if (squared <= limit) {
-                m_frontier.push_back({squared, bounds.key, node});
+                m_frontier.push_back({squared, &part, bounds.key, node});
                 std::push_heap(m_frontier.begin(), m_frontier.end(), Later);
             }
         };
-        enqueue(0);
+        for (const auto& part : m_parts)
+            enqueue(part, 0);
         std::size_t visits = 0;
         while (!m_frontier.empty() && visits < budget) {
             std::pop_heap(m_frontier.begin(), m_frontier.end(), Later);
             const auto entry = m_frontier.back();
             m_frontier.pop_back();
             ++visits;
-            const auto& node = m_nodes[entry.node];
+            const auto& node = entry.part->second.nodes[entry.node];
             if (node.end - node.begin == 1) {
-                if (!visitor(m_items[node.begin].prop))
+                if (!visitor(entry.part->second.items[node.begin].prop))
                     break;
             } else {
-                enqueue(node.left);
-                enqueue(node.right);
+                enqueue(*entry.part, node.left);
+                enqueue(*entry.part, node.right);
             }
         }
         return visits;
@@ -140,50 +148,59 @@ private:
         std::size_t key = std::numeric_limits<std::size_t>::max();
         std::size_t begin = 0, end = 0, left = 0, right = 0;
     };
+    struct Part {
+        std::vector<Item> items;
+        std::vector<Node> nodes;
+
+        std::size_t BuildNode(std::size_t begin, std::size_t end) {
+            const auto index = nodes.size();
+            nodes.push_back({});
+            nodes[index].begin = begin;
+            nodes[index].end = end;
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& item = items[i];
+                nodes[index].key = std::min(nodes[index].key, item.key);
+                for (std::size_t axis = 0; axis < 2; ++axis) {
+                    nodes[index].low[axis] =
+                        std::min(nodes[index].low[axis], double{item.position[axis]});
+                    nodes[index].high[axis] =
+                        std::max(nodes[index].high[axis], double{item.position[axis]});
+                }
+            }
+            if (end - begin > 1) {
+                const auto& node = nodes[index];
+                const std::size_t axis =
+                    node.high[0] - node.low[0] >= node.high[1] - node.low[1] ? 0 : 1;
+                const auto middle = begin + (end - begin) / 2;
+                std::nth_element(items.begin() + static_cast<std::ptrdiff_t>(begin),
+                                 items.begin() + static_cast<std::ptrdiff_t>(middle),
+                                 items.begin() + static_cast<std::ptrdiff_t>(end),
+                                 [axis](const Item& a, const Item& b) {
+                                     return a.position[axis] != b.position[axis]
+                                                ? a.position[axis] < b.position[axis]
+                                                : a.key < b.key;
+                                 });
+                const auto left = BuildNode(begin, middle);
+                const auto right = BuildNode(middle, end);
+                nodes[index].left = left;
+                nodes[index].right = right;
+            }
+            return index;
+        }
+    };
+    using Parts = std::map<StaticPropRegionKey, Part>;
+    using PartEntry = Parts::value_type;
     struct Entry {
         double squared = 0;
+        const PartEntry* part = nullptr;
         std::size_t key = 0, node = 0;
     };
     static bool Later(const Entry& a, const Entry& b) {
-        return a.squared != b.squared ? a.squared > b.squared : a.key > b.key;
+        if (a.squared != b.squared)
+            return a.squared > b.squared;
+        return std::tie(a.part->first, a.key) > std::tie(b.part->first, b.key);
     }
-    std::size_t BuildNode(std::size_t begin, std::size_t end) {
-        const auto index = m_nodes.size();
-        m_nodes.push_back({});
-        m_nodes[index].begin = begin;
-        m_nodes[index].end = end;
-        for (std::size_t i = begin; i < end; ++i) {
-            const auto& item = m_items[i];
-            m_nodes[index].key = std::min(m_nodes[index].key, item.key);
-            for (std::size_t axis = 0; axis < 2; ++axis) {
-                m_nodes[index].low[axis] =
-                    std::min(m_nodes[index].low[axis], double{item.position[axis]});
-                m_nodes[index].high[axis] =
-                    std::max(m_nodes[index].high[axis], double{item.position[axis]});
-            }
-        }
-        if (end - begin > 1) {
-            const auto& node = m_nodes[index];
-            const std::size_t axis =
-                node.high[0] - node.low[0] >= node.high[1] - node.low[1] ? 0 : 1;
-            const auto middle = begin + (end - begin) / 2;
-            std::nth_element(m_items.begin() + static_cast<std::ptrdiff_t>(begin),
-                             m_items.begin() + static_cast<std::ptrdiff_t>(middle),
-                             m_items.begin() + static_cast<std::ptrdiff_t>(end),
-                             [axis](const Item& a, const Item& b) {
-                                 return a.position[axis] != b.position[axis]
-                                            ? a.position[axis] < b.position[axis]
-                                            : a.key < b.key;
-                             });
-            const auto left = BuildNode(begin, middle);
-            const auto right = BuildNode(middle, end);
-            m_nodes[index].left = left;
-            m_nodes[index].right = right;
-        }
-        return index;
-    }
-    std::vector<Item> m_items;
-    std::vector<Node> m_nodes;
+    Parts m_parts;
     std::vector<Entry> m_frontier;
 };
 
@@ -433,11 +450,39 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
 namespace {
 // Registry-owned signal state survives either registry/pass destruction order.
 // No per-frame transform scan and no callback into a destroyed pass is needed.
+// Each pass drains its own bounded list; past the bound it rebuilds everything.
+struct StaticPropChanges {
+    static constexpr std::size_t kMaxEntities = 16384;
+    std::vector<entt::entity> entities;
+    bool all = false;
+    void add(entt::entity entity) {
+        if (all || (!entities.empty() && entities.back() == entity))
+            return;
+        if (entities.size() == kMaxEntities) {
+            all = true;
+            entities.clear();
+            return;
+        }
+        entities.push_back(entity);
+    }
+    void clear() {
+        entities.clear();
+        all = false;
+    }
+};
 struct StaticPropCacheEvents {
     std::uint64_t revision = 1;
     bool connected = false;
-    static void Changed(entt::registry& registry, entt::entity) {
-        ++registry.ctx().get<std::shared_ptr<StaticPropCacheEvents>>()->revision;
+    std::vector<std::weak_ptr<StaticPropChanges>> observers;
+    static void Changed(entt::registry& registry, entt::entity entity) {
+        auto& events = *registry.ctx().get<std::shared_ptr<StaticPropCacheEvents>>();
+        ++events.revision;
+        std::erase_if(events.observers, [entity](const auto& observer) {
+            const auto changes = observer.lock();
+            if (changes)
+                changes->add(entity);
+            return !changes;
+        });
     }
     static void TransformChanged(entt::registry& registry, entt::entity entity) {
         if (registry.all_of<Components::StaticMeshComponent>(entity))
@@ -531,7 +576,9 @@ struct GBufferPass::MeshPreparation {
     }
     std::weak_ptr<StaticPropCacheEvents> staticProps;
     std::uint64_t staticPropsRevision = 0;
-    FarTileVisibility::Roots roots;
+    std::shared_ptr<StaticPropChanges> staticPropChanges;
+    FarTileVisibility::Roots roots; // union of regionRoots
+    std::map<StaticPropRegionKey, FarTileVisibility::Roots> regionRoots;
 };
 
 struct GBufferPass::IndirectProps {
@@ -628,8 +675,7 @@ void GBufferPass::bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees
     }
     // Invalidate all references before replacing a generation, including the audio index.
     m_staticPropCachePopulation = SIZE_MAX;
-    m_staticPropCache.clear();
-    m_treeCasterIndex->Build({});
+    clear_static_prop_cache();
     m_canopies = std::move(trees);
     m_canopyPaths.clear();
     for (const auto& tree : m_canopies) {
@@ -1457,7 +1503,8 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
 
 namespace {
 template<class Props, class ResolveLod>
-StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
+StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& cache,
+                                                   const std::vector<std::size_t>& props,
                                                    const ResolveLod& resolveLod,
                                                    const glm::vec3& impostorCenter,
                                                    float impostorRadius,
@@ -1466,7 +1513,8 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& props,
     if (props.size() > items.max_size())
         throw std::length_error("Static prop bounds too large");
     items.reserve(props.size());
-    for (const auto& cp : props) {
+    for (const auto slot : props) {
+        const auto& cp = cache[slot];
         StaticPropSpatialIndex::Item item;
         item.position = {cp.position.x, cp.position.y, cp.position.z};
         const int levels = cp.impostorTree ? kTreeLodCount : kStaticPropLodCount;
@@ -1545,30 +1593,79 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
         return 0;
     if (frozen)
         throw std::logic_error("Replay cannot rebuild static residency");
+    const bool sameRegistry = preparation.staticProps.lock() == *events;
+    const bool rebuildAll = !sameRegistry || m_staticPropCachePopulation == SIZE_MAX ||
+                            !preparation.staticPropChanges || preparation.staticPropChanges->all;
     // Publish the acknowledgement last. A partial rebuild must be retried even
     // when the component population and event revision have not changed again.
     m_staticPropCachePopulation = SIZE_MAX;
     recover_instance_history();
-    if (preparation.staticProps.lock() != *events) {
-        m_staticPropCache.clear();
+    if (!sameRegistry) {
+        clear_static_prop_cache();
         m_skinFades.clear();
+        auto observer = std::make_shared<StaticPropChanges>();
+        (*events)->observers.push_back(observer);
+        preparation.staticPropChanges = std::move(observer);
     }
-    build_static_prop_cache(registry);
+    std::size_t cached = 0;
+    auto& changes = *preparation.staticPropChanges;
+    if (rebuildAll) {
+        build_static_prop_cache(registry, nullptr, cached);
+    } else {
+        std::sort(changes.entities.begin(), changes.entities.end());
+        changes.entities.erase(std::unique(changes.entities.begin(), changes.entities.end()),
+                               changes.entities.end());
+        build_static_prop_cache(registry, &changes.entities, cached);
+    }
+    changes.clear();
     preparation.staticProps = *events;
     preparation.staticPropsRevision = (*events)->revision;
-    return m_staticPropCache.size();
+    return cached;
 }
 
 const glm::mat4* GBufferPass::cached_static_prop_model(entt::entity entity) const {
-    const auto entry = std::find_if(m_staticPropCache.begin(),
-                                    m_staticPropCache.end(),
-                                    [entity](const auto& prop) { return prop.entity == entity; });
-    return entry == m_staticPropCache.end() ? nullptr : &entry->model;
+    const auto entry = m_staticPropSlots.find(entity);
+    return entry == m_staticPropSlots.end() ? nullptr : &m_staticPropCache[entry->second].model;
+}
+
+void GBufferPass::clear_static_prop_cache() {
+    m_staticPropCache.clear();
+    m_staticPropFreeSlots.clear();
+    m_staticPropSlots.clear();
+    m_staticPropAllCandidates.clear();
+    m_staticPropIndex.Clear();
+    m_treeCasterIndex->Clear();
+    m_mesh_preparation->roots = {};
+    m_mesh_preparation->regionRoots.clear();
+    m_anchorChunks.clear();
+    m_resolvedAnchorSlots.clear();
+    m_freeAnchorSlots.clear();
+    m_anchorSlots.clear();
+}
+
+void GBufferPass::remove_static_prop(std::size_t slot) {
+    auto& cp = m_staticPropCache[slot];
+    m_staticPropIndex.Remove(cp.region, slot);
+    if (cp.anchorSlot < m_anchorChunks.size()) {
+        auto& anchor = m_anchorChunks[cp.anchorSlot];
+        if (--anchor.users == 0) {
+            m_anchorSlots.erase({anchor.coords.x, anchor.coords.y, anchor.coords.z});
+            anchor = {};
+            m_freeAnchorSlots.push_back(cp.anchorSlot);
+        }
+    }
+    if (cp.lodChain)
+        m_heldDirty = true;
+    m_staticPropSlots.erase(cp.entity);
+    cp = {};
+    m_staticPropFreeSlots.push_back(slot);
 }
 
 // Rebuild only after relevant ECS changes; all dependent bounds and retained
 // streams are invalidated together before any instance indices can be reused.
-void GBufferPass::build_static_prop_cache(entt::registry& registry) {
+void GBufferPass::build_static_prop_cache(entt::registry& registry,
+                                          const std::vector<entt::entity>* changed,
+                                          std::size_t& cached) {
     // Unrelated spawns or transform edits must not reset a stationary prop's band.
     struct History {
         std::uint64_t path;
@@ -1576,31 +1673,55 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         LodFade fade;
     };
     std::unordered_map<entt::entity, History> history;
-    for (const auto& cp : m_staticPropCache) {
+    const auto remember = [&](const CachedStaticProp& cp) {
         if (cp.previousLod >= 0 || cp.fade.target >= 0)
             history.emplace(cp.entity, History{cp.baseMeshHash, cp.previousLod, cp.fade});
+    };
+    std::set<StaticPropRegionKey> regions;
+    if (changed) {
+        release_anchor_chunks();
+        for (const auto entity : *changed) {
+            const auto found = m_staticPropSlots.find(entity);
+            if (found == m_staticPropSlots.end())
+                continue;
+            const auto slot = found->second;
+            const auto& cp = m_staticPropCache[slot];
+            remember(cp);
+            if (cp.impostorTree)
+                regions.insert(cp.region);
+            remove_static_prop(slot);
+        }
+        // A reused slot must never match the bytes its last owner left in a stream.
+        // Keep the buffers and metadata: only the visible instances are collected again.
+        for (auto& [key, batch] : m_visibleGroups) {
+            batch.selection = {};
+            batch.mats.clear();
+            batch.surfaces.clear();
+        }
+        for (auto& atlas : m_impostorBatches) {
+            atlas.selection = {};
+            atlas.instances.clear();
+        }
+    } else {
+        for (const auto& cp : m_staticPropCache)
+            remember(cp);
+        clear_static_prop_cache();
+        m_heldDirty = true;
+        m_staticPropIndexValid = false;
+        m_impostorBatches.clear();
+        m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()) *
+                                 static_cast<std::size_t>(LodFade::steps));
+        m_propMeshPaths.clear();
+        m_propLodPaths.clear();
+        m_propPathSlots.clear();
+        m_resolveMemo.clear();
+        m_visibleGroups.clear();
     }
-    m_staticPropCache.clear();
-    m_heldMain.clear();
-    m_heldShadows.clear();
-    m_heldDirty = true;
+    m_staticPropAllCandidates.clear();
     m_heldPlanned = false;
-    m_mesh_preparation->roots = {};
-    m_staticPropIndexValid = false;
-    m_impostorBatches.clear();
-    m_impostorBatches.resize(std::max(std::size_t{1}, m_canopies.size()) *
-                             static_cast<std::size_t>(LodFade::steps));
-    m_propMeshPaths.clear();
-    m_propLodPaths.clear();
-    m_resolveMemo.clear();
-    m_visibleGroups.clear();
-    m_anchorChunks.clear();
-    m_resolvedAnchorSlots.clear();
-    std::unordered_map<std::string, std::uint32_t> pathIntern;
-    std::map<std::tuple<int, int, int>, std::uint32_t> anchorSlots;
     auto intern = [&](const std::string& p) -> std::uint32_t {
-        auto it = pathIntern.find(p);
-        if (it != pathIntern.end())
+        auto it = m_propPathSlots.find(p);
+        if (it != m_propPathSlots.end())
             return it->second;
         const std::uint32_t idx = static_cast<std::uint32_t>(m_propMeshPaths.size());
         m_propMeshPaths.push_back(p);
@@ -1608,7 +1729,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         for (int lod = 0; lod < kStaticPropLodCount; ++lod)
             lodPaths[static_cast<std::size_t>(lod)] = LodMeshPath(p, lod);
         m_propLodPaths.push_back(std::move(lodPaths));
-        pathIntern.emplace(p, idx);
+        m_propPathSlots.emplace(p, idx);
         return idx;
     };
     // Render-only deterministic position hash -> [0,1] (never feeds sim/world_hash).
@@ -1619,8 +1740,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::StaticMeshComponent>();
-    m_staticPropCache.reserve(view.size_hint());
-    for (auto entity : view) {
+    const auto cacheProp = [&](entt::entity entity) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::StaticMeshComponent>(entity);
         CachedStaticProp cp;
@@ -1658,15 +1778,15 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         //  field).
         cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
         cp.impostorTree = IsTreeMesh(bp);
-        cp.impostorLeaf = cp.impostorTree && (bp.find("leaf") != std::string::npos ||
-                                              bp.find("leaves") != std::string::npos);
+        cp.leafPart = cp.impostorTree && (bp.find("leaf") != std::string::npos ||
+                                          bp.find("leaves") != std::string::npos);
         cp.materialPathIndex = intern(bp);
         cp.pathIndex = cp.materialPathIndex;
         if (!m_canopies.empty()) {
             const auto& canopyKeys = m_canopyPaths.front();
             const auto role = std::find(canopyKeys.begin(), canopyKeys.end(), bp);
             cp.authoredTree = role != canopyKeys.end();
-            cp.impostorLeaf = bp == canopyKeys.back();
+            cp.leafPart = bp == canopyKeys.back();
             if (cp.authoredTree) {
                 // The horizontal site is shared by all three roles and survives terrain settling.
                 const auto seed =
@@ -1682,14 +1802,17 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         IVec3 anchor_coords{};
         if (cp.terrainAnchored && AnchorChunkCoords(cp.position, anchor_coords)) {
             const auto [slot, inserted] =
-                anchorSlots.try_emplace({anchor_coords.x, anchor_coords.y, anchor_coords.z},
-                                        static_cast<std::uint32_t>(m_anchorChunks.size()));
-            if (inserted) {
-                m_anchorChunks.push_back({.coords = anchor_coords,
-                                          .chunk = nullptr,
-                                          .resolved = false,
-                                          .supportOwner = {}});
+                m_anchorSlots.try_emplace({anchor_coords.x, anchor_coords.y, anchor_coords.z},
+                                          static_cast<std::uint32_t>(m_anchorChunks.size()));
+            if (inserted && !m_freeAnchorSlots.empty()) {
+                slot->second = m_freeAnchorSlots.back();
+                m_freeAnchorSlots.pop_back();
+            } else if (inserted) {
+                m_anchorChunks.emplace_back();
             }
+            auto& anchor = m_anchorChunks[slot->second];
+            anchor.coords = anchor_coords;
+            ++anchor.users;
             cp.anchorSlot = slot->second;
         }
         const auto& meshPath = m_propMeshPaths[cp.pathIndex];
@@ -1703,18 +1826,72 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             cp.fade = it->second.fade;
         }
         cp.materialId = mesh_info.materialId;
-        if (cp.impostorTree && cp.authoredTree)
-            m_mesh_preparation->roots.Include(cp.position);
-        m_staticPropCache.push_back(cp);
+        cp.region = StaticPropRegionOf(cp.position.x, cp.position.z);
+        if (cp.lodChain)
+            m_heldDirty = true;
+        if (cp.impostorTree)
+            regions.insert(cp.region);
+        std::size_t index = m_staticPropCache.size();
+        if (m_staticPropFreeSlots.empty()) {
+            m_staticPropCache.push_back(cp);
+        } else {
+            index = m_staticPropFreeSlots.back();
+            m_staticPropFreeSlots.pop_back();
+            m_staticPropCache[index] = cp;
+        }
+        m_staticPropSlots.emplace(entity, index);
+        m_staticPropIndex.Insert(cp.region, index);
+        ++cached;
+    };
+    if (changed) {
+        for (const auto entity : *changed)
+            if (registry.valid(entity) && view.contains(entity))
+                cacheProp(entity);
+    } else {
+        m_staticPropCache.reserve(view.size_hint());
+        m_staticPropSlots.reserve(view.size_hint());
+        for (const auto entity : view)
+            cacheProp(entity);
     }
+    if (m_heldDirty) {
+        for (const auto& draw : m_heldMain)
+            if (draw.prop < m_staticPropCache.size())
+                m_staticPropCache[draw.prop].heldSlot = SIZE_MAX;
+        m_heldMain.clear();
+        m_heldShadows.clear();
+    }
+    for (const auto& region : regions)
+        index_tree_region(region);
+    m_mesh_preparation->roots = {};
+    for (const auto& [region, roots] : m_mesh_preparation->regionRoots) {
+        m_mesh_preparation->roots.lo = glm::min(m_mesh_preparation->roots.lo, roots.lo);
+        m_mesh_preparation->roots.hi = glm::max(m_mesh_preparation->roots.hi, roots.hi);
+    }
+    m_shadowCasterGroups.clear();
+    m_shadowCasterPositions.clear();
+    m_shadowCasterPreparedVisits = 0;
+    // The per-frame loop records each resolved slot once, so this never grows there.
+    m_resolvedAnchorSlots.reserve(m_anchorChunks.size());
+    m_staticPropCachePopulation = registry.view<const Components::StaticMeshComponent>().size();
+}
+
+void GBufferPass::index_tree_region(StaticPropRegionKey key) {
     // Canonical content order: matrix components, base path, then material. This is
     // independent of registry ids, insertion order, hashes and mesh arrival timing.
     // Exact duplicates are interchangeable: every draw-affecting property is equal.
     std::vector<std::size_t> order;
-    order.reserve(m_staticPropCache.size());
-    for (std::size_t i = 0; i < m_staticPropCache.size(); ++i) {
-        const auto& cp = m_staticPropCache[i];
-        bool finite = cp.impostorTree;
+    FarTileVisibility::Roots roots;
+    bool rooted = false;
+    for (const auto i : m_staticPropIndex.Slots(key)) {
+        auto& cp = m_staticPropCache[i];
+        if (!cp.impostorTree)
+            continue;
+        cp.impostorLeaf = cp.leafPart;
+        if (cp.authoredTree) {
+            roots.Include(cp.position);
+            rooted = true;
+        }
+        bool finite = true;
         for (int column = 0; column < 4; ++column)
             for (int row = 0; row < 4; ++row)
                 finite = finite && std::isfinite(cp.model[column][row]);
@@ -1747,13 +1924,11 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         }
         items.push_back({.position = {cp.position.x, cp.position.z}, .key = rank, .prop = index});
     }
-    m_treeCasterIndex->Build(std::move(items));
-    m_shadowCasterGroups.clear();
-    m_shadowCasterPositions.clear();
-    m_shadowCasterPreparedVisits = 0;
-    // The per-frame loop records each resolved slot once, so this never grows there.
-    m_resolvedAnchorSlots.reserve(m_anchorChunks.size());
-    m_staticPropCachePopulation = registry.view<const Components::StaticMeshComponent>().size();
+    m_treeCasterIndex->Build(key, std::move(items));
+    if (rooted)
+        m_mesh_preparation->regionRoots.insert_or_assign(key, roots);
+    else
+        m_mesh_preparation->regionRoots.erase(key);
 }
 
 const Mesh* GBufferPass::held_mesh(const CachedStaticProp& prop, int level) const {
@@ -1932,11 +2107,11 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                                     const glm::vec3& cameraPos,
                                     const glm::vec4 (&frustum_planes)[6]) {
     if (!PerformanceLevers().Enabled(PerfLever::StaticPropSpatial)) {
-        // Bound: one index per cached prop, rebuilt only when the population size changes.
-        if (m_staticPropAllCandidates.size() != m_staticPropCache.size()) {
-            m_staticPropAllCandidates.resize(m_staticPropCache.size());
-            std::iota(
-                m_staticPropAllCandidates.begin(), m_staticPropAllCandidates.end(), std::size_t{0});
+        // Bound: one index per cached prop, rebuilt only when the cache changes.
+        if (m_staticPropAllCandidates.empty()) {
+            for (std::size_t i = 0; i < m_staticPropCache.size(); ++i)
+                if (m_staticPropCache[i].entity != entt::null)
+                    m_staticPropAllCandidates.push_back(i);
         }
         m_staticPropWork = {.cells = 0, .instances = m_staticPropAllCandidates.size()};
         return m_staticPropAllCandidates;
@@ -1950,19 +2125,27 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                                                                input.tree_impostor_center.z,
                                                                input.tree_impostor_radius});
     const bool allLodBounds = ctx.temporal_resolve && ctx.lod_crossfade_all;
-    if (!m_staticPropIndexValid || m_staticPropImpostorBounds != impostorBounds ||
-        m_allLodBounds != allLodBounds ||
-        m_staticPropIndexGeneration != m_mesh_preparation->generation) {
+    const bool staleBounds = !m_staticPropIndexValid ||
+                             m_staticPropImpostorBounds != impostorBounds ||
+                             m_allLodBounds != allLodBounds ||
+                             m_staticPropIndexGeneration != m_mesh_preparation->generation;
+    if (staleBounds || m_staticPropIndex.dirty()) {
         if (ctx.frozen_replay)
             throw std::logic_error("Replay cannot rebuild static spatial bounds");
-        m_staticPropIndex = BuildStaticPropSpatialIndex(
-            m_staticPropCache,
-            [&](const auto& cp, int lod) {
-                return resolve_static_prop_lod(ctx, input, cp, lod)->second.first;
-            },
-            input.tree_impostor_center,
-            input.tree_impostor_radius,
-            allLodBounds);
+        if (staleBounds)
+            m_staticPropIndex.InvalidateAll();
+        m_staticPropIndexValid = false;
+        m_staticPropIndex.RebuildDirty([&](const std::vector<std::size_t>& slots) {
+            return BuildStaticPropSpatialIndex(
+                m_staticPropCache,
+                slots,
+                [&](const auto& cp, int lod) {
+                    return resolve_static_prop_lod(ctx, input, cp, lod)->second.first;
+                },
+                input.tree_impostor_center,
+                input.tree_impostor_radius,
+                allLodBounds);
+        });
         m_allLodBounds = allLodBounds;
         m_staticPropImpostorBounds = impostorBounds;
         m_staticPropIndexGeneration = m_mesh_preparation->generation;
@@ -2518,7 +2701,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     UploadStaticFrameUniforms(
         shader, ctx, input, static_proj, static_view, static_taau_jit, m_specular_aa);
     if (auto* probe = PerfLeverProbe::current) {
-        probe->prop_population = m_staticPropCache.size();
+        probe->prop_population = m_staticPropSlots.size();
         probe->prop_candidates = candidates.size();
         probe->prop_cells = m_staticPropWork.cells;
     }

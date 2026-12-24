@@ -209,9 +209,11 @@ set(CLIENT_INTERNAL_SOURCES
     # World (client-side)
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenOverride.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenPreview.cpp
-    # world-dressing placement computation (extracted from main_client's
-    # first-IN_GAME-frame scatter/wildlife bring-up; runs on a background job).
+    # ambient-wildlife placement, and the streamed tree/rock/bush scatter
     ${CMAKE_CURRENT_LIST_DIR}/WorldDressing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldScatter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldScatterContent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldScatterStreamer.cpp
 
     # UI
     ${CMAKE_CURRENT_LIST_DIR}/ui/CollectUiLayout.cpp
