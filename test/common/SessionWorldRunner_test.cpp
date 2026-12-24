@@ -4,6 +4,7 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SessionJoinLink.h"
 
+#include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_server/SessionGuest.h"
 
@@ -11,6 +12,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -61,6 +63,14 @@ protected:
     Trace host_trace;
     Trace guest_trace;
 
+    // The fixture's root holds only world generation data. Add the rest of what ships,
+    // with its founder list.
+    void ShipFounders() const {
+        namespace fs = std::filesystem;
+        fs::copy(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common",
+                 root.path() / "data/common",
+                 fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    }
     ServerWorldRunnerConfig Config() const {
         ServerWorldRunnerConfig config;
         config.root_path = root.root_string();
@@ -185,6 +195,22 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     guest->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+// Founders appear on the host's first tick, so the joining world must still be empty when
+// their checkpoint arrives.
+TEST_F(SessionWorldRunnerTest, AGuestJoinsAWorldWithTheShippedFounders) {
+    ShipFounders();
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    ASSERT_GT(host->CreatureCount(), 0u);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(80));
+    // One hash every ten ticks.
+    ExpectSameTraces(8);
 }
 
 // A new host process knows no memberships. The avatars that its saved world still holds

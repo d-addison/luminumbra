@@ -427,18 +427,17 @@ bool ServerWorldRunner::Boot() {
     // validated and every voxel field uses the authoritative CPU generator.
 
     bool world_ready = false;
+    if (m_config.body_plan && !PrepareBodyPlan()) {
+        m_bootError = "Invalid body plan or roster";
+        return false;
+    }
+    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
     if (m_config.joins_session) {
+        // The checkpoint fills this world, so it stays empty and never opens a save.
         m_config.autosave_interval_ticks = 0;
         world_ready =
             m_session->CreateTransientWorld(m_config.world_name, m_config.seed, m_config.preset);
-    } else if (m_config.body_plan) {
-        if (!PrepareBodyPlan()) {
-            m_bootError = "Invalid body plan or roster";
-            return false;
-        }
-    }
-    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
-    if (transient) {
+    } else if (transient) {
         m_config.autosave_interval_ticks = 0;
         world_ready = m_session->CreateTransientWorld(
             m_config.world_name,
