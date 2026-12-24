@@ -1211,9 +1211,10 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     EXPECT_GT(std::abs(grained[3] - wall[3]), .005f);
     EXPECT_EQ(grained[0], wall[0]) << "grain must not repaint the material";
     EXPECT_GT(readTarget(GL_COLOR_ATTACHMENT1)[0], smooth[0] + .05f);
-    // Turn the view so the eye sees the wall at a slant rather than edge on.
+    // Turn the view so the eye is in front of the wall, at a slant. The other
+    // way round it is behind the wall, where there is no parallax to see.
     constexpr float c = .70710678f;
-    constexpr std::array<float, 9> slant{c, 0, -c, 0, 1, 0, c, 0, c};
+    constexpr std::array<float, 9> slant{c, 0, c, 0, 1, 0, -c, 0, c};
     glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, slant.data());
     const auto flat = tile(0, 1, 0, 0);
     glUniform4f(Uniform("u_grainRelief"), 0, .1f, 8, 1);
