@@ -1,6 +1,8 @@
 #pragma once
 
 #include "app/EcotopePreviewPanel.h"
+#include "app/HeldDraws.h"
+#include "app/JoinedDraws.h"
 #include "app/KitBrowser.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "rendering/ClusterLod.h"
@@ -20,11 +22,15 @@ public:
                     bool visible,
                     bool sceneCapture,
                     const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
-    // True when the world draws reached the renderer.
+    // True when the world draws reached the renderer. `held` adds what is in the hands.
     bool Submit(Rendering::RenderPipeline& renderer,
                 const Rendering::Camera& camera,
                 std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
-                std::shared_ptr<const Rendering::StaticDrawSnapshot> world = {});
+                std::shared_ptr<const Rendering::StaticDrawSnapshot> world = {},
+                HeldDraws* held = nullptr);
+    // KitBrowser::Part, for the host. Reads the installed kits on first use.
+    std::optional<KitPlacement>
+    Part(const std::string& key, const std::string& id, const std::string& pin);
 
 private:
     void Load();
@@ -37,6 +43,7 @@ private:
     EcotopePreviewPanel region;
     bool worldPreview = false;
     Rendering::ClusterLod ground;
+    JoinedDraws previewed, combined;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;

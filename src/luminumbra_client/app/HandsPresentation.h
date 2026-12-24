@@ -25,15 +25,17 @@ namespace Luminumbra::Client::App {
 
 class HandsPresentation {
 public:
-    // Call it once per frame after the ticks and the camera, before `parts` takes its snapshot.
-    // Moves the held parts and returns the sounds that began. `own` is the body behind the
-    // camera, or empty when the camera is elsewhere. `profile` is the one of the players.
+    // Call it once per frame after the ticks. Returns the sounds that began. `profile` is the
+    // one of the players, and `parts` knows what the items are made of.
     [[nodiscard]] std::vector<Audio::WorldSound>
     Update(world::GameSession& session,
            const luminumbra::body::BodyProfile& profile,
-           const std::optional<luminumbra::body::BodyKey>& own,
-           const Rendering::Camera& camera,
-           KitGroundDraws& parts);
+           const KitGroundDraws& parts);
+    // Where every held item is, by the arms of the last Update. `own` is the body behind the
+    // camera, or empty when the camera is elsewhere.
+    [[nodiscard]] std::vector<HeldPart> Held(const world::GameSession& session,
+                                             const std::optional<luminumbra::body::BodyKey>& own,
+                                             const Rendering::Camera& camera) const;
     // The world is gone. What the next one did before it was shown stays silent.
     void Forget();
 

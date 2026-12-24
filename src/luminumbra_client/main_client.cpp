@@ -4709,6 +4709,7 @@ int main(int argc, char* argv[]) {
     // ground object path, with the same rules as any other ground spawn.
     KitGroundDraws kitGround;
     Luminumbra::Client::App::HandsPresentation hands;
+    JoinedDraws worldDraws;
     std::uint64_t placedGroundId = 0;
     const auto placeKitItem = luminumbra::game::PlaceKitItems(
         [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
@@ -4728,6 +4729,16 @@ int main(int argc, char* argv[]) {
         kitGround.Track(placedGroundId, request);
         return true;
     });
+    // After a load nothing was placed here, so the item type names the part.
+    HeldDraws heldDraws([&](std::uint32_t type) -> std::optional<KitPlacement> {
+        const auto part = luminumbra::game::KitItemJoin::Load(root_dir).PartOf(type);
+        return part ? kitBrowser.Part(part->bundle, part->part, part->pin) : std::nullopt;
+    });
+    const auto showHeld = [&] {
+        const auto own =
+            g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
+        heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+    };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
@@ -6616,14 +6627,12 @@ int main(int argc, char* argv[]) {
                 g_app.audio.caves.drawn = false;
             }
             if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
-                const auto own = g_localPlayer->Walking()
-                                     ? std::optional(g_localPlayer->State().key)
-                                     : std::nullopt;
-                for (auto& sound : hands.Update(
-                         *gameSession, g_localPlayer->Profile(), own, *g_camera, kitGround))
+                for (auto& sound : hands.Update(*gameSession, g_localPlayer->Profile(), kitGround))
                     g_app.audio.world.handed.push_back(std::move(sound));
+                showHeld();
             } else if (!gameSession) {
                 hands.Forget();
+                heldDraws.Clear();
             }
             kitBrowser.BeginFrame(
                 renderPipeline,
@@ -8308,13 +8317,17 @@ int main(int argc, char* argv[]) {
                         const bool caveInFrame = cave != nullptr;
                         g_app.hearthDraws.Frame(hearths.All(), g_camera->Position);
                         cave = g_app.hearthDraws.AddTo(std::move(cave));
+                        // The ticks and the camera moved since the frame began.
+                        if (g_localPlayer)
+                            showHeld();
                         const bool shown = kitBrowser.Submit(
                             renderPipeline,
                             *g_camera,
                             kitGround.Snapshot(&gameSession->GetGroundObjects()),
-                            AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
+                            worldDraws.Join(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
                                                              g_camera->Position),
-                                            cave));
+                                            cave),
+                            &heldDraws);
                         caves.drawn = shown && caveInFrame;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());

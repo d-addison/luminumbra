@@ -36,6 +36,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HeldDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp

@@ -4,7 +4,6 @@
 #include "world/GroundObjectStore.h"
 
 #include <algorithm>
-#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +20,7 @@ struct KitLanding {
 // A part in somebody's hand, at the middle of the grip.
 struct HeldPart {
     std::uint64_t id = 0;
+    std::uint32_t type = 0; // The saved item type. It names the model after a load.
     glm::dvec3 position{};
     float yaw = 0.0f; // radians about +y
     friend bool operator==(const HeldPart&, const HeldPart&) = default;
@@ -29,6 +29,14 @@ struct HeldPart {
 // Session-local presentation only. The ground store owns settlement and lifetime.
 class KitGroundDraws {
 public:
+    struct Part {
+        std::shared_ptr<const Rendering::StaticDrawSnapshot> draws;
+        glm::dvec3 pivot{}, position{};
+        std::string material;
+        bool falling = true; // A placed part starts off the ground.
+        bool carried = false;
+    };
+
     // Each landing once.
     [[nodiscard]] std::vector<KitLanding> TakeLandings() {
         return std::exchange(landings, {});
@@ -41,13 +49,15 @@ public:
     }
 
     // The parts that are in a hand now, until the next call. They keep their looks while they are
-    // off the ground.
+    // off the ground, but HeldDraws draws them.
     void SetHeld(std::vector<HeldPart> now) {
-        std::erase_if(now, [&](const HeldPart& one) { return !parts.contains(one.id); });
-        if (now == held)
-            return;
         held = std::move(now);
-        snapshot.reset();
+    }
+
+    // Null for an object that no part stands for.
+    [[nodiscard]] const Part* Tracked(std::uint64_t id) const {
+        const auto part = parts.find(id);
+        return part == parts.end() ? nullptr : &part->second;
     }
 
     // Empty for an object that no part stands for, or a part that names no material.
@@ -70,8 +80,8 @@ public:
             const auto hand = std::ranges::find(held, it->first, &HeldPart::id);
             if (!object && hand != held.end()) {
                 it->second.position = hand->position;
-                it->second.yaw = hand->yaw;
-                it->second.carried = true;
+                if (!std::exchange(it->second.carried, true))
+                    snapshot.reset();
                 ++it;
                 continue;
             }
@@ -84,7 +94,6 @@ public:
             if (std::exchange(it->second.carried, false)) {
                 // Putting down has a sound of its own. Only a throw comes to rest elsewhere.
                 it->second.falling = glm::distance(it->second.position, position) > 2.5;
-                it->second.yaw = 0.0f;
                 snapshot.reset();
             }
             if (it->second.position != position) {
@@ -95,23 +104,22 @@ public:
                 landings.push_back({it->first, it->second.material, position});
             ++it;
         }
-        if (parts.empty())
+        const auto resting = [](const auto& entry) {
+            return !entry.second.carried;
+        };
+        if (std::ranges::none_of(parts, resting))
             snapshot.reset();
         else if (!snapshot) {
             auto next = std::make_shared<Rendering::StaticDrawSnapshot>();
             next->revision = ++revision;
             for (const auto& [id, part] : parts) {
+                if (part.carried)
+                    continue;
                 const auto offset = part.position - part.pivot;
                 auto placement = Rendering::kStaticIdentity;
-                // Turned about the pivot, then moved from there.
-                const double c = std::cos(part.yaw), s = std::sin(part.yaw);
-                placement[0] = c;
-                placement[2] = -s;
-                placement[8] = s;
-                placement[10] = c;
-                placement[12] = part.position.x - c * part.pivot.x - s * part.pivot.z;
+                placement[12] = offset.x;
                 placement[13] = offset.y;
-                placement[14] = part.position.z + s * part.pivot.x - c * part.pivot.z;
+                placement[14] = offset.z;
                 const auto moved = Rendering::PlaceStaticDraws(
                     *part.draws, "ground_" + std::to_string(id), placement, revision);
                 // Settlement preserves per-instance variation and translates the story waterline.
@@ -129,14 +137,6 @@ public:
     }
 
 private:
-    struct Part {
-        std::shared_ptr<const Rendering::StaticDrawSnapshot> draws;
-        glm::dvec3 pivot, position;
-        std::string material;
-        bool falling = true; // A placed part starts off the ground.
-        bool carried = false;
-        float yaw = 0.0f;
-    };
     std::vector<KitLanding> landings;
     std::vector<HeldPart> held;
     std::map<std::uint64_t, Part> parts;

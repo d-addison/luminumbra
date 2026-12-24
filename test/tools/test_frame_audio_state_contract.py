@@ -124,8 +124,8 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         tick = source.index("g_app.audio.caveLive.Tick(")
         frame = source.index("cave = caves.Frame(", tick)
         submit = source.index("kitBrowser.Submit(", frame)
-        self.assertIn("AppendCaveDraws(g_app.kits.Draws(", source[submit:submit + 600])
-        self.assertIn("cave));", source[submit:submit + 600])
+        self.assertIn("worldDraws.Join(g_app.kits.Draws(", source[submit:submit + 600])
+        self.assertIn("cave),", source[submit:submit + 600])
         state = read(APP / "FrameAudioState.h")
         self.assertIn("caveLive.Reset();", state)
 

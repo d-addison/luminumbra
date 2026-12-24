@@ -52,9 +52,7 @@ void HandsPresentation::Forget() {
 
 std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& session,
                                                          const body::BodyProfile& profile,
-                                                         const std::optional<body::BodyKey>& own,
-                                                         const Rendering::Camera& camera,
-                                                         KitGroundDraws& parts) {
+                                                         const KitGroundDraws& parts) {
     std::vector<Audio::WorldSound> sounds;
     for (auto& arm : m_arms)
         arm.seen = false;
@@ -80,7 +78,12 @@ std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& ses
     std::erase_if(m_arms, [](const Arm& arm) { return !arm.seen; });
 
     Hear(session, parts, sounds);
+    return sounds;
+}
 
+std::vector<HeldPart> HandsPresentation::Held(const world::GameSession& session,
+                                              const std::optional<body::BodyKey>& own,
+                                              const Rendering::Camera& camera) const {
     std::vector<HeldPart> held;
     for (const auto& item : session.BodyCustody()) {
         const auto& object = item.object;
@@ -89,6 +92,7 @@ std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& ses
             continue;
         HeldPart part;
         part.id = object.key.id;
+        part.type = object.type;
         const auto arm = std::ranges::find(m_arms, object.parent, &Arm::key);
         const float across = arm == m_arms.end() ? 0.0f : Across(arm->melee);
         const bool guard = arm != m_arms.end() && arm->melee.guard != 0;
@@ -105,8 +109,7 @@ std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& ses
         }
         held.push_back(part);
     }
-    parts.SetHeld(std::move(held));
-    return sounds;
+    return held;
 }
 
 void HandsPresentation::Hear(world::GameSession& session,

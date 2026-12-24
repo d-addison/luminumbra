@@ -31,6 +31,14 @@ std::string Read(const fs::path& file, std::size_t limit = 16u * 1024 * 1024) {
     return bytes;
 }
 
+// The item origin of a prop, in part space.
+glm::dvec3 Pivot(const KitProp& prop) {
+    glm::dvec3 pivot = glm::make_vec3(prop.bench.origin.data());
+    for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i)
+        pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
+    return pivot;
+}
+
 std::span<const std::uint8_t> Bytes(const std::string& bytes) {
     return {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
 }
@@ -364,6 +372,30 @@ KitBrowser::LoadLod(const std::string& key, const std::string& part, std::size_t
     return candidate;
 }
 
+std::optional<KitPlacement>
+KitBrowser::Part(const std::string& key, const std::string& part, const std::string& pin) const {
+    if (const auto refusal = residency.diagnostics.find(key);
+        refusal != residency.diagnostics.end())
+        throw std::invalid_argument(refusal->second);
+    const auto kit = kits.find(key);
+    if (kit == kits.end() || kit->second.pin != pin)
+        return std::nullopt;
+    const auto entry = kit->second.manifest.parts.find(part);
+    if (entry == kit->second.manifest.parts.end() || !entry->second.prop)
+        return std::nullopt;
+    const auto& prop = *entry->second.prop;
+    // The preview places with this seed too.
+    return KitPlacement{
+        key,
+        kit->second.manifest.kitId,
+        part,
+        pin,
+        Pivot(prop),
+        Rendering::PlaceStaticDraws(
+            *LoadLod(key, part, 0), "placed", Rendering::kStaticIdentity, 1, {prop.variation, 0}),
+        prop.materialId};
+}
+
 void KitBrowser::Select(const std::string& key,
                         const std::string& part,
                         std::size_t level,
@@ -381,10 +413,7 @@ void KitBrowser::Select(const std::string& key,
     if (entry.prop.has_value()) {
         const auto& prop = *entry.prop;
         appearance = {prop.variation, seed};
-        pivot = glm::make_vec3(prop.bench.origin.data());
-        for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i) {
-            pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
-        }
+        pivot = Pivot(prop);
     }
     selectedKit = key;
     selectedPart = part;

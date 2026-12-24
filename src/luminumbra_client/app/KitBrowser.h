@@ -84,6 +84,10 @@ public:
     // refused, or when the compiled generation does not match the pinned GLB.
     [[nodiscard]] std::shared_ptr<const Rendering::StaticDrawSnapshot>
     LoadLod(const std::string& key, const std::string& part, std::size_t level) const;
+    // A prop part as Place would hand it over at its own pivot, without a preview. Empty when
+    // no such prop is installed under `pin`. Throws when the kit was refused.
+    [[nodiscard]] std::optional<KitPlacement>
+    Part(const std::string& key, const std::string& part, const std::string& pin) const;
     void Select(const std::string& key,
                 const std::string& part,
                 std::size_t level = 0,
