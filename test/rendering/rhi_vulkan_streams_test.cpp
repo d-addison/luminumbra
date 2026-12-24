@@ -181,8 +181,9 @@ TEST_F(RhiVulkanStreams, DrawsThePlantsThatAComputeProgramPlaced) {
             camera.Position,
             FoliagePass::Preparation::Complete);
         EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
-        ASSERT_EQ(plants.execute(context, camera, {.cull_enabled = 1}), 1u)
-            << draws->last_refusal();
+        // The number of plants stays unknown until a readback, so this returns zero.
+        plants.execute(context, camera, {.cull_enabled = 1});
+        ASSERT_EQ(plants.last_draw_calls(), 1u) << draws->last_refusal();
         const auto [left, right] = covered<Half>(lit);
         EXPECT_GT(x < 0 ? left : right, 20u);
         EXPECT_EQ(x < 0 ? right : left, 0u);
