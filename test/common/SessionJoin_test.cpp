@@ -214,12 +214,19 @@ protected:
                    std::optional<SessionResume> resume,
                    LinkFaults faults = {},
                    std::uint64_t fingerprint = kFingerprint) {
-        auto& client = Join(faults, fingerprint, std::move(resume));
+        auto& client = Join(faults, fingerprint, resume);
         client.world = old.world;
         return client;
     }
     Client& Return(const Client& old, LinkFaults faults = {}) {
         return Return(old, old.join->resume(), faults);
+    }
+    static SessionResume ResumeOf(const Client& client) {
+        const auto resume = client.join->resume();
+        if (resume)
+            return *resume;
+        ADD_FAILURE() << "The player has nothing to return with";
+        return {};
     }
     static void Break(Client& client) {
         client.link->open[1] = false;
@@ -233,7 +240,7 @@ protected:
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
         settings.rock_kit = player_rock_kit;
-        settings.resume = std::move(resume);
+        settings.resume = resume;
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
         EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(client.link, 0)));
@@ -500,7 +507,7 @@ TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(owner); }));
 
     // The host sees the lost link, a new player and a false claim in the same Poll.
-    auto forged = owner.join->resume().value_or(SessionResume{});
+    auto forged = ResumeOf(owner);
     forged.credential[0] ^= 1;
     forged.entered = false;
     Break(owner);
@@ -742,7 +749,7 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
     client->input = 5;
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
     ASSERT_NO_FATAL_FAILURE(Steps(20));
-    const auto secret = client->join->resume()->credential;
+    const auto secret = ResumeOf(*client).credential;
     for (int round = 1; round <= 5; ++round) {
         SCOPED_TRACE(round);
         Break(*client);
@@ -764,7 +771,7 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
         EXPECT_NE(world.avatars.at(2).place, place);
         ExpectOneAvatar(2, round);
         ExpectSame(*client);
-        EXPECT_EQ(client->join->resume()->credential, secret);
+        EXPECT_EQ(ResumeOf(*client).credential, secret);
     }
     EXPECT_EQ(checkpoints, 1);
     EXPECT_EQ(host->status().suspended, 0u);
@@ -820,9 +827,9 @@ TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
     // A process that lost its world only has its credential.
     Break(expired);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
-    auto resume = expired.join->resume();
-    ASSERT_TRUE(resume);
-    resume->completed_tick = resume->completed_hash = 0;
+    auto resume = ResumeOf(expired);
+    ASSERT_NE(resume.player, 0u);
+    resume.completed_tick = resume.completed_hash = 0;
     auto& empty = Return(expired, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(empty); }));
     EXPECT_EQ(empty.restores, 1);
@@ -830,7 +837,7 @@ TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
     // A tick that the host has not reached is not believed.
     Break(empty);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
-    resume->completed_tick = world.tick + 1000;
+    resume.completed_tick = world.tick + 1000;
     auto& ahead = Return(empty, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(ahead); }));
     EXPECT_EQ(ahead.restores, 1);
@@ -851,12 +858,12 @@ TEST_F(SessionJoinTest, ReturningPlayerWithAnotherWorldGetsACheckpoint) {
         auto& client = Join();
         ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
         ASSERT_NO_FATAL_FAILURE(
-            Until([&] { return (client.join->resume()->completed_hash != 0) == hashed; }));
+            Until([&] { return (ResumeOf(client).completed_hash != 0) == hashed; }));
         Break(client);
         ++client.world.mixed;
-        auto resume = client.join->resume();
+        auto resume = ResumeOf(client);
         if (hashed)
-            resume->completed_hash = client.world.Hash();
+            resume.completed_hash = client.world.Hash();
         auto& back = Return(client, resume);
         ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
         EXPECT_EQ(back.restores, 1);
@@ -890,7 +897,7 @@ TEST_F(SessionJoinTest, WrongCredentialsAndConfigurationsCannotReturn) {
     Start();
     auto& client = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
-    const auto good = *client.join->resume();
+    const auto good = ResumeOf(client);
     auto wrong = good, unknown = good, blank = good;
     wrong.credential[31] ^= 1;
     unknown.player = 77;
@@ -922,7 +929,7 @@ TEST_F(SessionJoinTest, AReturnProvesTheCredentialWithoutSendingIt) {
     Start();
     auto& client = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
-    const auto resume = *client.join->resume();
+    const auto resume = ResumeOf(client);
     const auto& secret = resume.credential;
     const auto carries = [&](const Client& on) {
         for (const auto& side : on.link->sent)
@@ -938,7 +945,7 @@ TEST_F(SessionJoinTest, AReturnProvesTheCredentialWithoutSendingIt) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_FALSE(carries(back));
-    EXPECT_EQ(back.join->resume()->credential, secret);
+    EXPECT_EQ(ResumeOf(back).credential, secret);
 
     // The recorded return is of no use on another connection.
     auto copied = std::make_shared<LinkState>();
@@ -979,7 +986,7 @@ TEST_F(SessionJoinTest, AReturnChecksTheHostToo) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
     Break(client);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
-    const auto resume = *client.join->resume();
+    const auto resume = ResumeOf(client);
     for (const bool returning : {true, false}) {
         SCOPED_TRACE(returning);
         Client victim;

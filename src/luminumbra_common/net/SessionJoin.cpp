@@ -148,7 +148,7 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
         SessionProof proof;
         if (!DecodeSessionProof(frame, proof))
             return refuse(SessionJoinRefusal::Protocol);
-        Readmit(connection, proof);
+        Readmit(connection, *connection.request, proof);
         return false;
     }
     SessionJoinRequest request;
@@ -198,8 +198,9 @@ void SessionJoinHost::Attach(Member& member, Connection& connection) {
     member.verified = 0;
 }
 
-void SessionJoinHost::Readmit(Connection& connection, const SessionProof& proof) {
-    const auto request = *connection.request;
+void SessionJoinHost::Readmit(Connection& connection,
+                              const SessionJoinRequest& request,
+                              const SessionProof& proof) {
     const auto found = m_members.find(request.player);
     const bool known = found != m_members.end() && !found->second.departing;
     // An unknown player costs the same work and gets the same answer.
@@ -671,7 +672,7 @@ std::optional<SessionResume> SessionJoinClient::resume() const {
     if (m_hasWorld) {
         result.completed_tick = m_completed;
         if (m_verified && m_verified->tick == m_completed)
-            result.completed_hash = *m_verified->hash;
+            result.completed_hash = m_verified->hash.value_or(0);
         else if (m_request.completed_tick == m_completed)
             result.completed_hash = m_request.completed_hash;
     }

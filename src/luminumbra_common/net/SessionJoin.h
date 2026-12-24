@@ -196,7 +196,8 @@ private:
     void Admit(Connection& connection);
     // False once the connection belongs to a member or is refused.
     [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
-    void Readmit(Connection& connection, const SessionProof& proof);
+    void
+    Readmit(Connection& connection, const SessionJoinRequest& request, const SessionProof& proof);
     [[nodiscard]] SessionJoinAccept Answer(std::uint64_t player, const Member& member) const;
     void Attach(Member& member, Connection& connection);
     void Receive(Member& member);
