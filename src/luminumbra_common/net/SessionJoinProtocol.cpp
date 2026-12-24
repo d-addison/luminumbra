@@ -135,6 +135,11 @@ bool ValidAccept(const SessionJoinAccept& message) {
                ? message.piece_bytes == 0
                : message.piece_bytes != 0 && message.piece_bytes <= kMaxJoinPieceBytes;
 }
+
+bool ValidPreset(std::string_view preset) {
+    return !preset.empty() && preset.size() <= kMaxWorldPresetBytes &&
+           std::ranges::all_of(preset, [](char c) { return c >= ' ' && c <= '~'; });
+}
 } // namespace
 
 const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
@@ -175,7 +180,7 @@ const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
 
 std::optional<SessionJoinTag> PeekSessionJoinTag(Bytes frame) {
     if (frame.empty() || frame[0] < static_cast<std::uint8_t>(SessionJoinTag::Request) ||
-        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::Proof))
+        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::World))
         return std::nullopt;
     return static_cast<SessionJoinTag>(frame[0]);
 }
@@ -432,6 +437,35 @@ bool DecodeSessionProof(Bytes frame, SessionProof& out) {
     Reader in(frame, SessionJoinTag::Proof);
     in.secret(out);
     return in.end();
+}
+
+SessionFrame EncodeSessionAsk() {
+    return Writer(SessionJoinTag::Ask).finish();
+}
+
+bool DecodeSessionAsk(Bytes frame) {
+    return Reader(frame, SessionJoinTag::Ask).end();
+}
+
+SessionFrame EncodeSessionWorld(const SessionWorldInfo& world) {
+    if (!ValidPreset(world.preset))
+        return {};
+    Writer out(SessionJoinTag::World);
+    out.put(world.version);
+    out.put(world.seed);
+    out.put(static_cast<std::uint8_t>(world.preset.size()));
+    out.text(world.preset);
+    return out.finish();
+}
+
+bool DecodeSessionWorld(Bytes frame, SessionWorldInfo& out) {
+    Reader in(frame, SessionJoinTag::World);
+    out.version = in.get<std::uint16_t>();
+    out.seed = in.get<std::uint64_t>();
+    const auto size = in.get<std::uint8_t>();
+    in.require(size <= kMaxWorldPresetBytes);
+    out.preset = in.text(size);
+    return in.end() && ValidPreset(out.preset);
 }
 
 } // namespace Luminumbra::Net

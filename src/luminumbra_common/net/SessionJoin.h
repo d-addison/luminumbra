@@ -61,6 +61,8 @@ struct SessionJoinLimits {
     std::uint64_t input_hold_ticks = 15;
     // How long a lost player keeps its avatar and its place. Zero keeps nothing.
     std::uint64_t reserve_ticks = 9000;
+    // The same for a player that came back with a saved world, from the start of the host.
+    std::uint64_t restart_reserve_ticks = 54000;
     // How long a refused connection stays open so that its peer can read the reason.
     std::uint64_t close_ticks = 30;
     // Accepts links that show the credential and the world to anybody between the two ends.
@@ -87,6 +89,22 @@ struct SessionJoinHostHooks {
     std::function<bool(std::uint64_t player, std::vector<std::uint8_t>& spawn)> spawn;
 };
 
+// A player with an avatar, as a saved world remembers it. The credential is not in it: the host
+// makes it again from its secret and the salt.
+struct SessionSavedMember {
+    std::uint64_t player = 0;
+    std::uint32_t epoch = 0;
+    bool suspended = false;
+    bool departing = false;
+    SessionCredential salt{};
+};
+struct SessionSavedMembers {
+    // Ids are never given twice, so a stale credential cannot name another player.
+    std::uint64_t next_player = 0;
+    // Ascending by player.
+    std::vector<SessionSavedMember> members;
+};
+
 struct SessionJoinHostConfig {
     std::uint64_t fingerprint = 0;
     std::uint64_t rock_kit = 0;
@@ -96,6 +114,11 @@ struct SessionJoinHostConfig {
     std::size_t host_players = 1;
     std::uint64_t completed_tick = 0;
     SessionJoinLimits limits;
+    // With a secret the members can be saved and return to a later host with the same one.
+    std::optional<SessionCredential> secret = std::nullopt;
+    SessionSavedMembers saved = {};
+    // Told to anybody who asks. It is what discovery announces too.
+    SessionWorldInfo world = {};
 };
 
 struct SessionJoinStatus {
@@ -144,6 +167,9 @@ public:
     // Refuses one player. An avatar in the world departs in the next tick.
     void Remove(std::uint64_t player, SessionJoinRefusal reason = SessionJoinRefusal::Closed);
 
+    // The players whose avatars are in the world now. Without a secret there are none.
+    [[nodiscard]] SessionSavedMembers Save() const;
+
     [[nodiscard]] SessionJoinStatus status() const;
     [[nodiscard]] std::uint64_t completed_tick() const {
         return m_completed;
@@ -165,6 +191,9 @@ private:
     struct Member {
         std::shared_ptr<ILockstepTransport> link;
         SessionCredential credential{};
+        SessionCredential salt{};
+        // How long the place is kept after `lost`.
+        std::uint64_t reserve = 0;
         // The answer to the latest return.
         std::optional<SessionProof> proof;
         Phase phase = Phase::AwaitCheckpoint;
@@ -209,6 +238,10 @@ private:
     };
     using Members = std::map<std::uint64_t, Member>;
 
+    void RestoreMembers();
+    // The credential of a player, made from the host secret when there is one.
+    [[nodiscard]] SessionCredential MakeCredential(std::uint64_t player,
+                                                   const SessionCredential& salt) const;
     void Admit(Connection& connection);
     // False once the connection belongs to a member or is refused.
     [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
@@ -221,6 +254,8 @@ private:
     void Refuse(std::shared_ptr<ILockstepTransport> link,
                 SessionJoinRefusal reason,
                 std::string_view detail = {});
+    // Sends a last frame and gives the peer time to read it.
+    void Finish(std::shared_ptr<ILockstepTransport> link, const SessionFrame& frame);
     // Ends the membership. Lose only ends the connection of a player with an avatar.
     void Drop(Member& member, SessionJoinRefusal reason);
     void Lose(Member& member, SessionJoinRefusal reason);
@@ -356,6 +391,11 @@ public:
     }
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
+    }
+    // Size of the checkpoint that the host sends. Zero before the answer, and for a return
+    // that continues the player's own world.
+    [[nodiscard]] std::size_t checkpoint_bytes() const {
+        return m_accept.checkpoint_bytes;
     }
 
 private:

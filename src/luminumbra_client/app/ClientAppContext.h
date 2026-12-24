@@ -18,6 +18,7 @@
 #include "app/HearthDraws.h"
 #include "app/HearthLook.h"
 #include "app/PlaceMotes.h"
+#include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "app/WorldKits.h"
@@ -341,6 +342,9 @@ struct WorldDressingState {
     // Animals come from the session's founder list instead of the ambient ring.
     bool regionalWildlife = false;
     std::size_t wildlifeCursor = 0;
+    // The world is a visited one: its animals are simulated there and drawn from copies.
+    bool visitedWildlife = false;
+    VisitedAnimals visited;
     std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
     std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;
@@ -376,6 +380,11 @@ struct InteractionEdgeState {
     bool farmCycleSpecies = false;
     bool terraformDig = false;
     bool terraformFill = false;
+    // Only while visiting a world.
+    bool visitPickUp = false;
+    bool visitThrow = false;
+    bool visitEquip = false;
+    bool visitStrike = false;
     float waterProbeRing[5][2] = {
         {0.0f, 0.0f}, {4.0f, 0.0f}, {-4.0f, 0.0f}, {0.0f, 4.0f}, {0.0f, -4.0f}};
 };

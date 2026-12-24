@@ -42,6 +42,7 @@ imgui.ini
 
 # Local-only project data
 /worlds/saves/
+/multiplayer/
 /docs/internal/
 
 # OS files

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../net/ProtocolNegotiation.h"
 #include "../net/SessionJoin.h"
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
@@ -97,6 +98,9 @@ public:
     // Equal for two sessions that can exchange checkpoints: the same build, content,
     // configuration and modules. Register every module first. Throws like Capture's checks.
     [[nodiscard]] static std::uint64_t Fingerprint(const GameSession& session);
+    // As if this world ran in another build.
+    [[nodiscard]] static std::uint64_t Fingerprint(const GameSession& session,
+                                                   const Net::SessionProtocol& build);
 
     ~RuntimeCheckpoint();
     RuntimeCheckpoint(const RuntimeCheckpoint&) = delete;
@@ -107,6 +111,7 @@ private:
     struct FrozenRuntime;
     std::unique_ptr<FrozenRuntime> m_frozen;
     static std::string Configuration(const GameSession& session);
+    static std::string Configuration(const GameSession& session, const Net::SessionProtocol& build);
     // Why a checkpoint with this configuration cannot start here, or nothing when it can. Names
     // the components when they are the only difference.
     static std::string ConfigurationRefusal(std::string_view theirs, const GameSession& session);

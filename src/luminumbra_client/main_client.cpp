@@ -15,6 +15,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "WorldDressing.h" // background ambient-wildlife placement computation
 #include "WorldScatterContent.h"
 #include "WorldScatterStreamer.h"
+#include "app/ActiveSession.h"
 #include "app/AuthoringTools.h"
 #include "app/BackendRestart.h"
 #include "app/BodyTuning.h"
@@ -186,6 +187,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/rhi/ReadPixels.h"
 #include "rendering/rhi/Startup.h"
 #include "rendering/rhi/WindowHost.h"
+#include "session/VisitClient.h"
 #include "ui/FarWorldSettingMessage.h"
 #include "ui/GraphicsSettingsState.h"
 #include "ui/LightingSettingMessage.h"
@@ -1539,6 +1541,80 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
                          aim.z);
 }
 
+static const char* VisitActionSound(const PlayerVerbs& verbs,
+                                    const Luminumbra::Client::VisitClient::Answer& answer) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    switch (answer.kind) {
+        case Kind::Dig: {
+            auto* world = verbs.session.GetWorldSystem();
+            const float height = world->GetTerrainHeightAt(answer.at.x, answer.at.z);
+            return DigSound(world->SurfaceVertexMaterial(answer.at.x, answer.at.z, height));
+        }
+        case Kind::Fill:
+            return "terraform_place";
+        case Kind::Plant:
+            return "farm_plant";
+        case Kind::Water:
+            return "farm_water";
+        case Kind::Fertilize:
+            return "farm_fertilize";
+        case Kind::Harvest:
+            return "farm_harvest";
+        default:
+            return nullptr;
+    }
+}
+
+// The same keys in a visited world. Nothing changes here: the host decides, and its answer
+// arrives with a later tick.
+static void HandleVisitVerbs(const PlayerVerbs& verbs,
+                             Luminumbra::Client::VisitClient& visit,
+                             Luminumbra::Client::RmlUiManager* ui) {
+    using IA = Luminumbra::Client::InputAction;
+    using Kind = Luminumbra::world::SessionActionKind;
+    auto& hud = verbs.app.hud;
+    auto& held = verbs.app.interactions;
+    CycleFarmSpecies(verbs);
+    const auto& species = hud.game->farmSpecies.all();
+    const auto ask = [&](IA key, bool& previous, Kind kind) {
+        if (!verbs.Pressed(key, previous))
+            return;
+        std::string planted;
+        if (kind == Kind::Plant) {
+            if (species.empty())
+                return;
+            planted =
+                species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()]
+                    .id;
+        }
+        const glm::vec3 eye(verbs.camera.Position);
+        (void)visit.Act(kind, eye, verbs.camera.Front, planted);
+    };
+    ask(IA::FarmPlant, held.farmPlant, Kind::Plant);
+    ask(IA::FarmWater, held.farmWater, Kind::Water);
+    ask(IA::FarmFertilize, held.farmFertilize, Kind::Fertilize);
+    ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
+    ask(IA::TerrainDig, held.terraformDig, Kind::Dig);
+    ask(IA::TerrainFill, held.terraformFill, Kind::Fill);
+    ask(IA::Grab, held.visitPickUp, Kind::PickUp);
+    ask(IA::Throw, held.visitThrow, Kind::Throw);
+    ask(IA::Reload, held.visitEquip, Kind::Equip);
+    ask(IA::Melee, held.visitStrike, Kind::Strike);
+
+    while (const auto answer = visit.TakeAnswer()) {
+        if (!answer->text.empty() && ui)
+            ui->ShowMessage(answer->text);
+        if (answer->result != Luminumbra::world::SessionActionResult::Done)
+            continue;
+        if (const auto* sound = VisitActionSound(verbs, *answer))
+            verbs.Play(sound, answer->at);
+    }
+    if (const auto* hands = visit.hands()) {
+        hud.game->farming.seeds = hands->seeds;
+        hud.game->farming.harvests = hands->harvests;
+    }
+}
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
@@ -1550,13 +1626,19 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               Luminumbra::world::GameSession* gameSession,
                               ProcgenPlantState& g_procgen,
                               const UiInputRouter& inputRouter,
-                              double frame_seconds) {
+                              double frame_seconds,
+                              Luminumbra::Client::VisitClient* visit,
+                              Luminumbra::Client::RmlUiManager* ui) {
     if (!inputRouter.GameplayAllowed() || !player || currentState != GameState::IN_GAME ||
         scenario_config.active() || g_app.hud.paused || !gameSession || !g_camera)
         return;
     UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+    if (visit) {
+        HandleVisitVerbs(verbs, *visit, ui);
+        return;
+    }
     HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds));
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
@@ -2630,10 +2712,12 @@ int main(int argc, char* argv[]) {
              .state = &g_app.hearthLooks,
              .lights = &Luminumbra::Client::App::HearthLooks::Lights}))
         LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
-    std::unique_ptr<Luminumbra::world::GameSession> gameSession;
+    Luminumbra::Client::ActiveSession gameSession;
+    Luminumbra::Net::ServerBrowser serverBrowser;
+    // Null unless LUMIN_PLAY_TOGETHER switches hosting and joining on.
+    std::unique_ptr<Luminumbra::Client::VisitClient> together;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
-    Luminumbra::Net::ServerBrowser serverBrowser;
     std::unique_ptr<Luminumbra::Client::EnvironmentalAudioSystem> envAudio;
     InputCallbackBindings inputCallbackBindings;
     // UI hot reload: watches data/ui and reloads the active document on.rml/.rcss edits
@@ -2948,13 +3032,17 @@ int main(int argc, char* argv[]) {
         // systems.json defaults to Ladder; enabled:false explicitly requests Legacy.
         renderPipeline.set_far_world_mode(Luminumbra::Rendering::RequestedFarWorldMode(
             g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)));
+        // The producer serves the shown session, also a visited one: capturing reads the world
+        // and may wait for its jobs, but changes nothing that the host decides.
         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
             const Luminumbra::Rendering::RenderPipeline::FarSessionHost far_session_host{
-                .context = gameSession.get(),
+                .context = &gameSession,
                 .ready =
                     [](void* context, const Luminumbra::Systems::SHIELD_WorldSystem& world) {
-                        auto* session = static_cast<Luminumbra::world::GameSession*>(context);
-                        return session->GetWorldSystem() == &world &&
+                        const auto& active =
+                            *static_cast<Luminumbra::Client::ActiveSession*>(context);
+                        auto* session = active.get();
+                        return session && session->GetWorldSystem() == &world &&
                                session->IsSimulationTickBoundary();
                     },
                 .attach =
@@ -2963,7 +3051,7 @@ int main(int argc, char* argv[]) {
                        std::string& error,
                        std::shared_ptr<Luminumbra::World::FarWorldAuthorityProducer>& producer,
                        std::shared_ptr<const Luminumbra::Systems::SHIELD_WorldSystem>& world) {
-                        auto& session = *static_cast<Luminumbra::world::GameSession*>(context);
+                        auto& session = **static_cast<Luminumbra::Client::ActiveSession*>(context);
                         if (!session.EnableFarWorldAuthorityProducer(config, error))
                             return false;
                         const auto binding = session.AcquireFarWorldCaptureBinding();
@@ -2973,13 +3061,13 @@ int main(int argc, char* argv[]) {
                     },
                 .prepare =
                     [](void* context, bool& stream_wait_requested) {
-                        return static_cast<Luminumbra::world::GameSession*>(context)
+                        return (*static_cast<Luminumbra::Client::ActiveSession*>(context))
                             ->PumpFarWorldAuthorityCapture(
                                 /*prepare_only=*/true, &stream_wait_requested);
                     },
                 .fence =
                     [](void* context, bool paused) {
-                        static_cast<Luminumbra::world::GameSession*>(context)
+                        (*static_cast<Luminumbra::Client::ActiveSession*>(context))
                             ->FenceFarWorldAuthorityReads(paused);
                     },
                 .benchmark_warmup =
@@ -4368,6 +4456,10 @@ int main(int argc, char* argv[]) {
             Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
                 if (act == "resume") {
                     SetGamePaused(window, false);
+                } else if (act == "quit" && gameSession.visiting()) {
+                    // The host keeps the world. update_visit shows the menu.
+                    together->Leave();
+                    SetGamePaused(window, false);
                 } else if (act == "quit") {
                     if (!session_persistence_allowed())
                         return;
@@ -4460,6 +4552,8 @@ int main(int argc, char* argv[]) {
         else if (name == "player noclip") {
             if (gameStateManager.GetCurrentState() != GameState::IN_GAME || !g_localPlayer)
                 return Developer::CommandResult{false, "Requires a current player"};
+            if (gameSession.visiting())
+                return Developer::CommandResult{false, "The host moves the players"};
             if (!g_localPlayer->Host().ToggleNoclip())
                 return Developer::CommandResult{
                     false, "There is no room to stand here. Move to open space and try again."};
@@ -4533,7 +4627,7 @@ int main(int argc, char* argv[]) {
         if (!gameSession)
             return {Commands::Status::Unavailable, "Requires a loaded world"};
         // A lockstep client mirrors the server. A local change would fork its world.
-        if (scenario_config.networked_session_smoke()) {
+        if (scenario_config.networked_session_smoke() || gameSession.visiting()) {
             std::vector<std::string> tokens;
             const auto parsed = Commands::Registry::Tokenize(line, tokens);
             if (parsed.status != Commands::Status::Ok || tokens.empty())
@@ -4565,7 +4659,7 @@ int main(int argc, char* argv[]) {
     const auto placeKitItem = luminumbra::game::PlaceKitItems(
         [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
         [&](const luminumbra::game::ItemDefinition& item, const glm::dvec3& at) {
-            if (!gameSession)
+            if (!gameSession || gameSession.visiting())
                 return false;
             placedGroundId = gameSession->SpawnGroundObject(
                 item.type, Luminumbra::Vec3(glm::vec3(at)), item.despawn_after, item.payload);
@@ -4905,7 +4999,7 @@ int main(int argc, char* argv[]) {
                 window_host.clear();
                 const auto runtime_budget_begin = begin_budget_frame();
                 renderPipeline.begin_gpu_pass_timing_presentation();
-                renderPipeline.render_frame(gameSession->GetRegistry(),
+                renderPipeline.render_frame(gameSession.scene(),
                                             *gameSession->GetWorldSystem(),
                                             *g_camera,
                                             capture_delta_time,
@@ -5193,7 +5287,7 @@ int main(int argc, char* argv[]) {
             {
                 Attribution::StageTimer render_timer(entry_presentation_work.render, true);
                 const auto entry_budget_begin = begin_budget_frame();
-                renderPipeline.render_frame(gameSession->GetRegistry(),
+                renderPipeline.render_frame(gameSession.scene(),
                                             *world,
                                             *g_camera,
                                             0.0f,
@@ -5247,6 +5341,25 @@ int main(int argc, char* argv[]) {
         entry_presentation_work.nested_foliage += Attribution::foliage_total_ms() - foliage_before;
         return entry_presentation_gate.waiting();
     };
+    const auto bind_local_player = [&] {
+        auto& host = g_localPlayer->Host();
+        inputCallbackBindings.localBody = &host;
+        host.OnFocus(inputCallbackBindings.window_focused);
+        host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
+    };
+    // A return to the host can bring another body, so this also replaces a player view.
+    const auto follow_visiting_player = [&] {
+        if (g_localPlayer) {
+            if (g_localPlayer->Follow())
+                return;
+            release_player_controller();
+        }
+        std::string error; // No body yet: the next frame asks again.
+        g_localPlayer =
+            LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body(), error);
+        if (g_localPlayer)
+            bind_local_player();
+    };
     auto activate_loaded_world = [&]() {
         LUMINUMBRA_CORE_INFO("World generation phase complete. Entering world.");
 
@@ -5270,24 +5383,26 @@ int main(int argc, char* argv[]) {
         if (g_loading_visualizer) {
             g_loading_visualizer->EndVisualization();
         }
-        std::string playerError;
-        g_localPlayer = LocalBodySession::Create(
-            *gameSession,
-            *g_camera,
-            gameSession->ActiveRegionsEnabled() && gameSession->GetActiveRegionLedger().tick() > 0
-                ? gameSession->GetActiveRegionLedger().local_anchor()
-                : std::nullopt,
-            scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
-                                                     : LocalBodySession::Mode::Live,
-            playerError);
-        if (g_localPlayer) {
-            auto& host = g_localPlayer->Host();
-            inputCallbackBindings.localBody = &host;
-            host.OnFocus(inputCallbackBindings.window_focused);
-            host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
+        if (gameSession.visiting()) {
+            follow_visiting_player();
         } else {
-            LUMINUMBRA_CORE_ERROR("The player could not enter the world: {}", playerError);
-            glfwSetWindowShouldClose(window, GLFW_TRUE);
+            std::string playerError;
+            g_localPlayer = LocalBodySession::Create(
+                *gameSession,
+                *g_camera,
+                gameSession->ActiveRegionsEnabled() &&
+                        gameSession->GetActiveRegionLedger().tick() > 0
+                    ? gameSession->GetActiveRegionLedger().local_anchor()
+                    : std::nullopt,
+                scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
+                                                         : LocalBodySession::Mode::Live,
+                playerError);
+            if (g_localPlayer) {
+                bind_local_player();
+            } else {
+                LUMINUMBRA_CORE_ERROR("The player could not enter the world: {}", playerError);
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
         }
         // (camera created + chunk data cleared + upload backlog drained above, before
         // entry)
@@ -5794,6 +5909,116 @@ int main(int argc, char* argv[]) {
             glfwSetWindowShouldClose(window, true);
         }
     }
+    // Lets go of the visited world. SessionVisit calls it too, just before it replaces one.
+    luminumbra::foliage::FarmingController own_farming; // while visiting
+    const auto release_visited_world = [&] {
+        if (!gameSession.visiting())
+            return;
+        g_app.hud.game->farming = own_farming;
+        prepare_world_entry();
+        renderPipeline.cancel_waterfall_adoption();
+        release_player_controller();
+        together->DropBody();
+        together->others.Forget();
+        trace_events = {};
+        renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        gameSession.EndVisit();
+        if (together->screen == Luminumbra::Client::VisitScreen::World) {
+            together->screen = Luminumbra::Client::VisitScreen::Waiting;
+            SetGamePaused(window, false);
+            SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
+        }
+    };
+    const auto enter_visited_world = [&] {
+        prepare_world_entry();
+        renderPipeline.cancel_waterfall_adoption();
+        release_player_controller();
+        // The player's own world was saved when they left it. It is loaded again from there.
+        entry_save_allowed = false;
+        if (auto* world = gameSession->GetWorldSystem())
+            world->clear_world(gameSession->GetPhysicsSystem());
+        own_farming = std::exchange(g_app.hud.game->farming, {});
+        together->TakeBody();
+        gameSession.Visit(*together->world());
+        finish_world_entry(true);
+        entry_water_prepared = true; // The host's water arrived with the world.
+        SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
+        renderPipeline.prewarm_lazy_programs();
+    };
+    const auto update_visit = [&] {
+        using Luminumbra::Client::VisitScreen;
+        if (!together)
+            return;
+        const auto next = together->Poll(
+            gameStateManager.GetCurrentState() == GameState::MAIN_MENU && !world_entry.active());
+        if (next == VisitScreen::World && !gameSession.visiting()) {
+            together->screen = next;
+            enter_visited_world();
+        } else if (next == VisitScreen::None && together->screen != next) {
+            together->screen = next;
+            release_visited_world();
+            SetGamePaused(window, false);
+            SetGameState(window, gameStateManager, GameState::MAIN_MENU);
+            // The page says why the visit ended, or that the world is still being saved.
+            g_uiManager->RequestLoadDocument(Luminumbra::Client::VisitClient::Page());
+        }
+        together->Finish();
+        if (const auto message = together->LinkMessage(std::chrono::steady_clock::now());
+            !message.empty())
+            g_uiManager->ShowMessage(message);
+    };
+    const auto draw_visit_loading = [&] {
+        const auto activity = gameSession.visiting() ? std::string("Preparing world presentation")
+                                                     : together->Activity();
+        const float progress = gameSession.visiting() ? 0.95f : together->progress().value_or(0.0f);
+        Luminumbra::Client::DrawLoadingOverlay(activity, progress, 0, 1, "Hosted world");
+        bool leave = glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS;
+        if (g_app.overlay.imgui_enabled) {
+            ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f));
+            ImGui::Begin("Hosted world controls",
+                         nullptr,
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+            leave = ImGui::Button("Return to menu (Esc)") || leave;
+            ImGui::End();
+        }
+        // The player's place stays, so that they can come back.
+        if (leave)
+            together->Cancel();
+    };
+    // One loading frame of a visit. Enters the world once its presentation is ready.
+    const auto load_visit = [&] {
+        const bool waiting = !gameSession.visiting() || wait_for_world_presentation();
+        if (gameSession.visiting()) {
+            // The preload draw is never presented as an in-game frame.
+            window_host.clear();
+            // A returning player is not at the spawn point.
+            if (const auto* body = together->body()->Body())
+                g_camera->Position = glm::vec3(body->ledger.state().position_mm[0],
+                                               body->ledger.state().position_mm[1],
+                                               body->ledger.state().position_mm[2]) /
+                                         1000.0f +
+                                     glm::vec3(0.0f, 1.6f, 0.0f);
+        }
+        if (waiting)
+            draw_visit_loading();
+        else
+            activate_loaded_world();
+    };
+    if (g_uiManager && !scenario_config.active() && !benchmark_v4 && !g_app.capture.automated() &&
+        Luminumbra::Client::VisitClient::SwitchedOn()) {
+        Luminumbra::Client::VisitClientConfig config;
+        config.root_path = root_path_str;
+        config.packages_path = path_options.packages;
+        config.own_directory = gameSession->GetSaveRootPath();
+        config.directory = config.own_directory / "multiplayer";
+        config.before_release = release_visited_world;
+        together = std::make_unique<Luminumbra::Client::VisitClient>(
+            std::move(config),
+            serverBrowser,
+            *g_uiManager,
+            Luminumbra::Client::ClientDiscoveryIdentity(
+                gameSession->SystemConfigIdentity(Luminumbra::world::WorldCalendar{})));
+    }
     // Automated runs never contact a store platform.
     Luminumbra::Client::Platform::PlatformSession platformSession(
         scenario_config.active() || g_app.capture.automated()
@@ -6157,6 +6382,7 @@ int main(int argc, char* argv[]) {
         }
 
         serverBrowser.Poll(Luminumbra::Net::DiscoveryNowMs());
+        update_visit();
 
         const auto _rb_poll_t0 = std::chrono::steady_clock::now(); // always-on (runtime telemetry)
         const double poll_phases_before = Attribution::phase_total_ms();
@@ -6383,18 +6609,22 @@ int main(int argc, char* argv[]) {
         if (currentState != GameState::IN_GAME)
             renderPipeline.small_fauna()->set_enabled(false);
 
+        // One-time world-entry flourishes: the background doline/cave scan,
+        // --debug-goto framing, and the lumin-crystal consume
+        // (app/CaveFlourishes.cpp).
+        if (currentState == GameState::IN_GAME && !g_app.hud.paused && !scenario_config.active() &&
+            gameSession) {
+            UpdateCaveFlourishes(
+                g_app, jobSystem, *gameSession, gameSession.scene(), g_camera.get());
+        }
+
         // mirror each forager's authoritative grid cell -> a world transform so the
         // colony has live positions, and a 10 s delivery-count heartbeat proving the double-bridge
         // actually forages in the live world (deliveries accrue => ants are completing trips).
         if (currentState == GameState::IN_GAME && !g_app.hud.paused && !scenario_config.active() &&
-            gameSession) {
+            gameSession && !gameSession.visiting()) {
             auto& freg = gameSession->GetRegistry();
             auto* fws = gameSession->GetWorldSystem();
-            // One-time world-entry flourishes: the background doline/cave scan,
-            // --debug-goto framing, and the lumin-crystal consume
-            // (app/CaveFlourishes.cpp).
-            UpdateCaveFlourishes(g_app, jobSystem, *gameSession, g_camera.get());
-
             auto fgview = freg.view<Luminumbra::Components::ForagerComponent,
                                     Luminumbra::Components::TransformComponent>();
             std::uint32_t totalDeliveries = 0;
@@ -6534,7 +6764,9 @@ int main(int argc, char* argv[]) {
                 window_host.clear({0.01f, 0.02f, 0.05f, 1.0f});
                 if (entry_activated_this_frame)
                     break;
-                if (world_entry.active()) {
+                if (together && together->screen != Luminumbra::Client::VisitScreen::None) {
+                    load_visit();
+                } else if (world_entry.active()) {
                     Luminumbra::Client::DrawLoadingOverlay(
                         Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
                         world_entry.progress(),
@@ -6597,6 +6829,42 @@ int main(int argc, char* argv[]) {
             }
 
             case GameState::IN_GAME:
+                if (gameSession.visiting()) {
+                    // The visit steps this world. Only send input and look at the result.
+                    if (g_localPlayer) {
+                        if (padGate.revision != uiInputRouter.Revision() ||
+                            !uiInputRouter.GameplayAllowed())
+                            gamepadFrame = {};
+                        if (gamepadFrame.pressed.test(static_cast<std::size_t>(
+                                Luminumbra::Client::InputAction::ToggleFreeCamera))) {
+                            SetFreeCamera(window, true);
+                            gamepadFrame = {};
+                        }
+                        g_app.hud.freeCamera.ShowPlayer(*g_camera);
+                        g_localPlayer->Host().ApplyGamepadFrame(gamepadFrame, deltaTime);
+                    }
+                    follow_visiting_player();
+                    if (g_localPlayer)
+                        g_localPlayer->Present(deltaTime);
+                    const auto* own = together->body()->Body();
+                    together->others.Update(
+                        gameSession.scene(),
+                        gameSession->BodyRoster(),
+                        own ? std::optional(own->ledger.state().key) : std::nullopt,
+                        deltaTime,
+                        static_cast<float>(gameSession->GetSimulationClock().fixed_dt()));
+                    if (g_app.worldDressing.visitedWildlife) {
+                        UpdateVisitedWildlife(g_app.worldDressing.visited,
+                                              gameSession.scene(),
+                                              gameSession->GetRegistry(),
+                                              gameSession->GetSpeciesTable(),
+                                              g_app.worldDressing.wildlife,
+                                              deltaTime,
+                                              g_camera->Position,
+                                              &g_app.worldDressing.wildlifeContacts);
+                    }
+                    break;
+                }
                 // Prepare before the local character driver as well as the rigid-body
                 // step below. Render camera/streaming inputs never enter this horizon.
                 if (!scenario_config.temporal_audit && advance_frame_simulation &&
@@ -7060,11 +7328,8 @@ int main(int argc, char* argv[]) {
                                      scatter_ms,
                                      foliage_ms);
                 const auto reload_budget_begin = begin_budget_frame();
-                renderPipeline.render_frame(gameSession->GetRegistry(),
-                                            *world,
-                                            *g_camera,
-                                            0.0f,
-                                            g_app.overlay.wireframe_mode);
+                renderPipeline.render_frame(
+                    gameSession.scene(), *world, *g_camera, 0.0f, g_app.overlay.wireframe_mode);
                 finish_budget_frame(reload_budget_begin);
                 benchmark_queries->checkpoint_passes();
                 glfwPollEvents();
@@ -7132,22 +7397,28 @@ int main(int argc, char* argv[]) {
                                  .timelapse_creatures = g_app.capture.timelapse_creatures,
                                  .timelapse_frames = g_app.capture.timelapse_frames,
                                  .timelapse_living = g_app.capture.timelapse_living});
-                        const bool interactive_play =
+                        const bool normal_play =
                             g_app.capture.feature_policy
                                 .Apply(CaptureGameplayFeatures{.ambient_animals =
                                                                    legacy_interactive_play},
                                        scenario_config.no_ui)
                                 .ambient_animals;
+                        const bool interactive_play = normal_play && !gameSession.visiting();
                         auto pending = std::make_shared<WorldDressingPending>();
                         pending->world = ws;
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         pending->wildlife =
                             interactive_play && g_app.hud.game->creatureSpecies.size() > 0;
+                        // A visited world has its own animals. They are only drawn.
+                        g_app.worldDressing.visitedWildlife =
+                            normal_play && gameSession.visiting() &&
+                            g_app.hud.game->creatureSpecies.size() > 0;
                         g_app.worldDressing.ambientWildlife = pending->wildlife;
                         // One-time model load (file IO — never the slow part). Failure costs
                         // the drawing, never the animals themselves.
-                        if (pending->wildlife && g_app.worldDressing.wildlife.empty()) {
+                        if ((pending->wildlife || g_app.worldDressing.visitedWildlife) &&
+                            g_app.worldDressing.wildlife.empty()) {
                             // Living animals point into the library: load it only once.
                             auto& library = g_app.worldDressing.wildlife;
                             std::vector<std::string> errors;
@@ -7248,7 +7519,7 @@ int main(int argc, char* argv[]) {
                             world_scatter =
                                 std::make_unique<Luminumbra::Client::WorldScatterStreamer>(
                                     jobSystem,
-                                    gameSession->GetRegistry(),
+                                    gameSession.scene(),
                                     std::move(scatter),
                                     // An installed kit takes over a share of the rocks.
                                     Luminumbra::Client::ScatterRockStandIns{
@@ -7770,8 +8041,8 @@ int main(int argc, char* argv[]) {
                         std::optional<Luminumbra::Vec3> feet;
                         if (g_localPlayer && g_localPlayer->Walking() && g_localPlayer->Grounded())
                             feet = g_localPlayer->Host().GetPosition();
-                        if (use_simulated_traces && gameSession->SimulatedTracesEnabled() &&
-                            feet.has_value()) {
+                        if (use_simulated_traces && !gameSession.visiting() &&
+                            gameSession->SimulatedTracesEnabled() && feet.has_value()) {
                             const std::array<std::pair<std::uint64_t, Luminumbra::Vec3>, 1>
                                 local_mover{{{1u, *feet}}};
                             gameSession->ObserveSimulatedTraces(local_mover);
@@ -7966,7 +8237,7 @@ int main(int argc, char* argv[]) {
                                                          "Capture directory unavailable");
                     }
                     renderPipeline.render_frame(
-                        gameSession->GetRegistry(),
+                        gameSession.scene(),
                         *gameSession->GetWorldSystem(),
                         *g_camera,
                         settling_benchmark_uploads || settling_capture_uploads ? 0.0f : effect_step,
@@ -8407,6 +8678,7 @@ int main(int argc, char* argv[]) {
                         }
                     }
 
+                    // The verbs change the world. In a visited one they ask the host to.
                     HandlePlayerVerbs(g_app,
                                       window,
                                       currentState,
@@ -8418,7 +8690,9 @@ int main(int argc, char* argv[]) {
                                       gameSession.get(),
                                       g_procgen,
                                       uiInputRouter,
-                                      observedFrame);
+                                      observedFrame,
+                                      gameSession.visiting() ? together.get() : nullptr,
+                                      g_uiManager.get());
                     // Free camera screenshot + farming HUD (app/DebugOverlays.cpp).
                     // Render-side, read-only observer.
                     if (g_localPlayer)
@@ -8485,7 +8759,8 @@ int main(int argc, char* argv[]) {
             if (g_app.capture.timelapse_creatures)
                 DrawCreatureNameplates(g_app, window, g_camera.get(), gameSession.get());
             // --debug-glass-pane one-time capture subject (app/DebugOverlays.cpp).
-            SpawnDebugGlassPanes(g_app, currentState, gameSession.get(), renderPipeline);
+            if (!gameSession.visiting())
+                SpawnDebugGlassPanes(g_app, currentState, gameSession.get(), renderPipeline);
             // push the metering opt-in (idempotent per frame).
             renderPipeline.set_auto_exposure_metered(g_app.overlay.auto_exposure_metered);
             //  rendering: push the volumetrics tier.
@@ -9858,6 +10133,15 @@ int main(int argc, char* argv[]) {
     DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
     world_scatter.reset();
     trace_shutdown("world_readers_drained");
+
+    // The program is over, but the player keeps their place in somebody else's world. A world
+    // that they host is saved here.
+    if (together) {
+        together->screen = Luminumbra::Client::VisitScreen::None;
+        release_visited_world();
+        together->Shutdown();
+        together.reset();
+    }
 
     // persist unsaved voxel edits on the world-exit/shutdown path,
     // before the streamed chunks are torn down. No-op when no world session

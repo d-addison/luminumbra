@@ -6,10 +6,13 @@
 // gives the same world with and without a listener.
 
 #include "../support/GameSessionTestWorld.h"
+#include "app/ActiveSession.h"
 #include "app/LocalBodySession.h"
+#include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "player/FreeCamera.h"
@@ -23,6 +26,8 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace {
@@ -132,6 +137,136 @@ TEST(BodyHostCutover, Production) {
     world.player().reset();
     EXPECT_TRUE(world.session().BodyRoster().empty());
     world.Tick();
+}
+
+// Stands for a host: the body moves in the session, the commands only get written down.
+class WatchedBody final : public client::App::RemoteBody {
+public:
+    explicit WatchedBody(Luminumbra::world::GameSession& session)
+        : session_(session) {}
+    const body::BodyEntry* Body() const override {
+        return session_.BodyRoster().Find(kPlayer);
+    }
+    bool Active() const override {
+        return active;
+    }
+    void Act(const body::PollInput& poll) override {
+        polls.push_back(poll);
+        next += static_cast<std::uint32_t>(poll.edges.size());
+        waiting.yaw += poll.look_yaw;
+        waiting.pitch += poll.look_pitch;
+    }
+    std::uint32_t NextEdge() const override {
+        return next;
+    }
+    Look Unapplied() const override {
+        return waiting;
+    }
+
+    const body::BodyState* Predicted() const override {
+        return predicted ? &*predicted : nullptr;
+    }
+
+    bool active = true;
+    std::optional<body::BodyState> predicted;
+    std::uint32_t next = 41;
+    Look waiting;
+    std::vector<body::PollInput> polls;
+
+private:
+    Luminumbra::world::GameSession& session_;
+};
+
+// Red: a joined player writes to the host's world, loses input, or turns only when the host
+// answers. Green: the view follows the body and the input leaves once per tick.
+TEST(BodyHostCutover, RemoteBody) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    WatchedBody remote(world.session());
+    Camera camera(glm::vec3(0.0f));
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    luminumbra::core::SystemConfig config;
+    guest->Host().ApplyKeyBindings(config);
+    guest->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+
+    // Nothing leaves without a new tick.
+    guest->Host().ProcessKeyInput(guest->Host().key(InputAction::MoveForward), GLFW_PRESS);
+    guest->Host().ProcessKeyInput(guest->Host().key(InputAction::Jump), GLFW_PRESS);
+    guest->Host().OnLook(40.0, 0.0);
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_TRUE(remote.polls.empty());
+    guest->Present(0.0f);
+    const float turned = camera.Yaw;
+
+    world.Tick(2); // Two ticks in one frame still make one command.
+    ASSERT_TRUE(guest->Follow());
+    ASSERT_GE(remote.polls.size(), 2u);
+    EXPECT_NE(remote.polls.front().axes, decltype(body::PollInput::axes){});
+    EXPECT_NE(remote.polls.front().look_yaw, 0);
+    EXPECT_EQ(remote.polls.back().look_yaw, 0);
+    EXPECT_EQ(remote.polls.back().edges.size(), 1u);
+    EXPECT_EQ(guest->State().position_mm, world.state().position_mm);
+    // The command took the look out of the capture. The view must not jump back.
+    guest->Present(0.0f);
+    EXPECT_NEAR(camera.Yaw, turned, 0.02f);
+
+    // No command while the host does not listen.
+    remote.active = false;
+    const auto sent = remote.polls.size();
+    world.Tick();
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_EQ(remote.polls.size(), sent);
+
+    // Flying would leave the body behind.
+    EXPECT_FALSE(guest->Host().ToggleNoclip());
+    guest.reset();
+    EXPECT_EQ(world.session().BodyRoster().size(), 1u);
+    world.Tick(3);
+    EXPECT_EQ(world.session().BodyTrace().biped_waits, 0u);
+
+    guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    world.player().reset();
+    EXPECT_FALSE(guest->Follow());
+    EXPECT_EQ(LocalBodySession::CreateRemote(world.session(), camera, remote, error), nullptr);
+}
+
+// Red: a joined player waits a round trip before the view moves, or a prediction changes the
+// commands. Green: the view shows the predicted body and still counts from the confirmed one.
+TEST(BodyHostCutover, RemoteBodyShowsItsPrediction) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    WatchedBody remote(world.session());
+    Camera camera(glm::vec3(0.0f));
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    guest->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+
+    world.Tick();
+    remote.predicted = world.state();
+    remote.predicted->position_mm[0] += 300;
+    remote.predicted->ledger.last_command_sequence += 4;
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_EQ(guest->State().position_mm[0], world.state().position_mm[0] + 300);
+    EXPECT_FALSE(remote.polls.empty()) << "a command leaves for every tick";
+    const auto sent = remote.polls.size();
+    guest->Present(0.0f);
+    const float before = camera.Position.x;
+    guest->Present(1.0f / 60.0f);
+    guest->Present(1.0f / 60.0f);
+    EXPECT_NEAR(camera.Position.x - before, 0.3f, 0.05f) << "over one tick, not at once";
+
+    // Without a prediction the view goes back to the body itself.
+    remote.predicted.reset();
+    world.Tick();
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_EQ(guest->State().position_mm, world.state().position_mm);
+    EXPECT_GT(remote.polls.size(), sent);
 }
 
 // The spawn reads the live ground. An anchor a little inside it is lifted, open
@@ -292,6 +427,96 @@ TEST(BodySounds, ListeningNeverChangesTheWorld) {
     for (std::size_t i = 1; i < played.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
             EXPECT_FALSE(played[i].id == played[j].id);
+}
+
+// Red: rocks and bushes drawn in a visited world shift the ids of the entities that its next
+// ticks create, or the client's own world is gone after the visit. Green: decoration has its
+// own registry, and ending the visit shows the own world again.
+TEST(ActiveSessionTest, AVisitDrawsWithoutTouchingTheVisitedWorld) {
+    client::ActiveSession active;
+    EXPECT_FALSE(active);
+    active = std::make_unique<Luminumbra::world::GameSession>();
+    auto* const own = active.own();
+    ASSERT_NE(own, nullptr);
+    EXPECT_EQ(active.get(), own);
+    EXPECT_EQ(&active.scene(), &own->GetRegistry());
+
+    Luminumbra::world::GameSession hosted;
+    active.Visit(hosted);
+    EXPECT_TRUE(active.visiting());
+    EXPECT_EQ(active.get(), &hosted);
+    EXPECT_EQ(active.own(), own);
+    ASSERT_NE(&active.scene(), &hosted.GetRegistry());
+    const auto before = hosted.GetRegistry().storage<entt::entity>().size();
+    static_cast<void>(active.scene().create());
+    EXPECT_EQ(hosted.GetRegistry().storage<entt::entity>().size(), before);
+
+    active.EndVisit();
+    EXPECT_FALSE(active.visiting());
+    EXPECT_EQ(active.get(), own);
+    EXPECT_EQ(&active.scene(), &own->GetRegistry());
+
+    active.Visit(hosted);
+    active.reset(); // The visit owns the hosted world, so only the own one ends here.
+    EXPECT_FALSE(active);
+}
+
+// Red: a joined player sees nobody, sees themself from inside, or keeps seeing a player who has
+// left. Green: one figure for each other player, moved between the last two ticks.
+TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr body::BodyKey animal{body::BodyKind::Creature, 3, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    const auto put = [&](const body::BodyKey& key, std::uint64_t tick, std::int64_t x) {
+        static_cast<void>(roster.Remove(key));
+        body::BodyState state;
+        state.key = key;
+        state.tick = tick;
+        state.position_mm[0] = x;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    };
+    put(kPlayer, 1, 0);
+    put(other, 1, 2000);
+    put(animal, 1, 4000);
+
+    client::App::PlayerStandIns players;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(players.size(), 0u) << "nothing is drawn before the figure exists";
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    ASSERT_EQ(players.size(), 1u);
+    const auto view = scene.view<TransformComponent, SkinnedMeshComponent>();
+    ASSERT_NE(view.begin(), view.end());
+    const auto figure = *view.begin();
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(figure).position.x, 2.0f);
+    const auto& animated = scene.get<AnimationPlayerComponent>(figure);
+    ASSERT_NE(animated.skeleton, nullptr);
+    EXPECT_EQ(animated.palette.size(), animated.skeleton->joints.size() * 16u);
+
+    put(other, 2, 2100);
+    players.Update(scene, roster, kPlayer, 0.5f * tick_seconds, tick_seconds);
+    players.Update(scene, roster, kPlayer, 0.5f * tick_seconds, tick_seconds);
+    EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 2.05f, 1e-3f);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 2.1f, 1e-3f);
+
+    put(other, 3, 90000); // Too far for one step, so the figure must not slide there.
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 90.0f, 1e-3f);
+
+    ASSERT_TRUE(roster.Remove(other));
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(players.size(), 0u);
+    EXPECT_FALSE(scene.valid(figure));
 }
 
 } // namespace

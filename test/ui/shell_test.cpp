@@ -144,6 +144,7 @@ TEST(Shell, SettingsSchemaAndRoutes) {
                                         "hud_layout.rml",
                                         "main_menu.rml",
                                         "pause.rml",
+                                        "play_together.rml",
                                         "settings.rml",
                                         "window.rml",
                                         "world_creation.rml",

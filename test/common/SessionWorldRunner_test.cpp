@@ -2,41 +2,56 @@
 // both with streamed terrain. The app itself is covered by server_session_process.py.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/OptionalValue.h"
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/SessionAction.h"
+#include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/SessionGuest.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
 namespace Commands = Luminumbra::Commands;
 using namespace Luminumbra::Net;
+using Luminumbra::Server::GuestForecast;
 using Luminumbra::Server::ServerWorldRunner;
 using Luminumbra::Server::ServerWorldRunnerConfig;
 using Luminumbra::Server::SessionGuest;
 using Luminumbra::world::GameSession;
+using Luminumbra::World::SessionBodyKey;
 using Trace = std::map<std::uint64_t, std::uint64_t>;
 
-// A command of the game that digs next to the world spawn.
-bool RegisterDig(GameSession& session) {
+// Commands of the game that dig, and that leave an object, next to the world spawn.
+bool RegisterCommands(GameSession& session) {
+    const Commands::Argument offset{"offset", Commands::ArgumentType::Float, false, {}, -64, 64};
     Commands::Definition dig;
     dig.name = "test.dig";
     dig.description = "Dig near the spawn";
-    dig.arguments = {{"offset", Commands::ArgumentType::Float, false, {}, -64, 64}};
+    dig.arguments = {offset};
     dig.authority = Commands::Authority::Authoritative;
     dig.state = &session;
     dig.execute = [](void* opaque, const Commands::Invocation& invocation) {
@@ -49,8 +64,23 @@ bool RegisterDig(GameSession& session) {
         return Commands::Result{changed > 0 ? Commands::Status::Ok : Commands::Status::Failed,
                                 std::to_string(changed)};
     };
+    auto drop = dig;
+    drop.name = "test.drop";
+    drop.description = "Leave an object near the spawn";
+    drop.arguments = {offset, offset};
+    drop.arguments[1].name = "across";
+    drop.execute = [](void* opaque, const Commands::Invocation& invocation) {
+        auto& game = *static_cast<GameSession*>(opaque);
+        auto at = game.GetMetadata().spawnPoint;
+        at.x += std::get<float>(invocation.arguments[0]);
+        at.z += std::get<float>(invocation.arguments[1]);
+        at.y = game.GetWorldSystem()->GetTerrainHeightAt(at.x, at.z);
+        const auto mm = Luminumbra::world::SessionActionAim(at);
+        const bool left = mm && game.SpawnGroundObject(7, (*mm)[0], (*mm)[1], (*mm)[2], 0, 0) != 0;
+        return Commands::Result{left ? Commands::Status::Ok : Commands::Status::Failed, {}};
+    };
     Luminumbra::world::SessionModule module;
-    module.commands.push_back(dig);
+    module.commands = {dig, drop};
     return session.RegisterModule("test", module) == Luminumbra::world::SessionModuleResult::Ok;
 }
 
@@ -81,7 +111,7 @@ protected:
         config.collision_radius = 1;
         config.test_streaming_radius_cap = 2;
         config.autosave_interval_ticks = 0;
-        config.register_modules = RegisterDig;
+        config.register_modules = RegisterCommands;
         return config;
     }
     void Host(ServerWorldRunnerConfig config, std::size_t places = 4) {
@@ -122,6 +152,28 @@ protected:
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }
+    }
+    const luminumbra::body::BodyState& HostBody(std::uint64_t player) const {
+        const auto* entry = host->Session()->BodyRoster().Find(SessionBodyKey(player));
+        if (!entry)
+            throw std::runtime_error("The player has no body");
+        return entry->ledger.state();
+    }
+    std::size_t SavedWorlds() const {
+        std::size_t count = 0;
+        for (const auto& file : std::filesystem::recursive_directory_iterator(root.path()))
+            count += file.path().filename() == "world_info.json" ? 1u : 0u;
+        return count;
+    }
+    std::filesystem::path MetadataFile() const {
+        for (const auto& file : std::filesystem::recursive_directory_iterator(root.path()))
+            if (file.path().filename() == "world_info.json")
+                return file.path();
+        throw std::runtime_error("No world was saved");
+    }
+    nlohmann::json SavedMetadata() const {
+        std::ifstream in(MetadataFile());
+        return nlohmann::json::parse(in);
     }
     void UntilActive() {
         const auto active = [this] {
@@ -180,9 +232,15 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
         EXPECT_EQ(host->SessionPopulation().players, 1u);
         EXPECT_EQ(host->SessionPopulation().admission, ServerAdmission::ReturningOnly);
         EXPECT_EQ(host->Avatars().size(), 2u);
+        const auto waiting = HostBody(player);
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        EXPECT_EQ(HostBody(player).position_mm, waiting.position_mm);
         ASSERT_NO_FATAL_FAILURE(Connect());
         ASSERT_NO_FATAL_FAILURE(UntilActive());
         ASSERT_NO_FATAL_FAILURE(Steps(40));
+        EXPECT_EQ(HostBody(player).key, waiting.key);
+        EXPECT_EQ(HostBody(player).session_epoch, round + 1);
+        EXPECT_NE(HostBody(player).position_mm, waiting.position_mm) << "it walks again";
         EXPECT_EQ(guest->player(), player);
         EXPECT_EQ(host->SessionPopulation().players, 2u);
         EXPECT_EQ(host->SessionPopulation().max_players, 2u);
@@ -195,6 +253,51 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     guest->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    using Result = Luminumbra::world::SessionActionResult;
+    ShipFounders();
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    EXPECT_FALSE(guest->Do(Kind::Dig, {})) << "not before it plays";
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    std::optional<SessionGuest::Answer> answer;
+    const auto ask = [&](Kind kind, const Luminumbra::Vec3& aim, std::uint32_t subject = 0) {
+        answer.reset();
+        ASSERT_TRUE(guest->Do(kind, aim, subject));
+        ASSERT_NO_FATAL_FAILURE(Steps(400, [&] {
+            answer = guest->TakeAnswer();
+            return answer.has_value();
+        }));
+        ASSERT_TRUE(answer);
+        EXPECT_EQ(answer->kind, kind);
+    };
+    const auto ahead = [&](float distance) {
+        const auto& self = host->Avatars()[1].position;
+        const float z = self.z + distance;
+        return Luminumbra::Vec3(
+            self.x, host->Session()->GetWorldSystem()->GetTerrainHeightAt(self.x, z), z);
+    };
+    const auto near = ahead(3.0f);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, near));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::Done);
+    EXPECT_LT(host->Session()->GetWorldSystem()->GetTerrainHeightAt(near.x, near.z), near.y - 0.5f);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, ahead(40.0f)));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::TooFar);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::PickUp, ahead(1.0f)));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::NothingThere);
+    ASSERT_NE(guest->hands(), nullptr);
+    EXPECT_EQ(guest->hands()->last_sequence, 3u);
+    const auto* hosted = host->SessionActionState(guest->player());
+    ASSERT_NE(hosted, nullptr);
+    EXPECT_EQ(*hosted, *guest->hands());
+    ASSERT_NO_FATAL_FAILURE(Steps(40));
+    ExpectSameTraces(5);
 }
 
 // Founders appear on the host's first tick, so the joining world must still be empty when
@@ -235,9 +338,87 @@ TEST_F(SessionWorldRunnerTest, AnUnattendedSmokeKeepsItsWaterSeamBesideFounders)
     }
 }
 
-// A new host process knows no memberships. The avatars that its saved world still holds
-// leave, and the old credential is refused.
-TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
+// The host process ends and another one opens the save. Its players come back as themselves.
+TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    // It walks away from the place where it appeared, and carries something.
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    auto item = host->Avatars()[1].position + Luminumbra::Vec3(1.0f, 0.0f, 0.5f);
+    item.y = host->Session()->GetWorldSystem()->GetTerrainHeightAt(item.x, item.z);
+    const auto from = item - host->Session()->GetMetadata().spawnPoint;
+    ASSERT_EQ(
+        host->SubmitCommand("test.drop " + std::to_string(from.x) + " " + std::to_string(from.z),
+                            Commands::Permission::Modify)
+            .status,
+        Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(4));
+    ASSERT_TRUE(guest->Do(Kind::PickUp, item));
+    const auto player = guest->player();
+    ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
+        const auto* hands = host->SessionActionState(player);
+        return hands && hands->items[0].has_value();
+    }));
+    const auto carried = *host->SessionActionState(player);
+    ASSERT_TRUE(carried.items[0]);
+    const auto body = HostBody(player);
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    link->open[0] = false;
+    guest->Poll();
+    guest->Poll();
+    ASSERT_EQ(guest->phase(), SessionJoinPhase::Failed);
+
+    host_trace.clear();
+    guest_trace.clear();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_EQ(host->Avatars().size(), 2u);
+    EXPECT_EQ(HostBody(player).key, body.key);
+    for (const std::size_t axis : {0u, 2u})
+        EXPECT_LE(std::abs(HostBody(player).position_mm[axis] - body.position_mm[axis]), 1000);
+    ASSERT_NE(host->SessionActionState(player), nullptr);
+    EXPECT_EQ(host->SessionActionState(player)->items, carried.items);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_EQ(host->SessionStatus().suspended, 1u);
+
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    EXPECT_EQ(guest->player(), player);
+    EXPECT_EQ(host->Avatars().size(), 2u);
+    ASSERT_NE(guest->hands(), nullptr);
+    EXPECT_EQ(guest->hands()->items, carried.items);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    auto metadata = SavedMetadata();
+    ASSERT_TRUE(metadata.contains("session_players"));
+    metadata["session_players"] = "00";
+    std::ofstream(MetadataFile()) << metadata;
+    config.session_host = SessionJoinLimits{};
+    host = std::make_unique<ServerWorldRunner>(config);
+    EXPECT_FALSE(host->Boot());
+    EXPECT_EQ(host->GetBootError(), "The saved record of the session players is damaged");
+    host.reset();
+    EXPECT_EQ(SavedMetadata(), metadata) << "the save stays as it was";
+}
+
+// A save without the record of its players, as an older host wrote it. The avatars that it
+// still holds leave, and the old credential is refused.
+TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutPlayersItHasNoRecordOf) {
     auto config = Config();
     config.avatar_count = 1;
     ASSERT_NO_FATAL_FAILURE(Host(config));
@@ -256,6 +437,9 @@ TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
     guest->Poll();
     ASSERT_EQ(guest->phase(), SessionJoinPhase::Failed);
 
+    auto metadata = SavedMetadata();
+    ASSERT_EQ(metadata.erase("session_players"), 1u);
+    std::ofstream(MetadataFile()) << metadata;
     ASSERT_NO_FATAL_FAILURE(Host(config));
     EXPECT_EQ(host->Avatars().size(), 1u);
     ASSERT_NO_FATAL_FAILURE(Connect());
@@ -272,6 +456,284 @@ TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
     ASSERT_NO_FATAL_FAILURE(Steps(60));
     EXPECT_EQ(host->Avatars().size(), 2u);
     ExpectSameTraces(4);
+}
+
+// Every state of the body reaches a bound prediction, also after a return.
+TEST_F(SessionWorldRunnerTest, APredictionFollowsTheBodyOfItsPlayer) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    host->SetAvatarMove(0, 1.0f, 0.0f);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NE(guest->body(), nullptr);
+    luminumbra::body::BodyRegistry group;
+    ASSERT_TRUE(group.Add(*guest->body()));
+    // A change of owners replaces the plan, so keep this one.
+    const auto plan = guest->world()->Session()->BodyPlan();
+    const auto prediction = std::make_shared<BodyPrediction>(
+        std::move(group),
+        SessionBodyKey(guest->player()),
+        plan->policy_epoch,
+        [this, plan](std::uint64_t tick) -> std::optional<BodyPredictionProxy> {
+            // The ground around the body, from the guest's own world.
+            const auto& state = guest->body()->ledger.state();
+            const auto scene = std::make_unique<luminumbra::body::CandidateSet>();
+            luminumbra::body::WorkBudget work;
+            const Luminumbra::Vec3 feet{static_cast<float>(state.position_mm[0]) / 1000.0f,
+                                        static_cast<float>(state.position_mm[1]) / 1000.0f,
+                                        static_cast<float>(state.position_mm[2]) / 1000.0f};
+            if (!guest->world()->Session()->GatherBodyScene(
+                    luminumbra::body::PathBoxOf(state, plan->standing, 750), *scene, work, feet))
+                return std::nullopt;
+            const auto found = scene->view();
+            return BodyPredictionProxy{{tick, tick, tick}, {found.begin(), found.end()}};
+        },
+        plan->profile);
+    guest->BindPrediction(prediction);
+    for (const std::uint32_t epoch : {1u, 2u}) {
+        SCOPED_TRACE(epoch);
+        ASSERT_NO_FATAL_FAILURE(Steps(40));
+        EXPECT_FALSE(prediction->suspended());
+        EXPECT_EQ(prediction->owner().key, SessionBodyKey(guest->player()));
+        EXPECT_EQ(prediction->owner().session_epoch, epoch);
+        const auto status = prediction->last_correction().status;
+        EXPECT_TRUE(status == PredictionStatus::Matched || status == PredictionStatus::Replayed ||
+                    status == PredictionStatus::Baseline)
+            << static_cast<int>(status);
+        // At most the commands that wait for the host lie between the two.
+        const auto& real = guest->body()->ledger.state().position_mm;
+        const auto& predicted = prediction->owner().position_mm;
+        EXPECT_LT(std::hypot(static_cast<double>(predicted[0] - real[0]),
+                             static_cast<double>(predicted[2] - real[2])),
+                  1000.0);
+        if (epoch == 1) {
+            link->open[1] = false;
+            ASSERT_NO_FATAL_FAILURE(Steps(20));
+            ASSERT_NO_FATAL_FAILURE(Connect());
+            ASSERT_NO_FATAL_FAILURE(UntilActive());
+        }
+    }
+    ExpectSameTraces(5);
+}
+
+TEST_F(SessionWorldRunnerTest, AViewCanTurnBeforeTheHostDoes) {
+    ASSERT_NO_FATAL_FAILURE(Host(Config()));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    // Without Steps, which walks and so turns the body itself.
+    const auto step = [this] {
+        const auto report = host->RunFixedTicks(1);
+        ASSERT_FALSE(report.region_fault) << report.region_fault_message;
+        link->Advance();
+        guest->Poll();
+    };
+    luminumbra::body::PollInput still;
+    const auto settled = [this] {
+        const auto look = guest->unapplied_look();
+        return look.yaw == 0 && look.pitch == 0;
+    };
+    ASSERT_TRUE(guest->Act(still));
+    for (int i = 0; i < 60; ++i)
+        ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_TRUE(settled());
+    const auto before = guest->body()->ledger.state();
+
+    auto turn = still;
+    turn.look_yaw = 700;
+    turn.look_pitch = -300;
+    ASSERT_TRUE(guest->Act(turn));
+    EXPECT_EQ(guest->unapplied_look().yaw, 700);
+    ASSERT_TRUE(guest->Act(still));
+    int waited = 0;
+    for (; waited < 60 && !settled(); ++waited) {
+        // The body and what it still has to turn by always add up to what the player did.
+        const auto look = guest->unapplied_look();
+        const auto& state = guest->body()->ledger.state();
+        EXPECT_EQ((state.yaw + look.yaw - before.yaw - 700) % (360 * 256), 0);
+        EXPECT_EQ(state.pitch + look.pitch, before.pitch - 300);
+        ASSERT_NO_FATAL_FAILURE(step());
+    }
+    EXPECT_GT(waited, 0);
+    EXPECT_TRUE(settled());
+    EXPECT_EQ(guest->body()->ledger.state().pitch, before.pitch - 300);
+}
+
+// Red: walking starts a round trip after the key, or the forecast reaches the guest's world.
+// Green: the forecast moves at once, the body arrives at the same place, and the worlds agree.
+TEST_F(SessionWorldRunnerTest, TheOwnBodyMovesBeforeTheHostAnswers) {
+    ASSERT_NO_FATAL_FAILURE(Host(Config()));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    link->faults.latency = 4;
+    const auto step = [this] {
+        const auto report = host->RunFixedTicks(1);
+        ASSERT_FALSE(report.region_fault) << report.region_fault_message;
+        link->Advance();
+        guest->Poll();
+    };
+    luminumbra::body::PollInput still;
+    ASSERT_TRUE(guest->Act(still));
+    for (int i = 0; i < 90; ++i)
+        ASSERT_NO_FATAL_FAILURE(step());
+    const auto rest = guest->body()->ledger.state().position_mm;
+    ASSERT_NE(guest->forecast(), nullptr);
+    EXPECT_EQ(guest->forecast()->position_mm, rest) << "nothing to predict while standing";
+
+    const auto away = [&rest](const luminumbra::body::BodyState& state) {
+        return std::hypot(static_cast<double>(state.position_mm[0] - rest[0]),
+                          static_cast<double>(state.position_mm[2] - rest[2]));
+    };
+    ASSERT_TRUE(guest->Move(1.0f, 0.0f));
+    int shown_at = -1;
+    int real_at = -1;
+    double largest_step = 0.0;
+    double before = 0.0;
+    for (int i = 0; i < 45; ++i) {
+        ASSERT_NO_FATAL_FAILURE(step());
+        const auto* forecast = guest->forecast();
+        ASSERT_NE(forecast, nullptr);
+        EXPECT_EQ(forecast->tick, guest->body()->ledger.state().tick);
+        const double shown = away(*forecast);
+        largest_step = std::max(largest_step, std::abs(shown - before));
+        before = shown;
+        if (shown_at < 0 && shown > 0.0)
+            shown_at = i;
+        if (real_at < 0 && away(guest->body()->ledger.state()) > 0.0)
+            real_at = i;
+    }
+    ASSERT_GE(shown_at, 0);
+    ASSERT_GE(real_at, 0);
+    EXPECT_LT(shown_at, real_at);
+    EXPECT_LE(shown_at, 2) << "with the first command, not with its answer";
+    EXPECT_LT(largest_step, 300.0) << "no jump while it walks";
+    EXPECT_GT(away(guest->body()->ledger.state()), 1000.0);
+
+    // Both come to rest at the same place, and nothing of it is part of the world.
+    ASSERT_TRUE(guest->Act(still));
+    for (int i = 0; i < 90; ++i)
+        ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_NE(guest->forecast(), nullptr);
+    EXPECT_EQ(guest->forecast()->position_mm, guest->body()->ledger.state().position_mm);
+    ExpectSameTraces(5);
+
+    link->open[1] = false;
+    ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_NO_FATAL_FAILURE(step());
+    EXPECT_EQ(guest->forecast(), nullptr);
+}
+
+// A host of a body that moves 100 mm per command, for the arithmetic alone.
+class GuestForecastTest : public testing::Test {
+protected:
+    GuestForecast forecast;
+    luminumbra::body::BodyState confirmed;
+    std::size_t steps = 0;
+    std::uint32_t sent = 0;
+
+    GuestForecastTest() {
+        confirmed.key = SessionBodyKey(2);
+        confirmed.session_epoch = confirmed.control_epoch = 1;
+        confirmed.tick = 100;
+    }
+    static void Walk(luminumbra::body::BodyState& state, std::uint32_t sequence) {
+        ++state.tick;
+        state.position_mm[0] += 100;
+        state.ledger.last_command_sequence = sequence;
+    }
+    // The host has applied everything but the newest `waiting` commands.
+    void Tick(std::uint32_t waiting) {
+        luminumbra::body::BodyIntentV1 command;
+        command.key = confirmed.key;
+        command.command_sequence = ++sent;
+        const auto applied = sent > waiting ? sent - waiting : 0;
+        if (applied > confirmed.ledger.last_command_sequence)
+            Walk(confirmed, applied);
+        else
+            ++confirmed.tick;
+        forecast.Update(confirmed, command, [this](const auto& commands) {
+            steps = commands.size();
+            std::vector<luminumbra::body::BodyState> states;
+            auto state = confirmed;
+            for (const auto& each : commands) {
+                Walk(state, each.command_sequence);
+                states.push_back(state);
+            }
+            return states;
+        });
+    }
+    std::int64_t Shown() const {
+        return forecast.shown()->position_mm[0];
+    }
+};
+
+TEST_F(GuestForecastTest, AnUndisturbedBodyNeedsNoCorrection) {
+    for (int i = 0; i < 20; ++i) {
+        const auto before = forecast.shown() ? Shown() : 0;
+        Tick(5);
+        EXPECT_EQ(Shown(), before + 100);
+        EXPECT_EQ(forecast.shown()->tick, confirmed.tick);
+        EXPECT_EQ(forecast.correction()[0], 0);
+        EXPECT_LE(steps, 6u);
+    }
+}
+
+TEST_F(GuestForecastTest, ACorrectionIsSmoothAndEnds) {
+    for (int i = 0; i < 10; ++i)
+        Tick(4);
+    confirmed.position_mm[0] -= 500; // Something stopped it.
+    auto wrong = std::int64_t{500};
+    for (int i = 0; i < 40; ++i) {
+        const auto before = Shown();
+        Tick(4);
+        EXPECT_GE(Shown(), before - 100) << "never back in one leap";
+        EXPECT_LE(Shown(), before + 100);
+        EXPECT_LE(forecast.correction()[0], wrong);
+        wrong = forecast.correction()[0];
+    }
+    EXPECT_EQ(wrong, 0);
+}
+
+TEST_F(GuestForecastTest, ANewPlaceIsShownAtOnce) {
+    for (int i = 0; i < 10; ++i)
+        Tick(3);
+    confirmed.position_mm[0] += 50000;
+    Tick(3);
+    EXPECT_EQ(forecast.correction()[0], 0);
+    EXPECT_EQ(Shown(), confirmed.position_mm[0] + 300);
+    ++confirmed.session_epoch;
+    confirmed.position_mm[0] += 200;
+    Tick(3);
+    EXPECT_EQ(forecast.correction()[0], 0) << "another life of the body";
+}
+
+TEST_F(GuestForecastTest, AHostThatFallsBehindBoundsTheWork) {
+    for (std::size_t i = 0; i < 4 * GuestForecast::kSteps; ++i)
+        Tick(1000);
+    EXPECT_EQ(steps, GuestForecast::kSteps);
+    EXPECT_EQ(Shown(), 100 * static_cast<std::int64_t>(GuestForecast::kSteps));
+}
+
+TEST_F(SessionWorldRunnerTest, AHostNeedsNoPlayerOfItsOwn) {
+    auto config = Config();
+    config.avatar_count = 0;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    const auto worlds = SavedWorlds();
+    EXPECT_EQ(worlds, 1u);
+    guest = std::make_unique<SessionGuest>(Config(), root.path());
+    ASSERT_TRUE(guest->Prepare()) << guest->error();
+    EXPECT_EQ(SavedWorlds(), worlds) << "a joining world leaves no save behind";
+    guest.reset();
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(40));
+    EXPECT_EQ(host->Avatars().size(), 1u);
+    guest->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    EXPECT_EQ(host->Avatars().size(), 0u);
+    EXPECT_EQ(host->Session()->BodyRoster().size(), 0u);
+    ExpectSameTraces(3);
 }
 
 TEST_F(SessionWorldRunnerTest, NothingOfASessionExistsUnlessAsked) {
@@ -291,5 +753,10 @@ TEST_F(SessionWorldRunnerTest, NothingOfASessionExistsUnlessAsked) {
     config.water_smoke = true;
     ServerWorldRunner workload(config);
     EXPECT_FALSE(workload.Boot()) << "joined worlds could not reproduce it";
+
+    config.water_smoke = false;
+    ASSERT_TRUE(Luminumbra::Server::UseBalancedBodies(config));
+    ServerWorldRunner inexact(config);
+    EXPECT_FALSE(inexact.Boot()) << "only exact bodies continue alike everywhere";
 }
 } // namespace

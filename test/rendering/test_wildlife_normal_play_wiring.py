@@ -52,7 +52,9 @@ def check_main(source):
         if needed not in flat:
             raise AssertionError(f"missing: {needed}")
     loads = conditions(source, "LoadWildlife(")
-    if loads[0] != "if (pending->wildlife && g_app.worldDressing.wildlife.empty())":
+    # The second reason is a visited world, whose animals the host simulates.
+    if loads[0] != ("if ((pending->wildlife || g_app.worldDressing.visitedWildlife) && "
+                    "g_app.worldDressing.wildlife.empty())"):
         raise AssertionError(f"animals load only when {loads[0]}")
 
 

@@ -647,14 +647,30 @@ bool TcpTransport::Connect(const std::string& host, std::uint16_t port, int time
         Close();
         return false;
     }
-    (void)timeout_ms; // blocking connect for v1 (loopback/LAN); timeout via OS default
-    if (::connect(
-            static_cast<SOCKET>(m_socket), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    const auto handle = static_cast<SOCKET>(m_socket);
+    u_long nonblock = 1;
+    if (::ioctlsocket(handle, FIONBIO, &nonblock) != 0) {
         Close();
         return false;
     }
-    u_long nonblock = 1;
-    ::ioctlsocket(static_cast<SOCKET>(m_socket), FIONBIO, &nonblock);
+    if (::connect(handle, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
+        return true;
+    if (::WSAGetLastError() != WSAEWOULDBLOCK) {
+        Close();
+        return false;
+    }
+    // Winsock reports a failed connect in the third set, not as writable.
+    fd_set connected;
+    fd_set failed;
+    FD_ZERO(&connected);
+    FD_ZERO(&failed);
+    FD_SET(handle, &connected);
+    FD_SET(handle, &failed);
+    const timeval timeout{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    if (::select(0, nullptr, &connected, &failed, &timeout) <= 0 || !FD_ISSET(handle, &connected)) {
+        Close();
+        return false;
+    }
     return true;
 }
 
@@ -781,12 +797,13 @@ bool TcpListener::Listen(std::uint16_t port, int backlog, const std::string& add
     m_listen_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (m_listen_socket < 0)
         return false;
-    BOOL reuse = TRUE;
+    // SO_REUSEADDR would let a second program take a port that is in use here.
+    BOOL exclusive = TRUE;
     ::setsockopt(static_cast<SOCKET>(m_listen_socket),
                  SOL_SOCKET,
-                 SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&reuse),
-                 sizeof(reuse));
+                 SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&exclusive),
+                 sizeof(exclusive));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     if (::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {

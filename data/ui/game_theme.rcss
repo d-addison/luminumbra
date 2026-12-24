@@ -5,7 +5,7 @@ body {
     font-family: Lora; line-height: 125%; color: $ink;
     decorator: radial-gradient(ellipse at 65% 43%, $paper22 8%, $paper66 60%, $paperdf 100%);
 }
-body#main_menu, body#settings, body#world_selection, .pause-overlay, .modal-overlay {
+body#main_menu, body#settings, body#world_selection, body#play_together, .pause-overlay, .modal-overlay {
     display: flex; align-items: center; justify-content: center;
 }
 h1, h2, h3 { font-weight: normal; }
@@ -119,6 +119,7 @@ body#main_menu {
     border-width: 0 0 1px 0; border-color: $rule; border-radius: 0;
     margin-bottom: 4dp; background-color: $paper44;
 }
+#nav button.hidden, .together-row.hidden { display: none; }
 #nav button.primary { background-color: $accent; margin-bottom: 12dp; border: 1dp $highlight; }
 #nav button:hover { background-color: $hover; }
 #nav button.primary:hover { background-color: $highlight; }
@@ -139,6 +140,15 @@ body#main_menu {
 .library { position: relative; width: 720dp; max-width: 90%; padding: 36dp 44dp; }
 .library h1 { margin: 6dp 0 28dp; }
 .list-container { max-height: 41vh; min-height: 150dp; overflow-y: auto; margin-bottom: 20dp; }
+.together-row { display: flex; align-items: center; margin: 6dp 10dp 6dp 0; }
+.together-text { flex: 1; }
+#together_status { margin-bottom: 14dp; }
+#together_activity { color: $accent; }
+#play_together h2 { margin: 12dp 0 6dp; }
+#play_together .form-group { display: flex; align-items: center; margin: 6dp 10dp 6dp 0; }
+#play_together .form-group label { width: 120dp; }
+#play_together .form-control { flex: 1; }
+#play_together .form-group button { margin-left: 10dp; }
 .list-item { display: block; text-align: left; width: 100%; padding: 12dp 20dp; margin-bottom: 8dp;
     line-height: 145%; border-color: $rule77; border-left: 3dp $rule; }
 .list-item.selected { background-color: $hover; border-color: $accent; }

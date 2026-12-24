@@ -752,8 +752,12 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         for method in ("LoadWorld", "LoadWorldFrom"):
             with self.subTest(method=method):
                 loading = body(session, f"bool GameSession::{method}(")
-                self.assertIn("AdoptPreparedWorld(PrepareWorldLoad(", loading)
+                self.assertIn("return AdoptWorldLoad(PrepareWorldLoad(", loading)
                 self.assertNotIn("ResetWorldSystems();", loading)
+        with self.subTest(method="AdoptWorldLoad"):
+            loading = body(session, "bool GameSession::AdoptWorldLoad(")
+            self.assertEqual(loading.count("AdoptPreparedWorld(prepared)"), 2)
+            self.assertNotIn("ResetWorldSystems();", loading)
         with self.subTest(method="LoadWorldStateFrom"):
             loading = body(session, "bool GameSession::LoadWorldStateFrom(")
             match = re.search(r"if \(!ReadWorldStateFrom\([^;]*,\s*state\)\) \{", loading)

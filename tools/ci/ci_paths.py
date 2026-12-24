@@ -57,6 +57,7 @@ PYTHON_TESTS = (
     "tools/gates/test_visual_lint.py",
     "test/tools/test_runtime_config_contract.py",
     "test/tools/test_server_discovery_wiring.py",
+    "test/tools/test_play_together_wiring.py",
     "test/tools/test_inline_texture_qualification.py",
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_platform_services_contract.py",

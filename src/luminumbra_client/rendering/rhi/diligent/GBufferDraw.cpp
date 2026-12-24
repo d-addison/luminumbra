@@ -228,7 +228,7 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
     set("u_alphaTest", draw.alpha_test);
     set("u_staticNormalsBound", int{model != nullptr});
     set("u_staticSurfaceLayer", model ? model->surfaceLayer : -1);
-    set("u_staticDoubleSided", int{model && model->doubleSided});
+    set("u_staticDoubleSided", int{model && model->doubleSided && model->flipBackNormals});
     if (model)
         set("u_staticMetallicFactor", model->metallicFactor);
     set("u_windStrength", draw.wind);

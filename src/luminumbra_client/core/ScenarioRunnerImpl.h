@@ -16,6 +16,7 @@
 
 #include "core/ScenarioRunner.h"
 
+#include "app/ActiveSession.h"
 #include "app/ClientAppContext.h"
 #include "app/RuntimeStateRecorder.h"
 #include "core/RuntimeScenarioHarness.h"
@@ -148,7 +149,7 @@ private:
     App::RuntimeStateRecorder& runtime_state_recorder;
     App::RuntimeScenarioFrameRecorder& lod_ground_frame_recorder;
     Luminumbra::JobSystem& jobSystem;
-    std::unique_ptr<Luminumbra::world::GameSession>& gameSession;
+    Luminumbra::Client::ActiveSession& gameSession;
     Luminumbra::Rendering::RenderPipeline& renderPipeline;
     std::unique_ptr<Luminumbra::Rendering::Camera>& g_camera;
     App::ClientAppContext& g_app;

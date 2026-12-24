@@ -12,6 +12,7 @@
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
 #include "../body/BodyContinuation.h"
+#include "../body/BodyOwners.h"
 #include "../body/BodyStep.h"
 #include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
@@ -206,6 +207,9 @@ public:
                                     bool moving_anchor,
                                     bool water_smoke);
     void SetOwnerContinuationAnchor(const Vec3& origin, const Vec3& anchor, std::uint64_t tick);
+    // Text about the players of a hosted session, asked for on the owner thread with every save
+    // that also writes the avatars. Empty text, or no function, removes an earlier one.
+    void SetSessionRecord(std::function<std::string()> record);
     // Const owner-thread diagnostic using the same bounded capture as explicit saves.
     // Refusal leaves bytes unchanged; call only between completed simulation ticks.
     bool CaptureOwnerContinuation(std::string& bytes) const;
@@ -342,9 +346,9 @@ public:
         return m_worldRevision;
     }
 
-    // Explicit owner-thread opt-in for bounded source capture. No play path
-    // enables this service. Attachment refuses unpublished streaming work;
-    // successful world replacement retires the binding.
+    // Explicit owner-thread opt-in for bounded source capture. A transient world
+    // needs the directory of the checkpoint that it was restored from. Attachment refuses
+    // unpublished streaming work; successful world replacement retires the binding.
     bool EnableFarWorldAuthorityProducer(const World::FarWorldAuthorityConfig& config,
                                          std::string& error);
     World::FarWorldAuthorityProducer* GetFarWorldAuthorityProducer();
@@ -1065,6 +1069,29 @@ public:
                         Vec3 anchor,
                         body::RestoredBodies& out,
                         std::string& error);
+    // Whether a new body could stand at `anchor` now, free of the ground and of every other
+    // body. It creates no collision, so only one host of a session may ask.
+    bool ProbeBodySpawn(const Vec3& anchor, std::string& error);
+    // Adds, removes and resets bodies of a headless plan between two ticks, and replaces the
+    // plan's avatar order. Everything changes or nothing does. The outcome depends only on the
+    // world and on `change`, so all hosts of a joined session agree. The caller renews its
+    // avatars and ConfigureOwnerContinuation afterwards.
+    bool ChangeBodyOwners(const body::BodyOwnerChange& change,
+                          const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
+                          std::string& error);
+    // Names the bodies of a captured owner state in the plan of this session, before that state
+    // is adopted. For a headless plan. False leaves the plan as it is.
+    bool BindSavedBodies(const std::string& owner_continuation, std::string& error);
+    // The current plan. ChangeBodyOwners and BindSavedBodies replace it.
+    [[nodiscard]] const std::shared_ptr<const body::ContinuationPlan>& BodyPlan() const {
+        return m_continuationOptions.body_plan;
+    }
+    // The states of a composed body after each of `commands`, as if it were alone and the world
+    // stood still. The first command is for the tick after the body's own, whatever tick it
+    // names. Changes no simulation state. Shorter than `commands`, or empty, where the ground
+    // ahead is not readable or a command is not valid.
+    [[nodiscard]] std::vector<body::BodyState>
+    ForecastBody(const body::BodyKey& key, std::span<const body::BodyIntentV1> commands);
     // Checks bodies from an exact save against the restored world. Call it once
     // before the first tick when the plan says `host_checks_scene`. It changes no
     // simulation state. False names the reason, and the caller must not step.
@@ -1124,6 +1151,15 @@ public:
                                     Vec3 position,
                                     std::uint32_t despawn_after,
                                     std::uint32_t payload);
+    // Digs or fills a sphere of ground and lets the objects on it settle again. False when
+    // the ground is not available or stays as it was.
+    bool EditTerrain(const Vec3& centre, float radius, bool fill);
+    // Takes an object out of the world, for example into a player's hands. The caller keeps
+    // the record. Empty when there is no such object.
+    [[nodiscard]] std::optional<GroundObject> TakeGroundObject(std::uint64_t id);
+    // Puts a taken object back at its new position under its own id. It may lie down where a
+    // new one of its type could not be placed.
+    bool ReturnGroundObject(GroundObject object);
 
     // Fold only when enabled, inside the existing ecology hash slot.
     [[nodiscard]] std::string FoldClockIntoEcologyHash(const std::string& ecology_hash) const;
@@ -1255,6 +1291,11 @@ private:
     std::shared_ptr<World::FarWorldAuthorityProducer> m_farWorldAuthorityProducer;
     std::uint64_t m_farWorldBindingEpoch = 0;
     bool m_farWorldSourceNeedsRefresh = false;
+    // The world's own save, or the scratch directory that a restored copy was read from.
+    [[nodiscard]] std::filesystem::path FarWorldSourceDirectory() const {
+        return m_transientWorld ? m_restoredFrom : GetWorldSaveDir();
+    }
+    std::filesystem::path m_restoredFrom;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     Systems::DestructionSystem m_destruction;
     entt::registry m_registry;
@@ -1281,6 +1322,7 @@ private:
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
                              const std::string* owner_bytes = nullptr) const;
     struct SaveMetadata;
+    std::function<std::string()> m_sessionRecord;
     struct SaveSnapshot;
     struct PendingAutosave;
     std::unique_ptr<PendingAutosave> m_autosave;
@@ -1321,6 +1363,13 @@ private:
                            const luminumbra::fields::EnergyFieldState* current_energy = nullptr);
     bool AdoptCreatedWorld(WorldPreparation& prepared,
                            Persistence::CreatedWorldArtifacts* artifacts);
+    // Adopts a load, with the saved avatars when the plan takes them from the save.
+    bool AdoptWorldLoad(const std::shared_ptr<WorldPreparation>& prepared);
+    // Leaves `out` alone when the save has no owners. Refusals name the reason in `prepared`.
+    static bool ReadSavedBodyPlan(const std::filesystem::path& save_directory,
+                                  const body::ContinuationPlan& plan,
+                                  std::shared_ptr<const body::ContinuationPlan>& out,
+                                  std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
@@ -1420,6 +1469,21 @@ private:
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
     std::uint64_t m_bodyProbe = 0; // views reserved outside the roster step
+    // Reads the ground around `anchor` without creating collision on any host.
+    bool SampleBodyScene(const body::PathBox& box,
+                         const Vec3& anchor,
+                         body::CandidateSet& scene,
+                         body::WorkBudget& work);
+    bool AdmitBodySpawnAt(body::ContinuationPlan plan,
+                          Vec3 anchor,
+                          bool sampled,
+                          body::RestoredBodies& out,
+                          std::string& error);
+    // One new body for `roster`, which it must not touch.
+    bool AdmitPeerSpawn(const body::BodyRegistry& roster,
+                        const body::BodyOwnerChange::Added& spawn,
+                        body::RestoredBodies& out,
+                        std::string& error);
     body::BodyRegistry m_bodyRoster;
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,

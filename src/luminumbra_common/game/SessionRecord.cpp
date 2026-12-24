@@ -1,0 +1,193 @@
+#include "SessionRecord.h"
+
+#include "../core/IntegerPrimitives.h"
+#include "../net/SessionProof.h"
+#include "../world/PlayerAvatar.h"
+#include "SessionActions.h"
+
+#include <algorithm>
+#include <array>
+#include <concepts>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace Luminumbra::world {
+namespace {
+constexpr std::uint32_t kVersion = 1;
+constexpr std::size_t kMemberBytes = 8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential>;
+constexpr std::size_t kMaxBytes = 4 + 8 + 4 + 8 + 4 + Net::kMaxSessionPlayers * kMemberBytes + 4 +
+                                  World::SessionRoster::kMaxStateBytes + 4 +
+                                  SessionActions::kMaxStateBytes + 8;
+constexpr std::string_view kDigits = "0123456789abcdef";
+constexpr std::uint8_t kSuspended = 1;
+constexpr std::uint8_t kDeparting = 2;
+
+template<std::unsigned_integral T>
+void Put(std::string& out, T value) {
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        out.push_back(static_cast<char>((value >> (8 * i)) & 255u));
+}
+
+// Every read says whether the bytes were there.
+class Reader {
+public:
+    explicit Reader(std::string_view bytes)
+        : m_bytes(bytes) {}
+
+    template<std::unsigned_integral T>
+    [[nodiscard]] bool Get(T& value) {
+        std::string_view bytes;
+        if (!Take(sizeof(T), bytes))
+            return false;
+        std::uint64_t wide = 0;
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            wide |= std::uint64_t{static_cast<std::uint8_t>(bytes[i])} << (8 * i);
+        value = static_cast<T>(wide);
+        return true;
+    }
+    [[nodiscard]] bool Take(std::size_t size, std::string_view& bytes) {
+        if (size > m_bytes.size())
+            return false;
+        bytes = m_bytes.substr(0, size);
+        m_bytes.remove_prefix(size);
+        return true;
+    }
+    [[nodiscard]] bool Text(std::size_t limit, std::string& text) {
+        std::uint32_t size = 0;
+        std::string_view bytes;
+        if (!Get(size) || size > limit || !Take(size, bytes))
+            return false;
+        text = bytes;
+        return true;
+    }
+    [[nodiscard]] bool done() const {
+        return m_bytes.empty();
+    }
+
+private:
+    std::string_view m_bytes;
+};
+
+std::uint64_t Digest(std::string_view bytes) {
+    return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
+}
+
+// Tells two secrets apart without telling anything else about them.
+std::array<std::uint8_t, 8> HostMark(const Net::SessionCredential& secret) {
+    constexpr std::array<std::uint8_t, 4> kLabel{'h', 'o', 's', 't'};
+    const auto full = Net::HmacSha256(secret, kLabel);
+    std::array<std::uint8_t, 8> mark{};
+    std::copy_n(full.begin(), mark.size(), mark.begin());
+    return mark;
+}
+
+int Nibble(char digit) {
+    const auto at = kDigits.find(digit);
+    return at == std::string_view::npos ? -1 : static_cast<int>(at);
+}
+
+std::optional<std::string> FromHex(std::string_view text) {
+    if (text.size() % 2 != 0 || text.size() / 2 > kMaxBytes)
+        return std::nullopt;
+    std::string bytes;
+    bytes.reserve(text.size() / 2);
+    for (std::size_t i = 0; i < text.size(); i += 2) {
+        const int high = Nibble(text[i]);
+        const int low = Nibble(text[i + 1]);
+        if (high < 0 || low < 0)
+            return std::nullopt;
+        bytes.push_back(static_cast<char>(high * 16 + low));
+    }
+    return bytes;
+}
+
+bool ReadMembers(Reader& in, Net::SessionSavedMembers& members) {
+    std::uint32_t count = 0;
+    if (!in.Get(members.next_player) || !in.Get(count) || count > Net::kMaxSessionPlayers)
+        return false;
+    members.members.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        Net::SessionSavedMember member;
+        std::uint8_t flags = 0;
+        std::string_view salt;
+        if (!in.Get(member.player) || !in.Get(member.epoch) || !in.Get(flags) ||
+            flags > (kSuspended | kDeparting) || !in.Take(member.salt.size(), salt))
+            return false;
+        member.suspended = (flags & kSuspended) != 0;
+        member.departing = (flags & kDeparting) != 0;
+        for (std::size_t at = 0; at < salt.size(); ++at)
+            member.salt[at] = static_cast<std::uint8_t>(salt[at]);
+        members.members.push_back(member);
+    }
+    return true;
+}
+} // namespace
+
+std::string EncodeSessionRecord(const SessionRecord& record, const Net::SessionCredential& secret) {
+    if (record.roster.size() > World::SessionRoster::kMaxStateBytes ||
+        record.actions.size() > SessionActions::kMaxStateBytes ||
+        record.members.members.size() > Net::kMaxSessionPlayers)
+        return {};
+    std::string bytes;
+    Put(bytes, kVersion);
+    for (const auto byte : HostMark(secret))
+        Put(bytes, byte);
+    Put(bytes, record.own);
+    Put(bytes, record.members.next_player);
+    Put(bytes, static_cast<std::uint32_t>(record.members.members.size()));
+    for (const auto& member : record.members.members) {
+        Put(bytes, member.player);
+        Put(bytes, member.epoch);
+        Put(bytes,
+            static_cast<std::uint8_t>((member.suspended ? kSuspended : 0) |
+                                      (member.departing ? kDeparting : 0)));
+        for (const auto byte : member.salt)
+            Put(bytes, byte);
+    }
+    for (const auto* part : {&record.roster, &record.actions}) {
+        Put(bytes, static_cast<std::uint32_t>(part->size()));
+        bytes += *part;
+    }
+    Put(bytes, Digest(bytes));
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const char byte : bytes) {
+        text += kDigits[static_cast<std::uint8_t>(byte) >> 4];
+        text += kDigits[static_cast<std::uint8_t>(byte) & 15];
+    }
+    return text;
+}
+
+SessionRecordStatus DecodeSessionRecord(std::string_view text,
+                                        const Net::SessionCredential& secret,
+                                        SessionRecord& record) {
+    const auto bytes = FromHex(text);
+    if (!bytes || bytes->size() < 8)
+        return SessionRecordStatus::Damaged;
+    const auto body = std::string_view(*bytes).substr(0, bytes->size() - 8);
+    std::uint64_t digest = 0;
+    Reader tail(std::string_view(*bytes).substr(body.size()));
+    if (!tail.Get(digest) || digest != Digest(body))
+        return SessionRecordStatus::Damaged;
+
+    Reader in(body);
+    std::uint32_t version = 0;
+    std::string_view mark;
+    if (!in.Get(version) || version != kVersion || !in.Take(8, mark))
+        return SessionRecordStatus::Damaged;
+    const auto own_mark = HostMark(secret);
+    if (!std::equal(mark.begin(), mark.end(), own_mark.begin(), [](char a, std::uint8_t b) {
+            return static_cast<std::uint8_t>(a) == b;
+        }))
+        return SessionRecordStatus::OtherHost;
+    SessionRecord next;
+    if (!in.Get(next.own) || !ReadMembers(in, next.members) ||
+        !in.Text(World::SessionRoster::kMaxStateBytes, next.roster) ||
+        !in.Text(SessionActions::kMaxStateBytes, next.actions) || !in.done())
+        return SessionRecordStatus::Damaged;
+    record = std::move(next);
+    return SessionRecordStatus::Ok;
+}
+
+} // namespace Luminumbra::world

@@ -32,6 +32,9 @@ struct ContinuationPlan {
     // The saved bodies stand in a streamed world. The host reads the ground after
     // the load and must pass every body through CheckBodyScene before it steps one.
     bool host_checks_scene = false;
+    // `avatars` comes from the save that is opened: the host of a session does not know which
+    // players were in the world when it was saved.
+    bool takes_saved_avatars = false;
     std::vector<TraversalDescriptor> descriptors;
     // A fresh network join gets new input epochs and no offline command buffer.
     std::optional<std::uint32_t> join_epoch;

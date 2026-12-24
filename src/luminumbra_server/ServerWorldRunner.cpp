@@ -317,7 +317,7 @@ bool ServerWorldRunner::Boot() {
         return false;
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
-    if (save_root.empty()) {
+    if (save_root.empty() && m_config.save_root.empty()) {
         m_bootError = "No absolute user data directory for server worlds.";
         LUMINUMBRA_CORE_ERROR("{}", m_bootError);
         return false;
@@ -380,6 +380,8 @@ bool ServerWorldRunner::Boot() {
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     m_session->SetSaveRootPath(save_root);
 #endif
+    if (!m_config.save_root.empty())
+        m_session->SetSaveRootPath(m_config.save_root);
     try {
         m_session->SetRockFieldSource(
             World::WorldRockFields(World::InstalledRockShapes(m_config.root_path)));
@@ -560,6 +562,8 @@ bool ServerWorldRunner::Boot() {
         for (const auto& owner : continuation->avatars) {
             m_avatars.push_back(owner.avatar);
         }
+        if (m_config.session_host)
+            SyncSessionOwners();
         if (m_config.body_plan && !ResumeBodies()) {
             LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
             return false;
@@ -829,7 +833,9 @@ bool ServerWorldRunner::PrepareBodyPlan() {
         return false;
     auto& plan = *m_config.body_plan;
     const auto& spawn = plan.spawn;
-    if (m_config.avatar_count <= 0 ||
+    // A session can start, and continue, without anybody in it.
+    const int fewest = m_config.session_host || m_config.joins_session ? 0 : 1;
+    if (m_config.avatar_count < fewest ||
         plan.owners.size() != static_cast<std::size_t>(m_config.avatar_count) ||
         plan.owners.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
         (!plan.durable_world &&
@@ -872,6 +878,7 @@ bool ServerWorldRunner::BindExactBodies() {
     exact->motion = plan.spawn.motion;
     exact->standing = plan.spawn.standing;
     exact->host_checks_scene = true;
+    exact->takes_saved_avatars = m_config.session_host.has_value();
     for (const auto& owner : plan.owners)
         exact->avatars.push_back(owner.key);
     m_continuationOptions.body_plan = std::move(exact);
@@ -1177,6 +1184,11 @@ double ElapsedMs(std::chrono::steady_clock::time_point start) {
 bool ServerWorldRunner::CommitBodies(std::uint64_t tick, ServerTickTiming& timing) {
     if (!m_config.body_plan)
         return false;
+    // A session without players has no body to step.
+    if (m_config.body_plan->owners.empty()) {
+        m_ownerAnchorVisits = 0;
+        return m_session->BodyRoster().size() == 0;
+    }
     const auto& step = m_session->LastBodyStep();
     if (step.tick != tick || step.status != body::StepStatus::Published ||
         step.published.size() != m_session->BodyRoster().size())
@@ -1214,6 +1226,8 @@ bool ServerWorldRunner::CommitBodies(std::uint64_t tick, ServerTickTiming& timin
 bool ServerWorldRunner::BroadcastBodies() {
     if (!m_booted || !m_config.body_plan)
         return false;
+    if (m_config.body_plan->owners.empty())
+        return m_session->BodyRoster().size() == 0;
     const auto& step = m_session->LastBodyStep();
     if (step.status != body::StepStatus::Published || step.tick <= m_snapshotTick ||
         step.tick != m_session->GetSimulationTickCount())
@@ -1311,12 +1325,14 @@ bool ServerWorldRunner::BroadcastBodies() {
 }
 
 void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, float move_z) {
-    if (!m_session || m_config.body_plan || m_config.joins_session)
+    if (!m_session)
         return;
     if (HostsSession()) {
         MoveSessionPlayer(player_id, move_x, move_z);
         return;
     }
+    if (m_config.body_plan)
+        return;
     auto* physics = m_session->GetPhysicsSystem();
     if (!physics)
         return;

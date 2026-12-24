@@ -53,6 +53,12 @@ namespace Luminumbra::Replay {
 struct ReplayHeader;
 }
 
+namespace Luminumbra::world {
+struct SessionAction;
+struct SessionHands;
+struct SessionRecord;
+} // namespace Luminumbra::world
+
 namespace Luminumbra::Server {
 
 inline constexpr std::uint64_t kDefaultActiveRegionsAutosaveTicks = 9000;
@@ -129,6 +135,8 @@ private:
 struct ServerWorldRunnerConfig {
     // Runtime root with trailing separator (GameSession concatenates paths).
     std::string root_path;
+    // Holds worlds/saves. Empty means the default of the build.
+    std::filesystem::path save_root;
     // A folder of script packages. Empty means none.
     std::string packages_path;
     std::optional<luminumbra::core::SystemConfig> systems_config_override;
@@ -228,6 +236,8 @@ struct ServerWorldRunnerConfig {
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
+    // Sessions that players can join use the Balanced plan when this is empty, and refuse a
+    // plan without exact bodies of the common controller.
     std::optional<ServerBodyPlan> body_plan;
     // Hosts a session that players can join while the world runs. The roster of a saved
     // world is cut to avatar_count: guests of an earlier host process have no membership.
@@ -235,6 +245,9 @@ struct ServerWorldRunnerConfig {
     std::optional<Net::SessionJoinLimits> session_host;
     // Boot only prepares an isolated world that RestoreSession replaces with the host's.
     bool joins_session = false;
+    // What the players of a session can plant. Empty means the bundled species. The host and
+    // every joining process need the same files.
+    std::filesystem::path species_directory;
     // Runs before any tick or restore, so that game state travels with a checkpoint. The
     // host and every joining process need the same modules. False refuses the boot.
     std::function<bool(world::GameSession&)> register_modules;
@@ -386,8 +399,19 @@ public:
     [[nodiscard]] SessionCheckpointTrace SessionCheckpointReport() const;
     // Host: called with the hash of every tick that joined worlds verify. Set it after Boot.
     std::function<void(std::uint64_t tick, std::uint64_t hash)> on_session_hash;
-    // Joining side: the input of its player for one tick.
-    [[nodiscard]] static std::vector<std::uint8_t> EncodeSessionMove(float x, float z);
+    // For the joining side: the body of this player, its walk in -1..1, and the input that
+    // carries its newest commands. Null or empty when there is none.
+    [[nodiscard]] const luminumbra::body::BodyEntry* SessionBody(std::uint64_t player) const;
+    [[nodiscard]] static luminumbra::body::PollInput
+    SessionWalk(const luminumbra::body::BodyState& state, float x, float z);
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(std::span<const luminumbra::body::BodyIntentV1> commands);
+    // The same with an action in front.
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(const world::SessionAction& action,
+                       std::span<const luminumbra::body::BodyIntentV1> commands);
+    // What the player carries and how its last action ended. Null before its first action.
+    [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,
@@ -603,6 +627,13 @@ private:
     bool PrepareSession();
     bool LoadPackages();
     bool OpenHostSession();
+    // Reads who played in the saved world. `usable` stays false when there is nobody to take
+    // up. False, with the reason in m_bootError, for a damaged record or host secret.
+    bool OpenSessionRecord(std::optional<Net::SessionCredential>& secret,
+                           world::SessionRecord& record,
+                           bool& usable);
+    // Names the owner of every body again, after players came or went.
+    void SyncSessionOwners();
     // Ends hosting before m_session goes.
     void StopHostSession();
     [[nodiscard]] bool HostsSession() const;

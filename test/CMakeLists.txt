@@ -709,6 +709,7 @@ target_link_libraries(common_tests PRIVATE
 add_library(server_world_test_support STATIC
     ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/HostSecret.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
 )
@@ -721,11 +722,17 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/SessionActions_test.cpp
+    common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
+    common/SessionRecord_test.cpp
     common/SessionWorldRunner_test.cpp
+    common/SessionHost_test.cpp
+    ../src/luminumbra_server/GuestForecast.cpp
     ../src/luminumbra_server/SessionGuest.cpp
+    ../src/luminumbra_server/SessionHost.cpp
 )
 target_include_directories(runtime_join_test PRIVATE ../src ../src/luminumbra_common)
 target_compile_definitions(runtime_join_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -735,6 +742,24 @@ target_link_libraries(runtime_join_test PRIVATE
     luminumbra_common
     luminumbra_save_fixture_support
     server_smoke_artifact_test_support
+)
+
+# The client's own part of a hosted world, without a window.
+add_executable(session_visit_test
+    client/session_visit_test.cpp
+    ../src/luminumbra_client/session/SessionCredentials.cpp
+    ../src/luminumbra_client/session/SessionVisit.cpp
+    ../src/luminumbra_client/session/PlayTogether.cpp
+    ../src/luminumbra_client/session/WorldCopy.cpp
+    ../src/luminumbra_client/session/VisitActions.cpp
+    ../src/luminumbra_client/session/VisitScreen.cpp
+)
+target_include_directories(session_visit_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(session_visit_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(session_visit_test PRIVATE
+    gtest_main
+    luminumbra_session_world
+    luminumbra_common
 )
 
 add_test(NAME RuntimeCheckpointSeparateProcess
@@ -4302,6 +4327,7 @@ set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60
 set(LUMINUMBRA_GTEST_TARGETS
     cave_dressing_test
     runtime_join_test
+    session_visit_test
     atlas_features_test
     inspector_registry_test
     local_capture_test
@@ -6084,6 +6110,8 @@ add_test(NAME RuntimeConfigSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_runtime_config_contract.py)
 add_test(NAME ServerDiscoverySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_server_discovery_wiring.py)
+add_test(NAME PlayTogetherSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_play_together_wiring.py)
 add_test(NAME FramePacingSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_frame_pacing_contract.py)
 add_test(NAME GraphicsUiSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B

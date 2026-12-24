@@ -53,6 +53,17 @@ bool UseDurableBodies(ServerWorldRunnerConfig& config) {
     return true;
 }
 
+bool UseSessionBodies(ServerWorldRunnerConfig& config) {
+    auto plan = BalancedPlan();
+    if (!plan || config.avatar_count < 0)
+        return false;
+    for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(config.avatar_count); ++id)
+        plan->owners.push_back({id, id, World::SessionBodyKey(std::uint64_t{id} + 1)});
+    plan->durable_world = true;
+    config.body_plan = std::move(*plan);
+    return true;
+}
+
 Net::BodyWireIdentity BodyIdentityFor(const ServerBodyPlan& plan, std::uint32_t rules_revision) {
     const auto& spawn = plan.spawn;
     const auto& profile = *spawn.profile;

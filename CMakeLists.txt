@@ -403,6 +403,7 @@ luminumbra_pin_fp_determinism(luminumbra_engine_host)
 luminumbra_pin_fp_determinism(luminumbra_engine_graphical)
 luminumbra_pin_fp_determinism(luminumbra_server_engine)
 luminumbra_pin_fp_determinism(luminumbra_server_app)
+luminumbra_pin_fp_determinism(luminumbra_session_world)
 
 if(NOT LUMINUMBRA_ENGINE_ONLY)
 # --- FINAL DEPENDENCY LINK ---
@@ -517,6 +518,7 @@ include(cmake/first_party_exceptions.cmake)
 if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   target_compile_definitions(luminumbra_server_app PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
+  target_compile_definitions(luminumbra_session_world PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
   install(FILES config/game-asset-packs.json DESTINATION config)
