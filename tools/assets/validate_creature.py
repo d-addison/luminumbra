@@ -300,7 +300,7 @@ def windows_of(foot: dict, where: str, errors: Errors):
                 window[0] != window[1]):
             out.append((window[0], (window[1] - window[0]) % 1.0))
         else:
-            errors.add("gait.stance", f"{where}: a stance window is [start, end] in clip phase 0..1")
+            errors.add("gait.stance", f"{where}: a stance window is [start, end] of clip phases within 0..1")
     if not out:
         errors.add("gait.stance", f"{where}: declare at least one stance window")
     return out

@@ -85,8 +85,7 @@ TEST(CreaturePoseParity, LinearRotationMatchesTheGate) {
     const AnimationClip clip{1.0f, {track}};
     const Pose pose = SamplePose(skeleton, clip, probe.at("u").get<float>());
     for (std::size_t c = 0; c < 4; ++c) {
-        EXPECT_NEAR(
-            pose.joints[0].rotation[c], probe.at("rotation").at(c).get<float>(), 1e-4f)
+        EXPECT_NEAR(pose.joints[0].rotation[c], probe.at("rotation").at(c).get<float>(), 1e-4f)
             << c;
     }
 }

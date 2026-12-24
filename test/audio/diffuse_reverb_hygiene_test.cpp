@@ -1,4 +1,4 @@
-// Allocation and lock probe around DiffuseReverb's audio-thread calls (#2433 item 4).
+// Allocation and lock probe around DiffuseReverb's audio-thread calls (#2433).
 //
 // Operator new is counted on every toolchain. Direct C allocation and pthread
 // mutex calls are seen only where the linker can wrap them (Linux). Elsewhere
