@@ -25,7 +25,9 @@
 #include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
 #include <map>
+#include <set>
 #include <span>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -840,6 +842,7 @@ struct StaticResources::Storage {
     // Compare snapshot ownership, since revisions can repeat across scenes.
     std::weak_ptr<const StaticDrawSnapshot> generation;
     std::vector<Prepared> prepared;
+    std::set<std::string> guessed_grains; // Logged once each.
     std::vector<std::size_t> blended;
     std::size_t blended_indices = 0;
     PassParameterCache<ProgramHandle, bool> base_layout, diagnostic_layout;
@@ -1018,7 +1021,12 @@ struct StaticResources::Storage {
             auto& item = prepared.emplace_back();
             item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
-            item.grain = SurfaceStateModel::GrainFor(draw.material_id);
+            const auto grain = GrainOf(draw);
+            item.grain = grain.grain;
+            if (grain.guessed && guessed_grains.insert(draw.material_id).second)
+                spdlog::warn("Material '{}' does not author its grain, so it is guessed from the "
+                             "id. Re-export it with luminumbra_grain, or set grain in the library.",
+                             draw.material_id);
             if (draw.material->library) {
                 item.library = library_for(*draw.material);
                 continue;

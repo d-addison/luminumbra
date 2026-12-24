@@ -45,6 +45,7 @@
         "physical_material_id": {"$ref": "#/$defs/id"},
         "finish_class": {"$ref": "#/$defs/id"},
         "macro_amplitude": {"type": "number", "minimum": 0, "maximum": 0.5},
+        "grain": {"enum": ["none", "cloth", "wood", "leather", "stone"]},
         "texels_per_m": {"type": "number", "exclusiveMinimum": 0},
         "repeat_m": {"type": "number", "exclusiveMinimum": 0},
         "maps": {"$ref": "#/$defs/maps"},

@@ -95,6 +95,13 @@ class LibraryAdmission(unittest.TestCase):
         self.check()
         self.check(materials=[self.material, surface(self.pin, "wood_trim", strip="rail")])
 
+    def test_grain_is_a_named_relief_or_absent(self):
+        for grain in ("wood", "none", "Wood", "", 1, None, ["wood"]):
+            with self.subTest(grain=grain):
+                self.manifest["materials"][0]["grain"] = grain
+                self.repin()
+                self.check(None if grain in ("wood", "none") else "matlib.grain")
+
     def test_macro_amplitude_bounds(self):
         for amplitude in (0, 0.5, -0.01, 0.51, True, "0.1"):
             with self.subTest(amplitude=amplitude):

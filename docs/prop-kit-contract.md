@@ -1021,6 +1021,15 @@ recursive bending or cumulative absorption across separate shells. Glass
 writes no depth. Subsequent weather and aerial fog see the resolved colour
 and use the existing scene depth, so fog distance follows the background.
 
+### Close-up grain {#prop-kit-grain}
+
+Set `materials[i].extras.luminumbra_grain` to `none`, `cloth`, `wood`,
+`leather` or `stone` on every material that does not use the shared library.
+It picks the fine relief drawn within a few metres of the camera. A library
+entry carries the same value as `grain`. Any other value fails. A material
+without the field still loads: the client guesses from the words in its ID
+and logs that once, so an exporter should write it always.
+
 ### Emission {#prop-kit-emission}
 
 Emission layers over any surface without changing its reflectance limits.
@@ -1486,6 +1495,7 @@ Never reassign an ID. The schema tag changes for incompatible formats.
 | `maps` | Digests keyed by `base_color`, `normal`, `orm` and optionally `height`. Files are named `<id>.<key>.rgb8` except `<id>.height.r8`. |
 | `strips` (optional) | Makes the entry a trim sheet. Give 1–32 bands in increasing row order, each with a unique `id`, zero-based `first_row` and `rows` of at least two. Partition the entire height without gaps or overlaps. |
 | `macro_amplitude` (optional) | World-space tint strength from 0 through 0.5. A positive value enables tint for the whole tile or trim sheet without a wear bake. Zero or omission disables it. |
+| `grain` (optional) | Close-up relief: `none`, `cloth`, `wood`, `leather` or `stone`. Set it on every entry. Without it the client guesses from the words in the ID and logs the entry once. |
 
 Supply tightly packed headerless bytes, top row first, no padding. Base RGB
 is sRGB. Normal is linear tangent-space XYZ encoded as 0–255 for −1 to +1

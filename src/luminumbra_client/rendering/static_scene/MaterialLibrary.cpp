@@ -1,5 +1,6 @@
 #include "MaterialLibrary.h"
 
+#include "AuthoredGrain.h"
 #include "KitFinishTable.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
@@ -239,7 +240,8 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
                 "texels_per_m",
                 "repeat_m",
                 "maps"},
-               {"strips", "macro_amplitude"});
+               {"strips", "macro_amplitude", "grain"});
+        Require(!row.contains("grain") || Authoring::GrainIndex(row.at("grain")), "matlib.grain");
         Require(!row.contains("macro_amplitude") || row.at("macro_amplitude").is_number(),
                 "matlib.macro_amplitude");
         const auto amplitude = row.value("macro_amplitude", 0.0);
@@ -284,6 +286,7 @@ MaterialLibrary MaterialLibrary::Load(const Path& directory,
             material->library_entry = entry;
             material->wear.enabled = amplitude > 0;
             material->wear.macro_amplitude = amplitude;
+            material->grain = AuthoredGrain(row);
             if (!band.id.empty()) {
                 material->strip_v = {(static_cast<float>(band.first) + .5f) /
                                          static_cast<float>(edge),
