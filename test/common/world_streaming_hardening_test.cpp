@@ -47,6 +47,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -1005,6 +1006,69 @@ TEST(StreamingHardening, IoExecutorBoundsAdmissionDrainsAndRestarts) {
         executor.shutdown();
         EXPECT_EQ(restarted->load(), 1);
     }
+}
+
+TEST(StreamingHardening, IoExecutorPrioritizesCoverageAndBoundsRefreshBypasses) {
+    using Executor = Luminumbra::IoExecutor;
+    using Priority = Executor::Priority;
+    struct Gate {
+        std::latch entered{1};
+        std::latch release{1};
+    };
+    const auto block = +[](void* data) {
+        auto& gate = *static_cast<Gate*>(data);
+        gate.entered.count_down();
+        gate.release.wait();
+    };
+    Executor io;
+    io.startup();
+    auto first = std::make_shared<Gate>();
+    auto second = std::make_shared<Gate>();
+    ASSERT_TRUE(io.try_dispatch(block, first, "first"));
+    if (!io.try_dispatch(block, second, "second")) {
+        first->release.count_down();
+        FAIL() << "Second worker gate was refused";
+    }
+    first->entered.wait();
+    second->entered.wait();
+
+    // Leave exactly one worker free to observe dequeue order. Two workers
+    // could finish in the opposite order even with correct priority selection.
+    struct Trace {
+        std::array<int, 8> order{};
+        std::atomic<std::size_t> next{0};
+        std::promise<void> done;
+    } trace;
+    struct Item {
+        Trace& trace;
+        int id;
+    };
+    const auto enqueue = [&](int id, Priority priority) {
+        EXPECT_TRUE(io.try_dispatch(
+            +[](void* data) {
+                auto& item = *static_cast<Item*>(data);
+                const auto slot = item.trace.next.fetch_add(1);
+                item.trace.order.at(slot) = item.id;
+                if (slot + 1 == item.trace.order.size())
+                    item.trace.done.set_value();
+            },
+            std::make_shared<Item>(Item{trace, id}),
+            "priority",
+            priority));
+    };
+    enqueue(1, Priority::Refresh);
+    enqueue(2, Priority::Coverage);
+    enqueue(3, Priority::Blocking);
+    enqueue(4, Priority::Coverage);
+    enqueue(5, Priority::Blocking);
+    enqueue(6, Priority::Coverage);
+    enqueue(7, Priority::Refresh);
+    enqueue(8, Priority::Coverage);
+    first->release.count_down();
+    EXPECT_EQ(trace.done.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    second->release.count_down();
+    io.shutdown();
+    EXPECT_EQ(trace.order, (std::array{3, 5, 2, 4, 1, 6, 8, 7}));
 }
 
 TEST(StreamingHardening, IoExecutorShutdownRefusesBlockedSubmittersAndDrainsAcceptedWork) {

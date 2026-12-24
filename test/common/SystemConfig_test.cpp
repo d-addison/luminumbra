@@ -802,6 +802,95 @@ TEST(SystemConfig, ConfigSubHashEmptyWithAllSimFlagsDisabled) {
     EXPECT_EQ(WithAllOtherSimFlagsOff("{}").ComputeConfigSubHash(), std::string{});
 }
 
+TEST(SystemConfig, RegisteredSnapshotReservesGeneratedSlotsAndPreservesLegacyBytes) {
+    using Registry = Luminumbra::ConfigRegistry;
+    const auto config = WithAllOtherSimFlagsOff(
+        R"({"sim":{"foraging":{"enabled":true,"params":{"trail_weight":4.5}}}})");
+    auto registry = config.CreateConfigRegistry();
+    const std::string body = "foraging:en=1;deposit=1;trail_weight=4.5;goal_weight=1;";
+    EXPECT_EQ(registry.SerializeCanonical(), "config:v1:" + body);
+    EXPECT_EQ(registry.ComputeSubHash(), ExpectedSubHash(body));
+    for (std::size_t i = 0; i < static_cast<std::size_t>(SysKey::Count); ++i) {
+        EXPECT_FALSE(registry.RegisterKey({i, "extra", Registry::Residency::Hashed, true}));
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(SysParam::Count); ++i) {
+        EXPECT_FALSE(registry.RegisterParam({i, 0, "extra", 1.0f}));
+    }
+    ASSERT_TRUE(registry.RegisterKey({31, "extra", Registry::Residency::Hashed, true}));
+    ASSERT_TRUE(registry.RegisterParam({63, 31, "gain", 2.0f}));
+    EXPECT_EQ(registry.ComputeSubHash(), ExpectedSubHash(body + "extra:en=1;gain=2;"));
+    EXPECT_EQ(config.ComputeConfigSubHash(), ExpectedSubHash(body));
+}
+
+// Every hashed key and parameter at a distinct non-default value. These bytes are
+// session identity: a changed position, name or number format must fail here.
+TEST(SystemConfig, PopulatedSimulationConfigPinsEveryPositionAndByte) {
+    const std::string text = R"({"sim": {
+        "active_regions": {"enabled": true, "params": {}},
+        "water_high_res": {"enabled": true, "params": {}},
+        "aether_state": {"enabled": true, "params": {}},
+        "weather_events": {"enabled": true, "params": {}},
+        "hydrology_weather": {"enabled": true, "params": {}},
+        "foraging": {"enabled": true, "params": {"deposit": 35.25, "trail_weight": 36.25,
+           "goal_weight": 37.25}},
+        "reproduction": {"enabled": true, "params": {"maturity_ticks": 28.25,
+           "cooldown_ticks": 29.25, "healthy_stamina": 30.25, "mate_seek_radius": 31.25,
+           "courtship_radius": 32.25, "courtship_ticks": 33.25, "spawn_radius": 34.25}},
+        "scavenging": {"enabled": true, "params": {"hunger_threshold": 25.25,
+           "feed_radius": 26.25, "feed_rate_per_tick": 27.25}},
+        "thirst": {"enabled": true, "params": {"rise_rate_per_second": 22.25,
+           "drink_rate_per_second": 23.25, "seek_threshold": 24.25}},
+        "wildlife_foliage": {"enabled": true, "params": {"graze_radius": 18.25,
+           "graze_per_creature": 19.25, "regrow_per_tick": 20.25, "feed_per_graze": 21.25}},
+        "ecology": {"enabled": true, "params": {"energy_drain_per_second": 3.25,
+           "energy_rest_recover": 4.25, "energy_sleep_recover": 5.25,
+           "hunger_growth_per_second": 6.25, "hunger_graze_sate": 7.25,
+           "stamina_rest_recover": 8.25, "stamina_move_drain": 9.25, "herd_weight": 10.25,
+           "alignment_weight": 11.25, "catch_radius": 12.25, "catch_satiation": 13.25,
+           "flock_neighbor_radius": 14.25, "flock_separation_radius": 15.25,
+           "flock_cohesion_weight": 16.25, "flock_separation_weight": 17.25}},
+        "erosion": {"enabled": true, "params": {}},
+        "plant_growth": {"enabled": true, "params": {"mutation_rate": 0.25}}
+    }})";
+    const std::string body =
+        "plant_growth:en=1;mutation_rate=0.25;"
+        "erosion:en=1;"
+        "ecology:en=1;energy_drain_per_second=3.25;energy_rest_recover=4.25;"
+        "energy_sleep_recover=5.25;hunger_growth_per_second=6.25;"
+        "hunger_graze_sate=7.25;stamina_rest_recover=8.25;stamina_move_drain=9.25;"
+        "herd_weight=10.25;alignment_weight=11.25;catch_radius=12.25;"
+        "catch_satiation=13.25;flock_neighbor_radius=14.25;"
+        "flock_separation_radius=15.25;flock_cohesion_weight=16.25;"
+        "flock_separation_weight=17.25;"
+        "wildlife_foliage:en=1;graze_radius=18.25;graze_per_creature=19.25;"
+        "regrow_per_tick=20.25;feed_per_graze=21.25;"
+        "thirst:en=1;rise_rate_per_second=22.25;drink_rate_per_second=23.25;"
+        "seek_threshold=24.25;"
+        "scavenging:en=1;hunger_threshold=25.25;feed_radius=26.25;"
+        "feed_rate_per_tick=27.25;"
+        "reproduction:en=1;maturity_ticks=28.25;cooldown_ticks=29.25;"
+        "healthy_stamina=30.25;mate_seek_radius=31.25;courtship_radius=32.25;"
+        "courtship_ticks=33.25;spawn_radius=34.25;"
+        "foraging:en=1;deposit=35.25;trail_weight=36.25;goal_weight=37.25;"
+        "hydrology_weather:en=1;"
+        "weather_events:en=1;"
+        "aether_state:en=1;"
+        "water_high_res:en=1;"
+        "active_regions:en=1;";
+    const auto config = SystemConfig::FromJsonString(text);
+    EXPECT_EQ(config.CreateConfigRegistry().SerializeCanonical(), "config:v1:" + body);
+    EXPECT_EQ(config.ComputeConfigSubHash(), "398d29e33dfd10fb");
+
+    // A presentation setting leaves the identity alone. A simulation value moves it.
+    auto changed = nlohmann::json::parse(text);
+    changed["render"]["moonlight"] = {{"enabled", false}, {"params", {{"strength", 9.0}}}};
+    EXPECT_EQ(SystemConfig::FromJsonString(changed.dump()).ComputeConfigSubHash(),
+              config.ComputeConfigSubHash());
+    changed["sim"]["foraging"]["params"]["goal_weight"] = 37.5;
+    EXPECT_NE(SystemConfig::FromJsonString(changed.dump()).ComputeConfigSubHash(),
+              config.ComputeConfigSubHash());
+}
+
 TEST(SystemConfig, ConfigSubHashByteIdenticalSnapshot) {
     // Single sim key with one scalar param at its compiled default.
     {

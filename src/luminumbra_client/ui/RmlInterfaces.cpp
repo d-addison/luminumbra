@@ -1,6 +1,7 @@
 #include "RmlInterfaces.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
+#include "ui/core/ScreenRegistry.h"
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <cstdio> // For FILE operations
@@ -41,11 +42,13 @@ bool RmlSystem::LogMessage(Rml::Log::Type type, const Rml::String& message) {
 }
 
 // --- RmlFileInterface Implementation ---
-RmlFileInterface::RmlFileInterface(const std::string& root_path)
-    : m_root(root_path) {}
+RmlFileInterface::RmlFileInterface(const UI::ScreenRegistry& screens)
+    : m_screens(screens) {}
 
 Rml::FileHandle RmlFileInterface::Open(const Rml::String& path) {
-    const auto full_path = m_root + path;
+    const auto full_path = m_screens.ResolveFile(path);
+    if (full_path.empty())
+        return 0;
     const bool stylesheet = path.ends_with(".rcss");
     std::string bytes;
     std::unique_ptr<std::istream> input;

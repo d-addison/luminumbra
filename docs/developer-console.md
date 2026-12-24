@@ -121,13 +121,70 @@ the render thread with existing rollback behavior. Hiding the shader panel does
 not stop an explicitly enabled watcher. Uniform edits remain runtime-only and
 may be overwritten by the rendering pass that owns a uniform.
 
-Input is limited to 4 KiB. Session history retains 128 submissions, ignores blank
-lines, collapses consecutive duplicates, and restores the edited draft when
-navigating back from history. Logs retain newest records with severity, timestamp
-and sequence: at most 2,048 records, 512 KiB of payload and 8 KiB per record.
-Oversized messages are copied into bounded storage; truncations and evictions are
-counted. Producers never call ImGui. Display filtering leaves the global logger
-level and existing stdout/file sinks unchanged. History and logs are session-local.
+Press Tab in the command field to complete a command or argument. For multiple
+matches the console inserts the common prefix and lists candidates in sorted order.
+For example, `render debug d` completes to `render debug depth`. Dotted names such
+as `render.debug` work too. Single-word commands use the `console` namespace,
+so `console.help time.scale` and `help "time scale"` show the same range and
+availability. Completion never runs a command.
+
+Input is limited to 4 KiB. Up and Down recall up to 128 submissions and restore
+the edited draft. Blank lines and consecutive duplicates are skipped. On clean
+shutdown the client writes successful lines from this window to
+`console-history.txt` beside the user settings, when an absolute profile path
+is available. This plain-text file is private user data. Delete it while the
+client is closed to clear recall. Loading accepts at most 524,416 bytes including
+line endings and never executes entries. Malformed files are ignored as a whole.
+
+The session log ring keeps the newest 2,048 records within a 512 KiB message
+budget. Each record holds severity, timestamp, sequence, a truncation flag and
+up to 8 KiB of text. Filtering affects only the display. Clearing releases
+message storage and preserves the sequence, eviction and truncation counters.
+
+### Command hosts
+
+Register dotted names and typed arguments with `Luminumbra::Commands::Registry`.
+Use `Submit` for text or `Dispatch` for a name and separate argument strings.
+Both return a status and message. The host supplies the entry point, authority
+and permission. A read-only caller can run only read-only local definitions.
+Local handlers own presentation state and must leave simulation state untouched.
+The client's own registry uses `Seal()`, which disables authoritative execution.
+Lines that name no local command go to the current session instead. A local name
+always wins over a session name.
+
+A simulation host can call `SealForTicks(completed_tick)` instead. With matching
+authority and modify permission, a valid change returns `Queued` and its target
+tick. Up to 128 changes can wait for the next tick. Call `ApplyTick(tick)` once
+per consecutive simulation tick, including empty ticks. A skipped or repeated
+tick leaves the queue intact. The registry checks availability again at the
+boundary and returns final results in submission order. Keep these entries for
+replay and dispatch the same names and arguments before the same ticks. Treat
+the entry point as diagnostic metadata. The rolling dispatch history retains
+only the last 128 recognized submissions and their admission results.
+
+`GameSession` owns one tick queue for authoritative commands. Submit through
+`GameSession::SubmitCommand`, or `ServerWorldRunner::SubmitCommand` on a server.
+The embedding host authenticates the caller and supplies the permission. Commands
+run at the start of the next fixed tick, before regional activation.
+`TakeCommandResults` returns the final results, and a server also reports them in
+`ServerTickReport::command_results`. The console prints the target tick on
+admission and the result after the tick. A client that mirrors a server refuses
+session commands, because a local change would fork its world. The session does
+not write accepted commands to replay files. A host that records replays must keep
+the submitted lines with their ticks.
+
+### Module commands
+
+A module registers its commands as one batch with `RegisterForModule(module, ...)`,
+before or after sealing. An existing owner, a taken name or one invalid definition
+refuses the whole batch. `UnregisterModule(module)` removes every definition of that
+owner. Its queued commands stay in order and finish as `Unavailable`. A refusal
+means a command callback is running and the module must stay loaded.
+
+Modules that act on a session use `GameSession::RegisterModule` and
+`GameSession::UnregisterModule`, which also cover scheduled
+tasks. See "Module tasks" in the [engine guide](engine-guide.md).
+Loading or closing a world cancels queued commands but keeps the registrations.
 
 ## Focus and persistence
 

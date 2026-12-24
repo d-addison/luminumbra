@@ -10,9 +10,9 @@
 
 namespace Luminumbra::Rendering {
 
-// Documented reject-history sentinel in NDC motion space (RG16F, curr_ndc - prev_ndc).
+// Documented reject-history sentinel in NDC motion space (curr_ndc - prev_ndc).
 // Finite and exact in binary16, strictly outside the [-2, 2] on-screen displacement range:
-// - taau_resolve.frag computes histUV = TexCoords - motion * 0.5 in [-2, -1], rejecting history.
+// - The shader writes the corresponding pixel displacement to RG16F before resolve.
 // - WaterMotionNdcToPixels yields (-2 * W, +2 * H) pixels, so Motion::PreviousUv lands
 //   strictly outside [0, 1)^2 and rejects history.
 inline constexpr glm::vec2 kWaterRejectHistoryNdc{4.0f, 4.0f};
@@ -135,7 +135,7 @@ inline bool IsWaterRejectHistoryNdc(glm::vec2 motion_ndc) {
            std::abs(motion_ndc.x) > 2.0f || std::abs(motion_ndc.y) > 2.0f;
 }
 
-// Compute the RG16F NDC motion vector (curr_ndc - prev_ndc, right/up) for a water
+// Compute the reference NDC motion vector (curr_ndc - prev_ndc, right/up) for a water
 // surface point, matching res/shaders/water_motion.vert + water_motion.frag.
 inline glm::vec2 ComputeWaterMotionNdc(glm::vec3 base_world_pos,
                                        glm::vec2 flow_map_vector,
@@ -168,7 +168,7 @@ inline glm::vec2 ComputeWaterMotionNdc(glm::vec3 base_world_pos,
     return glm::unpackHalf2x16(glm::packHalf2x16(delta));
 }
 
-// Convert RG16F G-buffer/water NDC delta (curr_ndc - prev_ndc, right/up)
+// Convert the reference NDC delta (curr_ndc - prev_ndc, right/up)
 // to the v1 reconstruction pixel convention (prev_px - curr_px, right/down).
 inline glm::vec2 WaterMotionNdcToPixels(glm::vec2 motion_ndc, glm::dvec2 render_size) {
     const glm::dvec2 delta_px =

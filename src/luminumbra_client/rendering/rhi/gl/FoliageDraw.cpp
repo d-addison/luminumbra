@@ -80,6 +80,7 @@ struct Bindings {
         int prev_view_proj = -1;
         int unjittered_view_proj = -1;
         int jitter_ndc = -1;
+        int render_size = -1;
         int sway_motion_enabled = -1;
         int season_phase = -1;
         int season_ramps = -1;
@@ -131,6 +132,7 @@ struct Bindings {
             .prev_view_proj = glGetUniformLocation(program, "u_prev_view_proj"),
             .unjittered_view_proj = glGetUniformLocation(program, "u_unjittered_view_proj"),
             .jitter_ndc = glGetUniformLocation(program, "u_jitter_ndc"),
+            .render_size = glGetUniformLocation(program, "u_renderSize"),
             .sway_motion_enabled = glGetUniformLocation(program, "u_swayMotionEnabled"),
             .season_phase = glGetUniformLocation(program, "u_seasonPhase"),
             .season_ramps = glGetUniformLocation(program, "u_seasonRamps[0]"),
@@ -183,6 +185,9 @@ struct Bindings {
         glUniformMatrix4fv(
             m_draw_uniforms.unjittered_view_proj, 1, GL_FALSE, glm::value_ptr(unjit_vp));
         glUniform2fv(m_draw_uniforms.jitter_ndc, 1, glm::value_ptr(draw.jitter_ndc));
+        glUniform2f(m_draw_uniforms.render_size,
+                    static_cast<float>(draw.extent.width),
+                    static_cast<float>(draw.extent.height));
         glUniform1i(m_draw_uniforms.sway_motion_enabled, draw.sway_motion_enabled ? 1 : 0);
         glUniform1f(m_draw_uniforms.season_phase, draw.season_phase);
         if (!draw.packed_ramps.empty())

@@ -20,6 +20,7 @@ Each entry identifies how the build obtains the dependency:
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
 | [cgltf](https://github.com/jkuhlmann/cgltf) | Single-header glTF 2.0 / GLB parser | MIT |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
+| [Steam Audio](vendor/steam-audio/README.md) | Modified reverb core | Apache-2.0 |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
 
 The FastNoise2 copy in `vendor/fastnoise` includes a local correction to AVX

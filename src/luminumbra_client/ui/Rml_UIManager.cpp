@@ -1,7 +1,6 @@
 #include "ui/Rml_UIManager.h"
 #include "PhotographicArt.h"
 #include "app/FrameAttribution.h"
-#include "app/GameScreens.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "core/EngineVersion.h"
@@ -311,18 +310,20 @@ Rml::TextureHandle RmlUiManager::GameRenderer::LoadTexture(Rml::Vector2i& dimens
 }
 
 RmlUiManager::RmlUiManager(const std::string& asset_root_path)
-    : RmlUiManager(asset_root_path, App::RegisterGameScreens) {}
+    : RmlUiManager(asset_root_path, {}) {}
 RmlUiManager::RmlUiManager(
     const std::string& asset_root_path,
     const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens)
-    : m_fileInterface(asset_root_path)
+    : m_documents(asset_root_path)
+    , m_fileInterface(m_documents)
     , m_assetRoot(asset_root_path) {
-    register_screens(m_screens);
-    s_active_manager = this;
+    if (register_screens)
+        register_screens(Screens());
 }
 
 RmlUiManager::~RmlUiManager() {
-    s_active_manager = nullptr;
+    if (s_active_manager == this)
+        s_active_manager = nullptr;
 }
 
 // --- Core Functions ---
@@ -358,6 +359,7 @@ void RmlUiManager::Init(GLFWwindow* window, IAudioManager* audioManager) {
         return;
     }
 
+    s_active_manager = this;
     Rml::Debugger::Initialise(m_context);
     SetThemeId(m_settingsBridge.GetThemeId ? m_settingsBridge.GetThemeId() : "");
 
@@ -365,14 +367,34 @@ void RmlUiManager::Init(GLFWwindow* window, IAudioManager* audioManager) {
 }
 
 void RmlUiManager::Shutdown() {
+    if (s_active_manager == this)
+        s_active_manager = nullptr;
     m_developerDebuggerVisible = false;
-    m_savedWorldScan.Cancel();
+    // Stop and join the optional provider before releasing host callbacks.
+    m_savedWorldScan.reset();
     m_worldScanPending = false;
     if (m_context) {
         Rml::RemoveContext("main");
         m_context = nullptr;
+        Rml::Shutdown();
     }
-    Rml::Shutdown();
+    m_actions.Clear();
+    m_documents.Shutdown();
+    m_settingsBridge = {};
+    m_navigationAwayCallback = {};
+    m_stack = {};
+    m_pendingStack.reset();
+    m_activeDocument.clear();
+    m_activeBodyId.clear();
+    m_checkpoint.clear();
+    m_pendingPresetOverwrite.reset();
+    m_selectedWorldId.clear();
+    m_settingsSaveFailed = false;
+    m_notificationUntil = 0;
+    m_density = 0;
+    m_lastWidth = m_lastHeight = -1;
+    m_audioManager = nullptr;
+    m_window = nullptr;
     LUMINUMBRA_CORE_INFO("UI Manager Shutdown.");
 }
 
@@ -451,7 +473,7 @@ void RmlUiManager::Render() {
 
 void RmlUiManager::QueueScreen(UI::ScreenStack next) {
     const auto path = next.Current().path;
-    const auto* screen = m_screens.Find(path);
+    const auto* screen = m_documents.Widgets().Find(path);
     if (!screen || screen->presentation != Debug::Presentation::Screen) {
         ShowMessage("Screen not registered");
         return;
@@ -489,7 +511,7 @@ void RmlUiManager::ReplaceScreen(const std::string& path) {
 
 bool RmlUiManager::Back() {
     auto next = m_stack;
-    const auto* screen = m_screens.Find(m_activeDocument);
+    const auto* screen = m_documents.Widgets().Find(m_activeDocument);
     if (!next.Pop()) {
         if (!screen || screen->back.empty())
             return false;
@@ -502,11 +524,11 @@ bool RmlUiManager::Back() {
 }
 
 Rml::Element* RmlUiManager::HostedElement(const std::string& id) const {
-    const auto* screen = m_screens.Find(m_activeDocument);
+    const auto* screen = m_documents.Widgets().Find(m_activeDocument);
     if (!m_context || !screen ||
         std::find(screen->elements.begin(), screen->elements.end(), id) == screen->elements.end())
         return nullptr;
-    auto* doc = m_context->GetDocument(m_activeDocument.substr(0, m_activeDocument.rfind('.')));
+    auto* doc = m_context->GetDocument(m_activeBodyId);
     return doc ? doc->GetElementById(id) : nullptr;
 }
 
@@ -538,8 +560,8 @@ void RmlUiManager::ProcessDocumentLoadRequest() {
                             (m_stack.HasParent() || next.HasParent());
     const bool returning = m_stack.Depth() > next.Depth();
     m_stack = std::move(next);
-    const auto* screen = m_screens.Find(target.path);
-    auto* doc = m_context->GetDocument(target.path.substr(0, target.path.rfind('.')));
+    const auto* screen = m_documents.Widgets().Find(target.path);
+    auto* doc = m_context->GetDocument(m_activeBodyId);
     if (doc && screen) {
         if (transition && !Filesystem::capture_content_paths().active() &&
             !doc->IsClassSet("reduced-motion"))
@@ -557,7 +579,10 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     if (!m_context || (!reload && rml_path == m_activeDocument))
         return;
 
-    Rml::ElementDocument* document = m_context->LoadDocument("data/ui/" + rml_path);
+    const auto path = m_documents.DocumentPath(rml_path);
+    if (path.empty())
+        return;
+    Rml::ElementDocument* document = m_context->LoadDocument(path);
     // RmlUi can return an empty document after a parse failure.
     if (!document || document->GetNumChildren() == 0) {
         if (document)
@@ -567,7 +592,8 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     }
 
     ++m_documentGeneration;
-    m_savedWorldScan.Cancel();
+    if (m_savedWorldScan)
+        m_savedWorldScan->Cancel();
     m_worldScanPending = false;
     m_pendingPresetOverwrite.reset();
     // Retire existing documents only after the replacement loads (except the debugger).
@@ -579,6 +605,7 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     }
 
     m_activeDocument = rml_path;
+    m_activeBodyId = document->GetId();
     m_selectedWorldId.clear();
     ApplyBackdropClass(document);
     if (auto* version = document->GetElementById("version_label"))
@@ -615,7 +642,8 @@ void RmlUiManager::ShowMessage(const std::string& message) {
 void RmlUiManager::StartWorldScan(Rml::ElementDocument* document) {
     if (auto* load = document->GetElementById("load_selected_btn"))
         load->SetAttribute("disabled", "");
-    if (!m_savedWorldList) {
+    auto scan = m_actions.Find(GameUi::kListWorlds);
+    if (!scan) {
         Persistence::SavedWorldCatalog unavailable;
         unavailable.error = "Saved worlds are unavailable: no save location is configured.";
         PopulateWorlds(document, unavailable);
@@ -631,13 +659,15 @@ void RmlUiManager::StartWorldScan(Rml::ElementDocument* document) {
         status->SetInnerRML("Validating saved worlds…");
         status->SetClass("hidden", false);
     }
-    m_savedWorldScan.Request(m_savedWorldList);
+    if (!m_savedWorldScan)
+        m_savedWorldScan = std::make_unique<Persistence::AsyncSavedWorldCatalog>();
+    m_savedWorldScan->Request(std::move(scan));
 }
 
 void RmlUiManager::PollWorldScan() {
-    if (!m_worldScanPending)
+    if (!m_worldScanPending || !m_savedWorldScan)
         return;
-    auto catalog = m_savedWorldScan.Poll();
+    auto catalog = m_savedWorldScan->Poll();
     if (!catalog)
         return;
     m_worldScanPending = false;
@@ -759,38 +789,55 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
     Rml::ElementList links;
     document->GetElementsByTagName(links, "button");
     for (auto* element : links) {
+        const auto action = element->GetAttribute<Rml::String>("data-ui-action", "");
+        if (!action.empty()) {
+            UI::ButtonEvent payload{m_activeDocument,
+                                    element->GetId(),
+                                    element->GetAttribute<Rml::String>("data-value", "")};
+            AddClickSoundListener(element, [this, action, payload](Rml::Event&) {
+                m_actions.Dispatch(UI::ActionKey<UI::ButtonCallback>{action}, payload);
+            });
+            continue;
+        }
         const auto target = element->GetAttribute<Rml::String>("data-screen", "");
         if (!target.empty())
             AddClickSoundListener(element, [this, target, id = element->GetId()](Rml::Event&) {
                 PushScreen(target, id);
             });
     }
-    if (auto* e = document->GetElementById("quit_btn"))
+    if (auto* e = document->GetElementById("back_btn"); e && !e->HasAttribute("data-ui-action"))
+        AddClickSoundListener(e, [this](Rml::Event&) { Back(); });
+    if (auto* e = document->GetElementById("quit_btn");
+        e && m_activeDocument == "main_menu.rml" && !e->HasAttribute("data-ui-action"))
         AddClickSoundListener(e, [this](Rml::Event&) {
             if (m_navigationAwayCallback)
                 m_navigationAwayCallback();
             glfwSetWindowShouldClose(this->m_window, true);
         });
-    if (auto* e = document->GetElementById("back_btn"))
-        AddClickSoundListener(e, [this](Rml::Event&) { Back(); });
     // Pause menu (pause.rml): route resume / quit-to-menu back to main_client (it owns cursor +
     // state).
-    if (auto* e = document->GetElementById("resume_btn"))
-        AddClickSoundListener(e, [this](Rml::Event&) {
-            if (m_pauseActionCallback)
-                m_pauseActionCallback("resume");
-        });
-    if (auto* e = document->GetElementById("quit_menu_btn"))
-        AddClickSoundListener(e, [this](Rml::Event&) {
-            if (m_pauseActionCallback)
-                m_pauseActionCallback("quit");
-        });
+    if (document->GetId() == "pause") {
+        for (const auto& [id, action] :
+             {std::pair{"resume_btn", "resume"}, std::pair{"quit_menu_btn", "quit"}}) {
+            if (auto* button = document->GetElementById(id);
+                button && !button->HasAttribute("data-ui-action"))
+                AddClickSoundListener(button, [this, command = action](Rml::Event&) {
+                    m_actions.Dispatch(GameUi::kPause, command);
+                });
+        }
+    }
 
     // settings.rml: populate widgets from current settings, then wire live change + Apply.
     BindSettingsListeners(document);
 
+    if (document->GetId() == "world_selection" || document->GetId() == "world_creation")
+        BindWorldListeners(document);
+}
+
+void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
     if (auto* load_button = document->GetElementById("load_selected_btn")) {
         AddClickSoundListener(load_button, [this](Rml::Event&) {
+            const auto m_loadWorldCallback = m_actions.Find(GameUi::kLoadWorld);
             if (m_loadWorldCallback && !m_selectedWorldId.empty()) {
                 m_loadWorldCallback(m_selectedWorldId);
             }
@@ -799,7 +846,7 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
 
     if (auto* e = document->GetElementById("create_btn")) {
         AddClickSoundListener(e, [this](Rml::Event& event) {
-            if (m_worldCreationCallback) {
+            if (const auto create = m_actions.Find(GameUi::kCreateWorld)) {
                 auto* doc = event.GetTargetElement()->GetOwnerDocument();
                 Rml::Element* name_input = doc->GetElementById("world_name");
                 Rml::Element* seed_input = doc->GetElementById("world_seed");
@@ -808,7 +855,7 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
                 std::string seed = ReadFormControlValue(seed_input, "");
                 std::string type = ReadFormControlValue(type_select, "default");
                 // Gather the customize-form overrides; the host merges them onto the base preset.
-                m_worldCreationCallback(name, seed, type, CollectWorldGenParams(doc));
+                create(name, seed, type, CollectWorldGenParams(doc));
             }
         });
     }
@@ -927,12 +974,12 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
     // overwrite consent, bound to the name shown when the modal opens.
     if (auto* save_btn = document->GetElementById("save_preset_btn")) {
         AddClickSoundListener(save_btn, [this, document](Rml::Event&) {
-            if (!m_worldPresetSaver)
+            if (!m_actions.Find(GameUi::kSavePreset))
                 return;
             const std::string name =
                 ReadFormControlValue(document->GetElementById("save_preset_name"), "");
             m_pendingPresetOverwrite.reset();
-            if (m_worldPresetExists && m_worldPresetExists(name)) {
+            if (const auto exists = m_actions.Find(GameUi::kPresetExists); exists && exists(name)) {
                 m_pendingPresetOverwrite = name;
                 // Show the overwrite-confirm modal; the confirm button commits the save.
                 if (auto* modal = document->GetElementById("preset_overwrite_modal"))
@@ -969,7 +1016,8 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
     // user-type id, so the renamer no-ops on them. Confirm/cancel reuse the rename flow inline.
     if (auto* rename_btn = document->GetElementById("rename_preset_btn")) {
         AddClickSoundListener(rename_btn, [this, document](Rml::Event&) {
-            if (!m_worldPresetRenamer)
+            const auto renamePreset = m_actions.Find(GameUi::kRenamePreset);
+            if (!renamePreset)
                 return;
             const std::string worldType =
                 ReadFormControlValue(document->GetElementById("world_type"), "default");
@@ -983,7 +1031,7 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
                 ShowMessage("Enter a new name");
                 return;
             }
-            const std::string renamed = m_worldPresetRenamer(worldType, newName);
+            const std::string renamed = renamePreset(worldType, newName);
             if (renamed.empty()) {
                 ShowMessage("Could not rename preset; choose an unused name or check file access");
                 return;
@@ -1006,9 +1054,10 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
                 modal ? modal->GetAttribute<Rml::String>("data-pending", "") : "";
             if (modal)
                 modal->SetClass("hidden", true);
-            if (!m_worldPresetDeleter || worldType.empty())
+            const auto deletePreset = m_actions.Find(GameUi::kDeletePreset);
+            if (!deletePreset || worldType.empty())
                 return;
-            const bool ok = m_worldPresetDeleter(worldType);
+            const bool ok = deletePreset(worldType);
             ShowMessage(ok ? "Preset deleted" : "Could not delete preset");
             if (ok)
                 this->PopulateUserPresets(document);
@@ -1069,7 +1118,8 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
 
 void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
                                       const std::string& worldType) {
-    if (!document || !m_worldParamGetter)
+    const auto readParam = m_actions.Find(GameUi::kReadParam);
+    if (!document || !readParam)
         return;
 
     //  seed the semantic knobs from the preset's persisted knob
@@ -1081,7 +1131,7 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
         const std::string id = el->GetAttribute<Rml::String>("data-knob", "");
         if (id.empty())
             continue;
-        const std::string value = m_worldParamGetter(worldType, "knob." + id);
+        const std::string value = readParam(worldType, "knob." + id);
         const std::string v = value.empty() ? std::string("0.5") : value;
         if (auto* fc = dynamic_cast<Rml::ElementFormControl*>(el)) {
             fc->SetValue(v);
@@ -1108,7 +1158,7 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
         };
         if (!el->HasAttribute("data-initial-value"))
             el->SetAttribute("data-initial-value", read());
-        std::string value = m_worldParamGetter(worldType, path);
+        std::string value = readParam(worldType, path);
         if (value.empty())
             value = el->GetAttribute<Rml::String>("data-initial-value", "");
         if (type == "bool") {
@@ -1129,7 +1179,8 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
 }
 
 void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
-    if (!document || !m_worldPresetList)
+    const auto listPresets = m_actions.Find(GameUi::kListPresets);
+    if (!document || !listPresets)
         return;
     Rml::Element* row = document->GetElementById("user_presets_row");
     if (!row)
@@ -1138,7 +1189,7 @@ void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
     while (row->GetNumChildren() > 0)
         row->RemoveChild(row->GetChild(0));
 
-    for (const auto& [name, type] : m_worldPresetList()) {
+    for (const auto& [name, type] : listPresets()) {
         Rml::ElementPtr chip = document->CreateElement("span");
         if (!chip)
             continue;
@@ -1169,8 +1220,8 @@ void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
                     const std::string del = t->GetAttribute<Rml::String>("data-delete", "");
                     if (!del.empty()) {
                         std::string disp = del;
-                        if (m_worldPresetList) {
-                            for (const auto& [n, ty] : m_worldPresetList())
+                        if (const auto currentPresets = m_actions.Find(GameUi::kListPresets)) {
+                            for (const auto& [n, ty] : currentPresets())
                                 if (ty == del) {
                                     disp = n;
                                     break;
@@ -1210,6 +1261,7 @@ void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
 void RmlUiManager::CommitSavePreset(Rml::ElementDocument* document,
                                     const std::string& name,
                                     bool overwrite_confirmed) {
+    const auto m_worldPresetSaver = m_actions.Find(GameUi::kSavePreset);
     if (!document || !m_worldPresetSaver)
         return;
     const std::string baseType =
@@ -1452,8 +1504,14 @@ void RmlUiManager::ApplyTheme() {
     }
 }
 
+std::span<const UI::Parameter> RmlUiManager::SettingsSchema() const {
+    if (const auto* screen = m_documents.Widgets().Find("settings.rml"))
+        return screen->parameters;
+    return {};
+}
+
 void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
-    const auto& schema = m_screens.Find("settings.rml")->parameters;
+    const auto schema = SettingsSchema();
     std::vector<std::string> pages;
     std::map<std::string, std::string> rows;
     for (const auto& p : schema) {
@@ -1555,7 +1613,7 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             return static_cast<double>(b.GetAudioSfx());
         if (id == "setting_audio_music" && b.GetAudioMusic)
             return static_cast<double>(b.GetAudioMusic());
-        for (const auto& field : m_screens.Find("settings.rml")->parameters)
+        for (const auto& field : SettingsSchema())
             if (field.id == id)
                 return field.initial;
         return false;
@@ -1621,7 +1679,7 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
 void RmlUiManager::Checkpoint() {
     const auto access = SettingsAccess();
     m_checkpoint.clear();
-    for (const auto& p : m_screens.Find("settings.rml")->parameters)
+    for (const auto& p : SettingsSchema())
         if (p.page != "graphics")
             m_checkpoint[p.id] = access.read(p.id);
     if (m_settingsBridge.GraphicsCheckpoint)
@@ -1645,7 +1703,7 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
     }
 
     const auto access = SettingsAccess();
-    for (const auto& field : m_screens.Find("settings.rml")->parameters) {
+    for (const auto& field : SettingsSchema()) {
         if (field.page == "graphics")
             continue;
         const auto value = access.read(field.id);
@@ -1817,7 +1875,7 @@ void RmlUiManager::ApplySettingFromElement(Rml::Element* element) {
             }
         }
     } else {
-        for (const auto& p : m_screens.Find("settings.rml")->parameters) {
+        for (const auto& p : SettingsSchema()) {
             if (p.id != id)
                 continue;
             auto next = p.Parse(value);
@@ -1846,7 +1904,8 @@ void RmlUiManager::ApplySettingFromElement(Rml::Element* element) {
 }
 
 void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
-    if (!document)
+    if (!document || m_activeDocument != "settings.rml" || SettingsSchema().empty() ||
+        !document->GetElementById("settings_tabs") || !document->GetElementById("settings_body"))
         return;
     // Only wire the settings screen.
     if (!document->GetElementById("setting_resolution") &&
@@ -1926,7 +1985,7 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
     }
 
     // Live-apply every control on "change" (sliders, selects).
-    for (const auto& field : m_screens.Find("settings.rml")->parameters) {
+    for (const auto& field : SettingsSchema()) {
         if (field.page == "graphics")
             continue;
         const auto& control_id = field.id;
@@ -1942,7 +2001,7 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
         AddClickSoundListener(
             document->GetElementById(id), [this, document, defaults](Rml::Event&) {
                 const auto access = SettingsAccess();
-                for (const auto& field : m_screens.Find("settings.rml")->parameters) {
+                for (const auto& field : SettingsSchema()) {
                     if (field.page != "graphics" && access.unavailable(field.id).empty())
                         access.write(field.id,
                                      defaults ? field.initial : m_checkpoint.at(field.id));
@@ -2155,8 +2214,8 @@ void RmlUiManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) 
 
     auto& ui = *s_active_manager;
     if (action == GLFW_PRESS && key == GLFW_KEY_ESCAPE) {
-        if (!ui.Back() && ui.m_activeDocument == "pause.rml" && ui.m_pauseActionCallback)
-            ui.m_pauseActionCallback("resume");
+        if (!ui.Back() && ui.m_activeDocument == "pause.rml")
+            ui.m_actions.Dispatch(GameUi::kPause, "resume");
         return;
     }
     if (action != GLFW_RELEASE) {

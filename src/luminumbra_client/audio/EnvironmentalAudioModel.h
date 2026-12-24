@@ -16,6 +16,45 @@
 
 namespace Luminumbra::Client::AudioModel {
 
+// Linear, sample-clocked transition shared by ambience and its room response.
+// Retarget from the last rendered sample. Repeating a target never extends a fade.
+template<unsigned Frames>
+class SampleRamp {
+public:
+    static_assert(Frames > 0);
+
+    explicit SampleRamp(float initial = 0.f)
+        : m_from(initial)
+        , m_to(initial)
+        , m_value(initial) {}
+
+    void Set(float target) {
+        if (m_to != target) {
+            m_from = m_value;
+            m_to = target;
+            m_elapsed = 0;
+        }
+    }
+
+    float Next() {
+        if (m_elapsed < Frames) {
+            const float t = static_cast<float>(++m_elapsed) / static_cast<float>(Frames);
+            m_value = std::lerp(m_from, m_to, t);
+        }
+        return m_value;
+    }
+
+    [[nodiscard]] bool Silent() const {
+        return m_to == 0.f && m_elapsed == Frames;
+    }
+
+private:
+    float m_from;
+    float m_to;
+    float m_value;
+    unsigned m_elapsed = Frames;
+};
+
 // ---------------------------------------------------------------------------
 // day/night gating driven by SUN ELEVATION.
 //
@@ -106,7 +145,7 @@ inline float SmoothTowards(float current, float target, float dtSeconds, float t
 struct BiomeReverbParams {
     float wet = 0.1f;
     float dry = 0.9f;
-    float decay = 0.3f; // pseudo-RT60 seconds
+    float decay = 0.3f; // RT60 seconds
 };
 
 inline BiomeReverbParams BiomeReverbFromSize(float size01) {
@@ -116,54 +155,6 @@ inline BiomeReverbParams BiomeReverbFromSize(float size01) {
     p.dry = 0.9f - 0.6f * s;   // monotone DOWN: bigger space -> less direct
     p.decay = 0.3f + 2.7f * s; // monotone UP:   bigger space -> longer tail
     return p;
-}
-
-// ---------------------------------------------------------------------------
-// reverb PROXY parameter mapping for the miniaudio delay-line node.
-//
-// The vendored miniaudio (0.11.22, vendor/CMakeLists.txt FetchContent pin) has
-// NO built-in reverb DSP node. The runtime therefore uses a single feedback
-// delay line with a direct path and a fixed history buffer. A
-// short slap-back with feedback reads as early reflections + tail, which is
-// convincing for outdoor/canyon/cave ambience even though it intentionally does
-// not model a diffuse convolution reverb.
-//
-// Mapping:
-//   wet/dry  -> the delay node's wet/dry mix (clamped [0, 1]).
-//   decay    -> the delay line FEEDBACK gain. Authored decay is pseudo-RT60
-//               seconds (0.3.. 3.0); feedback must stay < 1 or the line runs
-//               away, so decay maps through d/(d + kHalf), capped at
-//               kReverbProxyMaxFeedback. Monotone in decay, always stable.
-//   delay time is fixed at node init (kReverbProxyDelayMs). Only the
-//               mix and feedback are driven live.
-// ---------------------------------------------------------------------------
-
-inline constexpr float kReverbProxyDelayMs = 90.0f;     // fixed slap-back time
-inline constexpr float kReverbProxyMaxFeedback = 0.85f; // hard stability cap (< 1)
-inline constexpr float kReverbProxyDecayHalf = 1.2f;    // decay (s) giving ~half-scale feedback
-
-struct ReverbProxyParams {
-    float wet = 0.0f;
-    float dry = 1.0f;
-    float feedback = 0.0f;
-};
-
-inline ReverbProxyParams ReverbProxyFromParams(float wet, float dry, float decaySeconds) {
-    ReverbProxyParams p;
-    p.wet = Clamp01(wet);
-    p.dry = Clamp01(dry);
-    const float d = std::max(0.0f, decaySeconds);
-    p.feedback = std::min(kReverbProxyMaxFeedback, d / (d + kReverbProxyDecayHalf));
-    return p;
-}
-
-// Advances one sample through the feedback delay-line reverb proxy. Shared
-// between MiniaudioManager::ReverbNode and the offline audio regression engine
-// so both execute identical DSP math.
-inline float StepReverbProxySample(float input, float& echoState, const ReverbProxyParams& params) {
-    const float output = input * params.dry + echoState * params.wet;
-    echoState = input + echoState * params.feedback;
-    return output;
 }
 
 } // namespace Luminumbra::Client::AudioModel

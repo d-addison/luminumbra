@@ -1,6 +1,7 @@
 #include "FarVolumeGpuBackend.h"
 #include "FarTileVisibility.h"
 
+#include <algorithm>
 #include <exception>
 #include <limits>
 #include <type_traits>
@@ -35,6 +36,59 @@ private:
     bool active_ = true;
 };
 } // namespace
+
+FarSunTile BuildFarSunTile(const FarVolumeRenderMesh& mesh) noexcept {
+    const auto tier = World::FarTierAt(mesh.request.key.tier);
+    if (!tier || !mesh.terrain_indices || mesh.terrain_indices > mesh.indices.size() ||
+        mesh.terrain_indices % 3 != 0)
+        return {};
+    FarSunTile tile;
+    const auto& origin = mesh.origin_meters;
+    tile.origin_edge = {static_cast<float>(origin.x),
+                        static_cast<float>(origin.y),
+                        static_cast<float>(origin.z),
+                        static_cast<float>(tier->tile_edge_meters)};
+    tile.columns.fill(FarSunTile::kEmpty);
+    // A marching-cubes triangle fits one sample interval. Expand ceiling
+    // coverage by half a sample for depth reconstruction and half-float rounding.
+    constexpr int side = static_cast<int>(FarSunTile::kSide);
+    constexpr int step = static_cast<int>(kFarTileHorizontalDivisor) / side;
+    constexpr int guard = static_cast<int>(kFarTileHorizontalDivisor) / 256;
+    for (std::size_t i = 0; i < mesh.terrain_indices; i += 3) {
+        const auto ia = mesh.indices[i], ib = mesh.indices[i + 1], ic = mesh.indices[i + 2];
+        if (std::max({ia, ib, ic}) >= mesh.vertices.size())
+            return {};
+        const auto& a = mesh.vertices[ia].position;
+        const auto& b = mesh.vertices[ib].position;
+        const auto& c = mesh.vertices[ic].position;
+        // Use geometric winding, never smoothed normals. Even a thin ceiling
+        // vetoes the entire column, independently of triangle submission order.
+        const auto ny =
+            std::int64_t{b[2] - a[2]} * (c[0] - a[0]) - std::int64_t{b[0] - a[0]} * (c[2] - a[2]);
+        const int padding = ny <= 0 ? guard : 0;
+        const auto range = [&](int axis) {
+            const int lo = std::min({a[axis], b[axis], c[axis]});
+            const int hi = std::max({a[axis], b[axis], c[axis]});
+            return std::pair{std::max(0, lo - padding - 1) / step, (hi + padding) / step};
+        };
+        const auto [x0, x1] = range(0);
+        const auto [z0, z1] = range(2);
+        if (x1 > side || z1 > side || x1 - x0 > 1 || z1 - z0 > 1)
+            return {};
+        const std::uint32_t lo = std::min({a[1], b[1], c[1]});
+        const std::uint32_t hi = std::max({a[1], b[1], c[1]});
+        for (int z = z0; z <= z1 && z < side; ++z) {
+            for (int x = x0; x <= x1 && x < side; ++x) {
+                auto& cell = tile.columns[static_cast<std::size_t>(z * side + x)];
+                if (ny <= 0 || cell == FarSunTile::kFold)
+                    cell = FarSunTile::kFold;
+                else
+                    cell = std::min(cell & 0xffffu, lo) | (std::max(cell >> 16, hi) << 16);
+            }
+        }
+    }
+    return tile;
+}
 
 bool FarVolumeDrawBatch::Culled(const FarVolumeGlAllocation& allocation,
                                 const FarWorldDrawCommand& command) const noexcept {
@@ -103,7 +157,7 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
         }
         try {
             auto pooled = std::unique_ptr<FarVolumeGlAllocation>(
-                new FarVolumeGlAllocation(driver, sizes, mesh.bounds));
+                new FarVolumeGlAllocation(driver, sizes, mesh));
             pooled->slot_ = slot;
             pooled->pooled_ = true;
             return pooled;
@@ -122,8 +176,8 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
     if (driver.HasError())
         return nullptr;
 
-    auto allocation = std::unique_ptr<FarVolumeGlAllocation>(
-        new FarVolumeGlAllocation(driver, sizes, mesh.bounds));
+    auto allocation =
+        std::unique_ptr<FarVolumeGlAllocation>(new FarVolumeGlAllocation(driver, sizes, mesh));
     RestoreBindings restore(driver, saved_vao, saved_vbo);
     driver.CreateVertexArray(allocation->vao_);
     if (driver.HasError() || !allocation->vao_)

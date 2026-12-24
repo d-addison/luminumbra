@@ -2,19 +2,19 @@
 
 #include "BackdropBlurQuality.h"
 #include "GraphicsSettingsState.h"
-#include "debug/DeveloperWidgetRegistry.h"
+#include "ui/GameUiActions.h"
+#include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
 
 #include "RmlInterfaces.h"          // The one true source for interface definitions
 #include "gl3/RmlUi_Renderer_GL3.h" // RmlUi 6.1 reference backend: real blur/box-shadow/layers
-#include "persistence/AsyncSavedWorldCatalog.h"
-#include "world/WorldgenOverride.h" // WorldGenParam transport (engine-owned, not UI)
 #include <RmlUi/Core.h>
 #include <cstdint>
 #include <filesystem> // gallery fixture capture-source override
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility> // For std::move
 #include <vector>
@@ -25,42 +25,6 @@ namespace Luminumbra::Client {
 
 class IAudioManager;
 struct AudioControlState;
-
-// --- Callbacks for UI interaction ---
-// WorldGenParam (the customize-form param transport) lives in the world layer, not here.
-using WorldCreationCallback = std::function<void(const std::string& name,
-                                                 const std::string& seed,
-                                                 const std::string& worldType,
-                                                 const std::vector<WorldGenParam>& params)>;
-// Read a generation parameter's current value from a preset (for seeding the customize form
-// when a preset chip is selected). Returns "" if the preset doesn't set that key.
-using WorldParamGetter =
-    std::function<std::string(const std::string& worldType, const std::string& path)>;
-// Save the current customize-form config (base preset + overrides) as a reusable, named user
-// preset. overwrite_confirmed applies only to the exact confirmed display name.
-// Returns the new world-type id (e.g. "user_my_canyon") on success, "" on failure.
-using WorldPresetSaver = std::function<std::string(const std::string& displayName,
-                                                   const std::string& baseType,
-                                                   const std::vector<WorldGenParam>& params,
-                                                   bool overwrite_confirmed)>;
-// List saved user presets as (display name, world-type id) so create-world can offer them as
-// selectable starting points alongside the curated presets.
-using WorldPresetList = std::function<std::vector<std::pair<std::string, std::string>>()>;
-// Returns true if saving under `displayName` would collide with an existing user preset
-// (same derived slug). The UI requests explicit overwrite consent; the saver enforces
-// no replacement when consent is absent. Optional — if unwired, only new names save.
-using WorldPresetExists = std::function<bool(const std::string& displayName)>;
-// Delete a saved user preset by its world-type id (e.g. "user_my_canyon"); true on success.
-using WorldPresetDeleter = std::function<bool(const std::string& worldType)>;
-// Rename a saved user preset (worldType) to `newDisplayName`; returns the (possibly new)
-// world-type id on success, "" on failure. The id may change because it's slug-derived.
-using WorldPresetRenamer =
-    std::function<std::string(const std::string& worldType, const std::string& newDisplayName)>;
-using LoadWorldCallback = std::function<void(const std::string&)>;
-using SavedWorldList = Persistence::AsyncSavedWorldCatalog::Scan;
-// Pause-menu actions ("resume" / "quit") routed back to main_client, which owns game state +
-// cursor.
-using PauseActionCallback = std::function<void(const std::string&)>;
 
 // --- Settings bridge ---
 // The UI layer must not depend on luminumbra_common's SystemConfig directly (it lives in
@@ -138,7 +102,7 @@ public:
     const BackdropBlurQuality& GetBackdropBlurQuality() const {
         return m_backdropBlur;
     }
-    RmlUiManager(const std::string& asset_root_path);
+    explicit RmlUiManager(const std::string& asset_root_path);
     RmlUiManager(const std::string& asset_root_path,
                  const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens);
     ~RmlUiManager();
@@ -169,7 +133,13 @@ public:
         return m_fileInterface.theme;
     }
     Debug::DeveloperWidgetRegistry& Screens() {
-        return m_screens;
+        return m_documents.Widgets();
+    }
+    UI::ScreenRegistry& Documents() {
+        return m_documents;
+    }
+    UI::UiActionRegistry& Actions() {
+        return m_actions;
     }
     Rml::Element* HostedElement(const std::string& id) const;
     UI::ParameterAccess SettingsAccess();
@@ -214,38 +184,41 @@ public:
     // pending marker (the host then re-centers the orbit camera).
     bool ConsumeWorldCreationResetView();
 
+    // Compatibility adapters for the existing world forms and host wiring.
     void SetWorldCreationCallback(WorldCreationCallback callback) {
-        m_worldCreationCallback = std::move(callback);
+        m_actions.Set(GameUi::kCreateWorld, std::move(callback));
     }
     void SetWorldParamGetter(WorldParamGetter getter) {
-        m_worldParamGetter = std::move(getter);
+        m_actions.Set(GameUi::kReadParam, std::move(getter));
     }
     void SetWorldPresetSaver(WorldPresetSaver saver) {
-        m_worldPresetSaver = std::move(saver);
+        m_actions.Set(GameUi::kSavePreset, std::move(saver));
     }
     void SetWorldPresetList(WorldPresetList lister) {
-        m_worldPresetList = std::move(lister);
+        m_actions.Set(GameUi::kListPresets, std::move(lister));
     }
     void SetWorldPresetExists(WorldPresetExists exists) {
-        m_worldPresetExists = std::move(exists);
+        m_actions.Set(GameUi::kPresetExists, std::move(exists));
     }
     void SetWorldPresetDeleter(WorldPresetDeleter deleter) {
-        m_worldPresetDeleter = std::move(deleter);
+        m_actions.Set(GameUi::kDeletePreset, std::move(deleter));
     }
     void SetWorldPresetRenamer(WorldPresetRenamer renamer) {
-        m_worldPresetRenamer = std::move(renamer);
+        m_actions.Set(GameUi::kRenamePreset, std::move(renamer));
     }
     void SetLoadWorldCallback(LoadWorldCallback callback) {
-        m_loadWorldCallback = std::move(callback);
+        m_actions.Set(GameUi::kLoadWorld, std::move(callback));
     }
     void SetSavedWorldList(SavedWorldList callback) {
-        m_savedWorldList = std::move(callback);
+        m_actions.Set(GameUi::kListWorlds, std::move(callback));
     }
     // Convenience for bounded in-memory providers. Runs off-thread, too.
     void SetSavedWorldList(std::function<Persistence::SavedWorldCatalog()> callback) {
-        m_savedWorldList = [scan = std::move(callback)](const std::stop_token&) {
-            return scan();
-        };
+        if (!callback) {
+            m_actions.Remove(GameUi::kListWorlds);
+            return;
+        }
+        SetSavedWorldList([scan = std::move(callback)](const std::stop_token&) { return scan(); });
     }
     void ShowMessage(const std::string& message);
     void SetSettingsBridge(SettingsBridge bridge) {
@@ -255,7 +228,7 @@ public:
         ApplyTheme();
     }
     void SetPauseActionCallback(PauseActionCallback cb) {
-        m_pauseActionCallback = std::move(cb);
+        m_actions.Set(GameUi::kPause, std::move(cb));
     }
 
     //  (, --ui-fixtures): point the gallery at a deterministic
@@ -293,6 +266,7 @@ private:
     void PollWorldScan();
     void PopulateWorlds(Rml::ElementDocument* document,
                         const Persistence::SavedWorldCatalog& catalog);
+    void BindWorldListeners(Rml::ElementDocument* document);
     void BindWorldItems(Rml::ElementDocument* document);
 
     // settings.rml support: populate widgets from the bridge on load, and push a single
@@ -323,6 +297,8 @@ private:
                           bool overwrite_confirmed = false);
 
     // Interfaces are now members, their lifetime is tied to the manager.
+    UI::ScreenRegistry m_documents;
+    UI::UiActionRegistry m_actions;
     RmlSystem m_systemInterface;
     RmlFileInterface m_fileInterface;
     // RmlUi's reference GL3 backend (replaces the hand-rolled RmlRenderer): implements the
@@ -342,29 +318,17 @@ private:
     GLFWwindow* m_window = nullptr;
     IAudioManager* m_audioManager = nullptr;
 
-    WorldCreationCallback m_worldCreationCallback;
-    SavedWorldList m_savedWorldList;
-    Persistence::AsyncSavedWorldCatalog m_savedWorldScan;
+    std::unique_ptr<Persistence::AsyncSavedWorldCatalog> m_savedWorldScan;
     bool m_worldScanPending = false;
-    WorldParamGetter m_worldParamGetter;
-    WorldPresetSaver m_worldPresetSaver;
     std::optional<std::string> m_pendingPresetOverwrite;
-    WorldPresetList m_worldPresetList;
-    WorldPresetExists m_worldPresetExists;
-    WorldPresetDeleter m_worldPresetDeleter;
-    WorldPresetRenamer m_worldPresetRenamer;
-    LoadWorldCallback m_loadWorldCallback;
     SettingsBridge m_settingsBridge;
     float m_density = 0;
     double m_notificationUntil = 0;
     bool m_populatingGraphics = false;
     bool m_settingsSaveFailed = false;
     bool m_developerDebuggerVisible = false;
-    PauseActionCallback m_pauseActionCallback;
     std::function<void()> m_navigationAwayCallback;
 
-    Debug::DeveloperBindings m_screenBindings;
-    Debug::DeveloperWidgetRegistry m_screens{m_screenBindings};
     UI::ScreenStack m_stack;
     std::optional<UI::ScreenStack> m_pendingStack;
     std::map<std::string, UI::Value> m_checkpoint;
@@ -372,7 +336,9 @@ private:
     void QueueScreen(UI::ScreenStack next);
     void Checkpoint();
     void GenerateSettings(Rml::ElementDocument* document);
+    std::span<const UI::Parameter> SettingsSchema() const;
     std::string m_activeDocument;
+    std::string m_activeBodyId;
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;
 
@@ -395,7 +361,7 @@ private:
     static RmlUiManager* s_active_manager;
 };
 
-// Temporary alias for callers that still use the old name; #1603 removes it once they are migrated.
+// Compatibility alias for existing clients.
 using Rml_UIManager = RmlUiManager;
 
 } // namespace Luminumbra::Client

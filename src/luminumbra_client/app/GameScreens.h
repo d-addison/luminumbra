@@ -1,6 +1,6 @@
 #pragma once
-#include "debug/DeveloperWidgetRegistry.h"
 #include "player/BindingRules.h"
+#include "ui/core/ScreenRegistry.h"
 
 namespace Luminumbra::Client::App {
 inline UI::Parameter Choice(std::string id,
@@ -99,7 +99,10 @@ inline std::vector<UI::Parameter> SettingsParameters() {
     return result;
 }
 
-inline void RegisterGameScreens(Debug::DeveloperWidgetRegistry& registry) {
+inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
+    if (!registry.RegisterMount("game", "data/ui"))
+        return false;
+    bool registered = true;
     auto add = [&](const char* path,
                    const char* title,
                    const char* focus,
@@ -112,12 +115,12 @@ inline void RegisterGameScreens(Debug::DeveloperWidgetRegistry& registry) {
         screen.category = "Game";
         screen.icon = ">";
         screen.description = std::string("Open ") + title;
-        screen.presentation = Debug::Presentation::Screen;
         screen.first_focus = focus;
         screen.back = back;
         screen.elements = std::move(elements);
         screen.parameters = std::move(parameters);
-        registry.Register(std::move(screen));
+        if (!registry.RegisterScreen(std::move(screen), "game", path))
+            registered = false;
     };
     add("main_menu.rml", "Main menu", "new_world_btn", "");
     add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
@@ -161,5 +164,6 @@ inline void RegisterGameScreens(Debug::DeveloperWidgetRegistry& registry) {
     add("photo_mode.rml", "Camera", "", "hud.rml");
     add("codex.rml", "Codex", "", "hud.rml");
     add("window.rml", "Content window", "", "main_menu.rml");
+    return registered;
 }
 } // namespace Luminumbra::Client::App
