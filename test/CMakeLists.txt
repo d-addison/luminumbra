@@ -1473,6 +1473,7 @@ target_link_libraries(octa_impostor_test PRIVATE
     gtest_main
     glm
     nlohmann_json
+    entt
 )
 
 # the mixer/ducking envelope math. The header under test
@@ -3546,8 +3547,14 @@ target_link_libraries(input_capture_one_shot_test PRIVATE
 # (constructor only; Init() never opens a device).
 add_executable(audio_physics_binding_test
     audio/audio_physics_binding_test.cpp
-    # FrameAudioState owns the cave voices, so its Reset() needs them.
+    # FrameAudioState owns the cave voices, so its Reset() needs them, and they need
+    # the cave content, its part sounds and its scene placement.
+    ../src/luminumbra_client/app/CaveContent.cpp
+    ../src/luminumbra_client/app/CaveDressing.cpp
     ../src/luminumbra_client/app/CaveLive.cpp
+    ../src/luminumbra_client/audio/PropAudio.cpp
+    ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+    ../src/luminumbra_common/authoring/PrefabScene.cpp
 )
 target_include_directories(audio_physics_binding_test PRIVATE
 ../src
@@ -5707,7 +5714,10 @@ if(_vc_python)
     set_tests_properties(StaticPreviewCaptureContract PROPERTIES LABELS "authoring;tools" TIMEOUT 90)
     add_test(NAME VisualCritiqueFlags
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_visual_critique.py)
-    set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
+    # About 140 small frames churn numpy buffers just above glibc's mmap threshold.
+    # Keeping freed memory in the heap removes the page faults, half the CPU time.
+    set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120
+        ENVIRONMENT "MALLOC_MMAP_THRESHOLD_=1073741824;MALLOC_TRIM_THRESHOLD_=4294967296")
     add_test(NAME FrameDefectDetectors
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_frame_defects.py)
     set_tests_properties(FrameDefectDetectors PROPERTIES LABELS "visual;critique" TIMEOUT 180)
@@ -5763,6 +5773,9 @@ foreach(_cand ${_vc_candidates})
     endif()
 endforeach()
 if(_vl_python)
+    add_test(NAME GroundTextureGenerator
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_ground_textures.py)
+    set_tests_properties(GroundTextureGenerator PROPERTIES LABELS "tools" TIMEOUT 300)
     add_test(NAME CaptureRepetition
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_capture_repetition.py)
     set_tests_properties(CaptureRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 60)

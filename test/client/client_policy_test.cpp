@@ -222,6 +222,14 @@ TEST(TimelapseVista, SettleFramesStayWithinDefaultAndOneMinute) {
               TV::kMaxSettleFrames);
 }
 
+TEST(TimelapseVista, AnExplicitStartTimeHoldsWithAZeroStep) {
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.0f, false, true));
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.01f, false, false));
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.0f, true, false));
+    EXPECT_FALSE(TV::PinsTimeOfDay(4, 0.0f, false, false)) << "no request leaves the live clock";
+    EXPECT_FALSE(TV::PinsTimeOfDay(0, 0.01f, true, true)) << "not a timelapse";
+}
+
 TEST(TimelapseVista, SnowCoverIsPinnedOnlyWhenRequested) {
     EXPECT_FALSE(TV::SettledSnow(false, 100));
     EXPECT_FLOAT_EQ(TV::SettledSnow(true, 100).value(), 1.0f);

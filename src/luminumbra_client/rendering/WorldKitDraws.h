@@ -98,7 +98,7 @@ private:
         KitSite site;
         int history = -1;
         int level = -1;
-        std::shared_ptr<const StaticDrawSnapshot> placed;
+        std::shared_ptr<const StaticDrawSnapshot> placed{};
     };
     struct Channel {
         KitReach reach;

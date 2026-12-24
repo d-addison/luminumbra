@@ -2060,6 +2060,9 @@ public:
                 m_scene_textures.model_normal(),
                 m_scene_textures.model_surface()};
     }
+    // Dresses a mesh made by GenerateBush in the engine's own leaf sprays, also while a kit
+    // supplies the trees. Returns false, and the mesh keeps plain green leaves, without them.
+    bool share_leaf_texture(const std::string& mesh_path);
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
         const auto it = m_staticModelTextures.find(mesh_path);
         return it == m_staticModelTextures.end() ? nullptr : &it->second;

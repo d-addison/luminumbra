@@ -53,6 +53,60 @@ void draw_overlay(DiagnosticScene& scene) {
     ImGui::DestroyContext();
 }
 
+// The readbacks agree with each other and with the shader's known output.
+struct CapturedPixels {
+    const std::vector<float>& depth;
+    const std::vector<float>& positions;
+    const std::vector<unsigned char>& normals;
+    const std::vector<unsigned char>& albedo;
+    const std::vector<unsigned char>& clean;
+    const std::vector<float>& expected_normal;
+    const std::vector<float>& expected_albedo;
+};
+
+void check_captured_pixels(const GBuffer& gb, const CapturedPixels& captured) {
+    const auto& [depth, positions, normals, albedo, clean, expected_normal, expected_albedo] =
+        captured;
+    for (const auto& [x, y] : {std::pair{2u, 7u}, std::pair{13u, 3u}}) {
+        const auto probe = Rhi::read_gbuffer_probe(gb, extent, x, y);
+        ASSERT_TRUE(probe);
+        const auto pixel = y * width + x;
+        const auto column = static_cast<float>(x);
+        const auto row = static_cast<float>(y);
+        EXPECT_EQ(probe->depth, depth[pixel]);
+        EXPECT_EQ(probe->depth, 0.25f + row / 32.0f);
+        EXPECT_EQ(probe->position, (std::array<float, 3>{1, row / 16.0f, column / 32.0f}));
+        EXPECT_EQ(normals[pixel * 4 + 3], x < 3 ? 200 : 6);
+        for (unsigned i = 0; i < 3; ++i) {
+            EXPECT_EQ(probe->albedo[i], expected_albedo[pixel * 3 + i]);
+            EXPECT_EQ(positions[pixel * 3 + i], probe->position[i]);
+            EXPECT_EQ(albedo[pixel * 3 + i], clean[pixel * 3 + 2 - i]);
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            EXPECT_EQ(probe->normal[i], expected_normal[pixel * 4 + i]);
+    }
+}
+
+// Readbacks must leave the caller's pack settings alone.
+void expect_pack_state(GLuint pack) {
+    EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_COLOR_ATTACHMENT2);
+    EXPECT_EQ(DiagnosticScene::state(GL_PIXEL_PACK_BUFFER_BINDING), static_cast<GLint>(pack));
+    EXPECT_EQ(DiagnosticScene::state(GL_PACK_ALIGNMENT), 8);
+    EXPECT_EQ(DiagnosticScene::state(GL_PACK_ROW_LENGTH), 23);
+    EXPECT_EQ(DiagnosticScene::state(GL_PACK_SKIP_ROWS), 2);
+}
+
+// The overlay covers (2,7) and leaves the scene at (13,3).
+void expect_overlay_pixels(const std::vector<unsigned char>& rgb,
+                           const std::vector<unsigned char>& clean) {
+    EXPECT_NE(rgb, clean);
+    constexpr auto offset = 3 * (7 * width + 2);
+    EXPECT_EQ(rgb[offset], 12);
+    EXPECT_EQ(rgb[offset + 1], 34);
+    EXPECT_EQ(rgb[offset + 2], 56);
+    EXPECT_EQ(rgb[3 * (3 * width + 13)], 255);
+}
+
 TEST(RhiMigration, HostCaptureAfterResize) {
     Rhi::WindowHost host;
     ASSERT_TRUE(host.initialize());
@@ -139,12 +193,7 @@ void main() {
         ASSERT_TRUE(Rhi::read_backbuffer_rgb8(host, width, height, rgb));
         ASSERT_EQ(rgb, reference);
         if (ui) {
-            EXPECT_NE(rgb, clean);
-            constexpr auto offset = 3 * (7 * width + 2);
-            EXPECT_EQ(rgb[offset], 12);
-            EXPECT_EQ(rgb[offset + 1], 34);
-            EXPECT_EQ(rgb[offset + 2], 56);
-            EXPECT_EQ(rgb[3 * (3 * width + 13)], 255);
+            expect_overlay_pixels(rgb, clean);
         } else {
             clean = rgb;
         }
@@ -161,29 +210,9 @@ void main() {
         EXPECT_EQ(view,
                   (std::to_array<float>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})));
         EXPECT_EQ(eye, (std::array<float, 3>{1, 16, 32}));
-        for (const auto& [x, y] : {std::pair{2u, 7u}, std::pair{13u, 3u}}) {
-            const auto probe = Rhi::read_gbuffer_probe(gb, extent, x, y);
-            ASSERT_TRUE(probe);
-            const auto pixel = y * width + x;
-            const auto column = static_cast<float>(x);
-            const auto row = static_cast<float>(y);
-            EXPECT_EQ(probe->depth, depth[pixel]);
-            EXPECT_EQ(probe->depth, 0.25f + row / 32.0f);
-            EXPECT_EQ(probe->position, (std::array<float, 3>{1, row / 16.0f, column / 32.0f}));
-            EXPECT_EQ(normals[pixel * 4 + 3], x < 3 ? 200 : 6);
-            for (unsigned i = 0; i < 3; ++i) {
-                EXPECT_EQ(probe->albedo[i], expected_albedo[pixel * 3 + i]);
-                EXPECT_EQ(positions[pixel * 3 + i], probe->position[i]);
-                EXPECT_EQ(albedo[pixel * 3 + i], clean[pixel * 3 + 2 - i]);
-            }
-            for (unsigned i = 0; i < 4; ++i)
-                EXPECT_EQ(probe->normal[i], expected_normal[pixel * 4 + i]);
-        }
-        EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_COLOR_ATTACHMENT2);
-        EXPECT_EQ(DiagnosticScene::state(GL_PIXEL_PACK_BUFFER_BINDING), static_cast<GLint>(pack));
-        EXPECT_EQ(DiagnosticScene::state(GL_PACK_ALIGNMENT), 8);
-        EXPECT_EQ(DiagnosticScene::state(GL_PACK_ROW_LENGTH), 23);
-        EXPECT_EQ(DiagnosticScene::state(GL_PACK_SKIP_ROWS), 2);
+        ASSERT_NO_FATAL_FAILURE(check_captured_pixels(
+            gb, {depth, positions, normals, albedo, clean, expected_normal, expected_albedo}));
+        expect_pack_state(pack);
         glDeleteBuffers(1, &pack);
         glPixelStorei(GL_PACK_ROW_LENGTH, 0);
         glPixelStorei(GL_PACK_SKIP_ROWS, 0);

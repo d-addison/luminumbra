@@ -231,7 +231,7 @@ std::shared_ptr<const StaticDrawSnapshot> WorldKitDraws::Select(const LodView& v
             m_stats.triangles -= levels[static_cast<std::size_t>(it->level)].triangles;
             ++it->level;
             m_stats.triangles += levels[static_cast<std::size_t>(it->level)].triangles;
-            m_stats.demoted += it->demoted ? 0 : 1;
+            m_stats.demoted += it->demoted ? 0U : 1U;
             it->demoted = lowered = true;
         }
     }

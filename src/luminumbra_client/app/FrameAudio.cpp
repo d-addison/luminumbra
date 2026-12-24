@@ -426,9 +426,9 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 std::exchange(dressing.wildlifeContacts, {}),
                 pc,
                 [&](const glm::vec3& at) -> std::string {
-                    const auto* world = gameSession->GetWorldSystem();
-                    return world ? StepOn(*world, at + glm::vec3(0.0f, 0.5f, 0.0f)).event
-                                 : "footstep_soil";
+                    const auto* ground = gameSession->GetWorldSystem();
+                    return ground ? StepOn(*ground, at + glm::vec3(0.0f, 0.5f, 0.0f)).event
+                                  : "footstep_soil";
                 });
             audio.BeginCreatureFrame();
             const auto& reg = gameSession->GetRegistry();

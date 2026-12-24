@@ -389,13 +389,23 @@ TEST(DiscoveryHost, ProbeRepliesAreBoundedAndIgnoreMalformedChallenges) {
     // The next second starts a fresh allowance of eight answers for this source.
     for (unsigned i = 0; i < 12; ++i)
         ASSERT_TRUE(client.SendTo(challenge, target));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    host.Poll(Players(1), Identity(), kStart + 1000);
-    host.Poll(Players(1), Identity(), kStart + 1001);
+    ASSERT_TRUE(Eventually([&] {
+        host.Poll(Players(1), Identity(), kStart + 1000);
+        return host.Stats().probes_answered >= 8u;
+    }));
+    // Late arrivals of the other four must not be answered within the same second.
+    for (unsigned i = 0; i < 20; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        host.Poll(Players(1), Identity(), kStart + 1001);
+    }
     EXPECT_EQ(host.Stats().probes_answered, 8u);
     std::array<char, kDiscoveryProbeBytes + 1> buffer{};
-    const auto read = client.ReceiveFrom(buffer);
-    ASSERT_EQ(read.status, SocketStatus::Ready);
+    auto read = client.ReceiveFrom(buffer);
+    ASSERT_TRUE(Eventually([&] {
+        if (read.status != SocketStatus::Ready)
+            read = client.ReceiveFrom(buffer);
+        return read.status == SocketStatus::Ready;
+    }));
     EXPECT_LE(read.size, challenge.size());
     const auto server = DecodeDiscoveryProbeReply(
         {buffer.data(), read.size}, nonce, "127.0.0.1:" + std::to_string(port));
@@ -695,6 +705,7 @@ TEST(DiscoveryHost, NoMessageCarriesAReconnectCredential) {
     const ServerPopulation population{
         .players = 3, .max_players = 4, .bots = 2, .admission = ServerAdmission::ReturningOnly};
     auto expected = Server(port);
+    expected.identity.protocol = CurrentSessionProtocol(); // the hello carries the build's own
     expected.players = 3;
     expected.bots = 2;
     expected.admission = ServerAdmission::ReturningOnly;
@@ -729,7 +740,7 @@ TEST(DiscoveryHost, NoMessageCarriesAReconnectCredential) {
     ASSERT_EQ(read.status, SocketStatus::Ready);
     EXPECT_EQ(std::string_view(buffer.data(), read.size), "LUR1\t" + nonce + "\t" + beacon);
 
-    const auto query = EncodeDirectoryQuery({.local = Identity(), .after = {}});
+    const auto query = EncodeDirectoryQuery({.local = PublicIdentity(hello), .after = {}});
     ASSERT_FALSE(query.empty());
     bool listed = false;
     for (std::size_t i = 0; i < directory.exchanges.size(); i += 2) {

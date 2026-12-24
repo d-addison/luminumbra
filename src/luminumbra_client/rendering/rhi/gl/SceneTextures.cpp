@@ -1152,7 +1152,8 @@ void Gl::Resources::destroy_tracked_texture(RenderResourceRegistry& registry, u3
 }
 
 bool SceneTextures::upload_ground_patch(std::span<const glm::vec4> texels, int side) {
-    if (side <= 0 || texels.size() != static_cast<std::size_t>(side) * side)
+    if (side <= 0 ||
+        texels.size() != static_cast<std::size_t>(side) * static_cast<std::size_t>(side))
         return false;
     if (auto* device = PassResources::current()) {
         if (!m_device.ground) {

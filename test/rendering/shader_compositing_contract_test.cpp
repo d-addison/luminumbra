@@ -163,20 +163,20 @@ TEST(ShaderCompositingContract, WaterSamplesTheResolvedSceneAtFarDepth) {
     EXPECT_EQ(source.find("refraction_depth"), std::string::npos);
 }
 
-TEST(GroundCoverContract, CoarseRocksAndBushesKeepClosedHullsAtEveryDistance) {
+TEST(GroundCoverContract, CoarseRocksKeepClosedHullsAndBushesKeepLeavesAtEveryDistance) {
     const auto source = ReadShader("src/luminumbra_client/app/ProcgenPalettes.cpp");
-    for (const char* kind : {"Rock", "Bush"}) {
-        const auto palette =
-            ExtractBlock(source, std::string("void BuildProcgen") + kind + "Palette(");
-        ASSERT_FALSE(palette.empty());
-        for (int lod = 1; lod <= 3; ++lod) {
-            ExpectContains(palette,
-                           "rp.register_procgen_mesh(base + \".lod" + std::to_string(lod) +
-                               "\", BuildGroundCoverMesh(lo, hi, " + (lod == 3 ? "true" : "false") +
-                               "));");
-        }
-        EXPECT_EQ(palette.find("Billboard"), std::string::npos);
+    const auto rocks = ExtractBlock(source, "void BuildProcgenRockPalette(");
+    const auto bushes = ExtractBlock(source, "void BuildProcgenBushPalette(");
+    ASSERT_FALSE(rocks.empty());
+    ASSERT_FALSE(bushes.empty());
+    for (int lod = 1; lod <= 3; ++lod) {
+        const auto call = "rp.register_procgen_mesh(base + \".lod" + std::to_string(lod) + "\", ";
+        ExpectContains(
+            rocks, call + "BuildGroundCoverMesh(lo, hi, " + (lod == 3 ? "true" : "false") + "));");
+        ExpectContains(bushes, call + "mesh(" + (lod == 3 ? "2" : "1") + "));");
     }
+    EXPECT_EQ(rocks.find("Billboard"), std::string::npos);
+    EXPECT_EQ(bushes.find("BuildGroundCover"), std::string::npos);
     const auto upload = ExtractBlock(source, "BuildGroundCoverMesh(");
     ExpectContains(upload, "BuildGroundCoverHull(lo, hi, farthest)");
     ExpectContains(upload, "f < hull.faceCount");

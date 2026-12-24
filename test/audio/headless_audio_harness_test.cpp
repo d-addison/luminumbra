@@ -394,9 +394,12 @@ TEST_F(HeadlessAudioTest, FailedReloadClosesTheStreamAndCanRecover) {
 
 TEST_F(HeadlessAudioTest, ReloadAndCancelSoakDrainsActiveDecodersAndSpatialNodes) {
     constexpr int cycles = 32;
+    constexpr std::size_t kIdleNodes = 6;
     for (int cycle = 0; cycle < cycles; ++cycle) {
         SCOPED_TRACE(cycle);
         ASSERT_TRUE(harness.Load(manifest));
+        // Endpoint, four groups and the room, which exists before any voice starts.
+        ASSERT_EQ(harness.Resources().nodes, kIdleNodes);
         auto& manager = harness.Manager();
         manager.SetEnvironment({});
         manager.SetGlobalReverb(0.5f, 0.5f, 1.2f);
@@ -405,18 +408,18 @@ TEST_F(HeadlessAudioTest, ReloadAndCancelSoakDrainsActiveDecodersAndSpatialNodes
         AudioEventHandle handle{};
         ASSERT_TRUE(manager.PlayEvent("spatial", handle));
         ASSERT_EQ(harness.Resources().voices, 3u);
-        ASSERT_EQ(harness.Resources().nodes, 10u);
+        ASSERT_EQ(harness.Resources().nodes, kIdleNodes + 4);
         ASSERT_EQ(harness.Resources().spatial_sources, 1u);
         ASSERT_NO_FATAL_FAILURE(PullBlocks(2));
         ASSERT_TRUE(manager.StopEvent(handle));
         EXPECT_FALSE(manager.StopEvent(handle));
         EXPECT_EQ(harness.Resources().voices, 2u);
-        EXPECT_EQ(harness.Resources().nodes, 8u);
+        EXPECT_EQ(harness.Resources().nodes, kIdleNodes + 2);
 
         // Replace a running graph with a pending room tail and an open music stream.
         ASSERT_TRUE(harness.Load(manifest));
         EXPECT_EQ(harness.Resources().voices, 0u);
-        EXPECT_EQ(harness.Resources().nodes, 5u);
+        EXPECT_EQ(harness.Resources().nodes, kIdleNodes);
         EXPECT_EQ(harness.Resources().files, 0u);
         manager.PlayMusic("track");
         ASSERT_EQ(harness.Resources().files, 1u);
