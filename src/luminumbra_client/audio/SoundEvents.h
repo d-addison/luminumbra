@@ -158,6 +158,9 @@ struct SoundEvent {
     std::uint32_t max_instances = 8;
     float min_interval_s = 0.0f;
     float duck_beds_db = 0.0f; // Zero or negative: how far ambience and music step back.
+    // Declared, but no recording is approved yet: silent and reported, never replaced by
+    // something else. Such an event has no layers.
+    bool awaits_recording = false;
     std::vector<SoundLayer> layers;
 
     [[nodiscard]] bool Loops() const noexcept;
@@ -191,12 +194,16 @@ public:
         float gain_db = 0.0f;
         float pitch = 1.0f;
     };
-    // The material's own event, or its authored fallback, or nothing.
+    // The material's own event, or its authored fallback, or nothing. An own event that
+    // awaits its recording is still the answer: the fallback would hide that it is silent.
     [[nodiscard]] std::optional<Resolved> Resolve(const Materials::SoundBinding& binding) const;
 
     // "material.action" for each binding that would be silent. Empty means full coverage.
     [[nodiscard]] std::vector<std::string>
     UnmappedMaterials(const Materials::PhysicalMaterialRegistry& materials) const;
+
+    // Events that are declared but silent until a recording is approved, ascending.
+    [[nodiscard]] std::vector<std::string> AwaitingRecordings() const;
 
 private:
     std::vector<SoundEvent> m_events; // Ascending by name.

@@ -986,7 +986,8 @@ SoundClipStore& SoundMixer::Clips() noexcept {
 
 SoundHandle SoundMixer::Play(const SoundRequest& request) {
     Impl& impl = *m_impl;
-    if (request.event >= impl.library.Events().size() || !Finite(request.state))
+    if (request.event >= impl.library.Events().size() || !Finite(request.state) ||
+        impl.library.Events()[request.event].awaits_recording)
         return {};
     if (request.event_id != 0) {
         if (impl.Remembered(request.event_id)) {

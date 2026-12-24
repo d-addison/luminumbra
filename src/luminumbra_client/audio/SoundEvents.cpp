@@ -273,6 +273,7 @@ SoundEvent ParseEvent(const std::string& name, const Json& json, std::vector<std
                          "max_instances",
                          "min_interval_s",
                          "duck_beds_db",
+                         "no_recording",
                          "layers"});
     SoundEvent event;
     event.name = name;
@@ -310,6 +311,12 @@ SoundEvent ParseEvent(const std::string& name, const Json& json, std::vector<std
     event.min_interval_s = reader.Number("min_interval_s", 0.0f, 0.0f, 600.0f);
     event.duck_beds_db = reader.Number("duck_beds_db", 0.0f, -24.0f, 0.0f);
     const Json* layers = reader.Get("layers");
+    event.awaits_recording = reader.Flag("no_recording", false);
+    if (event.awaits_recording) {
+        if (layers)
+            Fail(name, "has layers, so no_recording must go");
+        return event;
+    }
     if (!layers || !layers->is_array() || layers->empty() || layers->size() > kMaxSoundLayers)
         Fail(name + ".layers", "must list 1 to 4 layers");
     for (std::size_t i = 0; i < layers->size(); ++i)
@@ -408,6 +415,14 @@ SoundLibrary::UnmappedMaterials(const Materials::PhysicalMaterialRegistry& mater
             missing.push_back(material.id + ".scrape");
     }
     return missing;
+}
+
+std::vector<std::string> SoundLibrary::AwaitingRecordings() const {
+    std::vector<std::string> names;
+    for (const auto& event : m_events)
+        if (event.awaits_recording)
+            names.push_back(event.name);
+    return names;
 }
 
 } // namespace Luminumbra::Client::Audio
