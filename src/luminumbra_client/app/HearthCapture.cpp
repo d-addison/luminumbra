@@ -10,11 +10,14 @@
 #include <glm/geometric.hpp>
 #include <glm/trigonometric.hpp>
 #include <stdexcept>
+#include <string_view>
 
 namespace Luminumbra::Client::App {
 using namespace ScenarioHarness;
 namespace {
 
+// Named like this so that the version scan learns that it takes a value.
+constexpr std::string_view flag = "--timelapse-hearth-distance";
 constexpr float kMinDistance = 1.0f;
 constexpr float kMaxDistance = 30.0f;
 constexpr float kEyeHeight = 1.6f;
@@ -28,7 +31,7 @@ ParseHearthCapture(int argc, char* argv[], int timelapse_frames, std::string& er
     HearthCaptureOptions options;
     options.enabled = HasCommandLineFlag(argc, argv, "--timelapse-hearth");
     options.sheltered = HasCommandLineFlag(argc, argv, "--timelapse-hearth-shelter");
-    const bool has_distance = HasCommandLineOption(argc, argv, "--timelapse-hearth-distance");
+    const bool has_distance = HasCommandLineOption(argc, argv, std::string(flag));
     const bool has_rain = HasCommandLineOption(argc, argv, "--timelapse-hearth-rain");
     if (!options.enabled) {
         if (!options.sheltered && !has_distance && !has_rain)
@@ -43,7 +46,7 @@ ParseHearthCapture(int argc, char* argv[], int timelapse_frames, std::string& er
     if (has_distance) {
         try {
             options.distance =
-                ParseCommandLineFloatOption(argc, argv, "--timelapse-hearth-distance").value_or(0);
+                ParseCommandLineFloatOption(argc, argv, std::string(flag)).value_or(0);
         } catch (const std::invalid_argument& invalid) {
             error = invalid.what();
             return std::nullopt;
