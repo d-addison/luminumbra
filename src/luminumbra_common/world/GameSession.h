@@ -985,6 +985,10 @@ public:
                         Vec3 anchor,
                         body::RestoredBodies& out,
                         std::string& error);
+    // Checks bodies from an exact save against the restored world. Call it once
+    // before the first tick when the plan says `host_checks_scene`. It changes no
+    // simulation state. False names the reason, and the caller must not step.
+    bool CheckRestoredBodies(std::string& error);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,

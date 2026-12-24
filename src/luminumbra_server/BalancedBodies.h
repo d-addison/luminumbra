@@ -10,10 +10,14 @@ namespace Luminumbra::Server {
 struct ServerBodyPlan;
 struct ServerWorldRunnerConfig;
 
-// Gives every avatar of a transient network host the shipped Balanced body.
-// Client K controls avatar K. Call it once the avatar count is final. False
-// leaves the config unchanged.
+// Gives every avatar of a host the shipped Balanced body. Client K controls
+// avatar K. Call it once the avatar count is final. False leaves the config
+// unchanged. The plan is transient, as a network host needs.
 [[nodiscard]] bool UseBalancedBodies(ServerWorldRunnerConfig& config);
+
+// The same for a host that owns a saved world. A config without avatars stays
+// as it is and succeeds. False means the policy was refused.
+[[nodiscard]] bool UseDurableBodies(ServerWorldRunnerConfig& config);
 
 // What a host with this plan offers during body admission.
 [[nodiscard]] Net::BodyWireIdentity BodyIdentityFor(const ServerBodyPlan& plan,

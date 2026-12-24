@@ -29,6 +29,9 @@ struct ContinuationPlan {
     // `geometry` was read from the live world around a new spawn, so none means
     // open air. Saved continuations never accept it.
     bool live_scene = false;
+    // The saved bodies stand in a streamed world. The host reads the ground after
+    // the load and must pass every body through CheckBodyScene before it steps one.
+    bool host_checks_scene = false;
     std::vector<TraversalDescriptor> descriptors;
     // A fresh network join gets new input epochs and no offline command buffer.
     std::optional<std::uint32_t> join_epoch;
@@ -99,6 +102,14 @@ struct RestoredBodies {
     std::vector<BodyLoad> loads;
     std::vector<HeldContinuation> custody;
 };
+
+// Checks one restored body against the ground that its host read around it. The
+// scene holds world geometry only. Other bodies come from the roster.
+[[nodiscard]] bool CheckBodyScene(const ContinuationPlan& plan,
+                                  const BodyRegistry& roster,
+                                  const BodyKey& key,
+                                  std::span<const SweepCandidate> geometry,
+                                  std::string& error);
 
 // Receives the player followed by all ordered avatars. Validates links only
 // after every key, ledger, shape and private feature slice is available.

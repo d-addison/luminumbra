@@ -430,6 +430,15 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
            AnchorBits(record.player->anchor) !=
                AnchorBits(World::ProjectBodyAvatar(0, local.state).position)))))
         return false;
+    // A headless host saves no player. Its first body then names the group.
+    if (!record.player && !record.avatars.empty()) {
+        World::ControllerDescriptor first;
+        if (!World::DescribeController(record.avatars.front().physics, first, &local) ||
+            (first.biped &&
+             (record.version != 2 || record.avatars.size() > luminumbra::body::kViewOwnerBudget)))
+            return false;
+        player.biped = first.biped;
+    }
     // Jolt's 10240-slot pool includes terrain, dynamic owners and frozen capsules.
     std::array<bool, 10240> occupied{};
     const auto claim = [&occupied](std::uint32_t id) {
@@ -460,7 +469,7 @@ bool ValidOwnerContinuation(const OwnerContinuation& record) {
     }
     std::array<bool, 10240> frozen_claimed{};
     std::set<std::uint64_t> body_ids;
-    if (player.biped)
+    if (record.player && player.biped)
         body_ids.insert(local.state.key.id);
     for (std::size_t i = 0; i < record.avatars.size(); ++i) {
         const auto& avatar = record.avatars[i];

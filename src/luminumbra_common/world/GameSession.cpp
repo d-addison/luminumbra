@@ -6293,6 +6293,47 @@ bool GameSession::AdmitBodySpawn(body::ContinuationPlan plan,
     return false;
 }
 
+bool GameSession::CheckRestoredBodies(std::string& error) {
+    const auto& plan = m_continuationOptions.body_plan;
+    if (!plan || !plan->host_checks_scene) {
+        return true;
+    }
+    constexpr std::int64_t kCheckMarginMm = 100;
+    if (!m_bodyView) {
+        m_bodyView = std::make_unique<BodyViewSession>();
+    }
+    for (const auto index : m_bodyRoster.SortedIndices()) {
+        const auto& entry = m_bodyRoster.entries()[index];
+        const auto& state = entry.ledger.state();
+        const auto box = body::PathBoxOf(state, entry.shapes, kCheckMarginMm);
+        const body::OwnerRequest owner{0, MillimetresToMetres(state.position_mm)};
+        const std::uint64_t probe = (std::uint64_t{1} << 63) | ++m_bodyProbe;
+        body::CandidateSet scene;
+        body::WorkBudget work;
+        body::GatherBox gather;
+        gather.min = MillimetresToMetres(box.min_mm);
+        gather.max = MillimetresToMetres(box.max_mm);
+        m_bodyView->medium.valid = false;
+        m_bodyView->lease = {};
+        m_bodyViewOwners.clear();
+        const auto sampled = m_physicsSystem
+                                 ? m_physicsSystem->sample_collision_view({&owner, 1}, probe)
+                                 : body::PrepareOutcome{body::Refusal::MissingProvider, {}};
+        m_bodyView->lease = sampled.lease;
+        if (!sampled.ok() || FreezeBodyView() != body::Refusal::None ||
+            Systems::gather_sweep_candidates(
+                *m_physicsSystem, m_bodyView->lease, gather, scene, work) !=
+                body::SweepFault::None) {
+            error = "The ground at a saved body is not readable.";
+            return false;
+        }
+        if (!body::CheckBodyScene(*plan, m_bodyRoster, state.key, scene.view(), error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // A composed biped that did not step this tick keeps its place, consumes its
 // input and stays steppable. Without this one unreadable tick would leave its
 // ledger behind the session clock for good.
@@ -7631,7 +7672,7 @@ bool GameSession::SaveMetadata::Capture(const GameSession& session,
     }
     spawn = session.m_metadata.spawnPoint;
     const auto& plan = session.m_continuationOptions.body_plan;
-    write_spawn = plan && !owner_bytes && !session.m_bodyRoster.empty();
+    write_spawn = plan && plan->player.valid() && !owner_bytes && !session.m_bodyRoster.empty();
     if (write_spawn && plan && !plan->noclip) {
         const auto* player = session.m_bodyRoster.Find(plan->player);
         if (!player)
@@ -9139,6 +9180,9 @@ bool ReadBodySpawn(const GameSession::WorldPreparationOptions& options,
         return false;
     }
     if (!metadata.contains("owner_continuation")) {
+        // A headless host places its own avatars in a world without saved bodies.
+        if (!options.body_plan->player.valid())
+            return true;
         if (!metadata.contains("spawnPoint") ||
             (!resetting_clock && !metadata.contains("presetIdentity"))) {
             error = "Saved-input admission refused: missing body spawn or identity.";
@@ -9160,11 +9204,16 @@ bool ReadBodySpawn(const GameSession::WorldPreparationOptions& options,
 bool CompatibleControllerGroup(const GameSession::WorldPreparationOptions& options,
                                const Persistence::OwnerContinuation& saved) {
     World::ControllerDescriptor descriptor;
-    if (saved.player && !World::DescribeController(saved.player->state, descriptor))
+    // Every saved avatar has the controller kind of the local player.
+    const auto* first = saved.player            ? &saved.player->state
+                        : saved.avatars.empty() ? nullptr
+                                                : &saved.avatars.front().physics;
+    if (first && !World::DescribeController(*first, descriptor))
         return false;
     if (!options.body_plan)
         return !descriptor.biped;
-    return descriptor.biped && options.body_plan->avatars.size() == saved.avatars.size();
+    return descriptor.biped && options.body_plan->player.valid() == saved.player.has_value() &&
+           options.body_plan->avatars.size() == saved.avatars.size();
 }
 
 // Decodes the saved owner continuation from world metadata, if present, and checks that it
@@ -9274,6 +9323,8 @@ bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOp
                                                             error,
                                                             true))
             return false;
+    } else if (!options.body_plan->player.valid()) {
+        body_owners.emplace(); // A headless host adds its avatars after boot.
     } else {
         // Follow the same absolute clock choice as the saved ambient fields.
         auto tick = resetting_clock ? 0 : options.simulation_tick;
@@ -10737,15 +10788,16 @@ bool GameSession::StageBodyOwners(Systems::PhysicsSystem& physics,
                                   std::string& error,
                                   bool joining) {
     error = "Invalid biped owner group.";
-    if (!record.player || record.avatars.size() != plan.avatars.size() ||
-        record.avatars.size() >= body::kViewOwnerBudget)
+    const std::size_t local = plan.player.valid() ? 1 : 0;
+    if (record.player.has_value() != (local != 0) || record.avatars.size() != plan.avatars.size() ||
+        record.avatars.size() + local > body::kViewOwnerBudget)
         return false;
     Systems::PhysicsSystem::OwnerContinuation owners(physics);
-    std::vector<body::BodyContinuation> group(record.avatars.size() + 1);
-    if (!owners.restore_player_owner(record.player->state, group.front()))
+    std::vector<body::BodyContinuation> group(record.avatars.size() + local);
+    if (local && !owners.restore_player_owner(record.player->state, group.front()))
         return false;
     for (std::size_t i = 0; i < record.avatars.size(); ++i)
-        if (!owners.restore_avatar_owner(record.avatars[i].physics, group[i + 1]))
+        if (!owners.restore_avatar_owner(record.avatars[i].physics, group[i + local]))
             return false;
     return body::RestoreContinuations(
         plan, group, record.simulation_tick, identity, ground, scratch, error, joining);
@@ -10791,12 +10843,13 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
     record.water_smoke = m_ownerWaterSmoke;
     const auto& plan = m_continuationOptions.body_plan;
     if (plan) {
-        const auto* local = m_bodyRoster.Find(plan->player);
-        if (!m_continuationOptions.owner_continuation || !IsSimulationTickBoundary() || !local ||
-            m_physicsSystem->has_player_controller() ||
-            m_physicsSystem->avatar_character_slot_count() ||
-            plan->avatars.size() >= body::kViewOwnerBudget ||
-            m_bodyRoster.size() != plan->avatars.size() + 1 ||
+        const bool has_player = plan->player.valid();
+        const auto* local = has_player ? m_bodyRoster.Find(plan->player) : nullptr;
+        const std::size_t owners = plan->avatars.size() + (has_player ? 1 : 0);
+        if (!m_continuationOptions.owner_continuation || !IsSimulationTickBoundary() ||
+            (has_player && !local) || m_physicsSystem->has_player_controller() ||
+            m_physicsSystem->avatar_character_slot_count() || owners > body::kViewOwnerBudget ||
+            m_bodyRoster.size() != owners ||
             (m_ownerRosterCount && *m_ownerRosterCount != plan->avatars.size()) ||
             (m_ownerAvatarSources && m_ownerAvatarSources->size() != plan->avatars.size()))
             return false;
@@ -10820,10 +10873,12 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             if (participant.entity != entt::null || participant.slot != body::kNoHostSlot ||
                 !m_bodyRoster.Find(participant.key))
                 return false;
-        record.player.emplace();
-        record.player->anchor = World::ProjectBodyAvatar(0, local->ledger.state()).position;
-        if (!CapturePlayerOwner(record.player->state))
-            return false;
+        if (local) {
+            record.player.emplace();
+            record.player->anchor = World::ProjectBodyAvatar(0, local->ledger.state()).position;
+            if (!CapturePlayerOwner(record.player->state))
+                return false;
+        }
         for (std::size_t i = 0; i < plan->avatars.size(); ++i) {
             const auto* avatar = m_bodyRoster.Find(plan->avatars[i]);
             if (!avatar)

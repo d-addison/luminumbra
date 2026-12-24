@@ -195,7 +195,17 @@ ReplayHeader CaptureReplayHeader(const world::GameSession& session,
     }
     ReplayHeader header;
     const auto* bodies = BodyBootOf(session);
-    if (session.BodyParticipationActive() || bodies || workload.bodies) {
+    // A host's own avatars start from the boot alone, so their count pins them.
+    // Any other body needs its own sealed boot.
+    const auto& roster = session.BodyRoster().entries();
+    const bool host_avatars =
+        !bodies && !workload.bodies && !roster.empty() && workload.avatar_count == roster.size() &&
+        std::ranges::all_of(roster, [&](const auto& entry) {
+            const auto& key = entry.ledger.state().key;
+            return key.kind == luminumbra::body::BodyKind::Avatar && key.generation == 1 &&
+                   key.id >= 1 && key.id <= workload.avatar_count;
+        });
+    if (!host_avatars && (session.BodyParticipationActive() || bodies || workload.bodies)) {
         if (!bodies || bodies->roster.size() != session.BodyRoster().size() ||
             (workload.bodies && *workload.bodies != *bodies) ||
             std::ranges::any_of(bodies->roster, [&](const auto& spawn) {

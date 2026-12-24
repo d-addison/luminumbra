@@ -44,6 +44,15 @@ bool UseBalancedBodies(ServerWorldRunnerConfig& config) {
     return true;
 }
 
+bool UseDurableBodies(ServerWorldRunnerConfig& config) {
+    if (config.avatar_count == 0)
+        return true;
+    if (!UseBalancedBodies(config))
+        return false;
+    config.body_plan->durable_world = true;
+    return true;
+}
+
 Net::BodyWireIdentity BodyIdentityFor(const ServerBodyPlan& plan, std::uint32_t rules_revision) {
     const auto& spawn = plan.spawn;
     const auto& profile = *spawn.profile;

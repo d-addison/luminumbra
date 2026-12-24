@@ -2867,6 +2867,7 @@ add_executable(world_open_refusal_test
     simulation/BodyHosts_test.cpp
     simulation/BodyServerCutover_test.cpp
     simulation/BalancedBodies_test.cpp
+    simulation/DurableBodies_test.cpp
     simulation/BipedRoster_test.cpp
     net/BodyPredictionHistory_test.cpp
     net/BodyPredictionSoak_test.cpp

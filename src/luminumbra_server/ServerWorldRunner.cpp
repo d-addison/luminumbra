@@ -201,8 +201,8 @@ bool HorizontalChunkHorizonCovers(const Vec3& center, const Vec3& candidate, int
 }
 
 world::AuthorityBootDescriptor DescribeWorkload(const ServerWorldRunnerConfig& config) {
-    if (config.body_plan) {
-        throw std::invalid_argument("Transient body hosts cannot record legacy replay");
+    if (config.body_plan && !config.body_plan->durable_world) {
+        throw std::invalid_argument("Transient body hosts cannot record a replay");
     }
     if (config.regional_cadence_workload) {
         throw std::invalid_argument("Regional smoke workload cannot be recorded in replay");
@@ -350,6 +350,10 @@ bool ServerWorldRunner::Boot() {
             }
         }
     } boot_rollback{*this};
+    if (m_config.body_plan && m_continuationOptions.owner_continuation && !BindExactBodies()) {
+        m_bootError = "Invalid exact body plan";
+        return false;
+    }
     m_session = std::make_unique<world::GameSession>(m_continuationOptions);
     if (m_continuationOptions.owner_continuation) {
         m_session->ConfigureOwnerContinuation(m_avatars,
@@ -401,9 +405,12 @@ bool ServerWorldRunner::Boot() {
     bool world_ready = false;
     if (m_config.body_plan) {
         if (!PrepareBodyPlan()) {
-            m_bootError = "Invalid transient body plan or roster";
+            m_bootError = "Invalid body plan or roster";
             return false;
         }
+    }
+    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
+    if (transient) {
         m_config.autosave_interval_ticks = 0;
         world_ready = m_session->CreateTransientWorld(
             m_config.world_name,
@@ -435,7 +442,7 @@ bool ServerWorldRunner::Boot() {
     // into the streaming map first, so the spawn-anchor generation below only
     // fills gaps and can never clobber authoritative saved voxel data. A
     // fresh world is a clean miss here.
-    if (!m_config.body_plan && m_config.world_id.empty() && !m_session->LoadWorldState()) {
+    if (!transient && m_config.world_id.empty() && !m_session->LoadWorldState()) {
         m_bootError = m_session->GetWorldOpenError();
         LUMINUMBRA_CORE_ERROR("ServerWorldRunner: world open refused: {}", m_bootError);
         m_session.reset();
@@ -512,6 +519,10 @@ bool ServerWorldRunner::Boot() {
         m_avatars.reserve(continuation->avatars.size());
         for (const auto& owner : continuation->avatars) {
             m_avatars.push_back(owner.avatar);
+        }
+        if (m_config.body_plan && !ResumeBodies()) {
+            LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+            return false;
         }
     } else {
         physics_system->clear_avatar_characters();
@@ -766,9 +777,11 @@ bool ServerWorldRunner::PrepareBodyPlan() {
     if (m_config.avatar_count <= 0 ||
         plan.owners.size() != static_cast<std::size_t>(m_config.avatar_count) ||
         plan.owners.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
-        !m_config.world_id.empty() || m_continuationOptions.owner_continuation ||
-        m_continuationOptions.body_plan || !spawn.profile || !spawn.join_epoch.value_or(0) ||
-        !spawn.policy_epoch || (plan.biped && plan.biped->profile != spawn.profile)) {
+        (!plan.durable_world &&
+         (!m_config.world_id.empty() || m_continuationOptions.owner_continuation ||
+          m_continuationOptions.body_plan)) ||
+        !spawn.profile || !spawn.join_epoch.value_or(0) || !spawn.policy_epoch ||
+        (plan.biped && plan.biped->profile != spawn.profile)) {
         return false;
     }
     std::ranges::sort(plan.owners, {}, &ServerAvatarOwner::player_id);
@@ -784,6 +797,49 @@ bool ServerWorldRunner::PrepareBodyPlan() {
     m_bodyIdentity = BodyIdentityFor(
         plan, m_session->EffectiveIdentityValues().EffectiveAuthorityRulesRevision());
     return !Net::EncodeBodyHello(m_bodyIdentity).empty();
+}
+
+// The session needs the saved group before it opens the world. Player K owns the
+// body key at index K, whatever order the plan listed its owners in.
+bool ServerWorldRunner::BindExactBodies() {
+    auto& plan = *m_config.body_plan;
+    if (!plan.durable_world || !plan.biped || m_continuationOptions.body_plan ||
+        !plan.spawn.geometry.empty())
+        return false;
+    std::ranges::sort(plan.owners, {}, &ServerAvatarOwner::player_id);
+    auto exact = std::make_shared<body::ContinuationPlan>();
+    exact->profile = plan.spawn.profile;
+    exact->item_digest = plan.spawn.item_digest;
+    exact->module_digest = plan.spawn.module_digest;
+    exact->policy_epoch = plan.spawn.policy_epoch;
+    exact->motion = plan.spawn.motion;
+    exact->standing = plan.spawn.standing;
+    exact->host_checks_scene = true;
+    for (const auto& owner : plan.owners)
+        exact->avatars.push_back(owner.key);
+    m_continuationOptions.body_plan = std::move(exact);
+    return true;
+}
+
+bool ServerWorldRunner::ResumeBodies() {
+    const auto& plan = *m_config.body_plan;
+    if (m_avatars.size() != plan.owners.size() ||
+        m_session->BodyRoster().size() != plan.owners.size()) {
+        m_bootError = "The save holds another body roster";
+        return false;
+    }
+    for (const auto& owner : plan.owners) {
+        if (!m_session->ComposeBiped(owner.key, plan.biped)) {
+            m_bootError = "Body modules refused their saved state";
+            return false;
+        }
+    }
+    std::string error;
+    if (!m_session->CheckRestoredBodies(error)) {
+        m_bootError = "Saved body refused: " + error;
+        return false;
+    }
+    return true;
 }
 
 bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
@@ -1066,20 +1122,18 @@ bool ServerWorldRunner::CommitBodies(std::uint64_t tick, ServerTickTiming& timin
         return false;
     m_ownerAnchorVisits = 0;
     for (const auto& owner : m_config.body_plan->owners) {
-        const auto motion = m_session->BodyParticipantMotion(owner.key);
         const auto avatar =
             std::ranges::find(m_avatars, owner.player_id, &World::PlayerAvatar::player_id);
-        if (!motion || avatar == m_avatars.end())
+        if (avatar == m_avatars.end())
             return false;
-        avatar->position = motion->position;
-        avatar->velocity = motion->velocity;
+        const auto* entry = m_session->BodyRoster().Find(owner.key);
+        if (!entry)
+            return false;
+        *avatar = World::ProjectBodyAvatar(owner.player_id, entry->ledger.state());
         ++m_ownerAnchorVisits;
         if (!m_replication.BodyInbox(owner.client_id))
             continue;
         const auto replication_start = std::chrono::steady_clock::now();
-        const auto* entry = m_session->BodyRoster().Find(owner.key);
-        if (!entry)
-            return false;
         const auto& ledger = entry->ledger;
         body::ResolvedTick committed;
         committed.tick = tick;

@@ -1603,7 +1603,20 @@ void PhysicsSystem::invalidate_collision_view() {
 body::PrepareOutcome
 PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                       std::span<const body::OwnerGroupSpan> groups,
-                                      std::uint64_t tick) try {
+                                      std::uint64_t tick) {
+    return prepare_view(owners, groups, tick, true);
+}
+
+body::PrepareOutcome
+PhysicsSystem::sample_collision_view(std::span<const body::OwnerRequest> owners,
+                                     std::uint64_t tick) {
+    return prepare_view(owners, {}, tick, false);
+}
+
+body::PrepareOutcome PhysicsSystem::prepare_view(std::span<const body::OwnerRequest> owners,
+                                                 std::span<const body::OwnerGroupSpan> groups,
+                                                 std::uint64_t tick,
+                                                 bool publish_terrain) try {
     if (!m_body_view) {
         m_body_view = std::make_unique<BodyViewState>();
     }
@@ -1692,7 +1705,7 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
     }
     view.column_count = horizon.count;
 
-    if (simulation_collisions_enabled()) {
+    if (publish_terrain && simulation_collisions_enabled()) {
         // Regional hosts also publish the horizon as private terrain bodies. Force
         // a rebuild: the legacy same-tick shortcut knows nothing about owner sets.
         if (m_simulation_collisions) {

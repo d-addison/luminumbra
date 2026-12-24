@@ -85,12 +85,16 @@ struct ServerAvatarOwner {
     luminumbra::body::BodyKey key;
 };
 
-// Transient hosts only. The network modes fill it with UseBalancedBodies.
+// The modes fill it with UseBalancedBodies.
 struct ServerBodyPlan {
     luminumbra::body::ContinuationPlan spawn;
     std::vector<ServerAvatarOwner> owners;
     // Null keeps the default motion used by the isolated transport fixtures.
     std::shared_ptr<const luminumbra::game::BipedPolicy> biped{};
+    // A network host keeps no world and no saved body. A durable host creates or
+    // loads its world as usual. Without exact owner saves it places its avatars
+    // again at each boot. With them it saves and restores every body exactly.
+    bool durable_world = false;
 };
 
 // Shared by the synthetic joiners. A body setup supplies the sealed command
@@ -523,6 +527,8 @@ private:
     void CollectAutosave(ServerTickReport& report, bool wait);
     void ServiceAutosave(ServerTickReport& report, std::uint64_t tick);
     bool PrepareBodyPlan();
+    bool BindExactBodies();
+    bool ResumeBodies();
     bool SpawnBody(const World::PlayerAvatar& avatar);
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
     bool CommitBodies(std::uint64_t tick, ServerTickTiming& timing);

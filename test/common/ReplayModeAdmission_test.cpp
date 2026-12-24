@@ -13,6 +13,7 @@
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
+#include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/HeavyComparison.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
 #include "luminumbra_server/modes/Modes.h"
@@ -1467,6 +1468,25 @@ TEST_F(ReplayModeAdmission, BootDescriptionRefusesEmptySeedAndOutOfRangeRoster) 
     EXPECT_FALSE(fs::exists(root / "worlds/saves"));
 }
 
+// Avatars on a saved headless world are common bodies. Their exact state must
+// survive the save, the load and the resimulation after it.
+TEST_F(ReplayModeAdmission, HeavyAvatarBodiesRoundTripAndContinue) {
+    options.ticks = 45;
+    options.heavy_resim = 30;
+    options.avatars = 3;
+    options.seed = "424242";
+    for (const bool regions : {false, true}) {
+        SCOPED_TRACE(regions);
+        options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
+            regions ? R"({"sim":{"active_regions":{"enabled":true}}})"
+                    : R"({"sim":{"active_regions":{"enabled":false}}})");
+        ASSERT_EQ(RunHeavy(options), 0) << logs.str();
+        const auto artifact = Artifact();
+        EXPECT_EQ(artifact.at("roundtrip_match"), true);
+        EXPECT_EQ(artifact.at("resim_match"), true);
+    }
+}
+
 class ReplayProducerBoot : public ReplayModeAdmission, public testing::WithParamInterface<bool> {};
 
 TEST_P(ReplayProducerBoot, CliAndAutomaticReconstructEquivalentAuthorityBoots) {
@@ -1487,8 +1507,9 @@ TEST_P(ReplayProducerBoot, CliAndAutomaticReconstructEquivalentAuthorityBoots) {
     }
     ASSERT_TRUE(cli->header.authority_boot.has_value());
     Luminumbra::Server::ThrowawaySaveDirGuard cleanup;
-    Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(options),
-                                                 {.owner_continuation = true});
+    auto direct = RunnerConfigFrom(options);
+    ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(direct));
+    Luminumbra::Server::ServerWorldRunner runner(std::move(direct), {.owner_continuation = true});
     EXPECT_THROW(static_cast<void>(runner.CaptureReplayHeader()), std::invalid_argument);
     ASSERT_TRUE(runner.Boot());
     cleanup.Arm(runner.Session()->GetWorldSaveDir());
@@ -1554,11 +1575,12 @@ TEST_P(ReplayProducerBoot, CliAndAutomaticReconstructEquivalentAuthorityBoots) {
     options.avatars = 0;
     options.moving = false;
     options.parked_bytes_limit = Luminumbra::Server::ServerWorldRunnerConfig{}.parked_bytes_limit;
-    const auto restored_config = ReplayRunnerConfigFrom(options, automatic->header);
+    auto restored_config = ReplayRunnerConfigFrom(options, automatic->header);
     ASSERT_TRUE(restored_config.has_value());
     if (!restored_config) {
         return;
     }
+    ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(*restored_config));
     Luminumbra::Server::ThrowawaySaveDirGuard restored_cleanup;
     Luminumbra::Server::ServerWorldRunner restored(*restored_config, {.owner_continuation = true});
     ASSERT_TRUE(restored.Boot());
