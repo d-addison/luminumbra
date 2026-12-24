@@ -112,6 +112,7 @@ public:
     bool read(const PixelRead& read) override;
     std::pair<std::uint32_t, std::uint32_t> size(TextureHandle image,
                                                  std::uint32_t level) const override;
+    ImageShape shape(TextureHandle image) const override;
     void place(std::uint32_t unit, TextureHandle image) override {
         images_.place(unit, image);
     }
