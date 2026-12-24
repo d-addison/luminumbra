@@ -75,7 +75,8 @@ struct WildlifeMotion {
 };
 
 // Gives an animal its species' mesh, tint, build and clips. `phase` in [0, 1) staggers
-// the clips so a herd does not move in step.
+// the clips so a herd does not move in step. An empty library attaches nothing: the
+// animal lives on undrawn.
 void AttachWildlifeModel(entt::registry& registry,
                          entt::entity entity,
                          const luminumbra::ai::CreatureSpecies& species,

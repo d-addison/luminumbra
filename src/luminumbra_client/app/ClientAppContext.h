@@ -332,7 +332,9 @@ struct ProfileFlyState {
 // One-time live-world dressing state. Skeleton, clip and look addresses remain
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
-    WildlifeLibrary wildlife; // empty until the ambient animals of normal play are loaded
+    // Models only. Nothing but drawing may depend on whether they could be loaded.
+    WildlifeLibrary wildlife;
+    bool ambientWildlife = false; // this world has the animals and ants of normal play
     // Animals come from the session's founder list instead of the ambient ring.
     bool regionalWildlife = false;
     std::size_t wildlifeCursor = 0;

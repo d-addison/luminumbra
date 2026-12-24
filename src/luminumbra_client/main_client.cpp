@@ -299,7 +299,7 @@ struct WorldDressingPending {
     bool trees_logged = false, rocks_logged = false, bushes_logged = false;
     int creatures_spawned = 0; // Kind::Creature consumed (the legacy wlSpawned log)
     bool synchronous = false;  // capture/scenario: consume everything on one frame
-    bool wildlife_ok = false;  // interactive play + roster + rig loaded (gates spawn/colony/log)
+    bool wildlife = false;     // interactive play + roster (gates spawn/colony/log)
     glm::vec3 sun_toward{0.0f, 1.0f, 0.0f}; // dispatch-time sun (palette build + phototropism)
     // render.creature_spawn values resolved at dispatch (consume-side; no RNG involved).
     float pred_speed = 4.0f, prey_speed = 2.6f, init_hunger = 0.2f;
@@ -491,7 +491,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // WaterHoles in the computation. The EnTT emplaces + physics
         // avatar creation here are main-thread-only — that is why the
         // consume (not the computation) stays on this thread.
-        if (pend.wildlife_ok) {
+        if (pend.wildlife) {
             auto* phys = gameSession->GetPhysicsSystem();
             std::size_t budget = kCreatureBudget;
             while (pend.wildlife_done < pend.result.wildlife.size() && budget-- > 0) {
@@ -586,7 +586,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                                        pend.bushes_done == pend.result.bushes.size() &&
                                        pend.wildlife_done == pend.result.wildlife.size();
         if (dressing_complete) {
-            if (pend.wildlife_ok) {
+            if (pend.wildlife) {
                 if (!g_app.worldDressing.regionalWildlife) {
                     LUMINUMBRA_CORE_INFO("Living world: spawned {} skinned, species-varied ambient "
                                          "creatures around spawn",
@@ -6860,20 +6860,21 @@ int main(int argc, char* argv[]) {
                             !g_app.capture.render_benchmark_path.empty() ||
                             !g_app.capture.survey_dir.empty() ||
                             g_app.capture.timelapse_frames > 0 || g_app.capture.ui_thumbs > 0;
-                        // One-time skinned rig load (file IO — never the slow part). The
-                        // wildlife placements are only computed when the rig is usable.
-                        if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
+                        pending->wildlife =
+                            interactive_play && g_app.hud.creatureSpecies.size() > 0;
+                        g_app.worldDressing.ambientWildlife = pending->wildlife;
+                        // One-time model load (file IO — never the slow part). Failure costs
+                        // the drawing, never the animals themselves.
+                        if (pending->wildlife && g_app.worldDressing.wildlife.empty()) {
                             // Living animals point into the library: load it only once.
                             auto& library = g_app.worldDressing.wildlife;
                             std::vector<std::string> errors;
-                            pending->wildlife_ok =
-                                !library.empty() ||
-                                Luminumbra::Client::LoadWildlife(
-                                    root_dir, g_app.hud.creatureSpecies, library, errors);
+                            const bool loaded = Luminumbra::Client::LoadWildlife(
+                                root_dir, g_app.hud.creatureSpecies, library, errors);
                             for (const auto& error : errors)
                                 LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
-                            if (!pending->wildlife_ok)
-                                LUMINUMBRA_CORE_ERROR("No animals will appear");
+                            if (!loaded)
+                                LUMINUMBRA_CORE_ERROR("Animals will not be drawn");
                         }
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
@@ -6889,9 +6890,9 @@ int main(int argc, char* argv[]) {
                             dparams.bush_tops = g_procgen.bushTops;
                         }
                         g_app.worldDressing.regionalWildlife =
-                            pending->wildlife_ok && UsesRegionalWildlife(*gameSession);
+                            pending->wildlife && UsesRegionalWildlife(*gameSession);
                         dparams.compute_wildlife =
-                            pending->wildlife_ok && !g_app.worldDressing.regionalWildlife;
+                            pending->wildlife && !g_app.worldDressing.regionalWildlife;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
                             // render.creature_spawn (client-only; compiled defaults when
@@ -7294,7 +7295,7 @@ int main(int argc, char* argv[]) {
                     //  re-bake the creature markers from the live (just-ticked) positions
                     // so the ecology timelapse shows them actually moving each frame.
                     // Animals of normal play; empty in scenarios, which own their creatures.
-                    const bool ambient_wildlife = !g_app.worldDressing.wildlife.empty();
+                    const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;
                     if (g_app.capture.timelapse_creatures || ambient_wildlife) {
                         // Newborn offspring start bodyless; give them avatar bodies so they
                         // collide with the terrain (no more walking through mountains).

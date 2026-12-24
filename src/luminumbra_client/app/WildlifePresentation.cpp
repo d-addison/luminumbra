@@ -172,7 +172,7 @@ void AttachWildlifeModel(entt::registry& registry,
                          float phase) {
     const WildlifeLook* look = library.Find(species.species_id());
     if (!look)
-        return; // the library holds every registered species
+        return; // only without any models: the library holds every registered species
     C::SkinnedMeshComponent mesh;
     mesh.meshPath = look->mesh;
     mesh.materialId = 3u;
@@ -195,6 +195,8 @@ void AttachWildlifeModel(entt::registry& registry,
 std::size_t DressNewbornWildlife(entt::registry& registry,
                                  const luminumbra::ai::CreatureSpeciesRegistry& species,
                                  const WildlifeLibrary& library) {
+    if (library.empty())
+        return 0;
     std::vector<entt::entity> newborns;
     for (const auto entity :
          registry

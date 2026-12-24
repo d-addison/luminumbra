@@ -44,12 +44,15 @@ def check_main(source):
         if heads != FRAME:
             raise AssertionError(f"{call} does not run in every frame of play: {heads}")
     flat = " ".join(source.split())
-    for needed in ("const bool ambient_wildlife = !g_app.worldDressing.wildlife.empty();",
+    for needed in ("const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;",
+                   "g_app.worldDressing.ambientWildlife = pending->wildlife;",
+                   "pending->wildlife = interactive_play && g_app.hud.creatureSpecies.size() > 0;",
+                   "pending->wildlife && !g_app.worldDressing.regionalWildlife;",
                    "UpdateAntMarkers(renderPipeline.small_fauna(),"):
         if needed not in flat:
             raise AssertionError(f"missing: {needed}")
     loads = conditions(source, "LoadWildlife(")
-    if loads[0] != "if (interactive_play && g_app.hud.creatureSpecies.size() > 0)":
+    if loads[0] != "if (pending->wildlife && g_app.worldDressing.wildlife.empty())":
         raise AssertionError(f"animals load only when {loads[0]}")
 
 
@@ -61,13 +64,24 @@ class WildlifeNormalPlay(unittest.TestCase):
         source = code("main_client.cpp")
         for old, new in (
                 ("if (ambient_wildlife) {", "if (g_app.capture.timelapse_creatures) {"),
-                ("= !g_app.worldDressing.wildlife.empty();", "= g_app.capture.timelapse_living;"),
+                ("= g_app.worldDressing.ambientWildlife;", "= g_app.capture.timelapse_living;"),
                 ("UpdateAntMarkers(renderPipeline.small_fauna()",
                  "UpdateAntMarkers(renderPipeline.plant_procgen()")):
             with self.subTest(new):
                 self.assertEqual(source.count(old), 1)
                 with self.assertRaises(AssertionError):
                     check_main(source.replace(old, new))
+
+    def test_missing_models_never_change_which_animals_live(self):
+        source = code("main_client.cpp")
+        with self.assertRaises(AssertionError):  # the old gate
+            check_main(source.replace("= g_app.worldDressing.ambientWildlife;",
+                                      "= !g_app.worldDressing.wildlife.empty();"))
+        # The library is asked for models and nothing else: its only test for
+        # emptiness is the one that loads it.
+        self.assertEqual(source.count("worldDressing.wildlife.empty()"), 1)
+        for spawn in ("AttachWildlifeModel(", "emplace<Luminumbra::Components::WaterHoleComponent>("):
+            self.assertIn("if (pend.wildlife)", conditions(source, spawn))
 
     def test_the_frame_draws_the_ants_it_was_given(self):
         heads = conditions(code("rendering/RenderPipeline.cpp"), "m_small_fauna_pass->execute(")

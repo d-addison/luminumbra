@@ -208,6 +208,21 @@ TEST_F(WildlifePresentation, AMissingModelFileLeavesTheLibraryEmpty) {
     EXPECT_NE(Joined(errors).find(kWildlifeTablePath), std::string::npos);
 }
 
+TEST_F(WildlifePresentation, AnimalsLiveWithoutTheirModels) {
+    const WildlifeLibrary none;
+    const auto entity = AddCreature();
+    AttachWildlifeModel(registry, entity, Plain(), none, 0.0f);
+    registry.emplace<luminumbra::ai::ReproductionBorn>(AddCreature());
+    EXPECT_EQ(DressNewbornWildlife(registry, species, none), 0u);
+    registry.emplace<C::CreatureRegionComponent>(AddCreature());
+    std::size_t cursor = 0;
+    DressRegionalWildlife(registry, species, none, cursor);
+    UpdateWildlifePresentation(registry, kFrame);
+    EXPECT_EQ(registry.view<C::CreatureComponent>().size(), 3u);
+    EXPECT_TRUE(registry.view<C::SkinnedMeshComponent>().empty());
+    EXPECT_TRUE(registry.view<WildlifeMotion>().empty());
+}
+
 TEST_F(WildlifePresentation, EverySpeciesStandsOnTheGroundWithItsOwnBuild) {
     WildlifeTable table;
     std::vector<std::string> errors;
@@ -216,7 +231,8 @@ TEST_F(WildlifePresentation, EverySpeciesStandsOnTheGroundWithItsOwnBuild) {
         luminumbra::animation::SkinnedMeshAsset mesh;
         ASSERT_TRUE(luminumbra::animation::LoadSkinnedMeshAsset(
             (SourceRoot() / model.mesh).string(), mesh));
-        EXPECT_LE(mesh.indices.size() / 3, luminumbra::animation::SkinTriangleCap("creature")) << model.id;
+        EXPECT_LE(mesh.indices.size() / 3, luminumbra::animation::SkinTriangleCap("creature"))
+            << model.id;
     }
 
     // Height, length and leg share of the drawn animal, from a joint-tracked corner.
