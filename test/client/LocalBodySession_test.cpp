@@ -7,11 +7,14 @@
 
 #include "../support/GameSessionTestWorld.h"
 #include "app/ActiveSession.h"
+#include "app/HandsPresentation.h"
+#include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -28,6 +31,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <vector>
@@ -195,6 +199,89 @@ TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
     press(world, InputAction::Grab);
     EXPECT_TRUE(world.session().BodyCustody().empty());
     EXPECT_NE(world.session().GetGroundObjects().find(id), nullptr);
+}
+
+// Red: the item in the hand is drawn nowhere, or not after a load. Green: it floats before the
+// own eye with the type that names its model, and at the body when the camera is elsewhere.
+TEST(LocalBodyHands, TheHeldItemIsShownBeforeTheEyeAlsoAfterALoad) {
+    const auto shown = [](PlayedWorld& in) {
+        in.player()->Present(1.0f / 60.0f);
+        client::App::HandsPresentation hands;
+        const client::App::KitGroundDraws parts;
+        EXPECT_TRUE(hands.Update(in.session(), in.player()->Profile(), parts).empty())
+            << "what was in the hand before is not a new sound";
+        const auto own = hands.Held(in.session(), kPlayer, in.camera());
+        const auto body = hands.Held(in.session(), std::nullopt, in.camera());
+        EXPECT_EQ(own.size(), 1u);
+        EXPECT_EQ(body.size(), 1u);
+        if (own.size() != 1 || body.size() != 1)
+            return;
+        EXPECT_EQ(own[0].type, 7u);
+        EXPECT_EQ(body[0].id, own[0].id);
+        EXPECT_EQ(body[0].type, 7u);
+        const auto away = own[0].position - glm::dvec3(in.camera().Position);
+        EXPECT_GT(glm::dot(away, glm::dvec3(in.camera().Front)), 0.3) << "nearer than the lens";
+        EXPECT_GT(glm::dot(away, glm::dvec3(in.camera().Right)), 0.0) << "in the right hand";
+        EXPECT_LT(glm::length(away), 1.0);
+        const auto& pose = in.session().BodyCustody().front().object.pose.position_mm;
+        const auto carried = glm::dvec3(pose[0], pose[1], pose[2]) / 1000.0;
+        EXPECT_LT(glm::distance(body[0].position, carried), 1e-6);
+        const auto feet = glm::dvec3(in.state().position_mm[0],
+                                     in.state().position_mm[1],
+                                     in.state().position_mm[2]) /
+                          1000.0;
+        EXPECT_LT(glm::distance(body[0].position, feet), 2.5);
+    };
+
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto at = world.camera().Position + world.camera().Front * 1.0f;
+    ASSERT_NE(world.session().SpawnGroundObject(7, at, 0, 0), 0u);
+    world.Tick();
+    EXPECT_TRUE(
+        client::App::HandsPresentation{}.Held(world.session(), kPlayer, world.camera()).empty());
+    world.Key(InputAction::Grab, true);
+    world.Tick(3);
+    world.Key(InputAction::Grab, false);
+    world.Tick(3);
+    ASSERT_EQ(world.session().BodyCustody().size(), 1u);
+    shown(world);
+
+    const auto save = world.root() / "shown-item";
+    ASSERT_TRUE(world.session().SaveWorldStateTo(save));
+    PlayedWorld again(LocalBodySession::Mode::Live, 0.5f, {.enabled = true, .load = save});
+    ASSERT_NE(again.player(), nullptr);
+    again.Tick(3);
+    ASSERT_EQ(again.session().BodyCustody().size(), 1u);
+    shown(again);
+}
+
+TEST(LocalBodyHands, OneSwingSoundsOnce) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    client::App::HandsPresentation hands;
+    const client::App::KitGroundDraws parts;
+    int swings = 0;
+    const auto frames = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            world.Tick();
+            // Two frames for each tick, as on a fast screen.
+            for (int frame = 0; frame < 2; ++frame)
+                for (const auto& sound :
+                     hands.Update(world.session(), world.player()->Profile(), parts))
+                    swings += sound.event.starts_with("melee_swing") ? 1 : 0;
+        }
+    };
+    frames(3);
+    EXPECT_EQ(swings, 0);
+    world.Key(InputAction::Melee, true);
+    frames(3);
+    world.Key(InputAction::Melee, false);
+    frames(60);
+    EXPECT_EQ(swings, 1);
 }
 
 TEST(LocalBodyHands, TheMeleeAndGuardKeysMoveTheArms) {
@@ -598,6 +685,74 @@ TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
     players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
     EXPECT_EQ(players.size(), 0u);
     EXPECT_FALSE(scene.valid(figure));
+}
+
+// Red: another player strikes, guards or holds something with idle arms. Green: the right arm
+// shows it, and swings with the walk again afterwards.
+TEST(PlayerStandInsTest, TheRightArmShowsWhatTheOtherPlayerDoes) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+    constexpr std::size_t right_arm = 4, left_arm = 3;
+    constexpr float kPi = std::numbers::pi_v<float>;
+
+    PlayedWorld world; // For the player rules the game really uses.
+    ASSERT_NE(world.player(), nullptr);
+    const auto& profile = world.player()->Profile();
+    entt::registry scene;
+    body::BodyRegistry roster;
+    client::App::PlayerStandIns players;
+    std::string error;
+    ASSERT_TRUE(players.Prepare(world.root(), error)) << error;
+
+    std::uint64_t tick = 100;
+    const auto pitch = [&](const body::MeleeState& melee, const body::HandState& hands) {
+        static_cast<void>(roster.Remove(other));
+        auto state = world.state();
+        state.key = other;
+        state.tick = ++tick;
+        EXPECT_TRUE(body::WriteMelee(profile, melee, state));
+        EXPECT_TRUE(body::BodyHands::Write(profile, hands, state));
+        EXPECT_TRUE(roster.Add(body::BodyEntry(state, {})));
+        players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds, &profile);
+        const auto view = scene.view<AnimationPlayerComponent>();
+        if (view.begin() == view.end()) {
+            ADD_FAILURE() << "no figure";
+            return 0.0f;
+        }
+        const auto& joints = scene.get<AnimationPlayerComponent>(*view.begin()).pose.joints;
+        EXPECT_NEAR(joints[left_arm].rotation[0], 0.0f, 1e-5f) << "the left arm stays idle";
+        const auto& arm = joints[right_arm].rotation;
+        return 2.0f * std::atan2(arm[0], arm[3]);
+    };
+
+    EXPECT_NEAR(pitch({}, {}), 0.0f, 1e-4f);
+
+    body::HandState holding;
+    holding.object = {body::BodyKind::Other, 9, 1};
+    holding.grab = 1;
+    EXPECT_NEAR(pitch({}, holding), -0.35f * kPi, 1e-4f);
+
+    body::MeleeState strike;
+    strike.action = 1;
+    strike.start = 1;
+    strike.windup = 9;
+    strike.release = 6;
+    strike.recovery = 10;
+    strike.phase = body::MeleePhase::Windup;
+    strike.elapsed = 8;
+    EXPECT_NEAR(pitch(strike, {}), -0.8f * kPi, 1e-4f) << "almost drawn back";
+    strike.phase = body::MeleePhase::Release;
+    strike.elapsed = 3;
+    EXPECT_NEAR(pitch(strike, {}), -0.55f * kPi, 1e-4f) << "half way down";
+    strike.phase = body::MeleePhase::Recovery;
+    strike.elapsed = 9;
+    EXPECT_NEAR(pitch(strike, holding), -0.335f * kPi, 1e-4f) << "almost back to the held item";
+
+    body::MeleeState guard;
+    guard.guard = 1;
+    EXPECT_NEAR(pitch(guard, {}), -0.6f * kPi, 1e-4f);
+    EXPECT_NEAR(pitch({}, {}), 0.0f, 1e-4f);
 }
 
 } // namespace
