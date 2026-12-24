@@ -3,9 +3,12 @@
 #include "JsonArtifact.h"
 #include "luminumbra_common/core/Log.h"
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <string>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -33,6 +36,35 @@ nlohmann::json SmokeSubHashes(const SmokeRunResult& run, bool summary) {
     if (run.regional)
         run.regional->AppendTo(sub);
     return sub;
+}
+
+// Wall-clock and work observation of one run. Never read by a verdict.
+nlohmann::json StageTelemetryJson(const ServerStageTelemetry& telemetry) {
+    nlohmann::json stages = nlohmann::json::object();
+    for (std::size_t i = 0; i < kServerStageCount; ++i) {
+        const auto& stage = telemetry.stages[i];
+        stages[std::string(kServerStageNames[i])] = {{"p50_ms", stage.p50_ms},
+                                                     {"p95_ms", stage.p95_ms},
+                                                     {"p99_ms", stage.p99_ms},
+                                                     {"max_ms", stage.max_ms},
+                                                     {"total_ms", stage.total_ms},
+                                                     {"work_total", stage.work_total},
+                                                     {"work_max", stage.work_max}};
+    }
+    nlohmann::json result{{"schema", "luminumbra.server_stages.v1"},
+                          {"ticks", telemetry.ticks},
+                          {"stages", std::move(stages)}};
+    if (telemetry.regions_enabled) {
+        const auto& regions = telemetry.regions;
+        result["regions"] = {{"due_total", regions.due_total},
+                             {"due_max", regions.due_max},
+                             {"work_total", regions.work_total},
+                             {"work_max", regions.work_max},
+                             {"transitions_total", regions.transitions_total},
+                             {"records_max", regions.records_max},
+                             {"rejected_total", regions.rejected_total}};
+    }
+    return result;
 }
 
 nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
@@ -76,6 +108,8 @@ nlohmann::json SmokeRunJson(const SmokeRunResult& run) {
             {"replay_checkpoint", timing.replay_checkpoint_ms / ticks},
         };
     }
+    if (run.ticks.stage_telemetry.ticks != 0)
+        result["stage_telemetry"] = StageTelemetryJson(run.ticks.stage_telemetry);
     if (run.region_ledger) {
         const auto& ledger = *run.region_ledger;
         result["region_ledger"] = {{"tick", ledger.tick},

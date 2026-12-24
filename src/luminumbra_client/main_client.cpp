@@ -12,7 +12,9 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
-#include "WorldDressing.h" // background world-dressing placement computation
+#include "WorldDressing.h" // background ambient-wildlife placement computation
+#include "WorldScatterContent.h"
+#include "WorldScatterStreamer.h"
 #include "app/AuthoringTools.h"
 #include "app/BodyTuning.h"
 #include "app/CaveFlourishes.h"
@@ -42,6 +44,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RenderWorkload.h"
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
+#include "app/ServerBrowserIdentity.h"
 #include "app/SessionExit.h"
 #include "app/StrikePresentation.h"
 #include "app/TraceEvents.h"
@@ -69,6 +72,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "core/Profiler.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "core/ScenarioRunner.h"
+#include "core/StartupDisplay.h"
 #include "core/StrictNumeric.h"
 #include "core/TimelapseVista.h"
 #include "debug/DebugCamera.h" // deterministic feature locator (--debug-goto cave|doline)
@@ -132,6 +136,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
+#include "platform/PlatformSession.h"
 #include "player/BindingRules.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
@@ -145,6 +150,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
+#include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h" // far-field tree impostor atlas bake (render-only)
 #include "rendering/ImpostorCoverage.h"
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
@@ -174,6 +180,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/rhi/ReadPixels.h"
 #include "rendering/rhi/Startup.h"
 #include "rendering/rhi/WindowHost.h"
+#include "ui/FarWorldSettingMessage.h"
 #include "ui/GraphicsSettingsState.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
@@ -286,24 +293,16 @@ static std::string KeyDisplayLabel(int key) {
     }
     return "?";
 }
-// the one-time world-entry DRESSING bring-up (the
-// tree/rock/bush scatter + the ambient-wildlife spawn) cost ~30 s of main-thread
-// placement loops in a debug build on the first IN_GAME frame. The placement
-// COMPUTATION (RNG-driven candidate probing over terrain/water/biome queries —
-// see WorldDressing.h) now runs as ONE background JobSystem job (the same pure,
-// thread-safe worldgen reads the meshing workers already run concurrently); the
-// main thread polls the handle and consumes the placement vectors AMORTIZED over
-// a few frames (the GL palette uploads + EnTT/physics registrations were always
-// the cheap half). Capture/scenario runs compute synchronously so frame-1
-// content is unchanged. TEARDOWN CONTRACT: the job's callbacks hold a raw
-// SHIELD_WorldSystem* — every world transition (CreateWorld / session reset)
-// MUST wait for the dressing job first; discard its results only after adoption.
+// Ambient wildlife is placed once per world, by one background job that reads the
+// world through raw pointers (see WorldDressing.h). The main thread polls the
+// handle and spawns the animals over a few frames. Capture and scenario runs do
+// both on the entry frame. Every world transition must wait for the job first and
+// discard its results only after adoption. Trees, rocks and bushes stream by cell
+// instead, in WorldScatterStreamer.
 struct WorldDressingPending {
     const void* world = nullptr; // identity guard: consume only for the world computed
     Luminumbra::Client::WorldDressingResult result;
-    // Amortized consume cursors — each lane replays its vector strictly in order.
-    std::size_t trees_done = 0, rocks_done = 0, bushes_done = 0, wildlife_done = 0;
-    bool trees_logged = false, rocks_logged = false, bushes_logged = false;
+    std::size_t wildlife_done = 0;
     int creatures_spawned = 0; // Kind::Creature consumed (the legacy wlSpawned log)
     bool synchronous = false;  // capture/scenario: consume everything on one frame
     bool wildlife_ok = false;  // interactive play + roster + rig loaded (gates spawn/colony/log)
@@ -388,11 +387,8 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
     namespace anim = luminumbra::animation;
 
     // Consume: non-blocking poll of the JobHandle counter (
-    // pattern). Each lane replays its placement vector strictly in
-    // order under a per-frame budget sized to clear the worst-case
-    // caps (28000 trees / 14000 rocks / 40000 bushes / the herd) in
-    // well under 20 frames; the synchronous path consumes everything
-    // on this same frame, matching the old inline single-frame bring-up.
+    // pattern). The placement vector is replayed strictly in order under a
+    // per-frame budget; the synchronous path consumes everything at once.
     if (worldDressing && ws && worldDressing->world == ws &&
         (!worldDressingHandle.counter ||
          worldDressingHandle.counter->load(std::memory_order_acquire) <= 0)) {
@@ -403,91 +399,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
             return ws->GetTerrainHeightAt(x, z);
         };
         const std::size_t kNoBudget = std::numeric_limits<std::size_t>::max();
-        const std::size_t kTreeBudget = pend.synchronous ? kNoBudget : 2000;   // <=14 frames at cap
-        const std::size_t kRockBudget = pend.synchronous ? kNoBudget : 4000;   // <=4 frames at cap
-        const std::size_t kBushBudget = pend.synchronous ? kNoBudget : 6000;   // <=7 frames at cap
         const std::size_t kCreatureBudget = pend.synchronous ? kNoBudget : 64; // herd is ~12
-        // Each authored tree has trunk, branch and leaf parts. Placement and RNG
-        // remain in WorldDressing; these client-only entities use the verified pack.
-        {
-            std::size_t budget = kTreeBudget;
-            while (pend.trees_done < pend.result.trees.size() && budget-- > 0) {
-                const auto& t = pend.result.trees[pend.trees_done++];
-                if (t.palette_index < 0)
-                    continue; // empty palette: counted, nothing to emit
-                const Luminumbra::Vec3 treeScale(t.eff_scale, t.eff_scale, t.eff_scale);
-                auto emit = [&](const std::string& meshKey, std::uint32_t mat) {
-                    const auto e = reg.create();
-                    auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
-                    tf.position = t.position;
-                    tf.scale = treeScale;
-                    tf.rotation = t.rotation;
-                    auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
-                    sm.meshPath = meshKey;
-                    sm.materialId = mat;
-                };
-                const auto prefix = Luminumbra::Rendering::TreeMeshPrefix();
-                emit(prefix + "trunk.lmesh", 2u);
-                emit(prefix + "branches.lmesh", 2u);
-                emit(prefix + "leaves.lmesh", 3u);
-            }
-            if (!pend.trees_logged && pend.trees_done == pend.result.trees.size()) {
-                pend.trees_logged = true;
-                LUMINUMBRA_CORE_INFO(" trees: scattered {} tree instances",
-                                     pend.result.trees.size());
-            }
-        }
-
-        // ROCK FORMATIONS (worldgen-richness ): stone-triplanar
-        // instanced static meshes, denser on scree. The placement already
-        // applied the settle-into-ground offset and squash jitter (they
-        // were RNG draws on the shared scatter stream).
-        {
-            std::size_t budget = kRockBudget;
-            while (pend.rocks_done < pend.result.rocks.size() && budget-- > 0) {
-                const auto& r = pend.result.rocks[pend.rocks_done++];
-                const auto e = reg.create();
-                auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
-                tf.position = r.position; // settled into ground
-                tf.scale = r.scale;
-                tf.rotation = r.rotation;
-                auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
-                sm.meshPath = "procgen://rock_" + std::to_string(r.palette_index);
-                sm.materialId = 1u; // Stone -> stone triplanar texture
-            }
-            // Legacy logged only when the rock palette existed (the whole
-            // loop was skipped otherwise) — preserve that.
-            if (!pend.rocks_logged && pend.rocks_done == pend.result.rocks.size() &&
-                g_procgen.rockPaletteCount > 0) {
-                pend.rocks_logged = true;
-                LUMINUMBRA_CORE_INFO("ROCKS: scattered {} rock instances",
-                                     pend.result.rocks.size());
-            }
-        }
-        // SHRUB/BUSH LAYER: the undergrowth complement
-        // of the rocks — bushes on vegetated flats/gentle slopes, rocks
-        // on scree (the biome vegetation gating ran in the computation).
-        {
-            std::size_t budget = kBushBudget;
-            while (pend.bushes_done < pend.result.bushes.size() && budget-- > 0) {
-                const auto& b = pend.result.bushes[pend.bushes_done++];
-                const auto e = reg.create();
-                auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
-                tf.position = b.position; // settled into ground
-                tf.scale = b.scale;
-                tf.rotation = b.rotation;
-                auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
-                sm.meshPath = "procgen://bush_" + std::to_string(b.palette_index);
-                sm.materialId = 3u; // grass/green leaf material (shrub foliage)
-            }
-            if (!pend.bushes_logged && pend.bushes_done == pend.result.bushes.size() &&
-                g_procgen.bushPaletteCount > 0) {
-                pend.bushes_logged = true;
-                LUMINUMBRA_CORE_INFO("BUSHES: scattered {} shrub instances",
-                                     pend.result.bushes.size());
-            }
-        }
-
         // LIVING WORLD consume: replay the wildlife placement vector in
         // order. Each is the grovestrider rig recolored by its species
         // base_color and scaled by its genome build — GameSession's
@@ -588,10 +500,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // One-shot TAIL — runs exactly once, when every lane has fully
         // drained (the synchronous path reaches it on this same frame,
         // matching the old inline block's single-frame bring-up).
-        const bool dressing_complete = pend.trees_done == pend.result.trees.size() &&
-                                       pend.rocks_done == pend.result.rocks.size() &&
-                                       pend.bushes_done == pend.result.bushes.size() &&
-                                       pend.wildlife_done == pend.result.wildlife.size();
+        const bool dressing_complete = pend.wildlife_done == pend.result.wildlife.size();
         if (dressing_complete) {
             if (pend.wildlife_ok) {
                 if (!g_app.worldDressing.regionalWildlife) {
@@ -1167,6 +1076,16 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
     return true;
 }
 
+// Capture, scenario and timelapse runs must see the full dressing in their first
+// settled frames, so they compute and apply it on the frame that asks for it.
+static bool CompleteWorldDressing(const ClientAppContext& app,
+                                  const RuntimeScenarioConfig& scenario_config) {
+    const auto& capture = app.capture;
+    return scenario_config.active() || capture.frame_scan_active || capture.scene_active ||
+           capture.play_paths || !capture.render_benchmark_path.empty() ||
+           !capture.survey_dir.empty() || capture.timelapse_frames > 0 || capture.ui_thumbs > 0;
+}
+
 // Fixed capture windows must not depend on worker scheduling. Complete
 // preparation also bypasses the synchronous fallback's four-column cap.
 static bool CompleteFoliagePreparation(const ClientAppContext& app,
@@ -1199,12 +1118,17 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
                 const bool grass_enabled = foliage->enabled();
-                Luminumbra::Rendering::LoadWorldFoliage(
-                    *foliage,
-                    root_dir / "data",
-                    *fol_ws,
-                    glm::vec2(gameSession->GetMetadata().spawnPoint.x,
-                              gameSession->GetMetadata().spawnPoint.z));
+                const glm::vec2 spawn(gameSession->GetMetadata().spawnPoint.x,
+                                      gameSession->GetMetadata().spawnPoint.z);
+                const auto* kit = g_app.kits.Cover();
+                if (!Luminumbra::Rendering::LoadWorldFoliage(
+                        *foliage, root_dir / "data", *fol_ws, spawn, kit) &&
+                    kit) {
+                    LUMINUMBRA_CORE_ERROR("The ground cover kit does not fit this world's cover "
+                                          "rules. Using generated plants.");
+                    Luminumbra::Rendering::LoadWorldFoliage(
+                        *foliage, root_dir / "data", *fol_ws, spawn);
+                }
                 foliage->set_enabled(grass_enabled);
                 g_app.foliage.loaded = true;
             }
@@ -1311,6 +1235,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                 g_camera->Position,
                 complete ? Luminumbra::Rendering::FoliagePass::Preparation::Complete
                          : Luminumbra::Rendering::FoliagePass::Preparation::Deferred);
+            g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);
             rb_foliage_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - _rb_fol_t0)
                                 .count(); //
@@ -2507,6 +2432,28 @@ int main(int argc, char* argv[]) {
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
 
+    // The window is always created windowed, then ApplyWindowMode moves it to the chosen mode.
+    auto startup_window_mode = scenario_config.window_mode;
+    const std::string command_window_mode = GetCommandLineOption(argc, argv, "--window-mode", "");
+    const std::string command_resolution = GetCommandLineOption(argc, argv, "--resolution", "");
+    if (const auto display = Luminumbra::Client::ResolveStartupDisplay(
+            {.interactive = !capture_pinned && !hidden_window && capture_size.empty() &&
+                            !scenario_config.active() && !capture_verdict &&
+                            !g_app.capture.automated(),
+             .command_mode = command_window_mode.empty()
+                                 ? std::nullopt
+                                 : std::optional{scenario_config.window_mode},
+             .command_resolution = command_resolution,
+             .saved_mode = g_systemConfig.user().window_mode,
+             .saved_resolution = g_systemConfig.user().resolution})) {
+        startup_window_mode = display->mode;
+        create_width = display->width;
+        create_height = display->height;
+        g_windowState.mode = WindowMode::Windowed;
+        g_windowState.windowedWidth = create_width;
+        g_windowState.windowedHeight = create_height;
+    }
+
     // Extend the benchmark's presentation override to scenario/perf captures.
     // Keep saved player choices intact, including when either settings UI is used.
     const bool frame_csv_enabled = HasCommandLineFlag(argc, argv, "--frame-attribution-csv");
@@ -2557,6 +2504,7 @@ int main(int argc, char* argv[]) {
     GameStateManager gameStateManager;
     Luminumbra::JobSystem jobSystem;
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
+    Luminumbra::Net::ServerBrowser serverBrowser;
     std::unique_ptr<Luminumbra::Client::EnvironmentalAudioSystem> envAudio;
     InputCallbackBindings inputCallbackBindings;
     // UI hot reload: watches data/ui and reloads the active document on.rml/.rcss edits
@@ -2914,6 +2862,7 @@ int main(int argc, char* argv[]) {
         if (graphics_ready) {
             graphics_ready = renderPipeline.apply_graphics(resolved_graphics);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
+            g_app.menu.live_background = resolved_graphics.values.live_menu_preview;
             if (g_uiManager)
                 g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
         } else {
@@ -2969,11 +2918,21 @@ int main(int argc, char* argv[]) {
             Luminumbra::Core::ParseNumber(*sq, ssao_quality);
         }
         game_asset_startup_error = VerifyGameAssets(root_dir);
-        // Mesh keys, canopy roles and the impostor atlas follow the pinned tree pack version.
-        Luminumbra::Rendering::SetTreeImpostorAtlasName(TreePackId(root_dir));
+        if (const auto foliage_warning = FoliageFallbackWarning(root_dir); !foliage_warning.empty())
+            LUMINUMBRA_CORE_WARN("{}", foliage_warning);
+        renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
+        // Every forest stands on the engine's own trees unless a kit supplies others below.
+        renderPipeline.set_canopy_variants(Luminumbra::Rendering::GenerateTrees());
+        // A damaged kit blocks world entry with its message, like a damaged required pack.
+        if (const auto refusal = g_app.kits.Load(root_dir, &InstalledKitPacks);
+            game_asset_startup_error.empty())
+            game_asset_startup_error = refusal;
+        if (auto& trees = g_app.kits.Content().trees)
+            renderPipeline.set_canopy_variants(
+                trees->kit, trees->anchor, std::move(trees->variants));
+        renderPipeline.set_world_static_draws(g_app.kits.HasDraws());
         if (!game_asset_startup_error.empty())
             LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
-        renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
         // Share the existing startup refusal/teardown path; no world exists yet.
         graphics_ready = graphics_ready && temporal_weather_ready;
         if (!graphics_ready ||
@@ -2990,6 +2949,13 @@ int main(int argc, char* argv[]) {
                            Luminumbra::Filesystem::capture_content_paths().refused()
                        ? 2
                        : -1;
+        }
+        // Only startup can compare a kit tree with its reference views. A mismatch blocks world
+        // entry with its message, like any other damaged kit.
+        if (const auto& refusal = renderPipeline.canopy_refusal(); !refusal.empty()) {
+            LUMINUMBRA_CORE_ERROR("World kit: {}", refusal);
+            if (game_asset_startup_error.empty())
+                game_asset_startup_error = "Invalid world kit: " + refusal;
         }
         if (gpu_pass_timing_enabled) {
             const nlohmann::json report = {{"schema", "luminumbra.gpu_pass_timing.v1"},
@@ -3062,8 +3028,8 @@ int main(int argc, char* argv[]) {
         // RenderPipeline::on_resize so all targets are reallocated to the real
         // framebuffer size. Capture-pinned runs are intentionally left at the
         // calibrated window size (ApplyWindowMode is a no-op for them).
-        if (!capture_pinned && scenario_config.window_mode != WindowMode::Headless) {
-            ApplyWindowMode(window, g_windowState, scenario_config.window_mode);
+        if (!capture_pinned && startup_window_mode != WindowMode::Headless) {
+            ApplyWindowMode(window, g_windowState, startup_window_mode);
             // The framebuffer-size callback only fires on a real change; for the
             // borderless/fullscreen path it does, but resync the pipeline directly
             // in case GLFW coalesced the event so targets always match the window.
@@ -3294,6 +3260,7 @@ int main(int argc, char* argv[]) {
             resolved_graphics = std::move(candidate);
             renderPipeline.set_taau_enabled(resolved_graphics.values.taau);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
+            g_app.menu.live_background = resolved_graphics.values.live_menu_preview;
             if (g_uiManager)
                 g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
         } else {
@@ -3323,16 +3290,22 @@ int main(int argc, char* argv[]) {
     std::chrono::steady_clock::time_point scenario_play_started_at{};
     RuntimeReadinessReport last_readiness_report;
 
+    // Its jobs read the world, so it is declared after the session and the job system.
+    std::unique_ptr<Luminumbra::Client::WorldScatterStreamer> world_scatter;
+    std::uint64_t world_scatter_generation = 0;
     auto prepare_world_entry = [&]() {
         renderPipeline.prepare_world_swap();
         DrainBackgroundWorldScan(jobSystem);
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+        world_scatter.reset();
     };
 
     auto wait_for_world_entry_readers = [&]() {
         renderPipeline.wait_for_world_readers();
         WaitForBackgroundWorldScan(jobSystem);
         jobSystem.wait(s_worldDressingHandle);
+        if (world_scatter)
+            world_scatter->wait_for_jobs();
     };
 
     // Player ownership marks a live gameplay presentation. Retiring it is the
@@ -3392,7 +3365,7 @@ int main(int argc, char* argv[]) {
             if (!renderPipeline.static_model_tex(Luminumbra::Rendering::TreeMeshPrefix() + part +
                                                  ".lmesh"))
                 return "Required tree materials could not be loaded by the renderer. Check the "
-                       "client log, repair the asset pack and restart.";
+                       "client log, reinstall the game files and restart.";
         }
         if (Luminumbra::Rendering::TreeImpostorsRequested(
                 Luminumbra::Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS")) &&
@@ -3430,6 +3403,8 @@ int main(int argc, char* argv[]) {
         g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
+        g_app.kits.ResetWorld();
+        renderPipeline.set_authored_static_draws({});
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
         const auto& world_type = gameSession->GetMetadata().worldType;
@@ -3728,6 +3703,12 @@ int main(int argc, char* argv[]) {
                                                  .params = params,
                                                  .id = {}});
             });
+        g_uiManager->SetServerBrowser(
+            [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
+            [&] {
+                return Luminumbra::Client::ClientDiscoveryIdentity(
+                    gameSession->SystemConfigIdentity(Luminumbra::world::WorldCalendar{}));
+            });
         g_uiManager->SetLoadWorldCallback([&](const std::string& id) {
             const Luminumbra::Client::Attribution::PhaseScope callback_phase(
                 Luminumbra::Client::Attribution::Phase::WorldLoadCallback);
@@ -3980,6 +3961,17 @@ int main(int argc, char* argv[]) {
             auto display = graphics_state.Display();
             display.effective.frame_pacing = {.vsync = g_systemConfig.user().vsync,
                                               .frame_cap = g_systemConfig.user().frame_cap};
+            // The renderer turns froxels off when their compute programs cannot run.
+            if (renderPipeline.volumetric_quality() < display.effective.values.volumetric_quality) {
+                display.effective.values.volumetric_quality = renderPipeline.volumetric_quality();
+                display.rows["volumetric_quality"].reason = "Unavailable on this graphics driver.";
+            }
+            if (display.effective.values.live_menu_preview && g_app.menu.live_background_skipped)
+                display.rows["live_menu_preview"].reason = "Shows the next time the game starts.";
+            if (const auto message = Luminumbra::Client::FarWorldSettingMessage(
+                    renderPipeline.far_world_reporting_state().selection);
+                !message.empty())
+                display.rows["far_terrain_radius_m"].reason = message;
             const auto& recovery = g_systemConfig.settings_load_report().recovery_reason;
             if (!recovery.empty())
                 display.status += " | Settings recovery: " + recovery + "; original file preserved";
@@ -4085,6 +4077,10 @@ int main(int argc, char* argv[]) {
         };
         sb.SetVSync = [&](bool v) {
             g_systemConfig.user().vsync = v;
+        };
+        sb.FramePacingOverridden = [&] {
+            return pacing_overrides.benchmark_active || pacing_overrides.scenario_active ||
+                   pacing_overrides.profiling_active;
         };
         sb.GetFrameCap = [&] {
             return g_systemConfig.user().frame_cap;
@@ -4738,9 +4734,11 @@ int main(int argc, char* argv[]) {
                                       runtime_boot_recorder.enabled() ||
                                       g_app.capture.timelapse_frames > 0 ||
                                       !g_app.capture.render_benchmark_path.empty();
-        const bool want_backdrop = !drives_own_world &&
-                                   !HasCommandLineFlag(argc, argv, "--no-menu-backdrop") &&
-                                   gameStateManager.GetCurrentState() == GameState::MAIN_MENU;
+        const bool offer_backdrop = !drives_own_world &&
+                                    !HasCommandLineFlag(argc, argv, "--no-menu-backdrop") &&
+                                    gameStateManager.GetCurrentState() == GameState::MAIN_MENU;
+        const bool want_backdrop = offer_backdrop && g_app.menu.live_background;
+        g_app.menu.live_background_skipped = offer_backdrop && !want_backdrop;
         if (want_backdrop) {
             // Use a deterministic golden-hour mountain vista behind the menu:
             // fixed seed, camera, dusk time-of-day, and cloud cover.
@@ -5579,6 +5577,11 @@ int main(int argc, char* argv[]) {
             glfwSetWindowShouldClose(window, true);
         }
     }
+    // Automated runs never contact a store platform.
+    Luminumbra::Client::Platform::PlatformSession platformSession(
+        scenario_config.active() || g_app.capture.automated()
+            ? std::make_unique<Luminumbra::Client::Platform::NullPlatformServices>()
+            : Luminumbra::Client::Platform::CreatePlatformServices());
     while (!glfwWindowShouldClose(window)) {
         // Cover event polling, scenario driving and nested sweep renders. Scope
         // exit restores live input on completion, early exit and exceptions.
@@ -5928,12 +5931,17 @@ int main(int argc, char* argv[]) {
             scenario_runner->onLoopTop();
         }
 
+        serverBrowser.Poll(Luminumbra::Net::DiscoveryNowMs());
+
         const auto _rb_poll_t0 = std::chrono::steady_clock::now(); // always-on (runtime telemetry)
         const double poll_phases_before = Attribution::phase_total_ms();
         const double poll_foliage_before = foliage_scope.snapshot().rebuild_ms;
-        RefreshInputOwnership(window);
-        glfwPollEvents();
-        RefreshInputOwnership(window);
+        {
+            LUMIN_PROFILE_ZONE_N("Input poll");
+            RefreshInputOwnership(window);
+            glfwPollEvents();
+            RefreshInputOwnership(window);
+        }
         rb_poll_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                _rb_poll_t0)
                          .count();
@@ -6100,6 +6108,7 @@ int main(int argc, char* argv[]) {
         // simulation starts on the following frame, never with a loading delta.
         GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
                                                             : gameStateManager.GetCurrentState();
+        platformSession.update(currentState);
 
         try {
             kitBrowser.BeginFrame(
@@ -6115,6 +6124,8 @@ int main(int argc, char* argv[]) {
             exit_code = 2;
             break;
         }
+        if (currentState == GameState::MAIN_MENU)
+            renderPipeline.set_authored_static_draws({});
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
@@ -6855,34 +6866,17 @@ int main(int argc, char* argv[]) {
         if (currentState != GameState::WORLD_LOADING) {
             window_host.clear();
             if (currentState == GameState::IN_GAME) {
-                //  trees: one-time deterministic vegetation scatter once the
-                // world is ready.  decoration on the client registry
-                // (never hashed). Places tree static-mesh instances on grassy,
-                // above-water, gentle-slope terrain around the spawn anchor with
-                // seeded jitter so the world reads forested. First pass uses the
-                // Grass material id; per-mesh bark/leaf texturing is a implementation note
-                // via the model-texture (skinned-UV) path.
-                // the placement loops (trees/rocks/bushes +
-                // the ambient-wildlife herd — together ~30 s of main-thread
-                // terrain/water/biome probing in a debug build) moved VERBATIM to
-                // WorldDressing.cpp and run as ONE background JobSystem job (the
-                //  BackgroundWorldScan pattern): dispatch once on the first
-                // IN_GAME frame, poll the handle non-blocking, then consume the
-                // placement vectors AMORTIZED (the GL palette uploads and the
-                // EnTT/physics registrations were always the cheap half).
-                // Capture/scenario/timelapse runs compute synchronously instead so
-                // frame-1 captures still see the full dressing (trees appear on
-                // the first ready frame, incl. the visual-sweep capture, exactly
-                // as before).
+                // World dressing: the first IN_GAME frame of a world places the
+                // ambient wildlife and starts the tree, rock and bush streamer.
+                // Everything here is client decoration and is never hashed.
                 {
                     auto* ws = gameSession->GetWorldSystem();
-                    if (!g_app.worldDressing.dispatched && ws) {
+                    const bool scatter_starts = !g_app.worldDressing.dispatched && ws;
+                    if (scatter_starts) {
                         g_app.worldDressing.dispatched = true;
                         const Luminumbra::Vec3 anchor = gameSession->GetMetadata().spawnPoint;
-                        // The authored tree uses one asset. Rock and bush palettes retain
-                        // their existing generation and placement hash schedule.
+                        // Each generated tree is its own scatter part (WorldScatterContent.cpp).
                         const glm::vec3 sunToward = -glm::normalize(renderPipeline.sun_direction());
-                        g_procgen.treePaletteCount = 1;
                         BuildProcgenRockPalette(g_procgen, renderPipeline);
                         BuildProcgenBushPalette(g_procgen, renderPipeline);
                         // LIVING WORLD: ambient WILDLIFE for interactive play. The world
@@ -6903,16 +6897,7 @@ int main(int argc, char* argv[]) {
                         auto pending = std::make_shared<WorldDressingPending>();
                         pending->world = ws;
                         pending->sun_toward = sunToward;
-                        // Capture/scenario/timelapse runs must see the FULL dressing in
-                        // their first settled frames (visual sweep / frame-scan / thumbs
-                        // capture right after scenario_ready), so they compute + consume
-                        // synchronously — the placements are byte-identical either way.
-                        pending->synchronous =
-                            scenario_config.active() || g_app.capture.frame_scan_active ||
-                            g_app.capture.scene_active || g_app.capture.play_paths ||
-                            !g_app.capture.render_benchmark_path.empty() ||
-                            !g_app.capture.survey_dir.empty() ||
-                            g_app.capture.timelapse_frames > 0 || g_app.capture.ui_thumbs > 0;
+                        pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         // One-time skinned rig load (file IO — never the slow part). The
                         // wildlife placements are only computed when the rig is usable.
                         if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
@@ -6924,16 +6909,6 @@ int main(int argc, char* argv[]) {
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
                         dparams.anchor_z = anchor.z;
-                        dparams.tree_palette_count = g_procgen.treePaletteCount;
-                        dparams.rock_palette_count = g_procgen.rockPaletteCount;
-                        dparams.bush_palette_count = g_procgen.bushPaletteCount;
-                        if (const auto* foliage = renderPipeline.foliage())
-                            dparams.landmarks = foliage->landmark_volumes();
-                        if (dparams.landmarks) {
-                            dparams.tree_height_m = renderPipeline.tree_height_bound();
-                            dparams.rock_tops = g_procgen.rockTops;
-                            dparams.bush_tops = g_procgen.bushTops;
-                        }
                         g_app.worldDressing.regionalWildlife =
                             pending->wildlife_ok && UsesRegionalWildlife(*gameSession);
                         dparams.compute_wildlife =
@@ -6972,15 +6947,6 @@ int main(int argc, char* argv[]) {
                         dcbs.water_level = [ws](float x, float z) {
                             return ws->WaterLevelAt(x, z);
                         };
-                        dcbs.density_at = [ws](float x, float y, float z) {
-                            return ws->get_density_at(Luminumbra::Vec3(x, y, z));
-                        };
-                        dcbs.structure_in_cell = [ws](int x, int z) {
-                            return ws->StructureOccupiesSurfaceCell(x, z);
-                        };
-                        dcbs.vegetation_density = [ws](float x, float z) {
-                            return ws->biomes_enabled() ? ws->BiomeBlendAt(x, z).density : 0.3f;
-                        };
                         dcbs.biome_name = [ws](float x, float z) -> std::string {
                             return ws->biome_table().name_for(ws->BiomeIdAt(x, z));
                         };
@@ -7007,11 +6973,47 @@ int main(int argc, char* argv[]) {
                             });
                             s_worldDressingHandle = jobSystem.dispatch_batch(djobs);
                             LUMINUMBRA_CORE_INFO(
-                                ": world-dressing placement (trees/rocks/bushes{}) dispatched to a "
-                                "background job",
-                                dparams.compute_wildlife ? " + wildlife" : "");
+                                ": ambient wildlife placement{} dispatched to a background job",
+                                dparams.compute_wildlife ? "" : " (none)");
                         }
                         s_worldDressing = std::move(pending);
+                    }
+                    if (ws && (scatter_starts ||
+                               ws->water_seed_terrain_generation() != world_scatter_generation)) {
+                        const auto anchor = gameSession->GetMetadata().spawnPoint;
+                        world_scatter_generation = ws->water_seed_terrain_generation();
+                        auto scatter = Luminumbra::Client::MakeWorldScatter(*ws,
+                                                                            renderPipeline,
+                                                                            g_procgen.rockTops,
+                                                                            g_procgen.bushTops,
+                                                                            {anchor.x, anchor.z});
+                        if (world_scatter)
+                            world_scatter->replace(std::move(scatter));
+                        else
+                            world_scatter =
+                                std::make_unique<Luminumbra::Client::WorldScatterStreamer>(
+                                    jobSystem,
+                                    gameSession->GetRegistry(),
+                                    std::move(scatter),
+                                    // An installed kit takes over a share of the rocks.
+                                    Luminumbra::Client::ScatterRockStandIns{
+                                        .place =
+                                            [&kits = g_app.kits](const glm::vec3& surface) {
+                                                return kits.PlaceRock(surface);
+                                            },
+                                        .remove =
+                                            [&kits = g_app.kits](const glm::vec3& surface) {
+                                                kits.RemoveRock(surface);
+                                            }});
+                    }
+                    if (world_scatter) {
+                        const auto focus =
+                            g_camera ? g_camera->Position : gameSession->GetMetadata().spawnPoint;
+                        // A benchmark starts full and then measures streaming as in play.
+                        world_scatter->update(
+                            {focus.x, focus.z},
+                            CompleteWorldDressing(g_app, scenario_config) &&
+                                (g_app.capture.render_benchmark_path.empty() || scatter_starts));
                     }
                     ConsumeWorldDressing(g_app,
                                          ws,
@@ -7503,8 +7505,12 @@ int main(int argc, char* argv[]) {
                         if (auto* particles = renderPipeline.particles()) {
                             particles->update_ambient_motes(root_dir, g_camera->Position);
                         }
-                        UpdateEffectFrame(
-                            g_app, root_dir, gameSession.get(), g_camera->Position, renderPipeline);
+                        UpdateEffectFrame(g_app,
+                                          root_dir,
+                                          gameSession->GetWorldSystem(),
+                                          gameSession->GetSimulationTickCount(),
+                                          g_camera->Position,
+                                          renderPipeline);
                     }
                     // Upload the latest scatter and admitted live plants together.
                     // Unchanged batches keep their current GPU buffers.
@@ -7610,10 +7616,14 @@ int main(int argc, char* argv[]) {
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
                     try {
+                        if (const auto* world = gameSession->GetWorldSystem())
+                            g_app.kits.UpdateStructures(*world, g_camera->Position);
                         // Simulation may settle or remove a member after BeginFrame.
                         kitBrowser.Submit(renderPipeline,
                                           *g_camera,
-                                          kitGround.Snapshot(&gameSession->GetGroundObjects()));
+                                          kitGround.Snapshot(&gameSession->GetGroundObjects()),
+                                          g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
+                                                           g_camera->Position));
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;
@@ -8181,6 +8191,7 @@ int main(int argc, char* argv[]) {
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
         {
             Luminumbra::Rendering::PassGl::ScopedDebugGroup ui_group("UI");
+            LUMIN_PROFILE_ZONE_N("UI render");
             if (currentState == GameState::IN_GAME && g_uiManager) {
                 g_uiManager->Render();
             }
@@ -9496,6 +9507,7 @@ int main(int argc, char* argv[]) {
     trace_shutdown("far_lod_drained");
     DrainBackgroundWorldScan(jobSystem);
     DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+    world_scatter.reset();
     trace_shutdown("world_readers_drained");
 
     // persist unsaved voxel edits on the world-exit/shutdown path,
@@ -9533,9 +9545,10 @@ int main(int argc, char* argv[]) {
         // the  background scan holds a raw world pointer — drain
         // it before the session (and its world) is destroyed.
         DrainBackgroundWorldScan(jobSystem);
-        // the world-dressing placement job likewise queries the world
+        // the wildlife placement job likewise queries the world
         // through its callbacks — drain it too.
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+        world_scatter.reset();
         gameSession.reset();
         mark_shutdown("game_session_reset");
         jobSystem.shutdown();

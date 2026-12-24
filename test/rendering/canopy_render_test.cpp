@@ -7,6 +7,7 @@
 #include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
+#include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h"
 #include "rendering/LocalPrecipitation.h"
 #include "rendering/Mesh.h"
@@ -301,6 +302,33 @@ TEST_F(CanopyRender, FloorTierRepeatsEveryMipAndMatchesReferenceViews) {
 
 TEST_F(CanopyRender, UpperTierRepeatsEveryMipAndMatchesReferenceViews) {
     CheckTierBake(false);
+}
+
+// The shipped forest with no asset pack: startup qualifies every mesh level of every tree
+// against its own full-detail views, using the real generated bark and leaf textures.
+TEST_F(CanopyRender, GeneratedTreesQualifyWithTheirOwnTexturesAndNoPack) {
+    auto trees = GenerateTrees();
+    const auto count = trees.size();
+    auto pipeline = std::make_unique<RenderPipeline>();
+    pipeline->set_canopy_variants(std::move(trees));
+    ASSERT_NO_THROW(ASSERT_TRUE(pipeline->startup(32, 24, root)));
+    ASSERT_TRUE(pipeline->tree_impostor_enabled());
+    std::set<int> layers;
+    for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+        const auto* texture = pipeline->static_model_tex(Canopy::Key(role));
+        ASSERT_NE(texture, nullptr) << Canopy::Key(role);
+        EXPECT_GE(texture->albedoLayer, 0);
+        EXPECT_EQ(texture->alphaTest, role == 2);
+        layers.insert(texture->albedoLayer);
+    }
+    EXPECT_EQ(layers.size(), Canopy::roles.size());
+    const auto& bakes = TextureFileTestPeer::Bakes(*pipeline);
+    ASSERT_EQ(bakes.size(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        EXPECT_TRUE(bakes[i]->coverage.usable()) << bakes[i]->error;
+        for (std::size_t j = 0; j < i; ++j)
+            EXPECT_NE(bakes[i]->albedo.mips.front().rgba8, bakes[j]->albedo.mips.front().rgba8);
+    }
 }
 
 void CheckTierResidency(bool smallGpu) {
@@ -607,6 +635,64 @@ TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
     EXPECT_EQ(outside.quads, 0u);
     EXPECT_EQ(outside.parts, 0u);
     EXPECT_EQ(stand.draw(nearCamera).parts, 121u * 3);
+}
+
+TEST_F(CanopyRender, ANamedCanopyDrawsItsOwnVariantWithTheSharedMaterials) {
+    using namespace Luminumbra::Components;
+    Stand stand;
+    stand.init();
+    std::vector<std::shared_ptr<const Canopy>> trees{stand.tree};
+    std::vector<Rhi::ImpostorImages> extra;
+    for (const auto* part : {"oak_b", "oak_c"}) {
+        auto tree = std::make_shared<Canopy>(*stand.tree);
+        tree->part = part;
+        auto atlas = BakeCanopyAtlas(*tree, stand.materials);
+        ASSERT_TRUE(atlas.drawable()) << atlas.error;
+        const auto extent = static_cast<unsigned>(atlas.grid * tree->grid.tileResolution);
+        extra.push_back(atlas.adopt(stand.resources, extent, part));
+        trees.push_back(tree);
+    }
+    stand.pass.bind_canopies(trees);
+    stand.input.tree_variant_images = extra;
+    std::set<std::string> asked;
+    const auto materials = stand.input.static_model_tex;
+    stand.input.static_model_tex = [&](const std::string& path) {
+        asked.insert(path);
+        return materials(path);
+    };
+    // Every site names one canopy, so a choice made from the site would mix all three.
+    const auto rename = [&](const std::string& prefix) {
+        stand.entities.clear();
+        for (int x = -5; x <= 5; ++x)
+            for (int z = -5; z <= 5; ++z)
+                stand.plant({static_cast<float>(x), 0, static_cast<float>(z)});
+        for (const auto id : stand.entities.view<StaticMeshComponent>()) {
+            stand.entities.patch<StaticMeshComponent>(id, [&](auto& mesh) {
+                mesh.meshPath = prefix + mesh.meshPath.substr(mesh.meshPath.rfind('/') + 1);
+            });
+        }
+    };
+    Camera nearCamera({0, 2, 6}, {0, 1, 0}, -90, 0);
+    Camera farCamera({0, 2, 110}, {0, 1, 0}, -90, 0);
+    std::set<std::set<GLint>> atlases;
+    for (const auto& tree : trees) {
+        rename(CanopyVariantPrefix(tree->part));
+        const auto near = stand.draw(nearCamera);
+        EXPECT_EQ(near.parts, 121u * 3) << tree->part;
+        EXPECT_EQ(near.draws, 3u) << tree->part;
+        const auto far = stand.draw(farCamera);
+        EXPECT_EQ(far.quads, 121u) << tree->part;
+        EXPECT_EQ(far.draws, 1u) << tree->part;
+        EXPECT_EQ(far.atlases.size(), 1u) << tree->part;
+        EXPECT_FALSE(far.atlases.contains(0)) << tree->part;
+        atlases.insert(far.atlases);
+    }
+    EXPECT_EQ(atlases.size(), trees.size());
+    EXPECT_TRUE(asked.contains(Canopy::Key(0)));
+    for (const auto& path : asked)
+        EXPECT_FALSE(path.starts_with("canopy/")) << path;
+    for (auto& images : extra)
+        images.retire(stand.resources);
 }
 
 TEST_F(CanopyRender, LeafRampTracksTheClockOnRetainedMeshesAndImpostors) {

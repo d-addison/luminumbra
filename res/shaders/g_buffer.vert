@@ -1,6 +1,6 @@
 #version 450 core
 layout (location = 0) in vec3 aPos;
-layout (location = 1) in vec3 aNormal;
+layout (location = 1) in vec4 aNormal; // Ladder tiles keep the octahedral normal in ZW.
 // Both vertex layouts retain the same unsigned material input.
 layout (location = 2) in uint aMaterialID;
 // per-DRAW chunk world origin (instanced attribute, divisor 1). Live
@@ -118,11 +118,11 @@ void main()
         worldOrigin = u_farRecords[aFarRecord].world_origin;
     }
     vec3 localPosition = aPos;
-    vec3 localNormal = aNormal;
+    vec3 localNormal = aNormal.xyz;
     if (u_farWorldLadder == 1) {
         float edge = u_farUseRecords == 1 ? u_farRecords[aFarRecord].tier_values.x : u_farTileEdge;
         localPosition = aPos * vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0);
-        localNormal = octDecode(aNormal.xy);
+        localNormal = octDecode(aNormal.zw);
     }
     vec3 worldPos3;
     vec3 worldNormal;
@@ -133,12 +133,12 @@ void main()
         viewNormal = normalize(u_normalViewMatrix * localNormal);
     } else if (u_useInstanceOrigin == 1) {
         worldPos3 = aPos + aOrigin;
-        worldNormal = normalize(aNormal);
-        viewNormal = normalize(u_normalViewMatrix * aNormal);
+        worldNormal = normalize(aNormal.xyz);
+        viewNormal = normalize(u_normalViewMatrix * aNormal.xyz);
     } else {
         worldPos3 = vec3(model * vec4(aPos, 1.0));
-        worldNormal = normalize(mat3(model) * aNormal);
-        viewNormal = normalize(normalMatrix * aNormal);
+        worldNormal = normalize(mat3(model) * aNormal.xyz);
+        viewNormal = normalize(normalMatrix * aNormal.xyz);
     }
     vec4 worldPos = vec4(worldPos3, 1.0);
     vs_out.WorldPos = worldPos3;

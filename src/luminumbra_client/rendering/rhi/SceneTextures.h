@@ -22,6 +22,9 @@ namespace Rhi {
 // policy stay with the host. Only the selected base and layer data cross here.
 class SceneTextures {
 public:
+    static constexpr int kStaticModelTextureResolution = 512;
+    static constexpr int kStaticModelTextureMips = 10; // down to 1x1
+
     explicit SceneTextures(RenderResourceRegistry& registry)
         : m_render_registry(registry) {}
     ~SceneTextures();
@@ -65,6 +68,9 @@ public:
                                        const std::filesystem::path& surface_path,
                                        int& albedo_layer_out,
                                        int& normal_layer_out);
+    // Uploads three complete 512x512 RGBA mip chains (albedo, normal, surface) into the next
+    // free layer and returns it, or -1 when the arrays are full.
+    int upload_static_model_layer(const std::array<const unsigned char*, 3>& chains);
 
     void update_aether_field(std::span<const float> cells,
                              glm::vec2 origin,
@@ -118,7 +124,6 @@ public:
 
 private:
     static constexpr int kSkinnedTextureResolution = 256;
-    static constexpr int kStaticModelTextureResolution = 512;
     static constexpr int kStaticModelTextureLayers = 4;
     static constexpr float kEmissiveLutScale = 8.0f;
 

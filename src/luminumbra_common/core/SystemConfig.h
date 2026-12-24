@@ -70,7 +70,7 @@ struct DeveloperSettings {
 struct UserSettings {
     DeveloperSettings developer;
     // video
-    std::string resolution;                 // "" = native/default; else "WxH"
+    std::string resolution;                 // "" = 1280x720; else windowed "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
     bool vsync = true;                      // Saved user choices override this default.
     bool lod_crossfade_all = false;

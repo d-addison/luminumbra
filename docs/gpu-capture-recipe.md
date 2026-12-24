@@ -238,6 +238,40 @@ diagnostic and a capture-ready marker. Compare the CPU trace with submission
 time, streaming and present waits from the matching scenario. Separate processes
 have independent frame counters. Align them by scene and measurement window.
 
+**Build.** Configure an optimized MSVC build with symbols (`RelWithDebInfo`) and
+`LUMINUMBRA_ENABLE_PIX_MARKERS=ON`. See [PIX timing markers](@ref pix-dependency)
+for the package. The markers are off in every other build.
+
+**Capture.**
+
+1. Start PIX as administrator. CPU samples and context switches need it.
+2. Launch the client from PIX with the scenario arguments, or attach to a running
+   client.
+3. In the timing capture options turn on CPU samples, context switches and file
+   accesses. Leave GPU timings off for the OpenGL client.
+4. Wait until the world has finished loading. Record at least 20 seconds, then stop.
+
+**Read the timeline.** The main thread shows one `Client frame` region per frame.
+Inside it are `Input poll`, `Simulation`, `World streaming`, `Render submit` with
+its `GL ...` passes, `UI render` and `Client present wait`. Worker threads show
+`Worker job execution` and their lock and condition waits.
+
+**Record these numbers** with the adapter, driver, commit and scene:
+
+| Number | Where to read it |
+| --- | --- |
+| Frame time p50 and p99 | Durations of `Client frame` over the whole recording |
+| Five longest frames | Same regions sorted by duration, with the longest child phase |
+| Main-thread stalls | Context switches longer than 1 ms inside `Client frame`, with the wait reason |
+| Frame-thread file I/O | File accesses on the main thread inside `Client frame` |
+
+Export the region list from the capture's event list and keep it beside the
+`.wpix` file. `Client frame` starts after the frame cap wait, so its duration is
+work plus the present wait, not the time between frames.
+
+**Limits.** PIX GPU captures work only for D3D12. For OpenGL or Vulkan GPU work use
+the RenderDoc or Nsight Graphics recipe above.
+
 ## Group and label reference
 
 Optional groups appear when the corresponding scopes run. GBuffer includes

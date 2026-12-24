@@ -106,12 +106,15 @@ set(COMMON_SOURCES
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModArchive.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModSignature.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
 
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
     # for gates/tests, _WIN32-guarded TcpTransport for loopback+LAN).
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
@@ -141,6 +144,8 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp
@@ -228,12 +233,20 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldAnomalySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldStreamingState.cpp
 )
+
+# The numeric project version comes from VERSION, without build metadata.
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    "LUMINUMBRA_NET_MAJOR=${PROJECT_VERSION_MAJOR}"
+    "LUMINUMBRA_NET_MINOR=${PROJECT_VERSION_MINOR}"
+    "LUMINUMBRA_NET_PATCH=${PROJECT_VERSION_PATCH}")
 
 # Animation pose determinism is covered by the target-wide floating-point
 # contract in the root build. Keeping the policy at target scope also prevents

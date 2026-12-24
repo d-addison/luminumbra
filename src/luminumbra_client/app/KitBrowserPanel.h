@@ -22,7 +22,8 @@ public:
                     const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
     void Submit(Rendering::RenderPipeline& renderer,
                 const Rendering::Camera& camera,
-                std::shared_ptr<const Rendering::StaticDrawSnapshot> current);
+                std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
+                std::shared_ptr<const Rendering::StaticDrawSnapshot> world = {});
 
 private:
     void Load();
@@ -39,7 +40,7 @@ private:
     std::size_t level = 0;
     float yaw = 0;
     bool loaded = false, finish = false, overlay = false, capture = false;
-    bool attached = false, previousTaau = false;
+    bool attached = false, previousTaau = false, oversized = false;
     float previousScale = 1;
 };
 

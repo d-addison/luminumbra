@@ -41,4 +41,4 @@ and LOD authoring reports, production canopy/mips, engine preview comparison and
 new game-owned foliage remain unfinished. The legacy simplifier preserves
 disconnected components and reports actual counts when its error/topology limits
 prevent the target; that does not qualify the planned named reduction/refusal
-workflow. Tree Small 02 packs and all 30,250 fitted leaf surfaces are unchanged.
+workflow.

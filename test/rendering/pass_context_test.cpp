@@ -828,6 +828,50 @@ TEST(GBufferInstances, TransformChangesRefreshCacheWithoutPopulationChanges) {
     EXPECT_EQ(glm::vec3((*pass.cached_static_prop_model(replacement_entity))[3]), glm::vec3(9));
 }
 
+// Streamed scatter loads and unloads cells every few seconds. A change must cost
+// its own size and never the population, and the result must match a fresh cache.
+TEST(GBufferInstances, StreamedCellsRebuildOnlyThemselvesAndMatchAFreshCache) {
+    using namespace Luminumbra::Rendering;
+    namespace C = Luminumbra::Components;
+    entt::registry registry;
+    GBufferPass pass;
+    constexpr std::size_t kCell = 200, kCells = 40;
+    std::vector<entt::entity> pool(kCell * kCells);
+    registry.create(pool.begin(), pool.end());
+    const auto load = [&](std::size_t cell, float x) {
+        for (std::size_t i = 0; i < kCell; ++i) {
+            const auto entity = pool[cell * kCell + i];
+            registry.emplace<C::TransformComponent>(entity).position =
+                glm::vec3(x + static_cast<float>(i % 16) * 8.0f, 0, static_cast<float>(i) * 0.6f);
+            registry.emplace<C::StaticMeshComponent>(entity).meshPath =
+                "part_" + std::to_string(i % 3);
+        }
+    };
+    const auto unload = [&](std::size_t cell) {
+        for (std::size_t i = 0; i < kCell; ++i)
+            registry.remove<C::StaticMeshComponent, C::TransformComponent>(pool[cell * kCell + i]);
+    };
+    for (std::size_t cell = 0; cell < kCells; ++cell)
+        load(cell, static_cast<float>(cell) * 128.0f);
+    EXPECT_EQ(pass.prepare_static_props(registry), kCell * kCells);
+    for (std::size_t step = 0; step < 3 * kCells; ++step) {
+        const auto cell = step % kCells;
+        unload(cell);
+        EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+        EXPECT_EQ(pass.cached_static_prop_model(pool[cell * kCell]), nullptr);
+        load(cell, static_cast<float>(kCells + step) * 128.0f);
+        EXPECT_EQ(pass.prepare_static_props(registry), kCell);
+        EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+    }
+    GBufferPass fresh;
+    EXPECT_EQ(fresh.prepare_static_props(registry), kCell * kCells);
+    for (const auto entity : pool) {
+        ASSERT_NE(pass.cached_static_prop_model(entity), nullptr);
+        ASSERT_NE(fresh.cached_static_prop_model(entity), nullptr);
+        ASSERT_EQ(*pass.cached_static_prop_model(entity), *fresh.cached_static_prop_model(entity));
+    }
+}
+
 TEST(GBufferInstances, EmptyCachesAndBothRegistryLifetimesRemainValid) {
     using namespace Luminumbra::Rendering;
     namespace C = Luminumbra::Components;
@@ -6932,8 +6976,7 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     ASSERT_TRUE(registry.create_texture("second", image));
     image.format = Rhi::StorageFormat::RG16F;
     ASSERT_TRUE(registry.create_texture("velocity", image));
-    image.internal_format = GL_R32F;
-    image.format = GL_RED;
+    image.format = Rhi::StorageFormat::R32F;
     ASSERT_TRUE(registry.create_texture("first_depth", image));
     ASSERT_TRUE(registry.create_texture("second_depth", image));
     const auto bound = HistoryStorageBound(8, 6, 1.0f, 2);
@@ -6982,6 +7025,40 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     EXPECT_EQ(after.allocations, baseline.allocations + 1);
     ASSERT_TRUE(registry.resize_texture("velocity", image.width, image.height));
     EXPECT_EQ(registry.history_storage().allocations, after.allocations + 1);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(HistoryStorageGl, DepthHistoryTargetsKeepFullFloatPrecision) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    const auto depth = Rhi::create_color(registry,
+                                         "depth",
+                                         {4, 2},
+                                         Rhi::ColorFormat::R32,
+                                         Rhi::Sampling::Nearest,
+                                         "depth",
+                                         Rhi::ColorUse::History);
+    ASSERT_TRUE(registry.valid(depth));
+    const auto* desc = registry.owned_texture_desc("depth");
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->format, Rhi::StorageFormat::R32F);
+    EXPECT_EQ(registry.history_storage().texture_bytes, 4u * 2u * 4u);
+    const auto image = Rhi::Gl::Resources::name(registry, depth);
+    GLint format = 0;
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    EXPECT_EQ(format, GL_R32F);
+    // Half precision rounds this device depth to 1, which would hide the difference.
+    constexpr float kDepth = 0.99999F;
+    const auto target = Rhi::create_color_target(registry, "target", "depth", "target");
+    ASSERT_TRUE(registry.valid(target));
+    glClearNamedFramebufferfv(Rhi::Gl::Resources::name(registry, target), GL_COLOR, 0, &kDepth);
+    std::array<float, 4 * 2> pixels{};
+    glGetTextureImage(
+        image, 0, GL_RED, GL_FLOAT, static_cast<GLsizei>(sizeof(pixels)), pixels.data());
+    for (const float pixel : pixels)
+        EXPECT_EQ(pixel, kDepth);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

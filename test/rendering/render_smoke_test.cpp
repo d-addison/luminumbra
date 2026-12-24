@@ -13331,8 +13331,8 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     for (const int highest_lod : {-1, 0, 1, 2}) {
         SCOPED_TRACE(highest_lod);
         for (const char* part : {"leaf", "bark", "trunk"}) {
-            const std::string base = "game-assets/tree-small-02/residency-" +
-                                     std::to_string(highest_lod) + "-" + part + ".lmesh";
+            const std::string base = TreeMeshPrefix() + "residency-" + std::to_string(highest_lod) +
+                                     "-" + part + ".lmesh";
             fs::create_directories((sources.directory / base).parent_path());
             if (highest_lod == 0) {
                 std::ofstream partial(sources.directory / LodMeshPath(base, 2), std::ios::binary);

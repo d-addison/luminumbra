@@ -47,7 +47,7 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
     if ((m_registry && m_registry != &registry) || !Rhi::init_shadow_map(registry, m_shadow_map))
         return false;
     m_registry = &registry;
-    PassGl::set_default_shadow_cascade_splits(m_shadow_map);
+    restore_cascade_splits();
     m_tint_layer_dirty.fill(false);
     m_schedule.invalidate();
     return true;

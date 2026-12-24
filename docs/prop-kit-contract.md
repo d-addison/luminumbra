@@ -6,6 +6,9 @@ admit glass, emission and static morph targets, plus the detail budgets and LOD
 rules every kit mesh follows. It states what the engine validates today and,
 separately, what the renderer draws today.
 
+How an installed kit reaches the playable world, and what it must contain for that, is in
+@ref parts-world-kits.
+
 ## Physical material registry {#prop-kit-physical-materials}
 
 `data/common/physical_materials.json` (`luminumbra.physical_materials.v1`, schema in
@@ -1396,7 +1399,7 @@ only the selected part's LOD.
   Legacy profiles retain weighted card selection.
 - `PlantVisuals::bind_variants` takes static mesh payloads by GLB path. Live
   plants use their persistent simulation ID and clamp to the last available LOD.
-- For the authored tree pack, compile one canopy per part with `Canopy::Compile`
+- For trees authored in a kit, compile one canopy per part with `Canopy::Compile`
   and supply the group to `RenderPipeline::set_canopy_variants` before startup.
   Each canopy owns its mesh levels and by default a separate impostor pair.
   With `shared_tree_impostors` enabled, the first part in the species list

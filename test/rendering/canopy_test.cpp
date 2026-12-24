@@ -107,6 +107,40 @@ TEST(Canopy, PinsRolesSoundAndViews) {
     mutate("/atlas/max_distance_m", 0, "impostor range");
 }
 
+TEST(Canopy, AbsentSoundIsSilentAndHalfABindingIsRefused) {
+    auto document = nlohmann::json::parse(Read(root / "test/fixtures/world_content/canopy.json"));
+    const auto load = [](const nlohmann::json& value) {
+        const auto text = value.dump();
+        return Load(text,
+                    Luminumbra::Authoring::Detail::Sha256(
+                        {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}));
+    };
+    for (const auto* member : {"sound_part", "sound_id"}) {
+        auto half = document;
+        half.erase(member);
+        Refuses("sound binding", [&] { load(half); });
+        half[member] = nullptr;
+        Refuses("canopy", [&] { load(half); });
+    }
+    auto unknown = document;
+    unknown["sound_part"] = "not_in_kit";
+    Refuses("missing sound", [&] { load(unknown); });
+
+    document.erase("sound_part");
+    document.erase("sound_id");
+    const auto silent = load(document);
+    const auto source = silent.source(42, {}, 30, true);
+    EXPECT_EQ(source.sound, nullptr);
+    EXPECT_EQ(source.level, 1u);
+    EXPECT_EQ(silent.triangles, Load().triangles);
+    // Every other check still applies to a silent tree.
+    document["extra"] = 1;
+    Refuses("schema", [&] { load(document); });
+    document.erase("extra");
+    document["wind"]["root_m"] = .1;
+    Refuses("root", [&] { load(document); });
+}
+
 TEST(Canopy, ProjectedOutlierFailsEvenWithHighIoU) {
     const auto tree = Load();
     auto damaged = tree.reference;

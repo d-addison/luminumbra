@@ -19,6 +19,7 @@ Each entry identifies how the build obtains the dependency:
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
 | [cgltf](https://github.com/jkuhlmann/cgltf) | Single-header glTF 2.0 / GLB parser | MIT |
+| [Monocypher](vendor/monocypher/README.md) | Ed25519 mod package signatures | BSD-2-Clause OR CC0-1.0 |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | [Steam Audio](vendor/steam-audio/README.md) | Modified reverb core | Apache-2.0 |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
@@ -46,6 +47,11 @@ software is freely granted, provided that this notice
 is preserved.
 ```
 
+The audio libraries' versions, commits, licences and vendored file hashes are in
+[`vendor/audio-dependencies.json`](vendor/audio-dependencies.json), checked by
+`tools/audio/check_audio_dependencies.py`. Audio data must be CC0 or US National
+Park Service work; SADIE II (Apache-2.0) is the only exception.
+
 ## Fetched at configure time
 
 | Project | Use | License |
@@ -71,6 +77,7 @@ is preserved.
 | [GoogleTest](https://github.com/google/googletest) | Unit and integration test framework | BSD-3-Clause |
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
 | [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
+| [WinPixEventRuntime](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001) | PIX timing-capture markers (optional, `LUMINUMBRA_ENABLE_PIX_MARKERS`, Windows only) | MIT |
 | [DiligentCore](https://github.com/DiligentGraphics/DiligentCore) | Optional RHI device bring-up pilot (`LUMINUMBRA_ENABLE_DILIGENT`, test-only) | Apache-2.0 |
 
 The [Basis Universal manifest](vendor/basisu/basisu-v1_60-source.json) records
@@ -120,6 +127,15 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Optional PIX event runtime
+
+WinPixEventRuntime 1.0.240308001 marks frame phases in PIX timing captures.
+Microsoft publishes the package under the MIT license, copyright Microsoft
+Corporation. It is used only when `LUMINUMBRA_ENABLE_PIX_MARKERS=ON`, and this
+repository neither includes nor downloads it. Marker builds are for local
+profiling. Anyone who passes one on must include the package's `license.txt`
+with the DLL.
 
 ## External Windows gamepad dependency
 

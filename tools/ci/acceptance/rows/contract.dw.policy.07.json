@@ -1,0 +1,17 @@
+{
+  "id": "contract.dw.policy.07",
+  "source": "docs/distant-world.md#per-system-distant-policy",
+  "statement": "Acceptance obligations: active regions persist admitted creatures and select Full or coarse simulation from scheduler state and anchor distance; game data can enable regional wildlife activation.",
+  "status": "planned",
+  "requirements": [
+    "dw.policy.040",
+    "dw.policy.041"
+  ],
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "DwPolicyContract.Requirements07",
+      "planned": "Named future oracle for persisted admitted creatures, Full or coarse selection by scheduler state and anchor distance, and game-data enabling of regional wildlife activation. Not a landed test; no native execution or artifact qualification is supplied by this row.; owner: ds"
+    }
+  ]
+}

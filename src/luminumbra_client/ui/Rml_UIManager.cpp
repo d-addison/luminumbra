@@ -14,6 +14,7 @@
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
+#include <RmlUi/Core/Elements/ElementFormControlSelect.h>
 #include <RmlUi/Core/Factory.h>
 #include <RmlUi/Debugger.h>
 #include <algorithm>
@@ -1539,7 +1540,7 @@ void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
             for (const auto& option : choices) {
                 const auto escaped = Rml::StringUtilities::EncodeRml(option);
                 html += "<option value=\"" + escaped + "\">" +
-                        (option.empty() ? "Native" : escaped) + "</option>";
+                        (option.empty() ? "Default" : escaped) + "</option>";
             }
             html += "</select>";
         } else {
@@ -1668,6 +1669,9 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             if (it->second.unavailable)
                 return it->second.unavailable(id);
         }
+        if ((id == "setting_vsync" || id == "setting_frame_cap") &&
+            m_settingsBridge.FramePacingOverridden && m_settingsBridge.FramePacingOverridden())
+            return "Off for this measurement run";
         if (id.starts_with("setting_audio_") && m_audioManager &&
             !m_audioManager->IsPlaybackEnabled())
             return "Audio playback disabled or unavailable";
@@ -1828,18 +1832,48 @@ void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
                     values.ui_blur == luminumbra::core::UiBlurQuality::Off    ? "off"
                     : values.ui_blur == luminumbra::core::UiBlurQuality::Half ? "half"
                                                                               : "full");
+    for (const auto& [key, value] : GraphicsFeatureValues(display.features))
+        SetControlValue(document->GetElementById("graphics_" + key), value);
+    SetValueLabel(document,
+                  "graphics_shadow_distance_value",
+                  std::to_string(std::lround(display.features.shadow_distance_m)));
+    SetControlValue(document->GetElementById("graphics_live_menu_preview"),
+                    values.live_menu_preview ? "on" : "off");
+    const auto enable = [](Rml::Element* element, bool enabled) {
+        if (enabled)
+            element->RemoveAttribute("disabled");
+        else
+            element->SetAttribute("disabled", "");
+    };
     Rml::ElementList controls;
     document->GetElementsByClassName(controls, "graphics-control");
     for (auto* control : controls) {
         const auto key = control->GetAttribute<Rml::String>("data-key", "");
         const bool session = display.effective.session_overrides.contains(key);
-        if (session)
-            control->SetAttribute("disabled", "");
-        else
-            control->RemoveAttribute("disabled");
-        if (auto* label = document->GetElementById("graphics_" + key + "_session"))
-            label->SetInnerRML(session ? " (session override)" : "");
+        const auto found = display.rows.find(key);
+        const GraphicsRow row = found == display.rows.end() ? GraphicsRow{} : found->second;
+        enable(control, !session && !row.locked);
+        if (auto* select = dynamic_cast<Rml::ElementFormControlSelect*>(control)) {
+            for (int index = 0; index < select->GetNumOptions(); ++index) {
+                auto* option = select->GetOption(index);
+                const auto value = option->GetAttribute<Rml::String>("value", "");
+                enable(option,
+                       std::ranges::find(row.unavailable_options, value) ==
+                           row.unavailable_options.end());
+            }
+        }
+        SetValueLabel(document,
+                      "graphics_" + key + "_session",
+                      session              ? " (session override)"
+                      : row.reason.empty() ? ""
+                                           : " " + Rml::StringUtilities::EncodeRml(row.reason));
     }
+    const auto preset = display.rows.find("preset");
+    SetValueLabel(document,
+                  "graphics_preset_session",
+                  preset == display.rows.end()
+                      ? ""
+                      : " " + Rml::StringUtilities::EncodeRml(preset->second.reason));
     m_populatingGraphics = false;
 }
 
@@ -1964,11 +1998,14 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                 edit.kind = GraphicsEditKind::Override;
                 edit.key = target->GetAttribute<Rml::String>("data-key", "");
                 const auto text = ReadFormControlValue(target, "");
-                if (edit.key == "ui_blur") {
+                if (IsGraphicsFeature(edit.key)) {
+                    edit.kind = GraphicsEditKind::Feature;
+                    edit.value = text;
+                } else if (edit.key == "ui_blur") {
                     edit.value = text;
                 } else if (edit.key == "grass_enabled" || edit.key == "terrain_near_refinement" ||
                            edit.key == "texture_overlay" || edit.key == "mip_debug" ||
-                           edit.key == "shared_tree_impostors") {
+                           edit.key == "shared_tree_impostors" || edit.key == "live_menu_preview") {
                     if (text != "on" && text != "off")
                         return;
                     edit.value = text == "on";
@@ -2010,6 +2047,8 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                     GraphicsEdit edit;
                     edit.kind = GraphicsEditKind::Preset;
                     edit.preset = luminumbra::core::GraphicsPreset::Ultra;
+                    m_settingsBridge.EditGraphics(edit);
+                    edit.kind = GraphicsEditKind::ResetFeatures;
                     m_settingsBridge.EditGraphics(edit);
                 } else if (!defaults && m_settingsBridge.GraphicsCheckpoint)
                     m_settingsBridge.GraphicsCheckpoint(true);
@@ -2061,6 +2100,9 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                                          m_audioManager->PlayOneShot2D("ui_button_click",
                                                                        BusId::Ui);
                                      auto* t = document->GetElementById("vsync_toggle");
+                                     if (auto* sel = document->GetElementById("setting_vsync");
+                                         sel && sel->HasAttribute("disabled"))
+                                         return;
                                      const bool now_on = !(t && t->IsClassSet("on"));
                                      if (t)
                                          t->SetClass("on", now_on);

@@ -68,9 +68,17 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           {"graphics_terrain_near_refinement", "Near terrain refinement", false},
           Choice(
               "graphics_shadow_resolution", "Shadow resolution", "2048", {"1024", "1536", "2048"}),
+          {"graphics_shadow_distance", "Shadow distance", 250.0, 50, 250, 1, "m"},
           Choice("graphics_volumetric_quality", "Froxel volumetrics", "1", {"0", "1"}),
           Choice("graphics_bloom_quality", "HDR bloom", "0", {"0", "1", "2"}),
-          Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"})});
+          {"graphics_live_menu_preview", "Live menu background", true},
+          Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"}),
+          Choice("graphics_backend", "Renderer", "gl", {"gl", "vulkan"}, true),
+          {"graphics_temporal_aa", "Temporal anti-aliasing", true},
+          Choice("graphics_upscaler", "Upscaler", "off", {"off", "fsr", "dlss"}),
+          Choice("graphics_ray_tracing", "Ray tracing", "off", {"off", "reduced", "full"}),
+          Choice("graphics_hdr", "HDR output", "off", {"off", "on"}, true),
+          Choice("graphics_latency", "Latency reduction", "off", {"off"})});
     page("audio",
          {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},
           {"setting_audio_music", "Music", 1.0, 0, 1, 0.01},

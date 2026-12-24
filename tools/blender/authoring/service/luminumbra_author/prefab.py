@@ -380,8 +380,8 @@ class PrefabPlan:
             require(isinstance(primitive, dict) and primitive.get("mode", 4) == 4 and not primitive.get("targets"),
                     "prefab.primitive", "Use triangulated static geometry without morph targets.")
             require(isinstance(primitive.get("attributes"), dict) and primitive["attributes"].keys()
-                    <= {"POSITION", "NORMAL", *("TEXCOORD_" + str(i) for i in range(8))},
-                    "prefab.attributes", "This vertex layout supports position, normal and selected UVs only.")
+                    <= {"POSITION", "NORMAL", "_WIND", *("TEXCOORD_" + str(i) for i in range(8))},
+                    "prefab.attributes", "This vertex layout supports position, normal, _WIND and selected UVs only.")
             material_id = self.material(primitive.get("material"))
             material = self.materials[material_id]
             derived = {name: self.document[name] for name in
@@ -412,7 +412,9 @@ class PrefabPlan:
                 signature["indices"] = self.accessor_signature(selected["indices"])
             # Blender may emit equivalent mesh definitions with different
             # buffer offsets for objects sharing evaluated source geometry.
-            output = self.add_task([key, number, material_id], "mesh", derived, [], digest(canonical(signature)))
+            output = self.add_task([key, number, material_id], "mesh", derived,
+                                   ["--wind"] if "_WIND" in selected["attributes"] else [],
+                                   digest(canonical(signature)))
             draws.append({"file": output, "material": material_id, "uv_transform_baked": False})
         require(key not in self.meshes or self.meshes[key] == draws,
                 "prefab.identity", "Different mesh definitions share one persistent ID.")

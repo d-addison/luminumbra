@@ -326,8 +326,12 @@ void SceneTextures::init_static_model_texture_array() {
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
         Gl::label_gl_object(GL_TEXTURE, texture, label);
-        glTexStorage3D(
-            GL_TEXTURE_2D_ARRAY, 10, Gl::native_format(format).storage, res, res, layers);
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY,
+                       kStaticModelTextureMips,
+                       Gl::native_format(format).storage,
+                       res,
+                       res,
+                       layers);
         fill_layers(res, 0, layers, fallback);
         repeat_with_mips();
         Gl::set_bound_texture_array_anisotropy(anisotropy);
@@ -366,32 +370,44 @@ bool SceneTextures::load_static_model_texture_set(const std::filesystem::path& a
                                                   int& normal_layer_out) {
     if (m_staticModelTextureArray == 0)
         init_static_model_texture_array();
-    if (m_staticModelNextLayer >= kStaticModelTextureLayers)
-        return false;
     const int res = kStaticModelTextureResolution;
     std::array<LtexCpuImage, 3> images;
     const auto paths = std::to_array({albedo_path, normal_path, surface_path});
     for (size_t kind = 0; kind < images.size(); ++kind) {
         auto& img = images[kind];
         if (!load_ltex_cpu_image(paths[kind], img) || img.width != static_cast<uint32_t>(res) ||
-            img.height != static_cast<uint32_t>(res) || img.channels != 4u || img.mip_count != 10) {
+            img.height != static_cast<uint32_t>(res) || img.channels != 4u ||
+            img.mip_count != kStaticModelTextureMips) {
             LUMINUMBRA_CORE_ERROR("Static-model texture set refused: '{}' requires a complete "
                                   "512x512 RGBA mip chain.",
                                   paths[kind].string());
             return false;
         }
     }
+    const int layer = upload_static_model_layer(
+        {images[0].bytes.data(), images[1].bytes.data(), images[2].bytes.data()});
+    if (layer < 0)
+        return false;
+    albedo_layer_out = layer;
+    normal_layer_out = layer;
+    return true;
+}
+
+int SceneTextures::upload_static_model_layer(const std::array<const unsigned char*, 3>& chains) {
+    if (m_staticModelTextureArray == 0)
+        init_static_model_texture_array();
+    if (m_staticModelNextLayer >= kStaticModelTextureLayers)
+        return -1;
     const Gl::TextureUnpack unpack;
     const auto textures = std::to_array(
         {m_staticModelTextureArray, m_staticModelNormalArray, m_staticModelSurfaceArray});
     const int layer = m_staticModelNextLayer;
-    for (size_t kind = 0; kind < images.size(); ++kind) {
-        const auto& img = images[kind];
+    for (size_t kind = 0; kind < chains.size(); ++kind) {
         glBindTexture(GL_TEXTURE_2D_ARRAY, textures[kind]);
         size_t offset = 0;
-        int size = res;
-        for (int mip = 0; mip < img.mip_count; ++mip) {
-            upload_layer(layer, mip, size, img.bytes.data() + offset);
+        int size = kStaticModelTextureResolution;
+        for (int mip = 0; mip < kStaticModelTextureMips; ++mip) {
+            upload_layer(layer, mip, size, chains[kind] + offset);
             offset += static_cast<size_t>(size) * static_cast<size_t>(size) * 4u;
             size = std::max(1, size / 2);
         }
@@ -400,9 +416,7 @@ bool SceneTextures::load_static_model_texture_set(const std::filesystem::path& a
     // Regenerating the array mips here would discard that authored data.
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
     ++m_staticModelNextLayer;
-    albedo_layer_out = layer;
-    normal_layer_out = layer;
-    return true;
+    return layer;
 }
 
 void SceneTextures::init_material_lut(const MaterialTextureLut& materials) {

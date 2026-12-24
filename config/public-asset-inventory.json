@@ -442,10 +442,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1878,
+      "bytes": 1020,
       "license": "MIT",
       "path": "data/models/trees/tree_textures.json",
-      "sha256": "f008a11df41ac8a1b5617c49cd2b07635f153b4ad1d39c55eaa0573afd1d3c33",
+      "sha256": "f079aa8c35f826eb798e49e6f0063befdcddd5ff4fc56c25b14478a6851710ee",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1184,10 +1184,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 26055,
+      "bytes": 31038,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "bf8059510119ce39779a51a244cc11ab44be018c6ce0956d2d26a10663d6ba9c",
+      "sha256": "84bdc4d2ad6d1afbbd89711cbe6e91421c6ffc73799e65717fe70fa4d11cf77b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1597,6 +1597,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 15174,
+      "license": "MIT",
+      "path": "test/fixtures/creatures/grovestrider_pose.json",
+      "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 168,
       "license": "LicenseRef-Public-Domain",
       "path": "test/fixtures/dem/.gitignore",
@@ -1926,10 +1933,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 4778,
+      "bytes": 4904,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_canopy.py",
-      "sha256": "b807ae338443e2fa20c1f02850037536603d2404acbfce42a1cb4759b077e101",
+      "sha256": "b53dcc126eae78db9126ee58061da115df6307545c3be2e17ee5106989b57132",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -2000,6 +2007,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/vignette_sets.json",
       "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 16648,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/world_kit.py",
+      "sha256": "a7a5ce45a2bf2bdd58e5d6dde20733a348f3fb7748f964fa292404c235fc9645",
       "source": "Luminumbra test fixtures"
     },
     {

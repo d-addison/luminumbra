@@ -331,17 +331,20 @@ simulation-only residency class is not part of this contract and would be a
 separate decision.
 
 Active regions persist admitted creatures and select Full or coarse simulation
-from the scheduler state and anchor distance. Game data can enable
-[regional wildlife activation](creature-entities.md#regional-wildlife-activation).
-With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.
-C1's enabled path persists
-`ambientFieldAnchor` beside the clock and uses it for both live ambient updates
-and reconstruction, so saving a new player respawn point preserves surviving
-storms. These fixed grids do not follow the player; C4 replaces them with the
-world-anchored pages above. Scent, soil and irrigation remain spawn-anchored.
-C1 also preserves an empty energy layer's non-aligned legacy cadence in an
-EFS1 header-only record; once C4 stores cadence in the ledger, the all-zero
-record omission in the table applies without losing that phase.
+from the scheduler state and anchor distance. Game data can enable [regional
+wildlife activation](creature-entities.md). Scent, soil and irrigation are
+spawn-anchored with `sim.active_regions` off and are stored in region-owned
+world cells with it on. With `sim.active_regions` off, an empty energy layer's
+non-aligned legacy cadence is preserved in an EFS1 header-only record; loading
+that record with active regions on moves the cadence into the ledger's energy
+ages; once C4 stores cadence in the ledger, the all-zero record omission in the
+table applies without losing that phase.
+
+Current behaviour: With `sim.active_regions` off, wind, weather and aether
+remain spawn-anchored. C1's enabled path persists `ambientFieldAnchor` beside
+the clock and uses it for both live ambient updates and reconstruction, so
+saving a new player respawn point preserves surviving storms. These fixed grids
+do not follow the player; C4 replaces them with the world-anchored pages above.
 
 ## Simulation clock and calendar
 
@@ -451,6 +454,7 @@ in the engine guide:
 | `field-pages.fpg` | `<save>/chunks/region/` | pages seeded on activation | refuse | refuse as future format |
 | `creature-entities.json` | `<save>/chunks/region/` | no creatures | refuse | refuse as future format |
 | `ground-objects.json` | `<save>/chunks/region/` | no objects | refuse | refuse as future format |
+| `explored-areas.exa` (visited chunk columns and the generator revision that made each, not hashed) | `<save>/chunks/region/` | history unknown | refuse | refuse, including land from a newer generator |
 | `far/v<tier>.<tx>.<tz>.lmr` (FSV1 payload, edit-baked bricks with tombstones and generation) | `<save>/far/` | regenerate or rebuild from edited chunk records | refuse | refuse as future format |
 | `snapshot.json` commit index (members, content identities, generation, tick, anchors) | `<save>/chunks/region/` | legacy save without simulation records: load with defaults | refuse as inconsistent snapshot | refuse as future format |
 | `aether_state.efs` (existing) | `<save>/` unchanged | none | refuse | refuse as future format |

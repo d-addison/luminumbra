@@ -8217,6 +8217,7 @@ TEST(GameSessionHeadlessWorldTest, PopulatedEvolutionBoundsAuthorityPreparationA
     const auto depth_before = flowing->water_depth_mm;
     std::uint64_t max_water_inputs = 0, max_capture_inputs = 0;
     bool observed_flow = false;
+    session.SetSimBudgetTelemetryEnabled(true);
     for (std::uint64_t tick = 0; tick < ticks; ++tick) {
         SCOPED_TRACE(tick);
         const auto snapshots = world->authority_snapshot_resident_visits();
@@ -8241,6 +8242,18 @@ TEST(GameSessionHeadlessWorldTest, PopulatedEvolutionBoundsAuthorityPreparationA
     }
     const auto resident_tick_visits =
         world->authority_snapshot_resident_visits() - resident_visits_before_ticks;
+    // Region phases are attributed on every tick instead of leaking into a neighbouring stage.
+    const auto& budget = session.GetSimBudgetTelemetry();
+    using luminumbra::simulation::SimRegionStage;
+    for (const auto stage : {SimRegionStage::RegionSchedule,
+                             SimRegionStage::FieldPages,
+                             SimRegionStage::RegionalWater}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        EXPECT_EQ(budget.Summarize(stage).samples, ticks);
+    }
+    EXPECT_GT(budget.Summarize(SimRegionStage::RegionSchedule).work_total, 0u);
+    EXPECT_GT(budget.Summarize(SimRegionStage::RegionalWater).work_total, 0u);
+    session.SetSimBudgetTelemetryEnabled(false);
     EXPECT_TRUE(observed_flow);
     EXPECT_NE(flowing->water_depth_mm, depth_before);
     EXPECT_GT(max_water_inputs, 0u);
@@ -11549,6 +11562,48 @@ TEST(GameSessionHeadlessWorldTest, EnteringRegionSeedsAtAbsoluteEpoch) {
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.GetFieldPages().serialize(), fields.serialize());
     EXPECT_EQ(session.GetActiveRegionLedger().completed_work(), work);
+}
+
+TEST(GameSessionHeadlessWorldTest, ScheduledFieldTicksReusePagesAndSeedTargets) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const RegionKey frozen{1, 0};
+    auto ledger = ScheduledFieldLedger(
+        31, {{kFieldOwner, RegionState::Active}, {frozen, RegionState::Frozen}});
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(kFieldOwner, 1337, 0));
+    ASSERT_TRUE(fields.activate_region(frozen, 1337, 0));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    std::uint64_t allocations = 0, target_cells = 0, field_steps = 0;
+    session.SetSimBudgetTelemetryEnabled(true);
+    // Every tick stays inside one seed epoch (32..39), so targets are generated once.
+    for (std::uint64_t tick = 32; tick < 40; ++tick) {
+        SCOPED_TRACE(tick);
+        ledger = session.GetActiveRegionLedger();
+        const auto schedule =
+            ledger.schedule(WorldClock(tick), std::span<const Luminumbra::Vec3>{});
+        const auto work = StepExpectedAmbient(fields, ledger, schedule.due, tick);
+        field_steps += work.empty() ? 0u : 1u;
+        TickOnce(session);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(session.GetFieldPages().pages(), fields.pages());
+        const auto& buffers = session.GetScheduledFieldBuffers();
+        if (tick == 32) {
+            allocations = buffers.page_allocations;
+            target_cells = buffers.target_cells;
+            ASSERT_GT(allocations, 0u);
+            ASSERT_GT(target_cells, 0u);
+        }
+        EXPECT_EQ(buffers.page_allocations, allocations);
+        EXPECT_EQ(buffers.target_cells, target_cells);
+    }
+    EXPECT_GT(field_steps, 1u);
+    EXPECT_GT(session.GetSimBudgetTelemetry()
+                  .Summarize(luminumbra::simulation::SimRegionStage::FieldPages)
+                  .work_total,
+              0u);
 }
 
 TEST(GameSessionHeadlessWorldTest, RefusedActivationPublishesNoPagesOrWork) {

@@ -1,9 +1,11 @@
 #pragma once
 
 // Per-frame adapter from the running game to the generic effect host. It reads
-// session and render state and writes only to the particle pass.
+// world and render state and writes only to the particle pass.
 
 #include "app/ClientAppContext.h"
+
+#include <cstdint>
 
 #include <glm/glm.hpp>
 
@@ -12,8 +14,8 @@ class RenderPipeline;
 struct CloudRenderState;
 struct WeatherRenderState;
 } // namespace Luminumbra::Rendering
-namespace Luminumbra::world {
-class GameSession;
+namespace Luminumbra::Systems {
+class SHIELD_WorldSystem;
 }
 
 namespace Luminumbra::Client::App {
@@ -26,9 +28,11 @@ float GroundWarmth(float sun_elevation_rad,
                    float snow_cover);
 
 // Runs once per in-world frame, before the renderer advances its particles.
+// `simulation_tick` drives the effect clock.
 void UpdateEffectFrame(ClientAppContext& app,
                        const std::filesystem::path& root_dir,
-                       Luminumbra::world::GameSession* session,
+                       const Luminumbra::Systems::SHIELD_WorldSystem* world,
+                       std::uint64_t simulation_tick,
                        const glm::vec3& camera,
                        Luminumbra::Rendering::RenderPipeline& pipeline);
 

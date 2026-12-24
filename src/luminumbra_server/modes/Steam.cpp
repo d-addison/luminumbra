@@ -45,8 +45,9 @@ int RunSteamHost(const ServerCliOptions& options) {
     host_identity.client_id = 0;
 
     Luminumbra::Net::SteamNetworkingTransport transport;
-    if (!transport.Listen(options.port)) {
-        LUMINUMBRA_CORE_ERROR("steam-host: CreateListenSocketIP failed on port {}", options.port);
+    if (!transport.Listen(options.port, options.host)) {
+        LUMINUMBRA_CORE_ERROR(
+            "steam-host: CreateListenSocketIP failed on {}:{}", options.host, options.port);
         return 1;
     }
     LUMINUMBRA_CORE_INFO("steam-host: listening over Steam UDP; waiting for a peer (30s)...");

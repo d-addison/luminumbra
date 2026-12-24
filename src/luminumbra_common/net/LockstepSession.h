@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "../HashCheckpoint.h"
+#include "ProtocolNegotiation.h"
 
 namespace Luminumbra::Replay {
 class QueuedReplayRecorder;
@@ -72,7 +73,7 @@ namespace Luminumbra::Net {
 // wire, NO float bit-twiddling -- hashes travel as their hex strings). ------------
 
 inline constexpr char kLockstepMagic[5] = {'L', 'S', 'T', 'P', '1'};
-inline constexpr std::uint16_t kLockstepProtocolVersion = 4;
+inline constexpr std::uint16_t kLockstepProtocolVersion = 5;
 
 // Message type tags (u8 on the wire).
 enum class MessageType : std::uint8_t {
@@ -102,6 +103,7 @@ struct HelloMsg {
     std::uint64_t max_frame_bytes = std::uint64_t{64} * 1024 * 1024;
     std::uint64_t retained_byte_limit = 0;
     std::uint64_t retained_message_limit = 0;
+    SessionProtocol protocol = CurrentSessionProtocol();
 };
 
 // Shared admission check for lockstep and TCP remote replication.
@@ -113,7 +115,8 @@ struct HelloMsg {
            !local.system_config_identity.empty() && !peer.system_config_identity.empty() &&
            peer.system_config_identity == local.system_config_identity &&
            !local.preset_content_hash.empty() && !peer.preset_content_hash.empty() &&
-           peer.preset_content_hash == local.preset_content_hash;
+           peer.preset_content_hash == local.preset_content_hash &&
+           NegotiateSessionProtocol(local.protocol, peer.protocol).accepted;
 }
 
 // One client's input for one tick. The blob is OPAQUE (the game's per-tick input set's
@@ -145,6 +148,10 @@ std::vector<std::uint8_t> EncodeBye(const ByeMsg& m);
 
 // Peeks the type of a framed message (false if the frame is too short to hold a tag).
 bool PeekMessageType(const std::vector<std::uint8_t>& frame, MessageType& out_type);
+// Refusal text when `frame` is a Hello of another lockstep version. It reads only the magic
+// and the version, since every later byte belongs to a layout this build does not know.
+// Empty for this version and for frames too damaged to name one.
+[[nodiscard]] std::string UnsupportedHelloVersion(const std::vector<std::uint8_t>& frame);
 bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out);
 bool DecodeInput(const std::vector<std::uint8_t>& frame, InputMsg& out);
 bool DecodeHash(const std::vector<std::uint8_t>& frame, HashMsg& out);
@@ -383,8 +390,6 @@ public:
     TcpTransport(const TcpTransport&) = delete;
     TcpTransport& operator=(const TcpTransport&) = delete;
 
-    // Host: bind+listen on `port`, accept ONE client (blocking up to timeout_ms).
-    bool Listen(std::uint16_t port, int timeout_ms = 10000);
     // Client: connect to host:port (blocking up to timeout_ms).
     bool Connect(const std::string& host, std::uint16_t port, int timeout_ms = 10000);
 
@@ -421,7 +426,6 @@ private:
     int FlushSendNonBlocking();       // drains m_send_q via non-blocking send; -1 = fatal/peer-gone
 
     std::intptr_t m_socket = -1; // SOCKET (winsock) / fd; -1 = none
-    std::intptr_t m_listen_socket = -1;
     bool m_peer_closed = false;
     std::size_t m_first_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t> m_recv_buffer; // accumulates partial frames and bounded read-ahead
@@ -433,7 +437,7 @@ private:
 // dedicated-server shape. Bind+listen ONCE on a single port with a backlog for N pending
 // clients, then AcceptOne each into its OWN TcpTransport (which the caller registers
 // via ReplicationServer::AddClient with a distinct id). This REPLACES the old
-// one-port-per-client scheme where every client needed its own TcpTransport::Listen on a
+// one-port-per-client scheme where every client needed its own listening transport on a
 // separate base_port+K port. The listen socket is non-blocking so AcceptOne never stalls
 // the server tick; AcceptOneBlocking waits (select-bounded) for the next connection for a
 // startup/test accept loop. Uses Winsock on Windows and POSIX sockets elsewhere.
@@ -447,7 +451,7 @@ public:
 
     // Bind+listen on `port` (0 = OS-assigned ephemeral; read back via port), with a
     // backlog sized for the expected concurrent client count. Returns false on failure.
-    bool Listen(std::uint16_t port, int backlog = 32, const std::string& address = "0.0.0.0");
+    bool Listen(std::uint16_t port, int backlog, const std::string& address);
 
     // Non-blocking: accepts ONE pending connection into its own transport, or nullptr if
     // none is pending right now. Returned as the IConnectionAcceptor base.
@@ -513,6 +517,7 @@ struct LockstepConfig {
     // Immutable fresh boot captured by the authority owner before tick one.
     // Omission retains legacy diagnostics for engine-generic callers.
     std::shared_ptr<const Replay::ReplayHeader> replay_header = nullptr;
+    SessionProtocol protocol = CurrentSessionProtocol();
 };
 
 // Construct the same negotiated Hello for sessions and single-process drivers.

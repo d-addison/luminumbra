@@ -21,7 +21,10 @@ def effect_includes(source: str) -> list[str]:
 class EffectHostWiring(unittest.TestCase):
     def test_every_world_frame_runs_the_host(self):
         frame = code(CLIENT / "main_client.cpp")
-        call = "UpdateEffectFrame(g_app,root_dir,gameSession.get(),g_camera->Position,renderPipeline);"
+        call = (
+            "UpdateEffectFrame(g_app,root_dir,gameSession->GetWorldSystem(),"
+            "gameSession->GetSimulationTickCount(),g_camera->Position,renderPipeline);"
+        )
         packed = re.sub(r"\s+", "", frame)
         self.assertEqual(packed.count(call), 1)
         # Directly beside the motes, whose emitter the lit dust shading needs.
@@ -31,7 +34,7 @@ class EffectHostWiring(unittest.TestCase):
         adapter = code(CLIENT / "app/EffectFrame.cpp")
         self.assertIn("app.effects.update(*particles, frame,", adapter)
         self.assertIn(".heat_shimmer = app.capture.heat_shimmer", adapter)
-        self.assertIn("session->GetSimulationTickCount()", adapter)
+        self.assertIn("static_cast<double>(simulation_tick)", adapter)
         host = code(CLIENT / "rendering/EffectHost.cpp")
         self.assertIn("particles.set_world_seed(frame.world_seed);", host)
         self.assertIn("particles.set_effect_instances(prepare(frame, ground));", host)

@@ -166,13 +166,17 @@ GroundCover GroundCover::Compile(const Json& document,
         const std::vector<std::string>* ids = nullptr;
         if (kit && kit->speciesVariants.contains(part)) {
             ids = &kit->speciesVariants.at(part);
-            Require(ids->size() == group.count, "cover variant count mismatch " + key);
+            // The profile owns the card shapes and the kit owns the parts. The shorter list
+            // repeats, so every part is placed and every approved shape is kept.
+            group.count = std::max(group.count, ids->size());
+            Require(group.count <= 256 - table.cards.size(), "invalid cover variants " + key);
             group.meshVariants = true;
         }
         float clearance = 0;
-        for (const auto& variant : variants) {
+        for (std::size_t i = 0; i < group.count; ++i) {
+            const auto& variant = variants.at(i % variants.size());
             auto card = Card(variant, key);
-            card.part = ids ? ids->at(table.cards.size() - group.first) : part;
+            card.part = ids ? ids->at(i % ids->size()) : part;
             card.sound = {sound, event, Client::App::AcousticClass::Rustle, levels};
             card.density_weight = Positive(variant, "weight");
             group.variant_weight += card.density_weight;

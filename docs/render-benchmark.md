@@ -950,14 +950,12 @@ Committed and generated evidence has these compatibility rules:
   CTest fixture runs `tools/perf/synthetic_render_content.py` without acquisition,
   network access or an archive cache. ASan rotates the cases across three
   independent fixtures, so up to three of its five shards can each prepare their own content. Each setup
-  generates all 18 required files and a matching size/SHA-256 manifest in a
-  build-local content root. The inputs comprise nine valid 136-byte LMSH
-  triangle meshes (three parts, three LODs) and nine solid-color LTEX textures.
-  The material loader requires 512×512 RGBA with ten mip levels, so even these
-  synthetic textures need complete mip chains (1,398,117 bytes each). The runner
-  copies the synthetic manifest and inputs into each isolated runtime directory;
-  successful captures also assert mesh loading and all three material registrations
-  to rule out fallback-only success. These are explicit generic renderer test
+  copies the bundled plant profiles into a build-local content root as a pinned
+  `foliage-profiles` pack with a matching size/SHA-256 manifest. Forest trees need no
+  files: the client generates them. The runner copies the synthetic manifest and pack
+  into each isolated runtime directory; successful captures also assert that the
+  pack is in use, that all three tree materials registered and that all three tree
+  variants qualified, to rule out fallback-only success. These are explicit generic renderer test
   inputs, not authored-art or performance qualification evidence, and never change
   the shipping manifest or runtime defaults. `RenderRunnerEvidencePython` exercises
   the runner's evidence handling with tiny Python child processes and requires no

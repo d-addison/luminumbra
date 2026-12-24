@@ -70,6 +70,7 @@ namespace fs = std::filesystem;
 
 #include "ServerCliOptions.h"
 #include "modes/Modes.h"
+#include "modes/ServerDiscovery.h"
 
 bool HasWorldPresets(const fs::path& candidate) {
     std::error_code ec;
@@ -358,7 +359,8 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         } else if (std::strcmp(arg, "--crash-dir") == 0) {
             if (const char* v = next_value(i))
                 options.crash_dir = v;
-        } else {
+        } else if (!options.discovery.Parse(
+                       arg, [&] { return next_value(i); }, options.parse_error)) {
             LUMINUMBRA_CORE_ERROR("Unknown argument '{}'", arg);
             options.parse_error = true;
         }
@@ -379,6 +381,10 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
     }
     if (!options.regional_cadence_workload.Valid()) {
         LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires --regional-cadence-workload");
+        options.parse_error = true;
+    }
+    if (const std::string refusal = options.discovery.Refusal(options); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", refusal);
         options.parse_error = true;
     }
     if (const std::string refusal = options.RegionalCadencePassRefusal(); !refusal.empty()) {
@@ -462,7 +468,11 @@ int main(int argc, char* argv[]) {
             "[--seed <seed>] [--world-id <id>] [--ticks <n>] [--radius <chunks>] "
             "[--collision-radius <chunks>] [--autosave-ticks <n>] [--parked-bytes-limit <bytes>] "
             "[--clients <n>] "
-            "[--player-id <id>] [--server-mode] [--crash-dir <path>] [--artifact <path>] "
+            "[--player-id <id>] [--server-mode] [--lan-announce] [--lan-discover] "
+            "[--server-name <name>] [--world-name <name>] [--discovery-interface <ipv4>] "
+            "[--discovery-port <port>] "
+            "[--directory <ipv4:port> --directory-token-file <path> [--directory-plaintext]] "
+            "[--crash-dir <path>] [--artifact <path>] "
             "(parked chunks also capped at {})",
             Luminumbra::World::kMaxParkedChunks);
         return 2;
@@ -594,6 +604,8 @@ int main(int argc, char* argv[]) {
             return 2;
 #endif
         }
+        if (options.discovery.find_lan_server && !FindLanServer(options))
+            return 1;
         return RunNetJoin(options);
     }
     if (options.replicate) {

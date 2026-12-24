@@ -554,6 +554,23 @@ TEST_F(PrefabRuntimeTest, LoadsBakedWearMeshAndResolvesFinishClassDefaults) {
     EXPECT_EQ(draw.material->properties.at("roughness"), 0.3);
 }
 
+TEST_F(PrefabRuntimeTest, LoadsTheWindStreamAndRefusesAShortOne) {
+    auto& mesh = files[kMesh];
+    mesh[3] = '5';
+    for (unsigned byte : {0, 0, 0, 9, 255, 0, 100, 9, 255, 0, 255, 9})
+        Unsigned(mesh, byte, 1);
+    manifest["outputs"][kMesh]["format"] = "LMS5";
+    Publish();
+    const auto asset = Load();
+    const auto& loaded = *asset->nodes()[1].draws[0].mesh;
+    EXPECT_TRUE(loaded.has_wind);
+    EXPECT_FALSE(loaded.has_wear);
+    EXPECT_EQ(loaded.bytes, mesh);
+    mesh.pop_back();
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+}
+
 TEST_F(PrefabRuntimeTest, RefusesMalformedWearMeshesAndMaterials) {
     const auto original_files = files;
     const auto original_manifest = manifest;

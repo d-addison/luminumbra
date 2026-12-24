@@ -325,6 +325,7 @@ class MenuCaptureEvaluation:
             content_ready = cpp_expression(self.content.group(1), **{
                 "previewState.capture_document_ready": document,
                 "app.menu.menu_backdrop_active": False, "scenic": False,
+                "app.menu.live_background": True,
                 "expects_preview": preview, "previewActive": preview,
                 "worldgenPreview": preview, "worldgenPreview->world_ready()": ready,
                 "worldgenPreview->candidate_ready()": ready if candidate_ready is None else candidate_ready,
@@ -1652,9 +1653,11 @@ class ProgramCreationCoverage(unittest.TestCase):
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
         ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
-            ("exempt", 'Authored static draws are fed only by the developer kit browser or its opt-in scene capture, pinned below.'),
+            ("exempt", 'World kits prewarm through GBufferPass::prewarm_world_draws. Only the developer kit browser or its opt-in scene capture reaches this creation, pinned below.'),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::prewarm_world_draws'):
+            ("prewarm", 'pipeline.m_gbuffer_pass->prewarm_world_draws(pipeline.m_root_path);'),
         ('rendering/passes/StaticDrawPass.cpp', 'StaticDrawPass::Impl::Impl'):
-            ("exempt", 'Developer kit browser builds this on its first preview, never in shipped play; static preview constructs it eagerly at startup.'),
+            ("exempt", 'Built by GBufferPass::prewarm_world_draws for world kits, or by the developer kit browser on its first preview; static preview constructs it eagerly at startup.'),
         ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
             ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
         ('rendering/rhi/gl/AtlasBake.cpp', 'CompileBakeProgram'):
@@ -1727,11 +1730,12 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertLess(startup.index("prewarm_lazy_programs();"), startup.index("init_sky_lut();"))
         self.assertLess(startup.index("init_sky_lut();"), startup.index("m_started = true;"))
 
-    def test_authored_static_draws_are_fed_only_by_the_developer_kit_browser(self):
-        # Authored draws build StaticDrawPass lazily, so they get no world-entry prewarm.
-        # Their only feed is the developer kit browser: a visible console panel under
+    def test_authored_static_draws_are_fed_only_by_the_kit_browser_and_prewarmed_world_kits(self):
+        # Two feeds exist. World kits prewarm StaticDrawPass at startup and keep it. The
+        # developer kit browser builds it lazily: a visible console panel under
         # DeveloperUiAllowed, or an explicit LUMIN_KIT_PREVIEW scene capture. A new
         # caller must decide its world-entry prewarm instead of joining this exemption.
+        main_file = "src/luminumbra_client/main_client.cpp"
         panel_file = "src/luminumbra_client/app/KitBrowserPanel.cpp"
         references = []
         for path in sorted((ROOT / "src").rglob("*")):
@@ -1741,7 +1745,7 @@ class ProgramCreationCoverage(unittest.TestCase):
                 for match in re.finditer(r"\bset_authored_static_draws\s*\(", source):
                     references.append((path.relative_to(ROOT).as_posix(), source, match.start()))
         files = sorted({file for file, _, _ in references})
-        self.assertEqual(files, [panel_file, "src/luminumbra_client/rendering/RenderPipeline.h"],
+        self.assertEqual(files, [panel_file, main_file, "src/luminumbra_client/rendering/RenderPipeline.h"],
                          "set_authored_static_draws gained a caller under src/: decide its world-entry prewarm")
         declarations = [(source, position) for file, source, position in references
                         if file.endswith("RenderPipeline.h")]
@@ -1760,6 +1764,32 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn("if (sceneCapture && !capture) { if (const auto setting = Core::ReadEnvironment(", begin)
         self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
         main = compact(read(CLIENT / "main_client.cpp"))
+        # main only clears draws. World kits reach the renderer through Submit, and startup
+        # already built their program. An empty scene must not discard it again.
+        self.assertEqual(main.count("set_authored_static_draws("),
+                         main.count("renderPipeline.set_authored_static_draws({});"))
+        self.assertEqual(main.count("g_app.kits.Draws("), 1)
+        self.assertEqual(panel.count("set_authored_static_draws("), 3)
+        self.assertIn("renderer.set_authored_static_draws(std::move(world));",
+                      block(panel, "void KitBrowserPanel::Submit("))
+        # Without these calls an installed kit loads but never appears.
+        structures = "g_app.kits.UpdateStructures(*world, g_camera->Position);"
+        self.assertEqual(main.count(structures), 1)
+        self.assertLess(main.index(structures), main.index("g_app.kits.Draws("))
+        self.assertEqual(main.count(
+            "g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);"), 1)
+        self.assertEqual(main.count("= g_app.kits.Cover();"), 1)
+        world = "renderPipeline.set_world_static_draws(g_app.kits.HasDraws());"
+        self.assertEqual(main.count(world), 1)
+        self.assertLess(main.index("g_app.kits.Load(root_dir, &InstalledKitPacks)"), main.index(world))
+        self.assertLess(main.index(world), main.index("!renderPipeline.startup("))
+        prewarm = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                "void RenderPipeline::prewarm_lazy_programs()"))
+        self.assertIn("if (pipeline.m_world_static_draws) "
+                      "pipeline.m_gbuffer_pass->prewarm_world_draws(pipeline.m_root_path);", prewarm)
+        gbuffer = compact(read(CLIENT / "rendering/passes/GBufferPass.cpp"))
+        self.assertEqual(gbuffer.count("m_authored_pass.reset();"), 2)
+        self.assertIn("if (!m_keep_authored_pass) m_authored_pass.reset();", gbuffer)
         self.assertEqual(main.count("kitBrowser.BeginFrame("), 1)
         self.assertIn("kitBrowser.BeginFrame( renderPipeline, currentState == GameState::IN_GAME && "
                       "DeveloperUiAllowed(g_app) && developerConsole.Widgets().Visible(\"assets.kits\"), "
@@ -3134,6 +3164,7 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(fragment, content)
         ready = {"previewState.capture_document_ready": True,
                  "app.menu.menu_backdrop_active": False, "scenic": False,
+                "app.menu.live_background": True,
                  "previewActive": True, "expects_preview": True, "worldgenPreview": True,
                  "worldgenPreview->world_ready()": True,
                  "worldgenPreview->candidate_ready()": True,
@@ -5717,7 +5748,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "3accb87fa960df721ecd524af6ddf569e11b66595e96f04b68507c5a7a979eae")
+                         "b0d22aa4af604ff60d8828abaf02aae6da5033a034b12a61db7e952828a95605")
         host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
         draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5920,7 +5951,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
             consumer = block(source, marker)
             # Both consumers render through the validating RenderAtlas with the
             # pipeline's own tree materials.
-            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid)", consumer)
+            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid, rp.canopy())", consumer)
             self.assertIn("if (!ra.ok)", consumer)
             self.assertNotIn("glGetTexImage", consumer)
         materials = block(source, "TreeBakeMaterials TreeMaterials(const RenderPipeline& rp)")
@@ -8302,7 +8333,11 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("m_shadow_pass->set_tree_casters_enabled("
                       "TreeCastersForPreset(resolved.base_preset))", settings)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
-        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions\(\).empty\(\)\)")
+        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, "
+                         r"!m_gbuffer_pass->shadow_caster_positions\(\).empty\(\) \|\| "
+                         r"m_gbuffer_pass->has_authored_casters\(\)\)")
+        self.assertRegex(compact(stage), r"prepare_authored_casters\( ?shadow_ctx.frozen_replay \? "
+                         r"nullptr : m_authored_draws.get\(\), camera.Position\)")
         context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
         self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")

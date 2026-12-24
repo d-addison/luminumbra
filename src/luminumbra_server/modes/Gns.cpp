@@ -72,9 +72,10 @@ int RunGnsHost(const ServerCliOptions& options) {
             return 2;
         }
         auto transport = std::make_unique<Luminumbra::Net::GnsTransport>();
-        if (!transport->Listen(client_port)) {
-            LUMINUMBRA_CORE_ERROR("gns-host: CreateListenSocketIP failed for client {} on port {}",
+        if (!transport->Listen(client_port, options.host)) {
+            LUMINUMBRA_CORE_ERROR("gns-host: CreateListenSocketIP failed for client {} on {}:{}",
                                   client_id,
+                                  options.host,
                                   client_port);
             for (auto& accepted : transports) {
                 accepted->Close();

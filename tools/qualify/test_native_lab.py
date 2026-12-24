@@ -6,7 +6,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,6 +19,7 @@ if str(HERE) not in sys.path:
 import native_batch  # noqa: E402
 import native_lab as lab  # noqa: E402
 import native_plan as np_  # noqa: E402
+import windows_guest_controller as guest_lab  # noqa: E402
 
 ROOT = HERE.parents[1]
 CANDIDATE = "c" * 40
@@ -226,6 +229,257 @@ class RecipeTests(unittest.TestCase):
         report = native_batch.check_dry_contracts(plan, {"lab": fixtures})["lab"]
         self.assertTrue(report["ok"], report)
         self.assertEqual(set(report["broken"]), set(lab.FORGERIES) | {"absent-exchange"})
+
+
+class WindowsGuestTests(unittest.TestCase):
+    CASE = "abort_previous_commit"
+
+    def plan(self, lane: str) -> np_.Plan:
+        inputs = native_inputs()
+        inputs["families"] = {"lab": {"lane": lab.DRY_LANE, "guest_lane": lane}}
+        return np_.build_plan(inputs, required_families=("lab",))
+
+    def test_windows_guests_run_the_same_cells_from_a_linux_host(self):
+        posix = {job.id: job for job in plan_for("native").jobs}
+        for lane in lab.WINDOWS_LANES:
+            jobs = self.plan(lane).jobs
+            self.assertEqual([job.argv for job in jobs], [job.argv for job in posix.values()])
+            for job in jobs:
+                self.assertEqual((job.blocked_reason, job.required), ("", True))
+                self.assertEqual(job.attributes["guest_lane"], lane)
+                self.assertNotIn(job.id, posix)
+                self.assertLessEqual({"red_control", "red_control_trace"},
+                                     {output.role for output in job.outputs})
+        for job in posix.values():
+            self.assertNotIn("guest_lane", job.attributes)
+        with self.assertRaises(np_.PlanError) as caught:
+            self.plan("windows")
+        self.assertEqual(caught.exception.reason, "lab-guest-lane-unknown")
+
+    def test_a_windows_cell_needs_its_red_control_toolchain_and_power_loss(self):
+        mechanism = "abrupt_vm_reset"
+        for forgery, reason in (("missing_red_control", "red-control-missing"),
+                                ("red_control_passed", "red-control-not-red"),
+                                ("red_control_swapped", "red-control-unbound"),
+                                ("other_toolchain", "wrong-guest-toolchain"),
+                                ("no_unexpected_shutdown", "unexpected-shutdown-unproven")):
+            with self.subTest(forgery=forgery):
+                files = lab.synthetic_exchange(self.CASE, mechanism, forgery=forgery,
+                                               binding_class="lab", lane="windows-msvc")
+                reasons, _info = lab.validate_exchange(self.CASE, mechanism, files, "windows-msvc")
+                self.assertIn(reason, reasons)
+        for lane in lab.WINDOWS_LANES:
+            plan = self.plan(lane)
+            for job in plan.jobs:
+                case, mechanism = job.attributes["case"], job.attributes["mechanism"]
+                files = lab.synthetic_exchange(case, mechanism, binding_class="lab", lane=lane)
+                self.assertEqual(lab.validate_exchange(case, mechanism, files, lane)[0], [])
+                document = np_.validate_observations(lab.observe(job, files), job.id)
+                self.assertEqual(lab.reduce(plan, {job.id: document})["jobs"][job.id], "pass")
+
+    def test_one_guest_never_stands_in_for_another(self):
+        files = lab.synthetic_exchange(self.CASE, "injected_fault", binding_class="lab",
+                                       lane="windows-msvc")
+        self.assertIn("wrong-guest-lane", lab.validate_exchange(
+            self.CASE, "injected_fault", files, "windows-ucrt64")[0])
+        self.assertIn("windows-guest-seam", lab.validate_exchange(
+            self.CASE, "injected_fault", files)[0])
+
+
+class FakeGuest:
+    """A Windows guest reduced to what the controller sees of it."""
+
+    def __init__(self, binding: dict, *, sound: bool = False, reboots: bool = True,
+                 logs_event: bool = True):
+        self.binding = binding
+        self.sound, self.reboots, self.logs_event = sound, reboots, logs_event
+        self.boot, self.records, self.pid = 1, [5], 700
+        self.events_by_trace: dict[str, list[str]] = {}
+        self.pid_files: set[str] = set()
+        self.resets, self.killed, self.closed = 0, [], 0
+
+    def _arm(self, args: list[str]) -> None:
+        case = args[args.index("--case") + 1]
+        cuts = 2 if case in lab.CUT_DURING_RECOVERY else 1
+        events = self.events_by_trace[args[args.index("--trace") + 1]]
+        events += ["arming"] + ["cut_reached"] * cuts
+        if "--break-commit-point" in args:
+            events.append("commit_point_broken")
+        if "--hold" not in args:
+            events.append("armed")
+        self.pid_files.add(args[args.index("--pid-file") + 1])
+
+    def run(self, args):
+        if "--identify" in args:
+            return 0, np_.canonical_bytes({
+                "toolchain": self.binding["lane"], "boot_id": f"boot-{self.boot}",
+                "executable_sha256": self.binding["guest_executable_sha256"],
+                "volume_id": self.binding["volume_id"]}), b""
+        phase, trace = args[args.index("--phase") + 1], args[args.index("--trace") + 1]
+        if phase == "prepare":
+            self.events_by_trace[trace] = ["prepare_started", "oracle_ready", "seeded"]
+        elif phase == "arm":
+            self._arm(args)
+        elif phase == "inspect":
+            if "commit_point_broken" in self.events_by_trace[trace] and not self.sound:
+                return 1, b"", b"retired-before-retry\r\n"
+            self.events_by_trace[trace].append("inspected")
+        else:
+            self.events_by_trace[trace] += ["retry_started", "retry_complete"]
+        return 0, b"", b""
+
+    def start(self, args):
+        self._arm(args)
+
+        def close():
+            self.closed += 1
+        return close
+
+    def fetch(self, source, destination):
+        if source in self.pid_files:
+            destination.write_text(f"{self.pid}\r\n", "ascii")
+            return True
+        trace = source.removesuffix("\\external-trace.jsonl")
+        case = trace.rsplit("\\", 1)[1].partition(".")[0]
+        cuts = [lab.CUT_STEPS[case]]
+        if case in lab.CUT_DURING_RECOVERY:
+            cuts.insert(0, "before-replace")
+        raw = b"".join(np_.canonical_bytes({
+            "seq": seq, "event": event,
+            "detail": cuts.pop(0) if event == "cut_reached" else case})
+            for seq, event in enumerate(self.events_by_trace[trace], start=1))
+        if trace == source:
+            destination.mkdir()
+            destination = destination / "external-trace.jsonl"
+        destination.write_bytes(raw)
+        return True
+
+    def terminate(self, pid):
+        self.killed.append(pid)
+        return True
+
+    def reset(self):
+        self.resets += 1
+        self.boot += self.reboots
+        if self.logs_event:
+            self.records.append(self.records[-1] + 3)
+        return True
+
+    def events(self):
+        return 0, b"".join(b"<EventRecordID>%d</EventRecordID>" % item for item in self.records)
+
+
+class WindowsGuestControllerTests(unittest.TestCase):
+    CASE = "matching_restore"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="windows_guest_lab_"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.binding = {
+            "schema": "luminumbra.recovery_lab_binding.v1", "class": "lab",
+            "plan_digest": "1" * 64, "lane": "windows-msvc", "candidate": "2" * 40,
+            "exchange": str(self.root / "exchange"), "red_control": str(self.root / "red"),
+            "guest_id": "guest", "guest_executable_sha256": "3" * 64,
+            "volume_id": "ntfs:" + "4" * 32, "storage_fingerprint": "storage",
+            "controller_id": "controller"}
+        self.config = {
+            "schema": guest_lab.CONFIG_SCHEMA, "disposable": True,
+            "binding": str(self.root / "binding.json"),
+            "guest": {"executable": "C:\\lab\\guest.exe", "volume": "T:\\lab",
+                      "work": "C:\\lab\\work"},
+            "transport": {"exec": ["ssh", "guest", "{args}"],
+                          "fetch": ["scp", "-r", "guest:{source}", "{destination}"],
+                          "terminate": ["ssh", "guest", "taskkill /F /PID {pid}"],
+                          "reset": ["power-cut"], "events": ["ssh", "guest", "events"]}}
+
+    def controller(self, guest: FakeGuest) -> guest_lab.Controller:
+        now = [0.0]
+
+        def sleep(seconds: float) -> None:
+            now[0] += seconds
+        return guest_lab.Controller(self.config, self.binding, guest, lambda: now[0], sleep)
+
+    def request(self, name: str) -> Path:
+        case, mechanism = name.split(".")
+        directory = self.root / "exchange" / name
+        (directory / "receipts").mkdir(parents=True)
+        red = self.root / "red" / name
+        shutil.copy(red / "red-control.json", directory / "red-control.json")
+        shutil.copy(red / "trace" / "external-trace.jsonl", directory / "red-control-trace.jsonl")
+        shared = {key: value for key, value in self.binding.items()
+                  if key not in ("schema", "class", "exchange", "red_control")}
+        (directory / "request.json").write_bytes(np_.canonical_bytes(dict(
+            shared, schema=lab.REQUEST_SCHEMA, binding_class="lab", nonce="5" * 32, case=case,
+            mechanism=mechanism, cut_step=lab.CUT_STEPS[case], host_executable_sha256="6" * 64,
+            host_boot_id="host-boot", red_control_sha256=hashlib.sha256(
+                (red / "red-control.json").read_bytes()).hexdigest())))
+        return directory
+
+    def test_every_cell_is_answered_with_evidence_the_reader_accepts(self):
+        for case in lab.CASES:
+            for mechanism in lab.MECHANISMS:
+                with self.subTest(case=case, mechanism=mechanism):
+                    name = f"{case}.{mechanism}"
+                    guest = FakeGuest(self.binding)
+                    controller = self.controller(guest)
+                    controller.red_control(name)
+                    self.request(name)
+                    controller.serve(name, 1.0)
+                    files = {path.relative_to(self.root).as_posix(): path.read_bytes()
+                             for path in (self.root / "exchange").rglob("*") if path.is_file()}
+                    # Only the host test, which is not part of this test, writes the verdict.
+                    self.assertEqual(lab.validate_exchange(case, mechanism, files,
+                                                           "windows-msvc")[0],
+                                     ["missing-host-verdict"])
+                    reset, kill = mechanism == "abrupt_vm_reset", mechanism == "process_termination"
+                    self.assertEqual(guest.resets, 2 * reset)
+                    self.assertEqual(guest.killed, [700, 700] if kill else [])
+                    self.assertEqual(guest.closed, 2 * (reset or kill))
+
+    def test_a_control_that_is_not_refused_records_nothing(self):
+        name = f"{self.CASE}.process_termination"
+        with self.assertRaisesRegex(guest_lab.LabError, "was not refused"):
+            self.controller(FakeGuest(self.binding, sound=True)).red_control(name)
+        self.assertFalse((self.root / "red" / name).exists())
+
+    def test_a_reset_without_a_new_boot_or_event_is_not_recorded(self):
+        name = f"{self.CASE}.abrupt_vm_reset"
+        for options, message in (({"reboots": False}, "new boot"),
+                                 ({"logs_event": False}, "Kernel-Power 41")):
+            with self.subTest(**options), self.assertRaisesRegex(guest_lab.LabError, message):
+                self.controller(FakeGuest(self.binding, **options)).red_control(name)
+            self.assertFalse((self.root / "red" / name).exists())
+
+    def test_a_guest_that_is_not_the_bound_one_is_never_touched(self):
+        for key in ("lane", "volume_id", "guest_executable_sha256"):
+            with self.subTest(key=key):
+                guest = FakeGuest(dict(self.binding, **{key: "another"}))
+                with self.assertRaisesRegex(guest_lab.LabError, "not the bound one"):
+                    self.controller(guest).red_control(f"{self.CASE}.abrupt_vm_reset")
+                self.assertEqual((guest.resets, guest.events_by_trace), (0, {}))
+
+    def test_the_config_must_declare_a_disposable_guest(self):
+        path = self.root / "config.json"
+        (self.root / "binding.json").write_bytes(np_.canonical_bytes(self.binding))
+
+        def load(**changes):
+            path.write_bytes(np_.canonical_bytes(dict(self.config, **changes)))
+            return guest_lab.load_config(path)
+        guest, transport = self.config["guest"], self.config["transport"]
+        for changes, message in (
+                ({"disposable": False}, "disposable"),
+                ({"guest": dict(guest, volume="T:\\my lab")}, "without spaces"),
+                ({"guest": dict(guest, work="T:\\work")}, "another drive"),
+                ({"transport": dict(transport, terminate=["kill"])}, "terminate"),
+                ({"transport": dict(transport, exec=["ssh {args}"])}, "element of its own")):
+            with self.subTest(message=message), self.assertRaisesRegex(guest_lab.LabError,
+                                                                       message):
+                load(**changes)
+        self.assertEqual(load()[1]["lane"], "windows-msvc")
+        command = guest_lab.CommandTransport(transport)
+        self.assertEqual(command._exec_argv(["a", "b"]), ["ssh", "guest", "a", "b"])
+        pid = "7"
+        self.assertEqual(command._argv("terminate", pid=pid)[-1], f"taskkill /F /PID {pid}")
 
 
 if __name__ == "__main__":

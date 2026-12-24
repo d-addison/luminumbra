@@ -538,6 +538,10 @@ public:
     void set_authored_static_draws(std::shared_ptr<const StaticDrawSnapshot> draws) {
         m_authored_draws = std::move(draws);
     }
+    // Set before startup when the world places kits, so the authored program is prewarmed.
+    void set_world_static_draws(bool enabled) {
+        m_world_static_draws = enabled;
+    }
     // Const diagnostic of the camera that produced the prepared frame. The live
     // camera may already have moved when CLI capture runs after rendering.
     const FarReplayCamera* capture_camera() const {
@@ -1784,6 +1788,7 @@ private:
     // runs and the lighting color blits through unchanged (byte-identical default render).
     bool m_taau_enabled = true;
     std::shared_ptr<const StaticDrawSnapshot> m_authored_draws;
+    bool m_world_static_draws = false;
     std::unique_ptr<RenderView> m_authored_view;
     glm::vec2 m_taau_jitter_ndc =
         glm::vec2(0.0f); // current-frame sub-pixel projection jitter (NDC); (0,0) when OFF
@@ -1917,6 +1922,14 @@ public:
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
                              const std::string& anchor,
                              std::vector<Canopy> trees);
+    // The same replacement for trees that no kit describes, such as GenerateTrees().
+    void set_canopy_variants(std::vector<Canopy> trees);
+    // The tree that a single-atlas diagnostic shows; null before any tree is set.
+    const Canopy* canopy() const {
+        return m_canopies.empty() ? nullptr : m_canopies.front().get();
+    }
+    // The part name of every bound canopy, in variant order.
+    std::vector<std::string> canopy_parts() const;
     float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
@@ -1939,8 +1952,16 @@ public:
         return m_treeImpostorCenter;
     }
 
+    // Why startup kept the engine's trees instead of a kit's. Empty when it did not.
+    const std::string& canopy_refusal() const {
+        return m_canopyRefusal;
+    }
+
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<std::shared_ptr<const Canopy>> m_replacedCanopies;
+    bool m_canopiesFromKit = false;
+    std::string m_canopyRefusal;
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
     std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
     TreeAtlasPlan m_treeAtlasPlan;
@@ -1954,7 +1975,7 @@ private:
     int m_treeImpostorGrid = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
-    // Loads the tree-part textures and populates m_staticModelTextures (data-driven
+    // Loads or generates the tree-part textures and populates m_staticModelTextures (data-driven
     // from data/models/trees/tree_textures.json; silently no-ops if absent).
     void register_static_model_textures();
 
@@ -1974,27 +1995,8 @@ public:
         return m_scene_textures.static_model_surface_array();
     }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        auto it = m_staticModelTextures.find(mesh_path);
-        if (it != m_staticModelTextures.end())
-            return &it->second;
-        // VAST-FOREST: the procedural tree palette (procgen://tree_N_{leaf,bark}[.lodN])
-        // has no JSON entry, so its leaf/bark submeshes fell through to the world
-        // triplanar GRASS texture with NO alpha cutout -> flat green solid blobs.
-        // Reuse the baked tree-part textures by part suffix: leaves -> the alpha-tested
-        // leaf plate (cutout foliage cards), bark -> the branch plate. Render-only.
-        if (mesh_path.rfind("procgen://tree", 0) == 0) {
-            const char* baked = nullptr;
-            if (mesh_path.find("_leaf") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_leaves.lmesh";
-            else if (mesh_path.find("_bark") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_branches.lmesh";
-            if (baked) {
-                auto b = m_staticModelTextures.find(baked);
-                if (b != m_staticModelTextures.end())
-                    return &b->second;
-            }
-        }
-        return nullptr;
+        const auto it = m_staticModelTextures.find(mesh_path);
+        return it == m_staticModelTextures.end() ? nullptr : &it->second;
     }
 
 private:

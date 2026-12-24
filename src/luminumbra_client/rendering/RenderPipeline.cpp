@@ -9,6 +9,7 @@
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
+#include "GeneratedTrees.h"
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
@@ -129,15 +130,6 @@ const FrameSchedule& frame_schedule(bool authored) {
     }
     static const FrameSchedule ordinary{.graph = BuildLuminumbraFrameGraph()};
     return ordinary;
-}
-
-void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
-    shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
-    shadow_map.cascade_splits[0] = 0.1f;
-    shadow_map.cascade_splits[1] = 15.0f;
-    shadow_map.cascade_splits[2] = 40.0f;
-    shadow_map.cascade_splits[3] = 100.0f;
-    shadow_map.cascade_splits[4] = 250.0f;
 }
 
 bool has_valid_shadow_cascade_splits(const ShadowMap& shadow_map) {
@@ -319,6 +311,7 @@ void RenderPipeline::set_canopy(Canopy tree) {
     if (m_started)
         throw std::logic_error("canopy replacement requires startup");
     m_canopies = {std::make_shared<const Canopy>(std::move(tree))};
+    m_canopiesFromKit = false;
 }
 
 void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit,
@@ -339,7 +332,32 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
             throw std::invalid_argument("inconsistent species impostor range " + anchor);
         ordered.push_back(std::make_shared<const Canopy>(std::move(*match)));
     }
+    // The trees in use until now stay ready in case startup refuses these.
+    m_replacedCanopies = std::move(m_canopies);
     m_canopies = std::move(ordered);
+    m_canopiesFromKit = true;
+}
+
+void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    if (trees.empty() || trees.size() > 5)
+        throw std::invalid_argument("invalid canopy variant count");
+    decltype(m_canopies) ordered;
+    for (auto& tree : trees) {
+        if (tree.impostorRange != trees.front().impostorRange)
+            throw std::invalid_argument("inconsistent canopy impostor range");
+        ordered.push_back(std::make_shared<const Canopy>(std::move(tree)));
+    }
+    m_canopies = std::move(ordered);
+    m_canopiesFromKit = false;
+}
+
+std::vector<std::string> RenderPipeline::canopy_parts() const {
+    std::vector<std::string> parts;
+    for (const auto& canopy : m_canopies)
+        parts.push_back(canopy->part);
+    return parts;
 }
 
 float RenderPipeline::tree_height_bound() const {
@@ -460,7 +478,7 @@ bool RenderPipeline::startup(u32 screen_width,
         // startup runs after successful GL loading, with the client context
         // current. Never capture a GL context in the independent constructor.
         m_far_world->InstallBackend(Rhi::make_far_volume_driver());
-        set_default_shadow_cascade_splits(m_shadow_pass->shadow_map());
+        m_shadow_pass->restore_cascade_splits();
 
         init_shaders();
         m_post_pass->init(root_path, m_render_registry);
@@ -515,20 +533,35 @@ bool RenderPipeline::startup(u32 screen_width,
         if (m_staticModelContentEnabled) {
             // Qualify every authored mesh chain against its pinned cameras,
             // even when only one representative will be resident.
-            for (const auto& tree : m_canopies) {
-                auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
-                const bool valid = ia.drawable();
-                ia.discard();
-                if (!valid)
-                    throw std::runtime_error("canopy refused " + tree->part + ": " + ia.error);
+            const auto refusal = [&]() -> std::string {
+                for (const auto& tree : m_canopies) {
+                    auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
+                    const bool valid = ia.drawable();
+                    ia.discard();
+                    if (!valid)
+                        return "canopy refused " + tree->part + ": " + ia.error;
+                }
+                return {};
+            };
+            auto refused = refusal();
+            // A kit tree cannot stop the client: keep the engine's trees and report it.
+            if (!refused.empty() && m_canopiesFromKit) {
+                m_canopyRefusal = std::exchange(refused, {});
+                m_canopies = std::move(m_replacedCanopies);
+                refused = refusal();
             }
+            m_replacedCanopies.clear();
+            if (!refused.empty())
+                throw std::runtime_error(refused);
             if (requested) {
                 auto pool = m_texture_pool;
                 pool.pinned = m_render_registry.tracked_texture_bytes();
                 refresh_tree_atlases(pool, m_sharedTreeImpostors);
             }
-            if (!m_canopies.empty())
+            if (!m_canopies.empty()) {
                 m_gbuffer_pass->bind_canopies(m_canopies);
+                LUMINUMBRA_CORE_INFO("Forest trees ready ({} variants).", m_canopies.size());
+            }
         }
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
@@ -1260,7 +1293,9 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
                                    m_frame_prepared.projection,
                                    m_taau_jitter_ndc);
-    ctx.render_view = m_authored_view.get();
+    // With temporal resolve or render scale, lighting reads the depth and jitter of the
+    // whole scene through the camera, as it does without authored draws.
+    ctx.render_view = m_taau_enabled || m_render_scale != 1.0f ? nullptr : m_authored_view.get();
     ctx.authored_surface = m_gbuffer_pass->gbuffer().authored();
     ctx.gbuffer_fbo = m_gbuffer_pass->gbuffer().target;
     ctx.camera = &camera;
@@ -1317,8 +1352,8 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ShadowMap& shadow_map = m_shadow_pass->shadow_map();
     if (!PassGl::has_valid_shadow_cascade_splits(shadow_map)) {
         LUMINUMBRA_CORE_ERROR(
-            "Shadow cascade splits were invalid during lighting; restoring defaults.");
-        PassGl::set_default_shadow_cascade_splits(shadow_map);
+            "Shadow cascade splits were invalid during lighting; restoring them.");
+        m_shadow_pass->restore_cascade_splits();
     }
     if (shadow_map.light_space_matrices.size() < ShadowMap::CASCADE_COUNT) {
         shadow_map.light_space_matrices = get_light_space_matrices(camera);
@@ -2965,6 +3000,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
                                   UploadPresentation presentation,
                                   DiagnosticCapturePolicy capture_policy,
                                   SkyAtmosphereLut::Publication sky_publication) {
+    LUMIN_PROFILE_ZONE_N("Render submit");
     end_diagnostic_capture();
     m_water_pass->invalidate_visibility();
     if (!m_started) {
@@ -3635,9 +3671,13 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_frame_prepared.registry) {
             m_gbuffer_pass->prepare_shadow_casters(
                 shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
+            m_gbuffer_pass->prepare_authored_casters(
+                shadow_ctx.frozen_replay ? nullptr : m_authored_draws.get(), camera.Position);
         }
-        m_shadow_pass->set_tree_caster_frame(
-            camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
+        m_shadow_pass->set_tree_caster_frame(camera.Position,
+                                             m_wall_clock_time,
+                                             !m_gbuffer_pass->shadow_caster_positions().empty() ||
+                                                 m_gbuffer_pass->has_authored_casters());
         ShadowPassInput shadow_input;
         if (!m_far_world_paired && m_frame_prepared.registry &&
             m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
@@ -3802,9 +3842,6 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         }
         m_authored_view.reset();
         if (m_authored_draws && !m_authored_draws->draws.empty()) {
-            if (m_taau_enabled || m_render_scale != 1.0f)
-                throw std::invalid_argument(
-                    "Authored static draws require scale 1 and TAAU disabled");
             RenderViewDescription description;
             const glm::mat4 view = camera.GetViewMatrix();
             const glm::mat4 projection =
@@ -3816,8 +3853,17 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 description.view[i] = glm::value_ptr(view)[i];
                 description.projection[i] = glm::value_ptr(projection)[i];
             }
-            description.width = m_screen_width;
-            description.height = m_screen_height;
+            // The validated view culls and measures without jitter. The raster projection
+            // below is the one every other G-buffer writer uses.
+            description.projection[8] = 0;
+            description.projection[9] = 0;
+            description.width = gbuffer_ctx.internal_w();
+            description.height = gbuffer_ctx.internal_h();
+            // Render scale rounds each axis, so match the validated aspect to that extent.
+            const bool own_raster = m_taau_enabled || m_render_scale != 1.0f;
+            if (own_raster)
+                description.projection[0] =
+                    description.projection[5] * description.height / description.width;
             description.near_plane = camera.GetNearPlane();
             description.far_plane = camera.GetFarPlane();
             description.revision =
@@ -3825,6 +3871,20 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             m_authored_view = std::make_unique<RenderView>(RenderView::Validate(description));
             gbuffer_input.authored_draws = m_authored_draws;
             gbuffer_input.authored_view = m_authored_view.get();
+            gbuffer_input.authored_frustum_cull = true;
+            if (own_raster) {
+                const auto jitter = gbuffer_ctx.taau_jitter_ndc;
+                auto raster = projection;
+                if (!gbuffer_ctx.far_world_ladder) {
+                    raster[2][0] += jitter.x;
+                    raster[2][1] += jitter.y;
+                }
+                // The ladder adds its jitter with the opposite raster sign. See g_buffer.frag.
+                gbuffer_input.authored_temporal =
+                    StaticTemporalView{raster,
+                                       gbuffer_ctx.prev_view_proj,
+                                       gbuffer_ctx.far_world_ladder ? -jitter : jitter};
+            }
         }
         // G-buffer submission also records the successful live draws supporting props.
         // Shadow submission keeps the same cull/draw sequence without publishing support.
@@ -4441,6 +4501,11 @@ void RenderPipeline::prewarm_lazy_programs() {
              pipeline.m_mdi_stream.prewarm_occlusion(pipeline.m_root_path,
                                                      Core::ReadEnvironment("LUMIN_HIZ") != "0");
          }},
+        {"static_asset",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             if (pipeline.m_world_static_draws)
+                 pipeline.m_gbuffer_pass->prewarm_world_draws(pipeline.m_root_path);
+         }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {
              pipeline.m_luminance_meter_pass->prewarm(context, pipeline.m_root_path);
@@ -4867,6 +4932,11 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
             intervals = {1, 1, 2, 2};
     }
     m_shadow_pass->set_cascade_update_intervals(intervals);
+    ShadowPass::CascadeSplits splits;
+    std::ranges::transform(resolved.values.shadow_splits_m, splits.begin(), [](double metres) {
+        return static_cast<float>(metres);
+    });
+    m_shadow_pass->set_cascade_splits(splits);
     m_shadow_pass->set_tree_casters_enabled(TreeCastersForPreset(resolved.base_preset));
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
@@ -4938,7 +5008,8 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .mip_debug = m_texture_pool.debug,
             .shared_tree_impostors = m_sharedTreeImpostors,
             .grass_enabled = m_foliage_pass->enabled(),
-            .ui_blur = m_ui_blur};
+            .ui_blur = m_ui_blur,
+            .shadow_distance_m = m_shadow_pass->cascade_splits().back()};
 }
 
 void RenderPipeline::set_offscreen_target(u32 fbo, u32 fbo_w, u32 fbo_h) {
@@ -5806,7 +5877,8 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
 
 void RenderPipeline::register_static_model_textures() {
     // Data-driven: data/models/trees/tree_textures.json maps each part mesh to its
-    // albedo/normal.ltex + an alpha-test flag (leaves). Render-only; absent file
+    // albedo/normal/surface .ltex files, or to the name of an engine-generated texture
+    // ("generated"), plus an alpha-test flag (leaves). Render-only; absent file
     // is a graceful no-op (parts keep the flat fallback / terrain look).
     const std::filesystem::path manifest = m_root_path / "data/models/trees/tree_textures.json";
     Filesystem::ContentInput in(manifest);
@@ -5819,16 +5891,29 @@ void RenderPipeline::register_static_model_textures() {
             const std::string mesh = m.value("mesh", std::string{});
             if (mesh.empty())
                 continue;
-            const std::filesystem::path albedo =
-                m.contains("albedo") ? (m_root_path / m["albedo"].get<std::string>())
-                                     : std::filesystem::path{};
-            const std::filesystem::path normal =
-                m.contains("normal") ? (m_root_path / m["normal"].get<std::string>())
-                                     : std::filesystem::path{};
-            const std::filesystem::path surface = m_root_path / m.at("surface").get<std::string>();
             int al = -1, nl = -1;
-            const bool ok =
-                m_scene_textures.load_static_model_texture_set(albedo, normal, surface, al, nl);
+            bool ok = false;
+            if (const auto generated = m.value("generated", std::string{}); !generated.empty()) {
+                static_assert(GeneratedTreeTexture::side ==
+                                  Rhi::SceneTextures::kStaticModelTextureResolution &&
+                              GeneratedTreeTexture::mips ==
+                                  Rhi::SceneTextures::kStaticModelTextureMips);
+                const auto texture = GenerateTreeTexture(generated);
+                al = nl = m_scene_textures.upload_static_model_layer(
+                    {texture.albedo.data(), texture.normal.data(), texture.surface.data()});
+                ok = al >= 0;
+            } else {
+                const std::filesystem::path albedo =
+                    m.contains("albedo") ? (m_root_path / m["albedo"].get<std::string>())
+                                         : std::filesystem::path{};
+                const std::filesystem::path normal =
+                    m.contains("normal") ? (m_root_path / m["normal"].get<std::string>())
+                                         : std::filesystem::path{};
+                const std::filesystem::path surface =
+                    m_root_path / m.at("surface").get<std::string>();
+                ok =
+                    m_scene_textures.load_static_model_texture_set(albedo, normal, surface, al, nl);
+            }
             if (!ok)
                 continue;
             StaticModelTex tex;
@@ -6310,8 +6395,8 @@ void RenderPipeline::set_lightning_state(const LightningRenderState& state) {
 std::vector<glm::mat4> RenderPipeline::get_light_space_matrices(const Camera& camera) {
     ShadowMap& shadow_map = m_shadow_pass->shadow_map();
     if (!has_valid_shadow_cascade_splits(shadow_map)) {
-        LUMINUMBRA_CORE_ERROR("Shadow cascade splits were not initialized; restoring defaults.");
-        set_default_shadow_cascade_splits(shadow_map);
+        LUMINUMBRA_CORE_ERROR("Shadow cascade splits were not initialized; restoring them.");
+        m_shadow_pass->restore_cascade_splits();
     }
 
     std::vector<glm::mat4> matrices;

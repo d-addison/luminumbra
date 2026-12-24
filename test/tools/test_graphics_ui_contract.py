@@ -123,7 +123,7 @@ class GraphicsUiContract(unittest.TestCase):
         numeric = {
             "render_scale": (0.5, 1.0), "grass_density": (0.1, 2.0),
             "grass_fade_start_m": (0.0, 160.0), "grass_fade_end_m": (1.0, 160.0),
-            "far_terrain_radius_m": (768.0, 3000.0),
+            "far_terrain_radius_m": (768.0, 3000.0), "shadow_distance": (50.0, 250.0),
         }
         for key, bounds in numeric.items():
             with self.subTest(key=key):
@@ -135,7 +135,7 @@ class GraphicsUiContract(unittest.TestCase):
             "shadow_resolution": ["1024", "1536", "2048"],
             "bloom_quality": ["0", "1", "2"],
             "volumetric_quality": ["0", "1"], "ui_blur": ["off", "half", "full"],
-            "grass_enabled": ["on", "off"],
+            "grass_enabled": ["on", "off"], "live_menu_preview": ["on", "off"],
         }.items():
             self.assertEqual([option.get("value") for option in controls[f"graphics_{key}"]], choices)
         for key in ("graphics_state", "graphics_hardware", "graphics_status", "graphics_reset",
@@ -178,6 +178,63 @@ class GraphicsUiContract(unittest.TestCase):
         overlays = (ROOT / "src/luminumbra_client/app/DebugOverlays.cpp").read_text(encoding="utf-8")
         settings_save = overlays.split('ImGui::Button("Save settings")', 1)[1].split("}", 1)[0]
         self.assertIn("const bool ok = console.SavePreferences();", settings_save)
+
+    def test_saved_window_settings_reach_the_startup_window(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        ordered = [
+            "g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot(",
+            "ResolveStartupDisplay(",
+            ".saved_mode=g_systemConfig.user().window_mode,",
+            ".saved_resolution=g_systemConfig.user().resolution})",
+            "startup_window_mode=display->mode;create_width=display->width;"
+            "create_height=display->height;",
+            # Equal modes are a no-op, so the created window must be recorded as windowed.
+            "g_windowState.mode=WindowMode::Windowed;",
+            "window_host.create({.width=create_width,.height=create_height,",
+            "ApplyWindowMode(window,g_windowState,startup_window_mode);",
+        ]
+        positions = [main.index(fragment) for fragment in ordered]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_every_graphics_row_has_a_setting_and_a_place_for_its_reason(self):
+        document = ET.parse(ROOT / "data/ui/settings.rml").getroot()
+        ids = {element.get("id") for element in document.iter()}
+        screens = (ROOT / "src/luminumbra_client/app/GameScreens.h").read_text(encoding="utf-8")
+        keys = {element.get("data-key") for element in document.iter() if element.get("data-key")}
+        self.assertLessEqual({"backend", "upscaler", "ray_tracing", "hdr", "latency",
+                              "temporal_aa"}, keys)
+        for key in keys:
+            self.assertIn(f"graphics_{key}_session", ids)
+            self.assertIn(f'"graphics_{key}"', screens)
+
+    def test_host_reports_runtime_limits_and_applies_temporal_aa(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        bridge = main.split("sb.GetGraphics=[&]{", 1)[1].split("sb.EditGraphics=", 1)[0]
+        self.assertIn("if(renderPipeline.volumetric_quality()<"
+                      "display.effective.values.volumetric_quality)", bridge)
+        self.assertIn('display.rows["volumetric_quality"].reason=', bridge)
+        self.assertIn("FarWorldSettingMessage(renderPipeline.far_world_reporting_state()"
+                      ".selection);!message.empty())"
+                      'display.rows["far_terrain_radius_m"].reason=message;', bridge)
+        self.assertIn("sb.FramePacingOverridden=[&]{return", main)
+        apply = main.split("constautoapply_pending_graphics=[&]{", 1)[1].split("};", 1)[0]
+        self.assertIn("renderPipeline.set_taau_enabled(resolved_graphics.values.taau);", main)
+        self.assertIn("ResolveForApply(graphics_capabilities(),", apply)
+
+    def test_live_menu_background_setting_controls_the_menu_world(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        menu = compact_cpp(ROOT / "src/luminumbra_client/app/MenuScreens.cpp")
+        # Startup and every later apply.
+        self.assertEqual(main.count("g_app.menu.live_background="
+                                    "resolved_graphics.values.live_menu_preview;"), 2)
+        self.assertIn("constboolwant_backdrop=offer_backdrop&&g_app.menu.live_background;", main)
+        self.assertIn('g_app.menu.live_background_skipped)display.rows["live_menu_preview"]'
+                      ".reason=", main)
+        self.assertIn("constboolscenic=!previewActive&&app.menu.live_background&&", menu)
+
+    def test_a_shadow_distance_change_refits_every_cascade(self):
+        shadow = compact_cpp(ROOT / "src/luminumbra_client/rendering/passes/ShadowPass.h")
+        self.assertIn("if(splits!=m_cascade_splits)m_schedule.invalidate();", shadow)
 
 
 if __name__ == "__main__":

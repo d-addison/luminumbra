@@ -73,6 +73,33 @@ struct StaticPropBounds {
     }
 };
 
+// Radix sort restores registry order in O(candidates), without clearing or
+// scanning a population-sized visibility bitmap. Stops at the highest used byte.
+inline void SortPropIndices(std::vector<std::size_t>& indices, std::vector<std::size_t>& scratch) {
+    if (indices.size() < 2)
+        return;
+    if (scratch.size() < indices.size())
+        scratch.resize(indices.size());
+    const std::size_t largest = *std::max_element(indices.begin(), indices.end());
+    for (std::size_t byte = 0; byte < sizeof(std::size_t); ++byte) {
+        const std::size_t shift = byte * 8;
+        if ((largest >> shift) == 0)
+            break;
+        std::array<std::size_t, 256> offsets{};
+        for (const auto index : indices)
+            ++offsets[(index >> shift) & 255u];
+        std::size_t sum = 0;
+        for (auto& offset : offsets) {
+            const std::size_t count = offset;
+            offset = sum;
+            sum += count;
+        }
+        for (const auto index : indices)
+            scratch[offsets[(index >> shift) & 255u]++] = index;
+        std::copy_n(scratch.begin(), indices.size(), indices.begin());
+    }
+}
+
 class StaticPropSpatialIndex {
 public:
     struct Item {
@@ -108,11 +135,18 @@ public:
     const std::vector<std::size_t>& Query(const std::array<float, 3>& camera,
                                           const std::array<std::array<float, 4>, 6>& planes,
                                           bool impostors) {
+        Collect(camera, planes, impostors);
+        SortPropIndices(m_candidates, m_sortScratch);
+        return m_candidates;
+    }
+    // Same candidates in traversal order, for an owner that sorts several indexes.
+    const std::vector<std::size_t>& Collect(const std::array<float, 3>& camera,
+                                            const std::array<std::array<float, 4>, 6>& planes,
+                                            bool impostors) {
         m_work = {};
         m_candidates.clear();
         if (!m_nodes.empty())
             QueryNode(0, camera, planes, impostors);
-        SortCandidates();
         m_work.instances = m_candidates.size();
         return m_candidates;
     }
@@ -238,25 +272,6 @@ private:
         } else {
             QueryNode(node.left, camera, planes, impostors);
             QueryNode(node.right, camera, planes, impostors);
-        }
-    }
-    void SortCandidates() {
-        // Fixed-pass radix sort restores original registry order in O(candidates),
-        // without clearing or scanning a population-sized visibility bitmap.
-        for (std::size_t byte = 0; m_candidates.size() > 1 && byte < sizeof(std::size_t); ++byte) {
-            std::array<std::size_t, 256> offsets{};
-            const std::size_t shift = byte * 8;
-            for (const auto index : m_candidates)
-                ++offsets[(index >> shift) & 255u];
-            std::size_t sum = 0;
-            for (auto& offset : offsets) {
-                const std::size_t count = offset;
-                offset = sum;
-                sum += count;
-            }
-            for (const auto index : m_candidates)
-                m_sortScratch[offsets[(index >> shift) & 255u]++] = index;
-            std::copy_n(m_sortScratch.begin(), m_candidates.size(), m_candidates.begin());
         }
     }
 };

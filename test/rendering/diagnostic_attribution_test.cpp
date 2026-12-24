@@ -1749,8 +1749,7 @@ TEST_F(UnavailableImpostorGl, UnavailableProducerProgramFailsAnAttachedCapture) 
     input.tree_impostor_radius = 1;
     for (const bool queued : {false, true}) {
         if (queued) {
-            ASSERT_NE(AddMesh("game-assets/tree-small-02/diagnostic-leaf.lmesh", position),
-                      nullptr);
+            ASSERT_NE(AddMesh(TreeMeshPrefix() + "diagnostic-leaf.lmesh", position), nullptr);
         }
         for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
             table_.clear();
@@ -3507,7 +3506,7 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
     // uniform, story state, baked wear path, and the brushed finish isotropic fallback at UV poles.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x4a22985ed1fadfaaull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x1fa5b4054eed3a81ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
