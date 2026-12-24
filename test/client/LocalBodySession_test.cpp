@@ -6,6 +6,7 @@
 // gives the same world with and without a listener.
 
 #include "../support/GameSessionTestWorld.h"
+#include "app/ActiveSession.h"
 #include "app/LocalBodySession.h"
 #include "game/BipedRoster.h"
 #include "luminumbra_common/animation/RigCompanion.h"
@@ -383,6 +384,38 @@ TEST(BodySounds, ListeningNeverChangesTheWorld) {
     for (std::size_t i = 1; i < played.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
             EXPECT_FALSE(played[i].id == played[j].id);
+}
+
+// Red: rocks and bushes drawn in a visited world shift the ids of the entities that its next
+// ticks create, or the client's own world is gone after the visit. Green: decoration has its
+// own registry, and ending the visit shows the own world again.
+TEST(ActiveSessionTest, AVisitDrawsWithoutTouchingTheVisitedWorld) {
+    client::ActiveSession active;
+    EXPECT_FALSE(active);
+    active = std::make_unique<Luminumbra::world::GameSession>();
+    auto* const own = active.own();
+    ASSERT_NE(own, nullptr);
+    EXPECT_EQ(active.get(), own);
+    EXPECT_EQ(&active.scene(), &own->GetRegistry());
+
+    Luminumbra::world::GameSession hosted;
+    active.Visit(hosted);
+    EXPECT_TRUE(active.visiting());
+    EXPECT_EQ(active.get(), &hosted);
+    EXPECT_EQ(active.own(), own);
+    ASSERT_NE(&active.scene(), &hosted.GetRegistry());
+    const auto before = hosted.GetRegistry().storage<entt::entity>().size();
+    static_cast<void>(active.scene().create());
+    EXPECT_EQ(hosted.GetRegistry().storage<entt::entity>().size(), before);
+
+    active.EndVisit();
+    EXPECT_FALSE(active.visiting());
+    EXPECT_EQ(active.get(), own);
+    EXPECT_EQ(&active.scene(), &own->GetRegistry());
+
+    active.Visit(hosted);
+    active.reset(); // The visit owns the hosted world, so only the own one ends here.
+    EXPECT_FALSE(active);
 }
 
 } // namespace

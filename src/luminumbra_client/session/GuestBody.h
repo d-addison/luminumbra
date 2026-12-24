@@ -2,7 +2,8 @@
 
 // The visiting player's body, for the local view and input.
 
-#include "app/LocalBodySession.h"
+#include "RemoteBody.h"
+
 #include "luminumbra_server/SessionGuest.h"
 
 namespace Luminumbra::Client {

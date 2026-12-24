@@ -15,6 +15,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "WorldDressing.h" // background ambient-wildlife placement computation
 #include "WorldScatterContent.h"
 #include "WorldScatterStreamer.h"
+#include "app/ActiveSession.h"
 #include "app/AuthoringTools.h"
 #include "app/BodyTuning.h"
 #include "app/CaveFlourishes.h"
@@ -2542,7 +2543,7 @@ int main(int argc, char* argv[]) {
     Luminumbra::JobSystem jobSystem;
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
-    std::unique_ptr<Luminumbra::world::GameSession> gameSession;
+    Luminumbra::Client::ActiveSession gameSession;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
     Luminumbra::Net::ServerBrowser serverBrowser;
@@ -2842,13 +2843,17 @@ int main(int argc, char* argv[]) {
         // systems.json defaults to Ladder; enabled:false explicitly requests Legacy.
         renderPipeline.set_far_world_mode(Luminumbra::Rendering::RequestedFarWorldMode(
             g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)));
+        // The producer serves the client's own session. A visited world draws the plain
+        // horizon, because the capture would add work to a session that a host decides.
         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
             const Luminumbra::Rendering::RenderPipeline::FarSessionHost far_session_host{
-                .context = gameSession.get(),
+                .context = &gameSession,
                 .ready =
                     [](void* context, const Luminumbra::Systems::SHIELD_WorldSystem& world) {
-                        auto* session = static_cast<Luminumbra::world::GameSession*>(context);
-                        return session->GetWorldSystem() == &world &&
+                        const auto& active =
+                            *static_cast<Luminumbra::Client::ActiveSession*>(context);
+                        auto* session = active.own();
+                        return !active.visiting() && session->GetWorldSystem() == &world &&
                                session->IsSimulationTickBoundary();
                     },
                 .attach =
@@ -2857,7 +2862,8 @@ int main(int argc, char* argv[]) {
                        std::string& error,
                        std::shared_ptr<Luminumbra::World::FarWorldAuthorityProducer>& producer,
                        std::shared_ptr<const Luminumbra::Systems::SHIELD_WorldSystem>& world) {
-                        auto& session = *static_cast<Luminumbra::world::GameSession*>(context);
+                        auto& session =
+                            *static_cast<Luminumbra::Client::ActiveSession*>(context)->own();
                         if (!session.EnableFarWorldAuthorityProducer(config, error))
                             return false;
                         const auto binding = session.AcquireFarWorldCaptureBinding();
@@ -2867,13 +2873,15 @@ int main(int argc, char* argv[]) {
                     },
                 .prepare =
                     [](void* context, bool& stream_wait_requested) {
-                        return static_cast<Luminumbra::world::GameSession*>(context)
+                        return static_cast<Luminumbra::Client::ActiveSession*>(context)
+                            ->own()
                             ->PumpFarWorldAuthorityCapture(
                                 /*prepare_only=*/true, &stream_wait_requested);
                     },
                 .fence =
                     [](void* context, bool paused) {
-                        static_cast<Luminumbra::world::GameSession*>(context)
+                        static_cast<Luminumbra::Client::ActiveSession*>(context)
+                            ->own()
                             ->FenceFarWorldAuthorityReads(paused);
                     },
                 .benchmark_warmup =
@@ -4775,7 +4783,7 @@ int main(int argc, char* argv[]) {
                 window_host.clear();
                 const auto runtime_budget_begin = begin_budget_frame();
                 renderPipeline.begin_gpu_pass_timing_presentation();
-                renderPipeline.render_frame(gameSession->GetRegistry(),
+                renderPipeline.render_frame(gameSession.scene(),
                                             *gameSession->GetWorldSystem(),
                                             *g_camera,
                                             capture_delta_time,
@@ -5063,7 +5071,7 @@ int main(int argc, char* argv[]) {
             {
                 Attribution::StageTimer render_timer(entry_presentation_work.render, true);
                 const auto entry_budget_begin = begin_budget_frame();
-                renderPipeline.render_frame(gameSession->GetRegistry(),
+                renderPipeline.render_frame(gameSession.scene(),
                                             *world,
                                             *g_camera,
                                             0.0f,
@@ -6917,11 +6925,8 @@ int main(int argc, char* argv[]) {
                                      scatter_ms,
                                      foliage_ms);
                 const auto reload_budget_begin = begin_budget_frame();
-                renderPipeline.render_frame(gameSession->GetRegistry(),
-                                            *world,
-                                            *g_camera,
-                                            0.0f,
-                                            g_app.overlay.wireframe_mode);
+                renderPipeline.render_frame(
+                    gameSession.scene(), *world, *g_camera, 0.0f, g_app.overlay.wireframe_mode);
                 finish_budget_frame(reload_budget_begin);
                 benchmark_queries->checkpoint_passes();
                 glfwPollEvents();
@@ -7105,7 +7110,7 @@ int main(int argc, char* argv[]) {
                             world_scatter =
                                 std::make_unique<Luminumbra::Client::WorldScatterStreamer>(
                                     jobSystem,
-                                    gameSession->GetRegistry(),
+                                    gameSession.scene(),
                                     std::move(scatter),
                                     // An installed kit takes over a share of the rocks.
                                     Luminumbra::Client::ScatterRockStandIns{
@@ -7796,7 +7801,7 @@ int main(int argc, char* argv[]) {
                                                          "Capture directory unavailable");
                     }
                     renderPipeline.render_frame(
-                        gameSession->GetRegistry(),
+                        gameSession.scene(),
                         *gameSession->GetWorldSystem(),
                         *g_camera,
                         settling_benchmark_uploads || settling_capture_uploads ? 0.0f : deltaTime,

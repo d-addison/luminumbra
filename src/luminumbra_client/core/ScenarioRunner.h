@@ -41,9 +41,6 @@ struct GLFWwindow;
 
 namespace Luminumbra {
 class JobSystem;
-namespace world {
-class GameSession;
-}
 namespace Rendering {
 class Camera;
 class RenderPipeline;
@@ -52,6 +49,10 @@ class WindowHost;
 }
 } // namespace Rendering
 } // namespace Luminumbra
+
+namespace Luminumbra::Client {
+class ActiveSession;
+}
 
 namespace Luminumbra::Client::App {
 struct ClientAppContext;
@@ -76,7 +77,7 @@ struct ScenarioFrameContext {
     App::RuntimeStateRecorder& runtime_state_recorder;
     App::RuntimeScenarioFrameRecorder& lod_ground_frame_recorder;
     Luminumbra::JobSystem& jobSystem;
-    std::unique_ptr<Luminumbra::world::GameSession>& gameSession;
+    Luminumbra::Client::ActiveSession& gameSession;
     Luminumbra::Rendering::RenderPipeline& renderPipeline;
     std::unique_ptr<Luminumbra::Rendering::Camera>& g_camera;
     App::ClientAppContext& g_app;

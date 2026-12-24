@@ -5,6 +5,7 @@
 #include "DisplayProbe.h"
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
+#include "luminumbra_client/app/ActiveSession.h"
 #include "luminumbra_client/app/ClientAppContext.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RenderMeasurement.h"
@@ -18770,7 +18771,8 @@ TEST(RenderSmokeTest, TimedScenarioPublicHookPublishesSiblingBundlesAndKeepsLega
     auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90.0f, -89.0f);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    Luminumbra::Client::ActiveSession session;
+    session = std::make_unique<Luminumbra::world::GameSession>();
     session->SetJobSystem(&jobs);
     const auto root = SourceRoot();
     const auto root_text = root.string();
@@ -18916,7 +18918,8 @@ TEST(RenderSmokeTest, TimedScenarioLegacyWaterCoverageRequiresCurrentEvidenceOnl
     auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90.0f, -89.0f);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    Luminumbra::Client::ActiveSession session;
+    session = std::make_unique<Luminumbra::world::GameSession>();
     session->SetJobSystem(&jobs);
     const auto root = SourceRoot();
     const auto root_text = root.string();
