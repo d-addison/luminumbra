@@ -76,8 +76,10 @@ corrects every value the renderer cannot honour:
 
 - Local shadows, opaque screen-space reflections and all ray effects report
   `renderer_feature_missing`, so the effective tier is Low.
-- Cascaded shadows and ambient occlusion are always drawn. Asking for them off
-  reports `renderer_feature_missing`.
+- Cascaded shadows and ambient occlusion are drawn on every tier unless a
+  request turns them off. Then every surface within the cascades is fully lit,
+  and the occlusion image is white. The long-range terrain shadow and cave
+  darkening are separate and stay.
 - The user's graphics settings have the last word on bloom and volumetrics. A
   request can hold them back. Asking for one the user switched off reports
   `disabled_by_graphics_settings`.

@@ -84,7 +84,7 @@ PRODUCERS = {
     "passes/ShadowPass.cpp": [("draw_shadow_casters", "SkinnedCasterDraw"),
                               ("draw_creature_casters", "SkinnedCasterDraw"),
                               ("draw_held_casters", "CasterDraw"),
-                              ("draw_shadow", "ShadowDraw")],
+                              ("draw_shadow", "ShadowDraw"), ("draw_shadow", "ShadowDraw")],
     "passes/SkyboxPass.cpp": [("draw", "Dome"), ("draw_fullscreen", "Overlay"),
                               ("draw_fullscreen", "Composite")],
     "passes/SsaoPass.cpp": [("draw_fullscreen", "ClearColor"), ("draw_fullscreen", "ClearColor")],

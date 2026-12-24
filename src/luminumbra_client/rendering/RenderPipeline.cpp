@@ -3731,6 +3731,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         }
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
+        shadow_input.unshadowed = !m_runtime_lighting.cascaded_shadows;
         shadow_input.terrain_revision = m_shadow_terrain_revision;
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
@@ -4133,6 +4134,8 @@ void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_ssao(const Camera& camera) {
+    if (!m_runtime_lighting.screen_space_ao)
+        return; // The blur stage hands lighting a white image instead.
     // 3. SSAO PASS (-T02: routed through the RenderContext seam).
     // (: the ssao/ssao_blur pair each build their own ctx — make_ssao_context is
     // a pure projection of frame-stable pipeline state, so rebuild == the old reuse.)
@@ -4152,8 +4155,12 @@ void RenderPipeline::execute_stage_ssao_blur(const Camera& camera) {
         RenderContext ctx = make_ssao_context(camera);
         record_frame_stage("ssao_blur");
         begin_gpu_pass_timer(GpuTimerPass::SsaoBlur);
-        m_ssao_pass->execute_blur(ctx);
-        m_last_render_pass_stats.ssao_blur_draws++;
+        if (m_runtime_lighting.screen_space_ao) {
+            m_ssao_pass->execute_blur(ctx);
+            m_last_render_pass_stats.ssao_blur_draws++;
+        } else {
+            Rhi::FrameStages::clear_occlusion(m_render_registry, ctx.occlusion.blur_target);
+        }
         end_gpu_pass_timer(GpuTimerPass::SsaoBlur);
         Rhi::FrameStages::finish_geometry(); // Unbind after SSAO blur
     }

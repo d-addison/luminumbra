@@ -70,8 +70,10 @@ TEST(LightingRuntime, ReportNeverClaimsWhatThePassesDoNotDraw) {
                     const auto [values, report] =
                         ResolveRuntimeLighting(caps, {.preset = preset}, scene, {}, state);
                     EXPECT_EQ(report.tier.effective, Tier::Low);
-                    EXPECT_TRUE(report.cascaded_shadows.effective);
-                    EXPECT_TRUE(report.screen_space_ao.effective);
+                    EXPECT_EQ(report.cascaded_shadows.effective, ask);
+                    EXPECT_EQ(report.screen_space_ao.effective, ask);
+                    EXPECT_EQ(values.cascaded_shadows, ask);
+                    EXPECT_EQ(values.screen_space_ao, ask);
                     EXPECT_FALSE(report.local_shadows.effective);
                     EXPECT_FALSE(report.screen_space_reflections.effective);
                     EXPECT_FALSE(report.rt_shadows.effective);
@@ -197,7 +199,9 @@ TEST(LightingRuntime, ReportTextFitsACaptureManifest) {
                              {});
     EXPECT_EQ(DescribeLighting(all.report).size(), 16u);
     const auto refused = RefusedLightingNames(all.report);
-    EXPECT_NE(refused.find("tier,cascaded_shadows"), std::string::npos);
+    EXPECT_TRUE(refused.starts_with("tier,"));
+    EXPECT_NE(refused.find("rt_shadows"), std::string::npos);
+    EXPECT_EQ(refused.find("cascaded_shadows"), std::string::npos);
     EXPECT_LE(refused.size(), 256u);
     EXPECT_LE(DescribeSceneValues(all.values).size(), 256u);
     EXPECT_LE(DescribeLookValues(all.values).size(), 256u);
