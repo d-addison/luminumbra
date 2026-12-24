@@ -44,7 +44,7 @@ def make_bundles(commit=COMMIT):
         "commit": commit,
         "binary_sha256": str(index) * 64,
         "hash_revision": 1,
-        "historical": scenario(20, GOLDEN, GOLDEN),
+        "historical": scenario(21, GOLDEN, GOLDEN),
         "shipping": dict(scenario(25, "b" * 16, "c" * 16), schedule_sha256="d" * 64),
     } for index, lane in enumerate(LANES, 1)]
 
@@ -248,7 +248,7 @@ class CaptureTests(unittest.TestCase):
             world = GOLDEN if historical else "c" * 16
             if "--record" in command:
                 calls.append("record")
-                revision = 20 if historical else 25
+                revision = 21 if historical else 25
                 raw = bytearray(build_lrec(
                     revision=revision if failure != "boot" else 19, preset="default", seed=seed,
                     engine_version=version, start_hash=start, identity="d" * 16))

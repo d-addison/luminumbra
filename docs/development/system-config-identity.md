@@ -33,7 +33,7 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32, 24 with active regions, 20 otherwise). All six values are included even when their
+revision (u32, 25 with active regions, 21 otherwise). All six values are included even when their
 associated feature is disabled. No float conversion loses adjacent integer values.
 The enabled defaults append `0119000000ffffffffffffffff1e0000000117000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
@@ -59,7 +59,7 @@ The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 20 and **339 bytes → `777187cfc7a26889`**.
+The off profile uses revision 21 and **339 bytes → `d1a78ca3525730e8`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -130,7 +130,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 24 with active regions and 20
+The encoder selects authority-rules revision 25 with active regions and 21
 otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
@@ -237,7 +237,13 @@ terrain edits can create enclosed rooms.
 `kAuthorityRulesRevision` 25 binds destructible props, rubble and terrain carves
 to simulation authority. The shipping configuration retains the regional cadence
 suffix and advances from `51ac3566060bf9a8` to `8beb22a82a91d65d`. Disabling only
-active regions keeps revision 20 and identity `777187cfc7a26889`.
+active regions kept revision 20 and identity `777187cfc7a26889`.
+
+`kNonRegionalAuthorityRulesRevision` 21 (`kAuthorityRulesRevision` stays 25) floors a water
+source to its cell before subtracting the chunk origin. Without active regions, sources at
+negative fractional positions could fill the next cell; positions at or above zero and whole
+metres are unchanged. Sessions with active regions already floored. The off-profile identity
+advances from `777187cfc7a26889` to `d1a78ca3525730e8`; the save marker does not change.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
@@ -268,7 +274,7 @@ revision-3 identity `60ab3c242d54ce89`, earlier authority identity
 Existing matching codec literals are fixtures, not a live admission fallback.
 Hello version and wire layout are unchanged.
 
-The current historical-defaults-off configuration has identity `c1990d0be08c03cd`.
+The current historical-defaults-off configuration has identity `515b38a7a47f06ac`.
 Its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
 record the current render calendar even when active regions are disabled, so the
 live identity continues to follow that marker.

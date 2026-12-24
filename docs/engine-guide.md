@@ -56,7 +56,7 @@ In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
 `SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 25 with
-active regions and `kNonRegionalAuthorityRulesRevision` 20 otherwise.
+active regions and `kNonRegionalAuthorityRulesRevision` 21 otherwise.
 
 Every present metadata file and region manifest must carry
 `authorityRulesRevision` 25. Missing and older markers require a new world.
