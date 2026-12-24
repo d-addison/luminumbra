@@ -34,6 +34,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # version, package-name and native-verdict rules are reused here rather than copied. The
 # directory is appended, not prepended, so it can never shadow a standard module.
 sys.path.append(str(SCRIPT_DIR))
+import authenticode  # noqa: E402
+import release_signing  # noqa: E402
 import validate_release_gates as gates  # noqa: E402
 import validate_sbom as sbom  # noqa: E402
 SIGNER_WORKFLOW = ".github/workflows/release.yml"
@@ -480,6 +482,37 @@ def all_asset_names(version: str, source_only: bool = False) -> List[str]:
     return names
 
 
+def signature_assets(version: str, source_only: bool, observed: Sequence[str]) -> List[str]:
+    """The manifest and signature to expect: always when the version or a trusted key
+    demands them, otherwise only when the release page offers one of them."""
+    names = release_signing.signature_names(version)
+    keys = release_signing.load_config(release_signing.CONFIG).keys_for(version)
+    required = release_signing.signature_required(version, keys)
+    return names if not source_only and (required or set(names) & set(observed)) else []
+
+
+def check_signatures(checks: List[Check], runner: Runner, out: Path, version: str,
+                     assets: Sequence[str]) -> None:
+    """Unsigned passes only where the publication gate allowed it, and says so."""
+    try:
+        config = release_signing.load_config(release_signing.CONFIG)
+        key = release_signing.verify_manifest(out, version, list(assets), config)
+        add_check(checks, "release-signature", True,
+                  f"signed by release key SHA-256 {key}" if key else "unsigned; allowed before 1.0.0")
+    except Exception as exc:
+        record_failure(checks, ["release-signature"], exc)
+    try:
+        publishers = config.publishers_for(version)
+        signed = authenticode.check_package(
+            out / gates.binary_package_names(version)["windows"], publishers,
+            release_signing.signature_required(version, publishers), runner.run)
+        add_check(checks, "windows-authenticode", True, "unsigned; allowed before 1.0.0" if not signed
+                  else "programs signed by a trusted publisher" if os.name == "nt"
+                  else "programs match their embedded signatures; only Windows checks the publisher")
+    except Exception as exc:
+        record_failure(checks, ["windows-authenticode"], exc)
+
+
 def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     version = args.tag[1:]
     archive_name, spdx_name = asset_names(version)
@@ -490,7 +523,8 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     plan = [cmd_tag_ref(args.repo, args.tag), cmd_tag_object(args.repo, "<tag-object-sha>"),
             cmd_release(args.repo, args.tag)]
     plan += [cmd_download(args.repo, args.tag, out, name)
-             for name in all_asset_names(version, args.source_only)]
+             for name in all_asset_names(version, args.source_only)
+             + signature_assets(version, args.source_only, [])]
     plan.append(cmd_git_archive(Path("<tmp>/source.tar"), commit, version))
     plan.append(cmd_gzip(Path("<tmp>/source.tar")))
     plan.append(cmd_validate_package(archive))
@@ -601,6 +635,7 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
 
     # Release metadata: published, flagged as a prerelease exactly when the version is
     # X.Y.Z-rc.N, and exactly the assets required by the selected release mode.
+    observed: List[str] = []
     try:
         ok, release, err = api_json(runner, cmd_release(repo, tag))
         add_check(checks, "release-state",
@@ -609,7 +644,6 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
                   f"draft={release.get('draft')!r} prerelease={release.get('prerelease')!r} "
                   f"expected prerelease={parsed_version.is_prerelease!r}"
                   + (f"; {err}" if err else ""))
-        observed: List[str] = []
         asset_problems: List[str] = []
         if ok:
             raw_assets = release.get("assets", [])
@@ -627,8 +661,9 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
             add_check(checks, "release-assets", False,
                       "malformed asset entries: " + "; ".join(asset_problems))
         else:
-            add_check(checks, "release-assets", ok and observed == sorted(expected_assets),
-                      f"observed={observed} expected={sorted(expected_assets)}"
+            wanted = sorted(expected_assets + signature_assets(version, args.source_only, observed))
+            add_check(checks, "release-assets", ok and observed == wanted,
+                      f"observed={observed} expected={wanted}"
                       + (f"; {err}" if err else ""))
     except Exception as exc:
         record_failure(checks, ["release-state", "release-assets"], exc)
@@ -636,6 +671,8 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     # Download the exact assets into the output directory.
     out.mkdir(parents=True, exist_ok=True)
     download_errors = []
+    release_files = expected_assets
+    expected_assets = release_files + signature_assets(version, args.source_only, observed)
     for name in expected_assets:
         rc, _, derr = runner.run(cmd_download(repo, tag, out, name))
         if rc != 0:
@@ -833,6 +870,9 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
                       f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
         except Exception as exc:
             record_failure(checks, [attest_check], exc)
+
+    if not args.source_only:
+        check_signatures(checks, runner, out, version, release_files)
 
     # Native engine verdicts: at least one, and every one must pass for this release.
     try:

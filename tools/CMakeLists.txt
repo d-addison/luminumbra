@@ -2578,6 +2578,12 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
     set_tests_properties(ReleaseVerifyHelpersContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME ReleaseSigningContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_release_signing.py")
+    set_tests_properties(ReleaseSigningContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME BinaryIdentityScriptContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_check_binary_identity.py")
