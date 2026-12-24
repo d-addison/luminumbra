@@ -235,4 +235,33 @@ TEST(BipedRoster, AMissedTickHoldsTheBodyAndLeavesItSteppable) {
     EXPECT_EQ(ticks, (std::vector<std::uint64_t>{before.tick + 1, before.tick + 2}));
     session.SetBodyTickHooks({});
 }
+
+// A command runs after the tick reserved its collision view.
+TEST(BipedRoster, AnEditDuringTheTickStillStepsTheBody) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    const auto policy = Policy();
+    ASSERT_NE(policy, nullptr);
+    Runner runner(Config(root.root_string(), policy));
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    auto& session = *runner.Session();
+    ASSERT_EQ(runner.RunFixedTicks(30).ticks_executed, 30u);
+    ASSERT_EQ(session.BodyTrace().view_unavailable, 0u);
+    const auto published = session.BodyTrace().published_steps;
+
+    const auto beside = runner.Avatars().front().position + glm::vec3(3.0f, 0.0f, 0.0f);
+    int edited = 0;
+    session.SetBodyTickHooks(
+        {[&](std::uint64_t) {
+             auto* world = session.GetWorldSystem();
+             const glm::vec3 ground{
+                 beside.x, world->GetTerrainHeightAt(beside.x, beside.z), beside.z};
+             edited = world->EditTerrainVoxel(ground, 1.5f, false, nullptr);
+         },
+         {}});
+    ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+    session.SetBodyTickHooks({});
+    EXPECT_GT(edited, 0);
+    EXPECT_EQ(session.BodyTrace().view_unavailable, 0u);
+    EXPECT_EQ(session.BodyTrace().published_steps, published + 1);
+}
 } // namespace
