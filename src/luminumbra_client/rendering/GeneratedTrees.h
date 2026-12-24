@@ -2,7 +2,9 @@
 
 #include "Canopy.h"
 
+#include <array>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -17,6 +19,20 @@ namespace Luminumbra::Rendering {
 // The renderer picks the coarsest level that meets the pixel limit, so each tree has two
 // mesh batches per role: 3 trees x (2 levels x 3 roles + 1 billboard) = 21 draws of 24.
 std::vector<Canopy> GenerateTrees();
+
+// One rounded mass of a shrub, in the shrub's own metres.
+struct BushLobe {
+    glm::vec3 center;
+    glm::vec3 scale;
+};
+
+// A shrub made of the trees' leaf sprays, for the "leaf_spray" texture: near, distant and
+// farthest mesh. Each mesh fills the box from `lo` to `hi`, extended down to local height 0.
+inline constexpr std::size_t kBushMeshLevels = 3;
+std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> lobes,
+                                                      const glm::vec3& lo,
+                                                      const glm::vec3& hi,
+                                                      std::uint64_t seed);
 
 // One layer of the static-model arrays: 512 x 512 RGBA8, full mip chain, level 0 first.
 struct GeneratedTreeTexture {

@@ -6,6 +6,7 @@
 #include "../WaterVisibility.h"
 #include "../rhi/WaterDraw.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -62,6 +63,30 @@ public:
         const glm::vec3 night_sky(0.02f, 0.04f, 0.10f);
         const float t = sun_intensity < 0.0f ? 0.0f : (sun_intensity > 1.0f ? 1.0f : sun_intensity);
         return night_sky + (day_sky - night_sky) * t;
+    }
+
+    // Sun and sky light on the level water surface relative to clear noon, 0.06..1
+    // per channel. The land takes the same sun colour, cosine and ambient, so water
+    // and banks darken together as the sun goes down.
+    static glm::vec3 incident_light(const glm::vec3& sun_color,
+                                    const glm::vec3& sun_travel,
+                                    const glm::vec3& sky_ambient) {
+        constexpr float kNoonLight = 0.95f; // the noon sun alone fills the scale
+        const float cosine = std::max(-sun_travel.y, 0.0f);
+        return glm::clamp((sun_color * cosine + sky_ambient) / kNoonLight, 0.06f, 1.0f);
+    }
+
+    // The reflected sky under the current ambient: its day part fades with the sky's
+    // own light, not only once the sun has left the horizon.
+    static glm::vec3 approximate_sky_reflection_color(float sun_intensity,
+                                                      const glm::vec3& incident,
+                                                      const glm::vec3& sky_ambient) {
+        constexpr float kNoonAmbient = 0.42f;
+        const glm::vec3 luma(0.2126f, 0.7152f, 0.0722f);
+        const float sky =
+            std::max(glm::dot(sky_ambient, luma) / kNoonAmbient, glm::dot(incident, luma));
+        return approximate_sky_reflection_color(std::clamp(sun_intensity, 0.0f, 1.0f) *
+                                                std::clamp(sky, 0.0f, 1.0f));
     }
 
     WaterPass();

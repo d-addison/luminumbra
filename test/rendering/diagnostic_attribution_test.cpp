@@ -251,20 +251,16 @@ bool SubmitGenerated(Luminumbra::Rendering::DiagnosticDrawTable& table,
 }
 } // namespace
 
-TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturing) {
+TEST(GroundCoverContract, BushesUseLeafSpraysAtEveryDistanceAndNeverTerrainGrassTexturing) {
+    // Generated leaf sprays with the trees' leaf texture, at every distance.
     const auto palette = Body(Read("src/luminumbra_client/app/ProcgenPalettes.cpp"),
                               "void BuildProcgenBushPalette(");
-    Contains(palette, "BuildBushLeafCard(center, normal, 0.24f, 0.18f)");
-    for (const char* vertex : {"card[0], normal, {0.0f, 0.0f}",
-                               "card[1], normal, {1.0f, 0.0f}",
-                               "card[2], normal, {1.0f, 1.0f}",
-                               "card[3], normal, {0.0f, 1.0f}"}) {
-        Contains(palette, vertex);
-    }
+    Contains(palette, "Luminumbra::Rendering::GenerateBush(");
+    Contains(palette, "rp.share_leaf_texture(base);");
     const auto draw = Read("src/luminumbra_client/rendering/passes/GBufferPass.cpp");
-    Contains(draw, "const bool leafCards = isLeaf || (isBush && !isFarLod);");
+    Contains(draw, "const bool leafCards = isLeaf || isBush;");
     const auto batch = Body(draw, "void GBufferPass::geometry_pass_static_meshes(");
-    Contains(batch, "const bool cards = leaf || (bush && !distant);");
+    Contains(batch, "const bool cards = leaf || bush;");
     Contains(batch, "const bool two_sided = texture ? texture->doubleSided : cards;");
     Contains(
         batch,
@@ -273,7 +269,7 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     Contains(batch, ".wind = wind,");
     Contains(batch, ".alpha_test = alpha,");
     Contains(batch, ".cull = cull_was_enabled && !two_sided,");
-    // Far closed hulls use leaf reflectance instead of the grass material albedo.
+    // Without the leaf texture a bush still uses leaf reflectance, not grass material albedo.
     Contains(batch, ".flat = !texture && (bush || (leaf && distant)),");
     Contains(batch, ".leaf_surface = !texture && bush,");
     const auto adapter = Body(Read("src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp"),

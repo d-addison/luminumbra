@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
 #include <set>
 #include <span>
 #include <tuple>
@@ -767,6 +768,84 @@ float WaterFilmAtCorner(const WaterGridView& grid,
         }
     }
     return cells > 0.0f ? 1.0f - std::min(depth_sum / (cells * kOpenWaterDepthMm), 1.0f) : 0.0f;
+}
+
+struct StandingWater {
+    float level = 0.0f; // surface after the cascade projection
+    float owner = 0.0f; // surface that selects the owning vertical chunk
+};
+
+// The standing water in one cell of the grid or its ring, if any.
+std::optional<StandingWater> StandingWaterAt(const WaterGridView& grid,
+                                             const WaterGridView& unprojected,
+                                             int x,
+                                             int z,
+                                             int resolution,
+                                             const WaterCellRing& ring) {
+    float level = std::numeric_limits<float>::quiet_NaN();
+    float owner = level;
+    std::int32_t depth_mm = 0;
+    if (x >= 0 && x < resolution && z >= 0 && z < resolution) {
+        const auto index = static_cast<std::size_t>(z * resolution + x);
+        level = grid.water_level_data[index];
+        owner = unprojected.water_level_data[index];
+        depth_mm = grid.water_depth_mm[index];
+    } else if (const auto slot = WaterRingIndex(resolution, x, z);
+               slot != kNoWaterRingCell && ring.level != nullptr && ring.depth_mm != nullptr &&
+               ring.level->size() == WaterRingCellCount(resolution) &&
+               ring.depth_mm->size() == WaterRingCellCount(resolution)) {
+        level = owner = (*ring.level)[slot];
+        depth_mm = (*ring.depth_mm)[slot];
+    }
+    if (!std::isfinite(level) || depth_mm <= kMinRenderableWaterDepthMm)
+        return std::nullopt;
+    return StandingWater{level, owner};
+}
+
+// The water a dry bank cell continues: the neighbour whose surface is nearest the
+// bank's own ground. A river surface is a sheet of 2 m cells, so without this it
+// stops at a cell edge while it still has depth, and the bank reads as torn steps.
+// Ground well below the water is a hole or a drop, not a bank, and stays open.
+std::optional<StandingWater> BankWaterAt(const WaterGridView& grid,
+                                         const WaterGridView& unprojected,
+                                         int x,
+                                         int z,
+                                         int resolution,
+                                         const WaterCellRing& ring) {
+    constexpr float kBankDropM = 0.25f;
+    const auto index = static_cast<std::size_t>(z * resolution + x);
+    const float ground = unprojected.water_level_data[index];
+    if (!std::isfinite(ground) || unprojected.water_depth_mm[index] > kMinRenderableWaterDepthMm)
+        return std::nullopt;
+    std::optional<StandingWater> best;
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dx = -1; dx <= 1; ++dx) {
+            const auto water = StandingWaterAt(grid, unprojected, x + dx, z + dz, resolution, ring);
+            if (water && ground >= water->level - kBankDropM &&
+                (!best || std::abs(water->level - ground) < std::abs(best->level - ground)))
+                best = water;
+        }
+    return best;
+}
+
+// Corner height of a bank quad. A corner shared with standing water takes the exact
+// height the wet quad uses there; the outer corners continue the water level.
+float BankCornerLevel(const WaterGridView& grid,
+                      int corner_x,
+                      int corner_z,
+                      int resolution,
+                      float bank_level,
+                      const WaterCellRing& ring) {
+    std::optional<float> nearest;
+    for (int z = corner_z - 1; z <= corner_z; ++z)
+        for (int x = corner_x - 1; x <= corner_x; ++x) {
+            const auto water = StandingWaterAt(grid, grid, x, z, resolution, ring);
+            if (water &&
+                (!nearest || std::abs(water->level - bank_level) < std::abs(*nearest - bank_level)))
+                nearest = water->level;
+        }
+    return nearest ? SampleChunkWaterLevel(grid, corner_x, corner_z, resolution, *nearest, ring)
+                   : bank_level;
 }
 
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
@@ -2414,6 +2493,9 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     const float cell_width_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(resolution);
 
     WaterGridView water_source{source.water_level_data, source.water_depth_mm};
+    const WaterGridView unprojected = water_source;
+    // Still ponds keep their level rim; only river sheets run out across a bank.
+    const bool draw_banks = have_depth && world_system.get_params().rivers_enabled;
     CascadeGrid projected;
     if (world_system.get_params().rivers_enabled) {
         const glm::vec2 origin(chunk_base_pos.x, chunk_base_pos.z);
@@ -2426,11 +2508,75 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
         }
     }
 
+    const auto add_quad =
+        [&](int x, int z, float water_h00, float water_h10, float water_h01, float water_h11) {
+            u32 base_idx = static_cast<u32>(water_vertices.size());
+
+            // Define vertices relative to chunk origin
+            Vec3 p00 = {static_cast<float>(x) * cell_width_x,
+                        water_h00 - static_cast<float>(chunk_base_pos.y),
+                        static_cast<float>(z) * cell_width_z};
+            Vec3 p10 = {static_cast<float>(x + 1) * cell_width_x,
+                        water_h10 - static_cast<float>(chunk_base_pos.y),
+                        static_cast<float>(z) * cell_width_z};
+            Vec3 p01 = {static_cast<float>(x) * cell_width_x,
+                        water_h01 - static_cast<float>(chunk_base_pos.y),
+                        static_cast<float>(z + 1) * cell_width_z};
+            Vec3 p11 = {static_cast<float>(x + 1) * cell_width_x,
+                        water_h11 - static_cast<float>(chunk_base_pos.y),
+                        static_cast<float>(z + 1) * cell_width_z};
+
+            if (have_depth) {
+                const Vec3 pitch(cell_width_x, 0, cell_width_z);
+                p00 += ShorelineOffset(water_source, x, z, resolution, pitch);
+                p10 += ShorelineOffset(water_source, x + 1, z, resolution, pitch);
+                p01 += ShorelineOffset(water_source, x, z + 1, resolution, pitch);
+                p11 += ShorelineOffset(water_source, x + 1, z + 1, resolution, pitch);
+            }
+
+            const auto surface_normal = [&](int corner_x, int corner_z) {
+                Vec3 result = normal;
+                if (have_depth) {
+                    result.x =
+                        WaterFilmAtCorner(water_source, corner_x, corner_z, resolution, ring);
+                }
+                return result;
+            };
+            water_vertices.push_back({p00, surface_normal(x, z), water_mat_id});
+            water_vertices.push_back({p01, surface_normal(x, z + 1), water_mat_id});
+            water_vertices.push_back({p11, surface_normal(x + 1, z + 1), water_mat_id});
+            water_vertices.push_back({p10, surface_normal(x + 1, z), water_mat_id});
+
+            water_indices.push_back(base_idx);
+            water_indices.push_back(base_idx + 1);
+            water_indices.push_back(base_idx + 2);
+            water_indices.push_back(base_idx);
+            water_indices.push_back(base_idx + 2);
+            water_indices.push_back(base_idx + 3);
+        };
+
     for (int z = 0; z < resolution; ++z) {
         for (int x = 0; x < resolution; ++x) {
             const auto cell_index =
                 static_cast<std::size_t>(z) * static_cast<std::size_t>(resolution) +
                 static_cast<std::size_t>(x);
+            if (draw_banks) {
+                const auto bank = BankWaterAt(water_source, unprojected, x, z, resolution, ring);
+                if (bank && bank->owner >= chunk.water_mesh_min_y &&
+                    bank->owner < chunk.water_mesh_max_y) {
+                    const auto corner = [&](int corner_x, int corner_z) {
+                        return BankCornerLevel(
+                            water_source, corner_x, corner_z, resolution, bank->level, ring);
+                    };
+                    add_quad(x,
+                             z,
+                             corner(x, z),
+                             corner(x + 1, z),
+                             corner(x, z + 1),
+                             corner(x + 1, z + 1));
+                    continue;
+                }
+            }
             // Retain the original column owner even where a cascade crosses a Y seam.
             const float surface = water_source.water_level_data[cell_index];
             if (!std::isfinite(surface) ||
@@ -2467,49 +2613,7 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                              kMinRenderableWaterDepth;
             }
             if (renderable) {
-                u32 base_idx = static_cast<u32>(water_vertices.size());
-
-                // Define vertices relative to chunk origin
-                Vec3 p00 = {static_cast<float>(x) * cell_width_x,
-                            water_h00 - static_cast<float>(chunk_base_pos.y),
-                            static_cast<float>(z) * cell_width_z};
-                Vec3 p10 = {static_cast<float>(x + 1) * cell_width_x,
-                            water_h10 - static_cast<float>(chunk_base_pos.y),
-                            static_cast<float>(z) * cell_width_z};
-                Vec3 p01 = {static_cast<float>(x) * cell_width_x,
-                            water_h01 - static_cast<float>(chunk_base_pos.y),
-                            static_cast<float>(z + 1) * cell_width_z};
-                Vec3 p11 = {static_cast<float>(x + 1) * cell_width_x,
-                            water_h11 - static_cast<float>(chunk_base_pos.y),
-                            static_cast<float>(z + 1) * cell_width_z};
-
-                if (have_depth) {
-                    const Vec3 pitch(cell_width_x, 0, cell_width_z);
-                    p00 += ShorelineOffset(water_source, x, z, resolution, pitch);
-                    p10 += ShorelineOffset(water_source, x + 1, z, resolution, pitch);
-                    p01 += ShorelineOffset(water_source, x, z + 1, resolution, pitch);
-                    p11 += ShorelineOffset(water_source, x + 1, z + 1, resolution, pitch);
-                }
-
-                const auto surface_normal = [&](int corner_x, int corner_z) {
-                    Vec3 result = normal;
-                    if (have_depth) {
-                        result.x =
-                            WaterFilmAtCorner(water_source, corner_x, corner_z, resolution, ring);
-                    }
-                    return result;
-                };
-                water_vertices.push_back({p00, surface_normal(x, z), water_mat_id});
-                water_vertices.push_back({p01, surface_normal(x, z + 1), water_mat_id});
-                water_vertices.push_back({p11, surface_normal(x + 1, z + 1), water_mat_id});
-                water_vertices.push_back({p10, surface_normal(x + 1, z), water_mat_id});
-
-                water_indices.push_back(base_idx);
-                water_indices.push_back(base_idx + 1);
-                water_indices.push_back(base_idx + 2);
-                water_indices.push_back(base_idx);
-                water_indices.push_back(base_idx + 2);
-                water_indices.push_back(base_idx + 3);
+                add_quad(x, z, water_h00, water_h10, water_h01, water_h11);
             }
         }
     }
