@@ -773,6 +773,10 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Diagnostics for the reused storage of scheduled page ticks.
+    [[nodiscard]] const ScheduledFieldBuffers& GetScheduledFieldBuffers() const {
+        return m_scheduledFieldBuffers;
+    }
     // Authoritative simulated ground trace field (trample/paths, burn scorch, spills/blood).
     // Empty by default: worlds without traces write no member and add no hash bytes.
     [[nodiscard]] SimulatedTraceField& GetTraceField() {
@@ -1284,6 +1288,7 @@ private:
     GroundObjectStore m_groundObjects;
     // Authoritative field state, staged with the other saved-world members.
     FieldPageState m_fieldPages;
+    ScheduledFieldBuffers m_scheduledFieldBuffers; // Reused storage only.
     SimulatedTraceField m_traceField;
     ExploredAreaRecord m_exploredAreas;
     bool m_simulatedTracesEnabled = false;

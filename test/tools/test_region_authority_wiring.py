@@ -543,7 +543,8 @@ class RegionAuthorityWiring(unittest.TestCase):
                    "foliage_step->Commit(*this);", "UpdateRegionalWaterFromSimulation();",
                    "CleanupNewbornCarcasses(", "PublishRegionCompletedWork(",
                    "m_fieldPages.adopt_weather_state(*field_candidate);",
-                   "m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));",
+                   "m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate), "
+                   "m_scheduledFieldBuffers);",
                    "m_regionalFieldView = nullptr;")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))

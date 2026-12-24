@@ -35,6 +35,7 @@
 namespace {
 using luminumbra::simulation::SimBudgetStage;
 using luminumbra::simulation::SimBudgetTelemetry;
+using luminumbra::simulation::SimRegionStage;
 
 TEST(JsonArtifact, SuccessfulWriteClosesAndPreservesPayload) {
     const Luminumbra::TestSupport::ScopedTempFile file("json_artifact_", ".json");
@@ -1169,6 +1170,40 @@ TEST(SimBudgetTelemetry, ArtifactSeparatesWorkTraceFromDurationDistribution) {
     EXPECT_EQ(plants.at("duration_ms").at("p99"), 2.0);
     EXPECT_TRUE(
         stages.at(static_cast<std::size_t>(SimBudgetStage::Animation)).at("duration_ms").is_null());
+}
+
+TEST(SimBudgetTelemetry, RegionStagesStayOutsideTheFrozenOrderAndAreEnforceable) {
+    SimBudgetTelemetry first;
+    SimBudgetTelemetry replay;
+    first.MeasureRegion(SimRegionStage::RegionalWater, 1, [] {}, [] { return std::uint64_t{9}; });
+    EXPECT_TRUE(first.RegionSamples().back().empty()) << "a disabled collector records nothing";
+    first.SetEnabled(true);
+    replay.SetEnabled(true);
+    nlohmann::json without_regions;
+    Luminumbra::Server::AppendSimBudgetArtifact(without_regions, first, replay);
+    EXPECT_FALSE(without_regions.at("sim_budget").contains("region_stages"));
+    first.RecordRegion(SimRegionStage::RegionalWater, 1, 4, 1.0);
+    first.RecordRegion(SimRegionStage::RegionalWater, 1, 3, 2.0);
+    EXPECT_FALSE(first.WorkMatches(replay));
+    replay.RecordRegion(SimRegionStage::RegionalWater, 1, 7, 50.0);
+    EXPECT_TRUE(first.WorkMatches(replay));
+    EXPECT_TRUE(first.StageOrder().empty());
+    nlohmann::json artifact;
+    Luminumbra::Server::AppendSimBudgetArtifact(artifact, first, replay);
+    const auto& block = artifact.at("sim_budget").at("region_stages");
+    EXPECT_EQ(block.at("schema"), "luminumbra.sim_region_stages.v1");
+    const auto& water =
+        block.at("stages").at(static_cast<std::size_t>(SimRegionStage::RegionalWater));
+    EXPECT_EQ(water.at("name"), "regional_water");
+    EXPECT_EQ(water.at("work_total"), 7);
+    EXPECT_EQ(water.at("duration_ms").at("maximum"), 3.0);
+    luminumbra::simulation::SimBudgetProfile profile;
+    profile.stage_max_work["regional_water"] = 7;
+    EXPECT_TRUE(Luminumbra::Server::EvaluateSimBudgetProfile(profile, first).violations.empty());
+    profile.stage_max_work["regional_water"] = 6;
+    EXPECT_EQ(Luminumbra::Server::EvaluateSimBudgetProfile(profile, first).violations.size(), 1u);
+    first.Clear();
+    EXPECT_TRUE(first.RegionSamples().back().empty());
 }
 
 TEST(SimBudgetTelemetry, BatchedTicksKeepAbsoluteIdsAndClearOnToggle) {

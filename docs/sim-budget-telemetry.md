@@ -113,6 +113,22 @@ serialization are outside these stage distributions. No warm-up simulation
 ticks are excluded after boot. The supplements have no samples in a session
 driven directly without the server runner.
 
+## Region stages
+
+With `sim.active_regions` on, three region phases run between the ordered stages:
+
+| Region stage | Integer work unit |
+|---|---|
+| `region_schedule` | Regions due this tick |
+| `field_pages` | Ambient field cells updated by this tick's page preparation, counted per owner |
+| `regional_water` | Water cells stepped for the due regions |
+
+They are reported in the optional `sim_budget.region_stages` object
+(`luminumbra.sim_region_stages.v1`), each entry shaped like one in `stages`.
+They are not part of the fixed stage order, overlap no stage's duration and
+may have fewer samples than ticks. The object is absent when no region phase
+ran. A budget profile can cap their work by name like any other stage.
+
 ## Artifact extension and compatibility
 
 The existing `luminumbra.server_tick.v1` JSON artifact gains exactly one
