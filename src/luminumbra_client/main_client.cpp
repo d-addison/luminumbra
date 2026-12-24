@@ -3375,7 +3375,7 @@ int main(int argc, char* argv[]) {
         renderPipeline.set_biome_atmosphere({});
         look_follower.restart();
         renderPipeline.set_look(look_follower.update({}, 0.0));
-        look_follower.restart(); // The next world shows its own look at once.
+        look_follower.restart();
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
             g_playerController.reset();
