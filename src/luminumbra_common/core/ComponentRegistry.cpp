@@ -62,8 +62,15 @@ bool ValidId(std::string_view id) {
 }
 
 bool ValidCodec(const ComponentCodec& codec) {
-    return ValidId(codec.id) && codec.version != 0 && codec.encode && codec.validate &&
-           codec.decode;
+    return ValidId(codec.id) && codec.version != 0 && codec.encode && codec.decode &&
+           (codec.validate != nullptr) != (codec.validate_with_state != nullptr);
+}
+
+bool Validate(const ComponentCodec& codec,
+              std::span<const ComponentRecord> records,
+              std::string& reason) {
+    return codec.validate ? codec.validate(records, reason)
+                          : codec.validate_with_state(codec.state, records, reason);
 }
 
 } // namespace
@@ -147,7 +154,7 @@ bool ComponentRegistry::Encode(const entt::registry& entities,
         if (total > kMaxBytes)
             return refuse("exceeds the byte limit for all components");
         std::string reason;
-        if (!codec.validate(block.records, reason))
+        if (!Validate(codec, block.records, reason))
             return refuse("could not be restored from its own records");
         blocks.push_back(std::move(block));
     }
@@ -169,7 +176,7 @@ bool ComponentRegistry::Admit(std::vector<ComponentBlock>& blocks, std::string& 
             return false;
         }
         std::string reason;
-        if (usable && !codec->validate(block.records, reason)) {
+        if (usable && !Validate(*codec, block.records, reason)) {
             error = "component '" + block.id + "' was refused";
             if (!reason.empty())
                 error += ": " + reason;

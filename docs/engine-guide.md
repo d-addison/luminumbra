@@ -471,7 +471,8 @@ A module can add its own values to entities and have the engine carry them. List
 - `version` changes whenever the bytes change meaning.
 - `encode` writes one record for each entity that has the component. `validate` checks
   untrusted records before anything is restored, and can run on another thread.
-  `decode` replaces all values and cannot fail.
+  `decode` replaces all values and cannot fail. If the checks depend on data, set
+  `validate_with_state` in place of `validate`; it also gets the codec's state.
 
 A record names its entity by `SimulationIdentityComponent::id` or
 `CreatureRegionComponent::persistent_id`, never by an `entt` handle. The engine removes
@@ -524,6 +525,44 @@ Unregister the presentation before you unload its module.
 
 These headers are part of the engine source, not of the installed SDK. They contain no
 game types, and the engine boundary check in CI keeps it that way.
+
+#### Components declared as data {#declared-components}
+
+A component that holds only numbers and switches needs no codec in C++. Describe it in a
+JSON file:
+
+```json
+{
+  "schema": "luminumbra.component.v1",
+  "id": "camp.fire",
+  "version": 1,
+  "required": true,
+  "max_entities": 512,
+  "fields": [
+    {"name": "lit", "type": "boolean", "default": false},
+    {"name": "heat", "type": "integer", "min": -40, "max": 1000, "default": 20},
+    {"name": "fuel", "type": "fixed", "scale": 1000, "min": 0, "max": 60000, "default": 1500}
+  ]
+}
+```
+
+Every key shown is needed, and any other key is refused. There are no floating-point
+fields, because peers must agree on every bit. A `fixed` field counts parts of one unit:
+with a `scale` of 1000, the value 1500 means 1.5. Its `min`, `max` and `default` are such
+counts too. Values stay within ±9007199254740991, which a script number holds exactly.
+
+`max_entities` is a promise that the engine checks. A declaration whose values could not
+fit in a save is refused when it loads, not when a world has grown.
+
+`ComponentDeclaration::Parse` reads the file. `DeclaredComponent` keeps the values by
+entity identity, and its `Codec()` goes into `SessionModule::components`. Keep that object
+while the module is registered. Remove the values of an entity that is gone for good: the
+engine cannot tell it from a creature whose region sleeps.
+
+The codec version is a hash of the whole declaration, except spaces and key order. After
+any change, even to a default, the engine treats older values as another version (see the
+table above). Raise `version` when a value changes its meaning and nothing else in the file
+does.
 
 #### Runtime checkpoints {#runtime-checkpoints}
 

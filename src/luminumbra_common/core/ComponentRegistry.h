@@ -51,6 +51,12 @@ struct ComponentCodec {
     // means that no entity has it. Runs after the entities exist; ignore an identity that is
     // not in the world.
     void (*decode)(void*, entt::registry&, std::span<const ComponentRecord>) noexcept = nullptr;
+    // For a codec whose rules are data: set this in place of validate, never both. It gets
+    // `state`, and can run on another thread while the values change, so it must only read
+    // what never changes there.
+    bool (*validate_with_state)(const void*,
+                                std::span<const ComponentRecord>,
+                                std::string&) = nullptr;
     bool operator==(const ComponentCodec&) const = default;
 };
 
