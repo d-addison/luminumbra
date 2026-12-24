@@ -187,12 +187,13 @@ struct AcousticSpatializer::Impl {
     std::array<AcousticPath, AcousticPathSolver::kMaxSources> solved{};
     std::atomic<std::uint64_t> solves{0};
     std::atomic<std::uint64_t> traces{0};
-    std::atomic<float> space_gain{1.0f};
+    std::atomic<float> space_gain{-1.0f}; // Below zero until a space has been traced.
     LatestValue<PathTable> table;
 
     // Audio thread.
     const PathTable* current = nullptr;
     float reverb_level = 1.0f;
+    bool in_space = false; // The first traced space is taken at once, later ones by steps.
     ListenerPose listener{};
     glm::vec3 right{1.0f, 0.0f, 0.0f};
     bool headphones = true;
@@ -497,8 +498,11 @@ void AcousticSpatializer::EndBlock(StereoMix mix) noexcept {
             impl.Mix(mix, 1.0f, 1.0f);
     }
 
+    const float space = impl.space_gain.load(std::memory_order_relaxed);
+    if (space >= 0.0f && !std::exchange(impl.in_space, true))
+        impl.reverb_level = space;
     const float from = impl.reverb_level;
-    impl.reverb_level += (impl.space_gain.load(std::memory_order_relaxed) - from) * kReverbGainStep;
+    impl.reverb_level += ((space >= 0.0f ? space : 1.0f) - from) * kReverbGainStep;
     float peak = 0.0f;
     for (const float sample : impl.send)
         peak = std::max(peak, std::abs(sample));

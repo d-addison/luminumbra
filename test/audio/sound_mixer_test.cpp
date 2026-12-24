@@ -176,7 +176,8 @@ TEST(SoundMixer, EachBusKeepsToItsCap) {
     torch["max_instances"] = 256;
     Json hit = OneShot("impact", {"tone_900"});
     hit["max_instances"] = 256;
-    auto mixer = Mixer({{"torch", torch}, {"hit", hit}});
+    auto mixer = Mixer({{"torch", torch}, {"hit", hit}},
+                       [](SoundMixerConfig& config) { config.bus_caps = {4, 24, 32, 12, 8, 8}; });
     for (std::uint64_t i = 0; i < 60; ++i) {
         mixer->Sustain(i + 1, At(*mixer, "torch"));
         mixer->Play(At(*mixer, "hit"));

@@ -1,6 +1,6 @@
 {
   "schema": "luminumbra.sound_events.v1",
-  "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. game-assets/sounds/1.0.0/clips/SOURCES.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
+  "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. data/audio/sound_sources.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
   "events": {
     "air_enclosed": {
       "role": "room_air",

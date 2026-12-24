@@ -235,7 +235,8 @@ TEST(SoundscapeSpace, RainAndWindChangeSteadilyThroughACaveMouth) {
             }
         }
         std::cout << band.low << " Hz: " << fastest << " dB/s at " << when << " s\n";
-        EXPECT_LT(fastest, 6.0) << band.low << " Hz at " << when << " s";
+        // The engine that the owner heard cuts in reached 6.2 here; this one stays near 3.
+        EXPECT_LT(fastest, 4.5) << band.low << " Hz at " << when << " s";
         const auto mean = [](auto from, auto to) {
             return std::accumulate(from, to, 0.0) / static_cast<double>(to - from);
         };
