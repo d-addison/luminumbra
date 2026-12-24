@@ -26,7 +26,7 @@
 #include "player/BodyBindings.h"
 #include "player/BodyCapture.h"
 #include "player/InputActions.h"
-#include "player/PlayerController.h"
+#include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
 #include "ui/Rml_UIManager.h"
 
@@ -301,9 +301,11 @@ protected:
         console_.Initialize(std::move(host));
 
         camera_ = std::make_unique<Luminumbra::Rendering::Camera>();
-        player_ =
-            std::make_unique<Luminumbra::Client::PlayerController>(window_, camera_.get(), nullptr);
-        player_->SetLiveInputGate([this](int key) { return router_.GameplayKeyAllowed(key); });
+        body::BodyState initial;
+        initial.key = {body::BodyKind::Avatar, 7, 1};
+        initial.session_epoch = 1;
+        initial.control_epoch = 1;
+        player_ = std::make_unique<Luminumbra::Client::LocalBodyHost>(*camera_, initial);
 
         bindings_.app = &app_;
         bindings_.router = &router_;
@@ -313,7 +315,6 @@ protected:
         bindings_.systemConfig = &config_;
         bindings_.windowState = &windowState_;
         bindings_.camera = &camera_;
-        bindings_.playerController = &player_;
         bindings_.uiManager = &uiManager_;
         bindings_.bodyCapture = &capture_;
         glfwSetWindowUserPointer(window_, &bindings_);
@@ -321,6 +322,13 @@ protected:
         Luminumbra::Client::App::RefreshInputOwnership(window_);
         ASSERT_EQ(router_.Owner(), Luminumbra::Client::App::InputOwner::Gameplay);
         ASSERT_TRUE(capture_.Open());
+    }
+
+    // Hands the callbacks to the live player. The bare capture then receives nothing.
+    void UsePlayer() {
+        bindings_.localBody = player_.get();
+        Luminumbra::Client::App::RefreshInputOwnership(window_);
+        ASSERT_TRUE(player_->GameplayAllowed());
     }
 
     void Key(int key, int action) {
@@ -372,7 +380,7 @@ protected:
     luminumbra::core::SystemConfig config_;
     Luminumbra::Client::App::WindowState windowState_;
     std::unique_ptr<Luminumbra::Rendering::Camera> camera_;
-    std::unique_ptr<Luminumbra::Client::PlayerController> player_;
+    std::unique_ptr<Luminumbra::Client::LocalBodyHost> player_;
     std::unique_ptr<Luminumbra::Client::Rml_UIManager> uiManager_;
     Luminumbra::Client::App::InputCallbackBindings bindings_;
     BodyCapture capture_;
@@ -712,6 +720,9 @@ TEST_F(BodyDeviceParity, ControllerBackRestoresPauseBeforeReturningToPlay) {
     OpenCallbacks();
     if (HasFatalFailure())
         return;
+    UsePlayer();
+    if (HasFatalFailure())
+        return;
     PadRig rig;
     const auto poll = [&] {
         const auto frame = rig.pad.Poll(Gate());
@@ -737,7 +748,41 @@ TEST_F(BodyDeviceParity, ControllerBackRestoresPauseBeforeReturningToPlay) {
     EXPECT_FALSE(app_.hud.paused);
     EXPECT_TRUE(router_.GameplayAllowed());
     poll();
-    EXPECT_TRUE(Seal().edges.empty());
+    EXPECT_TRUE(player_->TakeFeedback().empty());
+    EXPECT_TRUE(player_->Dispatch(1, [](const auto& intent) { return intent.edges.empty(); }));
+}
+
+// Codex, farming and photo keep their local owners; photo mode keeps the hands local.
+TEST_F(BodyDeviceParity, LocalOwnersKeepTheirCommands) {
+    OpenCallbacks();
+    if (HasFatalFailure())
+        return;
+    UsePlayer();
+    if (HasFatalFailure())
+        return;
+    auto& commands = player_->Commands();
+    const int key_jump = KeyOf(InputAction::Jump);
+    Tap(KeyOf(InputAction::ToggleCodex));
+    EXPECT_TRUE(commands.TakeHud().codex);
+    Tap(KeyOf(InputAction::FarmPlant));
+    Tap(KeyOf(InputAction::FarmHarvest));
+    EXPECT_EQ(commands.TakeFarming().count(), 2u);
+    EXPECT_TRUE(player_->TakeFeedback().empty()) << "codex and farm keys emit no body edges";
+    Tap(KeyOf(InputAction::TogglePhotoMode));
+    ASSERT_TRUE(commands.PhotoActive());
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+    Tap(KeyOf(InputAction::Shutter));
+    EXPECT_TRUE(commands.TakeHud().shutter);
+    Tap(key_jump);
+    EXPECT_TRUE(player_->TakeFeedback().empty()) << "photo tools own both hands and motion";
+    Tap(KeyOf(InputAction::TogglePhotoMode));
+    ASSERT_FALSE(commands.PhotoActive());
+    Tap(key_jump);
+    EXPECT_EQ(player_->TakeFeedback(),
+              (std::vector<BodyCaptureFeedback>{
+                  Fb(BodyCaptureFeedbackKind::Pending, InputAction::Jump, 1)}))
+        << "a fresh jump works after leaving photo tools";
 }
 
 TEST_F(BodyDeviceParity, DpiAndResizeReleaseASealedMouseHoldOnce) {
@@ -973,27 +1018,10 @@ TEST_F(BodyDeviceParity, Ownership) {
     capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
     (void)capture_.TakeFeedback();
 
-    // 8. Codex, farming and photo keep their local owners; photo mode keeps the hands local.
-    Tap(KeyOf(InputAction::ToggleCodex));
-    EXPECT_TRUE(player_->consume_codex_toggle());
-    Tap(KeyOf(InputAction::FarmPlant));
-    Tap(KeyOf(InputAction::FarmHarvest));
-    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "codex and farm keys emit no body edges";
-    Tap(KeyOf(InputAction::TogglePhotoMode));
-    ASSERT_TRUE(player_->photo_mode_active());
-    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
-    Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
-    Tap(KeyOf(InputAction::Shutter));
-    EXPECT_TRUE(player_->consume_shutter_request());
-    Tap(key_jump);
-    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "photo tools own both hands and motion";
-    EXPECT_FALSE(player_->CaptureReplaySnapshot().wantsToJump);
-    Tap(KeyOf(InputAction::TogglePhotoMode));
-    ASSERT_FALSE(player_->photo_mode_active());
+    // 8. A fresh jump works after the codex closed.
     Tap(key_jump);
     EXPECT_EQ(capture_.TakeFeedback(),
-              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}))
-        << "a fresh jump works after leaving photo tools";
+              (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}));
     (void)Seal();
 
     // 9. Capacity excess is refused visibly; nothing queued is evicted.

@@ -3131,7 +3131,7 @@ target_link_libraries(client_policy_test PRIVATE
     luminumbra_common
 )
 
-# Real key callback + ownership router + developer console + PlayerController: a one-shot
+# Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
@@ -3224,7 +3224,7 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
 endif()
 luminumbra_configure_first_party_target(gamepad_input_test)
 
-# Gamepad frames through the real PlayerController (hidden no-API window, no physics).
+# Gamepad frames through the real LocalBodyHost (no window, no physics).
 add_executable(gamepad_player_controller_test client/gamepad_player_controller_test.cpp)
 target_include_directories(gamepad_player_controller_test PRIVATE
     ../src ../src/luminumbra_client)

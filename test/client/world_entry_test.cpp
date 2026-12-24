@@ -1869,7 +1869,7 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
                                         "cancel_waterfall_adoption()",
                                         "clear_world(",
                                         "menu_backdrop_active = false",
-                                        "g_playerController.reset()",
+                                        "g_localPlayer.reset()",
                                         "release_player_controller()"}) {
             EXPECT_EQ(outside.find(destructive), std::string::npos) << region << destructive;
         }
@@ -1894,7 +1894,7 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
     const auto helper_end = source.find("\n    };", helper);
     ASSERT_NE(helper_end, std::string::npos);
     const auto helper_body = source.substr(helper, helper_end - helper);
-    EXPECT_NE(helper_body.find("g_playerController.reset()"), std::string::npos);
+    EXPECT_NE(helper_body.find("g_localPlayer.reset()"), std::string::npos);
 }
 
 } // namespace

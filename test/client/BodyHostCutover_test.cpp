@@ -55,7 +55,7 @@ protected:
         glfwSetWindowUserPointer(window, &bindings);
         RefreshInputOwnership(window);
         ASSERT_TRUE(host.GameplayAllowed());
-        // Noclip ships without a key, so give the host one to toggle with.
+        // An old settings file may still bind noclip. No key may toggle it.
         config.user().keybinds["ToggleNoclip"] = GLFW_KEY_V;
         host.ApplyKeyBindings(config);
     }
@@ -172,12 +172,14 @@ protected:
 
     void CheckNoclip() {
         const auto anchor = host.SavedSpawnAnchor();
-        Tap(GLFW_KEY_V);
+        EXPECT_FALSE(host.ToggleNoclip());
         host.ProfileDriveNoclip(1, {0, 1, 0});
         EXPECT_FALSE(host.Detached());
         EXPECT_EQ(host.GetPosition(), glm::vec3(0));
         permitted = true;
         Tap(GLFW_KEY_V);
+        ASSERT_FALSE(host.Detached()) << "a key toggled noclip";
+        ASSERT_TRUE(host.ToggleNoclip());
         ASSERT_TRUE(host.Detached());
         scroll_callback(window, 0, 4);
         EXPECT_FLOAT_EQ(host.SpeedMultiplier(), 4);

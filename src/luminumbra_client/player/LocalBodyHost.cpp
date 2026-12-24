@@ -61,9 +61,10 @@ void LocalBodyHost::ApplyInputEvent(InputAction action, int event) {
 }
 
 void LocalBodyHost::ProcessKeyInput(int code, int event) {
-    const bool detached = m_detached;
     for (std::size_t i = 0; i < m_keys.size(); ++i) {
-        if (code == GLFW_KEY_UNKNOWN || code != m_keys[i])
+        // Keyboard never toggles noclip, including a binding in saved settings.
+        if (code == GLFW_KEY_UNKNOWN || code != m_keys[i] ||
+            i == static_cast<std::size_t>(InputAction::ToggleNoclip))
             continue;
         if (event == GLFW_RELEASE) {
             m_keysDown.reset(i);
@@ -75,8 +76,6 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
             continue;
         m_keysDown.set(i);
         ApplyInputEvent(static_cast<InputAction>(i), event);
-        if (detached != m_detached)
-            return;
     }
     if (!m_detached)
         m_capture.OnKey(code, event);

@@ -6674,7 +6674,7 @@ int main(int argc, char* argv[]) {
                                    scenario_config.creature_slice_smoke()) &&
                                   scenario_ready)) &&
                                 g_camera;
-                            // PlayerController::Update may have moved g_camera back to
+                            // The body view may have moved g_camera back to
                             // the player this frame; the capture pose is reapplied later
                             // for rendering. Stream that same position now as well.
                             Luminumbra::BenchmarkPose::StreamingInputs streaming_in{};

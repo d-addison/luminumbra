@@ -1101,8 +1101,8 @@ readings. A generic joystick may lack either mapping. Each backend keeps one
 primary pad until disconnect. A reconnect, even between polls, starts a new
 connection. `GamepadInput` applies dead zones, rebinding and the keyboard
 gameplay gate. Held controls on a new pad or across UI capture stay suppressed
-until released or centred. Only the resulting `GamepadFrame` enters the
-existing `PlayerController` command path.
+until released or centred. Only the resulting `GamepadFrame` enters
+`LocalBodyHost`, which builds the body command for the next tick.
 
 ### Developer console
 
