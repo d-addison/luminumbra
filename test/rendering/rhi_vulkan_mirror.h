@@ -3,6 +3,7 @@
 #include "rhi_vulkan_pass_fixture.h"
 
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
 
 #include <glm/gtc/packing.hpp>
 
@@ -78,6 +79,12 @@ protected:
         GLint width = 0, height = 0, depth = 0, levels = 0, target = 0;
     };
 
+    // Of a registry image, or of one a compute pass owns.
+    GLuint gl_name(Rhi::TextureHandle handle) const {
+        const auto name = Resources::name(registry, handle);
+        return name ? name : Rhi::Gl::image_name(handle);
+    }
+
     Shape shape(GLuint name) const {
         Shape result;
         GLint internal = 0;
@@ -121,7 +128,7 @@ protected:
     // The same size, format, filtering, edges and contents on Vulkan.
     void mirror(Rhi::TextureHandle handle, const char* label) {
         SCOPED_TRACE(label);
-        const auto name = Resources::name(registry, handle);
+        const auto name = gl_name(handle);
         ASSERT_NE(name, 0u);
         const auto from = shape(name);
         ASSERT_TRUE(from.format);
@@ -175,7 +182,7 @@ protected:
 
     // Copies the current OpenGL contents again, so both start a pass alike.
     void refresh(Rhi::TextureHandle handle) {
-        const auto name = Resources::name(registry, handle);
+        const auto name = gl_name(handle);
         const auto from = shape(name);
         ASSERT_TRUE(from.format);
         for (int level = 0; level < from.levels; ++level)
@@ -184,13 +191,13 @@ protected:
     }
 
     std::vector<float> gl_values(Rhi::TextureHandle handle) const {
-        const auto name = Resources::name(registry, handle);
+        const auto name = gl_name(handle);
         const auto from = shape(name);
         return from.format ? channels(gl_bytes(name, from), from.format->layout)
                            : std::vector<float>{};
     }
     std::vector<float> vulkan_values(Rhi::TextureHandle handle) {
-        const auto from = shape(Resources::name(registry, handle));
+        const auto from = shape(gl_name(handle));
         auto* image = draws->texture(handle);
         EXPECT_TRUE(image);
         if (!image || !from.format)

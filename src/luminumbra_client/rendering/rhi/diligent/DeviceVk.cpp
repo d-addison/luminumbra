@@ -3,6 +3,7 @@
 #include "DebugOutput.h"
 #include "EngineFactoryVk.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <exception>
@@ -244,16 +245,28 @@ RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
     return texture;
 }
 
-std::vector<std::byte> DeviceVk::read(ITexture& texture, std::size_t texel_bytes) {
+std::vector<std::byte>
+DeviceVk::read(ITexture& texture, std::size_t texel_bytes, std::uint32_t level) {
     auto desc = texture.GetDesc();
-    const std::size_t row = desc.Width * texel_bytes;
-    const std::size_t rows = desc.Height;
+    if (level >= desc.MipLevels)
+        return {};
+    const bool volume = desc.Type == RESOURCE_DIM_TEX_3D;
     desc.Name = "Readback";
+    desc.Type = volume ? RESOURCE_DIM_TEX_3D : RESOURCE_DIM_TEX_2D;
+    desc.Width = std::max(desc.Width >> level, 1u);
+    desc.Height = std::max(desc.Height >> level, 1u);
+    if (volume)
+        desc.Depth = std::max(desc.Depth >> level, 1u);
+    else
+        desc.ArraySize = 1;
     desc.MipLevels = 1;
     desc.Usage = USAGE_STAGING;
     desc.BindFlags = BIND_NONE;
     desc.CPUAccessFlags = CPU_ACCESS_READ;
     desc.MiscFlags = MISC_TEXTURE_FLAG_NONE;
+    const std::size_t row = desc.Width * texel_bytes;
+    const std::size_t rows = desc.Height;
+    const std::size_t slices = volume ? desc.Depth : 1;
     RefCntAutoPtr<ITexture> staging;
     device_->CreateTexture(desc, nullptr, &staging);
     if (!staging)
@@ -262,6 +275,7 @@ std::vector<std::byte> DeviceVk::read(ITexture& texture, std::size_t texel_bytes
     context_->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
     CopyTextureAttribs copy;
     copy.pSrcTexture = &texture;
+    copy.SrcMipLevel = level;
     copy.pDstTexture = staging;
     copy.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
     copy.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
@@ -271,13 +285,39 @@ std::vector<std::byte> DeviceVk::read(ITexture& texture, std::size_t texel_bytes
     context_->MapTextureSubresource(staging, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, mapped);
     if (!mapped.pData)
         return {};
-    std::vector<std::byte> pixels(row * rows);
-    for (std::size_t y = 0; y < rows; ++y)
-        std::memcpy(pixels.data() + y * row,
-                    static_cast<const std::byte*>(mapped.pData) + y * mapped.Stride,
-                    row);
+    std::vector<std::byte> pixels(row * rows * slices);
+    for (std::size_t z = 0; z < slices; ++z)
+        for (std::size_t y = 0; y < rows; ++y)
+            std::memcpy(pixels.data() + (z * rows + y) * row,
+                        static_cast<const std::byte*>(mapped.pData) + z * mapped.DepthStride +
+                            y * mapped.Stride,
+                        row);
     context_->UnmapTextureSubresource(staging, 0, 0);
     return pixels;
+}
+
+std::vector<std::byte> DeviceVk::read(IBuffer& buffer) {
+    BufferDesc desc;
+    desc.Name = "Readback";
+    desc.Size = buffer.GetDesc().Size;
+    desc.Usage = USAGE_STAGING;
+    desc.CPUAccessFlags = CPU_ACCESS_READ;
+    RefCntAutoPtr<IBuffer> staging;
+    device_->CreateBuffer(desc, nullptr, &staging);
+    if (!staging)
+        return {};
+    context_->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+    constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    context_->CopyBuffer(&buffer, 0, transition, staging, 0, desc.Size, transition);
+    context_->WaitForIdle();
+    void* mapped = nullptr;
+    context_->MapBuffer(staging, MAP_READ, MAP_FLAG_DO_NOT_WAIT, mapped);
+    if (!mapped)
+        return {};
+    std::vector<std::byte> bytes(static_cast<std::size_t>(desc.Size));
+    std::memcpy(bytes.data(), mapped, bytes.size());
+    context_->UnmapBuffer(staging, MAP_READ);
+    return bytes;
 }
 
 void DeviceVk::finish() {

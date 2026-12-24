@@ -2254,10 +2254,12 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     # and Vulkan. The backend sources stay out of luminumbra_client until the
     # client can select them.
     add_executable(rhi_vulkan_pass_test
+        rendering/rhi_vulkan_compute_test.cpp
         rendering/rhi_vulkan_device_test.cpp
         rendering/rhi_vulkan_pass_test.cpp
         rendering/rhi_vulkan_profiling_test.cpp
         rendering/rhi_vulkan_scene_test.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp

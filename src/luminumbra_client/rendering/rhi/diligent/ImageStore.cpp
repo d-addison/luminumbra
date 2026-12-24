@@ -1,6 +1,7 @@
 #include "ImageStore.h"
 
 #include "../../RenderResourceRegistry.h"
+#include "../Compute.h"
 
 #include "GraphicsAccessories.hpp"
 #include "TextureView.h"
@@ -166,7 +167,7 @@ bool ImageStore::create(TextureHandle handle,
     // Vulkan promises storage use of these formats on every driver.
     if (storage)
         desc.BindFlags |= BIND_UNORDERED_ACCESS;
-    Image image{handle, {}, {}};
+    Image image{handle, {}, {}, false};
     device_.device().CreateTexture(desc, nullptr, &image.texture);
     if (!image.texture)
         return false;
@@ -183,6 +184,38 @@ bool ImageStore::create(TextureHandle handle,
     if (!sampler || !image.view)
         return false;
     image.view->SetSampler(sampler);
+    store(images_, std::move(image));
+    return true;
+}
+
+bool ImageStore::create(TextureHandle handle, const ImageDesc& source, const char* label) {
+    const bool volume = source.dimension == ViewDimension::Volume3D;
+    if (!handle || source.dimension == ViewDimension::Array2D || !source.width || !source.height ||
+        !source.depth || !source.levels || (volume ? source.levels != 1 : source.depth != 1))
+        return false;
+    Diligent::TextureDesc desc;
+    desc.Name = label;
+    desc.Type = volume ? RESOURCE_DIM_TEX_3D : RESOURCE_DIM_TEX_2D;
+    desc.Width = source.width;
+    desc.Height = source.height;
+    desc.Depth = source.depth;
+    desc.MipLevels = source.levels;
+    desc.Format =
+        source.format == ImageFormat::R32Float ? TEX_FORMAT_R32_FLOAT : TEX_FORMAT_RGBA16_FLOAT;
+    desc.Usage = USAGE_DEFAULT;
+    desc.BindFlags = BIND_SHADER_RESOURCE | BIND_UNORDERED_ACCESS;
+    Image image{handle, {}, {}, true};
+    device_.device().CreateTexture(desc, nullptr, &image.texture);
+    if (!image.texture)
+        return false;
+    TextureViewDesc view;
+    view.Name = label;
+    view.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+    image.texture->CreateView(view, &image.view);
+    if (!image.view)
+        return false;
+    // Volumes are read smoothly and pyramids by exact level, as on OpenGL.
+    image.view->SetSampler(sampler(volume ? Filter::Linear : Filter::Nearest, Wrap::Clamp));
     store(images_, std::move(image));
     return true;
 }
@@ -218,7 +251,7 @@ void ImageStore::bind(TextureHandle handle, ITexture& texture, Filter filter, Wr
     TextureViewDesc desc;
     desc.Name = "Fullscreen input";
     desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
-    Image image{handle, Ref<ITexture>(&texture), {}};
+    Image image{handle, Ref<ITexture>(&texture), {}, false};
     texture.CreateView(desc, &image.view);
     if (image.view)
         image.view->SetSampler(sampler(filter, wrap));

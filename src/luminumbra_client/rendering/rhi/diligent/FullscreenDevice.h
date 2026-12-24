@@ -2,6 +2,7 @@
 
 #include "../GraphicsDevice.h"
 #include "../Program.h"
+#include "ComputeStore.h"
 #include "DeviceVk.h"
 #include "ImageStore.h"
 #include "VulkanGlsl.h"
@@ -22,7 +23,8 @@ namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 // so each one is first tied to the Vulkan object that stands for it. A handle names
 // one generation, so a reloaded program or recreated image must be tied again.
 //
-// Every fullscreen state is implemented except those that need a window. Anything
+// Every fullscreen state is implemented except those that need a window, and so is
+// compute. Draws with an index buffer are not. Anything
 // else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -55,6 +57,9 @@ public:
     Diligent::ITexture* texture(TextureHandle handle) const;
     ImageStore& images() {
         return images_;
+    }
+    ComputeStore& compute() {
+        return compute_;
     }
 
     Capabilities capabilities() const override;
@@ -196,6 +201,7 @@ private:
 
     DeviceVk& device_;
     ImageStore images_;
+    ComputeStore compute_;
     std::vector<Program> programs_;
     std::vector<Geometry> geometry_;
     Program scaled_copy_; // Built on first use.

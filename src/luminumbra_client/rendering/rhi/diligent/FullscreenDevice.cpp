@@ -4,9 +4,9 @@
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
 #include "../WaterDraw.h"
+#include "GlslShader.h"
 #include "GpuTimestamps.h"
 
-#include "Shader.h"
 #include "ShaderResourceBinding.h"
 #include "TextureView.h"
 
@@ -112,33 +112,12 @@ bool covers(const ITexture& texture, Extent extent) {
     return extent.width && extent.height && extent.width <= desc.Width &&
            extent.height <= desc.Height;
 }
-
-RefCntAutoPtr<IShader>
-compile(IRenderDevice& device, SHADER_TYPE type, const std::string& source, std::string& error) {
-    ShaderCreateInfo info;
-    // Verbatim keeps the version line and the numbers the rewrite chose.
-    info.SourceLanguage = SHADER_SOURCE_LANGUAGE_GLSL_VERBATIM;
-    info.Desc.Name = type == SHADER_TYPE_VERTEX ? "Fullscreen vertex" : "Fullscreen fragment";
-    info.Desc.ShaderType = type;
-    info.Source = source.c_str();
-    info.SourceLength = source.size();
-    info.EntryPoint = "main";
-    RefCntAutoPtr<IShader> shader;
-    RefCntAutoPtr<IDataBlob> output;
-    device.CreateShader(info, &shader, &output);
-    if (!shader) {
-        error = std::string(info.Desc.Name) + " did not compile";
-        if (output && output->GetSize())
-            error += ": " + std::string(static_cast<const char*>(output->GetConstDataPtr()),
-                                        output->GetSize());
-    }
-    return shader;
-}
 } // namespace
 
 FullscreenDevice::FullscreenDevice(DeviceVk& device)
     : device_(device)
-    , images_(device) {}
+    , images_(device)
+    , compute_(device, images_) {}
 
 Capabilities FullscreenDevice::capabilities() const {
     // Vulkan promises at least sixteen samplers per stage. Diligent hides the limit.
@@ -173,9 +152,11 @@ bool FullscreenDevice::link(Program& program, std::string& error) {
         return false;
     }
     auto& device = device_.device();
-    program.vertex = compile(device, SHADER_TYPE_VERTEX, program.source.vertex, error);
+    program.vertex =
+        compile_glsl(device, SHADER_TYPE_VERTEX, "Fullscreen vertex", program.source.vertex, error);
     if (program.vertex)
-        program.fragment = compile(device, SHADER_TYPE_PIXEL, program.source.fragment, error);
+        program.fragment = compile_glsl(
+            device, SHADER_TYPE_PIXEL, "Fullscreen fragment", program.source.fragment, error);
     if (!program.vertex || !program.fragment)
         return false;
     program.values = program.source.defaults;
@@ -803,8 +784,13 @@ constexpr const char* unavailable = "this operation is not implemented on Vulkan
 bool FullscreenDevice::draw_ui(const UiDraw&) {
     return refuse(unavailable);
 }
-bool FullscreenDevice::dispatch(const ComputeDispatch&) {
-    return refuse(unavailable);
+bool FullscreenDevice::dispatch(const ComputeDispatch& command) {
+    std::string reason;
+    if (!compute_.dispatch(command, reason))
+        return refuse(std::move(reason));
+    refusal_.clear();
+    ++draws_;
+    return true;
 }
 bool FullscreenDevice::draw_shadow(const ShadowDraw&) {
     return refuse(unavailable);

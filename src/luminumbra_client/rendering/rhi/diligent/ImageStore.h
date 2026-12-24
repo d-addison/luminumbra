@@ -13,7 +13,10 @@
 
 namespace Luminumbra::Rendering {
 struct TextureDesc;
+namespace Rhi {
+struct ImageDesc;
 }
+} // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 
@@ -59,6 +62,7 @@ public:
         TextureHandle handle;
         Ref<Diligent::ITexture> texture;
         Ref<Diligent::ITextureView> view; // Carries the sampler.
+        bool storage = false;             // Compute may write it.
     };
     struct Target {
         TargetHandle handle;
@@ -70,6 +74,8 @@ public:
     // An empty image that the same description would give on OpenGL. False if the
     // format, or a filter that needs levels the image lacks, has no equivalent.
     bool create(TextureHandle handle, const TextureDesc& desc, std::uint32_t levels = 1);
+    // What a compute pass writes. The levels start undefined, as on OpenGL.
+    bool create(TextureHandle handle, const ImageDesc& desc, const char* label);
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
