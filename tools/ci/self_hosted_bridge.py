@@ -92,7 +92,8 @@ class GitHub:
             "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
             "User-Agent": "luminumbra-runner-bridge", "X-GitHub-Api-Version": "2022-11-28"})
         try:
-            with self.opener.open(request, timeout=REQUEST_SECONDS) as response:
+            fetch = self.opener.open
+            with fetch(request, timeout=REQUEST_SECONDS) as response:
                 require(response.status == 200, "unexpected API status")
                 data = response.read(MAX_RESPONSE + 1)
             require(len(data) <= MAX_RESPONSE, "oversized API response")
