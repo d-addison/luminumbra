@@ -23,7 +23,18 @@ public:
     virtual void unlink(ProgramHandle program) = 0;
     virtual bool
     keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) = 0;
+    virtual bool keep_scene_mesh(GeometryHandle handle, const SceneMesh& mesh) = 0;
+    virtual bool keep_plants(GeometryHandle mesh,
+                             Diligent::IBuffer& vertices,
+                             std::uint32_t vertex_count,
+                             std::span<const std::uint32_t> indices) = 0;
     virtual void drop_mesh(GeometryHandle mesh) = 0;
+    virtual bool
+    bind_commands(BufferHandle handle, GeometryHandle mesh, std::span<const ArrayRange> ranges) = 0;
+    virtual bool bind_commands(BufferHandle handle,
+                               GeometryHandle mesh,
+                               std::span<const IndexedRange> ranges) = 0;
+    virtual void drop_commands(BufferHandle handle) = 0;
     virtual bool
     keep_ground(GeometryHandle mesh, std::uint32_t vertices, std::uint32_t indices) = 0;
     virtual bool fill_ground(GeometryHandle mesh,
@@ -61,6 +72,13 @@ public:
     TargetHandle create_target(const TargetImages& images) override;
     TargetHandle create_open_target() override;
     GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) override;
+    GeometryHandle create_scene_mesh(const SceneMesh& mesh) override;
+    GeometryHandle create_plants(BufferHandle vertices,
+                                 std::uint32_t vertex_count,
+                                 std::span<const std::uint32_t> indices) override;
+    BufferHandle create_commands(GeometryHandle mesh, std::span<const ArrayRange> ranges) override;
+    BufferHandle create_commands(GeometryHandle mesh,
+                                 std::span<const IndexedRange> ranges) override;
     GeometryHandle create_ground(std::uint32_t vertices, std::uint32_t indices) override;
     bool write(GeometryHandle ground,
                std::uint32_t first_vertex,
@@ -137,6 +155,9 @@ private:
     bool made(GeometryHandle mesh) const override {
         return handles_.find(mesh) != nullptr;
     }
+
+    template<class Range>
+    BufferHandle keep_commands(GeometryHandle mesh, std::span<const Range> ranges);
 
     DeviceVk& device_;
     RasterStorage& raster_;

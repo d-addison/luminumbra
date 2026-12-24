@@ -361,6 +361,8 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Readback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/RegionDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneMesh.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticImages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShadowDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainDraw.cpp

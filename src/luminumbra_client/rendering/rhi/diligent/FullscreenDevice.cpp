@@ -391,9 +391,6 @@ bool FullscreenDevice::keep_mesh(GeometryHandle mesh,
     const std::span<const std::byte> buffers[] = {std::as_bytes(corners)};
     return bind_mesh(mesh, layout, buffers);
 }
-void FullscreenDevice::drop_mesh(GeometryHandle mesh) {
-    std::erase_if(geometry_, [&](const Geometry& known) { return known.handle == mesh; });
-}
 
 bool FullscreenDevice::bind_depth(DepthHandle handle, TextureHandle depth) {
     auto* image = texture(depth);

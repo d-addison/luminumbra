@@ -274,6 +274,11 @@ bool FullscreenDevice::plan_scene(const SceneDraw& draw, Program& program, Steps
                 break;
             case SceneBlend::SourceAlpha:
                 blend(i, BLEND_FACTOR_SRC_ALPHA, BLEND_FACTOR_INV_SRC_ALPHA);
+                // The marks on the ground keep the roughness in the alpha of the albedo.
+                if (draw.target.destination == SceneDestination::InheritedStage) {
+                    state.blending[i].source_alpha = BLEND_FACTOR_ZERO;
+                    state.blending[i].destination_alpha = BLEND_FACTOR_ONE;
+                }
                 break;
             case SceneBlend::SourceAlphaAdditive:
                 blend(i, BLEND_FACTOR_SRC_ALPHA, BLEND_FACTOR_ONE);

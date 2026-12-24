@@ -3,7 +3,9 @@
 #include "../ShaderReflection.h"
 #include "Compute.h"
 #include "Program.h"
+#include "luminumbra_common/animation/MorphMesh.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -16,11 +18,14 @@ struct VoxelVertex;
 }
 namespace Luminumbra::Rendering {
 struct RenderbufferDesc;
+struct StaticTextureBinding;
 struct TextureDesc;
 } // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering::Rhi {
 
+struct ArrayRange;
+struct IndexedRange;
 struct PixelRead;
 
 // The images that a target draws to, in the order of the outputs.
@@ -42,6 +47,18 @@ struct LayeredImage {
 enum class MeshShape {
     TexturedStrip, // Position in three floats, then two for UV. One triangle strip.
     Triangles      // Position only. Three corners for each triangle.
+};
+
+// A mesh of the scene that never changes. Whoever makes one has checked that the parts fit.
+struct SceneMesh {
+    std::uint32_t vertices = 0;
+    std::span<const std::byte> data; // Vertex or SkinnedVertex. Empty: the program makes them.
+    bool skinned = false;
+    std::span<const std::uint32_t> indices;
+    std::span<const std::array<std::uint8_t, 4>> wind;
+    std::span<const luminumbra::animation::MorphDelta> morph; // One target after the other.
+    const StaticTextureBinding* base = nullptr;               // Null without an image.
+    const StaticTextureBinding* emission = nullptr;
 };
 
 // The objects that passes own on a device other than OpenGL. The owners in Compute.h and
@@ -90,6 +107,16 @@ public:
     // Has no images of its own. A resolve names the ones it writes.
     virtual TargetHandle create_open_target() = 0;
     virtual GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) = 0;
+    virtual GeometryHandle create_scene_mesh(const SceneMesh& mesh) = 0;
+    // Plants keep their vertices in a buffer that compute passes may change.
+    virtual GeometryHandle create_plants(BufferHandle vertices,
+                                         std::uint32_t vertex_count,
+                                         std::span<const std::uint32_t> indices) = 0;
+    // Draws of one mesh. Each must fit it.
+    virtual BufferHandle create_commands(GeometryHandle mesh,
+                                         std::span<const ArrayRange> ranges) = 0;
+    virtual BufferHandle create_commands(GeometryHandle mesh,
+                                         std::span<const IndexedRange> ranges) = 0;
     // Room for ground or water that arrives piece by piece. The contents start undefined.
     virtual GeometryHandle create_ground(std::uint32_t vertices, std::uint32_t indices) = 0;
     // In the order of the draws: those that came before still see what they replace, so

@@ -4,11 +4,13 @@
 #include "../../ScentFieldRenderMirror.h"
 #include "../../TraceFieldRenderMirror.h"
 #include "../DrawResources.h"
+#include "../PassResources.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 
 #include <array>
 #include <glad/glad.h>
+#include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -20,6 +22,7 @@ struct DecalDraw::Storage {
     RenderResourceRegistry resources;
     TextureHandle scent;
     TextureHandle traces;
+    std::vector<Vec4> trace_texels; // Only without OpenGL, where an image is written whole.
     std::array<SampledTexture, 3> samples{};
 };
 
@@ -64,14 +67,19 @@ void DecalDraw::update_scent(const ScentFieldRenderMirror& mirror) {
                              "ground_decal.scent_rg16f",
                              ColorUse::Sampled);
     }
-    const auto texture = Gl::Resources::name(registry, scent);
-    if (!texture)
-        return;
-    // Supply original float pairs so conversion to RG16F stays with the driver.
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, mirror.cells, mirror.cells, GL_RG, GL_FLOAT, mirror.rg.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
+    if (auto* device = PassResources::owner(scent)) {
+        if (!device->write(scent, mirror.rg))
+            return;
+    } else {
+        const auto texture = Gl::Resources::name(registry, scent);
+        if (!texture)
+            return;
+        // Supply original float pairs so conversion to RG16F stays with the driver.
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexSubImage2D(
+            GL_TEXTURE_2D, 0, 0, 0, mirror.cells, mirror.cells, GL_RG, GL_FLOAT, mirror.rg.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
     origin_ = {mirror.origin_x, mirror.origin_z};
     const float span = static_cast<float>(n) * mirror.cell_size;
     inverse_span_ = span > 0.f ? 1.f / span : 0.f;
@@ -101,6 +109,16 @@ TraceView DecalDraw::update_traces(const TraceFieldRenderMirror& mirror) {
                               Sampling::Nearest,
                               "ground_decal.traces",
                               ColorUse::Sampled);
+    if (auto* device = PassResources::owner(traces)) {
+        auto& texels = storage_->trace_texels;
+        if (initialize)
+            texels.assign(std::size_t{size} * size, Vec4(0.0f));
+        for (const auto& [index, texel] : mirror.updates())
+            texels[static_cast<std::size_t>(index)] = texel;
+        traces_active_ = (!initialize && mirror.updates().empty()) ||
+                         device->write(traces, {&texels[0].x, texels.size() * 4});
+        return traces_active_ ? TraceView{&mirror, &registry, traces} : TraceView{};
+    }
     const auto texture = Gl::Resources::name(registry, traces);
     traces_active_ = texture != 0;
     if (!traces_active_)
@@ -118,23 +136,29 @@ DecalDraw::prepare(const RenderContext& ctx,
                    ProgramHandle program,
                    std::optional<GBufferDiagnosticAttachment>& diagnostic_attachment,
                    bool traces) {
+    const bool vulkan = without_opengl();
     if (!(traces ? traces_active_ : active_) || !storage_ || !storage_->triangle.handle() ||
-        !Gl::program_name(program))
+        (vulkan ? !program || !ctx.gbuffer_fbo : !Gl::program_name(program)))
         return {};
     if (!ctx.registry)
         return {};
     auto& registry = *ctx.registry;
     const bool direct = !ctx.gbuffer_fbo;
-    const auto target = Gl::Resources::inherited_target(registry, direct ? nullptr : ctx.registry);
+    const auto target =
+        vulkan ? ctx.gbuffer_fbo
+               : Gl::Resources::inherited_target(registry, direct ? nullptr : ctx.registry);
     if (!target || (!direct && ctx.gbuffer_fbo != target))
         return {};
     const auto inputs = draw_inputs(ctx, registry);
     const auto depth = inputs.shared.sampled_depth;
-    const auto field = Gl::Resources::import_texture(
-        registry,
-        traces ? "decal.traces" : "decal.scent",
-        Gl::Resources::name(storage_->resources, traces ? storage_->traces : storage_->scent));
-    if (!registry.valid(inputs.position) || !registry.valid(field) ||
+    const auto own = traces ? storage_->traces : storage_->scent;
+    const auto field =
+        vulkan ? own
+               : Gl::Resources::import_texture(registry,
+                                               traces ? "decal.traces" : "decal.scent",
+                                               Gl::Resources::name(storage_->resources, own));
+    if (!registry.valid(inputs.position) ||
+        !(vulkan ? storage_->resources : registry).valid(field) ||
         (depth ? !registry.valid(depth) : (!direct || ctx.far_world_ladder)))
         return {};
     // Reflection order differs from the legacy binding order.
@@ -154,6 +178,14 @@ DecalDraw::prepare(const RenderContext& ctx,
                    false,
                    Cull::None,
                    traces ? SceneBlend::SourceAlpha : SceneBlend::SourceAlphaAdditive};
+    if (vulkan) {
+        draw.target.first_color = 2;
+        if (const auto* capture = GBufferDiagnosticCapture::Current()) {
+            diagnostic_attachment.emplace(target, DiagnosticExtent{extent.width, extent.height});
+            draw.target.diagnostic_ids = static_cast<bool>(capture->attached_target());
+        }
+        return draw;
+    }
     GLint output = 0;
     glGetIntegerv(GL_DRAW_BUFFER0, &output);
     // A direct single-color host may supply a standalone albedo target.

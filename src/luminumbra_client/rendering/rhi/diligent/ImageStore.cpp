@@ -399,6 +399,10 @@ bool ImageStore::clear(TextureHandle handle, float value) {
 }
 
 void ImageStore::bind(TextureHandle handle, ITexture& texture, Filter filter, Wrap wrap) {
+    bind(handle, texture, sampler(filter, wrap));
+}
+
+void ImageStore::bind(TextureHandle handle, ITexture& texture, ISampler* sampler) {
     // A view of its own, because the sampler belongs to the view.
     TextureViewDesc desc;
     desc.Name = "Fullscreen input";
@@ -406,7 +410,7 @@ void ImageStore::bind(TextureHandle handle, ITexture& texture, Filter filter, Wr
     Image image{handle, Ref<ITexture>(&texture), {}, false};
     texture.CreateView(desc, &image.view);
     if (image.view)
-        image.view->SetSampler(sampler(filter, wrap));
+        image.view->SetSampler(sampler);
     store(images_, std::move(image));
 }
 

@@ -1,6 +1,7 @@
 #include "PassStorage.h"
 
 #include "../../RenderResourceRegistry.h"
+#include "../SceneDraw.h"
 
 #include "GraphicsAccessories.hpp"
 
@@ -192,6 +193,47 @@ GeometryHandle PassStorage::create_mesh(MeshShape shape, std::span<const float> 
     return {};
 }
 
+GeometryHandle PassStorage::create_scene_mesh(const SceneMesh& mesh) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Geometry>(1);
+    if (raster_.keep_scene_mesh(handle, mesh))
+        return handle;
+    handles_.retire(handle);
+    return {};
+}
+
+GeometryHandle PassStorage::create_plants(BufferHandle vertices,
+                                          std::uint32_t vertex_count,
+                                          std::span<const std::uint32_t> indices) {
+    const auto* storage = made(vertices) ? compute_.find(vertices) : nullptr;
+    if (!storage || storage->usage != BufferUsage::Vertex || !device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Geometry>(1);
+    if (raster_.keep_plants(handle, *storage->buffer, vertex_count, indices))
+        return handle;
+    handles_.retire(handle);
+    return {};
+}
+
+template<class Range>
+BufferHandle PassStorage::keep_commands(GeometryHandle mesh, std::span<const Range> ranges) {
+    if (!made(mesh) || !device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert_buffer(1, ranges.size_bytes());
+    if (raster_.bind_commands(handle, mesh, ranges))
+        return handle;
+    handles_.retire(handle);
+    return {};
+}
+BufferHandle PassStorage::create_commands(GeometryHandle mesh, std::span<const ArrayRange> ranges) {
+    return keep_commands(mesh, ranges);
+}
+BufferHandle PassStorage::create_commands(GeometryHandle mesh,
+                                          std::span<const IndexedRange> ranges) {
+    return keep_commands(mesh, ranges);
+}
+
 GeometryHandle PassStorage::create_ground(std::uint32_t vertices, std::uint32_t indices) {
     if (!device_.loss().empty())
         return {};
@@ -338,6 +380,7 @@ void PassStorage::release(BufferHandle buffer) {
     if (!made(buffer))
         return;
     handles_.retire(buffer);
+    raster_.drop_commands(buffer);
     compute_.erase(buffer);
 }
 

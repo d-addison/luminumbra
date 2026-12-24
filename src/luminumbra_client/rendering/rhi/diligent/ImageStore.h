@@ -102,6 +102,8 @@ public:
     // Every channel of every layer. Only for a flat color image that targets can hold.
     bool clear(TextureHandle handle, float value);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
+    // With a sampler that no description here can name.
+    void bind(TextureHandle handle, Diligent::ITexture& texture, Diligent::ISampler* sampler);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
     void bind(DepthHandle handle, Diligent::ITexture& depth);
     // Forgets the handle. Commands already recorded keep the image alive.

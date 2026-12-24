@@ -145,11 +145,12 @@ public:
     // A draw of so many vertices that the program makes from their number alone.
     bool bind_generated(GeometryHandle handle, std::uint32_t vertices);
     // Draws kept in a buffer. Each must fit the geometry, which must be tied first.
-    bool
-    bind_commands(BufferHandle handle, GeometryHandle geometry, std::span<const ArrayRange> ranges);
     bool bind_commands(BufferHandle handle,
                        GeometryHandle geometry,
-                       std::span<const IndexedRange> ranges);
+                       std::span<const ArrayRange> ranges) override;
+    bool bind_commands(BufferHandle handle,
+                       GeometryHandle geometry,
+                       std::span<const IndexedRange> ranges) override;
     // The images a mesh brings along. The mesh must be tied first; either may be empty.
     bool bind_mesh_maps(GeometryHandle handle, TextureHandle base, TextureHandle emission);
     // The joint matrices kept from the frame before, the whole buffer. A skinned draw
@@ -300,6 +301,7 @@ private:
         std::uint32_t vertex_count = 0;
         std::uint32_t lowest = 0, highest = 0; // The indices found when it was tied.
         TextureHandle base{}, emission{};
+        bool owns_maps = false; // Nobody else knows the two images.
     };
     // One draw or copy with nothing left to decide. Recording it cannot fail.
     struct Step {
@@ -434,7 +436,14 @@ private:
               std::string& error) override;
     void unlink(ProgramHandle program) override;
     bool keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) override;
+    bool keep_scene_mesh(GeometryHandle handle, const SceneMesh& mesh) override;
+    TextureHandle keep_map(const StaticTextureBinding& map);
+    bool keep_plants(GeometryHandle mesh,
+                     Diligent::IBuffer& vertices,
+                     std::uint32_t vertex_count,
+                     std::span<const std::uint32_t> indices) override;
     void drop_mesh(GeometryHandle mesh) override;
+    void drop_commands(BufferHandle handle) override;
     bool keep_ground(GeometryHandle mesh, std::uint32_t vertices, std::uint32_t indices) override;
     bool fill_ground(GeometryHandle mesh,
                      std::uint32_t first_vertex,

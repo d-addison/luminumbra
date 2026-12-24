@@ -1,79 +1,21 @@
 // Diagnostic captures on Vulkan: which draw owns each pixel, and the images beside it.
-#include "luminumbra_client/core/IsolationConfig.h"
-#include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
-#include "luminumbra_client/rendering/GBufferTargets.h"
-#include "luminumbra_client/rendering/Mesh.h"
-#include "luminumbra_client/rendering/RenderContext.h"
-#include "luminumbra_client/rendering/RenderResourceRegistry.h"
-#include "luminumbra_client/rendering/Shader.h"
-#include "luminumbra_client/rendering/passes/GBufferPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
-#include "luminumbra_common/components/CoreComponents.h"
 #include "rendering/rhi/DiagnosticTargets.h"
-#include "rendering/rhi/PassResources.h"
-#include "rendering/rhi/diligent/FullscreenDevice.h"
-#include "vulkan_test_messages.h"
+#include "vulkan_scene_fixture.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <map>
-#include <optional>
 
 namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::Rendering;
-namespace Vk = Luminumbra::Rendering::Rhi::DiligentBackend;
-using Texel = std::array<std::uint8_t, 4>;
 
-class RhiVulkanDiagnostic : public testing::Test {
+class RhiVulkanDiagnostic : public VulkanTest::VulkanScene {
 protected:
-    static constexpr unsigned wide = 64, high = 32;
     static constexpr DiagnosticExtent extent{wide, high};
-
-    void SetUp() override {
-        auto made = VulkanTest::validated();
-        device = std::move(made.device);
-        ASSERT_TRUE(device) << VulkanTest::joined(made.snapshot);
-        draws = std::make_unique<Vk::FullscreenDevice>(*device);
-        scope.emplace(*draws);
-        registry.emplace();
-        context.camera = &camera;
-        context.registry = &*registry;
-        context.screen_width = context.internal_width = wide;
-        context.screen_height = context.internal_height = high;
-    }
-    void TearDown() override {
-        registry.reset();
-        scope.reset();
-        draws.reset();
-        VulkanTest::expect_clean(device);
-    }
-
-    // Layers of one flat value each.
-    template<class T>
-    Rhi::TextureHandle image(const char* name,
-                             Rhi::StorageFormat format,
-                             const std::vector<T>& layers,
-                             unsigned width = 1,
-                             unsigned height = 1) {
-        TextureDesc desc;
-        desc.width = width;
-        desc.height = height;
-        desc.layers = static_cast<u32>(layers.size());
-        desc.format = format;
-        desc.min_filter = desc.mag_filter = Rhi::SamplerFilter::Nearest;
-        const auto handle = registry->create_texture(name, desc);
-        EXPECT_TRUE(handle) << name;
-        for (std::size_t layer = 0; layer < layers.size(); ++layer) {
-            const std::vector<T> texels(std::size_t{width} * height, layers[layer]);
-            EXPECT_TRUE(Rhi::PassResources::current()->write(
-                handle, 0, static_cast<u32>(layer), std::as_bytes(std::span(texels))))
-                << name;
-        }
-        return handle;
-    }
 
     // How many pixels each draw owns. Every one of them must be in the table.
     static std::map<u32, unsigned> owners(const std::vector<DiagnosticId>& pixels,
@@ -90,48 +32,10 @@ protected:
         }
         return result;
     }
-
-    std::unique_ptr<Vk::DeviceVk> device;
-    std::unique_ptr<Vk::FullscreenDevice> draws;
-    std::optional<Rhi::DeviceScope> scope;
-    std::optional<RenderResourceRegistry> registry;
-    Camera camera;
-    RenderContext context;
 };
 
 TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
-    entt::registry entities;
-    Client::ScenarioHarness::IsolationConfig isolation;
-    std::array<glm::vec4, 6> planes{};
-    camera.Zoom = 90;
-    camera.Front = {0, 0, -1};
-    camera.Position = {0, 0, 0};
-    context.frustum_planes = planes.data();
-    context.isolation = &isolation;
-    context.material_lut = image<Texel>("material_lut", Rhi::StorageFormat::RGBA8Unorm, {{}}, 1, 4);
-    context.terrain_textures = context.terrain_normals = image<Texel>(
-        "terrain", Rhi::StorageFormat::RGBA8Unorm, {{61, 177, 99, 255}, {128, 128, 255, 255}});
-    GBufferPassInput input;
-    input.root_path = LUMINUMBRA_SOURCE_ROOT;
-    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
-        return TerrainSubmitStats{};
-    };
-    input.submit_ladder = [](const FarWorldPrepareDraw&) {
-        return FarWorldSubmitStats{};
-    };
-    input.far_selection =
-        SelectFarWorld(FarWorldMode::Legacy, FarWorldPurpose::World, FarWorldRefusal::None);
-    camera.SelectFarWorldPlane(FarWorldMode::Legacy);
-    const auto projection = camera.GetProjectionMatrix(float(wide), float(high));
-    context.prev_view_proj = projection;
-    context.set_gbuffer_depth_contract(false, projection, context.taau_jitter_ndc);
-
-    GBufferPass pass;
-    pass.init_geometry_shader(input.root_path);
-    pass.init_instanced_static_mesh(input.root_path);
-    pass.init_skinned_mesh(input.root_path);
-    pass.init_gbuffer(*registry, wide, high);
-    ASSERT_TRUE(pass.gbuffer().target);
+    ASSERT_NO_FATAL_FAILURE(open_scene());
     const auto prop = [&](const char* key, float x, unsigned material) {
         pass.register_cached_mesh(key,
                                   MeshLoader::CreateFromArrays({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
@@ -157,11 +61,9 @@ TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
         table.clear();
         ASSERT_TRUE(targets.ensure(true, extent));
         EXPECT_EQ(targets.texture(), 0u);
-        ++context.frame_index;
         {
             GBufferDiagnosticCapture capture(targets, table);
-            const auto stats = pass.execute(context, entities, input, {.cull_enabled = 1});
-            EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
+            draw_scene();
             capture.detach();
             EXPECT_TRUE(capture.complete());
             EXPECT_TRUE(capture.snapshot_ready());
@@ -199,17 +101,13 @@ TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
     Rhi::DiagnosticSource source(pass.gbuffer(), targets, extent);
     ASSERT_TRUE(source.read_ids(before));
     entities.clear();
-    ++context.frame_index;
-    (void)pass.execute(context, entities, input, {.cull_enabled = 1});
+    draw_scene();
     ASSERT_TRUE(source.read_ids(after));
     EXPECT_EQ(before, after);
 
     EXPECT_TRUE(targets.reset());
     EXPECT_FALSE(source.read_ids(after)) << "there is no plane any more";
-    pass.reset_shaders();
-    pass.destroy_skinned_mesh();
-    pass.destroy_instanced_static_mesh();
-    pass.destroy_gbuffer(*registry);
+    close_scene();
 }
 
 // Particles write two images. The identities go to the seventh output, so the ones between
