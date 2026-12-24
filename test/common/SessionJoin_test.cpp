@@ -468,6 +468,57 @@ TEST_F(SessionJoinTest, InterruptedJoinsLeaveNothingBehind) {
     ExpectSame(client);
 }
 
+TEST_F(SessionJoinTest, APlayerThatGaveUpWaitingFindsItsPlaceFree) {
+    config.limits.players = 2;
+    checkpoint_delay = 20;
+    Start();
+    auto& impatient = Join();
+    Steps(3);
+    ASSERT_EQ(impatient.join->phase(), SessionJoinPhase::Requesting);
+    ASSERT_FALSE(host->status().accepting_new);
+
+    // The host sees the closed link and the new request in the same Poll.
+    Break(impatient);
+    auto& again = Join();
+    again.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again); }));
+    EXPECT_EQ(world.avatars.size(), 2u);
+    ExpectSame(again);
+}
+
+TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
+    config.limits.players = 2;
+    checkpoint_delay = 20;
+    Start();
+    // While the first player is connected its place is taken, even before it has a world.
+    auto& owner = Join();
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_EQ(owner.join->phase(), SessionJoinPhase::Requesting);
+    auto& newcomer = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(newcomer); }));
+    EXPECT_EQ(newcomer.join->refusal(), SessionJoinRefusal::Full);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(owner); }));
+
+    // The host sees the lost link, a new player and a false claim in the same Poll.
+    auto forged = *owner.join->resume();
+    forged.credential[0] ^= 1;
+    Break(owner);
+    auto& other = Join();
+    auto& thief = Return(owner, forged);
+    other.join->Poll();
+    thief.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(other) && Failed(thief); }));
+    EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Full);
+    EXPECT_EQ(thief.join->refusal(), SessionJoinRefusal::Credential);
+    EXPECT_EQ(Count(SessionEventKind::Depart, 2), 0);
+    EXPECT_EQ(world.avatars.size(), 2u);
+
+    auto& back = Return(owner);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), owner.player());
+    ExpectOneAvatar(2, 1);
+}
+
 TEST_F(SessionJoinTest, FailedAndTooSlowJoinsAreRefused) {
     checkpoint_fails = true;
     Start();

@@ -112,6 +112,13 @@ void SessionJoinHost::Poll() {
         connection.link->Close();
         return true;
     });
+    // Closed members first, so that a player that gave up and joins again finds its place free.
+    for (auto& [player, member] : m_members) {
+        (void)player;
+        if (member.link)
+            Receive(member);
+    }
+    Sweep();
     auto waiting = std::exchange(m_connections, {});
     for (auto& connection : waiting) {
         bool taken = false;
@@ -129,13 +136,6 @@ void SessionJoinHost::Poll() {
         else
             m_connections.push_back(std::move(connection));
     }
-    // Closed members first, so that a player that gave up and joins again finds its place free.
-    for (auto& [player, member] : m_members) {
-        (void)player;
-        if (member.link)
-            Receive(member);
-    }
-    Sweep();
 }
 
 // One frame of a connection that has no player yet.
