@@ -1562,6 +1562,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 15174,
+      "license": "MIT",
+      "path": "test/fixtures/creatures/grovestrider_pose.json",
+      "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 168,
       "license": "LicenseRef-Public-Domain",
       "path": "test/fixtures/dem/.gitignore",

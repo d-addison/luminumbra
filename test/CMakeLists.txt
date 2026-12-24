@@ -921,6 +921,19 @@ luminumbra_configure_first_party_target(decal_stamps_test)
 add_test(NAME DecalStamps COMMAND decal_stamps_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+# Delivered creature models (#2257): the gate on the tracked tree, then the gate's own refusals.
+add_test(NAME CreatureModelAdmission COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/validate_creature.py" --repository "${CMAKE_SOURCE_DIR}")
+add_test(NAME CreatureModelGate COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_validate_creature.py")
+set_tests_properties(CreatureModelAdmission CreatureModelGate PROPERTIES
+    LABELS "tools" TIMEOUT 120)
+add_test(NAME AudioDependencyRecord COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/check_audio_dependencies.py" --repository "${CMAKE_SOURCE_DIR}")
+add_test(NAME AudioDependencyGate COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_check_audio_dependencies.py")
+set_tests_properties(AudioDependencyRecord AudioDependencyGate PROPERTIES
+    LABELS "audio;tools" TIMEOUT 60)
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
 add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -1433,6 +1446,14 @@ target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support soundscape_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
+add_executable(creature_pose_parity_test common/CreaturePoseParity_test.cpp)
+target_include_directories(creature_pose_parity_test PRIVATE ../include ../src)
+target_compile_definitions(creature_pose_parity_test PRIVATE
+    CREATURE_POSE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(creature_pose_parity_test PRIVATE
+    gtest_main luminumbra_common nlohmann_json)
+luminumbra_configure_first_party_target(creature_pose_parity_test)
+
 add_executable(diffuse_reverb_test audio/diffuse_reverb_test.cpp)
 target_include_directories(diffuse_reverb_test PRIVATE ../src)
 target_compile_definitions(diffuse_reverb_test PRIVATE
@@ -1440,6 +1461,21 @@ target_compile_definitions(diffuse_reverb_test PRIVATE
 target_link_libraries(diffuse_reverb_test PRIVATE gtest_main luminumbra_reverb)
 luminumbra_configure_first_party_target(diffuse_reverb_test)
 luminumbra_pin_fp_determinism(diffuse_reverb_test)
+
+# Allocation and lock probe around the reverb's audio-thread calls (#2433).
+add_executable(diffuse_reverb_hygiene_test
+    audio/diffuse_reverb_hygiene_test.cpp
+    support/AllocationScope.cpp)
+target_include_directories(diffuse_reverb_hygiene_test PRIVATE ../src)
+target_link_libraries(diffuse_reverb_hygiene_test PRIVATE gtest_main luminumbra_reverb)
+luminumbra_configure_first_party_target(diffuse_reverb_hygiene_test)
+luminumbra_pin_fp_determinism(diffuse_reverb_hygiene_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(diffuse_reverb_hygiene_test PRIVATE LUMINUMBRA_WRAP_AUDIO_CALLS)
+    foreach(wrapped malloc calloc realloc pthread_mutex_lock pthread_mutex_trylock)
+        target_link_options(diffuse_reverb_hygiene_test PRIVATE "LINKER:--wrap=${wrapped}")
+    endforeach()
+endif()
 
 # Offline loudness and per-band spectral regression on rendered stereo audio.
 # Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
@@ -4055,6 +4091,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     diffuse_reverb_test
+    diffuse_reverb_hygiene_test
+    creature_pose_parity_test
     soundscape_test
     audio_loudness_spectral_regression_test
     sample_field_effect_test

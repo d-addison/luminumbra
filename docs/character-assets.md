@@ -224,3 +224,81 @@ readers validate file sizes before allocating from counts and leave the caller's
 previous asset intact on rejection. Multi-file writes and I/O failures are still
 not atomic publication: callers needing generation guarantees must stage and
 validate the complete result before publishing it.
+
+## Creature delivery
+
+A creature model reaches the game through `data/models/creatures/<id>/`. The
+tests `CreatureModelAdmission` and `CreatureModelGate` run
+`tools/assets/validate_creature.py`, which refuses a delivery that breaks any
+rule below. Check one folder before committing it:
+
+```
+python3 -I -B tools/assets/validate_creature.py --delivery data/models/creatures/<id>
+```
+
+Add `--table data/common/creatures/presentation.json` to measure every species
+that the table draws with this model, using its scale, joint proportions and
+`gait_speed`. The repository check does this whenever the table exists.
+
+`<id>.glb` (or `<id>.gltf` with its buffer embedded) must have:
+
+- one skin of at most 128 joints counting ancestors, exported as translation,
+  rotation and scale, facing +Z with +Y up, in metres
+- `asset.extras.body_role` `creature` or `mob` and authored levels
+  `mesh.extras.body_lod` 0 to 3, with at most 35,000, 21,000, 12,250 and 7,000
+  triangles; a level 3 over 5,600 also needs a level 4 of at most 5,600 (the
+  importer's limits)
+- at most four influences per vertex, with weight sums within 0.0001 of one
+- one opaque or masked material with base colour and normal textures
+- looping clips named `idle` and `walk`, without root travel
+
+`<id>.gait.json`:
+
+```json
+{
+  "schema": "luminumbra.creature_visual.v1",
+  "species": {
+    "dusk_heron": {
+      "source": "citation for the measurements below",
+      "contact_sound": "creature_grovestrider_footstep",
+      "profile": "ground",
+      "speed_mps": 1.0,
+      "speed_range_mps": [0.8, 1.2],
+      "cadence_hz": [0.9, 1.1],
+      "duty_factor": [0.55, 0.65],
+      "height_m": [0.9, 1.1],
+      "feet": {
+        "foot_l": {"stance": [[0.0, 0.6]], "events": [0.0]},
+        "foot_r": {"stance": [[0.5, 0.1]], "events": [0.5]}
+      }
+    }
+  }
+}
+```
+
+Cadence counts strides per foot per second. `stance` windows and `events` are
+phases of the `walk` clip from 0 to 1, with one event where each window starts.
+`feet` names the joint that carries each foot's sole. `height_m` bounds the
+drawn height of the bind pose.
+
+Every contact event must be handled. `contact_sound` (or a foot's own `sound`)
+names an event with files in a `data/audio/*.bank.json` bank, or is `surface`,
+which uses the footstep response of the material stood on. `surface` needs every
+material in `data/common/physical_materials.json` to have a footstep fallback
+that a bank can play. The runtime does not yet play creature contact events. A flyer uses `"profile": "flight"` with
+`beats_per_cycle` in place of `duty_factor` and `feet`; its `walk` clip is the
+wingbeat.
+
+The check samples two strides of `walk` at 120 Hz while the body travels at the
+species' speed. In stance, a sole may drift 2 cm horizontally and sit 2 cm above
+or below the ground. It may never sink deeper, and the time it spends within
+2 cm of the ground must be within 0.1 of the declared duty factor. Feet must
+stay planted through `idle`.
+
+The producer's motion approval is a separate `<id>.motion_review.json`. It names
+the `reviewer`, gives `"verdict": "approved"` and records `source_sha256` and
+`gait_sha256` (SHA-256 with CRLF read as LF for `.gltf` and JSON). Changing either
+file voids it. Its schema is `luminumbra.creature_motion_review.v1`.
+
+The `grovestrider` stand-in predates this gate. It is admitted only while its
+source matches the digest pinned in the validator.
