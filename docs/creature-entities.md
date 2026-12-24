@@ -330,6 +330,32 @@ Every check runs before the destination registry changes:
   with the same generation. Avatar parents are refused until players have keys.
 - Each record has one spelling, so equal bodies hash alike.
 
+## Body tier transfer {#creature-body-tiers}
+
+`ai/CreatureTierTransfer.h` holds the rules that move a body between full,
+coarse and suspended simulation. No session calls them yet.
+
+| Tier | Owner | Time |
+| --- | --- | --- |
+| Full | The shared body pool, 64 owners | One step each tick |
+| Coarse | Certified route segments, X before Z | Whole visits, each tick once |
+| Suspended | Nobody | None |
+
+The plan sorts its input, so input order has no effect. A creature enters full
+simulation at 48 m. It leaves after 30 eligible ticks beyond 64 m. Bodies that
+cannot leave yet reserve owners first. Then come interactions and linked groups,
+then 8 m distance bins, then the persistent ID. Linked bodies always move
+together, and a group that does not fit is deferred and suspended.
+
+Promotion checks every body of the group against its scene in scratch. An
+overlap or a missing support changes nothing, and the creature needs another
+route. The body then takes its first step on the next tick. A suspended gap is
+skipped: action, queue and impulse ticks move with the clock.
+
+Coarse travel stops at the last millimetre before a frozen, uncertified or
+forbidden segment, or an interaction. It continues once a frozen segment opens.
+The other edges need full simulation. Time spent waiting never becomes distance.
+
 ## Coarse simulation and admission {#creature-coarse}
 
 Under revision 18 the session selects the tier before

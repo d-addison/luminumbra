@@ -52,9 +52,9 @@ bool ValidRecord(const CreatureBodyComponent& r) {
            static_cast<unsigned>(r.link) <= static_cast<unsigned>(CreatureLink::Possession) &&
            (linked ? r.parent.valid() && r.parent != key : r.parent == body::BodyKey{}) &&
            (r.route_digest != 0 || r.route_cursor == 0) &&
-           // Coarse time runs no action, impulse or queued edge.
+           // Coarse time runs no link, action, impulse or queued edge.
            (r.tier != CreatureBodyTier::Coarse ||
-            (r.pending.empty() && r.state.ledger.queue.empty() && !r.state.action_id)) &&
+            (!linked && r.pending.empty() && r.state.ledger.queue.empty() && !r.state.action_id)) &&
            body::ValidContinuationState(r.state, r.shapes, r.pending) &&
            std::all_of(r.shapes.shapes.begin(),
                        r.shapes.shapes.begin() + static_cast<std::ptrdiff_t>(r.shapes.count),
@@ -295,6 +295,8 @@ const char* CreatureBodyGraphConflict(std::span<const CreatureBodyComponent* con
             if (parent == known.end() && !external(root))
                 return "missing creature body parent";
             step = parent == known.end() ? nullptr : parent->second;
+            if (step && step->tier == CreatureBodyTier::Coarse)
+                return "linked creature body in coarse simulation";
         }
         if (++group_size[Order(root)] > kMaxCreatureGroup)
             return "cyclic or oversized creature body group";
