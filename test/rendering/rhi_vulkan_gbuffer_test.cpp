@@ -270,6 +270,48 @@ TEST_F(RhiVulkanGBuffer, MatchesTerrainBesideAProp) {
     EXPECT_EQ(terrain_draws(), 2u);
 }
 
+TEST_F(RhiVulkanGBuffer, LeavesOutTerrainBehindAWall) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add_wall({-1.5f, 0, -3}, {1.5f, 0, 0}, {0, 1.5f, 0}));
+    ASSERT_NO_FATAL_FAILURE(ground.add({2, 0, -5}, .8f, 9));
+    // More chunks than one word of the visibility mask holds.
+    constexpr std::size_t behind = 40;
+    for (std::size_t i = 0; i < behind; ++i)
+        ASSERT_NO_FATAL_FAILURE(
+            ground.add({-5 + .6f * float(i % 8), -1.2f + .6f * float(i / 8), -6}, .15f, 17));
+    const auto chunks = ground.commands.size();
+    CullingStreams culling;
+    ASSERT_NO_FATAL_FAILURE(culling.prepare(*draws, ground.stream));
+    input.submit_terrain_chunks = [&](const glm::vec4(&)[6]) {
+        submit_terrain(ground.pool, ground.stream, ground.submission(), &culling.vulkan);
+        return TerrainSubmitStats{};
+    };
+    const auto next = [&] {
+        culling.begin({.resources = &registry,
+                       .depth = registry.texture("gbuffer_depth"),
+                       .width = wide,
+                       .height = high,
+                       .frame = context.frame_index + 1,
+                       .eye = camera.Position,
+                       .forward = camera.Front,
+                       .projection = context.gbuffer_projection,
+                       .view = camera.GetViewMatrix()});
+        frame();
+        return gl_values(registry.texture("gbuffer_depth"));
+    };
+    const auto walled = next(); // Draws all, as nothing is known yet.
+    EXPECT_EQ(next(), walled);
+    EXPECT_EQ(culling.hidden(*vulkan, chunks), behind);
+    EXPECT_EQ(culling.left(*vulkan), 0u) << "nothing had to be drawn after all";
+    // The wall is gone, and what it hid must appear in this very frame.
+    ground.origins[0].x = 5;
+    EXPECT_NE(next(), walled);
+    EXPECT_EQ(culling.hidden(*vulkan, chunks), behind);
+    EXPECT_EQ(culling.left(*vulkan), behind);
+    next();
+    EXPECT_EQ(culling.hidden(*vulkan, chunks), 0u);
+}
+
 TEST_F(RhiVulkanGBuffer, MatchesManyPropsDrawnFromTheCullingResult) {
     ASSERT_NO_FATAL_FAILURE(compute_source("shader.hiz_pyramid", "hiz_pyramid.comp"));
     ASSERT_NO_FATAL_FAILURE(compute_source("shader.instance_cull", "instance_cull.comp"));

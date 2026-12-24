@@ -4,6 +4,7 @@
 #include "../RenderResourceHandles.h"
 #include "RhiBackend.h"
 
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -21,6 +22,7 @@ class RenderResourceRegistry;
 namespace Rhi {
 class UiBackend;
 class UniformReceiver;
+class TerrainStream;
 
 struct Capabilities {
     Backend backend;
@@ -325,6 +327,11 @@ public:
     [[nodiscard]] virtual std::unique_ptr<RegionMesh> create_region(std::span<const VoxelVertex>,
                                                                     std::span<const u32>) {
         return nullptr;
+    }
+    // Gives the stream what leaves out hidden terrain. OpenGL has its own. False means that
+    // the device cannot, and the stream then draws everything.
+    [[nodiscard]] virtual bool prepare_occlusion(TerrainStream&, const std::filesystem::path&) {
+        return false;
     }
     [[nodiscard]] virtual Capabilities capabilities() const = 0;
     virtual CommandEncoder& graphics() = 0;

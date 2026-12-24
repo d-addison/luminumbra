@@ -629,9 +629,10 @@ the only backend the client can run:
   session, and `CaptureHooks` marks the frames that `docs/gpu-capture-recipe.md` captures.
 - Row 14 is partial. Compute, occlusion, lighting, sky, temporal, G-buffer, terrain,
   shadow, foliage, far world, static, water, particle, glass, decal, atlas, post and UI
-  commands run on Vulkan. Each family has a test against OpenGL. Still refused: GPU
-  occlusion culling of terrain, foliage feedback, diagnostic captures, and the geometry
-  stage of the particles, which only a test switches on. The window has no depth image,
+  commands run on Vulkan. Each family has a test against OpenGL. Terrain and
+  far tiles that the depth pyramid hides are culled there too, but `LUMIN_HIZ_STATS` has
+  no Vulkan counters. Still refused: foliage feedback, diagnostic captures, and the
+  geometry stage of the particles, which only a test switches on. The window has no depth image,
   so a scene draw that tests depth cannot go straight into it.
 - Row 15 is partial. `Window` shows an image through a swap chain, follows the size of
   the window and waits while it is minimized. Device loss, UI restore and the selector

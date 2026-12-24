@@ -2473,6 +2473,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         ../src/luminumbra_client/rendering/rhi/diligent/FarDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/RegionDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/TerrainDraw.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/TerrainOcclusion.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GlassDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ParticleDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/AtlasBake.cpp

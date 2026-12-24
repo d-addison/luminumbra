@@ -180,6 +180,51 @@ TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {
     EXPECT_EQ(terrain_draws(), 2u * ShadowMap::CASCADE_COUNT);
 }
 
+TEST_F(RhiVulkanShadow, LeavesOutTerrainBehindAWall) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add_wall({0, 0, -.5f}, {.6f, 0, 0}, {0, .6f, 0}));
+    constexpr std::size_t behind = 40;
+    for (std::size_t i = 0; i < behind; ++i)
+        ASSERT_NO_FATAL_FAILURE(
+            ground.add({-.28f + .08f * float(i % 8), -.2f + .1f * float(i / 8), .3f}, .03f, 9));
+    const auto chunks = ground.commands.size();
+    CullingStreams culling;
+    ASSERT_NO_FATAL_FAILURE(culling.prepare(*draws, ground.stream));
+    std::vector<std::size_t> hidden, left;
+    input.submit_terrain = [&](const glm::vec4*) {
+        submit_terrain(ground.pool, ground.stream, ground.submission(), &culling.vulkan);
+        if (context.frame_index > 1 && &Rhi::current_device() == draws.get()) {
+            hidden.push_back(culling.hidden(*vulkan, chunks));
+            left.push_back(culling.left(*vulkan));
+        }
+        return TerrainSubmitStats{};
+    };
+    glDisable(GL_CULL_FACE);
+    const auto next = [&] {
+        hidden.clear();
+        left.clear();
+        culling.begin({.resources = &registry,
+                       .depth = pass.shadow_map().targets.depth,
+                       .width = side,
+                       .height = side,
+                       .frame = context.frame_index + 1,
+                       .forward = {0, 0, -1},
+                       .cascades = input.light_space_matrices});
+        frame();
+        return gl_values(pass.shadow_map().targets.depth);
+    };
+    const std::vector<std::size_t> all(ShadowMap::CASCADE_COUNT, behind),
+        none(ShadowMap::CASCADE_COUNT, 0);
+    const auto walled = next();
+    EXPECT_EQ(next(), walled);
+    EXPECT_EQ(hidden, all);
+    EXPECT_EQ(left, none);
+    ground.origins[0].x = 5;
+    EXPECT_NE(next(), walled);
+    EXPECT_EQ(hidden, all);
+    EXPECT_EQ(left, all);
+}
+
 TEST_F(RhiVulkanShadow, MatchesLeavesWithHolesThatSway) {
     const std::array places{glm::mat4(1)};
     float wind = 0;

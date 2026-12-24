@@ -135,16 +135,19 @@ protected:
     }
 
     // For the terrain callback of a pass. The stream talks to OpenGL directly, so it is
-    // called here once for each device.
+    // called here once for each device. A stream that leaves out hidden chunks keeps
+    // images of its device, so Vulkan then needs one of its own.
     void submit_terrain(Rhi::TerrainPool& pool,
                         Rhi::TerrainStream& stream,
-                        const Rhi::TerrainStream::Submission& submission) {
+                        const Rhi::TerrainStream::Submission& submission,
+                        Rhi::TerrainStream* on_vulkan = nullptr) {
         const auto submit = [&](auto&) {
-            stream.submit(pool, submission);
+            const bool second = on_vulkan && &Rhi::current_device() == draws.get();
+            (second ? *on_vulkan : stream).submit(pool, submission);
             return true;
         };
         if (&Rhi::current_device() == draws.get()) {
-            stream.submit(pool, submission);
+            submit(*this);
             return;
         }
         begin_command();
@@ -158,7 +161,8 @@ protected:
                             block.index_high_water);
         ++terrain_draws_;
         if (in_shadow_) { // The shadow draw around it compares the images.
-            stream.submit(pool, submission);
+            const Rhi::DeviceScope scope(*opengl_);
+            submit(*this);
             return;
         }
         ASSERT_TRUE(terrain_program_) << "no pass is drawing terrain";

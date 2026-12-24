@@ -35,6 +35,7 @@ struct StaticGlass;
 } // namespace Luminumbra::Rendering::Rhi
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+class TerrainOcclusionVk;
 
 // How the vertex buffers of a mesh feed the numbered inputs of a program.
 struct VertexLayout {
@@ -77,6 +78,8 @@ struct FarTiles {
     // Given these, the four numbers above are ignored.
     Diligent::IBuffer* commands = nullptr;
     std::uint32_t command_count = 0;
+    Diligent::IBuffer* counts = nullptr; // Null draws every command.
+    std::uint64_t count_offset = 0;
     // By OpenGL binding: whole buffers, then parts of buffers.
     std::vector<std::pair<std::uint32_t, Diligent::IBuffer*>> storage;
     std::vector<std::pair<std::uint32_t, View>> ranges;
@@ -151,6 +154,21 @@ public:
 
     // Draws distant land with the program and target of the open terrain pass.
     bool draw_far_tiles(const FarTiles& tiles);
+
+    // Commands that a compute pass wrote in place of those of a submission: as many at most
+    // for each bucket, in the same places, and how many there are.
+    struct CulledTerrain {
+        Diligent::IBuffer *commands = nullptr, *counts = nullptr;
+    };
+    bool draw_culled_terrain(const TerrainDraw& draw, const CulledTerrain& culled);
+    // The layer of the shadow that terrain now goes to. Negative outside a shadow.
+    int terrain_layer() const {
+        return terrain_ ? terrain_->step.layer : -1;
+    }
+    bool counts_commands() const;
+    bool prepare_occlusion(TerrainStream& stream, const std::filesystem::path& root) override;
+    // Set only while the ladder of the distant land is submitted.
+    TerrainOcclusionVk* far_culler = nullptr;
 
     // Null if the handle was never tied.
     Diligent::ITexture* texture(TextureHandle handle) const;
@@ -444,7 +462,10 @@ private:
     bool draw_shadow_depth(const ShadowDraw& draw);
     bool plan_shadow_tint(const ShadowDraw& draw, Program* program, Steps& steps);
     void keep_terrain(ProgramHandle program, Step step, Views views);
-    bool plan_terrain(const TerrainDraw& draw, Program& program, Steps& steps);
+    bool plan_terrain(const TerrainDraw& draw,
+                      const CulledTerrain& culled,
+                      Program& program,
+                      Steps& steps);
     bool plan_far_tiles(const FarTiles& tiles, Program& program, Steps& steps);
     // Whether the device takes so many indexed draws from one buffer.
     bool takes_commands(std::size_t count);

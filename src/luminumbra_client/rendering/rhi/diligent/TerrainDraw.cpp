@@ -1,4 +1,4 @@
-#include "../TerrainPool.h"
+#include "../TerrainCulling.h"
 #include "FullscreenDevice.h"
 
 #include <cstddef>
@@ -32,14 +32,25 @@ bool FullscreenDevice::takes_commands(std::size_t count) {
     return (limits.CapFlags & needed) == needed && count <= limits.MaxDrawIndirectCount;
 }
 
-bool FullscreenDevice::plan_terrain(const TerrainDraw& draw, Program& program, Steps& steps) {
+bool FullscreenDevice::counts_commands() const {
+    return (device_.device().GetAdapterInfo().DrawCommand.CapFlags &
+            DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT_COUNTER_BUFFER) != 0;
+}
+
+bool FullscreenDevice::plan_terrain(const TerrainDraw& draw,
+                                    const CulledTerrain& culled,
+                                    Program& program,
+                                    Steps& steps) {
     if (draw.origins.empty() || draw.buckets.empty())
         return refuse("there is no terrain to draw");
     auto origins = terrain_->step;
     auto* places = own(origins, std::as_bytes(draw.origins), BIND_VERTEX_BUFFER, "Terrain origins");
     if (!places)
         return refuse("the places of the terrain could not be uploaded");
+    std::size_t bucket_index = 0, first = 0;
     for (const auto& bucket : draw.buckets) {
+        const auto index = bucket_index++, start = first;
+        first += bucket.commands.size();
         if (bucket.commands.empty())
             continue;
         const auto* mesh = lookup(geometry_, bucket.geometry);
@@ -61,8 +72,15 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw, Program& program, S
                 chunk.baseInstance >= draw.origins.size())
                 return refuse("a chunk lies outside its block");
         // Blocks are large, so all their chunks go in one step.
-        step.indirect.commands =
-            own(step, std::as_bytes(bucket.commands), BIND_INDIRECT_DRAW_ARGS, "Terrain commands");
+        if (culled.commands) {
+            step.indirect.commands = culled.commands;
+            step.indirect.offset = start * sizeof(TerrainStream::Command);
+            step.indirect.counts = culled.counts;
+            step.indirect.count_offset = terrain_count_offset(index);
+        } else {
+            step.indirect.commands = own(
+                step, std::as_bytes(bucket.commands), BIND_INDIRECT_DRAW_ARGS, "Terrain commands");
+        }
         if (!step.indirect.commands)
             return refuse("the terrain commands could not be uploaded");
         if (!takes_commands(bucket.commands.size()))
@@ -75,11 +93,15 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw, Program& program, S
 }
 
 bool FullscreenDevice::draw_terrain(const TerrainDraw& draw) {
+    return draw_culled_terrain(draw, {});
+}
+
+bool FullscreenDevice::draw_culled_terrain(const TerrainDraw& draw, const CulledTerrain& culled) {
     if (!terrain_)
         return refuse("no pass is drawing terrain");
     auto* program = lookup(programs_, terrain_->program);
     if (!program)
         return refuse("the terrain program is not registered");
-    return run(*program, [&](Steps& steps) { return plan_terrain(draw, *program, steps); });
+    return run(*program, [&](Steps& steps) { return plan_terrain(draw, culled, *program, steps); });
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

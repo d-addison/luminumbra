@@ -98,6 +98,7 @@ PRODUCERS = {
                                           ("DrawIndexedIndirect", "InstanceDraw SceneDraw"),
                                           ("DrawIndexed", "WaterDraw"), ("Draw", "Draw")],
     "rhi/diligent/InstanceDraw.h": [("DrawIndexedIndirect", "InstanceDraw")],
+    "rhi/diligent/TerrainOcclusion.cpp": [("draw_culled_terrain", "TerrainDraw")] * 2,
     # Shows the finished picture. Its history was settled by the draws before it.
     "rhi/diligent/Window.cpp": [("Draw", "Draw")],
     "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],

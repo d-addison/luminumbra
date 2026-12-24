@@ -43,6 +43,13 @@ public:
                        const char* label,
                        std::span<const std::byte> data = {});
     bool update(BufferHandle handle, std::size_t offset, std::span<const std::byte> data);
+    // Forgets the handle. Commands already recorded keep the object alive.
+    void erase(BufferHandle handle) {
+        std::erase_if(buffers_, [&](const Storage& known) { return known.handle == handle; });
+    }
+    void erase(ProgramHandle handle) {
+        std::erase_if(programs_, [&](const Program& known) { return known.handle == handle; });
+    }
     const Storage* find(BufferHandle handle) const {
         return lookup(buffers_, handle);
     }

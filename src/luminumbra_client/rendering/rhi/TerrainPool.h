@@ -216,9 +216,14 @@ public:
                                     u32 origins) = 0;
         virtual void seed() = 0;
         virtual void bind_far() = 0;
+        virtual void release_far() = 0;
         virtual bool begin_primitives() = 0;
     };
     bool prewarm_occlusion(const std::filesystem::path& root, bool enabled = true);
+    // From a device that brings its own. The device must outlive the stream.
+    void adopt_occlusion(std::unique_ptr<Occlusion> occlusion) {
+        m_occlusion = std::move(occlusion);
+    }
     void begin_occlusion(const OcclusionView& view);
     void reset_occlusion();
     // Optional, nonblocking primitive queries include the unculled baseline.
@@ -240,6 +245,9 @@ public:
         ~FarScope();
         FarScope(const FarScope&) = delete;
         FarScope& operator=(const FarScope&) = delete;
+
+    private:
+        Occlusion* m_lent;
     };
 
     TerrainStream();

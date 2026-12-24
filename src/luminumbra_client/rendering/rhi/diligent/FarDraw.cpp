@@ -2,6 +2,7 @@
 #include "../../FarVolumeTilePool.h"
 #include "../../GBufferTargets.h"
 #include "../../PerfLeverEnvironment.h"
+#include "TerrainOcclusion.h"
 
 #include "BufferView.h"
 
@@ -80,6 +81,8 @@ bool FullscreenDevice::plan_far_tiles(const FarTiles& tiles, Program& program, S
             return refuse("the graphics card cannot take this many indirect draws");
         step.indirect.commands = tiles.commands;
         step.indirect.capacity = tiles.command_count;
+        step.indirect.counts = tiles.counts;
+        step.indirect.count_offset = tiles.count_offset;
     }
     step.storage = tiles.storage;
     step.ranges = tiles.ranges;
@@ -112,6 +115,7 @@ struct FarVolumeVkDriver::Pool {
     BufferRef vertices, positions, indices, records, commands;
     std::array<FarDrawRecord, kFarDrawRecordCapacity> staged_records{};
     std::array<Command, kFarDrawRecordCapacity> staged_commands{};
+    std::array<TerrainCandidate, kFarDrawRecordCapacity> candidates{}; // For the culling.
     std::size_t staged = 0, uploaded = 0;
     // How many at the start are the same on the device as here.
     std::size_t resident_records = 0, resident_commands = 0;
@@ -337,6 +341,15 @@ bool FarVolumeVkDriver::AppendFarDrawRecord(const FarVolumePoolSlot& slot,
         pool_->resident_commands = std::min(pool_->resident_commands, index);
         pool_->staged_commands[index] = command;
     }
+    auto& tile = pool_->candidates[index];
+    tile = {};
+    static_assert(sizeof(tile.command) == sizeof(command));
+    std::memcpy(&tile.command, &command, sizeof(command));
+    // Without bounds, or with a bias towards the camera, nothing proves that it is hidden.
+    if (values.bounds && record.tier_values[3] >= 0) {
+        const auto& o = record.relative_origin;
+        tile.enclose({o[0], o[1], o[2]}, values.bounds->min, values.bounds->max);
+    }
     ++pool_->staged;
     pool_->uploaded = 0;
     record_index = static_cast<std::uint32_t>(index);
@@ -388,6 +401,14 @@ bool FarVolumeVkDriver::DrawOwnedFarDrawRecords() noexcept {
         auto tiles = pool_tiles();
         tiles.commands = pool_->commands;
         tiles.command_count = static_cast<std::uint32_t>(pool_->uploaded);
+        FullscreenDevice::CulledTerrain visible;
+        if (draws_.far_culler &&
+            draws_.far_culler->cull_far(std::span(pool_->candidates).first(pool_->uploaded),
+                                        visible)) {
+            tiles.commands = visible.commands;
+            tiles.counts = visible.counts;
+            tiles.count_offset = terrain_count_offset(0);
+        }
         tiles.storage = {{kFarDrawRecordBinding, pool_->records},
                          {vertices_binding, pool_->vertices},
                          {indices_binding, pool_->indices}};

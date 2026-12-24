@@ -17,6 +17,7 @@
 #include "rendering/passes/LuminanceMeterPass.h"
 #include "rendering/passes/PassGlHelpers.h"
 #include "rendering/rhi/Program.h"
+#include "rendering/rhi/TerrainCulling.h"
 #include "rendering/rhi/TerrainPool.h"
 
 #include <glad/glad.h>
@@ -49,29 +50,12 @@ CountedElements terrain_count_entry();
 void submit_elements(
     CountedElements counted, GLuint commands, GLuint counts, u32 first, u32 capacity, u32 bin);
 
-// The command remains byte-identical to the validated input. In particular
-// baseInstance is an index in the original origin or tile record store.
-struct TerrainCandidate {
-    Vec4 center{}, radius{};
-    TerrainStream::Command command{};
-    u32 bucket = 0, first = 0, deferred = 0;
-
-    void enclose(Vec3 origin, Vec3 lo, Vec3 hi);
-};
-static_assert(sizeof(TerrainCandidate) == 64 && offsetof(TerrainCandidate, command) == 32);
-
 class TerrainOcclusion final : public TerrainStream::Occlusion {
 public:
     using View = TerrainStream::OcclusionView;
     static constexpr auto camera = static_cast<std::size_t>(ShadowMap::CASCADE_COUNT);
-    struct PyramidHistory {
-        bool valid = false;
-        u64 frame = 0, resize = 0;
-        Vec3 eye{}, forward{};
-        Mat4 matrix{1.f};
-        Hiz::Extent extent{};
+    struct Pyramid : PyramidHistory {
         StorageImage shadow;
-        bool consecutive(const View& view) const;
     };
 
     bool prepare(const std::filesystem::path& root);
@@ -88,15 +72,12 @@ public:
     void bind_far() override {
         ladder = fresh ? this : nullptr;
     }
+    void release_far() override {
+        ladder = nullptr;
+    }
     bool select_layer();
     bool build();
     bool upload(std::span<const TerrainCandidate> items);
-    enum class TerrainCullStep {
-        Predict,
-        Confirm,
-        Far,
-        Scatter
-    };
     bool compact(TerrainCullStep step);
     void issue(u32 first, u32 capacity, u32 bucket) const;
     bool begin_primitives() override;
@@ -105,14 +86,14 @@ public:
     static thread_local TerrainOcclusion* ladder;
     std::array<TerrainCandidate, kFarDrawRecordCapacity> tiles{};
     std::vector<TerrainCandidate> chunks;
-    std::array<PyramidHistory, camera + 1> history;
+    std::array<Pyramid, camera + 1> history;
     std::size_t layer = camera;
     bool enabled = false, fresh = false, diagnostics = false;
     CountedElements counted = nullptr;
     StorageBuffer candidates, commands, counts;
 
 private:
-    bool build_shadow(PyramidHistory& target);
+    bool build_shadow(Pyramid& target);
     std::filesystem::path m_root;
     View m_view{};
     std::array<Mat4, camera> m_lights{};
@@ -230,16 +211,9 @@ struct TerrainBindings {
 Program
 terrain_variant(const std::filesystem::path& path, const char* define, ComputeLayout layout) {
     const Client::Attribution::PhaseScope phase(Client::Attribution::Phase::ShaderLoad);
-    const Filesystem::ContentInput file(path);
-    if (!file)
+    const auto source = terrain_variant_source(path, define);
+    if (source.empty())
         return {};
-    std::ostringstream stream;
-    stream << file.rdbuf();
-    auto source = stream.str();
-    const auto line = source.find('\n');
-    if (line == std::string::npos)
-        return {};
-    source.insert(line + 1, std::string("#define ") + define + "\n");
     auto program = create_compute_program(source.c_str());
     if (!program)
         return {};
@@ -252,33 +226,6 @@ terrain_variant(const std::filesystem::path& path, const char* define, ComputeLa
 
 thread_local TerrainOcclusion* TerrainOcclusion::ladder = nullptr;
 
-void TerrainCandidate::enclose(Vec3 origin, Vec3 lo, Vec3 hi) {
-    if (!glm::all(glm::lessThanEqual(lo, hi))) {
-        radius = Vec4(0.f);
-        return;
-    }
-    // Include rounding of the translation, projection and camera-relative
-    // subtraction even when two large values nearly cancel.
-    const Vec3 scale = glm::abs(origin) + glm::max(glm::abs(lo), glm::abs(hi));
-    const float guard =
-        64.f * std::numeric_limits<float>::epsilon() * (1.f + scale.x + scale.y + scale.z);
-    center = Vec4(origin + (lo + hi) * .5f, 1.f);
-    radius = Vec4((hi - lo) * .5f + guard, 1.f);
-}
-
-bool TerrainOcclusion::PyramidHistory::consecutive(const View& view) const {
-    return valid && frame + 1 == view.frame && resize == view.resize &&
-           extent == Hiz::Extent{view.width, view.height} &&
-           glm::distance(view.eye, eye) < ShadowCascadeSchedule::kJumpDistanceM &&
-           glm::dot(view.forward, forward) >= ShadowCascadeSchedule::kSnapTurnCosine;
-}
-
-// Prefix of four reserved words, one count per block, then a bit per command.
-static_assert(TerrainPool::kMaxBlocks == 16);
-constexpr std::size_t count_bytes(std::size_t commands) {
-    return (4 + TerrainPool::kMaxBlocks + (commands + 31) / 32) * sizeof(u32);
-}
-
 bool TerrainOcclusion::prepare(const std::filesystem::path& root) {
     counted = terrain_count_entry();
     if (!counted)
@@ -288,28 +235,11 @@ bool TerrainOcclusion::prepare(const std::filesystem::path& root) {
     if (!m_camera.prewarm(root))
         return false;
     if (!m_shadow)
-        m_shadow =
-            terrain_variant(root / "res/shaders/hiz_pyramid.comp",
-                            "HIZ_CASCADES",
-                            {.name = "shadow_pyramid",
-                             .samples = {{"u_src", ViewDimension::Image2D, true, "u_src_level"},
-                                         {"u_cascades", ViewDimension::Array2D, true}},
-                             .images = {{ImageFormat::R32Float, Access::Write}},
-                             .constants = {{"u_src_size", ValueType::Int2},
-                                           {"u_dst_size", ValueType::Int2},
-                                           {"u_copy", ValueType::Int}}});
+        m_shadow = terrain_variant(
+            root / "res/shaders/hiz_pyramid.comp", "HIZ_CASCADES", shadow_pyramid_layout());
     if (!m_cull)
-        m_cull = terrain_variant(root / "res/shaders/instance_cull.comp",
-                                 "TERRAIN_CULL",
-                                 {.name = "terrain_cull",
-                                  .samples = {{"u_depth", ViewDimension::Image2D}},
-                                  .buffers = {{0, Access::ReadWrite, sizeof(TerrainCandidate)},
-                                              {1, Access::Write, sizeof(TerrainStream::Command)},
-                                              {2, Access::ReadWrite, count_bytes(1)}},
-                                  .constants = {{"u_matrix", ValueType::Matrix4},
-                                                {"u_count", ValueType::Uint},
-                                                {"u_shadow", ValueType::Int},
-                                                {"u_step", ValueType::Int}}});
+        m_cull = terrain_variant(
+            root / "res/shaders/instance_cull.comp", "TERRAIN_CULL", terrain_cull_layout());
     return m_shadow && m_cull;
 }
 
@@ -351,7 +281,7 @@ bool TerrainOcclusion::select_layer() {
     return true;
 }
 
-bool TerrainOcclusion::build_shadow(PyramidHistory& target) {
+bool TerrainOcclusion::build_shadow(Pyramid& target) {
     const auto width = m_view.width, height = m_view.height;
     const auto levels = Hiz::LevelCount(width, height);
     if (!target.shadow.handle() || target.extent != Hiz::Extent{width, height}) {
@@ -395,13 +325,7 @@ bool TerrainOcclusion::build() {
     if (layer == camera ? m_camera.execute(input, m_root) != HizPyramidPass::Status::Built
                         : !build_shadow(target))
         return false;
-    target.frame = m_view.frame;
-    target.resize = m_view.resize;
-    target.eye = m_view.eye;
-    target.forward = m_view.forward;
-    target.extent = {m_view.width, m_view.height};
-    target.matrix = m_matrix;
-    target.valid = true;
+    target.keep(m_view, m_matrix);
     fresh = layer == camera;
     return true;
 }
@@ -415,7 +339,8 @@ bool TerrainOcclusion::upload(std::span<const TerrainCandidate> items) {
             !commands.allocate(capacity * sizeof(TerrainStream::Command),
                                "terrain.compacted",
                                BufferUsage::Indirect) ||
-            !counts.allocate(count_bytes(capacity), "terrain.counts", BufferUsage::Indirect))
+            !counts.allocate(
+                terrain_count_bytes(capacity), "terrain.counts", BufferUsage::Indirect))
             return false;
         m_capacity = capacity;
     }
@@ -459,7 +384,7 @@ bool TerrainOcclusion::compact(TerrainCullStep step) {
                                      NextUse::Indirect,
                                      m_count * sizeof(TerrainStream::Command));
     m_counts = transitioned_buffer(
-        counts.handle(), BufferUsage::Indirect, NextUse::Indirect, count_bytes(m_count));
+        counts.handle(), BufferUsage::Indirect, NextUse::Indirect, terrain_count_bytes(m_count));
     return m_commands && m_counts;
 }
 
@@ -521,20 +446,7 @@ bool TerrainOcclusion::submit_visible(TerrainPool& pool,
     if (!select_layer() || !history[layer].consecutive(m_view))
         return false;
     TerrainBindings bindings;
-    chunks.resize(submission.commands.size());
-    std::size_t first = 0;
-    for (std::size_t b = 0; b < arrays.size(); ++b) {
-        const auto count = submission.per_block_count[b];
-        for (auto i = first; i < first + count; ++i) {
-            auto& item = chunks[i];
-            const auto& slice = pool.allocation(submission.residents[i].index);
-            item.enclose(Vec3(submission.origins[i]), slice.minimum, slice.maximum);
-            item.command = submission.commands[i];
-            item.first = static_cast<u32>(first);
-            item.bucket = static_cast<u32>(b);
-        }
-        first += count;
-    }
+    gather_candidates(pool, submission, chunks);
     if (!upload(chunks) || !compact(TerrainCullStep::Predict))
         return false;
     const auto emit = [&] {
@@ -573,6 +485,8 @@ void TerrainOcclusion::seed() {
 bool TerrainStream::prewarm_occlusion(const std::filesystem::path& root, bool enabled) {
     if (m_occlusion)
         return m_occlusion->available();
+    if (current_device().capabilities().backend != Backend::Gl)
+        return enabled && current_device().prepare_occlusion(*this, root);
     const bool diagnostics = Core::ReadEnvironment("LUMIN_HIZ_STATS") == "1";
     if (!enabled && !diagnostics)
         return false;
@@ -606,13 +520,15 @@ void TerrainStream::reset_occlusion() {
         m_occlusion->reset();
 }
 
-TerrainStream::FarScope::FarScope(TerrainStream& stream) {
-    if (stream.m_occlusion)
-        stream.m_occlusion->bind_far();
+TerrainStream::FarScope::FarScope(TerrainStream& stream)
+    : m_lent(stream.m_occlusion.get()) {
+    if (m_lent)
+        m_lent->bind_far();
 }
 
 TerrainStream::FarScope::~FarScope() {
-    Gl::TerrainOcclusion::ladder = nullptr;
+    if (m_lent)
+        m_lent->release_far();
 }
 
 } // namespace Rhi

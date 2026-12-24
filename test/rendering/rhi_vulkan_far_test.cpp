@@ -1,4 +1,4 @@
-#include "rhi_vulkan_lockstep.h"
+#include "rhi_vulkan_terrain.h"
 
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/rendering/Camera.h"
@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <thread>
 
 namespace VulkanTest {
@@ -53,7 +54,8 @@ class BothDrivers final : public FarVolumeGpuDriver {
 public:
     BothDrivers(std::unique_ptr<FarVolumeGpuDriver> gl, std::unique_ptr<FarVolumeGpuDriver> vulkan)
         : gl_(std::move(gl))
-        , vulkan_(std::move(vulkan)) {}
+        , vulkan_(std::move(vulkan))
+        , opengl_(Rhi::current_device()) {}
 
     bool pooled = true; // False sends every tile to buffers of its own.
     std::size_t tiles = 0, lists = 0, records = 0, own_buffers = 0;
@@ -109,7 +111,14 @@ public:
     }
     bool DrawOwnedFarDrawRecords() noexcept override {
         ++lists;
-        return same([](auto& driver) { return driver.DrawOwnedFarDrawRecords(); });
+        bool expected = false;
+        {
+            // It culls with images that only OpenGL has.
+            const Rhi::DeviceScope scope(opengl_);
+            expected = gl_->DrawOwnedFarDrawRecords();
+        }
+        EXPECT_EQ(vulkan_->DrawOwnedFarDrawRecords(), expected);
+        return expected;
     }
     bool UploadFarDrawRecords() noexcept override {
         return same([](auto& driver) { return driver.UploadFarDrawRecords(); });
@@ -231,6 +240,7 @@ private:
         return expected;
     }
     std::unique_ptr<FarVolumeGpuDriver> gl_, vulkan_;
+    Rhi::Device& opengl_;
     std::map<std::uint64_t, Slot> slots_;
     Names arrays_, buffers_;
 };
@@ -283,6 +293,7 @@ protected:
     }
     void TearDown() override {
         land.reset();
+        culling.clear(); // It belongs to the device.
         jobs.shutdown();
         glUseProgram(0);
         pass.reset_shaders();
@@ -356,6 +367,11 @@ protected:
                 EXPECT_TRUE(land->AddLiveUpload(upload));
             }
             EXPECT_TRUE(land->FinishLiveOwnership());
+            std::optional<Rhi::TerrainStream::FarScope> opengl, other;
+            if (near_land) {
+                opengl.emplace(*near_land);
+                other.emplace(culling.vulkan);
+            }
             return drawn = submit_far_land([&] { return land->Submit(eye, prepare); });
         };
         lockstep([&] {
@@ -383,6 +399,9 @@ protected:
     GBufferPass pass;
     std::unique_ptr<FarWorldRenderer> land;
     BothDrivers* drivers = nullptr;
+    // Set when the depth of near land may hide tiles.
+    Rhi::TerrainStream* near_land = nullptr;
+    CullingStreams culling;
 };
 
 TEST_F(RhiVulkanFar, MatchesALadderDrawnFromOneList) {
@@ -397,6 +416,42 @@ TEST_F(RhiVulkanFar, MatchesALadderDrawnFromOneList) {
     frame(true, true);
     EXPECT_EQ(drivers->lists, 3u);
     EXPECT_NE(gl_values(registry.texture("gbuffer_depth")), whole) << "near land owns some cells";
+}
+
+TEST_F(RhiVulkanFar, LeavesOutTilesBehindNearLand) {
+    ASSERT_NO_FATAL_FAILURE(settle(true));
+    TerrainChunks ground;
+    const auto right = glm::normalize(glm::cross(camera.Front, glm::vec3(0, 1, 0)));
+    ASSERT_NO_FATAL_FAILURE(ground.add_wall(camera.Position + camera.Front * 20.f,
+                                            right * 60.f,
+                                            glm::cross(right, camera.Front) * 40.f));
+    ASSERT_NO_FATAL_FAILURE(culling.prepare(*draws, ground.stream));
+    near_land = &ground.stream;
+    input.submit_terrain_chunks = [&](const glm::vec4(&)[6]) {
+        submit_terrain(ground.pool, ground.stream, ground.submission(), &culling.vulkan);
+        return TerrainSubmitStats{};
+    };
+    const auto next = [&] {
+        culling.begin({.resources = &registry,
+                       .depth = registry.texture("gbuffer_depth"),
+                       .width = wide,
+                       .height = high,
+                       .frame = ++context.frame_index,
+                       .eye = camera.Position,
+                       .forward = camera.Front,
+                       .projection = context.gbuffer_projection,
+                       .view = camera.GetViewMatrix()});
+        drivers->records = 0;
+        frame(true);
+        EXPECT_GT(drivers->records, 1u);
+        return culling.left(*vulkan);
+    };
+    EXPECT_LT(next(), drivers->records);
+    const auto walled = gl_values(registry.texture("gbuffer_depth"));
+    ground.origins[0].y += 1000; // Now they are in view.
+    EXPECT_EQ(next(), drivers->records);
+    EXPECT_NE(gl_values(registry.texture("gbuffer_depth")), walled);
+    near_land = nullptr;
 }
 
 TEST_F(RhiVulkanFar, MatchesALadderDrawnTileByTile) {
