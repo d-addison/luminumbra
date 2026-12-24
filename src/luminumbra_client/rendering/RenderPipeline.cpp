@@ -286,6 +286,10 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
     if (m_taau_enabled == enabled)
         return;
     m_taau_enabled = enabled;
+    restart_taau();
+}
+
+void RenderPipeline::restart_taau() {
     m_taau_frame = 0;
     m_taau_jitter_ndc = glm::vec2(0.0f);
     m_taau_pass->invalidate_history();
@@ -941,10 +945,11 @@ public:
 
     bool
     render_to(const Camera& camera, const Rhi::ParityTargets& targets, Rhi::TargetHandle target) {
-        const auto fbo = targets.framebuffer(target);
-        if (!fbo)
+        const auto output =
+            targets.output(target, {pipeline_.m_screen_width, pipeline_.m_screen_height});
+        if (!output.extent.width || !output.extent.height)
             return false;
-        pipeline_.set_offscreen_target(fbo, pipeline_.m_screen_width, pipeline_.m_screen_height);
+        pipeline_.set_offscreen_target(output);
         pipeline_.dispatch_stages(camera);
         return Rhi::ParityTargets::clean();
     }

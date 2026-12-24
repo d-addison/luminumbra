@@ -135,7 +135,7 @@
     }
   ],
   "diagnostic_shader_sha256": {
-    "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a",
+    "res/shaders/debug_view.frag": "9842e752e959f66d6fc4c39eba1c69e930e8142c7647a7076e5ec16fe6cdd0ca",
     "res/shaders/waterfall.frag": "5a1ff0179761195421856e35c7bfd346d9937b1326d19e5fc78c33d123458b38"
   },
   "inputs": {

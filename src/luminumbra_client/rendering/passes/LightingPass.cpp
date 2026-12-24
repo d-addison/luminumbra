@@ -190,6 +190,7 @@ void LightingPass::reset_contributions() {
     auto& control = DebugViewPass::controls();
     if (control.contribution_texture == m_contribution_texture) {
         control.contribution_texture = 0;
+        control.contribution_image = {};
         control.contribution_view = DebugViewPass::None;
         control.contribution_size = {};
     }
@@ -226,7 +227,7 @@ bool LightingPass::prepare_contributions(const RenderContext& ctx) {
         return false;
     }
     if (m_contribution_width == ctx.internal_w() && m_contribution_height == ctx.internal_h()) {
-        return m_contribution_texture != 0;
+        return static_cast<bool>(m_contribution);
     }
     reset_contributions();
     m_contribution = Rhi::create_attachment(*m_registry, {ctx.internal_w(), ctx.internal_h()});
@@ -398,6 +399,7 @@ void LightingPass::execute(const RenderContext& ctx,
                                 : ctx.camera->GetFarPlane();
     auto& diagnostics = DebugViewPass::controls();
     diagnostics.contribution_texture = 0;
+    diagnostics.contribution_image = {};
     diagnostics.contribution_view = DebugViewPass::None;
     const bool requested = diagnostics.enabled &&
                            DebugViewPass::supported_contribution(diagnostics.view) &&
@@ -639,6 +641,7 @@ void LightingPass::execute(const RenderContext& ctx,
         ++(*ctx.lighting_draws);
     if (contribution) {
         diagnostics.contribution_texture = m_contribution_texture;
+        diagnostics.contribution_image = m_contribution;
         diagnostics.contribution_size = {m_contribution_width, m_contribution_height};
         diagnostics.contribution_view = diagnostics.view;
     }

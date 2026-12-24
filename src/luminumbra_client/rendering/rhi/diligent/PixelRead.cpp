@@ -171,4 +171,17 @@ std::pair<std::uint32_t, std::uint32_t> PassStorage::size(TextureHandle image,
     const auto size = GetMipLevelProperties(known->texture->GetDesc(), level);
     return {size.LogicalWidth, size.LogicalHeight};
 }
+
+ImageShape PassStorage::shape(TextureHandle image) const {
+    const auto* known = made(image) ? images_.find(image) : nullptr;
+    if (!known)
+        return {};
+    const auto& desc = known->texture->GetDesc();
+    const bool volume = desc.Type == RESOURCE_DIM_TEX_3D;
+    return {desc.Width,
+            desc.Height,
+            volume ? desc.Depth : desc.ArraySize,
+            GetTextureFormatAttribs(desc.Format).NumComponents,
+            volume};
+}
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

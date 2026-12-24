@@ -2,14 +2,21 @@
 #include "../../AttributedGl.h"
 #include "../../GBuffer.h"
 #include "../../RenderContext.h"
+#include "../PassResources.h"
+#include "../Program.h"
+#include "../ReadPixels.h"
 #include "Compute.h"
 #include "LegacyLabels.h"
 #include "ReadPixels.h"
 #include "Resources.h"
 
+#include <algorithm>
 #include <array>
+#include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
@@ -248,9 +255,190 @@ bool CaptureFog(const CoverageSink& write,
            CaptureTexture(write, "aerial-opacity", restore.texture, GL_RGBA, 4);
 }
 
+// The same reads on a device without OpenGL.
+constexpr auto kDepthImage = std::size_t{5};
+
+bool device_plane(const GBuffer& gbuffer, Extent extent, std::size_t index) {
+    // A target never changes its images there, so both live or neither does.
+    const auto* device = PassResources::current();
+    return gbuffer.owner && extent.width && extent.height &&
+           PassResources::owner(gbuffer.target) == device &&
+           device->size(gbuffer.images[index], 0) == std::pair(extent.width, extent.height);
+}
+
+struct DevicePlane {
+    const char* name;
+    TextureHandle texture;
+    int channels; // Three colors, or one value.
+    PixelFormat format = PixelFormat::RGBA32F;
+    int first = 0; // The channel in the format.
+};
+
+bool capture_plane(const CoverageSink& write,
+                   const RenderResourceRegistry& resources,
+                   const DevicePlane& plane,
+                   u32 identity) {
+    if (!plane.texture)
+        return write({plane.name});
+    const auto shape = PassResources::current()->shape(plane.texture);
+    const Extent extent{shape.width, shape.height};
+    if (!coverage_extent_supported(extent, shape.layers))
+        return false;
+    const std::size_t stored = plane.format == PixelFormat::RGBA32F ? 4 : 1;
+    const auto channels = static_cast<std::size_t>(plane.channels);
+    const auto pixels = std::size_t{shape.width} * shape.height;
+    std::vector<float> texels(pixels * stored);
+    std::vector<float> values(pixels * channels);
+    for (u32 layer = 0; layer < shape.layers; ++layer) {
+        if (!read_pixels(TextureSlice{resources, plane.texture, 0, layer},
+                         {0, 0, extent},
+                         plane.format,
+                         std::as_writable_bytes(std::span(texels))))
+            return false;
+        for (std::size_t pixel = 0; pixel < pixels; ++pixel)
+            for (std::size_t channel = 0; channel < channels; ++channel)
+                values[pixel * channels + channel] =
+                    texels[pixel * stored + static_cast<std::size_t>(plane.first) + channel];
+        if (!write({plane.name, identity, extent, shape.layers, layer, plane.channels, values}))
+            return false;
+    }
+    return true;
+}
+
+bool capture_device_fog(const CoverageSink& write,
+                        ProgramHandle program,
+                        const RenderContext& context,
+                        TextureHandle froxel,
+                        u32 identity) {
+    auto& device = *PassResources::current();
+    const auto& resources = *context.registry;
+    const auto [scene, depth, quad] = context.fullscreen_inputs();
+    if (!quad || !device.shape(depth) || !device.shape(context.sky_view) ||
+        !device.shape(context.transmittance))
+        return false;
+    const auto* receiver = current_device().uniforms();
+    const auto uniforms = receiver ? receiver->read_uniforms(program) : std::vector<UniformRead>{};
+    const auto mode = std::ranges::find(uniforms, "u_volumetricMode", &UniformRead::name);
+    if (mode == uniforms.end() || !std::holds_alternative<int>(mode->value))
+        return false;
+    const bool volumetric = std::get<int>(mode->value) != 0;
+    if (volumetric && !device.shape(froxel))
+        return false;
+
+    const Extent extent{context.internal_w(), context.internal_h()};
+    TextureDesc desc;
+    desc.width = extent.width;
+    desc.height = extent.height;
+    desc.format = StorageFormat::RGBA32F;
+    desc.min_filter = desc.mag_filter = SamplerFilter::Nearest;
+    const auto image = device.create_texture(desc, "terrain_coverage_capture.restore.texture");
+    if (!image)
+        return false;
+    const auto target = device.create_target({{&image, 1}, {}, {}});
+    const SampledTexture inputs[] = {
+        {"gDepth", depth},
+        {"u_skyViewLut", context.sky_view},
+        {"u_transmittanceLut", context.transmittance},
+        {"u_froxelIntegrated",
+         volumetric ? froxel : TextureHandle{},
+         ViewDimension::Volume3D,
+         !volumetric},
+    };
+    // No parameters, so the program keeps those of the frame.
+    const bool captured =
+        target &&
+        current_device().graphics().draw_fullscreen({
+            .program = program,
+            .resources = resources,
+            .target = target,
+            .width = extent.width,
+            .height = extent.height,
+            .geometry = quad,
+            .state = Presentation{.window = false},
+            .binding_exit = BindingExit::Keep,
+            .textures = inputs,
+        }) &&
+        capture_plane(write, resources, {"aerial-inscatter", image, 3}, identity) &&
+        capture_plane(
+            write, resources, {"aerial-opacity", image, 1, PixelFormat::RGBA32F, 3}, identity);
+    if (target)
+        device.release(target);
+    device.release(image);
+    return captured;
+}
+
+bool capture_device_sources(const RenderContext& context,
+                            TextureHandle integrated,
+                            ProgramHandle aerial,
+                            const CoverageSink& write) {
+    auto& device = *PassResources::current();
+    const auto& scene = context.fullscreen.scene;
+    if (aerial && PassResources::owner(aerial) != &device)
+        return false;
+    if (integrated) {
+        const auto shape = device.shape(integrated);
+        if (!shape.volume || shape.channels != 4)
+            return false;
+    }
+    const auto planes = std::to_array<DevicePlane>({
+        {"lit-scene", scene.color, 3},
+        {"opaque-scene", scene.opaque, 3},
+        {"sky-view", context.sky_view, 3},
+        {"transmittance", context.transmittance, 3},
+        {"ambient-ssao", context.ssao_blur, 1},
+        {"shadow-depth", context.shadow_depth_array, 1, PixelFormat::Depth32F},
+        {"shadow-tint", context.shadow_tint_array, 3},
+        {"fog-inscatter", integrated, 3},
+        {"fog-transmittance", integrated, 1, PixelFormat::RGBA32F, 3},
+    });
+    // There are no names to tell the images apart, so each gets the place where it comes first.
+    for (const auto& plane : planes) {
+        const auto first = std::ranges::find(planes, plane.texture, &DevicePlane::texture);
+        if (!capture_plane(
+                write, *context.registry, plane, static_cast<u32>(first - planes.begin()) + 1))
+            return false;
+    }
+    return (!aerial ||
+            capture_device_fog(
+                write, aerial, context, integrated, static_cast<u32>(planes.size()) + 1)) &&
+           current_device().loss().empty();
+}
+
+Json device_uniforms(ProgramHandle program) {
+    const auto* receiver = current_device().uniforms();
+    if (!receiver || PassResources::owner(program) != PassResources::current())
+        return {{"status", "invalid_program"}};
+    Json uniforms = Json::object();
+    for (const auto& read : receiver->read_uniforms(program))
+        std::visit(
+            [&]<class T>(const T& value) {
+                if constexpr (std::is_same_v<T, int> || std::is_same_v<T, bool>)
+                    uniforms[read.name] = static_cast<int>(value);
+                else if constexpr (std::is_same_v<T, float>)
+                    uniforms[read.name] = std::vector{value};
+                else {
+                    const auto* first = glm::value_ptr(value);
+                    uniforms[read.name] =
+                        std::vector<float>(first, first + sizeof(T) / sizeof(float));
+                }
+            },
+            read.value);
+    return uniforms;
+}
+
 } // namespace
 
 void read_coverage_peak(const GBuffer& gbuffer, Extent extent, float& depth) {
+    if (without_opengl()) {
+        float value = 0;
+        if (device_plane(gbuffer, extent, kDepthImage) &&
+            read_pixels(TextureSlice{*gbuffer.owner, gbuffer.images[kDepthImage]},
+                        {extent.width / 2u, extent.height / 2u, {1, 1}},
+                        PixelFormat::Depth32F,
+                        std::as_writable_bytes(std::span(&value, 1))))
+            depth = value;
+        return;
+    }
     const auto target = depth_target(gbuffer, extent);
     if (!target)
         return;
@@ -266,6 +454,11 @@ void read_coverage_peak(const GBuffer& gbuffer, Extent extent, float& depth) {
 }
 
 bool coverage_target_valid(const GBuffer& gbuffer, Extent extent) {
+    if (without_opengl())
+        return coverage_extent_supported(extent) &&
+               std::ranges::all_of(
+                   std::array<std::size_t, 4>{0, 1, 2, kDepthImage},
+                   [&](std::size_t image) { return device_plane(gbuffer, extent, image); });
     const auto target = depth_target(gbuffer, extent);
     if (!target || !coverage_extent_supported(extent))
         return false;
@@ -293,6 +486,8 @@ bool capture_coverage_sources(const RenderContext& context,
         resources.texture("shadow_tint_cascades") != context.shadow_tint_array ||
         resources.texture("ssao_blur") != context.ssao_blur)
         return false;
+    if (without_opengl())
+        return capture_device_sources(context, integrated, aerial, write);
     const auto program = Gl::program_name(aerial);
     if (aerial && (!program || !glIsProgram(program)))
         return false;
@@ -341,6 +536,8 @@ Json capture_coverage_uniforms(ProgramHandle handle) {
     if (!handle) {
         return uniforms;
     }
+    if (without_opengl())
+        return device_uniforms(handle);
     const auto program = Gl::program_name(handle);
     if (!program || !glIsProgram(program))
         return {{"status", "invalid_program"}};

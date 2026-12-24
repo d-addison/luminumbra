@@ -7,13 +7,18 @@
 #include "../../RenderContext.h"
 #include "../../Shader.h"
 #include "../../passes/DebugViewPass.h"
+#include "../Device.h"
 #include "../DiagnosticTargets.h"
+#include "../GraphicsDevice.h"
 #include "../PassResources.h"
+#include "../ReadPixels.h"
 #include "../Replay.h"
+#include "../SceneDraw.h"
 #include "InspectorImage.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <glad/glad.h>
@@ -30,6 +35,43 @@ using enum Pass::Mode;
 namespace {
 Pass::Controls& controls() {
     return Pass::controls();
+}
+
+std::string overlay_status(int view, bool available) {
+    std::string status(Pass::contribution_legend(view));
+    status +=
+        available
+            ? (Pass::replay_mode(view) ? "; magenta hatch=unavailable producer or replay target."
+               : DiagnosticContributions::surface_mode(view)
+                   ? "; magenta=raw NaN/Inf; yellow=invalid weights; hatch=unavailable/sky. "
+                     "G-buffer producers only; detail blur excluded from mip scale."
+                   : "; magenta hatch=unsupported/unavailable/sky; magenta=NaN, cyan=Inf. "
+                     "Deferred surface only; forward/sky/shadow contributors unsupported.")
+            : "; overlay shader unavailable: solid magenta error sentinel";
+    return status;
+}
+
+// What the inspector says about the selected pixel of the replay. OpenGL asks its shader.
+std::string overdraw_count(TextureHandle plane, const DiagnosticExtent& extent) {
+    const auto& control = controls();
+    const bool inside = Pass::contribution_extent(extent.width, extent.height) && control.x >= 0 &&
+                        control.y >= 0 && static_cast<std::uint32_t>(control.x) < extent.width &&
+                        static_cast<std::uint32_t>(control.y) < extent.height;
+    auto* device = PassResources::owner(plane);
+    if (!inside || !device) {
+        return "Overdraw count unavailable (producer, target or selected pixel)";
+    }
+    const std::size_t width = extent.width;
+    std::vector<std::array<float, 4>> texels(width * extent.height);
+    if (!device->read(plane, 0, std::as_writable_bytes(std::span(texels)))) {
+        return "Overdraw count unavailable (producer, target or selected pixel)";
+    }
+    // Rows are counted from the top on the screen and from the bottom in the image.
+    const auto row = extent.height - 1U - static_cast<std::size_t>(control.y);
+    const float count = texels[row * width + static_cast<std::size_t>(control.x)][0];
+    return count >= 16.0f
+               ? "Overdraw count >=16 (saturated); depth test OFF"
+               : "Overdraw count " + std::to_string(static_cast<int>(count)) + "; depth test OFF";
 }
 
 bool matches_image(GLuint image, const DiagnosticExtent& extent) {
@@ -181,6 +223,57 @@ struct InspectorBindings {
 };
 } // namespace
 
+namespace {
+// An image of a diagnostic on a device other than OpenGL.
+class DeviceImage {
+public:
+    DeviceImage() = default;
+    DeviceImage(const DeviceImage&) = delete;
+    DeviceImage& operator=(const DeviceImage&) = delete;
+    ~DeviceImage() {
+        reset();
+    }
+    void reset() {
+        if (auto* device = PassResources::owner(image_)) {
+            device->release(image_);
+        }
+        image_ = {};
+    }
+    // The contents start undefined.
+    bool create(const DiagnosticExtent& extent, StorageFormat format, const char* label) {
+        reset();
+        auto* device = PassResources::current();
+        if (!device) {
+            return false;
+        }
+        image_ = device->create_texture({.width = extent.width,
+                                         .height = extent.height,
+                                         .format = format,
+                                         .min_filter = SamplerFilter::Nearest,
+                                         .mag_filter = SamplerFilter::Nearest,
+                                         .wrap_s = SamplerWrap::ClampToEdge,
+                                         .wrap_t = SamplerWrap::ClampToEdge},
+                                        label);
+        return static_cast<bool>(image_);
+    }
+    // Four bytes for each texel, bottom row first, as every image of the renderer.
+    template<class Texels>
+    bool fill(const DiagnosticExtent& extent, const Texels& texels, const char* label) {
+        if (create(extent, StorageFormat::RGBA8Unorm, label) &&
+            !PassResources::current()->write(image_, 0, 0, std::as_bytes(std::span(texels)))) {
+            reset();
+        }
+        return static_cast<bool>(image_);
+    }
+    TextureHandle handle() const {
+        return image_;
+    }
+
+private:
+    TextureHandle image_;
+};
+} // namespace
+
 struct DebugView::Snapshot {
     std::unique_ptr<Shader> shader;
     DiagnosticTargets targets;
@@ -204,16 +297,39 @@ struct DebugView::Snapshot {
     std::uint64_t frame = 0;
     std::array<float, 16> view{};
     std::array<float, 16> projection{};
+    // Without OpenGL the planes live on the CPU, at most 16 bytes of identity and, while the
+    // inspector is open, 12 bytes of surface for each of 16M pixels.
+    std::vector<DiagnosticId> ids;
+    std::vector<DiagnosticId> records;
+    std::vector<unsigned char> normals;
+    std::vector<unsigned char> albedo;
+    std::vector<float> depths;
+    DeviceImage identity;
+    DeviceImage frozen;
+    DeviceImage zoom;
+    int identity_view = None;
+    bool upload(const std::vector<DiagnosticId>& records);
+    bool read_identities(const std::vector<DiagnosticId>& table_records);
+    std::array<unsigned char, 4> identity_color(int view, const DiagnosticId& id) const;
+    TextureHandle identity_image(int view);
+    bool inspect(std::size_t x, std::size_t y, InspectorPixel& pixel);
     // Zoom target only: the bounded sample buffer survives so later inspections still work.
     void reset_zoom() {
         zoom_view.reset();
-        glDeleteFramebuffers(1, &sample_fbo);
-        glDeleteTextures(1, &sample_texture);
+        zoom.reset();
+        if (sample_fbo != 0) {
+            glDeleteFramebuffers(1, &sample_fbo);
+        }
+        if (sample_texture != 0) {
+            glDeleteTextures(1, &sample_texture);
+        }
         sample_fbo = 0;
         sample_texture = 0;
     }
     void reset_sample() {
-        glDeleteBuffers(1, &sample_buffer);
+        if (sample_buffer != 0) {
+            glDeleteBuffers(1, &sample_buffer);
+        }
         sample_buffer = 0;
         reset_zoom();
     }
@@ -221,6 +337,14 @@ struct DebugView::Snapshot {
     void release_images() {
         snapshot_view.reset();
         zoom_view.reset();
+        if (!normals.empty()) {
+            frozen.reset();
+            zoom.reset();
+            normals = {};
+            albedo = {};
+            depths = {};
+            images_ready = false;
+        }
         if (!images[0]) {
             return;
         }
@@ -229,12 +353,132 @@ struct DebugView::Snapshot {
         images_ready = false;
     }
     ~Snapshot() {
-        glDeleteBuffers(1, &metadata);
-        glDeleteTextures(1, &metadata_texture);
+        if (metadata != 0) {
+            glDeleteBuffers(1, &metadata);
+        }
+        if (metadata_texture != 0) {
+            glDeleteTextures(1, &metadata_texture);
+        }
         reset_sample();
         release_images();
     }
 };
+
+// Shows the draw table to the snapshot shader.
+bool DebugView::Snapshot::upload(const std::vector<DiagnosticId>& records) {
+    InspectorBindings bindings;
+    if (metadata == 0) {
+        glGenBuffers(1, &metadata);
+    }
+    if (metadata_texture == 0) {
+        glGenTextures(1, &metadata_texture);
+    }
+    if (metadata == 0 || metadata_texture == 0) {
+        return false;
+    }
+    glBindBuffer(GL_TEXTURE_BUFFER, metadata);
+    Gl::label_gl_object(GL_BUFFER, metadata, "debug_view_pass.snapshot.metadata");
+    // A failed replacement must never pass the size check using an older store.
+    glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW);
+    GLint64 metadata_bytes = -1;
+    glGetBufferParameteri64v(GL_TEXTURE_BUFFER, GL_BUFFER_SIZE, &metadata_bytes);
+    if (metadata_bytes != 0) {
+        return false;
+    }
+    glBufferData(GL_TEXTURE_BUFFER,
+                 static_cast<GLsizeiptr>(records.size() * sizeof(DiagnosticId)),
+                 records.data(),
+                 GL_STATIC_DRAW);
+    metadata_bytes = -1;
+    glGetBufferParameteri64v(GL_TEXTURE_BUFFER, GL_BUFFER_SIZE, &metadata_bytes);
+    if (metadata_bytes != static_cast<GLint64>(records.size() * sizeof(DiagnosticId))) {
+        return false;
+    }
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_BUFFER, metadata_texture);
+    Gl::label_gl_object(GL_TEXTURE, metadata_texture, "debug_view_pass.snapshot.metadata_texture");
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, metadata);
+    return true;
+}
+
+// The same without OpenGL, whose draws cannot fill the pixel inspector's record. The planes are
+// read once for each snapshot instead, and views() colors them.
+bool DebugView::Snapshot::read_identities(const std::vector<DiagnosticId>& table_records) {
+    const auto extent = targets.extent();
+    auto* device = PassResources::owner(targets.image());
+    ids.resize(static_cast<std::size_t>(extent.width) * extent.height);
+    records = table_records;
+    identity_view = None;
+    return device && device->read(targets.image(), 0, std::as_writable_bytes(std::span(ids)));
+}
+
+// The colors of identityColor() in debug_view.frag. An alpha of zero asks for the hatch.
+std::array<unsigned char, 4> DebugView::Snapshot::identity_color(int view,
+                                                                 const DiagnosticId& id) const {
+    if (id[0] == 0 || id[0] >= records.size() / 2 || records[id[0] * std::size_t{2}] != id) {
+        return {};
+    }
+    const auto& [chunk, kind, provenance, unused] = records[id[0] * std::size_t{2} + 1];
+    if (kind == 0) {
+        return {};
+    }
+    const auto hashed = [](std::uint32_t value) {
+        const auto hash = Pass::hash_id(value);
+        return std::array<unsigned char, 4>{static_cast<unsigned char>(hash),
+                                            static_cast<unsigned char>(hash >> 8U),
+                                            static_cast<unsigned char>(hash >> 16U),
+                                            255};
+    };
+    const auto shade = [](const glm::vec3& color) {
+        const auto bytes = glm::round(color * 255.0f);
+        return std::array<unsigned char, 4>{static_cast<unsigned char>(bytes.r),
+                                            static_cast<unsigned char>(bytes.g),
+                                            static_cast<unsigned char>(bytes.b),
+                                            255};
+    };
+    switch (view) {
+        case DrawId:
+            return hashed(id[0]);
+        case MeshId:
+            return hashed(id[1]);
+        case Lod:
+            return hashed(id[2] + 1U);
+        case Chunk:
+            return hashed(chunk);
+        case Producer: {
+            static const std::array<glm::vec3, 5> colors = {glm::vec3(0.7f, 0.4f, 0.1f),
+                                                            glm::vec3(0.1f, 0.8f, 0.9f),
+                                                            glm::vec3(0.2f, 0.8f, 0.2f),
+                                                            glm::vec3(0.9f, 0.8f, 0.2f),
+                                                            glm::vec3(0.3f, 0.3f, 1.0f)};
+            if (kind > colors.size()) {
+                return {};
+            }
+            const auto owner = id[3] & 255U;
+            return shade(colors[kind - 1] * (owner == 1U ? 1.0f : owner == 2U ? 0.7f : 0.45f));
+        }
+        default:
+            return provenance == 1U   ? hashed(id[1])
+                   : provenance == 2U ? shade({1.0f, 0.4f, 0.05f})
+                   : provenance == 3U ? shade({0.1f, 0.4f, 1.0f})
+                                      : std::array<unsigned char, 4>{};
+    }
+}
+
+// The picture of one identity view, made when somebody first looks at it.
+TextureHandle DebugView::Snapshot::identity_image(int view) {
+    if (!ready || ids.empty()) {
+        return {};
+    }
+    if (identity_view != view || !identity.handle()) {
+        std::vector<std::array<unsigned char, 4>> colors(ids.size());
+        std::ranges::transform(
+            ids, colors.begin(), [&](const auto& id) { return identity_color(view, id); });
+        const auto extent = targets.extent();
+        identity_view = identity.fill(extent, colors, "debug_view_pass.identity") ? view : None;
+    }
+    return identity.handle();
+}
 
 class DebugView::Frame {
 public:
@@ -244,7 +488,9 @@ public:
               pass.m_snapshot->targets, pass.m_snapshot->draws, &pass.m_snapshot->contributors)) {}
     ~Frame() {
         if (capture_) {
-            AttributedGl::UseProgram(glUseProgram, 0U);
+            if (!without_opengl()) {
+                AttributedGl::UseProgram(glUseProgram, 0U);
+            }
             controls().status = controls().result = "Snapshot aborted";
         }
     }
@@ -255,7 +501,9 @@ public:
         const bool ready = capture_->snapshot_ready();
         pass_.m_snapshot->identity_complete = capture_->complete();
         // Retire the current variant before deletion so the gather saves a valid binding.
-        AttributedGl::UseProgram(glUseProgram, 0U);
+        if (!without_opengl()) {
+            AttributedGl::UseProgram(glUseProgram, 0U);
+        }
         capture_.reset();
         if (!ready) {
             controls().status = controls().result =
@@ -320,6 +568,9 @@ struct DebugView::SurfaceState {
     bool attached = false;
     bool ready = false;
     bool supported = false;
+    // Without OpenGL every draw to this target adds the image to its own outputs.
+    DeviceImage image;
+    TargetHandle target;
 
     ~SurfaceState() {
         detach();
@@ -367,16 +618,45 @@ struct DebugView::SurfaceState {
         extent = requested;
         return true;
     }
+    void attach_image(const DiagnosticExtent& requested, const GBuffer& gbuffer) {
+        if (attached || !gbuffer.owner || !gbuffer.owner->valid(gbuffer.target) ||
+            !Pass::contribution_extent(requested.width, requested.height)) {
+            return;
+        }
+        const bool kept = PassResources::owner(image.handle()) == PassResources::current() &&
+                          extent.width == requested.width && extent.height == requested.height;
+        if (!kept && !image.create(requested, StorageFormat::RGBA32F, "debug_view_pass.surface")) {
+            return;
+        }
+        extent = requested;
+        target = gbuffer.target;
+        attached = supported = PassResources::current()->clear(image.handle(), 0.0f);
+    }
+    bool writes(ProgramHandle program) const {
+        return std::ranges::any_of(variants, [&](const Variant& entry) {
+            return entry.shader && entry.shader->IsValid() && entry.shader->handle() == program;
+        });
+    }
+    // Whether the next draws write the plane. A device other than OpenGL asks writes().
+    static void mask_plane(GLboolean open) {
+        if (!without_opengl()) {
+            glColorMaski(6, open, open, open, open);
+        }
+    }
     void attach(const RenderContext& ctx, const GBuffer& gbuffer) {
         ready = false;
         supported = false;
-        const auto target = Gl::Resources::name(gbuffer.owner, gbuffer.target);
-        if (attached || !target || !glIsFramebuffer(target)) {
+        if (without_opengl()) {
+            attach_image({ctx.internal_w(), ctx.internal_h()}, gbuffer);
+            return;
+        }
+        const auto framebuffer_name = Gl::Resources::name(gbuffer.owner, gbuffer.target);
+        if (attached || !framebuffer_name || !glIsFramebuffer(framebuffer_name)) {
             return;
         }
         GLint bound = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
-        if (static_cast<GLuint>(bound) != target) {
+        if (static_cast<GLuint>(bound) != framebuffer_name) {
             return;
         }
         glGetIntegerv(GL_MAX_DRAW_BUFFERS, &buffer_count);
@@ -408,7 +688,7 @@ struct DebugView::SurfaceState {
         glGetBooleani_v(GL_COLOR_WRITEMASK, 6, mask.data());
         blend = glIsEnabledi(GL_BLEND, 6);
         glClearTexImage(texture, 0, GL_RGBA, GL_FLOAT, nullptr);
-        framebuffer = target;
+        framebuffer = framebuffer_name;
         attached = true;
         glFramebufferTexture2D(
             GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, texture, 0);
@@ -441,6 +721,12 @@ struct DebugView::SurfaceState {
         if (!attached) {
             return;
         }
+        if (image.handle()) {
+            target = {};
+            attached = false;
+            ready = supported;
+            return;
+        }
         GLint previous = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
@@ -464,7 +750,7 @@ struct DebugView::SurfaceState {
         }
         if (!base || !base->IsValid()) {
             supported = false;
-            glColorMaski(6, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            mask_plane(GL_FALSE);
             return base;
         }
         for (auto& entry : variants) {
@@ -489,14 +775,14 @@ struct DebugView::SurfaceState {
                     // fragment. Wire coverage needs only that alpha channel; keep the
                     // shipping G-buffer source and its scene-evidence identity intact.
                     entry.shader->setInt("u_surfaceMode", view == Wireframe ? RawFinite : view);
-                    glColorMaski(6, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    mask_plane(GL_TRUE);
                     return entry.shader.get();
                 }
                 break;
             }
         }
         supported = false;
-        glColorMaski(6, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        mask_plane(GL_FALSE);
         return base;
     }
 };
@@ -529,7 +815,7 @@ bool DebugView::replaying() {
            Pass::replay_mode(owner->m_surface->view);
 }
 void DebugView::replay_depth_policy() {
-    if (replaying()) {
+    if (replaying() && !without_opengl()) {
         if (controls().surface_owner->m_surface->view == Overdraw) {
             glDisable(GL_DEPTH_TEST);
         } else {
@@ -559,8 +845,20 @@ void DebugView::unsupported_surface() {
     if (Pass::geometry_requested() && control.surface_owner && control.surface_owner->m_surface &&
         control.surface_owner->m_surface->attached) {
         control.surface_owner->m_surface->supported = false;
-        glColorMaski(6, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        SurfaceState::mask_plane(GL_FALSE);
     }
+}
+std::optional<DebugView::SurfaceOutput> DebugView::surface_output(ProgramHandle program) {
+    const auto* owner = controls().surface_owner;
+    if (!owner || !owner->m_surface || !owner->m_surface->attached) {
+        return std::nullopt;
+    }
+    const auto& surface = *owner->m_surface;
+    return SurfaceOutput{.target = surface.target,
+                         .plane = surface.image.handle(),
+                         .writes = surface.writes(program),
+                         .replay = Pass::replay_mode(surface.view),
+                         .overdraw = surface.view == Overdraw};
 }
 
 bool DebugView::prepare_inspector_storage() {
@@ -679,7 +977,9 @@ std::shared_ptr<DebugView::Frame> DebugView::begin_frame(const RenderContext& ct
     m_snapshot->zoom_view.reset();
     m_snapshot->inspect_requested = inspect_requested;
     m_snapshot->freeze_requested = freeze_requested;
-    if (!m_snapshot->shader) {
+    // Its fragments write a storage buffer, which only OpenGL draws can do.
+    const bool opengl = !without_opengl();
+    if (opengl && !m_snapshot->shader) {
         m_snapshot->shader =
             std::make_unique<Shader>(m_shader->VertexPath().c_str(),
                                      m_shader->FragmentPath().c_str(),
@@ -702,7 +1002,7 @@ std::shared_ptr<DebugView::Frame> DebugView::begin_frame(const RenderContext& ct
             }
         }
     }
-    if (!prepare_inspector_storage()) {
+    if (opengl && !prepare_inspector_storage()) {
         return {};
     }
     m_snapshot->frame = ctx.frame_index;
@@ -749,12 +1049,14 @@ bool Gl::read_inspector_pixel(std::uint32_t buffer, DebugView::InspectorPixel& p
 
 void DebugView::finish_frame(const RenderContext& ctx) {
     auto& control = controls();
-    auto& shader = *m_snapshot->shader;
+    const bool opengl = !without_opengl();
     const auto extent = m_snapshot->targets.extent();
     control.extent = extent;
-    if (control.frame_invalidated || ctx.frozen_replay || !control.enabled || !shader.IsValid() ||
-        m_vao == 0 || extent.width != ctx.internal_w() || extent.height != ctx.internal_h() ||
-        m_snapshot->targets.texture() == 0) {
+    const bool usable =
+        opengl ? m_snapshot->shader->IsValid() && m_vao != 0 && m_snapshot->targets.texture() != 0
+               : static_cast<bool>(m_snapshot->targets.image());
+    if (control.frame_invalidated || ctx.frozen_replay || !control.enabled || !usable ||
+        extent.width != ctx.internal_w() || extent.height != ctx.internal_h()) {
         control.status = "Identity attachment unavailable";
         return;
     }
@@ -762,8 +1064,10 @@ void DebugView::finish_frame(const RenderContext& ctx) {
     m_snapshot->table = nlohmann::json::parse(m_snapshot->draws.json());
     const auto& table = m_snapshot->table;
     const auto& draws = table.at("draws");
-    GLint max_metadata_texels = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_metadata_texels);
+    GLint max_metadata_texels = std::numeric_limits<GLint>::max();
+    if (opengl) {
+        glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_metadata_texels);
+    }
     if (draws.size() > 65536 || max_metadata_texels <= 0 ||
         (draws.size() + 1) * 2 > static_cast<std::size_t>(max_metadata_texels)) {
         control.status = "Draw metadata exceeds texture-buffer capacity";
@@ -794,42 +1098,10 @@ void DebugView::finish_frame(const RenderContext& ctx) {
         metadata[(index + 1) * 2 + 1] = {
             chunk, static_cast<std::uint32_t>(kind), mesh.at("provenance").get<std::uint32_t>(), 0};
     }
-    InspectorBindings bindings;
-    if (m_snapshot->metadata == 0) {
-        glGenBuffers(1, &m_snapshot->metadata);
-    }
-    if (m_snapshot->metadata_texture == 0) {
-        glGenTextures(1, &m_snapshot->metadata_texture);
-    }
-    if (m_snapshot->metadata == 0 || m_snapshot->metadata_texture == 0) {
+    if (opengl ? !m_snapshot->upload(metadata) : !m_snapshot->read_identities(metadata)) {
         control.status = "Draw metadata storage unavailable";
         return;
     }
-    glBindBuffer(GL_TEXTURE_BUFFER, m_snapshot->metadata);
-    Gl::label_gl_object(GL_BUFFER, m_snapshot->metadata, "debug_view_pass.snapshot.metadata");
-    // A failed replacement must never pass the size check using an older store.
-    glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW);
-    GLint64 metadata_bytes = -1;
-    glGetBufferParameteri64v(GL_TEXTURE_BUFFER, GL_BUFFER_SIZE, &metadata_bytes);
-    if (metadata_bytes != 0) {
-        control.status = "Draw metadata storage unavailable";
-        return;
-    }
-    glBufferData(GL_TEXTURE_BUFFER,
-                 static_cast<GLsizeiptr>(metadata.size() * sizeof(DiagnosticId)),
-                 metadata.data(),
-                 GL_STATIC_DRAW);
-    metadata_bytes = -1;
-    glGetBufferParameteri64v(GL_TEXTURE_BUFFER, GL_BUFFER_SIZE, &metadata_bytes);
-    if (metadata_bytes != static_cast<GLint64>(metadata.size() * sizeof(DiagnosticId))) {
-        control.status = "Draw metadata storage unavailable";
-        return;
-    }
-    glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_BUFFER, m_snapshot->metadata_texture);
-    Gl::label_gl_object(
-        GL_TEXTURE, m_snapshot->metadata_texture, "debug_view_pass.snapshot.metadata_texture");
-    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_snapshot->metadata);
     m_snapshot->ready = true;
     control.status = m_snapshot->identity_complete ? "Identity snapshot (complete coverage)"
                                                    : "Identity snapshot (incomplete coverage)";
@@ -853,6 +1125,9 @@ bool DebugView::retain_images(const RenderContext& ctx) {
     if (extent.width == 0 || extent.height == 0 || extent.width > 16384 || extent.height > 16384 ||
         extent.width > 16777216U / extent.height) {
         return false;
+    }
+    if (without_opengl()) {
+        return retain_device_images(ctx);
     }
     const std::array<GLuint, 3> sources = {
         Gl::Resources::name(ctx.registry, ctx.gbuffer_normal),
@@ -923,6 +1198,78 @@ bool DebugView::retain_images(const RenderContext& ctx) {
     return true;
 }
 
+// The same three images. The inspector needs single texels of them, so they stay on the CPU, and
+// only the albedo goes back to the device for the frozen preview.
+bool DebugView::retain_device_images(const RenderContext& ctx) {
+    const auto extent = m_snapshot->targets.extent();
+    const auto texels = static_cast<std::size_t>(extent.width) * extent.height;
+    if (!ctx.registry) {
+        return false;
+    }
+    const auto read = [&](TextureHandle image, PixelFormat format, std::span<std::byte> bytes) {
+        const auto* device = PassResources::owner(image);
+        return device && device->size(image, 0) == std::pair(extent.width, extent.height) &&
+               read_pixels(TextureSlice{*ctx.registry, image},
+                           {0, 0, {extent.width, extent.height}},
+                           format,
+                           bytes);
+    };
+    auto& kept = *m_snapshot;
+    kept.normals.resize(texels * 4);
+    kept.albedo.resize(texels * 4);
+    kept.depths.resize(texels);
+    kept.images_ready = read(ctx.gbuffer_normal,
+                             PixelFormat::RGBA8,
+                             std::as_writable_bytes(std::span(kept.normals))) &&
+                        read(ctx.gbuffer_albedo,
+                             PixelFormat::RGBA8,
+                             std::as_writable_bytes(std::span(kept.albedo))) &&
+                        read(ctx.fullscreen.sampled_depth,
+                             PixelFormat::Depth32F,
+                             std::as_writable_bytes(std::span(kept.depths))) &&
+                        kept.frozen.fill(extent, kept.albedo, "debug_view_pass.snapshot.image");
+    if (kept.images_ready) {
+        controls().image_texture = kept.snapshot_view.publish(kept.frozen.handle());
+    }
+    return kept.images_ready;
+}
+
+// What the snapshot shader writes for the selected pixel, and its nine by nine neighbors.
+bool DebugView::Snapshot::inspect(std::size_t x, std::size_t y, InspectorPixel& pixel) {
+    const auto extent = targets.extent();
+    const auto at = [&](std::size_t column, std::size_t row) {
+        return row * extent.width + column;
+    };
+    const auto index = at(x, y);
+    pixel.id = ids[index];
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        pixel.albedo[channel] = static_cast<float>(albedo[index * 4 + channel]) / 255.0f;
+    }
+    pixel.albedo[3] = normals[index * 4 + 3];
+    const auto encoded = glm::vec2(normals[index * 4], normals[index * 4 + 1]) / 255.0f;
+    const auto folded = encoded * 2.0f - 1.0f;
+    glm::vec3 normal(folded, 1.0f - std::abs(folded.x) - std::abs(folded.y));
+    if (normal.z < 0.0f) {
+        normal.x = (1.0f - std::abs(folded.y)) * (folded.x >= 0.0f ? 1.0f : -1.0f);
+        normal.y = (1.0f - std::abs(folded.x)) * (folded.y >= 0.0f ? 1.0f : -1.0f);
+    }
+    normal = glm::normalize(normal);
+    pixel.normal_depth = {normal.x, normal.y, normal.z, depths[index]};
+
+    std::array<std::array<unsigned char, 4>, 81> near{};
+    for (std::size_t texel = 0; texel < near.size(); ++texel) {
+        // Four texels to each side, clamped to the image.
+        const auto clamped = [](std::size_t center, std::size_t offset, std::size_t size) {
+            const auto moved = center + offset;
+            return moved < 4 ? std::size_t{0} : std::min(moved - 4, size - 1);
+        };
+        const auto source =
+            at(clamped(x, texel % 9, extent.width), clamped(y, texel / 9, extent.height)) * 4;
+        near[texel] = {albedo[source], albedo[source + 1], albedo[source + 2], 255};
+    }
+    return zoom.fill({9, 9}, near, "debug_view_pass.snapshot.sample_texture");
+}
+
 void DebugView::inspect_snapshot(const RenderContext& ctx) {
     auto& control = controls();
     if (m_snapshot) {
@@ -941,8 +1288,19 @@ void DebugView::inspect_snapshot(const RenderContext& ctx) {
         control.result = "No selected pixel (coordinates are top-left render texels)";
         return;
     }
+    if (without_opengl()) {
+        InspectorPixel selected{};
+        if (!m_snapshot->inspect(static_cast<std::size_t>(control.x),
+                                 extent.height - 1U - static_cast<std::size_t>(control.y),
+                                 selected)) {
+            control.result = "Inspector storage unavailable";
+            return;
+        }
+        control.zoom_texture = m_snapshot->zoom_view.publish(m_snapshot->zoom.handle());
+        describe_pixel(selected);
+        return;
+    }
     auto& shader = *m_snapshot->shader;
-    const auto& table = m_snapshot->table;
     // A frozen frame skips begin_frame's live admission, so an earlier failure that deleted
     // the sample buffer must be repaired here before any readback.
     if (m_snapshot->sample_buffer == 0 && !prepare_inspector_storage()) {
@@ -1018,7 +1376,13 @@ void DebugView::inspect_snapshot(const RenderContext& ctx) {
         return;
     }
     control.zoom_texture = m_snapshot->zoom_view.publish(m_snapshot->sample_texture);
-    const auto record = JoinRecord(table, pixel.id);
+    describe_pixel(pixel);
+}
+
+void DebugView::describe_pixel(const InspectorPixel& pixel) {
+    auto& control = controls();
+    const auto extent = m_snapshot->targets.extent();
+    const auto record = JoinRecord(m_snapshot->table, pixel.id);
     const auto probe = Pass::pixel_json(extent, control.x, control.y, pixel);
     if (probe.empty()) {
         control.result = "Invalid identity / unsupported pixel";
@@ -1071,7 +1435,13 @@ void DebugView::init_shader(const std::filesystem::path& root_path) {
 }
 
 void DebugView::init_buffers() {
-    if (m_vao != 0 || without_opengl()) {
+    if (without_opengl()) {
+        if (!m_triangle) {
+            m_triangle = std::make_unique<SceneGeometry>(SceneGeometry::generated(3));
+        }
+        return;
+    }
+    if (m_vao != 0) {
         return;
     }
     glCreateVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID
@@ -1085,6 +1455,7 @@ void DebugView::destroy_buffers() {
         controls().status = "Diagnostic frame released";
         m_snapshot.reset();
     }
+    m_triangle.reset();
     if (m_vao) {
         glDeleteVertexArrays(1, &m_vao);
         m_vao = 0;
@@ -1101,6 +1472,10 @@ void DebugView::execute(const RenderContext& ctx, int view) {
     // Default-OFF guard: None (0) is a true no-op so the normal render is untouched.
     if (view == None)
         return;
+    if (without_opengl()) {
+        draw_without_opengl(ctx, view);
+        return;
+    }
     for (const auto image : {ctx.gbuffer_position,
                              ctx.gbuffer_normal,
                              ctx.gbuffer_albedo,
@@ -1137,17 +1512,7 @@ void DebugView::execute(const RenderContext& ctx, int view) {
         if (view != Overdraw || !controls().result.starts_with("Overdraw count ")) {
             controls().result.clear();
         }
-        controls().status = std::string(Pass::contribution_legend(view));
-        controls().status +=
-            overlay_available
-                ? (Pass::replay_mode(view)
-                       ? "; magenta hatch=unavailable producer or replay target."
-                   : DiagnosticContributions::surface_mode(view)
-                       ? "; magenta=raw NaN/Inf; yellow=invalid weights; hatch=unavailable/sky. "
-                         "G-buffer producers only; detail blur excluded from mip scale."
-                       : "; magenta hatch=unsupported/unavailable/sky; magenta=NaN, cyan=Inf. "
-                         "Deferred surface only; forward/sky/shadow contributors unsupported.")
-                : "; overlay shader unavailable: solid magenta error sentinel";
+        controls().status = overlay_status(view, overlay_available);
     }
     if (!shader || !shader->IsValid() || m_vao == 0)
         return;
@@ -1251,6 +1616,97 @@ void DebugView::execute(const RenderContext& ctx, int view) {
     glBindVertexArray(0);
     if (force_fill) {
         glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygon_mode[0]));
+    }
+}
+
+// The views as execute() draws them, without its queries and storage buffer.
+void DebugView::draw_without_opengl(const RenderContext& ctx, int view) {
+    auto& control = controls();
+    const bool overlay = (control.enabled || control.wireframe) && view >= DrawId;
+    if (overlay && !m_contribution_shader && m_shader) {
+        const std::vector<std::string> defines{"LUMIN_DIAG_VIEWS 1", "LUMIN_DIAG_READ_ONLY 1"};
+        m_contribution_shader = std::make_unique<Shader>(m_shader->VertexPath().c_str(),
+                                                         m_shader->FragmentPath().c_str(),
+                                                         std::vector<std::string>{},
+                                                         defines);
+    }
+    const bool overlay_available =
+        overlay && m_contribution_shader && m_contribution_shader->IsValid();
+    // The snapshot has its own status, and the inspector its own result.
+    const bool identity = view >= DrawId && view <= MeshPath;
+    if (overlay && !identity) {
+        if (view != Overdraw || !control.result.starts_with("Overdraw count ")) {
+            control.result.clear();
+        }
+        control.status = overlay_status(view, overlay_available);
+    }
+    const Shader* shader = overlay_available ? m_contribution_shader.get() : m_shader.get();
+    if (!shader || !shader->IsValid() || !m_triangle || !ctx.registry) {
+        return;
+    }
+    const bool surface = DiagnosticContributions::surface_mode(view) || Pass::replay_mode(view);
+    TextureHandle source;
+    if (surface) {
+        if (overlay_available && !ctx.frozen_replay && m_surface && m_surface->ready &&
+            m_surface->view == view && m_surface->extent.width == ctx.internal_w() &&
+            m_surface->extent.height == ctx.internal_h()) {
+            source = m_surface->image.handle();
+        }
+    } else if (identity) {
+        if (overlay_available && control.enabled && m_snapshot &&
+            m_snapshot->targets.extent().width == ctx.internal_w() &&
+            m_snapshot->targets.extent().height == ctx.internal_h()) {
+            source = m_snapshot->identity_image(view);
+        }
+    } else if (control.enabled && Pass::supported_contribution(view) && !ctx.frozen_replay &&
+               control.contribution_view == view &&
+               control.contribution_size.width == ctx.internal_w() &&
+               control.contribution_size.height == ctx.internal_h()) {
+        source = control.contribution_image;
+    }
+    const bool ready = static_cast<bool>(source);
+    if (view == Overdraw && !ctx.frozen_replay && std::exchange(control.inspect_requested, false)) {
+        control.result = overdraw_count(source, {ctx.internal_w(), ctx.internal_h()});
+    }
+    const auto raw = [&](TextureHandle image) {
+        return view == RawFinite ? image : TextureHandle{};
+    };
+    const std::array raw_images = {
+        raw(ctx.gbuffer_material), raw(ctx.motion_vectors), raw(ctx.authored_surface)};
+    const std::array textures = {
+        SampledTexture{"gPosition", ctx.gbuffer_position, ViewDimension::Image2D, true},
+        SampledTexture{"gNormalMaterial", ctx.gbuffer_normal, ViewDimension::Image2D, true},
+        SampledTexture{"gAlbedo", ctx.gbuffer_albedo, ViewDimension::Image2D, true},
+        SampledTexture{"gDepth", ctx.fullscreen.sampled_depth, ViewDimension::Image2D, true},
+        SampledTexture{"gContribution", source, ViewDimension::Image2D, true},
+        SampledTexture{"gRawMaterial", raw_images[0], ViewDimension::Image2D, true},
+        SampledTexture{"gRawMotion", raw_images[1], ViewDimension::Image2D, true},
+        SampledTexture{"gRawAuthored", raw_images[2], ViewDimension::Image2D, true}};
+    const std::array parameters = {
+        Parameter{"u_farWorldLadder", ctx.far_world_ladder ? 1 : 0},
+        Parameter{"u_gbufferInverseProjection", ctx.gbuffer_inverse_projection},
+        // The colors of an identity view are ready to show, as one of the plain terms is.
+        Parameter{"u_mode", identity && ready ? static_cast<int>(Ao) : view},
+        Parameter{"u_near", ctx.camera ? ctx.camera->GetNearPlane() : 0.1f},
+        Parameter{"u_far", ctx.camera ? ctx.camera->GetFarPlane() : 4000.0f},
+        Parameter{"u_contributionReady", ready ? 1 : 0},
+        Parameter{"u_rawMaterialReady", raw_images[0] ? 1 : 0},
+        Parameter{"u_rawMotionReady", raw_images[1] ? 1 : 0},
+        Parameter{"u_rawAuthoredReady", raw_images[2] ? 1 : 0}};
+    const bool drawn = current_device().graphics().draw_fullscreen(
+        {.program = shader->handle(),
+         .resources = *ctx.registry,
+         .target = ctx.presentation,
+         .width = ctx.dest_width(),
+         .height = ctx.dest_height(),
+         .geometry = m_triangle->handle(),
+         // Transparent mask texels preserve the existing shaded image.
+         .state = Presentation{.window = !ctx.offscreen_active, .over = view == Wireframe},
+         .binding_exit = BindingExit::Unbind,
+         .textures = std::span(textures).first(overlay_available ? textures.size() : 4),
+         .parameters = std::span(parameters).first(overlay_available ? parameters.size() : 5)});
+    if (!drawn) {
+        control.status = "Debug view refused by the renderer";
     }
 }
 

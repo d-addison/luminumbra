@@ -4380,6 +4380,11 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
     }
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     EXPECT_NE(pipeline.taau_jitter_ndc(), first_jitter);
+    pipeline.restart_taau();
+    EXPECT_FALSE(pipeline.taau_history_valid());
+    pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
+    EXPECT_TRUE(pipeline.taau_history_valid());
+    EXPECT_EQ(pipeline.taau_jitter_ndc(), first_jitter);
     pipeline.on_resize(80, 64);
     EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::Resize);
     EXPECT_FALSE(pipeline.taau_history_valid());
