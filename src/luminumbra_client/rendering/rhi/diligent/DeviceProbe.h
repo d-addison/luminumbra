@@ -37,7 +37,19 @@ struct AdapterFacts {
     bool timestamps = false;
     bool block_compression = false;
     bool long_integers = false; // 64-bit integers in shaders.
+    // Known only once a device is live.
+    std::string driver;               // Its name and version, in the driver's own words.
+    std::uint32_t driver_version = 0; // Each vendor packs this number in its own way.
+    std::uint64_t feature_bits = 0;   // Bit N is member N of VkPhysicalDeviceFeatures.
+    bool reports_memory_use = false;
 };
+
+// Memory of the adapter's own heaps: what this process uses and what the driver allows it.
+struct MemoryUse {
+    std::uint64_t used_bytes = 0;
+    std::uint64_t budget_bytes = 0;
+};
+std::string memory_report(const MemoryUse& peak);
 
 struct Refusal {
     std::string feature;

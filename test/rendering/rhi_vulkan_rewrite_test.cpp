@@ -560,15 +560,28 @@ TEST(VulkanDeviceProbe, ReportSaysWhatIsLiveAndNeverClaimsAnUntestedVendorPassed
     snapshot.adapter = capable(AdapterKind::Discrete);
     snapshot.adapter.name = "Radeon";
     snapshot.adapter.vendor_id = 0x1002;
+    snapshot.adapter.driver = "Example driver 24.1";
+    snapshot.adapter.driver_version = 0x18;
+    snapshot.adapter.feature_bits = 0x1000000000000005u;
+    snapshot.adapter.local_memory_bytes = 3u << 20;
     snapshot.refusals = {{"validation", "layer missing"}};
     const auto report = capability_report(snapshot);
     for (const char* line : {"effective: vulkan",
                              "vendor: AMD (0x1002)",
                              "hardware status: untested",
+                             "driver: Example driver 24.1",
+                             "driver version: 0x0018",
+                             "feature bits: 0x1000000000000005",
+                             "local memory: 3 MiB",
                              "validation layer: not loaded",
                              "refused validation: layer missing"})
         EXPECT_NE(report.find(line), std::string::npos) << line << " in\n" << report;
     for (const char* claim : {"passed", "qualified"})
         EXPECT_EQ(report.find(claim), std::string::npos) << report;
+}
+
+TEST(VulkanDeviceProbe, MemoryReportGivesThePeakAndTheBudget) {
+    EXPECT_EQ(memory_report({.used_bytes = 5u << 20, .budget_bytes = 9u << 20}),
+              "peak memory: 5 MiB\nmemory budget: 9 MiB");
 }
 } // namespace

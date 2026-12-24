@@ -9,6 +9,7 @@
 
 #include <GLFW/glfw3.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 
@@ -33,6 +34,11 @@ public:
     ~VulkanClient() override {
         if (current_ == this)
             current_ = nullptr;
+        if (device_) {
+            measure_memory();
+            if (peak_memory_.budget_bytes > 0)
+                LUMINUMBRA_CORE_INFO("{}", memory_report(peak_memory_));
+        }
         scope_.reset();
         window_.reset();
         draws_.reset();
@@ -112,6 +118,8 @@ public:
         if (lose_after_ > 0 && --lose_after_ == 0)
             device_->lose("LUMIN_RHI_LOSE_AFTER asked for it");
         report();
+        if (++frames_ % 64 == 0)
+            measure_memory();
         if (!device_->loss().empty() && !reported_loss_) {
             reported_loss_ = true;
             LUMINUMBRA_CORE_ERROR("The Vulkan device is lost: {}", device_->loss());
@@ -124,6 +132,12 @@ public:
     }
 
 private:
+    void measure_memory() {
+        const auto use = device_->memory_use();
+        if (use && use->used_bytes >= peak_memory_.used_bytes)
+            peak_memory_ = *use;
+    }
+
     // What Diligent and the validation layer said since the last time.
     void report() {
         for (const auto& line : DeviceVk::recorded(reported_)) {
@@ -138,6 +152,8 @@ private:
     std::optional<DeviceScope> scope_;
     std::size_t reported_ = 0;
     bool reported_loss_ = false;
+    std::uint64_t frames_ = 0;
+    MemoryUse peak_memory_;
     int lose_after_ = frames_until_loss();
 };
 } // namespace

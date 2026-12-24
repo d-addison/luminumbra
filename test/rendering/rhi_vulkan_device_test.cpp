@@ -31,6 +31,17 @@ TEST(RhiVulkanDevice, ReportsTheLiveDeviceAndStaysQuiet) {
     EXPECT_EQ(snapshot.api_major, 1u);
     EXPECT_GE(snapshot.api_minor, 1u);
     EXPECT_FALSE(snapshot.validation) << "validation was not requested";
+    EXPECT_FALSE(snapshot.adapter.driver.empty());
+    EXPECT_NE(snapshot.adapter.driver_version, 0u);
+    EXPECT_NE(snapshot.adapter.feature_bits, 0u);
+    // Not every driver tells how much memory is in use. One that does must make sense.
+    const auto memory = made.device->memory_use();
+    EXPECT_EQ(memory.has_value(), snapshot.adapter.reports_memory_use);
+    if (memory) {
+        EXPECT_GT(memory->used_bytes, 0u);
+        EXPECT_GE(memory->budget_bytes, memory->used_bytes);
+        RecordProperty("memory_report", Vk::memory_report(*memory));
+    }
 
     auto target = made.device->create_target("clear", 4, 2, Diligent::TEX_FORMAT_RGBA8_UNORM);
     ASSERT_TRUE(target);

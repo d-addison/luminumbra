@@ -34,10 +34,14 @@ constexpr auto recorded_runs = std::to_array<VendorRun>({
 #include "VendorRuns.inc"
 });
 
-std::string hex(std::uint32_t value) {
-    std::array<char, 16> text{};
-    std::snprintf(text.data(), text.size(), "0x%04X", static_cast<unsigned>(value));
+std::string hex(std::uint64_t value) {
+    std::array<char, 24> text{};
+    std::snprintf(text.data(), text.size(), "0x%04llX", static_cast<unsigned long long>(value));
     return text.data();
+}
+
+std::string mebibytes(std::uint64_t bytes) {
+    return std::to_string(bytes >> 20) + " MiB";
 }
 
 const char* backend_name(Backend backend) {
@@ -128,6 +132,11 @@ std::string hardware_status(const AdapterFacts& adapter, std::span<const VendorR
     return "recorded run: " + std::string(found->run);
 }
 
+std::string memory_report(const MemoryUse& peak) {
+    return "peak memory: " + mebibytes(peak.used_bytes) +
+           "\nmemory budget: " + mebibytes(peak.budget_bytes);
+}
+
 std::string capability_report(const CapabilitySnapshot& snapshot) {
     const auto& adapter = snapshot.adapter;
     std::string text =
@@ -138,10 +147,15 @@ std::string capability_report(const CapabilitySnapshot& snapshot) {
         text += "\nadapter: " + adapter.name + "\nvendor: " + vendor_name(adapter.vendor_id) +
                 " (" + hex(adapter.vendor_id) + ")\nkind: " + kind_name(adapter.kind) +
                 "\nhardware status: " + hardware_status(adapter);
-    if (snapshot.effective)
+    if (snapshot.effective) {
+        text += "\ndriver: " + (adapter.driver.empty() ? "not named" : adapter.driver) +
+                "\ndriver version: " + hex(adapter.driver_version) +
+                "\nfeature bits: " + hex(adapter.feature_bits) +
+                "\nlocal memory: " + mebibytes(adapter.local_memory_bytes);
         text += "\nAPI: " + std::to_string(snapshot.api_major) + "." +
                 std::to_string(snapshot.api_minor) +
                 "\nvalidation layer: " + (snapshot.validation ? "loaded" : "not loaded");
+    }
     for (const auto& refusal : snapshot.refusals)
         text += "\nrefused " + refusal.feature + ": " + refusal.reason;
     return text;

@@ -222,7 +222,7 @@ DeviceVk::Creation DeviceVk::create(const DeviceRequest& request) {
     snapshot.adapter.timestamps = live.Features.TimestampQueries == DEVICE_FEATURE_STATE_ENABLED;
     snapshot.adapter.block_compression =
         live.Features.TextureCompressionBC == DEVICE_FEATURE_STATE_ENABLED;
-    snapshot.adapter.long_integers &= candidate->driver_has_long_integers();
+    candidate->read_driver_facts(snapshot.adapter);
     snapshot.refusals = missing_options(snapshot.adapter);
     snapshot.validation = request.validation;
     if (request.validation)

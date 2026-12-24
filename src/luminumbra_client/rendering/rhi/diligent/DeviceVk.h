@@ -10,6 +10,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -81,9 +82,12 @@ public:
     }
     void lose(std::string reason);
 
+    // Empty where the driver does not say.
+    std::optional<MemoryUse> memory_use() const;
+
 private:
     DeviceVk() = default;
-    bool driver_has_long_integers() const;
+    void read_driver_facts(AdapterFacts& facts) const;
 
     CapabilitySnapshot snapshot_;
     std::string loss_;
