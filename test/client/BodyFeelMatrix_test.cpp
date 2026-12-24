@@ -14,6 +14,7 @@
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <set>
 
 namespace {
@@ -30,15 +31,15 @@ struct Pair {
     int release, recovery, ready;
 };
 using enum MeleeScheme;
-constexpr std::array<Pair, 9> kPairs{{{"balanced", Directional, 9, 15, 25},
-                                      {"agile", Directional, 7, 12, 20},
-                                      {"milsim", Directional, 11, 18, 30},
-                                      {"balanced", FiveWay, 10, 16, 25},
-                                      {"agile", FiveWay, 10, 16, 25},
-                                      {"milsim", FiveWay, 10, 16, 25},
-                                      {"balanced", Simple, 6, 10, 17},
-                                      {"agile", Simple, 6, 10, 17},
-                                      {"milsim", Simple, 6, 10, 17}}};
+constexpr auto kPairs = std::to_array<Pair>({{"balanced", Directional, 9, 15, 25},
+                                             {"agile", Directional, 7, 12, 20},
+                                             {"milsim", Directional, 11, 18, 30},
+                                             {"balanced", FiveWay, 10, 16, 25},
+                                             {"agile", FiveWay, 10, 16, 25},
+                                             {"milsim", FiveWay, 10, 16, 25},
+                                             {"balanced", Simple, 6, 10, 17},
+                                             {"agile", Simple, 6, 10, 17},
+                                             {"milsim", Simple, 6, 10, 17}});
 
 std::shared_ptr<const BodyProfile> StrikeProfile(const Pair& pair) {
     RigGeometry rig;

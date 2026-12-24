@@ -83,8 +83,9 @@ std::vector<Station> Stations(const Reference& ref) {
                    },
                    walk,
                    [](const Course& c, const BodyKey& key, int tick) {
-                       if (tick == 90)
+                       if (tick == 90) {
                            EXPECT_NEAR(static_cast<double>(c.state(key).position_mm[1]), 1000, 8);
+                       }
                    },
                    {}});
 
@@ -144,11 +145,13 @@ std::vector<Station> Stations(const Reference& ref) {
                            EXPECT_LE(z, 5000 - 5 - 150 + 2) << "crossed the sheet";
                            stop[key.kind] = z;
                        }
-                       if (tick == 60)
+                       if (tick == 60) {
                            EXPECT_GT(z, 4800);
-                       if (tick == 62)
+                       }
+                       if (tick == 62) {
                            EXPECT_GT(z, stop[key.kind] + 10)
                                << "no progress two ticks after removal";
+                       }
                    },
                    {}});
 
@@ -164,8 +167,9 @@ std::vector<Station> Stations(const Reference& ref) {
              const auto& body = c.state(key);
              EXPECT_GT(body.position_mm[2], last[key.kind]) << "stopped by a 10 mm kerb";
              last[key.kind] = body.position_mm[2];
-             if (tick == 60)
+             if (tick == 60) {
                  EXPECT_EQ(body.velocity_mm_s[2], ref.sprint);
+             }
          },
          {}});
 
