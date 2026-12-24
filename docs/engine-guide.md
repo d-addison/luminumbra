@@ -421,6 +421,10 @@ A task receives the session, the registry of its phase, the tick and the fixed s
 With active regions, `Growth`, `Ecology` and `Wildlife` use a staged registry, so a
 task must not keep the reference. Tasks must be deterministic.
 
+If the host itself fails inside a task or a queued command, throw `SessionFault`. The
+session stops for good and keeps the message in `GetRegionSchedulerFault`, with and without
+active regions. Do not use it for an error that every peer sees in the same way.
+
 `UnregisterModule(owner)` removes the tasks and commands. It refuses during a tick,
 and while another module still orders its tasks around this owner. Keep the module
 loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.

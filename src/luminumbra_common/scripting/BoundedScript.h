@@ -8,6 +8,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace Luminumbra::scripting {
 
@@ -47,6 +48,39 @@ struct BoundedScriptResult {
     std::uint64_t allocated_bytes = 0;
 };
 
+// The simulation values that one call can read and change, behind the script's `world`
+// table. A refusal returns a reason and becomes an error in the script, so it must follow
+// only from state that all peers share. An exception is a HostFault.
+class BoundedScriptWorld {
+public:
+    // nullptr when the request was carried out.
+    using Refusal = const char*;
+    using Value = std::variant<bool, std::int64_t>;
+
+    BoundedScriptWorld() = default;
+    BoundedScriptWorld(const BoundedScriptWorld&) = delete;
+    BoundedScriptWorld& operator=(const BoundedScriptWorld&) = delete;
+    virtual ~BoundedScriptWorld() = default;
+
+    // Whether the entity is in the world.
+    virtual Refusal Exists(std::uint64_t entity, bool& exists) = 0;
+    // The entities that have the component, ascending.
+    virtual Refusal Entities(std::string_view component, std::vector<std::uint64_t>& entities) = 0;
+    // Leaves `changed` false if the entity is gone or already has the component.
+    virtual Refusal Add(std::string_view component, std::uint64_t entity, bool& changed) = 0;
+    // Leaves `changed` false if the entity does not have the component.
+    virtual Refusal Remove(std::string_view component, std::uint64_t entity, bool& changed) = 0;
+    // Leaves `value` empty if the entity does not have the component.
+    virtual Refusal Get(std::string_view component,
+                        std::uint64_t entity,
+                        std::string_view field,
+                        std::optional<Value>& value) = 0;
+    virtual Refusal Set(std::string_view component,
+                        std::uint64_t entity,
+                        std::string_view field,
+                        const Value& value) = 0;
+};
+
 // One package's compiled script. It is immutable. Every call gets a new VM with its own
 // globals, so calls and packages cannot see each other, and a script keeps nothing between
 // calls. The same program, function, arguments and limits give the same status, value,
@@ -62,6 +96,12 @@ public:
     [[nodiscard]] BoundedScriptResult Run(const std::string& function,
                                           std::span<const std::int64_t> arguments = {},
                                           const BoundedScriptLimits& limits = {}) const;
+    // The same with a `world` table. Changes that a failed call made through `world` are the
+    // caller's to drop.
+    [[nodiscard]] BoundedScriptResult Run(const std::string& function,
+                                          std::span<const std::int64_t> arguments,
+                                          const BoundedScriptLimits& limits,
+                                          BoundedScriptWorld& world) const;
 
     [[nodiscard]] const std::string& name() const noexcept {
         return m_name;
@@ -69,8 +109,15 @@ public:
 
     // Every global a script can reach, as "name" or "table.name", in a fixed order.
     [[nodiscard]] static std::span<const std::string_view> Bindings() noexcept;
+    // What a call with a world can reach as well.
+    [[nodiscard]] static std::span<const std::string_view> WorldBindings() noexcept;
 
 private:
+    [[nodiscard]] BoundedScriptResult RunIn(const std::string& function,
+                                            std::span<const std::int64_t> arguments,
+                                            const BoundedScriptLimits& limits,
+                                            BoundedScriptWorld* world) const;
+
     BoundedScriptProgram(std::string name, std::string bytecode)
         : m_name(std::move(name))
         , m_bytecode(std::move(bytecode)) {}

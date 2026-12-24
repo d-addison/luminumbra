@@ -3875,6 +3875,13 @@ target_compile_definitions(bounded_script_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(bounded_script_test)
 
+add_executable(script_module_test scripting/ScriptModule_test.cpp)
+target_include_directories(script_module_test PRIVATE ../src)
+target_link_libraries(script_module_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(script_module_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(script_module_test)
+
 add_executable(world_persistence_roundtrip_gate_test
     persistence/world_persistence_roundtrip_gate_test.cpp
 )
@@ -4234,6 +4241,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     module_components_test
     declared_component_test
     bounded_script_test
+    script_module_test
     prop_foundations_test
     upload_budget_test
     jolt_startup_test

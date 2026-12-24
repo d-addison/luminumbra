@@ -2801,6 +2801,19 @@ GameSession::GameSession()
 
 // The public test-only opt-in constructor is deliberately NOT defined in src/
 // (see GameSession.h); its only definition is the test seam source.
+std::vector<std::uint64_t> LivingEntities(const GameSession& session) {
+    std::vector<std::uint64_t> entities;
+    for (const auto& [entity, identity] :
+         session.GetRegistry().view<const Components::SimulationIdentityComponent>().each()) {
+        entities.push_back(identity.id);
+    }
+    for (const auto& [id, object] : session.GetGroundObjects().objects()) {
+        entities.push_back(id);
+    }
+    std::ranges::sort(entities);
+    return entities;
+}
+
 GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
@@ -4204,6 +4217,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             });
             if (m_regionFault)
                 return i + 1;
+        } catch (const SessionFault& error) {
+            LatchRegionFault(current_tick, error.what());
+            return i + 1;
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;

@@ -1,4 +1,6 @@
+#include "core/DeclaredComponent.h"
 #include "scripting/BoundedScript.h"
+#include "scripting/StagedComponents.h"
 
 #include <gtest/gtest.h>
 
@@ -6,10 +8,13 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -300,6 +305,115 @@ TEST(BoundedScript, ProvidesItsLibrary) {
         EXPECT_EQ(TextOf(RunBody("return type(" + std::string(name) + ")")), "function") << name;
         EXPECT_NE(guide.find("`" + std::string(name) + "`"), std::string::npos) << name;
     }
+    for (const std::string_view name : BoundedScriptProgram::WorldBindings()) {
+        EXPECT_NE(guide.find("`" + std::string(name) + "`"), std::string::npos) << name;
+    }
+}
+
+constexpr std::string_view kFire = R"({
+  "schema": "luminumbra.component.v1",
+  "id": "camp.fire",
+  "version": 1,
+  "required": true,
+  "max_entities": 2,
+  "fields": [
+    {"name": "fuel", "type": "integer", "min": -5, "max": 9007199254740991, "default": 100},
+    {"name": "lit", "type": "boolean", "default": true}
+  ]
+})";
+
+// Entities 1 to 9 exist.
+class BoundedScriptWorldTest : public ::testing::Test {
+protected:
+    BoundedScriptWorldTest() {
+        std::string error;
+        auto declaration = Luminumbra::ComponentDeclaration::Parse(kFire, error);
+        if (!declaration) {
+            throw std::runtime_error(error);
+        }
+        m_components.push_back(
+            std::make_unique<Luminumbra::DeclaredComponent>(*std::move(declaration)));
+    }
+    Luminumbra::DeclaredComponent& Fire() {
+        return *m_components.front();
+    }
+    StagedComponents Stage() {
+        return StagedComponents(m_components, [](std::uint64_t entity) { return entity < 10; });
+    }
+    static BoundedScriptResult RunBodyIn(BoundedScriptWorld& world, const std::string& body) {
+        return Compiled("return { run = function()\n" + body + "\nend }").Run("run", {}, {}, world);
+    }
+
+    std::vector<std::unique_ptr<Luminumbra::DeclaredComponent>> m_components;
+};
+
+TEST_F(BoundedScriptWorldTest, ReadsItsOwnChangesBeforeTheyAreApplied) {
+    ASSERT_TRUE(Fire().Add(2));
+    ASSERT_TRUE(Fire().Add(5));
+    const auto before = Fire().rows();
+    auto stage = Stage();
+    const auto result = RunBodyIn(stage, R"(
+        local id = "camp.fire"
+        assert(world.exists(9) and not world.exists(10))
+        assert(world.get(id, 3, "fuel") == nil)
+        assert(world.remove(id, 5) and not world.remove(id, 5))
+        assert(world.add(id, 1) and not world.add(id, 1) and not world.add(id, 10))
+        assert(world.get(id, 1, "fuel") == 100 and world.get(id, 1, "lit") == true)
+        world.set(id, 1, "fuel", 9007199254740991)
+        world.set(id, 2, "lit", false)
+        local list = ""
+        for _, entity in ipairs(world.entities(id)) do list = list .. entity .. " " end
+        return list .. world.get(id, 1, "fuel") .. tostring(world.get(id, 2, "lit"))
+    )");
+    EXPECT_EQ(TextOf(result), "1 2 9007199254740991false");
+    EXPECT_EQ(Fire().rows(), before);
+    stage.Apply();
+    using Row = Luminumbra::DeclaredComponent::Row;
+    EXPECT_EQ(Fire().rows(),
+              (std::map<std::uint64_t, Row>{{1, {9007199254740991, 1}}, {2, {100, 0}}}));
+}
+
+TEST_F(BoundedScriptWorldTest, RefusesWhatTheDeclarationDoesNotAllow) {
+    ASSERT_TRUE(Fire().Add(1));
+    ASSERT_TRUE(Fire().Add(2));
+    for (const char* body : {
+             "world.entities('camp.smoke')",
+             "world.get('camp.fire', 1, 'heat')",
+             "world.set('camp.fire', 1, 'fuel', -6)",
+             "world.set('camp.fire', 1, 'fuel', 1.5)",
+             "world.set('camp.fire', 1, 'fuel', 0/0)",
+             "world.set('camp.fire', 1, 'fuel', true)",
+             "world.set('camp.fire', 1, 'lit', 1)",
+             "world.set('camp.fire', 3, 'fuel', 1)",
+             "world.add('camp.fire', 3)",
+             "world.exists(0)",
+             "world.exists(9007199254740992)",
+             "world.spawn()",
+             "world.get = nil",
+         }) {
+        auto stage = Stage();
+        const auto result = RunBodyIn(stage, body);
+        EXPECT_EQ(result.status, BoundedScriptStatus::RuntimeError) << body;
+        EXPECT_TRUE(result.message.starts_with("pack/main.luau:")) << result.message;
+    }
+}
+
+TEST_F(BoundedScriptWorldTest, CountsEveryListedEntity) {
+    auto stage = Stage();
+    const auto none = RunBodyIn(stage, "world.entities('camp.fire')");
+    ASSERT_TRUE(Fire().Add(1));
+    ASSERT_TRUE(Fire().Add(2));
+    auto filled = Stage();
+    const auto two = RunBodyIn(filled, "world.entities('camp.fire')");
+    EXPECT_EQ(two.steps, none.steps + 2);
+}
+
+TEST_F(BoundedScriptWorldTest, AnExceptionOfTheHostIsAHostFault) {
+    StagedComponents broken(m_components,
+                            [](std::uint64_t) -> bool { throw std::runtime_error("broken"); });
+    const auto result = RunBodyIn(broken, "return world.exists(1)");
+    EXPECT_EQ(result.status, BoundedScriptStatus::HostFault);
+    EXPECT_EQ(result.message, "pack/main.luau: the script host failed");
 }
 
 } // namespace

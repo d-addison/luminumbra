@@ -172,6 +172,8 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/scripting/BoundedScript.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/SimCommandBuffer.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/SimScriptHost.h
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/StagedComponents.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/StagedComponents.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaApiManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaState.cpp
 
@@ -265,6 +267,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp
