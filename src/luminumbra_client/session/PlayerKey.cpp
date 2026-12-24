@@ -29,7 +29,9 @@ std::optional<Net::SessionCredential> PlayerKey::For(std::string_view seed,
         message.push_back(0);
         message.insert(message.end(), part.begin(), part.end());
     }
-    return Net::HmacSha256(key, message);
+    const auto secret = Net::HmacSha256(key, message);
+    Net::WipeSecret(key);
+    return secret;
 }
 
 } // namespace Luminumbra::Client

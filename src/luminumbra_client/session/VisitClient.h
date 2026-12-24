@@ -43,7 +43,7 @@ namespace Luminumbra::Client {
 struct VisitClientConfig {
     std::string root_path; // with a trailing separator
     std::string packages_path;
-    // Holds hosted worlds and the credentials of this player.
+    // Holds hosted worlds and the key of this player.
     std::filesystem::path directory;
     // The save root of the player's single-player worlds. They are only read.
     std::filesystem::path own_directory;

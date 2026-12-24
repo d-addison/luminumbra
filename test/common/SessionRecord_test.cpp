@@ -99,10 +99,15 @@ TEST(HostSecretTest, StaysTheSameAndADamagedOneIsKept) {
     ASSERT_TRUE(OpenHostSecret(file, first, error)) << error;
     EXPECT_NE(first, Net::SessionCredential{});
 #if !defined(_WIN32)
-    EXPECT_EQ(fs::status(file).permissions(), fs::perms::owner_read | fs::perms::owner_write);
+    const auto closed = fs::perms::owner_read | fs::perms::owner_write;
+    EXPECT_EQ(fs::status(file).permissions(), closed);
+    fs::permissions(file, closed | fs::perms::group_read | fs::perms::others_read);
 #endif
     ASSERT_TRUE(OpenHostSecret(file, again, error)) << error;
     EXPECT_EQ(first, again);
+#if !defined(_WIN32)
+    EXPECT_EQ(fs::status(file).permissions(), closed) << "a copied key is closed again";
+#endif
 
     for (const std::string& damaged : {std::string(), std::string(31, 'a'), std::string(33, 'a')}) {
         std::ofstream(file, std::ios::binary | std::ios::trunc) << damaged;

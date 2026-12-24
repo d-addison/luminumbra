@@ -1,5 +1,7 @@
 #include "SessionVisit.h"
 
+#include "luminumbra_common/net/SessionProof.h"
+
 #include <algorithm>
 #include <exception>
 #include <utility>
@@ -30,6 +32,8 @@ SessionVisit::~SessionVisit() {
     // The worker uses the scratch directory.
     if (m_opening.valid())
         m_opening.wait();
+    if (m_identity)
+        Net::WipeSecret(*m_identity);
 }
 
 Phase SessionVisit::phase() const {

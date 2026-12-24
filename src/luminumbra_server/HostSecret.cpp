@@ -59,8 +59,14 @@ bool Write(const fs::path& file, const Net::SessionCredential& secret) {
 bool OpenHostSecret(const fs::path& file, Net::SessionCredential& secret, std::string& error) {
     std::error_code failure;
     const bool exists = fs::exists(file, failure);
-    if (exists && Read(file, secret))
+    if (exists && Read(file, secret)) {
+        // A copy or a restored backup can be open to others.
+        fs::permissions(file,
+                        fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::replace,
+                        failure);
         return true;
+    }
     if (exists || failure) {
         error = "The host key " + file.filename().string() +
                 " cannot be read. Remove it to host again. Players of your worlds then return "
