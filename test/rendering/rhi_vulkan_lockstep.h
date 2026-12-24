@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
 #include "luminumbra_client/rendering/rhi/Compute.h"
 #include "luminumbra_client/rendering/rhi/FoliageDraw.h"
+#include "luminumbra_client/rendering/rhi/GlassDraw.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterfallDraw.h"
@@ -413,6 +414,55 @@ private:
         EXPECT_TRUE(draws->write_particles(command.geometry, command.ring, instances, history));
     }
 
+    // The two images that gather the glass are private, so the resolve is what shows
+    // whether they agree.
+    bool draw_glass(const Rhi::GlassAccum& command) override {
+        begin_command();
+        const auto label = "glass " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        for (const auto image : {command.opaque, command.sampled_depth, command.motion})
+            mirror_image(image, "Lockstep glass input");
+        mirror_masks(command.transparency);
+        mirror_depth(command.depth);
+        if (!command.panes.empty())
+            mirror_mesh(command.pane);
+        for (const auto& batch : command.meshes.runtime)
+            mirror_runtime_mesh(batch.geometry);
+        const auto [accepted, same] =
+            on_both([&](auto& encoder) { return encoder.draw_glass(command); });
+        expect_outcome(same, accepted);
+        if (accepted && same && command.transparency)
+            compare_image(
+                command.transparency.disocclusion, image_tolerance, label + " layer count");
+        return accepted;
+    }
+    bool resolve_glass(const Rhi::GlassResolve& command) override {
+        begin_command();
+        const auto label = "glass resolve " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        mirror_masks(command.transparency);
+        mirror_mesh(command.quad, true);
+        const auto color = mirror_target(command.destination);
+        const auto [accepted, same] =
+            on_both([&](auto& encoder) { return encoder.resolve_glass(command); });
+        expect_outcome(same, accepted);
+        if (!accepted || !same)
+            return accepted;
+        compare_image(color, image_tolerance, label + " color");
+        if (command.transparency) {
+            compare_image(command.transparency.reactive, image_tolerance, label + " reactive");
+            compare_image(
+                command.transparency.composition, image_tolerance, label + " composition");
+        }
+        return accepted;
+    }
+    void mirror_masks(const Rhi::TransparencyMasks& masks) {
+        for (const auto mask : {masks.reactive, masks.composition, masks.disocclusion})
+            mirror_image(mask, "Lockstep mask");
+    }
+
     // Not compared here. They still run, so a pass that mixes commands works.
     bool draw_ui(const Rhi::UiDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_ui(command); });
@@ -465,12 +515,6 @@ private:
     }
     bool draw_impostors(const Rhi::ImpostorDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_impostors(command); });
-    }
-    bool draw_glass(const Rhi::GlassAccum& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_glass(command); });
-    }
-    bool resolve_glass(const Rhi::GlassResolve& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.resolve_glass(command); });
     }
 
     Rhi::Device* opengl_ = nullptr;

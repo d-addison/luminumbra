@@ -264,6 +264,24 @@ bool FullscreenDevice::bind_dome(GeometryHandle handle, std::span<const float, 1
     return bind_mesh(handle, dome_layout(), buffers);
 }
 
+bool FullscreenDevice::bind_depth(DepthHandle handle, TextureHandle depth) {
+    auto* image = texture(depth);
+    if (!handle || !image)
+        return false;
+    store(depths_, Depth{handle, Ref<ITexture>(image)});
+    return true;
+}
+bool FullscreenDevice::bind_mesh_maps(GeometryHandle handle,
+                                      TextureHandle base,
+                                      TextureHandle emission) {
+    auto* mesh = lookup(geometry_, handle);
+    if (!mesh || (base && !texture(base)) || (emission && !texture(emission)))
+        return false;
+    mesh->base = base;
+    mesh->emission = emission;
+    return true;
+}
+
 void FullscreenDevice::use(const Geometry& geometry, Step& step) {
     step.state.layout = geometry.layout;
     step.vertices.assign(geometry.vertices.begin(), geometry.vertices.end());
@@ -306,7 +324,10 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     auto& graphics = info.GraphicsPipeline;
     graphics.PrimitiveTopology =
         key.layout.strip ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    graphics.RasterizerDesc.CullMode = CULL_MODE_NONE;
+    graphics.RasterizerDesc.CullMode = key.cull == Cull::None ? CULL_MODE_NONE : CULL_MODE_BACK;
+    // The first row in memory is the bottom of the picture, as on OpenGL. Vulkan
+    // measures the winding with that row on top, so it sees the other one.
+    graphics.RasterizerDesc.FrontCounterClockwise = key.cull == Cull::BackMirrored;
     graphics.RasterizerDesc.DepthBias = key.depth_bias;
     graphics.RasterizerDesc.SlopeScaledDepthBias = static_cast<float>(key.depth_bias);
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
@@ -396,8 +417,28 @@ bool FullscreenDevice::resolve_inputs(const Program& program,
     return true;
 }
 
-bool FullscreenDevice::resolve_masks(const Draw& draw, bool writes, Step& step) {
-    const auto& masks = draw.transparency;
+bool FullscreenDevice::empty_views(const Program& program, Views& views) {
+    views.clear();
+    for (const auto& sampler : program.source.samplers) {
+        if (sampler.integer)
+            return refuse("sampled image '" + sampler.name + "' holds integers");
+        views.emplace_back(images_.empty(sampler.dimension));
+    }
+    return true;
+}
+
+void FullscreenDevice::give(const Program& program,
+                            Views& views,
+                            std::string_view name,
+                            ITextureView* view) {
+    if (const auto* sampler = program.source.sampler(name))
+        views[static_cast<std::size_t>(sampler - program.source.samplers.data())] = view;
+}
+
+bool FullscreenDevice::resolve_masks(const TransparencyMasks& masks,
+                                     Extent extent,
+                                     bool writes,
+                                     Step& step) {
     if (!masks)
         return masks.reactive || masks.composition || masks.disocclusion
                    ? refuse("the transparency masks are incomplete")
@@ -408,7 +449,7 @@ bool FullscreenDevice::resolve_masks(const Draw& draw, bool writes, Step& step) 
         return refuse("a transparency mask is not registered");
     for (const auto* mask : {reactive, composition}) {
         const auto& desc = mask->GetDesc();
-        if (desc.Width != draw.width || desc.Height != draw.height)
+        if (desc.Width != extent.width || desc.Height != extent.height)
             return refuse("a transparency mask does not match the draw");
     }
     if (writes) {
@@ -564,7 +605,7 @@ bool FullscreenDevice::plan(const Draw& draw,
     use(*geometry, step);
     step.extent = {draw.width, draw.height};
     if (const auto* resolve = std::get_if<Resolve>(&draw.state))
-        return resolve_masks(draw, false, step) &&
+        return resolve_masks(draw.transparency, step.extent, false, step) &&
                plan_resolve(draw, program, *resolve, std::move(views), step, steps);
 
     if (!target.color)
@@ -572,7 +613,7 @@ bool FullscreenDevice::plan(const Draw& draw,
     step.outputs[0] = target.color;
     const auto* overlay = std::get_if<Overlay>(&draw.state);
     const auto* blend = std::get_if<Blend>(&draw.state);
-    if (!resolve_masks(draw, blend || overlay, step))
+    if (!resolve_masks(draw.transparency, step.extent, blend || overlay, step))
         return false;
     if (blend) {
         // Light over the scene leaves the stored alpha alone.
@@ -757,8 +798,6 @@ void FullscreenDevice::record(const Steps& steps) {
         if (step.uniforms)
             context.UpdateBuffer(
                 step.uniforms, 0, step.values.size(), step.values.data(), transition);
-        context.SetPipelineState(step.pipeline);
-        context.CommitShaderResources(step.resources, transition);
         std::array<ITextureView*, 3> attachments{};
         Uint32 count = 0;
         for (auto* output : step.outputs)
@@ -771,6 +810,10 @@ void FullscreenDevice::record(const Steps& steps) {
                 context.ClearRenderTarget(attachments[i], step.clears[i], transition);
         if (step.clear_depth)
             context.ClearDepthStencil(depth, CLEAR_DEPTH_FLAG, 0, 0, transition);
+        if (!step.pipeline) // This step only clears.
+            continue;
+        context.SetPipelineState(step.pipeline);
+        context.CommitShaderResources(step.resources, transition);
         const Viewport viewport(0.0f,
                                 0.0f,
                                 static_cast<float>(step.extent.width),
@@ -902,12 +945,6 @@ bool FullscreenDevice::draw_casters(const CasterDraw&) {
     return refuse(unavailable);
 }
 bool FullscreenDevice::draw_impostors(const ImpostorDraw&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::draw_glass(const GlassAccum&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::resolve_glass(const GlassResolve&) {
     return refuse(unavailable);
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

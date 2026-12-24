@@ -52,8 +52,8 @@ struct VertexLayout {
 // one generation, so a reloaded program or recreated image must be tied again.
 //
 // Every fullscreen state is implemented except those that need a window. So are
-// compute, water, waterfalls and particles. Anything else is refused before a command is recorded,
-// and last_refusal() says why.
+// compute, water, waterfalls, particles and glass, except glass from a static scene.
+// Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
     explicit FullscreenDevice(DeviceVk& device);
@@ -76,6 +76,8 @@ public:
     bool bind_target(TargetHandle handle, TextureHandle color, TextureHandle depth = {});
     // The same for a target the resolve pass fills through its named outputs.
     void bind_empty_target(TargetHandle handle);
+    // A depth image that a pass names on its own.
+    bool bind_depth(DepthHandle handle, TextureHandle depth);
     // Four corners as a strip: position in three floats, then two for UV.
     bool bind_quad(GeometryHandle handle, std::span<const float, 20> vertices);
     // Twelve triangles around the camera, position only.
@@ -85,6 +87,8 @@ public:
                    VertexLayout layout,
                    std::span<const std::span<const std::byte>> buffers,
                    std::span<const std::uint32_t> indices = {});
+    // The images a mesh brings along. The mesh must be tied first; either may be empty.
+    bool bind_mesh_maps(GeometryHandle handle, TextureHandle base, TextureHandle emission);
     // The billboards of one ring slot. Both spans are equally long.
     bool write_particles(GeometryHandle handle,
                          std::size_t ring,
@@ -131,13 +135,21 @@ private:
         GreaterEqual,
         Less
     };
+    // Which sides of a triangle are dropped. Mirrored says that the front is clockwise
+    // on OpenGL.
+    enum class Cull {
+        None,
+        Back,
+        BackMirrored
+    };
     // Fixed state, and the key of a pipeline together with the program.
     struct State {
         std::array<Diligent::TEXTURE_FORMAT, 3> formats{};
         Diligent::TEXTURE_FORMAT depth_format{};
         std::array<Blending, 3> blending{};
         DepthTest depth_test = DepthTest::None;
-        int depth_bias = 0;  // For the slope and the constant alike.
+        int depth_bias = 0; // For the slope and the constant alike.
+        Cull cull = Cull::None;
         VertexLayout layout; // Without slots the program makes its own vertices.
 
         bool operator==(const State&) const = default;
@@ -161,6 +173,7 @@ private:
         std::vector<Ref<Diligent::IBuffer>> vertices;
         Ref<Diligent::IBuffer> indices;
         std::uint32_t count = 0; // Indices if there are any, else vertices.
+        TextureHandle base{}, emission{};
     };
     // One draw or copy with nothing left to decide. Recording it cannot fail.
     struct Step {
@@ -192,6 +205,15 @@ private:
         GeometryHandle handle;
         std::vector<ParticleRing> rings;
     };
+    struct Depth {
+        DepthHandle handle;
+        Ref<Diligent::ITexture> texture;
+    };
+    // The two images that gather the panes of a frame. They follow the size of the draw.
+    struct GlassImages {
+        TargetHandle handle;
+        Ref<Diligent::ITexture> accum, reveal;
+    };
     using Views = std::vector<Ref<Diligent::ITextureView>>;
     using Steps = std::vector<Step>;
 
@@ -209,7 +231,11 @@ private:
     resolve_inputs(const Program& program, std::span<const SampledTexture> textures, Views& views);
     // False if the pass gave a parameter of the wrong type.
     bool set_parameters(Program& program, const ParameterWriter& write);
-    bool resolve_masks(const Draw& draw, bool writes, Step& step);
+    bool resolve_masks(const TransparencyMasks& masks, Extent extent, bool writes, Step& step);
+    // An image for every sampler, black until the pass gives a real one.
+    bool empty_views(const Program& program, Views& views);
+    static void
+    give(const Program& program, Views& views, std::string_view name, Diligent::ITextureView* view);
     // Checks the attachments, then makes the pipeline and bindings.
     bool prepare(Program& program, const Views& views, Step step, Steps& steps);
     // A plain copy if size and format allow it, else a draw that scales.
@@ -239,6 +265,11 @@ private:
                           Steps& steps);
     bool plan_waterfalls(const WaterfallDraw& draw, Program& program, Steps& steps);
     bool plan_particles(const ParticleDraw& draw, Program& program, Steps& steps);
+    const GlassImages* glass_images(TargetHandle handle, Extent extent);
+    bool plan_glass(const GlassAccum& draw, Program& program, Steps& steps);
+    bool plan_glass_meshes(
+        const GlassAccum& draw, Program& program, const Views& views, Step& next, Steps& steps);
+    bool plan_glass_resolve(const GlassResolve& draw, Program& program, Steps& steps);
     void record(const Steps& steps);
 
     bool draw(const Draw& draw) override;
@@ -271,6 +302,8 @@ private:
     std::vector<Program> programs_;
     std::vector<Geometry> geometry_;
     std::vector<Particles> particles_;
+    std::vector<Depth> depths_;
+    std::vector<GlassImages> glass_;
     Program scaled_copy_; // Built on first use.
     std::string parameter_error_;
     std::string refusal_;

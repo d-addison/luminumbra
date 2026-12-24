@@ -86,7 +86,26 @@ protected:
 
     // The layout and contents that a vertex array records.
     void mirror_mesh(Rhi::GeometryHandle handle, bool strip = false) {
+        mirror_mesh(handle, Resources::name(registry, handle), strip);
+    }
+    // A mesh that owns its buffers, with the images it brings along.
+    void mirror_runtime_mesh(Rhi::GeometryHandle handle) {
+        const auto mesh = Resources::mesh_names(handle);
+        ASSERT_NO_FATAL_FAILURE(mirror_mesh(handle, mesh.vao, false));
+        const auto base = tracked(mesh.base), emission = tracked(mesh.emission);
+        mirror_image(base, "Lockstep base map");
+        mirror_image(emission, "Lockstep emission map");
+        ASSERT_TRUE(draws->bind_mesh_maps(handle, base, emission));
+    }
+    // A depth image that a command names on its own.
+    void mirror_depth(Rhi::DepthHandle handle) {
         const auto name = Resources::name(registry, handle);
+        ASSERT_NE(name, 0u);
+        const auto copy = tracked(readable(name));
+        mirror_image(copy, "Lockstep shared depth");
+        ASSERT_TRUE(draws->bind_depth(handle, copy));
+    }
+    void mirror_mesh(Rhi::GeometryHandle handle, GLuint name, bool strip) {
         ASSERT_NE(name, 0u);
         GLint before = 0, elements = 0, limit = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &before);
@@ -167,6 +186,11 @@ private:
         auto name = static_cast<GLuint>(found);
         if (type == GL_RENDERBUFFER)
             name = readable(name);
+        return tracked(name);
+    }
+    Rhi::TextureHandle tracked(GLuint name) {
+        if (!name)
+            return {};
         auto& handle = attachments_[name];
         if (gl_name(handle) != name)
             handle = Resources::track<Rhi::ResourceKind::Texture>(registry, name);
