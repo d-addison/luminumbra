@@ -86,6 +86,12 @@ ComputeStore::ComputeStore(DeviceVk& device, ImageStore& images)
 
 std::optional<ComputeStore::Kernel> ComputeStore::compile(std::string_view text,
                                                           std::string& error) {
+    // Vulkan gives no error of its own for this. The behavior is just undefined.
+    if (!device_.snapshot().adapter.long_integers &&
+        text.find("GL_ARB_gpu_shader_int64") != std::string_view::npos) {
+        error = "the adapter has no 64-bit shader integers";
+        return {};
+    }
     auto source = to_vulkan_compute(text, error);
     if (!source)
         return {};

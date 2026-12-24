@@ -478,7 +478,7 @@ TEST(VulkanDeviceProbe, NamesEveryMissingRequirement) {
 
 TEST(VulkanDeviceProbe, OptionalFeaturesNeverRefuseTheDevice) {
     const auto facts = capable(AdapterKind::Integrated);
-    EXPECT_EQ(missing_options(facts).size(), 2u);
+    EXPECT_EQ(missing_options(facts).size(), 3u);
     EXPECT_TRUE(missing_requirements(facts).empty());
 }
 

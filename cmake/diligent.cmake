@@ -59,6 +59,30 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     FetchContent_MakeAvailable(DiligentCore)
     set(CMAKE_CXX_FLAGS "${_lumin_saved_cxx_flags}")
 
+    # Placing plants takes 64-bit integers in a shader. Diligent has no name for that Vulkan
+    # feature and never turns it on. Compile a copy of its factory that does, wherever the
+    # driver has the feature. The fetched sources stay as they are.
+    set(_lumin_vk_dir "${diligentcore_SOURCE_DIR}/Graphics/GraphicsEngineVulkan")
+    set(_lumin_vk_factory "${_lumin_vk_dir}/src/EngineFactoryVk.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_lumin_vk_factory}")
+    file(READ "${_lumin_vk_factory}" _lumin_vk_text)
+    set(_lumin_vk_anchor "        vkEnabledFeatures.shaderImageGatherExtended               = vkDeviceFeatures.shaderImageGatherExtended;\n")
+    string(FIND "${_lumin_vk_text}" "${_lumin_vk_anchor}" _lumin_vk_at)
+    if(_lumin_vk_at EQUAL -1)
+        message(FATAL_ERROR "EngineFactoryVk.cpp no longer has the line that enables shaderInt64 beside it")
+    endif()
+    string(REPLACE "${_lumin_vk_anchor}"
+        "${_lumin_vk_anchor}        vkEnabledFeatures.shaderInt64 = vkDeviceFeatures.shaderInt64;\n"
+        _lumin_vk_text "${_lumin_vk_text}")
+    set(_lumin_vk_copy "${CMAKE_BINARY_DIR}/diligent/EngineFactoryVk.cpp")
+    file(CONFIGURE OUTPUT "${_lumin_vk_copy}" CONTENT "${_lumin_vk_text}" @ONLY NEWLINE_STYLE UNIX)
+    get_target_property(_lumin_vk_sources Diligent-GraphicsEngineVk-static SOURCES)
+    list(TRANSFORM _lumin_vk_sources REPLACE "^(.*/)?src/EngineFactoryVk\\.cpp$" "${_lumin_vk_copy}")
+    if(NOT _lumin_vk_copy IN_LIST _lumin_vk_sources)
+        message(FATAL_ERROR "Diligent-GraphicsEngineVk-static no longer compiles EngineFactoryVk.cpp")
+    endif()
+    set_property(TARGET Diligent-GraphicsEngineVk-static PROPERTY SOURCES "${_lumin_vk_sources}")
+
     # We link ONLY the -static engine libs. Diligent
     # also defines -shared DLL targets that a bare `cmake --build` (the `all` target)
     # tries to build; the GL/Vk shared DLLs fail to link under Ninja+mingw because their

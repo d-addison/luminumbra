@@ -36,6 +36,7 @@ struct AdapterFacts {
     // Useful but not required.
     bool timestamps = false;
     bool block_compression = false;
+    bool long_integers = false; // 64-bit integers in shaders.
 };
 
 struct Refusal {

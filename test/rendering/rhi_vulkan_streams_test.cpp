@@ -40,12 +40,13 @@ protected:
         VulkanScene::TearDown();
     }
 
-    // An empty lit image over the depth of an empty scene.
+    // An empty lit image. Its depth is its own, because draws read that of the scene.
     void open_lit() {
         draw_scene();
         lit = image<Half>("lit", Rhi::StorageFormat::RGBA16F, {{}}, wide, high);
-        target =
-            Rhi::PassResources::current()->create_target({{&lit, 1}, pass.gbuffer().depth(), {}});
+        const auto own_depth = Rhi::create_depth(*registry, "lit_depth", {wide, high}, "lit.depth");
+        ASSERT_TRUE(own_depth);
+        target = Rhi::PassResources::current()->create_target({{&lit, 1}, {}, own_depth});
         ASSERT_TRUE(target);
         context.fullscreen.scene.target = target;
         context.point_lights = &lights;
@@ -156,11 +157,46 @@ TEST_F(RhiVulkanStreams, DrawsThePlantsThatTheProcessorPlaced) {
     plants.reset_shader();
 }
 
+TEST_F(RhiVulkanStreams, DrawsThePlantsThatAComputeProgramPlaced) {
+    ASSERT_NO_FATAL_FAILURE(open_lit());
+    FoliagePass plants;
+    plants.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    plants.init_buffers();
+    plants.init_compute(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(plants.gpu_scatter_active()) << draws->last_refusal();
+    ASSERT_TRUE(plants.load_scatter_set(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                        "data/common/foliage/scatter_set.json"));
+    plants.set_enabled(true);
+    for (const float x : {-36.f, 4.f}) {
+        SCOPED_TRACE(x);
+        FoliagePass::ChunkScatter chunk;
+        chunk.chunk_xz = {x < 0 ? -1 : 1, 0};
+        chunk.origin = {x, 0, -36};
+        chunk.density = 1;
+        chunk.biome_id = 1;
+        plants.rebuild_instances(
+            {chunk},
+            +[](void*, float, float) { return FoliagePass::SurfaceSample{-2, 0, 1, true}; },
+            nullptr,
+            camera.Position,
+            FoliagePass::Preparation::Complete);
+        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
+        ASSERT_EQ(plants.execute(context, camera, {.cull_enabled = 1}), 1u)
+            << draws->last_refusal();
+        const auto [left, right] = covered<Half>(lit);
+        EXPECT_GT(x < 0 ? left : right, 20u);
+        EXPECT_EQ(x < 0 ? right : left, 0u);
+    }
+    plants.destroy_compute();
+    plants.destroy_buffers();
+    plants.reset_shader();
+}
+
 TEST_F(RhiVulkanStreams, DrawsActorsInTheirPose) {
     Luminumbra::TestSupport::ScopedTempFile asset{"vulkan-pose-", ".lmesh"};
     luminumbra::test::WriteTwoBoneMesh(asset.Path());
     const auto actor = entities.create();
-    entities.emplace<Components::TransformComponent>(actor).position = {-4, 0, -4};
+    entities.emplace<Components::TransformComponent>(actor).position = {-6, 0, -4};
     auto& mesh = entities.emplace<Components::SkinnedMeshComponent>(actor);
     mesh.meshPath = asset.Path().filename().string();
     mesh.materialId = 17;
@@ -175,7 +211,7 @@ TEST_F(RhiVulkanStreams, DrawsActorsInTheirPose) {
     const auto before = solid();
     EXPECT_GT(before[0], 4u);
     EXPECT_EQ(before[1], 0u);
-    palette[12] = palette[28] = 8; // Both bones carry the body to the other side.
+    palette[12] = palette[28] = 4; // Both bones carry the body to the other side.
     draw_scene();
     const auto after = solid();
     EXPECT_EQ(after[0], 0u);
@@ -277,6 +313,7 @@ TEST_F(RhiVulkanStreams, DrawsWaterfallsAndMovesOneSite) {
         EXPECT_TRUE(Rhi::current_device().graphics().draw_waterfalls(
             {.resources = *registry,
              .target = target,
+             .window = false,
              .extent = {wide, high},
              .program = falls.shader()->handle(),
              .bindings = bindings,

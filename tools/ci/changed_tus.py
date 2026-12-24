@@ -247,6 +247,7 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "src/luminumbra_client/rendering/rhi/diligent/DecalBoxDraw.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/FarDraw.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/Readback.cpp",
+    "src/luminumbra_client/rendering/rhi/diligent/DeviceFeatures.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/DeviceLoss.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/PassStorage.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/RegionDraw.cpp",

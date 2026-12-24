@@ -40,7 +40,8 @@ expect_wanted_adapter(const Luminumbra::Rendering::Rhi::DiligentBackend::Adapter
 // Every rendering test runs under the Khronos validation layer. A host without
 // the layer fails here instead of passing with nothing checked.
 inline Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::Creation validated() {
-    auto made = Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::create({.validation = true});
+    auto made = Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::create(
+        {.validation = true, .amend_adapters = {}});
     if (made.device) {
         EXPECT_TRUE(made.snapshot.validation) << joined(made.snapshot);
         expect_wanted_adapter(made.snapshot.adapter);

@@ -1,4 +1,6 @@
+#include "rendering/rhi/diligent/ComputeStore.h"
 #include "rendering/rhi/diligent/DeviceVk.h"
+#include "rendering/rhi/diligent/FullscreenDevice.h"
 #include "rendering/rhi/diligent/GpuTimestamps.h"
 #include "vulkan_test_messages.h"
 
@@ -94,6 +96,43 @@ TEST(RhiVulkanDevice, RefusesUnsuitableHardwareAndRecovers) {
     made.device.reset();
     made = Vk::DeviceVk::create();
     EXPECT_TRUE(made.device) << joined(made.snapshot);
+}
+
+TEST(RhiVulkanDevice, RefusesLongIntegersWhereTheAdapterHasNone) {
+    constexpr auto source = R"(#version 450 core
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Words { uint words[]; };
+void main() { words[0] = uint((uint64_t(words[0]) * 5ul) >> 32); }
+)";
+    for (const bool offered : {true, false}) {
+        SCOPED_TRACE(offered);
+        auto made =
+            Vk::DeviceVk::create({.validation = true, .amend_adapters = [&](auto& adapters) {
+                                      for (auto& adapter : adapters)
+                                          adapter.long_integers = offered;
+                                  }});
+        ASSERT_TRUE(made.device) << joined(made.snapshot);
+        // Every adapter we run on has them. Without them this test shows nothing.
+        ASSERT_EQ(made.snapshot.adapter.long_integers, offered);
+        {
+            Vk::FullscreenDevice draws(*made.device);
+            const Rhi::DeviceScope scope(draws);
+            Rhi::ResourceTable names;
+            const auto program = names.insert<Rhi::ResourceKind::Program>(1);
+            std::string error;
+            EXPECT_EQ(draws.compute().add_program(
+                          program,
+                          source,
+                          {.name = "long",
+                           .buffers = {{0, Rhi::Access::ReadWrite, sizeof(std::uint32_t)}}},
+                          error),
+                      offered)
+                << error;
+            EXPECT_EQ(error.find("64-bit") != std::string::npos, !offered) << error;
+        }
+        VulkanTest::expect_clean(made.device);
+    }
 }
 
 TEST(RhiVulkanDevice, ConvertsTicksWithoutOverflow) {

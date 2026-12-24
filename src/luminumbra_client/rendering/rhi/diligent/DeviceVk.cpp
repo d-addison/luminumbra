@@ -113,6 +113,7 @@ AdapterFacts facts(const GraphicsAdapterInfo& info) {
     result.independent_blend = offered(info.Features.IndependentBlend);
     result.timestamps = offered(info.Features.TimestampQueries);
     result.block_compression = offered(info.Features.TextureCompressionBC);
+    result.long_integers = true; // Diligent does not say. The live device does.
     return result;
 }
 
@@ -221,6 +222,7 @@ DeviceVk::Creation DeviceVk::create(const DeviceRequest& request) {
     snapshot.adapter.timestamps = live.Features.TimestampQueries == DEVICE_FEATURE_STATE_ENABLED;
     snapshot.adapter.block_compression =
         live.Features.TextureCompressionBC == DEVICE_FEATURE_STATE_ENABLED;
+    snapshot.adapter.long_integers &= candidate->driver_has_long_integers();
     snapshot.refusals = missing_options(snapshot.adapter);
     snapshot.validation = request.validation;
     if (request.validation)

@@ -343,6 +343,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/AtlasBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ComputeStore.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DecalBoxDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceFeatures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceLoss.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceVk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FarDraw.cpp

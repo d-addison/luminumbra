@@ -96,6 +96,8 @@ std::vector<Refusal> missing_options(const AdapterFacts& adapter) {
         refusals.push_back({"GPU timestamps", "adapter does not support them"});
     if (!adapter.block_compression)
         refusals.push_back({"BC texture compression", "adapter does not support it"});
+    if (!adapter.long_integers)
+        refusals.push_back({"64-bit shader integers", "adapter does not support them"});
     return refusals;
 }
 

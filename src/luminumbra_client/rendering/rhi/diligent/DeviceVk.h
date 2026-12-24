@@ -83,6 +83,7 @@ public:
 
 private:
     DeviceVk() = default;
+    bool driver_has_long_integers() const;
 
     CapabilitySnapshot snapshot_;
     std::string loss_;
