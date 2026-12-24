@@ -22,18 +22,22 @@ CALL = re.compile(r"(?:->|\.)\s*(" + "|".join(WRITERS) + r")\s*\(")
 
 SESSION = "luminumbra_common/world/GameSession.cpp"
 SERVER = "luminumbra_server/ServerWorldRunner.cpp"
+# Joinable sessions still walk legacy avatars, so their config refuses a body plan.
+PLAYERS = "luminumbra_common/game/SessionWorld.cpp"
+HOSTING = "luminumbra_server/ServerWorldSession.cpp"
 STEP = re.compile(r"\bStepBodies\s*\(\s*(?!BodyRegistry\s*&)")
 # One authority step, one prediction replay, transactions on scratch copies, and
 # the QA capture stage, which steps a private registry no session can see.
 STEPPERS = {
     SESSION: 1,
     "luminumbra_common/net/BodyPrediction.cpp": 1,
-    "luminumbra_common/game/BodyCustody.cpp": 1,
+    "luminumbra_common/body/BodyCustody.cpp": 1,
     "luminumbra_common/body/ProfileEpoch.cpp": 1,
     "luminumbra_server/modes/Replicate.cpp": 1,
     "luminumbra_client/core/scenarios/BodyViewStage.cpp": 1,
 }
 HOST_WRITERS = {
+    (PLAYERS, "set_avatar_wish_velocity"): 2,
     (SESSION, "set_avatar_wish_velocity"): 1,
     (SESSION, "update_avatars"): 2,
     (SERVER, "set_avatar_wish_velocity"): 2,
@@ -84,8 +88,13 @@ def host_errors(files):
         errors.append(f"body stepper inventory: {steppers(files)}")
     server, session = files[SERVER], files[SESSION]
     move = body_of(server, "void ServerWorldRunner::SetAvatarMove(")
-    if not re.search(r"if \(!m_session \|\| m_config\.body_plan\)\s*return;", move):
+    if not re.search(r"if \(!m_session \|\| m_config\.body_plan \|\| m_config\.joins_session\)\s*"
+                     r"return;", move):
         errors.append("SetAvatarMove writes a legacy avatar beside a body")
+    hosting = body_of(files[HOSTING], "bool ServerWorldRunner::RefuseSessionConfig(")
+    if not re.search(r"if \(\(m_config\.session_host && m_config\.joins_session\) \|\| "
+                     r"m_config\.body_plan \|\|[^{]*\{[^}]*return true;", hosting):
+        errors.append("a joinable session walks legacy avatars beside a body")
     npc = body_of(server, "bool ServerWorldRunner::SetNpcMove(")
     guard = npc.find("if (!m_config.body_plan)")
     if not 0 <= guard < npc.find("set_avatar_wish_velocity"):
@@ -127,8 +136,10 @@ class Writers(unittest.TestCase):
             **self.files, client: self.files[client] + "void f() { physics->update_player(a); }"}))
 
     def test_a_missing_admission_guard_is_found(self):
-        self.assertTrue(self.mutated(SERVER, "if (!m_session || m_config.body_plan)",
-                                     "if (!m_session)"))
+        self.assertTrue(self.mutated(SERVER, "if (!m_session || m_config.body_plan ||",
+                                     "if (!m_session ||"))
+        self.assertTrue(self.mutated(HOSTING, "m_config.joins_session) || m_config.body_plan ||",
+                                     "m_config.joins_session) ||"))
         self.assertTrue(self.mutated(SERVER, "if (!m_config.body_plan && !m_avatars.empty()",
                                      "if (!m_avatars.empty()"))
 
