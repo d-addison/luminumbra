@@ -476,7 +476,7 @@ public:
         return m_metadata;
     }
 
-    // Update spawn point (useful for debugging)
+    // Moves the spawn point. A place inside a kit rock becomes the nearest free ground.
     void SetSpawnPoint(const Vec3& new_spawn);
 
     // Get the world system for chunk generation
@@ -1237,6 +1237,7 @@ private:
                            Persistence::CreatedWorldArtifacts* artifacts);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
+    [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
     // Presentation persistence bookkeeping; excluded from disabled simulation hashes.

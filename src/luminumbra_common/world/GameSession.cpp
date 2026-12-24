@@ -4608,6 +4608,15 @@ void GameSession::InstallRockField() {
         m_metadata.rockKit = digest;
 }
 
+Vec3 GameSession::SpawnClearOfRocks(const Vec3& spawn) const {
+    if (!m_worldSystem)
+        return spawn;
+    // A saved anchor is the standing eye. A new spawn is a little higher.
+    constexpr float kStandingEye = 1.8f * 0.95f;
+    const auto ground = World::GroundClearOfRocks(*m_worldSystem, spawn - Vec3(0, kStandingEye, 0));
+    return ground ? *ground + Vec3(0, kSpawnEyeHeight, 0) : spawn;
+}
+
 std::uint64_t GameSession::RockKitDigest() const {
     return m_worldSystem ? m_worldSystem->rock_field_digest() : 0;
 }
@@ -4684,6 +4693,9 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     AttachRegionEditObserver();
     AdoptWorldStateFrom(worldPath, loaded);
     m_preparedInitialChunks = std::move(prepared.initial_chunks);
+    // The save may be older than the kit that put a rock here.
+    if (SpawnClearOfRocks(m_metadata.spawnPoint) != m_metadata.spawnPoint)
+        SetSpawnPoint(m_metadata.spawnPoint);
     m_worldUsable = true;
     LUMINUMBRA_CORE_INFO("World loaded successfully: {}", m_metadata.name);
     return true;
@@ -10370,7 +10382,8 @@ void GameSession::RebaseForagingCells(int dx, int dz) {
     }
 }
 
-void GameSession::SetSpawnPoint(const Vec3& new_spawn) {
+void GameSession::SetSpawnPoint(const Vec3& requested) {
+    const Vec3 new_spawn = SpawnClearOfRocks(requested);
     const auto previous = m_metadata.spawnPoint;
     m_metadata.spawnPoint = new_spawn;
     m_preparedInitialChunks.reset();

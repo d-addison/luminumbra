@@ -7,6 +7,7 @@
 #include "PhysicsSweepGather.h"
 #include "SHIELD_WorldSystem.h"
 #include "world/TerrainCollision.h"
+#include "world/TerrainSpawn.h"
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
@@ -1584,6 +1585,12 @@ void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
         clear_simulation_collisions();
     }
     m_world_system = world_system;
+}
+
+glm::vec3 PhysicsSystem::feet_clear_of_rocks(const glm::vec3& feet) const {
+    if (!m_world_system)
+        return feet;
+    return World::GroundClearOfRocks(*m_world_system, feet).value_or(feet);
 }
 
 void PhysicsSystem::clear_simulation_collisions() {

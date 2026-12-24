@@ -375,6 +375,8 @@ public:
     // cannot dangle). Null (standalone tests) keeps the legacy Y-band
     // classification byte-identical.
     void set_world_system(const SHIELD_WorldSystem* world_system);
+    // The same feet, or free ground nearby when they are inside a kit rock.
+    [[nodiscard]] glm::vec3 feet_clear_of_rocks(const glm::vec3& feet) const;
 
     struct AudioRaycastResult {
         bool hit = false;

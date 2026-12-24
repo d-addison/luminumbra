@@ -23,7 +23,11 @@ PlayerController::PlayerController(GLFWwindow* window,
     } else {
         m_position = restored_walking_feet.value_or(
             Player::FeetFromSpawnAnchor(m_camera->Position, m_standingHeight));
-        if (restored_walking_feet)
+        // Restored feet may be older than the kit that put a rock here.
+        const auto requested = m_position;
+        if (m_physicsSystem)
+            m_position = m_physicsSystem->feet_clear_of_rocks(m_position);
+        if (restored_walking_feet || m_position != requested)
             m_camera->Position = Player::SavedSpawnAnchorForFeet(m_position, m_standingHeight);
         if (m_physicsSystem) {
             m_hasInitializedPhysicsPlayer = m_physicsSystem->create_player_controller(m_position);
@@ -238,6 +242,7 @@ void PlayerController::ApplyInputEvent(const std::function<bool(InputAction)>& m
             m_position = Player::FeetFromSpawnAnchor(m_camera->Position, m_standingHeight);
 
             if (m_physicsSystem) {
+                m_position = m_physicsSystem->feet_clear_of_rocks(m_position);
                 // If this is the first time entering walking mode, create the physics body.
                 if (!m_hasInitializedPhysicsPlayer) {
                     LUMINUMBRA_CORE_INFO("Creating physics player controller for the first time.");

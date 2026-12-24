@@ -49,6 +49,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
+#include "luminumbra_common/world/TerrainSpawn.h"
 
 namespace Luminumbra::Server {
 namespace body = ::luminumbra::body;
@@ -526,8 +527,13 @@ bool ServerWorldRunner::Boot() {
         for (int i = 0; i < m_config.avatar_count; ++i) {
             const Vec3 offset =
                 World::DeterministicAvatarSpawnOffset(static_cast<std::uint32_t>(i));
-            const float ax = spawn_anchor.x + offset.x;
-            const float az = spawn_anchor.z + offset.z;
+            float ax = spawn_anchor.x + offset.x;
+            float az = spawn_anchor.z + offset.z;
+            if (const auto clear = World::GroundClearOfRocks(
+                    *world_system, Vec3(ax, world_system->GetTerrainHeightAt(ax, az), az))) {
+                ax = clear->x;
+                az = clear->z;
+            }
             // Spawn a touch above the terrain so the physics character
             // settles down onto the ground deterministically on the first ticks.
             const float ay = world_system->GetTerrainHeightAt(ax, az) + 1.5f;
