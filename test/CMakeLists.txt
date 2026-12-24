@@ -2067,6 +2067,22 @@ target_include_directories(rhi_backend_test PRIVATE
 
 target_link_libraries(rhi_backend_test PRIVATE gtest_main)
 
+# Adapter rules and the GLSL rewrite of the Vulkan backend. Neither needs
+# Diligent or a GPU, so every configuration tests them.
+add_library(rhi_vulkan_rules STATIC
+    ../src/luminumbra_client/rendering/rhi/diligent/DeviceProbe.cpp
+    ../src/luminumbra_client/rendering/rhi/diligent/VulkanGlsl.cpp
+)
+target_include_directories(rhi_vulkan_rules PUBLIC
+    ../include
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+)
+target_link_libraries(rhi_vulkan_rules PUBLIC entt glm)
+add_executable(rhi_vulkan_rewrite_test rendering/rhi_vulkan_rewrite_test.cpp)
+target_link_libraries(rhi_vulkan_rewrite_test PRIVATE rhi_vulkan_rules gtest_main)
+
 # Device-creation coverage for RhiDeviceBringupGpu. This target and
 # rhi_pilot_flip_test link Diligent (GL + Vk static engines); shipping binaries
 # do not. GLFW backs a headless GL
@@ -3940,6 +3956,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     decal_box_gl_test
     shader_reflection_test
     rhi_backend_test
+    rhi_vulkan_rewrite_test
     waterfall_visual_test
     particle_determinism_test
     particle_motion_test
