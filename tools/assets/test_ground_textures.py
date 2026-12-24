@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
 import unittest
 
@@ -112,6 +113,15 @@ class GroundTextures(unittest.TestCase):
         packed = [f"data/textures/ground/{layer}/{layer}_{role}_1024.ltex"
                   for layer in (ground.LOOKS[look].layer for look in ground.SHIPPED) for role in ground.PACKED]
         self.assertEqual(loaded, packed)
+
+    def test_replaced_textures_stay_gone(self):
+        self.assertFalse((ROOT / "data/textures/terrain").exists())
+        # Spelled in halves so that this file does not match itself.
+        names = "|".join(("ambient" "cg", "gravel" "040", "grass" "003", "ground" "048", "rock" "028", "ground" "087"))
+        found = subprocess.run(["git", "-C", str(ROOT), "grep", "-lIiE", names, "--", ".",
+                                # Two old comments there name them; its bytes are pinned by the shader oracles.
+                                ":!res/shaders/g_buffer.frag"], capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout), (1, ""), found.stderr)
 
     def test_packed_plates_match_their_look(self):
         rows = json.loads((ROOT / "data/common/materials.json").read_text(encoding="utf-8"))["materials"]

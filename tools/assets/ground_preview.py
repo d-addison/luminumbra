@@ -97,9 +97,9 @@ class Material:
         return s[..., ALBEDO] * self.tint, unit(s[..., NORMAL]), rough
 
 
-def old_material(layer):
+def game_material(layer):
     def read(role):
-        data = (ROOT / f"data/textures/terrain/{layer}/{layer}_{role}_1024.ltex").read_bytes()
+        data = (ROOT / f"data/textures/ground/{layer}/{layer}_{role}_1024.ltex").read_bytes()
         return np.frombuffer(data, np.uint8, 1024 * 1024 * 4, 17).reshape(1024, 1024, 4)
     return Material(read("albedo")[..., :3], read("normal")[..., :3], read("roughness")[..., 0], layer)
 
@@ -226,7 +226,7 @@ def main():
     args.sheets.mkdir(parents=True, exist_ok=True)
     for layer in args.layer or ():
         looks = [k for k, v in LOOKS.items() if v.layer == layer and (args.maps / f"{k}_albedo.png").exists()]
-        rows = [(f"old {layer}", old_material(layer))] + [(k, new_material(args.maps, k)) for k in looks]
+        rows = [(f"game {layer}", game_material(layer))] + [(k, new_material(args.maps, k)) for k in looks]
         for name, material in rows:
             print(json.dumps({"look": name, **measure(material)}), flush=True)
         Image.fromarray(np.vstack([row(m, k) for k, m in rows])).save(args.sheets / f"sheet-{layer}.png")
@@ -235,9 +235,9 @@ def main():
         for pair in args.blend:
             left, right = pair.split(",")
             new = [new_material(args.maps, k) for k in (left, right)]
-            old = [old_material(LOOKS[k].layer) for k in (left, right)]
+            game = [game_material(LOOKS[k].layer) for k in (left, right)]
             rows.append(np.hstack([label(render(ms, (640, 420), view=view, wet=wet), f"{tag} {left}+{right} {view}{' wet' * wet}")
-                                   for tag, ms in (("old", old), ("new", new))
+                                   for tag, ms in (("game", game), ("new", new))
                                    for view, wet in (("walk", 0), ("walk", 1), ("far", 0))]))
         Image.fromarray(np.vstack(rows)).save(args.sheets / "sheet-blends.png")
 
