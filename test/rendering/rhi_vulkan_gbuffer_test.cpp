@@ -3,6 +3,7 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/Canopy.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/InstanceCulling.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -206,6 +207,55 @@ TEST_F(RhiVulkanGBuffer, MatchesModelTexturesWithHolesAndBothSides) {
     entities.patch<Place>(
         hidden, [](auto& place) { place.rotation = glm::angleAxis(3.f, glm::vec3(0, 1, 0)); });
     frame();
+}
+
+TEST_F(RhiVulkanGBuffer, MatchesKitPagesAndLeavesThatPassLight) {
+    // A page has its own three maps, so the shared arrays must not show through.
+    const auto page = [&](std::string name, Texel color, Texel normal, Texel surface) {
+        StaticModelTex tex;
+        tex.albedoLayer = tex.normalLayer = tex.surfaceLayer = 0;
+        tex.maps = {RenderProbe::Array(registry, (name + "_color").c_str(), array({color})),
+                    RenderProbe::Array(registry, (name + "_normal").c_str(), array({normal})),
+                    RenderProbe::Array(registry, (name + "_surface").c_str(), array({surface}))};
+        return tex;
+    };
+    auto bark = page("bark", {120, 70, 30, 255}, {108, 121, 251, 255}, {200, 180, 10, 255});
+    auto leaf = page("leaf", {40, 160, 60, 255}, {153, 129, 249, 255}, {240, 120, 0, 255});
+    leaf.leafLight = {.4f, .9f, .2f, .7f};
+    leaf.doubleSided = true;
+    const Texel shared{255, 0, 255, 255};
+    input.static_model_texture_array =
+        RenderProbe::Array(registry, "model_texture", array({shared}));
+    input.static_model_normal_array = RenderProbe::Array(registry, "model_normal", array({shared}));
+    input.static_model_surface_array =
+        RenderProbe::Array(registry, "model_surface", array({shared}));
+    input.static_model_tex = [&](const std::string& key) -> const StaticModelTex* {
+        return key == "procgen://bark"                            ? &bark
+               : key == "procgen://leaf" || key == Canopy::Key(2) ? &leaf
+                                                                  : nullptr;
+    };
+    pass.register_cached_mesh("procgen://bark", card(1));
+    // The length of a normal above one says how much light a leaf passes.
+    const glm::vec3 thin{0, 0, 1.6f};
+    pass.register_cached_mesh("procgen://leaf",
+                              MeshLoader::CreateFromArrays({{{-1, -1, 0}, thin, {0, 0}},
+                                                            {{1, -1, 0}, thin, {1, 0}},
+                                                            {{1, 1, 0}, thin, {1, 1}},
+                                                            {{-1, 1, 0}, thin, {0, 1}}},
+                                                           {0, 1, 2, 0, 2, 3}));
+    prop("procgen://bark", {-2, 0, -4}, 17);
+    prop("procgen://leaf", {2, 0, -4}, 23);
+    frame();
+    EXPECT_GE(instanced(), 2u);
+    ASSERT_TRUE(pass.gbuffer().authored()) << "leaves keep their light in the authored plane";
+    const auto lit = gl_values(pass.gbuffer().authored());
+    leaf.leafLight = {.9f, .3f, .2f, .7f};
+    frame();
+    EXPECT_NE(gl_values(pass.gbuffer().authored()), lit);
+    // Now the light goes, but the plane stays.
+    leaf.leafLight.a = 0;
+    frame();
+    EXPECT_NE(gl_values(pass.gbuffer().authored()), lit);
 }
 
 TEST_F(RhiVulkanGBuffer, MatchesActorsWithTheirPreviousPose) {
