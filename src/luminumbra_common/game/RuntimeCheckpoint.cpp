@@ -995,4 +995,42 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
     return nullptr;
 }
 
+RuntimeCheckpointSource::RuntimeCheckpointSource(GameSession& host, RuntimeCheckpointLimits limits)
+    : m_host(host)
+    , m_limits(limits) {}
+
+RuntimeCheckpointSource::~RuntimeCheckpointSource() = default;
+
+Net::JoinWork RuntimeCheckpointSource::Retry() {
+    if (++m_failures < kTries)
+        return Net::JoinWork::Pending;
+    m_failures = 0;
+    return Net::JoinWork::Failed;
+}
+
+Net::JoinWork RuntimeCheckpointSource::Poll(Net::JoinCheckpoint& output) {
+    if (m_frozen) {
+        if (!m_done.load(std::memory_order_acquire))
+            return Net::JoinWork::Pending;
+        m_worker.join();
+        m_frozen.reset();
+        if (!m_encoded)
+            return Retry();
+        m_failures = 0;
+        output = {m_report.tick, std::make_shared<const std::string>(std::move(m_bytes))};
+        m_bytes = {};
+        return Net::JoinWork::Ready;
+    }
+    m_report = {};
+    m_frozen = RuntimeCheckpoint::Capture(m_host, m_report, m_limits);
+    if (!m_frozen)
+        return Retry();
+    m_done.store(false, std::memory_order_relaxed);
+    m_worker = std::jthread([this](const std::stop_token& stop) {
+        m_encoded = m_frozen->Encode(m_bytes, m_report, stop);
+        m_done.store(true, std::memory_order_release);
+    });
+    return Net::JoinWork::Pending;
+}
+
 } // namespace Luminumbra::world

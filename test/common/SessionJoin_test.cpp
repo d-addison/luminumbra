@@ -1,0 +1,553 @@
+#include "../support/SessionJoinLink.h"
+
+#include "luminumbra_common/net/SessionJoin.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace Luminumbra::Net;
+using Luminumbra::TestSupport::LinkEnd;
+using Luminumbra::TestSupport::LinkFaults;
+using Luminumbra::TestSupport::LinkState;
+
+constexpr std::uint64_t kFingerprint = 0xF00D;
+
+// A small deterministic world. Its hash covers every value, so a missed or repeated record
+// shows up at once.
+struct ToyWorld {
+    struct Avatar {
+        std::uint32_t epoch = 0;
+        bool suspended = false;
+        std::uint64_t place = 0;
+    };
+    std::uint64_t tick = 0;
+    std::uint64_t mixed = 1;
+    std::map<std::uint64_t, Avatar> avatars;
+    std::size_t padding = 0;
+
+    std::string Save() const {
+        std::string text = std::to_string(tick) + " " + std::to_string(mixed) + " " +
+                           std::to_string(avatars.size());
+        for (const auto& [player, avatar] : avatars)
+            text += " " + std::to_string(player) + " " + std::to_string(avatar.epoch) + " " +
+                    std::to_string(avatar.suspended) + " " + std::to_string(avatar.place);
+        return text + " " + std::string(padding, '.');
+    }
+    void Load(const std::string& text) {
+        std::size_t at = 0;
+        const auto next = [&] {
+            std::size_t used = 0;
+            const auto value = std::stoull(text.substr(at, 32), &used);
+            at += used;
+            return value;
+        };
+        tick = next();
+        mixed = next();
+        avatars.clear();
+        for (auto count = next(); count > 0; --count) {
+            const auto player = next();
+            auto& avatar = avatars[player];
+            avatar.epoch = static_cast<std::uint32_t>(next());
+            avatar.suspended = next() != 0;
+            avatar.place = next();
+        }
+    }
+    std::uint64_t Hash() const {
+        std::uint64_t hash = mixed ^ tick * 0x9E3779B97F4A7C15ull;
+        for (const auto& [player, avatar] : avatars)
+            hash = luminumbra::core::DeterministicRng::mix(
+                hash ^ player ^ avatar.epoch * 31 ^ avatar.suspended * 77 ^ avatar.place * 131);
+        return hash;
+    }
+    // False when an event does not fit the world, such as a second avatar.
+    bool Apply(const SessionTickRecord& record) {
+        if (record.tick != tick + 1)
+            return false;
+        for (const auto& event : record.events) {
+            const auto found = avatars.find(event.player);
+            const bool known = found != avatars.end();
+            if (known == (event.kind == SessionEventKind::Activate))
+                return false;
+            switch (event.kind) {
+                case SessionEventKind::Activate:
+                    avatars[event.player] = {event.epoch, false, event.spawn.at(0)};
+                    break;
+                case SessionEventKind::Suspend:
+                    if (found->second.suspended)
+                        return false;
+                    found->second.suspended = true;
+                    break;
+                case SessionEventKind::Resume:
+                    if (!found->second.suspended)
+                        return false;
+                    found->second.suspended = false;
+                    found->second.epoch = event.epoch;
+                    break;
+                case SessionEventKind::Depart:
+                    avatars.erase(found);
+                    break;
+            }
+        }
+        for (const auto& input : record.inputs) {
+            const auto found = avatars.find(input.player);
+            if (found == avatars.end() || found->second.suspended)
+                return false;
+            for (const auto byte : input.bytes)
+                found->second.place = found->second.place * 3 + byte;
+        }
+        mixed = luminumbra::core::DeterministicRng::mix(mixed + tick);
+        ++tick;
+        return true;
+    }
+};
+
+struct Client {
+    ToyWorld world;
+    std::shared_ptr<LinkState> link;
+    std::unique_ptr<SessionJoinClient> join;
+    int restores = 0;
+    int restore_delay = 0;
+    bool corrupt = false;
+    std::uint8_t input = 0;
+
+    SessionJoinClientHooks Hooks() {
+        return {.restore =
+                    [this](std::uint64_t tick, const std::string& bytes) {
+                        if (restore_delay > 0) {
+                            --restore_delay;
+                            return JoinWork::Pending;
+                        }
+                        ++restores;
+                        world.Load(bytes);
+                        return world.tick == tick ? JoinWork::Ready : JoinWork::Failed;
+                    },
+                .apply =
+                    [this](const SessionTickRecord& record,
+                           bool verify,
+                           std::optional<std::uint64_t>& hash) {
+                        if (!world.Apply(record))
+                            return false;
+                        if (corrupt)
+                            ++world.mixed;
+                        if (verify)
+                            hash = world.Hash();
+                        return true;
+                    }};
+    }
+    std::uint64_t player() const {
+        return join->player();
+    }
+};
+
+class SessionJoinTest : public testing::Test {
+protected:
+    SessionJoinHostConfig config;
+    ToyWorld world;
+    std::unique_ptr<SessionJoinHost> host;
+    std::vector<std::unique_ptr<Client>> clients;
+    int checkpoints = 0;
+    int checkpoint_delay = 0;
+    bool checkpoint_fails = false;
+    bool spawn_ready = true;
+    std::uint64_t verify_every = 3;
+    std::optional<std::pair<int, JoinCheckpoint>> encoding;
+    // Every event the host published, to look for duplicates.
+    std::vector<SessionEvent> events;
+    std::map<std::uint64_t, std::uint64_t> hashes;
+
+    void SetUp() override {
+        config.fingerprint = kFingerprint;
+        config.limits.players = 4;
+        config.limits.piece_bytes = 1000;
+        config.limits.stall_ticks = 120;
+        config.limits.join_ticks = 1500;
+        world.padding = 40000;
+        world.avatars[1] = {};
+    }
+
+    void Start() {
+        host = std::make_unique<SessionJoinHost>(
+            config,
+            SessionJoinHostHooks{
+                .checkpoint =
+                    [this](JoinCheckpoint& out) {
+                        if (checkpoint_fails)
+                            return JoinWork::Failed;
+                        if (!encoding) {
+                            ++checkpoints;
+                            encoding = {
+                                checkpoint_delay,
+                                {world.tick, std::make_shared<const std::string>(world.Save())}};
+                        }
+                        if (encoding->first-- > 0)
+                            return JoinWork::Pending;
+                        out = std::move(encoding->second);
+                        encoding.reset();
+                        return JoinWork::Ready;
+                    },
+                .spawn =
+                    [this](std::uint64_t player, std::vector<std::uint8_t>& spawn) {
+                        spawn = {static_cast<std::uint8_t>(player)};
+                        return spawn_ready;
+                    }});
+    }
+
+    Client& Join(LinkFaults faults = {}, std::uint64_t fingerprint = kFingerprint) {
+        auto& client = *clients.emplace_back(std::make_unique<Client>());
+        client.link = std::make_shared<LinkState>();
+        client.link->faults = faults;
+        SessionJoinClientConfig settings;
+        settings.fingerprint = fingerprint;
+        client.join = std::make_unique<SessionJoinClient>(
+            std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
+        EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(client.link, 0)));
+        return client;
+    }
+
+    void Step() {
+        const auto before = world.tick;
+        host->Poll();
+        const std::vector<SessionInput> local{{1, {static_cast<std::uint8_t>(before)}}};
+        const auto& record = host->BeginTick(local);
+        events.insert(events.end(), record.events.begin(), record.events.end());
+        ASSERT_TRUE(world.Apply(record));
+        host->EndTick(world.tick % verify_every == 0 ? std::optional(world.Hash()) : std::nullopt);
+        hashes[world.tick] = world.Hash();
+        for (auto& client : clients) {
+            client->link->Advance();
+            client->join->Poll();
+            if (client->input)
+                (void)client->join->SendInput(std::vector<std::uint8_t>{client->input});
+        }
+    }
+    void Steps(int count) {
+        for (int i = 0; i < count; ++i)
+            ASSERT_NO_FATAL_FAILURE(Step());
+    }
+    template<typename Done>
+    void Until(const Done& done, int limit = 3000) {
+        for (int i = 0; i < limit && !done(); ++i)
+            ASSERT_NO_FATAL_FAILURE(Step());
+        ASSERT_TRUE(done());
+    }
+    static bool Active(const Client& client) {
+        return client.join->phase() == SessionJoinPhase::Active;
+    }
+    static bool Failed(const Client& client) {
+        return client.join->phase() == SessionJoinPhase::Failed;
+    }
+    // The client is close behind and its world is the one the host had at that tick.
+    void ExpectSame(const Client& client) const {
+        EXPECT_LE(world.tick - client.world.tick, 60u);
+        ASSERT_TRUE(hashes.contains(client.world.tick));
+        EXPECT_EQ(client.world.Hash(), hashes.at(client.world.tick));
+    }
+    int Count(SessionEventKind kind, std::uint64_t player) const {
+        return static_cast<int>(std::ranges::count_if(events, [&](const auto& event) {
+            return event.kind == kind && event.player == player;
+        }));
+    }
+    void ExpectNoTrace() {
+        EXPECT_EQ(world.avatars.size(), 1u);
+        EXPECT_TRUE(events.empty());
+        const auto status = host->status();
+        EXPECT_EQ(status.joining, 0u);
+        EXPECT_EQ(status.in_world, 0u);
+        EXPECT_EQ(status.checkpoints, 0u);
+    }
+};
+
+TEST_F(SessionJoinTest, JoinsAContinuingWorldOnce) {
+    checkpoint_delay = 7;
+    Start();
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    auto& client = Join({.latency = 3});
+    client.restore_delay = 10;
+    client.input = 5;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    EXPECT_EQ(client.player(), 2u);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    EXPECT_EQ(Count(SessionEventKind::Activate, 2), 1);
+    EXPECT_EQ(world.avatars.at(2).epoch, 1u);
+    EXPECT_GT(world.avatars.at(2).place, 100u);
+    EXPECT_EQ(client.restores, 1);
+    EXPECT_EQ(checkpoints, 1);
+    EXPECT_EQ(host->status().checkpoints, 0u);
+    ExpectSame(client);
+
+    client.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_EQ(Count(SessionEventKind::Depart, 2), 1);
+    EXPECT_EQ(world.avatars.size(), 1u);
+    EXPECT_EQ(host->status().in_world, 0u);
+    // Identities are not used again.
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
+    EXPECT_EQ(second.player(), 3u);
+}
+
+TEST_F(SessionJoinTest, LossAndReorderingOnlyDelayAJoin) {
+    config.limits.resend_ticks = 6;
+    for (std::uint64_t seed = 1; seed <= 12; ++seed) {
+        SCOPED_TRACE(seed);
+        clients.clear();
+        events.clear();
+        encoding.reset();
+        world.avatars = {{1, {}}};
+        config.completed_tick = world.tick;
+        Start();
+        auto& client = Join({.latency = 2, .jitter = 5, .drop_one_in = 5, .seed = seed});
+        client.input = 3;
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+        ASSERT_NO_FATAL_FAILURE(Steps(100));
+        EXPECT_TRUE(Active(client)) << DescribeSessionJoinRefusal(client.join->refusal());
+        EXPECT_EQ(Count(SessionEventKind::Activate, 2), 1);
+        EXPECT_EQ(world.avatars.size(), 2u);
+        ExpectSame(client);
+    }
+}
+
+TEST_F(SessionJoinTest, SimultaneousJoinsShareACheckpointAndObeyCapacity) {
+    config.limits.players = 3;
+    checkpoint_delay = 5;
+    Start();
+    auto& first = Join();
+    auto& second = Join();
+    auto& third = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first) && Active(second); }));
+    EXPECT_TRUE(Failed(third));
+    EXPECT_EQ(third.join->refusal(), SessionJoinRefusal::Full);
+    EXPECT_EQ(third.player(), 0u);
+    EXPECT_EQ(checkpoints, 1);
+    EXPECT_NE(first.player(), second.player());
+    EXPECT_EQ(world.avatars.size(), 3u);
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    ExpectSame(first);
+    ExpectSame(second);
+
+    first.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    auto& later = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(later); }));
+}
+
+TEST_F(SessionJoinTest, LimitsConcurrentTransfersAndOpenConnections) {
+    config.limits.joining = 1;
+    config.limits.connections = 2;
+    Start();
+    auto& first = Join();
+    auto& second = Join();
+    auto extra = std::make_shared<LinkState>();
+    EXPECT_FALSE(host->AddConnection(std::make_shared<LinkEnd>(extra, 0)));
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    EXPECT_EQ(second.join->refusal(), SessionJoinRefusal::Busy);
+
+    // A connection that says nothing is closed.
+    EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(extra, 0)));
+    ASSERT_NO_FATAL_FAILURE(Steps(121));
+    EXPECT_FALSE(extra->open[0]);
+    EXPECT_EQ(host->status().connections, 0u);
+}
+
+TEST_F(SessionJoinTest, IncompatiblePeersAreRefusedBeforeACheckpoint) {
+    Start();
+    auto& other = Join({}, kFingerprint + 1);
+    auto state = std::make_shared<LinkState>();
+    LinkEnd peer(state, 1);
+    ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
+    ASSERT_TRUE(peer.SendFrame(EncodeSessionJoinRequest({.version = 9})));
+    auto garbage = std::make_shared<LinkState>();
+    LinkEnd noise(garbage, 1);
+    ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(garbage, 0)));
+    ASSERT_TRUE(noise.SendFrame({0x20, 1, 2, 3}));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Incompatible);
+    std::vector<std::uint8_t> frame;
+    SessionJoinRefusal refusal{};
+    ASSERT_TRUE(peer.TryReceiveFrame(frame));
+    ASSERT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+    EXPECT_EQ(refusal, SessionJoinRefusal::Version);
+    ASSERT_TRUE(noise.TryReceiveFrame(frame));
+    ASSERT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+    EXPECT_EQ(refusal, SessionJoinRefusal::Protocol);
+    EXPECT_EQ(checkpoints, 0);
+    ExpectNoTrace();
+}
+
+// The join ends at every stage in turn. The world must look as if it never began.
+TEST_F(SessionJoinTest, InterruptedJoinsLeaveNothingBehind) {
+    checkpoint_delay = 4;
+    Start();
+    spawn_ready = false;
+    using Phase = SessionJoinPhase;
+    for (const auto stage : {Phase::Requesting, Phase::Transferring, Phase::CatchingUp}) {
+        for (const int how : {0, 1, 2}) {
+            SCOPED_TRACE(testing::Message() << static_cast<int>(stage) << " " << how);
+            auto& client = Join({.latency = 1});
+            ASSERT_NO_FATAL_FAILURE(Step());
+            ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->phase() == stage; }));
+            if (how == 0)
+                client.join->Leave();
+            else if (how == 1)
+                client.link->open[1] = false;
+            else
+                client.link->silent = true;
+            ASSERT_NO_FATAL_FAILURE(Steps(how == 2 ? 200 : 10));
+            ExpectNoTrace();
+            clients.clear();
+        }
+    }
+    spawn_ready = true;
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ExpectSame(client);
+}
+
+TEST_F(SessionJoinTest, FailedAndTooSlowJoinsAreRefused) {
+    checkpoint_fails = true;
+    Start();
+    auto& unlucky = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(unlucky); }));
+    EXPECT_EQ(unlucky.join->refusal(), SessionJoinRefusal::CheckpointUnavailable);
+    checkpoint_fails = false;
+    ExpectNoTrace();
+
+    // An avatar without a ready place waits, but not forever.
+    spawn_ready = false;
+    auto& waiting = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(waiting); }));
+    EXPECT_EQ(waiting.join->refusal(), SessionJoinRefusal::Timeout);
+    ExpectNoTrace();
+    spawn_ready = true;
+
+    auto& diverged = Join();
+    diverged.corrupt = true;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(diverged); }));
+    EXPECT_EQ(diverged.join->refusal(), SessionJoinRefusal::Diverged);
+    ExpectNoTrace();
+}
+
+TEST_F(SessionJoinTest, ExpiredHistoryRestartsFromANewerCheckpoint) {
+    config.limits.history_ticks = 40;
+    Start();
+    auto& client = Join();
+    client.restore_delay = 90;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    EXPECT_EQ(client.player(), 2u);
+    EXPECT_GE(checkpoints, 2);
+    EXPECT_EQ(Count(SessionEventKind::Activate, 2), 1);
+    EXPECT_LE(host->status().history_ticks, 40u);
+    ExpectSame(client);
+
+    auto& slow = Join();
+    slow.restore_delay = 100000;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(slow); }));
+    EXPECT_EQ(slow.join->refusal(), SessionJoinRefusal::HistoryExpired);
+    EXPECT_EQ(world.avatars.size(), 2u);
+    EXPECT_EQ(host->status().checkpoints, 0u);
+}
+
+TEST_F(SessionJoinTest, HistoryBytesAreBounded) {
+    config.limits.history_bytes = 2000;
+    Start();
+    ASSERT_NO_FATAL_FAILURE(Steps(300));
+    EXPECT_LE(host->status().history_bytes, 2000u);
+    EXPECT_LT(host->status().history_ticks, 300u);
+}
+
+TEST_F(SessionJoinTest, InputIsHeldBrieflyAndStaleInputIsDropped) {
+    config.limits.input_hold_ticks = 10;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    EXPECT_FALSE(client.join->SendInput(std::vector<std::uint8_t>(kMaxSessionInputBytes + 1)));
+    ASSERT_TRUE(client.join->SendInput(std::vector<std::uint8_t>{7}));
+    ASSERT_NO_FATAL_FAILURE(Steps(9));
+    const auto held = world.avatars.at(2).place;
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    const auto rest = world.avatars.at(2).place;
+    EXPECT_NE(held, rest);
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    EXPECT_EQ(world.avatars.at(2).place, rest);
+
+    LinkEnd raw(client.link, 1);
+    ASSERT_TRUE(raw.SendFrame(EncodeSessionInput({1, 1, {9}})));
+    ASSERT_TRUE(raw.SendFrame(EncodeSessionInput({2, 5, {9}})));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    EXPECT_EQ(world.avatars.at(2).place, rest);
+    EXPECT_EQ(host->status().ignored_inputs, 2u);
+}
+
+// A client's memory follows the bytes that arrived, not the length the host announced.
+TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
+    const auto run = [](const auto& talk) {
+        auto client = std::make_unique<Client>();
+        client->link = std::make_shared<LinkState>();
+        SessionJoinClientConfig settings;
+        settings.checkpoint_bytes = 5000;
+        client->join = std::make_unique<SessionJoinClient>(
+            std::make_shared<LinkEnd>(client->link, 1), settings, client->Hooks());
+        LinkEnd peer(client->link, 0);
+        client->join->Poll();
+        talk(peer);
+        client->join->Poll();
+        return client;
+    };
+    SessionJoinAccept accept{
+        .attempt = 1, .player = 2, .base_tick = 1, .checkpoint_bytes = 5000, .piece_bytes = 10};
+    const std::vector<std::uint8_t> ten(10), nine(9);
+    auto client = run([&](LinkEnd& peer) {
+        (void)peer.SendFrame(EncodeSessionJoinAccept(accept));
+        (void)peer.SendFrame(EncodeSessionJoinPiece(1, 0, ten));
+        (void)peer.SendFrame(EncodeSessionJoinPiece(1, 5, ten));
+        (void)peer.SendFrame(EncodeSessionJoinPiece(7, 1, ten));
+    });
+    EXPECT_EQ(client->join->phase(), SessionJoinPhase::Transferring);
+    EXPECT_EQ(client->join->staged_bytes(), 10u);
+    client = run([&](LinkEnd& peer) {
+        (void)peer.SendFrame(EncodeSessionJoinAccept(accept));
+        (void)peer.SendFrame(EncodeSessionJoinPiece(1, 0, nine));
+    });
+    EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
+    accept.checkpoint_bytes = 10;
+    client = run([&](LinkEnd& peer) {
+        (void)peer.SendFrame(EncodeSessionJoinAccept(accept));
+        (void)peer.SendFrame(EncodeSessionJoinPiece(1, 0, ten));
+    });
+    EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol) << "wrong digest";
+    EXPECT_EQ(client->restores, 0);
+    accept.checkpoint_bytes = 5001;
+    client = run([&](LinkEnd& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
+    EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
+    client = run([](LinkEnd& peer) { (void)peer.SendFrame({0x7F, 0, 0}); });
+    EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
+}
+
+TEST_F(SessionJoinTest, RefusesLimitsOutsideTheProtocol) {
+    const auto good = config;
+    for (const auto& spoil : {+[](SessionJoinHostConfig& c) { c.limits.players = 65; },
+                              +[](SessionJoinHostConfig& c) { c.host_players = 5; },
+                              +[](SessionJoinHostConfig& c) { c.first_player = 0; },
+                              +[](SessionJoinHostConfig& c) { c.limits.piece_bytes = 1u << 20; },
+                              +[](SessionJoinHostConfig& c) {
+                                  c.limits.checkpoint_bytes = kMaxJoinCheckpointBytes + 1;
+                              }}) {
+        config = good;
+        spoil(config);
+        EXPECT_THROW(Start(), std::invalid_argument);
+    }
+    config = good;
+    Start();
+    const std::vector<SessionInput> foreign{{2, {}}};
+    EXPECT_THROW((void)host->BeginTick(foreign), std::invalid_argument);
+}
+} // namespace

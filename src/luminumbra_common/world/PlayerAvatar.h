@@ -21,12 +21,16 @@
 #include "../../../include/luminumbra/core/Types.h"
 #include "../ecs/EntitySnapshot.h"
 #include "../net/ReplicationProtocol.h"
+#include "../net/SessionJoinProtocol.h"
 
 #include <entt/entt.hpp>
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace luminumbra::body {
@@ -35,6 +39,9 @@ struct BodyState;
 struct BodyContinuation;
 struct BodyStepResult;
 } // namespace luminumbra::body
+namespace Luminumbra::Systems {
+class PhysicsSystem;
+}
 namespace Luminumbra::Replay {
 struct BodyReplayBoot;
 }
@@ -124,5 +131,45 @@ std::vector<Net::ReplEntityState> BuildAvatarReplStates(const std::vector<Player
 // the same machinery as avatars, now driven off the registry by type. Ordered by
 // network_id for a stable snapshot.
 std::vector<Net::ReplEntityState> BuildEntityReplStates(const entt::registry& registry);
+
+// Position and facing for a SessionEvent. Decoding refuses anything but finite values.
+std::vector<std::uint8_t> EncodeAvatarSpawn(const PlayerAvatar& avatar);
+bool DecodeAvatarSpawn(std::span<const std::uint8_t> bytes, PlayerAvatar& avatar);
+
+// Which session player controls which avatar. The host and every joined world apply the
+// same tick records to it. player_id is the avatar's controller slot and changes when an
+// earlier player departs. The session player id never changes and is never used again.
+class SessionRoster {
+public:
+    static constexpr std::uint32_t kStateVersion = 1;
+    static constexpr std::size_t kMaxStateBytes = 4 + Net::kMaxSessionPlayers * 17;
+    struct Entry {
+        std::uint64_t player = 0;
+        std::uint32_t avatar = 0;
+        std::uint32_t epoch = 0;
+        bool suspended = false;
+    };
+
+    // Names the player of an avatar that exists already. Call it before the first tick.
+    [[nodiscard]] bool Adopt(std::uint64_t player, std::uint32_t avatar);
+    // Applies the events of one record between two ticks. Departures come first, so the
+    // slots stay dense and a checkpoint can follow at any boundary. Refuses an event that
+    // does not fit without changing anything. avatars must hold every controller.
+    [[nodiscard]] bool Apply(const Net::SessionTickRecord& record,
+                             std::vector<PlayerAvatar>& avatars,
+                             Systems::PhysicsSystem& physics);
+    [[nodiscard]] const Entry* Find(std::uint64_t player) const;
+    [[nodiscard]] const std::vector<Entry>& entries() const {
+        return m_entries;
+    }
+
+    // Canonical bytes for a SessionModuleState. Restore refuses invalid input unchanged.
+    void Capture(std::string& bytes) const;
+    [[nodiscard]] bool Restore(std::string_view bytes);
+
+private:
+    // Ascending by player.
+    std::vector<Entry> m_entries;
+};
 
 } // namespace Luminumbra::World

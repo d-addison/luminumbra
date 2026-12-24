@@ -505,6 +505,9 @@ add_executable(common_tests
     common/PlayerAvatar_test.cpp
     common/ReplicationProtocol_test.cpp
     common/ReplicationAdmission_test.cpp
+    common/SessionJoinProtocol_test.cpp
+    common/SessionJoin_test.cpp
+    common/SessionJoinWorld_test.cpp
     common/ReplicationEndpoint_test.cpp
     common/config_constant_drift_test.cpp
     common/config_hot_reload_rollback_test.cpp
@@ -654,6 +657,11 @@ add_test(NAME RuntimeCheckpointSeparateProcess
     COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:common_tests>")
 set_tests_properties(RuntimeCheckpointSeparateProcess PROPERTIES TIMEOUT 180)
+
+add_test(NAME SessionJoinSeparateProcesses
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/session_join_process.py" "$<TARGET_FILE:common_tests>")
+set_tests_properties(SessionJoinSeparateProcesses PROPERTIES TIMEOUT 360)
 
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)

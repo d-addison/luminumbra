@@ -475,6 +475,29 @@ input to `Restore` is untrusted: its version, sizes, order and digest are checke
 A module codec has a version, a maximum size and two callbacks. The receiving session
 must register the same modules with the same tasks and codec versions before `Restore`.
 
+#### Joining a running session {#session-join}
+
+`Net::SessionJoinHost` admits a first-time player while the host keeps ticking.
+`Net::SessionJoinClient` is the other end. Each fixed tick the host calls `Poll`,
+`BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
+
+1. The client sends a request. The host refuses another protocol version, another
+   fingerprint, or a full session before it makes a checkpoint.
+2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
+   that wait at the same time share one checkpoint.
+3. The client restores the checkpoint in a separate world and applies the tick records
+   since then. It reports the authority hash on the ticks that the host marks.
+4. When the joiner is close behind with a matching hash, and the `spawn` hook says that
+   collision is ready, one tick record activates the avatar. `World::SessionRoster` applies
+   that record in every world, so the avatar appears everywhere at the same tick.
+
+An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
+players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
+history and time.
+
+The caller supplies the `spawn` hook and must check streamed terrain there. The dedicated
+server and the client application do not use these classes yet.
+
 ### World generation and streaming
 
 `Luminumbra::Systems::SHIELD_WorldSystem` owns procedural density/height

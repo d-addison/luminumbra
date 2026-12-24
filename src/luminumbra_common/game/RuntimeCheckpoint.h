@@ -1,9 +1,11 @@
 #pragma once
 
+#include "../net/SessionJoin.h"
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
 #include "../world/SessionModule.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace Luminumbra::world {
@@ -103,6 +106,39 @@ private:
     static std::vector<ModuleSlot> Modules(const GameSession& session,
                                            std::vector<std::string>& not_captured);
     static std::string CaptureEnergy(const GameSession& session);
+};
+
+// Supplies SessionJoinHostHooks::checkpoint. Captures on the calling simulation thread and
+// encodes on its own worker, one checkpoint at a time. Destroy it before the session.
+class RuntimeCheckpointSource {
+public:
+    explicit RuntimeCheckpointSource(GameSession& host, RuntimeCheckpointLimits limits = {});
+    ~RuntimeCheckpointSource();
+    RuntimeCheckpointSource(const RuntimeCheckpointSource&) = delete;
+    RuntimeCheckpointSource& operator=(const RuntimeCheckpointSource&) = delete;
+
+    // Call between ticks. Work in flight at a boundary or a changed cold generation makes a
+    // try fail; a few tries in a row may do so before the result is Failed.
+    [[nodiscard]] Net::JoinWork Poll(Net::JoinCheckpoint& output);
+    // Of the last capture or encode. Read it after Poll returns Ready or Failed.
+    [[nodiscard]] const RuntimeCheckpointReport& report() const {
+        return m_report;
+    }
+
+private:
+    static constexpr unsigned kTries = 5;
+    [[nodiscard]] Net::JoinWork Retry();
+
+    GameSession& m_host;
+    RuntimeCheckpointLimits m_limits;
+    unsigned m_failures = 0;
+    RuntimeCheckpointReport m_report;
+    std::unique_ptr<RuntimeCheckpoint> m_frozen;
+    // Written by the worker before m_done, read after it.
+    std::string m_bytes;
+    bool m_encoded = false;
+    std::atomic<bool> m_done{false};
+    std::jthread m_worker;
 };
 
 } // namespace Luminumbra::world
