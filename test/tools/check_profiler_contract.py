@@ -60,6 +60,43 @@ def check_configuration():
             "Common worker code and public headers must share the profile definition")
 
 
+def check_pix_markers():
+    pix = re.sub(r"(?m)#.*$", "", read("cmake/pix.cmake"))
+    before, enabled = pix.split("if(LUMINUMBRA_ENABLE_PIX_MARKERS)", 1)
+    require(re.fullmatch(r'\s*option\(LUMINUMBRA_ENABLE_PIX_MARKERS "[^"]*" OFF\)\s*', before),
+            "PIX markers must default to OFF and add nothing outside the opt-in gate")
+    require(enabled.strip().endswith("endif()"), "All PIX setup belongs to the opt-in gate")
+    require(not re.search(r"FetchContent|file\(DOWNLOAD|ExternalProject", pix),
+            "CMake must never download WinPixEventRuntime")
+    for line in ("if(NOT WIN32 OR NOT MSVC)",
+                 "target_link_libraries(luminumbra_profiler INTERFACE luminumbra_pix_markers)",
+                 "target_compile_definitions(luminumbra_profiler INTERFACE LUMINUMBRA_ENABLE_PIX_MARKERS)"):
+        require(line in enabled, f"Missing PIX setup: {line}")
+    root = read("CMakeLists.txt")
+    require(root.index("include(cmake/tracy.cmake)") < root.index("include(cmake/pix.cmake)")
+            < root.index("add_subdirectory(src)"), "PIX setup must follow the profiler target")
+    # Nothing that CI or a release configures may turn the markers on.
+    require("PIX_MARKERS" not in read("CMakePresets.json"), "No preset may enable PIX markers")
+    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        require("PIX_MARKERS" not in workflow.read_text(encoding="utf-8"),
+                f"No workflow may enable PIX markers: {workflow.name}")
+    header = read("src/luminumbra_common/core/Profiler.h")
+    require(re.search(r"#elif defined\(LUMINUMBRA_ENABLE_PIX_MARKERS\)\s+(?://[^\n]*\s+)*"
+                      r'#include "core/PixProfiler\.h"\s+#else\n', header),
+            "Profiler.h must send its scopes to PIX when the markers are on")
+    for path, zone in (
+            ("src/luminumbra_client/main_client.cpp", "Input poll"),
+            ("src/luminumbra_client/main_client.cpp", "UI render"),
+            ("src/luminumbra_common/world/GameSession.cpp", "Simulation"),
+            ("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp", "World streaming"),
+            ("src/luminumbra_client/rendering/RenderPipeline.cpp", "Render submit")):
+        require(read(path).count(f'LUMIN_PROFILE_ZONE_N("{zone}");') == 1,
+                f"Missing frame phase: {zone}")
+    notice = read("THIRD_PARTY_LICENSES.md")
+    for token in ("WinPixEventRuntime 1.0.240308001", "LUMINUMBRA_ENABLE_PIX_MARKERS"):
+        require(token in notice, f"Missing PIX runtime notice: {token}")
+
+
 def check_disabled():
     header = read("src/luminumbra_common/core/Profiler.h")
     disabled = header.split("\n#else\n", 1)[1].split("#endif", 1)[0]
@@ -697,6 +734,7 @@ def check_zones():
 
 if __name__ == "__main__":
     check_configuration()
+    check_pix_markers()
     check_disabled()
     check_enabled_compile()
     check_disabled_gate()

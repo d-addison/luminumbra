@@ -2965,6 +2965,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
                                   UploadPresentation presentation,
                                   DiagnosticCapturePolicy capture_policy,
                                   SkyAtmosphereLut::Publication sky_publication) {
+    LUMIN_PROFILE_ZONE_N("Render submit");
     end_diagnostic_capture();
     m_water_pass->invalidate_visibility();
     if (!m_started) {

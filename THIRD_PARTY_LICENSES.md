@@ -71,6 +71,7 @@ is preserved.
 | [GoogleTest](https://github.com/google/googletest) | Unit and integration test framework | BSD-3-Clause |
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
 | [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
+| [WinPixEventRuntime](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001) | PIX timing-capture markers (optional, `LUMINUMBRA_ENABLE_PIX_MARKERS`, Windows only) | MIT |
 | [DiligentCore](https://github.com/DiligentGraphics/DiligentCore) | Optional RHI device bring-up pilot (`LUMINUMBRA_ENABLE_DILIGENT`, test-only) | Apache-2.0 |
 
 The [Basis Universal manifest](vendor/basisu/basisu-v1_60-source.json) records
@@ -120,6 +121,15 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Optional PIX event runtime
+
+WinPixEventRuntime 1.0.240308001 marks frame phases in PIX timing captures.
+Microsoft publishes the package under the MIT license, copyright Microsoft
+Corporation. It is used only when `LUMINUMBRA_ENABLE_PIX_MARKERS=ON`, and this
+repository neither includes nor downloads it. Marker builds are for local
+profiling. Anyone who passes one on must include the package's `license.txt`
+with the DLL.
 
 ## External Windows gamepad dependency
 

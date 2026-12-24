@@ -7111,7 +7111,8 @@ function Test-ProfilerDeterminismNeutral {
         # Anchor the whole header so includes or symbols outside the opt-in gate fail.
         # The enabled branch has no nested conditionals; reject them rather than
         # accidentally selecting an unrelated #else. Accept both LF and CRLF.
-        $shimPattern = '(?ms)\A\s*#pragma[ \t]+once\s+#if[ \t]+defined\(LUMINUMBRA_ENABLE_TRACY\)[ \t]*\r?\n(?<enabled>.*?)^#else[ \t]*\r?\n(?<disabled>.*?)^#endif[ \t\r\n]*\z'
+        # The PIX branch may hold only its one include.
+        $shimPattern = '(?ms)\A\s*#pragma[ \t]+once\s+#if[ \t]+defined\(LUMINUMBRA_ENABLE_TRACY\)[ \t]*\r?\n(?<enabled>.*?)(?:^#elif[ \t]+defined\(LUMINUMBRA_ENABLE_PIX_MARKERS\)\s+#include[ \t]+"core/PixProfiler\.h"\s+)?^#else[ \t]*\r?\n(?<disabled>.*?)^#endif[ \t\r\n]*\z'
         $enabledDirectivePattern = '(?m)^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b'
         $shimMatch = [regex]::Match($shimCode, $shimPattern)
         if (-not $shimMatch.Success -or

@@ -5956,9 +5956,12 @@ int main(int argc, char* argv[]) {
         const auto _rb_poll_t0 = std::chrono::steady_clock::now(); // always-on (runtime telemetry)
         const double poll_phases_before = Attribution::phase_total_ms();
         const double poll_foliage_before = foliage_scope.snapshot().rebuild_ms;
-        RefreshInputOwnership(window);
-        glfwPollEvents();
-        RefreshInputOwnership(window);
+        {
+            LUMIN_PROFILE_ZONE_N("Input poll");
+            RefreshInputOwnership(window);
+            glfwPollEvents();
+            RefreshInputOwnership(window);
+        }
         rb_poll_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                _rb_poll_t0)
                          .count();
@@ -8204,6 +8207,7 @@ int main(int argc, char* argv[]) {
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
         {
             Luminumbra::Rendering::PassGl::ScopedDebugGroup ui_group("UI");
+            LUMIN_PROFILE_ZONE_N("UI render");
             if (currentState == GameState::IN_GAME && g_uiManager) {
                 g_uiManager->Render();
             }
