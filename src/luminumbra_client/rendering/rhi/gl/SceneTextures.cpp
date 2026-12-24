@@ -379,6 +379,7 @@ void SceneTextures::init_skinned_texture_array(int set_count) {
                     .format = StorageFormat::RGBA8Srgb,
                     .anisotropic = false}))
             return;
+        m_skinned_sets = layers / 2;
         for (u32 layer = 0; layer < layers; ++layer)
             fill_layer(*device, m_device.skinned, side, layer, layer % 2 ? kFlatNormal : skin);
         finish_skinned_textures();
@@ -416,6 +417,7 @@ void SceneTextures::init_skinned_texture_array(int set_count) {
         m_skinnedTextureArray,
         array_description(res, static_cast<u32>(layer_count), StorageFormat::RGBA8Srgb),
         9);
+    m_skinned_sets = static_cast<u32>(layer_count) / 2;
     LUMINUMBRA_CORE_INFO("Skinned texture array allocated ({} layers, {}x{}, flat fallback).",
                          layer_count,
                          res,
@@ -956,10 +958,7 @@ bool SceneTextures::load_ltex_cpu_image(const std::filesystem::path& path, LtexC
 }
 
 u32 SceneTextures::skinned_set_count() const {
-    GLint layers = 0;
-    if (m_skinnedTextureArray)
-        glGetTextureLevelParameteriv(m_skinnedTextureArray, 0, GL_TEXTURE_DEPTH, &layers);
-    return std::max(static_cast<u32>(layers) / 2u, 1u);
+    return std::max(m_skinned_sets, 1u);
 }
 
 std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip, u32 skinned_sets) {
@@ -1234,6 +1233,7 @@ void SceneTextures::destroy() {
     m_field_origin = glm::vec2(0);
     m_cell_size = 24.0f;
     m_staticModelNextLayer = 0;
+    m_skinned_sets = 0;
     m_terrainRoughnessValid = 0;
     m_terrain_texture_fallback_layers = 0;
 }
