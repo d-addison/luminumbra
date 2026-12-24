@@ -747,7 +747,7 @@ jobs:
           # coverage after every merge.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             cmake --build --preset release --parallel 4 \
-              --target rhi_device_bringup_test rhi_pilot_flip_test rhi_vulkan_pass_test copy_data
+              --target rhi_device_bringup_test rhi_pilot_flip_test rhi_vulkan_pass_test vulkan_modules copy_data
           else
             cmake --build --preset release --parallel 4
           fi

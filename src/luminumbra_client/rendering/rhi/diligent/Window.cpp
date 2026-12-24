@@ -1,5 +1,6 @@
 #include "Window.h"
 
+#include "BuiltinShaders.h"
 #include "GlslShader.h"
 
 #include "EngineFactoryVk.h"
@@ -9,23 +10,6 @@ namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 using namespace Diligent;
 
 namespace {
-// One triangle over the whole window. The top of the picture is the last row of the
-// canvas. Diligent puts +1 at the top of the window.
-constexpr const char* cover = R"(#version 450 core
-layout(location = 0) out vec2 v_place;
-void main() {
-    v_place = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
-    gl_Position = vec4(v_place * 2.0 - 1.0, 0.0, 1.0);
-}
-)";
-constexpr const char* show = R"(#version 450 core
-layout(location = 0) in vec2 v_place;
-layout(binding = 0) uniform sampler2D u_canvas;
-layout(location = 0) out vec4 o_color;
-void main() {
-    o_color = vec4(texture(u_canvas, v_place).rgb, 1.0);
-}
-)";
 constexpr const char* canvas_name = "u_canvas";
 } // namespace
 
@@ -65,8 +49,10 @@ Window::open(DeviceVk& device, const NativeWindow& native, Extent extent, std::s
 
 bool Window::make_pipeline(std::string& error) {
     auto& device = device_.device();
-    const auto vertex = compile_glsl(device, SHADER_TYPE_VERTEX, "Window vertex", cover, error);
-    const auto pixel = compile_glsl(device, SHADER_TYPE_PIXEL, "Window pixel", show, error);
+    const auto vertex =
+        compile_glsl(device_, SHADER_TYPE_VERTEX, "Window vertex", window_vertex, error);
+    const auto pixel =
+        compile_glsl(device_, SHADER_TYPE_PIXEL, "Window pixel", window_fragment, error);
     if (!vertex || !pixel)
         return false;
     SamplerDesc sampler;

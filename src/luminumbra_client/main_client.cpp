@@ -2796,7 +2796,13 @@ int main(int argc, char* argv[]) {
 #ifdef LUMINUMBRA_VULKAN_CLIENT
         if (selected_backend == Rhi::Backend::Vulkan) {
             std::string error;
-            auto vulkan = Rhi::open_vulkan_client(*window, error);
+            Rhi::VulkanOptions options;
+            options.modules =
+                Luminumbra::Filesystem::ExecutablePath("").parent_path() / "vulkan.modules";
+#ifdef LUMINUMBRA_PACKAGED_RUNTIME
+            options.require_modules = true;
+#endif
+            auto vulkan = Rhi::open_vulkan_client(*window, error, options);
             if (!vulkan) {
                 LUMINUMBRA_CORE_ERROR("Vulkan cannot start: {}", error);
                 return false;

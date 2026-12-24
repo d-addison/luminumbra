@@ -4,6 +4,7 @@
 #include "GraphicsDevice.h"
 
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -39,7 +40,14 @@ protected:
     inline static ClientBackend* current_ = nullptr;
 };
 
+struct VulkanOptions {
+    std::filesystem::path modules; // The shaders compiled with the game. May be absent.
+    // A packaged game refuses to start Vulkan without them, and refuses a shader they lack.
+    bool require_modules = false;
+};
+
 // For a window that GLFW made without a graphics API. Null on failure, with the reason.
-std::unique_ptr<ClientBackend> open_vulkan_client(GLFWwindow& window, std::string& error);
+std::unique_ptr<ClientBackend>
+open_vulkan_client(GLFWwindow& window, std::string& error, const VulkanOptions& options = {});
 
 } // namespace Luminumbra::Rendering::Rhi

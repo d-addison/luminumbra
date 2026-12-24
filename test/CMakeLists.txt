@@ -2561,6 +2561,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     add_executable(rhi_vulkan_pass_test
         rendering/rhi_vulkan_compute_test.cpp
         rendering/rhi_vulkan_device_test.cpp
+        rendering/rhi_vulkan_module_test.cpp
         rendering/rhi_vulkan_pass_test.cpp
         rendering/rhi_vulkan_profiling_test.cpp
         rendering/rhi_vulkan_scene_test.cpp
@@ -2601,6 +2602,12 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         luminumbra_rhi_vulkan
         gtest_main
     )
+    # The suite draws with the modules that ship, and compiles only its own shaders.
+    target_compile_definitions(rhi_vulkan_pass_test PRIVATE
+        LUMINUMBRA_VULKAN_MODULES="${LUMINUMBRA_VULKAN_MODULES}")
+    add_dependencies(rhi_vulkan_pass_test vulkan_modules)
+    add_test(NAME RhiVulkanModuleFile.MatchesTheShaders COMMAND luminumbra_vulkan_modules
+        --root "${CMAKE_SOURCE_DIR}" --check "${LUMINUMBRA_VULKAN_MODULES}")
 endif()
 
 #  GL-free particle determinism unit tests (emitter descriptor surface).

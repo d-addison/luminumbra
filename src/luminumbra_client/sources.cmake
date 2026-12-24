@@ -385,6 +385,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FullscreenDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GBufferDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlassDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlslShader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GpuTimestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Ground.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ImageStore.cpp
@@ -397,6 +398,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticImages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShaderModules.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShadowDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainDraw.cpp

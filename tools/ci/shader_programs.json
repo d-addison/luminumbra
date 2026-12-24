@@ -40,6 +40,7 @@
   "wrapper_tail": "\n#undef main\nlayout(location = 6) out uvec4 lumin_diagnostic_zero;\nvoid main() { lumin_diagnostic_original_main(); lumin_diagnostic_zero = uvec4(0); }\n",
   "variants": {
     "ladder": {"defines": ["LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/passes/GBufferPass.cpp"},
+    "ladder_flat": {"defines": ["LUMINUMBRA_FAR_WORLD_LADDER 1", "LUMIN_FAR_FLAT_RECORDS 1"], "origin": "src/luminumbra_client/rendering/passes/GBufferPass.cpp"},
     "ids": {"defines": ["LUMIN_DIAG_IDS 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp"},
     "ids_ladder": {"defines": ["LUMIN_DIAG_IDS 1", "LUMINUMBRA_FAR_WORLD_LADDER 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DiagnosticTargets.cpp"},
     "surface": {"defines": ["LUMIN_DIAG_SURFACE 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp"},
@@ -53,7 +54,7 @@
   },
   "programs": [
     {"name": "basic", "stages": ["basic.vert", "basic.frag"], "registered": true, "layouts": [], "variants": []},
-    {"name": "g_buffer", "stages": ["g_buffer.vert", "g_buffer.frag"], "registered": true, "layouts": ["gbuffer_geometry"], "variants": ["ladder", "ids", "ids_ladder", "surface", "surface_ladder"]},
+    {"name": "g_buffer", "stages": ["g_buffer.vert", "g_buffer.frag"], "registered": true, "layouts": ["gbuffer_geometry"], "variants": ["ladder", "ladder_flat", "ids", "ids_ladder", "surface", "surface_ladder"]},
     {"name": "instanced_mesh_gbuffer", "stages": ["instanced_mesh.vert", "g_buffer.frag"], "registered": true, "layouts": ["gbuffer_static"], "variants": ["ladder", "ids", "ids_ladder", "surface", "surface_ladder"]},
     {"name": "skinned_mesh_gbuffer", "stages": ["skinned_mesh.vert", "g_buffer.frag"], "registered": true, "layouts": ["gbuffer_skinned"], "variants": ["ladder", "ids", "ids_ladder", "surface", "surface_ladder"]},
     {"name": "lighting_pass", "stages": ["lighting_pass.vert", "lighting_pass.frag"], "registered": true, "layouts": ["lighting"], "variants": ["contributions"]},

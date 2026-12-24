@@ -330,6 +330,15 @@ TEST_F(RhiVulkanClientWindow, OpensDrawsAndCloses) {
     EXPECT_TRUE(client->loss().empty());
 }
 
+TEST_F(RhiVulkanClientWindow, RefusesToOpenWithoutTheShadersOfAPackagedGame) {
+    std::string error;
+    EXPECT_FALSE(Rhi::open_vulkan_client(
+        *window, error, {.modules = "no/such/vulkan.modules", .require_modules = true}));
+    EXPECT_NE(error.find("the compiled shaders cannot be used"), std::string::npos) << error;
+    // OpenGL is still the device, so the game can go on with it.
+    EXPECT_EQ(Rhi::current_device().capabilities().backend, Rhi::Backend::Gl);
+}
+
 TEST_F(RhiVulkanClientWindow, LosesTheDeviceOnRequest) {
     setenv("LUMIN_RHI_LOSE_AFTER", "2", 1);
     std::string error;
