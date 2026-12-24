@@ -3,6 +3,7 @@
 #include "../GBufferTargets.h"
 #include "../PassShaderLayouts.h"
 #include "../Shader.h"
+#include "../StaticCasters.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../rhi/DebugGroups.h"
 #include "../rhi/GraphicsDevice.h"
