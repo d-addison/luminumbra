@@ -2,7 +2,6 @@
 
 #include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-#include "luminumbra_common/world/GameSession.h"
 #include "rendering/RenderPipeline.h"
 
 #include <algorithm>
@@ -26,19 +25,19 @@ float GroundWarmth(float sun_elevation_rad,
 }
 
 void UpdateEffectFrame(ClientAppContext& app,
-                       Luminumbra::world::GameSession* session,
+                       const Luminumbra::Systems::SHIELD_WorldSystem* world,
+                       std::uint64_t simulation_tick,
                        const glm::vec3& camera,
                        Luminumbra::Rendering::RenderPipeline& pipeline) {
     auto* particles = pipeline.particles();
-    const auto* world = session ? session->GetWorldSystem() : nullptr;
     if (!particles || !world) {
         return;
     }
     const Luminumbra::Rendering::EffectHostFrame frame{
         .heat_shimmer = app.capture.heat_shimmer,
         .world_seed = static_cast<std::uint32_t>(world->get_seed()),
-        .time_s = static_cast<double>(session->GetSimulationTickCount()) *
-                  luminumbra::core::SimulationClock{}.fixed_dt(),
+        .time_s =
+            static_cast<double>(simulation_tick) * luminumbra::core::SimulationClock{}.fixed_dt(),
         .camera = camera,
         .to_sun = -pipeline.sun_direction(),
         .ground_warmth = GroundWarmth(pipeline.get_sun_elevation_rad(),

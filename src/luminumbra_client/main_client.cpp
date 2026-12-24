@@ -7439,8 +7439,11 @@ int main(int argc, char* argv[]) {
                         if (auto* particles = renderPipeline.particles()) {
                             particles->update_ambient_motes(root_dir, g_camera->Position);
                         }
-                        UpdateEffectFrame(
-                            g_app, gameSession.get(), g_camera->Position, renderPipeline);
+                        UpdateEffectFrame(g_app,
+                                          gameSession->GetWorldSystem(),
+                                          gameSession->GetSimulationTickCount(),
+                                          g_camera->Position,
+                                          renderPipeline);
                     }
                     // Upload the latest scatter and admitted live plants together.
                     // Unchanged batches keep their current GPU buffers.
