@@ -544,6 +544,7 @@ add_executable(common_tests
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
     physics/BodyContactCourse_test.cpp
+    physics/BodyConformance_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
     common/BodyAimTrace_test.cpp
@@ -2868,6 +2869,7 @@ add_executable(world_open_refusal_test
     simulation/BalancedBodies_test.cpp
     simulation/BipedRoster_test.cpp
     net/BodyPredictionHistory_test.cpp
+    net/BodyPredictionSoak_test.cpp
     common/BodyReplayCheckpoints_test.cpp
     persistence/PlayerBodyContinuation_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
@@ -3145,6 +3147,7 @@ add_executable(input_capture_one_shot_test
     client/BodyView_test.cpp
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
+    client/BodyFeelMatrix_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
@@ -5629,6 +5632,9 @@ set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
 add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
 set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
+add_test(NAME BodyAQualification.Evidence COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_body_a_evidence.py)
+set_tests_properties(BodyAQualification.Evidence PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)
