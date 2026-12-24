@@ -738,6 +738,20 @@ target_link_libraries(runtime_join_test PRIVATE
     server_smoke_artifact_test_support
 )
 
+# The client's own part of a hosted world, without a window.
+add_executable(session_visit_test
+    client/session_visit_test.cpp
+    ../src/luminumbra_client/session/SessionCredentials.cpp
+    ../src/luminumbra_client/session/SessionVisit.cpp
+)
+target_include_directories(session_visit_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(session_visit_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(session_visit_test PRIVATE
+    gtest_main
+    luminumbra_session_world
+    luminumbra_common
+)
+
 add_test(NAME RuntimeCheckpointSeparateProcess
     COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:runtime_join_test>")
@@ -4229,6 +4243,7 @@ set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60
 set(LUMINUMBRA_GTEST_TARGETS
     cave_dressing_test
     runtime_join_test
+    session_visit_test
     atlas_features_test
     inspector_registry_test
     local_capture_test

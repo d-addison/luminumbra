@@ -212,6 +212,16 @@
       "src/luminumbra_common/components/PlantComponents.h"
     ],
     [
+      "luminumbra_client",
+      "src/luminumbra_server/ServerWorldRunner.h",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_server/ServerWorldRunner.h",
+      "src/luminumbra_common/world/PlayerAvatar.h"
+    ],
+    [
       "luminumbra_client_main",
       "src/luminumbra_client/app/SessionExit.h",
       "src/luminumbra_common/world/GameSession.h"
