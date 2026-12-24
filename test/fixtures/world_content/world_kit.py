@@ -183,8 +183,9 @@ def rocks(matlib_pin):
 
 
 # Kit trees wear the engine's leaf cutout, and startup compares the silhouette with
-# views.alpha. The solid crown stays on a part of that texture without holes.
-LEAF = (.90, .46, .95, .51)
+# views.alpha. The solid crown stays on the main stem of the generated leaf spray, which has no
+# holes. generated_trees_test checks this patch.
+LEAF = (.495, .04, .505, .06)
 LMSH_HEADER = 28
 
 

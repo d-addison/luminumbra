@@ -189,6 +189,21 @@ TEST(GeneratedTreeTextures, AreCompleteRepeatableAndDistinct) {
     EXPECT_THROW(GenerateTreeTexture("tree_trunk"), std::invalid_argument);
 }
 
+// test/fixtures/world_content/world_kit.py maps its solid crowns to this patch (LEAF), and
+// startup refuses a kit tree whose leaves have holes that its reference views lack.
+TEST(GeneratedTreeTextures, KitFixtureLeafPatchHasNoHoles) {
+    const auto leaf = GenerateTreeTexture("leaf_spray");
+    constexpr double side = GeneratedTreeTexture::side;
+    // One texel more on each side, for bilinear filtering.
+    for (int y = static_cast<int>(.04 * side) - 1; y <= static_cast<int>(.06 * side) + 1; ++y) {
+        for (int x = static_cast<int>(.495 * side) - 1; x <= static_cast<int>(.505 * side) + 1; ++x)
+            EXPECT_EQ(
+                leaf.albedo[static_cast<std::size_t>((y * GeneratedTreeTexture::side + x) * 4 + 3)],
+                255)
+                << x << ", " << y;
+    }
+}
+
 TEST(GeneratedTreeTextures, LeafCutoutKeepsItsCoverageInTheMips) {
     const auto coverage = [](const GeneratedTreeTexture& texture, int level) {
         std::size_t offset = 0;
