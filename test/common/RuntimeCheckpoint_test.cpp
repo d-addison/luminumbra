@@ -542,13 +542,13 @@ TEST_F(RuntimeCheckpointTest, ReleasedAvatarSlotsCompactBeforeCapture) {
     };
     const auto step = [](GameSession& session,
                          std::vector<Luminumbra::World::PlayerAvatar>& avatars) {
-        auto& bodies = *session.GetPhysicsSystem();
-        bodies.update_avatars(static_cast<float>(session.GetSimulationClock().fixed_dt()));
+        // The tick steps the avatars itself; the roster then follows their bodies.
+        Advance(session);
+        const auto& bodies = *session.GetPhysicsSystem();
         for (std::size_t i = 0; i < avatars.size(); ++i) {
             avatars[i].position = bodies.get_avatar_position(i);
             avatars[i].velocity = bodies.get_avatar_velocity(i);
         }
-        Advance(session);
     };
     join(2);
     join(6);

@@ -69,6 +69,7 @@ protected:
             config.local_client_id = id;
             config.peer_client_id = 1 - id;
             config.preset_content_hash = "content";
+            config.system_config_identity = "reconnect-test";
             config.hash_cadence_ticks = kCadence;
             config.max_frame_payload_bytes = 1024;
             config.reconnect = id ? guest_reconnects : host_reconnects;
@@ -147,6 +148,11 @@ protected:
 TEST_F(LockstepReconnectTest, RepeatedLinkLossKeepsBothWorldsEqual) {
     NewLink({.latency = 2, .jitter = 0});
     Start();
+    // A link lost before both tickets arrived ends the session, so the first loss comes after.
+    for (int i = 0; i < 50 && !(Session(0).Status().resumable && Session(1).Status().resumable);
+         ++i)
+        Pump(200, 1);
+    ASSERT_TRUE(Session(0).Status().resumable && Session(1).Status().resumable);
     std::uint32_t epoch = 1;
     for (const int rounds : {1, 7, 12, 23, 4, 31}) {
         Pump(200, rounds);
@@ -178,8 +184,13 @@ TEST_F(LockstepReconnectTest, ResumesWithTheSidesAtDifferentTicks) {
         NewLink();
         Start();
         Pump(100, 17);
-        for (int i = 0; i < 12; ++i)
+        // The frames of one side still arrive while its own are lost with the link.
+        for (int i = 0; i < 12; ++i) {
+            link->Advance();
+            PumpOne(1 - ahead, 100);
             PumpOne(ahead, 100);
+            link->queues[ahead].clear();
+        }
         ASSERT_NO_FATAL_FAILURE(CutAndSuspend(100));
         EXPECT_GT(Session(ahead).AgreedTick(), Session(1 - ahead).AgreedTick());
         ASSERT_NO_FATAL_FAILURE(ReconnectBoth());
@@ -191,11 +202,12 @@ TEST_F(LockstepReconnectTest, ResumesWithTheSidesAtDifferentTicks) {
 TEST_F(LockstepReconnectTest, ALinkLostAtTheLastTickDoesNotEndOneSideAlone) {
     NewLink();
     Start();
-    while (Session(0).AgreedTick() < 40) {
+    for (int round = 0; round < 1000 && Session(0).AgreedTick() < 40; ++round) {
         PumpOne(0, 40);
         if (Session(0).AgreedTick() < 40)
             PumpOne(1, 40);
     }
+    ASSERT_EQ(Session(0).AgreedTick(), 40u);
     ASSERT_LT(Session(1).AgreedTick(), 40u);
     ASSERT_NO_FATAL_FAILURE(CutAndSuspend(40));
     ASSERT_NO_FATAL_FAILURE(ReconnectBoth());
@@ -432,6 +444,7 @@ void PlayOverTcp(bool host,
     config.local_client_id = peer.id;
     config.peer_client_id = 1 - peer.id;
     config.preset_content_hash = "content";
+    config.system_config_identity = "reconnect-test";
     config.reconnect = true;
     LockstepSession session(config,
                             link.get(),

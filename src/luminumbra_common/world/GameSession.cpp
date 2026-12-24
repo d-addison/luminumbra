@@ -3789,14 +3789,16 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
         using Stage = luminumbra::simulation::SimBudgetStage;
         luminumbra::simulation::SimBudgetTelemetry::TickScope budget(m_simBudgetTelemetry,
                                                                      current_tick);
-        if (m_activeRegionsEnabled)
-            m_worldClock.set_tick(current_tick);
 
         try {
             if (m_activeRegionsEnabled)
                 m_regionCompletedWork.clear();
             // Host physics has stepped in both host modes. Everything else sees the commands.
             ApplyQueuedCommands(current_tick);
+            // Only now: a command that edits the world stamps its region with the last completed
+            // tick, as an edit between two ticks does. The scheduler refuses a stamp of this tick.
+            if (m_activeRegionsEnabled)
+                m_worldClock.set_tick(current_tick);
             FoliageStep::Initialize(*this);
             if (m_activeRegionsEnabled) {
                 // From scheduling through publication, saved stamps must

@@ -355,7 +355,8 @@ bool ServerWorldRunner::Boot() {
     } boot_rollback{*this};
     m_session = std::make_unique<world::GameSession>(m_continuationOptions);
     // A saved host world can hold more avatars than the host has. They leave after the load.
-    if (m_continuationOptions.owner_continuation &&
+    // A joining world takes whatever avatars its checkpoint holds.
+    if (m_continuationOptions.owner_continuation && !m_config.joins_session &&
         (!m_config.session_host || m_config.world_id.empty())) {
         m_session->ConfigureOwnerContinuation(m_avatars,
                                               static_cast<std::uint32_t>(m_config.avatar_count),

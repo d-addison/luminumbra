@@ -102,13 +102,15 @@ bool ApplyTick(GameSession& session,
                 0)
             return false;
     }
-    physics.update_avatars(static_cast<float>(session.GetSimulationClock().fixed_dt()));
+    // The tick steps the avatars itself; the roster then follows their bodies.
+    if (session.TickSimulation(session.GetSimulationClock().fixed_dt()) != 1u ||
+        session.GetRegionSchedulerFault())
+        return false;
     for (std::size_t i = 0; i < avatars.size(); ++i) {
         avatars[i].position = physics.get_avatar_position(i);
         avatars[i].velocity = physics.get_avatar_velocity(i);
     }
-    return session.TickSimulation(session.GetSimulationClock().fixed_dt()) == 1u &&
-           !session.GetRegionSchedulerFault();
+    return true;
 }
 
 class SessionJoinWorldTest : public testing::Test {
