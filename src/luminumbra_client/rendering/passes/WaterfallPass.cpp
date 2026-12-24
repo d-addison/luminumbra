@@ -39,7 +39,10 @@ float SupportedHeight(const Systems::SHIELD_WorldSystem& world,
                       const glm::vec3& point,
                       const std::optional<LiveWaterCell>& cell) {
     const float bed = world.GetTerrainHeightAt(point.x, point.z);
-    return cell && cell->depth_mm > 0 ? std::max(bed, cell->surface_y) : bed;
+    // Without a live grid the river shows its generated level, not its bed.
+    if (!cell)
+        return std::max(bed, world.WaterLevelAt(point.x, point.z));
+    return cell->depth_mm > 0 ? std::max(bed, cell->surface_y) : bed;
 }
 } // namespace
 
@@ -87,15 +90,29 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     if (m_geometry_built) {
         update_sheet_heights(world);
         for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)
-            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
+            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]) *
+                                VisibleFallFactor(m_sheet_sites[i].drop_height,
+                                                  m_vertices[i * kFloatsPerSite + 1],
+                                                  m_vertices[i * kFloatsPerSite + 7]);
         frame = Falls::Select(m_sheet_sites, m_live_factors, camera);
         for (std::size_t i = 0; i < frame.count; ++i) {
             auto& spray = frame.selected[i];
             spray.foot.y = sheet_uniforms(spray.index).foot_y;
+            spray.live *= SprayDistanceFactor(glm::distance(spray.foot, camera));
         }
     }
     if (particle_pass)
         particle_pass->bind_waterfall_frame(frame.spray());
+}
+
+float WaterfallPass::VisibleFallFactor(float site_drop, float top_y, float foot_y) {
+    if (site_drop <= 0.0f)
+        return 1.0f; // no surveyed drop to compare with
+    return glm::smoothstep(0.2f, 0.6f, (top_y - foot_y) / site_drop);
+}
+
+float WaterfallPass::SprayDistanceFactor(float metres) {
+    return 1.0f - glm::smoothstep(60.0f, 140.0f, metres);
 }
 
 void WaterfallPass::update_sheet_heights(const Systems::SHIELD_WorldSystem& world) {

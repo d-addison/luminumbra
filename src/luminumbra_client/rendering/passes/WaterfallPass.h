@@ -112,6 +112,11 @@ public:
                          ParticlePass* particle_pass,
                          glm::vec3 camera = {});
 
+    // 0 once the water has levelled out most of the surveyed drop, 1 at a real fall.
+    static float VisibleFallFactor(float site_drop, float top_y, float foot_y);
+    // Far droplets are single bright pixels, so the spray ends before that.
+    static float SprayDistanceFactor(float metres);
+
     struct RoarSource {
         const WaterfallSite* site = nullptr;
         float live_factor = 0.0f;

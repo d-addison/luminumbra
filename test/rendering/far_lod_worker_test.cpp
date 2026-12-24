@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -341,6 +342,16 @@ TEST(FarLodWorker, RiversKeepTheirWaterBeyondTheLiveChunks) {
                 ground_high = std::max(ground_high, ground);
             }
             EXPECT_LE((water_high - water_low) * 0.6f, ground_high - ground_low + 0.5f);
+        }
+
+        // Neighbouring cells meet at one level. A level per cell tears the shoreline.
+        std::map<std::pair<int, int>, float> level_at;
+        for (const auto& vertex : sheet.vertices) {
+            const std::pair at{static_cast<int>(vertex.position.x),
+                               static_cast<int>(vertex.position.z)};
+            const auto [seen, fresh] = level_at.emplace(at, vertex.position.y);
+            EXPECT_FLOAT_EQ(seen->second, vertex.position.y)
+                << "torn sheet at " << at.first << "," << at.second;
         }
 
         // Every sample the generated river covers by a visible depth has a water

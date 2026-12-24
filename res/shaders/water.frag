@@ -64,6 +64,12 @@ bool has_opaque_depth(float depth)
 // Returns the XZ-plane gradient (slope.x, slope.z) of the height field; the
 // caller folds it into the world normal. Kept subtle (small amplitudes,
 // low frequencies) so the water reads as gentle ripples, not chop.
+// A wave narrower than a few pixels only aliases into stripes. Fade it out first.
+float resolved_wave(float phase)
+{
+    return cos(phase) * (1.0 - smoothstep(0.5, 2.0, fwidth(phase)));
+}
+
 vec2 ripple_gradient(vec2 p, float t, vec2 flow)
 {
     // Drift the sample point along the flow so ripples travel with the water.
@@ -82,19 +88,19 @@ vec2 ripple_gradient(vec2 p, float t, vec2 flow)
     // 1
     vec2  d1 = normalize(vec2( 0.80,  0.60));
     float f1 = 0.55, a1 = 0.085, s1 = 0.9;
-    grad += a1 * f1 * cos(dot(d1, p) * f1 + t * s1) * d1;
+    grad += a1 * f1 * resolved_wave(dot(d1, p) * f1 + t * s1) * d1;
     // 2
     vec2  d2 = normalize(vec2(-0.60,  0.80));
     float f2 = 0.95, a2 = 0.060, s2 = 1.25;
-    grad += a2 * f2 * cos(dot(d2, p) * f2 + t * s2) * d2;
+    grad += a2 * f2 * resolved_wave(dot(d2, p) * f2 + t * s2) * d2;
     // 3
     vec2  d3 = normalize(vec2( 0.20, -0.98));
     float f3 = 1.70, a3 = 0.038, s3 = 1.7;
-    grad += a3 * f3 * cos(dot(d3, p) * f3 + t * s3) * d3;
+    grad += a3 * f3 * resolved_wave(dot(d3, p) * f3 + t * s3) * d3;
     // 4 (fine detail)
     vec2  d4 = normalize(vec2(-0.95, -0.30));
     float f4 = 3.10, a4 = 0.022, s4 = 2.3;
-    grad += a4 * f4 * cos(dot(d4, p) * f4 + t * s4) * d4;
+    grad += a4 * f4 * resolved_wave(dot(d4, p) * f4 + t * s4) * d4;
 
     return grad;
 }
@@ -119,6 +125,41 @@ float foam_fbm(vec2 p, float t, vec2 flow) {
     vec2 q = p + flow * t;
     return 0.6 * foam_noise(q) + 0.4 * foam_noise(q * 2.3 + t * 0.5);
 }
+
+// --- Distant water, the same text in water.frag and lighting_pass.frag. The live
+// surface settles into this colour before it hands over to the far sheet. ---
+float water_daylight(vec3 sky, vec3 sun_travel) {
+    float sky_light = smoothstep(0.06, 0.45, dot(sky, vec3(0.2126, 0.7152, 0.0722)));
+    float sun_height = smoothstep(-0.15, 0.25, -sun_travel.y);
+    return clamp(max(sky_light, sun_height), 0.0, 1.0);
+}
+// What a facet reflects once its ray misses the scene. A low ray meets the far bank
+// and the horizon haze, a high one the open sky. A low sun warms the haze on its side.
+vec3 water_miss_color(vec3 deep_fill, vec3 sky, vec3 ray, vec3 sun_travel, vec3 sun_color) {
+    float up = clamp(ray.y, 0.0, 1.0);
+    float low_sun = 1.0 - smoothstep(0.08, 0.45, abs(sun_travel.y));
+    float toward_sun = 0.5 - 0.5 * dot(ray.xz, sun_travel.xz);
+    vec3 haze = vec3(dot(sky, vec3(0.2126, 0.7152, 0.0722)) * 1.2) +
+                sun_color * low_sun * mix(0.3, 1.1, toward_sun * toward_sun);
+    vec3 above = mix(haze, sky, smoothstep(0.0, 1.0, up));
+    return mix(deep_fill, above, mix(0.45, 1.0, smoothstep(0.0, 0.5, up)));
+}
+float water_fresnel(float facing) {
+    return mix(0.08, 0.95, pow(1.0 - clamp(facing, 0.0, 1.0), 3.0));
+}
+vec3 distant_water(vec3 to_eye, vec3 sun_travel, vec3 sun_color, vec3 sky, vec3 light,
+                   vec3 shallow_color, vec3 deep_color, float reflection_power) {
+    vec3 body = mix(shallow_color, deep_color, 0.6) * light;
+    float fresnel = water_fresnel(abs(to_eye.y));
+    vec3 half_sum = to_eye - sun_travel;
+    float glint = dot(half_sum, half_sum) < 1e-6
+                      ? 0.0
+                      : pow(max(normalize(half_sum).y, 0.0), 64.0);
+    vec3 ray = vec3(-to_eye.x, abs(to_eye.y), -to_eye.z);
+    vec3 mirrored = water_miss_color(deep_color * light, sky, ray, sun_travel, sun_color);
+    return mix(body, mirrored * reflection_power, fresnel) + sun_color * glint * fresnel * 2.0;
+}
+// --- end of distant water ---
 
 vec3 world_pos_from_depth(float depth, vec2 screen_uv) {
     float z = depth; // reversed-Z already uses [0,1] clip depth
@@ -160,9 +201,7 @@ void main()
     // We fold both into a 0..1 daylight term and use it to dim the water body
     // toward a dark night tint so the surface only carries sky/moon reflection
     // at night, while daytime water keeps its natural blue.
-    float sky_luma = dot(u_sky_color, vec3(0.2126, 0.7152, 0.0722));
-    // Map the sky luminance (~0.05 night.. ~0.68 day) onto 0..1.
-    float sky_light = smoothstep(0.06, 0.45, sky_luma);
+    // Sky luminance runs from ~0.05 at night to ~0.68 by day.
     // Sun-above-horizon contribution. u_sun_direction is the light TRAVEL
     // direction (from the sun toward the surface), so the sun is overhead when
     // the light is travelling downward (direction.y < 0). The sun height above
@@ -170,8 +209,7 @@ void main()
     // down), -1 at night (light from below). The earlier version used
     // +u_sun_direction.y, which is +1 at night -- that inverted sign is what
     // kept the water fully lit (glowing) in night frames.
-    float sun_height = smoothstep(-0.15, 0.25, -u_sun_direction.y);
-    float daylight = clamp(max(sky_light, sun_height), 0.0, 1.0);
+    float daylight = water_daylight(u_sky_color, u_sun_direction);
     // Never fully zero so the lake does not become a pure-black hole; a faint
     // floor keeps a hint of ambient/moon sheen on the surface.
     // The daylight term saturates while the sun is still low, which left the water at
@@ -203,7 +241,12 @@ void main()
     // gradient is the XZ slope of the  field; a negative slope in
     // X/Z tilts the +Y normal toward -X/-Z, matching the tangent-space bump
     // convention used above (only XZ wobble, world up stays +Y).
-    vec2 ripple = ripple_gradient(fs_in.world_pos.xz, u_time, flow_vector);
+    // Bend the wave fronts. Straight ones draw the same dark lines across a whole river.
+    vec2 bend = vec2(foam_noise(fs_in.world_pos.xz * 0.13),
+                     foam_noise(fs_in.world_pos.zx * 0.13 + 19.0)) - 0.5;
+    vec2 ripple = ripple_gradient(fs_in.world_pos.xz + 5.0 * bend, u_time, flow_vector);
+    float far_water = smoothstep(70.0, 150.0, distance(fs_in.world_pos.xz, u_camera_pos.xz));
+    ripple *= 1.0 - far_water;
     bump += vec3(-ripple.x, 0.0, -ripple.y);
 
     vec3 surface_normal = normalize(fs_in.world_normal + bump);
@@ -241,17 +284,19 @@ void main()
     // measures ~0.2 ms GPU, so the inline march is improved in place instead
     // while keeping reflection sampling local to the water pass.
     vec3 reflection_vector = reflect(view_dir, surface_normal);
+    // Seen from above, a facet tilted away still shows the far bank and the horizon.
+    // Its ray cannot enter the water, which drew every such ripple as a dark line.
+    if (view_dir.y < 0.0) reflection_vector.y = abs(reflection_vector.y);
     // Rays that leave the screen without hitting geometry reflect the sky for
     // upward directions and the deep water tint for grazing/downward ones.
     vec3 resolved_background_color = texture(u_opaque_scene_color, screen_uv).rgb;
     vec3 sky_miss_color = background_has_opaque_depth ? u_sky_color : resolved_background_color;
-    // The sky proxy is a zenith colour. Haze desaturates upward misses
-    // toward the horizon as the reflected ray moves with the ripples.
-    if (background_has_opaque_depth) {
-        sky_miss_color = mix(vec3(sky_luma * 1.2), sky_miss_color,
-                             smoothstep(0.0, 1.0, reflection_vector.y));
-    }
-    vec3 miss_color = mix(deep_fill, sky_miss_color, clamp(reflection_vector.y * 2.0 + 0.2, 0.0, 1.0));
+    // The sky proxy is a zenith colour, so its misses take the horizon haze.
+    vec3 miss_color = background_has_opaque_depth
+                          ? water_miss_color(deep_fill, sky_miss_color, reflection_vector,
+                                             u_sun_direction, u_sun_color)
+                          : mix(deep_fill, sky_miss_color,
+                                clamp(reflection_vector.y * 2.0 + 0.2, 0.0, 1.0));
     vec3 reflected_color = miss_color;
 
     // Reduced steps and adaptive quality based on fresnel
@@ -329,8 +374,7 @@ void main()
     // --- 6. Fresnel Term ---
     // Keep some sky even at normal incidence. Ease into grazing reflection
     // without a clamped plateau across the whole overhead view.
-    float grazing = 1.0 - clamp(dot(-view_dir, surface_normal), 0.0, 1.0);
-    float fresnel = mix(0.08, 0.95, pow(grazing, 4.0));
+    float fresnel = water_fresnel(dot(-view_dir, surface_normal));
 
     // --- 7. Water Color & Absorption ---
     // Bed light makes a round trip. Red attenuates fastest, leaving a
@@ -405,11 +449,13 @@ void main()
 
     // --- 11. Underwater Environment ---
     vec3 underwater_color = vec3(0.0);
-    if (water_depth > 1.0) {
-        // Sample underwater environment for deep water areas
+    if (water_depth > 0.5) {
+        // Sample underwater environment for deep water areas. It enters gradually: a
+        // threshold drew the one metre depth line across the river as a hard border.
         vec2 underwater_uv = reflect(view_dir, surface_normal).xy * 0.5 + 0.5;
         underwater_color = texture(u_underwater_texture, underwater_uv).rgb * 0.4;
         underwater_color *= exp(-water_depth * 0.1); // Depth attenuation
+        underwater_color *= smoothstep(0.5, 3.0, water_depth) * light_scale;
     }
 
     // --- 12. Enhanced Final Composition ---
@@ -422,7 +468,11 @@ void main()
     // the water column. Only the bed and underwater light are transmitted.
     vec3 through_water = mix(water_color, caustic_refraction + underwater_color, transmission);
     vec3 final_color = mix(through_water, reflected_color, fresnel) + specular_highlight;
-    final_color = mix(final_color, foam_color, foam_factor);
+    final_color = mix(final_color,
+                      distant_water(-view_dir, u_sun_direction, u_sun_color, u_sky_color, light_scale,
+                                    u_shallow_color, u_deep_color, u_reflection_power),
+                      far_water);
+    final_color = mix(final_color, foam_color, foam_factor * (1.0 - far_water));
 
     // Refraction already includes the bed. Use straight alpha for shore
     // coverage and retain the translucent pass's 0.97 ceiling so the
