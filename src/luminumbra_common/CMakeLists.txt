@@ -1,12 +1,27 @@
 # Include the list of source files for this library.
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 
-# Create the static library with all its source files at once.
-add_library(luminumbra_common STATIC ${COMMON_SOURCES})
-set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# The engine compiles once, as objects. The composed archive and the engine-only
+# host hold the same object files, so neither can drift from the other.
+add_library(luminumbra_engine OBJECT ${COMMON_ENGINE_SOURCES})
+set_target_properties(luminumbra_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Composed hosts use the same implementations that standalone hosts import.
+target_link_libraries(luminumbra_engine PRIVATE
+    Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
+
+# Engine plus game policy: what the client, the server, tools and tests link.
+add_library(luminumbra_common STATIC ${COMMON_GAME_SOURCES})
+set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)
 target_link_libraries(luminumbra_common PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
+
+# Engine without a game. Linking the object library places every engine object in this
+# program, used or not, so a leaked game reference is an undefined symbol at link time.
+add_executable(luminumbra_engine_headless
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/HeadlessHost.cpp"
+    ${COMMON_ENGINE_ONLY_SOURCES})
+target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)
 
 # config-schema drift gate (compile/CI). SystemConfig.h/.cpp GENERATE the
 # SysKey/SysParam enums + kKeys/kParams registries by expanding the X-macro tables in
@@ -85,15 +100,15 @@ elseif(MSVC)
     set_source_files_properties(world/GameSession.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
 endif()
 
-target_include_directories(luminumbra_common PUBLIC
+target_include_directories(luminumbra_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/include"
 )
-target_include_directories(luminumbra_common SYSTEM PUBLIC
+target_include_directories(luminumbra_engine SYSTEM PUBLIC
     "${CMAKE_SOURCE_DIR}/vendor"
 )
 
-target_link_libraries(luminumbra_common PUBLIC
+target_link_libraries(luminumbra_engine PUBLIC
     luminumbra_profiler
     entt
     Jolt
@@ -106,13 +121,13 @@ target_link_libraries(luminumbra_common PUBLIC
     FastNoise
 )
 
-target_link_libraries(luminumbra_common PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(luminumbra_engine PUBLIC ${CMAKE_DL_LIBS})
 
 # the TcpTransport (net/LockstepSession.cpp) uses winsock2 under _WIN32; link
 # ws2_32 where (and only where) the platform needs it. The gates/tests drive
 # LoopbackTransport (no sockets), so this link is for the real loopback/LAN session path.
 if(WIN32)
-    target_link_libraries(luminumbra_common PUBLIC ws2_32)
+    target_link_libraries(luminumbra_engine PUBLIC ws2_32)
 endif()
 
 # The shared socket implementation uses one backend's headers and accessors.
@@ -132,8 +147,8 @@ if(LUMINUMBRA_ENABLE_STEAM)
     if(NOT EXISTS "${LUMINUMBRA_STEAM_SDK_DIR}/public/steam/steam_api.h")
         message(FATAL_ERROR "LUMINUMBRA_ENABLE_STEAM=ON but Steamworks SDK headers were not found at ${LUMINUMBRA_STEAM_SDK_DIR}")
     endif()
-    target_include_directories(luminumbra_common SYSTEM PUBLIC "${LUMINUMBRA_STEAM_SDK_DIR}/public")
-    target_compile_definitions(luminumbra_common PUBLIC LUMINUMBRA_ENABLE_STEAM)
+    target_include_directories(luminumbra_engine SYSTEM PUBLIC "${LUMINUMBRA_STEAM_SDK_DIR}/public")
+    target_compile_definitions(luminumbra_engine PUBLIC LUMINUMBRA_ENABLE_STEAM)
     if(WIN32)
         set(_steam_implib "${LUMINUMBRA_STEAM_SDK_DIR}/redistributable_bin/win64/steam_api64.lib")
         set(_steam_dll "${LUMINUMBRA_STEAM_SDK_DIR}/redistributable_bin/win64/steam_api64.dll")
@@ -146,11 +161,11 @@ if(LUMINUMBRA_ENABLE_STEAM)
         set_target_properties(luminumbra_steam_api PROPERTIES
             IMPORTED_IMPLIB "${_steam_implib}"
             IMPORTED_LOCATION "${_steam_dll}")
-        target_link_libraries(luminumbra_common PUBLIC luminumbra_steam_api)
+        target_link_libraries(luminumbra_engine PUBLIC luminumbra_steam_api)
     elseif(UNIX AND NOT APPLE)
         # the linux64 redistributable is a shared object; the server loads it from
         # its own directory at runtime (mirror of the win64 steam_api64.dll copy).
-        target_link_libraries(luminumbra_common PUBLIC
+        target_link_libraries(luminumbra_engine PUBLIC
             "${LUMINUMBRA_STEAM_SDK_DIR}/redistributable_bin/linux64/libsteam_api.so")
     else()
         message(FATAL_ERROR "LUMINUMBRA_ENABLE_STEAM=ON is wired for Windows and Linux only")
@@ -209,8 +224,8 @@ function(luminumbra_configure_gns)
     FetchContent_MakeAvailable(GameNetworkingSockets)
     # Preserve protobuf's transitive absl links and PROTOBUF_USE_DLLS definition.
     target_link_libraries(GameNetworkingSockets_s PUBLIC protobuf::libprotobuf)
-    target_link_libraries(luminumbra_common PUBLIC GameNetworkingSockets_s)
-    target_compile_definitions(luminumbra_common PUBLIC LUMINUMBRA_ENABLE_GNS)
+    target_link_libraries(luminumbra_engine PUBLIC GameNetworkingSockets_s)
+    target_compile_definitions(luminumbra_engine PUBLIC LUMINUMBRA_ENABLE_GNS)
     if(WIN32)
         include("${CMAKE_SOURCE_DIR}/cmake/networking_runtime.cmake")
         luminumbra_collect_gns_runtime_search_dirs()

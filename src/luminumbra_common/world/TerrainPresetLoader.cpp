@@ -1,5 +1,6 @@
 #include "TerrainPresetLoader.h"
 #include "KnobLayer.h"
+#include "SessionContent.h"
 #include "TerrainSettings.h"
 #include "core/Profiler.h"
 #include "persistence/SavedJsonAdmission.h"
@@ -24,7 +25,6 @@
 #include "nlohmann/json.hpp"
 #include "nlohmann/json_fwd.hpp"
 
-#include "../ai/CreatureSpeciesRegistry.h"
 #include "../core/FilesystemPath.h"
 #include "../core/Log.h"
 #include "../systems/SHIELD_WorldSystem.h"
@@ -229,28 +229,25 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
         // Species are session inputs even when biome/structure generation is off.
         // Parse through the manifest reader, then retain that exact registry so
         // GameSession cannot reopen different bytes after identity construction.
-        auto species = std::make_shared<luminumbra::ai::CreatureSpeciesRegistry>();
         const auto species_dir = data_root / "common/creatures/species";
-        if (dependency_exists(species_dir)) {
+        const bool has_species = dependency_exists(species_dir);
+        if (has_species)
             state("common/creatures/species", "species-directory-present");
-            std::vector<std::string> species_errors;
-            bool species_io_failed = false;
-            species->LoadFromDirectory(
-                species_dir, species_errors, read_file, &species_io_failed, read_status);
-            if (species_io_failed) {
-                errors.push_back("failed to read session species dependencies");
-                for (const auto& message : species_errors)
-                    errors.push_back("Species definition load: " + message);
-                return false;
-            }
-            if (!errors.empty())
-                return false;
-            for (const auto& message : species_errors) {
-                preset.warnings.push_back("Species definition load: " + message);
-                LUMINUMBRA_CORE_WARN("Species definition load: {}", message);
-            }
+        auto species = World::LoadSessionSpecies(
+            has_species ? &species_dir : nullptr, read_file, read_status);
+        if (species.failed) {
+            errors.push_back("failed to read session species dependencies");
+            for (const auto& message : species.messages)
+                errors.push_back("Species definition load: " + message);
+            return false;
         }
-        snapshot->species_table = std::move(species);
+        if (has_species && !errors.empty())
+            return false;
+        for (const auto& message : species.messages) {
+            preset.warnings.push_back("Species definition load: " + message);
+            LUMINUMBRA_CORE_WARN("Species definition load: {}", message);
+        }
+        snapshot->species_table = std::move(species.table);
         manifest = nlohmann::json::array();
         for (const auto& [logical, entry] : entries) {
             manifest.push_back(entry);
@@ -1013,16 +1010,3 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 }
 
 } // namespace Luminumbra::world
-
-namespace Luminumbra::World {
-std::optional<std::vector<CapturedSpeciesRow>>
-CapturedSpeciesRows(const WorldgenDependencySnapshot& snapshot) {
-    if (!snapshot.species_table)
-        return std::nullopt;
-    std::vector<CapturedSpeciesRow> rows;
-    rows.reserve(snapshot.species_table->size());
-    for (const auto& species : snapshot.species_table->all())
-        rows.push_back({species.id, species.species_id()});
-    return rows;
-}
-} // namespace Luminumbra::World

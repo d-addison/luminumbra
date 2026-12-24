@@ -7,7 +7,7 @@
 
 #include "../components/CoreComponents.h"
 #include "../components/InstinctComponents.h"
-#include "CreatureTickAdmission.h"
+#include "TickAdmission.h"
 #include "InstinctPlanner.h"
 #include "PerceptionSubstrate.h"
 #include "PerceptionSystem.h"
@@ -43,7 +43,7 @@ InstinctSystemTickStats RunInstinctSystemOnTick(entt::registry& registry,
                                                 std::uint64_t tick,
                                                 const StimulusChannelRegistry* stimulus,
                                                 bool use_perception_substrate,
-                                                const CreatureTickAdmission* admission) {
+                                                const TickAdmission* admission) {
     using Luminumbra::Components::ActionPlanComponent;
     using Luminumbra::Components::InstinctAgentComponent;
     using Luminumbra::Components::NeedsComponent;

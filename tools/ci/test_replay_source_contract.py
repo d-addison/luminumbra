@@ -183,11 +183,11 @@ class ReplaySourceContract(unittest.TestCase):
     def test_scheduled_workload_refusals_precede_boot(self):
         self.assert_scheduled_workload_admission(
             read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
-            read_source("src/luminumbra_common/replay/ReplayStream.cpp"))
+            read_source("src/luminumbra_common/replay/SessionReplay.cpp"))
 
     def test_scheduled_workload_contract_detects_each_missing_refusal(self):
         sources = [read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
-                   read_source("src/luminumbra_common/replay/ReplayStream.cpp")]
+                   read_source("src/luminumbra_common/replay/SessionReplay.cpp")]
         for index, token in ((0, "ScheduledWorkloadRefusal(options)"),
                              (0, "ScheduledWorkloadRefusal(options, header)"),
                              (1, "ScheduledWorkloadRefusal(options)"),
@@ -2492,7 +2492,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("DecodePlantSnapshot(bytes, candidate, error)"))
+                        reader.index("DecodeSessionPlants(bytes, candidate, error)"))
+        seam = self.function(read_source("src/luminumbra_common/persistence/SessionAuthority.cpp"),
+                             "DecodeSessionPlants", "bool ")
+        self.assertIn("DecodePlantSnapshot(", seam)
         admission = (self.function(source, "SavedInputFile", "SavedInputFile::") +
                      read_source("src/luminumbra_common/persistence/SavedInputFile.h"))
         self.assertIn("O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC", admission)
@@ -2788,7 +2791,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         loader.index("entity.components.push_back("))
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         writer = self.function(source, "prepare_plant_entities", "WorldSaveService::")
-        self.assertIn("EncodePlantSnapshot(snapshot, bytes, error)", writer)
+        self.assertIn("EncodeSessionPlants(snapshot, bytes, error)", writer)
+        seam = self.function(read_source("src/luminumbra_common/persistence/SessionAuthority.cpp"),
+                             "EncodeSessionPlants", "bool ")
+        self.assertIn("EncodePlantSnapshot(", seam)
         codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
         encoder = codec.split("inline bool EncodePlantSnapshot(", 1)[1]
         self.assertLess(encoder.index("BoundedJsonDump(component.data,"),

@@ -33,7 +33,7 @@
 
 namespace luminumbra::ai {
 
-class CreatureTickAdmission;
+class TickAdmission;
 
 struct InstinctLocomotionTickStats {
     std::uint64_t agents_seen = 0;    // agents with profile + transform + plan considered
@@ -53,6 +53,6 @@ struct InstinctLocomotionTickStats {
 // On arrival the current action index is advanced so the plan can progress.
 InstinctLocomotionTickStats
 RunInstinctLocomotionOnTick(entt::registry& registry,
-                            const CreatureTickAdmission* admission = nullptr);
+                            const TickAdmission* admission = nullptr);
 
 } // namespace luminumbra::ai

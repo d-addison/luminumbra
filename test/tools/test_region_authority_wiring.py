@@ -17,6 +17,12 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _BRACE_RE = re.compile(r"[{}]")
 
 
+def physics_owner_sources():
+    # The physics owner and the game session bridge that is its only caller.
+    return "\n".join((ROOT / "src/luminumbra_common" / path).read_text(encoding="utf-8")
+                     for path in ("systems/PhysicsSystem.cpp", "world/GameSessionPhysics.cpp"))
+
+
 @lru_cache(maxsize=64)
 def _mask_literals(source):
     return _LITERALS_RE.sub(lambda match: " " * len(match.group()), source)
@@ -443,7 +449,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                       "AuthorityProfileTestOnly);", header)
         self.assertIn("GameSession(const AuthorityProfileOptions& authority_profile, "
                       "AuthorityProfileTag);", header)
-        private = header[header.index("\nprivate:\n", header.index("class GameSession {")):]
+        private = header[header.index("\nprivate:\n", header.index("class GameSession : public Systems::RegionalFieldSource {")):]
         self.assertIn("struct AuthorityProfileTag {};", private)
         self.assertNotIn("friend struct GameSessionAuthorityProfileTestAccess", header)
         self.assertNotIn("AuthorityProfileTestKey", header)
@@ -1708,8 +1714,7 @@ class SimulationCollisionWiring(unittest.TestCase):
                     self.assert_character_admission_precedes_both_allocations(early)
 
     def test_avatar_restore_accounts_for_remaining_frozen_captures(self):
-        source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(
-            encoding="utf-8")
+        source = physics_owner_sources()
         restore = function(source, "bool PhysicsSystem::restore_avatar_owner(")
         for token in ("remaining_frozen.size() >= kMaxRestoredAvatars - m_avatars.size()",
                       "ParseController(pending, reservation)", "reservation.flags != 1u",
@@ -1811,8 +1816,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertNotIn("source.set_avatar_frozen(0, true,", regression)
 
     def test_session_avatar_restore_enforces_player_slot_before_publication(self):
-        source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(
-            encoding="utf-8")
+        source = physics_owner_sources()
         restore = function(source, "bool GameSession::RestoreAvatarOwner(")
         self.assertIn("if (!m_physicsSystem ||", restore)
         admission = function(restore, "if (!m_physicsSystem ||")
@@ -1839,8 +1843,7 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn(token, regression)
 
     def test_avatar_restore_refuses_after_first_tick_before_mutation(self):
-        source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(
-            encoding="utf-8")
+        source = physics_owner_sources()
         restore = function(source, "bool GameSession::RestoreAvatarOwner(")
         guard = "GetSimulationTickCount() != 0"
         self.assertIn(guard, restore)
@@ -1952,7 +1955,7 @@ class SimulationCollisionWiring(unittest.TestCase):
 
     def test_player_continuation_exists_only_through_session_bridge(self):
         header = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.h").read_text(encoding="utf-8")
-        source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(encoding="utf-8")
+        source = physics_owner_sources()
         self.assert_player_continuation_session_bridge(header, source)
         for token in ("!SimulationHorizon::valid(", "!ReferencesExist(recipe, *m_jolt_system, std::span<const std::uint32_t>{})",
                       "character->RestoreState(recipe.owner);",

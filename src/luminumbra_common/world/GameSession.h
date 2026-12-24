@@ -24,6 +24,7 @@
 #include "../simulation/SimulationEventBus.h"
 #include "../systems/DestructionSystem.h"
 #include "../systems/PollinationSystem.h"
+#include "../systems/RegionalFieldSource.h"
 #include "ActiveRegionLedger.h"
 #include "GroundObjectStore.h"
 #include "SessionModule.h"
@@ -160,7 +161,7 @@ struct PersistenceStatus {
 
 namespace body = ::luminumbra::body;
 
-class GameSession {
+class GameSession : public Systems::RegionalFieldSource {
 public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
@@ -710,13 +711,13 @@ public:
     [[nodiscard]] std::string ComputeAetherStateSubHash() const;
 
     // Pure regional projections shared by concrete systems and reference samplers.
-    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const;
-    [[nodiscard]] Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const;
-    [[nodiscard]] float SampleRegionalAether(const Vec3& position) const;
+    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const override;
+    [[nodiscard]] Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const override;
+    [[nodiscard]] float SampleRegionalAether(const Vec3& position) const override;
     // Fixed per-system diagnostics use the same canonical bytes as the bound samplers.
-    [[nodiscard]] std::string ComputeRegionalWindSubHash() const;
-    [[nodiscard]] std::string ComputeRegionalWeatherSubHash() const;
-    [[nodiscard]] std::string ComputeRegionalAetherSubHash() const;
+    [[nodiscard]] std::string ComputeRegionalWindSubHash() const override;
+    [[nodiscard]] std::string ComputeRegionalWeatherSubHash() const override;
+    [[nodiscard]] std::string ComputeRegionalAetherSubHash() const override;
 
     // Returns the per-world species-definition table, loaded at world
     // create/load from <root>/data/common/creatures/species/*.json (filename-sorted — a pure
@@ -753,7 +754,7 @@ public:
     [[nodiscard]] bool ActiveRegionsEnabled() const {
         return m_activeRegionsEnabled;
     }
-    [[nodiscard]] const WorldClock& GetWorldClock() const {
+    [[nodiscard]] const WorldClock& GetWorldClock() const override {
         return m_worldClock;
     }
     [[nodiscard]] WorldCalendar GetRenderCalendar() const {

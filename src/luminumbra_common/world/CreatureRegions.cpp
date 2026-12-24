@@ -12,22 +12,6 @@
 #include <set>
 #include <stdexcept>
 
-namespace luminumbra::ai {
-std::map<std::string, std::uint16_t>
-DistantPolicy::SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory) {
-    if (!inventory.species_table || inventory.species_table->size() > kMaxSpecies)
-        throw std::invalid_argument("Missing or oversized species inventory");
-    std::map<std::string, std::uint16_t> index;
-    std::set<std::uint16_t> ids;
-    for (const auto& species : inventory.species_table->all()) {
-        const auto id = species.species_id();
-        if (!ids.insert(id).second || !index.emplace(species.id, id).second)
-            throw std::invalid_argument("Duplicate creature species or colliding species ID");
-    }
-    return index;
-}
-} // namespace luminumbra::ai
-
 namespace Luminumbra::world {
 namespace {
 namespace C = Components;

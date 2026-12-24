@@ -20,6 +20,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -56,6 +57,12 @@ std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& con
                                         const world::GroundObjectStore& ground,
                                         const Ecs::EntityRegistrySnapshot& plants,
                                         const luminumbra::ai::CreatureSnapshot& creatures);
+// The same check for callers that already hold the other persistent ids of the session.
+std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& containers,
+                                        const world::ActiveRegionLedger& ledger,
+                                        const world::GroundObjectStore& ground,
+                                        const Ecs::EntityRegistrySnapshot& plants,
+                                        std::set<std::uint64_t> ids);
 
 // Admission shared by legacy migration, regional resolution and terrain-less reads.
 // Active grids must be complete; dormant grids may retain bounded integer truth.

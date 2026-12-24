@@ -1,6 +1,5 @@
 #include "AetherFieldSystem.h"
 
-#include "../world/GameSession.h"
 
 #include <cmath>
 #include <cstdint>
@@ -291,7 +290,7 @@ AetherFieldSystem& AetherFieldSystem::operator=(AetherFieldSystem&& other) noexc
     return *this;
 }
 
-void AetherFieldSystem::BindRegionalSession(const world::GameSession& session) {
+void AetherFieldSystem::BindRegionalSession(const RegionalFieldSource& session) {
     m_regional_sample = {};
     m_regional_hash = {};
     m_sessionBinding.session = &session;

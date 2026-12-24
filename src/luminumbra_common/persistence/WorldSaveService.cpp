@@ -9,7 +9,6 @@
 #include "SimulationPendingState.h"
 #include "TraceFieldPersistence.h"
 #include "WorldSaveEncoding.h"
-#include "ai/CreaturePersistence.h"
 #include "containers/ContainerPersistence.h"
 #include "core/Profiler.h"
 #include "core/SystemConfig.h"
@@ -18,7 +17,7 @@
 
 #include "../ecs/EntitySnapshot.h" //  plant entity snapshot persistence
 #include "../fields/EnergyFieldState.h"
-#include "PlantPersistence.h"
+#include "SessionAuthority.h"
 #include "SaveTransaction.h"
 #include "SavedInputFile.h"
 #include "SavedInputLimits.h"
@@ -4225,7 +4224,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
         if (entry_path == WorldSaveService::world_manifest_path(save_dir) ||
             entry_path == WorldSaveService::plant_entities_path(save_dir) ||
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
-            entry_path == save_dir / luminumbra::ai::kCreaturePath ||
+            entry_path == save_dir / kSessionRosterPath ||
             entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
             entry_path == save_dir / Luminumbra::Persistence::kTraceFieldStatePath ||
             entry_path == save_dir / SimulationPendingState::kMember ||
@@ -4973,7 +4972,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               "chunks/region/plant-entities.json",
                                               "chunks/region/plant-identities.json",
                                               "chunks/region/ground-objects.json",
-                                              luminumbra::ai::kCreaturePath,
+                                              kSessionRosterPath,
                                               Luminumbra::Containers::kContainerStatePath,
                                               Luminumbra::Persistence::kTraceFieldStatePath,
                                               "chunks/region/field-pages.fpg",
@@ -5935,7 +5934,7 @@ bool WorldSaveService::prepare_plant_entities(const Ecs::EntityRegistrySnapshot&
                                               std::string& bytes,
                                               std::vector<std::string>* errors) {
     std::string error;
-    if (luminumbra::foliage::EncodePlantSnapshot(snapshot, bytes, error))
+    if (EncodeSessionPlants(snapshot, bytes, error))
         return true;
     AddError(errors, error);
     return false;
@@ -6026,7 +6025,7 @@ bool ReadPlantMember(Ecs::EntityRegistrySnapshot& out,
     if (!input.read(bytes, SavedInputLimits::kPlantFileBytes, stop))
         return refuse("unreadable or oversized plant payload.");
     Ecs::EntityRegistrySnapshot candidate;
-    if (!luminumbra::foliage::DecodePlantSnapshot(bytes, candidate, error)) {
+    if (!DecodeSessionPlants(bytes, candidate, error)) {
         AddError(errors, error);
         return false;
     }
@@ -8534,8 +8533,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
         else if (relative == "chunks/region/plant-entities.json" ||
                  relative == "chunks/region/plant-identities.json")
             maximum = SavedInputLimits::kPlantFileBytes;
-        else if (relative == luminumbra::ai::kCreaturePath)
-            maximum = luminumbra::ai::kMaxStampedCreatureBytes;
+        else if (relative == kSessionRosterPath)
+            maximum = SessionRoster::MaxBytes();
         else if (relative == Luminumbra::Containers::kContainerStatePath)
             maximum = Luminumbra::Containers::kMaxPersistedBytes;
         else if (relative == Luminumbra::Persistence::kTraceFieldStatePath)
@@ -8608,16 +8607,16 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             }
         } else if (relative == "chunks/region/plant-entities.json") {
             Ecs::EntityRegistrySnapshot plants;
-            if (!luminumbra::foliage::DecodePlantSnapshot(member_bytes, plants, error))
+            if (!DecodeSessionPlants(member_bytes, plants, error))
                 return false;
         } else if (relative == kRetiredPlantPath) {
             error = "Corrupt plant authority: unsupported plant identity sidecar.";
             return false;
-        } else if (relative == luminumbra::ai::kCreaturePath) {
-            luminumbra::ai::CreatureSnapshot snapshot;
-            if (!luminumbra::ai::LoadCreatureSnapshot(member_bytes, snapshot, error))
+        } else if (relative == kSessionRosterPath) {
+            SessionRoster snapshot;
+            if (!snapshot.Load(member_bytes, error))
                 return false;
-            if (snapshot.entities.empty()) {
+            if (snapshot.empty()) {
                 error = "Corrupt creature authority: empty creature member.";
                 return false;
             }
@@ -10557,8 +10556,7 @@ std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& con
                                         const world::ActiveRegionLedger& ledger,
                                         const world::GroundObjectStore& ground,
                                         const Ecs::EntityRegistrySnapshot& plants,
-                                        const luminumbra::ai::CreatureSnapshot& creatures) {
-    std::set<std::uint64_t> ids;
+                                        std::set<std::uint64_t> ids) {
     for (const auto& [id, object] : ground.objects())
         ids.insert(id);
     // Legacy plant entity ids are runtime handles, not shared persistent identities.
@@ -10566,8 +10564,6 @@ std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& con
         for (const auto& plant : plants.entities)
             ids.insert(plant.entity_id);
     }
-    for (const auto& creature : creatures.entities)
-        ids.insert(creature.id);
     for (const auto& record : containers.containers) {
         if (record.id >= ledger.next_persistent_id() || !ids.insert(record.id).second)
             return "Corrupt container authority: duplicate or unallocated container ID.";
@@ -10583,7 +10579,7 @@ std::string LoadSavedContainerIdentities(const SavedInputFile& input,
                                          const world::ActiveRegionLedger& ledger,
                                          const world::GroundObjectStore& ground,
                                          const Ecs::EntityRegistrySnapshot& plants,
-                                         const luminumbra::ai::CreatureSnapshot& roster,
+                                         const SessionRoster& roster,
                                          const std::stop_token& stop) {
     std::string bytes, error;
     Containers::ContainerSnapshot containers;
@@ -10591,7 +10587,9 @@ std::string LoadSavedContainerIdentities(const SavedInputFile& input,
         return "Corrupt container authority: unreadable container state.";
     if (!Containers::ValidateContainerMemberFraming(bytes, error, &containers))
         return "Corrupt container authority: " + error;
-    return ValidateContainerIdentities(containers, ledger, ground, plants, roster);
+    std::set<std::uint64_t> ids;
+    roster.CollectIds(ids);
+    return ValidateContainerIdentities(containers, ledger, ground, plants, std::move(ids));
 }
 
 // Reads and validates the saved creature roster against the loaded region,
@@ -10601,19 +10599,14 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
                                     const world::GroundObjectStore& ground,
                                     const Ecs::EntityRegistrySnapshot& plants,
                                     const std::stop_token& stop,
-                                    luminumbra::ai::CreatureSnapshot& roster) {
+                                    SessionRoster& roster) {
     std::string bytes, error;
-    if (!input.read(bytes, luminumbra::ai::kMaxStampedCreatureBytes, stop) ||
-        !luminumbra::ai::LoadCreatureSnapshot(bytes, roster, error) || roster.entities.empty() ||
-        !luminumbra::ai::ValidateCreatureSnapshot(roster, ledger, ground, plants, error))
+    if (!input.read(bytes, SessionRoster::MaxBytes(), stop) ||
+        !roster.Load(bytes, error) || roster.empty() ||
+        !roster.Validate(ledger, ground, plants, error))
         return error.empty() ? "Corrupt creature authority: missing or invalid roster." : error;
-    for (const auto& entity : roster.entities) {
-        const auto& region = entity.components.at("Region").at("data");
-        if (!ledger.records()
-                 .at({region.at("owner_x").get<int>(), region.at("owner_z").get<int>()})
-                 .populated)
-            return "Corrupt creature authority: unpopulated owner.";
-    }
+    if (!roster.OwnersPopulated(ledger))
+        return "Corrupt creature authority: unpopulated owner.";
     return {};
 }
 
@@ -10625,7 +10618,7 @@ std::string LoadSavedRosterAndContainers(const SavedInputFile& creature_input,
                                          const world::GroundObjectStore& ground,
                                          const Ecs::EntityRegistrySnapshot& plants,
                                          const std::stop_token& stop,
-                                         luminumbra::ai::CreatureSnapshot& roster) {
+                                         SessionRoster& roster) {
     if (!creature_input.missing()) {
         std::string error =
             LoadSavedCreatureRoster(creature_input, ledger, ground, plants, stop, roster);
@@ -10668,13 +10661,13 @@ bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_d
         !GroundObjectsMatchLedger(ground, ledger, ledger.header_tick(), errors))
         return false;
     std::string error;
-    if (!luminumbra::foliage::ValidatePlantEntitySnapshot(plants, ledger, ground, error)) {
+    if (!ValidateSessionPlants(plants, ledger, ground, error)) {
         AddError(errors, error);
         return false;
     }
-    const SavedInputFile creatures(save_dir / luminumbra::ai::kCreaturePath);
+    const SavedInputFile creatures(save_dir / kSessionRosterPath);
     if (!creatures.missing()) {
-        luminumbra::ai::CreatureSnapshot roster;
+        SessionRoster roster;
         error = LoadSavedCreatureRoster(creatures, ledger, ground, plants, {}, roster);
         if (!error.empty()) {
             AddError(errors, error);
@@ -10717,7 +10710,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        luminumbra::ai::CreatureSnapshot* creatures,
                                        SimulationPendingState* pending,
                                        FarEditInventory* far_edits) const {
-    luminumbra::ai::CreatureSnapshot roster;
+    SessionRoster roster;
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
     DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
@@ -11034,7 +11027,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             std::string trace_error;
             if (!ValidateTraceFieldMember(save_dir, stop, trace_error))
                 return reject(trace_error);
-            const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
+            const SavedInputFile creature_input(save_dir / kSessionRosterPath);
             const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
             // Only a regional world draws container ids from the ledger's allocator.
             const bool regional_containers =
@@ -11056,7 +11049,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                         ground, save_dir, ledger.next_persistent_id(), &errors, stop))
                     return reject("");
                 std::string plant_error;
-                if (!luminumbra::foliage::ValidatePlantEntitySnapshot(
+                if (!ValidateSessionPlants(
                         plants, ledger, ground, plant_error))
                     return reject(plant_error);
                 const std::string identity_error =
@@ -11100,7 +11093,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         if (pending)
             *pending = std::move(staged_pending);
         if (creatures)
-            *creatures = std::move(roster);
+            roster.MoveTo(*creatures);
         if (payloads_verified)
             *payloads_verified = !indexed;
         return true;
