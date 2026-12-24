@@ -14,6 +14,7 @@
 #include <fstream>
 #include <luminumbra/rendering/StaticScene.h>
 #include <optional>
+#include <string_view>
 
 // The images that every scene draw reads, made by the same code on both devices.
 namespace VulkanTest {
@@ -166,8 +167,10 @@ protected:
     void expect_same_picture(Rhi::TextureHandle expected,
                              Rhi::TextureHandle actual,
                              bool flat = false,
-                             bool grazing = false) {
-        const auto path = folder / (grazing ? "grazing.frag" : flat ? "flat.frag" : "page.frag");
+                             std::string_view grazing = {}) {
+        const auto path = folder / (!grazing.empty() ? "grazing.frag"
+                                    : flat           ? "flat.frag"
+                                                     : "page.frag");
         std::ofstream(path, std::ios::trunc)
             << R"(#version 450 core
 in vec2 TexCoords;
@@ -178,12 +181,11 @@ void main() {
     )" << (flat ? "vec2 at = vec2" : "vec3 at = vec3")
             << R"((vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0));
     )"
-            << (grazing
-                    ? "at.xy = gl_FragCoord.xy * vec2(1, 8) / vec2(textureSize(u_page, 0).xy);\n"
-                      "    color = texture(u_page, at);"
-                    : "color = gl_FragCoord.x < 8.0 ? texture(u_page, at)"
-                      " : textureLod(u_page, at, 1.5);")
-            << "\n}\n";
+            << (grazing.empty() ? "color = gl_FragCoord.x < 8.0 ? texture(u_page, at)"
+                                  " : textureLod(u_page, at, 1.5);"
+                                : "at.xy = gl_FragCoord.xy * vec2(1, 8) / vec2(textureSize(u_page, "
+                                  "0).xy);\n    ")
+            << grazing << "\n}\n";
         const std::string root = LUMINUMBRA_SOURCE_ROOT;
         Shader shader((root + "/res/shaders/ssao.vert").c_str(), path.string().c_str());
         ASSERT_TRUE(shader.IsValid());
@@ -215,6 +217,27 @@ void main() {
         const auto pixels = gl_pixels();
         expect_vertical_detail(pixels, "page");
         expect_near(vulkan_pixels(*drawn), pixels, 2, "page");
+    }
+
+    void expect_same_sharpness(std::string_view sample) {
+        for (const auto* plate : {kTerrainLayers[0].albedo, kTerrainLayers[0].normal})
+            write_plate(folder / plate, 1024, 2, 3);
+        write_plate(folder / "skin.ltex", 256, 2, 5);
+        on_both([&](auto& images) {
+            int albedo = -1, normal = -1;
+            images.init_terrain_textures(folder, 0);
+            images.init_skinned_texture_array();
+            EXPECT_TRUE(images.load_skinned_texture_set(
+                folder / "skin.ltex", folder / "skin.ltex", albedo, normal));
+        });
+        const auto both = contexts();
+        for (const auto image : {&RenderContext::terrain_textures,
+                                 &RenderContext::terrain_normals,
+                                 &RenderContext::skinned_textures}) {
+            SCOPED_TRACE(image == &RenderContext::skinned_textures);
+            ASSERT_NO_FATAL_FAILURE(
+                expect_same_picture(both->gl.*image, both->vulkan.*image, false, sample));
+        }
     }
 
     std::filesystem::path folder;
@@ -304,24 +327,15 @@ TEST_F(RhiVulkanSceneTexture, LoadsSkinnedSetsAndKeepsWhatCannotBeReplaced) {
 }
 
 TEST_F(RhiVulkanSceneTexture, StaysAsSharpAtGrazingAngles) {
-    for (const auto* plate : {kTerrainLayers[0].albedo, kTerrainLayers[0].normal})
-        write_plate(folder / plate, 1024, 2, 3);
-    write_plate(folder / "skin.ltex", 256, 2, 5);
-    on_both([&](auto& images) {
-        int albedo = -1, normal = -1;
-        images.init_terrain_textures(folder, 0);
-        images.init_skinned_texture_array();
-        EXPECT_TRUE(images.load_skinned_texture_set(
-            folder / "skin.ltex", folder / "skin.ltex", albedo, normal));
-    });
-    const auto both = contexts();
-    for (const auto image : {&RenderContext::terrain_textures,
-                             &RenderContext::terrain_normals,
-                             &RenderContext::skinned_textures}) {
-        SCOPED_TRACE(image == &RenderContext::skinned_textures);
-        ASSERT_NO_FATAL_FAILURE(
-            expect_same_picture(both->gl.*image, both->vulkan.*image, false, true));
-    }
+    expect_same_sharpness("color = texture(u_page, at);");
+}
+
+// The ground is read this way. Mesa's software Vulkan driver ignores anisotropic filtering
+// for such reads and its OpenGL driver does not, so only a graphics card can show this.
+TEST_F(RhiVulkanSceneTexture, StaysAsSharpWithExplicitGradients) {
+    if (vulkan->device().GetAdapterInfo().Type == Diligent::ADAPTER_TYPE_SOFTWARE)
+        GTEST_SKIP() << "The software Vulkan driver filters explicit gradients differently.";
+    expect_same_sharpness("color = textureGrad(u_page, at, dFdx(at.xy), dFdy(at.xy));");
 }
 
 TEST_F(RhiVulkanSceneTexture, KeepsTheAuthoredLevelsOfModels) {
