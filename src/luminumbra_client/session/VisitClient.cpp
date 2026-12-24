@@ -2,7 +2,9 @@
 
 #include "GuestBody.h"
 #include "PlayTogetherMenu.h"
+#include "VisitActions.h"
 
+#include "core/FoliageDirectory.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_server/SessionScratch.h"
 
@@ -14,6 +16,7 @@ PlayTogetherConfig ControllerConfig(const VisitClientConfig& from) {
     PlayTogetherConfig config;
     config.world.root_path = from.root_path;
     config.world.packages_path = from.packages_path;
+    config.world.species_directory = ResolveFoliageDirectory(from.root_path) / "species";
     config.directory = from.directory;
     return config;
 }
@@ -88,6 +91,37 @@ void VisitClient::DropBody() {
 }
 App::RemoteBody* VisitClient::body() const {
     return m_state->body.get();
+}
+
+bool VisitClient::Act(world::SessionActionKind kind,
+                      const Vec3& eye,
+                      const Vec3& front,
+                      std::string_view species) {
+    auto* const guest = m_state->play.visit().guest();
+    auto* const session = world();
+    const auto* const terrain = session ? session->GetWorldSystem() : nullptr;
+    if (!guest || !terrain)
+        return false;
+    const auto request = AimVisitAction(
+        kind, *terrain, session->GetGroundObjects(), eye, front, species, guest->hands());
+    return request && guest->Do(kind, request->aim, request->subject);
+}
+
+std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {
+    auto* const guest = m_state->play.visit().guest();
+    const auto answer = guest ? guest->TakeAnswer() : std::nullopt;
+    const auto* const carried = hands();
+    if (!answer || !carried)
+        return std::nullopt;
+    return Answer{answer->kind,
+                  answer->result,
+                  answer->aim,
+                  VisitActionText(answer->kind, answer->result, *carried)};
+}
+
+const world::SessionHands* VisitClient::hands() const {
+    const auto* const guest = m_state->play.visit().guest();
+    return guest ? guest->hands() : nullptr;
 }
 
 std::string VisitClient::Activity() const {

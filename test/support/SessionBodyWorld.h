@@ -8,6 +8,7 @@
 #include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/world/CharacterOwner.h"
@@ -70,7 +71,10 @@ inline world::SessionModule DropModule(GameSession& session) {
 
 // Nobody is in it. Outlived by `players`, `jobs` and `root`.
 inline std::unique_ptr<GameSession>
-SessionBodyWorld(const std::string& root, JobSystem& jobs, world::SessionPlayers& players) {
+SessionBodyWorld(const std::string& root,
+                 JobSystem& jobs,
+                 world::SessionPlayers& players,
+                 std::vector<luminumbra::foliage::SpeciesTemplate> species = {}) {
     auto game = std::make_unique<GameSession>(world::OwnerContinuationOptions{
         .owner_continuation = true, .body_plan = SessionBodyPlan()});
     game->SetRootPath(root);
@@ -79,7 +83,7 @@ SessionBodyWorld(const std::string& root, JobSystem& jobs, world::SessionPlayers
     game->SetAetherStateEnabled(true);
     if (!game->CreateTransientWorld("Session", "1337", "default"))
         throw std::runtime_error("World creation failed: " + game->GetWorldOpenError());
-    if (!players.Register(*game, SessionPolicy()) ||
+    if (!players.Register(*game, SessionPolicy(), world::MakeSessionSeeds(species)) ||
         game->RegisterModule("test", DropModule(*game)) != world::SessionModuleResult::Ok)
         throw std::runtime_error("Registration failed");
     return game;
@@ -130,13 +134,14 @@ inline bool AdvanceSession(GameSession& session,
 
 // Everything that must not change when a record is refused.
 inline std::string SessionState(GameSession& session, const world::SessionPlayers& players) {
-    std::string bytes, owners;
+    std::string bytes, owners, actions;
     players.roster().Capture(bytes);
+    players.actions().Capture(actions);
     if (!session.CaptureOwnerContinuation(owners))
         throw std::runtime_error("Owner capture failed");
     for (const auto& key : session.BodyPlan()->avatars)
         bytes += '/' + std::to_string(key.id) + ':' + std::to_string(key.generation);
-    return bytes + owners + std::to_string(session.BodyRoster().size());
+    return bytes + actions + owners + std::to_string(session.BodyRoster().size());
 }
 
 } // namespace Luminumbra::TestSupport

@@ -2,10 +2,12 @@
 // SessionHost over local connections. No window and no graphics.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_client/session/PlayTogether.h"
 #include "luminumbra_client/session/SessionCredentials.h"
 #include "luminumbra_client/session/SessionVisit.h"
+#include "luminumbra_client/session/VisitActions.h"
 #include "luminumbra_client/session/VisitScreen.h"
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -31,12 +33,15 @@ namespace fs = std::filesystem;
 namespace Net = Luminumbra::Net;
 namespace Server = Luminumbra::Server;
 namespace Support = Luminumbra::TestSupport;
+using Luminumbra::Vec3;
+using Luminumbra::Client::AimVisitAction;
 using Luminumbra::Client::DescribeVisitFailure;
 using Luminumbra::Client::PlayStage;
 using Luminumbra::Client::PlayTogether;
 using Luminumbra::Client::PlayTogetherConfig;
 using Luminumbra::Client::SessionCredentials;
 using Luminumbra::Client::SessionVisit;
+using Luminumbra::Client::VisitActionText;
 using Luminumbra::Client::VisitFailure;
 using Luminumbra::Client::VisitState;
 using Luminumbra::Client::VisitTarget;
@@ -500,6 +505,65 @@ TEST(VisitFailureText, EveryRefusalHasItsOwnSentence) {
     EXPECT_NE(DescribeVisitFailure(VisitFailure::Refused, Refusal::Package, "needs trees 2")
                   .find("needs trees 2"),
               std::string::npos);
+}
+
+TEST(VisitActionTextTest, APlayerReadsWhyTheHostRefused) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    using Result = Luminumbra::world::SessionActionResult;
+    Luminumbra::world::SessionHands hands;
+    std::set<std::string> texts;
+    for (auto result = static_cast<int>(Result::TooFar);
+         result <= static_cast<int>(Result::Unsupported);
+         ++result)
+        texts.insert(VisitActionText(Kind::Harvest, static_cast<Result>(result), hands));
+    EXPECT_EQ(texts.size(), static_cast<std::size_t>(Result::Unsupported));
+    EXPECT_FALSE(texts.contains(""));
+    EXPECT_EQ(VisitActionText(Kind::Dig, Result::Done, hands), "") << "the ground shows it";
+    hands.items[2].emplace();
+    EXPECT_NE(VisitActionText(Kind::PickUp, Result::Done, hands).find("1 of 4"), std::string::npos);
+}
+
+// Red: a player that uses the keys at rest is told that its own hands are too far away.
+TEST(VisitActionAimTest, WhatThePlayerLooksAtIsWithinReach) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::SessionPlayers players;
+    const auto world = Luminumbra::TestSupport::SessionBodyWorld(root.root_string(), jobs, players);
+    const auto& terrain = *world->GetWorldSystem();
+    const auto& items = world->GetGroundObjects();
+    const auto eye = Luminumbra::TestSupport::StandingEye(*world, 100.0f, 100.0f);
+    const auto item = eye + Vec3(0.3f, -1.5f, 1.6f);
+    const auto mm = Luminumbra::world::SessionActionAim(item);
+    ASSERT_NE(world->SpawnGroundObject(7, (*mm)[0], (*mm)[1], (*mm)[2], 0, 0), 0u);
+    for (auto kind = static_cast<int>(Kind::Dig); kind <= static_cast<int>(Kind::Strike); ++kind) {
+        if (kind == static_cast<int>(Kind::Equip))
+            continue;
+        SCOPED_TRACE(kind);
+        const auto request = AimVisitAction(static_cast<Kind>(kind),
+                                            terrain,
+                                            items,
+                                            eye,
+                                            Vec3(0.0f, -0.6f, 0.8f),
+                                            "wheat",
+                                            nullptr);
+        ASSERT_TRUE(request);
+        EXPECT_LE(glm::distance(eye, request->aim),
+                  Luminumbra::world::SessionActionReach(static_cast<Kind>(kind)));
+    }
+    const auto found =
+        AimVisitAction(Kind::PickUp, terrain, items, eye, glm::normalize(item - eye), "", nullptr);
+    ASSERT_TRUE(found);
+    EXPECT_LT(glm::distance(found->aim, item), 0.01f);
+    // Equipping goes round the carried items and needs another one.
+    Luminumbra::world::SessionHands hands;
+    hands.items[0].emplace();
+    EXPECT_FALSE(AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands));
+    hands.items[3].emplace();
+    ASSERT_TRUE(AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands));
+    EXPECT_EQ(AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands)->subject,
+              3u);
 }
 
 // Red: the menu comes back while a newer copy of the world is on its way, a world that is gone

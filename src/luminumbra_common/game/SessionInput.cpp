@@ -4,6 +4,7 @@
 #include "../body/BodyProfile.h"
 #include "../net/SessionJoinProtocol.h"
 #include "../world/GameSession.h"
+#include "../world/SessionAction.h"
 
 #include <algorithm>
 #include <limits>
@@ -28,7 +29,8 @@ bool Fits(const body::BodyIntentV1& command,
 }
 } // namespace
 
-std::vector<std::uint8_t> EncodeSessionIntents(std::span<const body::BodyIntentV1> commands) {
+std::vector<std::uint8_t> EncodeSessionIntents(std::span<const body::BodyIntentV1> commands,
+                                               std::size_t room) {
     if (commands.empty() || std::ranges::adjacent_find(commands, [](const auto& a, const auto& b) {
                                 return a.tick >= b.tick;
                             }) != commands.end())
@@ -39,7 +41,7 @@ std::vector<std::uint8_t> EncodeSessionIntents(std::span<const body::BodyIntentV
         std::vector<std::uint8_t> bytes;
         if (!body::EncodeIntent(commands[i], bytes).ok() ||
             bytes.size() > std::numeric_limits<std::uint8_t>::max() ||
-            size + 1 + bytes.size() > Net::kMaxSessionInputBytes)
+            size + 1 + bytes.size() > std::min(room, Net::kMaxSessionInputBytes))
             break;
         size += 1 + bytes.size();
         parts.push_back(std::move(bytes));
@@ -53,6 +55,17 @@ std::vector<std::uint8_t> EncodeSessionIntents(std::span<const body::BodyIntentV
         out.insert(out.end(), parts[i].begin(), parts[i].end());
     }
     return out;
+}
+
+std::vector<std::uint8_t> JoinSessionInput(const SessionAction& action,
+                                           std::span<const std::uint8_t> body) {
+    if (1 + kSessionActionBytes + body.size() > Net::kMaxSessionInputBytes)
+        return {};
+    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(SessionInputKind::Action)};
+    const auto encoded = EncodeSessionAction(action);
+    bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return bytes;
 }
 
 bool DecodeSessionIntents(std::span<const std::uint8_t> bytes,

@@ -2844,12 +2844,7 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                           static_cast<float>(request.center_mm[1]) * 0.001f,
                           static_cast<float>(request.center_mm[2]) * 0.001f);
         const float radius = static_cast<float>(request.radius_mm) * 0.001f;
-        if (!m_worldSystem || !m_worldSystem->PrepareTerrainVoxelEdit(centre, radius))
-            return false;
-        if (m_worldSystem->EditTerrainVoxel(centre, radius, false, m_physicsSystem.get()) <= 0)
-            return false;
-        NotifyGroundObjectEdit(centre);
-        return true;
+        return EditTerrain(centre, radius, false);
     });
     m_simulationEventBus.set_durable(m_activeRegionsEnabled);
     // PlantTag is the common admission point for farming, scenario and scatter
@@ -7114,6 +7109,58 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     }
     m_simulationEventBus.publish(tick, notification.topic, notification.payload);
     return id;
+}
+
+bool GameSession::EditTerrain(const Vec3& centre, float radius, bool fill) {
+    if (!m_worldSystem || !m_worldSystem->PrepareTerrainVoxelEdit(centre, radius) ||
+        m_worldSystem->EditTerrainVoxel(centre, radius, fill, m_physicsSystem.get()) <= 0)
+        return false;
+    NotifyGroundObjectEdit(centre);
+    return true;
+}
+
+std::optional<GroundObject> GameSession::TakeGroundObject(std::uint64_t id) {
+    const auto* found = m_groundObjects.find(id);
+    if (!m_activeRegionsEnabled || m_regionFault.has_value() || !found ||
+        m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max())
+        return std::nullopt;
+    const GroundObject object = *found;
+    m_groundObjects.erase(id);
+    // Ground objects have an identity but no registry entity.
+    m_simulationSchedule->components.Forget(id);
+    m_simulationEventBus.publish(
+        m_worldClock.tick(), "ground.despawned", GroundEventPayload(object));
+    return object;
+}
+
+bool GameSession::ReturnGroundObject(GroundObject object) {
+    object.flags = 0;
+    if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
+        m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
+        !GroundObjectStore::valid(object))
+        return false;
+    const auto height = GroundHeightMm(object);
+    if (m_regionFault.has_value() ||
+        !m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object)))
+        return false;
+    SettleGroundObjectOnTerrain(object, height);
+    const auto tick = m_worldClock.tick();
+    const luminumbra::simulation::SimulationEvent notification{tick,
+                                                               0,
+                                                               m_simulationEventBus.next_sequence(),
+                                                               "ground.spawned",
+                                                               GroundEventPayload(object)};
+    const auto notification_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
+                                    m_simulationEventBus.pending_bytes("ground.despawned") +
+                                    notification.canonical_bytes().size() + 1;
+    if (!m_groundObjects.insert(object, notification_bytes))
+        return false;
+    if (!ActivateGroundRegion(object)) {
+        m_groundObjects.erase(object.id);
+        return false;
+    }
+    m_simulationEventBus.publish(tick, notification.topic, notification.payload);
+    return true;
 }
 
 std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,

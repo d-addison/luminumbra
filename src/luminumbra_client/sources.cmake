@@ -279,6 +279,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogether.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogetherMenu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/VisitActions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/VisitClient.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/VisitScreen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifestLive.cpp

@@ -7,6 +7,8 @@
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/SessionAction.h"
 #include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/SessionGuest.h"
 
@@ -218,6 +220,51 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     guest->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    using Result = Luminumbra::world::SessionActionResult;
+    ShipFounders();
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    EXPECT_FALSE(guest->Do(Kind::Dig, {})) << "not before it plays";
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    std::optional<SessionGuest::Answer> answer;
+    const auto ask = [&](Kind kind, const Luminumbra::Vec3& aim, std::uint32_t subject = 0) {
+        answer.reset();
+        ASSERT_TRUE(guest->Do(kind, aim, subject));
+        ASSERT_NO_FATAL_FAILURE(Steps(400, [&] {
+            answer = guest->TakeAnswer();
+            return answer.has_value();
+        }));
+        ASSERT_TRUE(answer);
+        EXPECT_EQ(answer->kind, kind);
+    };
+    const auto ahead = [&](float distance) {
+        const auto& self = host->Avatars()[1].position;
+        const float z = self.z + distance;
+        return Luminumbra::Vec3(
+            self.x, host->Session()->GetWorldSystem()->GetTerrainHeightAt(self.x, z), z);
+    };
+    const auto near = ahead(3.0f);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, near));
+    EXPECT_EQ(answer->result, Result::Done);
+    EXPECT_LT(host->Session()->GetWorldSystem()->GetTerrainHeightAt(near.x, near.z), near.y - 0.5f);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, ahead(40.0f)));
+    EXPECT_EQ(answer->result, Result::TooFar);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::PickUp, ahead(1.0f)));
+    EXPECT_EQ(answer->result, Result::NothingThere);
+    ASSERT_NE(guest->hands(), nullptr);
+    EXPECT_EQ(guest->hands()->last_sequence, 3u);
+    const auto* hosted = host->SessionActionState(guest->player());
+    ASSERT_NE(hosted, nullptr);
+    EXPECT_EQ(*hosted, *guest->hands());
+    ASSERT_NO_FATAL_FAILURE(Steps(40));
+    ExpectSameTraces(5);
 }
 
 // Founders appear on the host's first tick, so the joining world must still be empty when

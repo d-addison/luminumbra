@@ -9,6 +9,7 @@
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
 #include "RuntimeCheckpoint.h"
+#include "SessionActions.h"
 #include "SessionInput.h"
 
 #include <cstddef>
@@ -45,8 +46,10 @@ class SessionPlayers {
 public:
     // Before the session starts to tick or receives a checkpoint. Every player gets a body
     // with this policy, which must be the one that the session's body plan was built from.
+    // Players can plant these species.
     [[nodiscard]] bool Register(GameSession& session,
-                                std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
+                                std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
+                                std::shared_ptr<const SessionSeeds> seeds = {});
     // Names the host's own avatars and removes every later one. A saved world can still hold
     // avatars of guests, whose memberships ended with the host that saved it.
     [[nodiscard]] bool
@@ -66,6 +69,9 @@ public:
     [[nodiscard]] const World::SessionRoster& roster() const {
         return m_roster;
     }
+    [[nodiscard]] const SessionActions& actions() const {
+        return m_actions;
+    }
 
 private:
     [[nodiscard]] bool Change(GameSession& session,
@@ -73,6 +79,7 @@ private:
                               const Net::SessionTickRecord& record);
 
     World::SessionRoster m_roster;
+    SessionActions m_actions;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
 };
 

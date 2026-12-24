@@ -19,6 +19,12 @@
 #include <string>
 #include <vector>
 
+namespace Luminumbra::world {
+enum class SessionActionKind : std::uint8_t;
+enum class SessionActionResult : std::uint8_t;
+struct SessionHands;
+} // namespace Luminumbra::world
+
 namespace Luminumbra::Server {
 
 class SessionGuest {
@@ -58,6 +64,17 @@ public:
     // The look of Act, in 1/256 degree, that body() has not turned by yet. A view adds it so
     // that turning does not wait for the host.
     [[nodiscard]] Look unapplied_look() const;
+    // Asks the host for something beyond moving the body. The answer comes with a later tick,
+    // through TakeAnswer. False while the player is not active or enough requests wait.
+    bool Do(Luminumbra::world::SessionActionKind kind, const Vec3& aim, std::uint32_t subject = 0);
+    struct Answer {
+        Luminumbra::world::SessionActionKind kind{};
+        Luminumbra::world::SessionActionResult result{};
+        Vec3 aim{0.0f};
+    };
+    [[nodiscard]] std::optional<Answer> TakeAnswer();
+    // What the player carries. Null before its first action.
+    [[nodiscard]] const Luminumbra::world::SessionHands* hands() const;
     // The player's body as of completed_tick(). Null while the player has none.
     [[nodiscard]] const luminumbra::body::BodyEntry* body() const;
     // Kept over reconnects. Net::SessionJoinClient resets it with every new epoch. Poll
@@ -133,6 +150,7 @@ private:
     // Input for the epochs that the body has now. Null while the player is not active.
     [[nodiscard]] luminumbra::body::IntentCapture* Input();
     void SendInput();
+    void SettleActions();
     bool Capture(luminumbra::body::IntentCapture& input, const luminumbra::body::PollInput& poll);
 
     ServerWorldRunnerConfig m_config;
@@ -156,6 +174,9 @@ private:
         Look look;
     };
     std::vector<SentLook> m_looks;
+    // The first one goes with every input until the world has decided about it.
+    struct Requests;
+    std::unique_ptr<Requests> m_requests;
     std::string m_error;
     std::uint32_t m_restores = 0;
 };

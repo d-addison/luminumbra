@@ -1473,6 +1473,80 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
                          aim.z);
 }
 
+static const char* VisitActionSound(const PlayerVerbs& verbs,
+                                    const Luminumbra::Client::VisitClient::Answer& answer) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    switch (answer.kind) {
+        case Kind::Dig: {
+            auto* world = verbs.session.GetWorldSystem();
+            const float height = world->GetTerrainHeightAt(answer.at.x, answer.at.z);
+            return DigSound(world->SurfaceVertexMaterial(answer.at.x, answer.at.z, height));
+        }
+        case Kind::Fill:
+            return "terraform_place";
+        case Kind::Plant:
+            return "farm_plant";
+        case Kind::Water:
+            return "farm_water";
+        case Kind::Fertilize:
+            return "farm_fertilize";
+        case Kind::Harvest:
+            return "farm_harvest";
+        default:
+            return nullptr;
+    }
+}
+
+// The same keys in a visited world. Nothing changes here: the host decides, and its answer
+// arrives with a later tick.
+static void HandleVisitVerbs(const PlayerVerbs& verbs,
+                             Luminumbra::Client::VisitClient& visit,
+                             Luminumbra::Client::RmlUiManager* ui) {
+    using IA = Luminumbra::Client::InputAction;
+    using Kind = Luminumbra::world::SessionActionKind;
+    auto& hud = verbs.app.hud;
+    auto& held = verbs.app.interactions;
+    CycleFarmSpecies(verbs);
+    const auto& species = hud.game->farmSpecies.all();
+    const auto ask = [&](IA key, bool& previous, Kind kind) {
+        if (!verbs.Pressed(key, previous))
+            return;
+        std::string planted;
+        if (kind == Kind::Plant) {
+            if (species.empty())
+                return;
+            planted =
+                species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()]
+                    .id;
+        }
+        const glm::vec3 eye(verbs.camera.Position);
+        (void)visit.Act(kind, eye, verbs.camera.Front, planted);
+    };
+    ask(IA::FarmPlant, held.farmPlant, Kind::Plant);
+    ask(IA::FarmWater, held.farmWater, Kind::Water);
+    ask(IA::FarmFertilize, held.farmFertilize, Kind::Fertilize);
+    ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
+    ask(IA::TerrainDig, held.terraformDig, Kind::Dig);
+    ask(IA::TerrainFill, held.terraformFill, Kind::Fill);
+    ask(IA::Grab, held.visitPickUp, Kind::PickUp);
+    ask(IA::Throw, held.visitThrow, Kind::Throw);
+    ask(IA::Reload, held.visitEquip, Kind::Equip);
+    ask(IA::Melee, held.visitStrike, Kind::Strike);
+
+    while (const auto answer = visit.TakeAnswer()) {
+        if (!answer->text.empty() && ui)
+            ui->ShowMessage(answer->text);
+        if (answer->result != Luminumbra::world::SessionActionResult::Done)
+            continue;
+        if (const auto* sound = VisitActionSound(verbs, *answer))
+            verbs.Play(sound, answer->at);
+    }
+    if (const auto* hands = visit.hands()) {
+        hud.game->farming.seeds = hands->seeds;
+        hud.game->farming.harvests = hands->harvests;
+    }
+}
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
@@ -1484,13 +1558,19 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               Luminumbra::world::GameSession* gameSession,
                               ProcgenPlantState& g_procgen,
                               const UiInputRouter& inputRouter,
-                              double frame_seconds) {
+                              double frame_seconds,
+                              Luminumbra::Client::VisitClient* visit,
+                              Luminumbra::Client::RmlUiManager* ui) {
     if (!inputRouter.GameplayAllowed() || !player || currentState != GameState::IN_GAME ||
         scenario_config.active() || g_app.hud.paused || !gameSession || !g_camera)
         return;
     UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+    if (visit) {
+        HandleVisitVerbs(verbs, *visit, ui);
+        return;
+    }
     HandleFarmingVerbs(verbs, g_procgen);
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
@@ -5703,9 +5783,11 @@ int main(int argc, char* argv[]) {
         }
     }
     // Lets go of the visited world. SessionVisit calls it too, just before it replaces one.
+    luminumbra::foliage::FarmingController own_farming; // while visiting
     const auto release_visited_world = [&] {
         if (!gameSession.visiting())
             return;
+        g_app.hud.game->farming = own_farming;
         prepare_world_entry();
         renderPipeline.cancel_waterfall_adoption();
         release_player_controller();
@@ -5728,6 +5810,7 @@ int main(int argc, char* argv[]) {
         entry_save_allowed = false;
         if (auto* world = gameSession->GetWorldSystem())
             world->clear_world(gameSession->GetPhysicsSystem());
+        own_farming = std::exchange(g_app.hud.game->farming, {});
         together->TakeBody();
         gameSession.Visit(*together->world());
         finish_world_entry(true);
@@ -8408,20 +8491,21 @@ int main(int argc, char* argv[]) {
                         }
                     }
 
-                    // The verbs change the world, which only a host may do.
-                    if (!gameSession.visiting())
-                        HandlePlayerVerbs(g_app,
-                                          window,
-                                          currentState,
-                                          scenario_config,
-                                          root_dir,
-                                          g_localPlayer ? &g_localPlayer->Host() : nullptr,
-                                          g_camera.get(),
-                                          audioManager.get(),
-                                          gameSession.get(),
-                                          g_procgen,
-                                          uiInputRouter,
-                                          observedFrame);
+                    // The verbs change the world. In a visited one they ask the host to.
+                    HandlePlayerVerbs(g_app,
+                                      window,
+                                      currentState,
+                                      scenario_config,
+                                      root_dir,
+                                      g_localPlayer ? &g_localPlayer->Host() : nullptr,
+                                      g_camera.get(),
+                                      audioManager.get(),
+                                      gameSession.get(),
+                                      g_procgen,
+                                      uiInputRouter,
+                                      observedFrame,
+                                      gameSession.visiting() ? together.get() : nullptr,
+                                      g_uiManager.get());
                     // Free camera screenshot + farming HUD (app/DebugOverlays.cpp).
                     // Render-side, read-only observer.
                     if (g_localPlayer)

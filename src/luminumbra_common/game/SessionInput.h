@@ -5,6 +5,7 @@
 // bytes, and nothing that a player sends can fail a tick.
 
 #include "../body/BodyIntent.h"
+#include "../net/SessionJoinProtocol.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -14,20 +15,28 @@
 namespace Luminumbra::world {
 
 class GameSession;
+struct SessionAction;
 
 // The first byte of every session input.
 enum class SessionInputKind : std::uint8_t {
     Command = 2,
     Body = 3,
+    Action = 4, // one SessionAction, then a Body input or nothing
 };
 
 // A bundle repeats recent commands, so that one lost input does not lose an edge.
 inline constexpr std::size_t kMaxSessionIntents = 3;
 
 // The newest commands that fit into one input, in tick order. Empty when even the newest
-// one does not fit, or when the ticks do not ascend.
+// one does not fit into `room` bytes, or when the ticks do not ascend.
 [[nodiscard]] std::vector<std::uint8_t>
-EncodeSessionIntents(std::span<const luminumbra::body::BodyIntentV1> commands);
+EncodeSessionIntents(std::span<const luminumbra::body::BodyIntentV1> commands,
+                     std::size_t room = Net::kMaxSessionInputBytes);
+
+// The input that carries an action and the body input next to it, which may be empty. Empty
+// when both together are too long.
+[[nodiscard]] std::vector<std::uint8_t> JoinSessionInput(const SessionAction& action,
+                                                         std::span<const std::uint8_t> body);
 
 // All or nothing. False leaves `commands` empty.
 [[nodiscard]] bool DecodeSessionIntents(std::span<const std::uint8_t> bytes,

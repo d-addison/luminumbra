@@ -371,6 +371,11 @@ struct InteractionEdgeState {
     bool farmCycleSpecies = false;
     bool terraformDig = false;
     bool terraformFill = false;
+    // Only while visiting a world.
+    bool visitPickUp = false;
+    bool visitThrow = false;
+    bool visitEquip = false;
+    bool visitStrike = false;
     float waterProbeRing[5][2] = {
         {0.0f, 0.0f}, {4.0f, 0.0f}, {-4.0f, 0.0f}, {0.0f, 4.0f}, {0.0f, -4.0f}};
 };

@@ -1,8 +1,11 @@
 #include "SessionGuest.h"
 
 #include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/world/SessionAction.h"
 
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <utility>
 
@@ -12,11 +15,19 @@ namespace {
 // Each input repeats earlier commands, so that one lost input does not lose an edge.
 constexpr std::size_t kRepeatedCommands = 3;
 constexpr std::size_t kWaitingLooks = 256;
+constexpr std::size_t kWaitingActions = 4;
 } // namespace
+
+struct SessionGuest::Requests {
+    std::deque<world::SessionAction> actions;
+    std::deque<Answer> answers;
+    std::uint32_t sequence = 0;
+};
 
 SessionGuest::SessionGuest(ServerWorldRunnerConfig world, std::filesystem::path scratch_parent)
     : m_config(std::move(world))
-    , m_scratch(std::move(scratch_parent)) {
+    , m_scratch(std::move(scratch_parent))
+    , m_requests(std::make_unique<Requests>()) {
     m_config.joins_session = true;
     m_config.session_host.reset();
     m_config.world_id.clear();
@@ -50,6 +61,7 @@ bool SessionGuest::Prepare() {
 bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
                            Net::SessionJoinClientConfig config) {
     CancelRestore();
+    m_requests->actions.clear();
     if (m_join)
         config.resume = m_join->resume();
     if (!Prepare())
@@ -259,9 +271,51 @@ void SessionGuest::SendInput() {
     // A host that never applies them would let this grow.
     if (m_looks.size() < kWaitingLooks && (command.look_yaw || command.look_pitch))
         m_looks.push_back({command.command_sequence, {command.look_yaw, command.look_pitch}});
-    (void)m_join->SendInput(ServerWorldRunner::EncodeSessionInput(m_sent));
+    SettleActions();
+    (void)m_join->SendInput(
+        m_requests->actions.empty()
+            ? ServerWorldRunner::EncodeSessionInput(m_sent)
+            : ServerWorldRunner::EncodeSessionInput(m_requests->actions.front(), m_sent));
     if (prediction)
         (void)prediction->RecordInput(m_sent.back());
+}
+
+bool SessionGuest::Do(world::SessionActionKind kind, const Vec3& aim, std::uint32_t subject) {
+    const auto at = world::SessionActionAim(aim);
+    if (!at || !Input() || m_requests->actions.size() >= kWaitingActions)
+        return false;
+    // The numbers go on from what the world has seen, also in a later process.
+    const auto* state = hands();
+    m_requests->sequence = std::max(m_requests->sequence, state ? state->last_sequence : 0) + 1;
+    m_requests->actions.push_back({m_requests->sequence, kind, *at, subject});
+    return true;
+}
+
+void SessionGuest::SettleActions() {
+    const auto* state = hands();
+    while (state && !m_requests->actions.empty() &&
+           m_requests->actions.front().sequence <= state->last_sequence) {
+        const auto& action = m_requests->actions.front();
+        if (action.sequence == state->last_sequence && m_requests->answers.size() < kWaitingActions)
+            m_requests->answers.push_back({action.kind,
+                                           state->last_result,
+                                           Vec3(static_cast<float>(action.aim_mm[0]) * 0.001f,
+                                                static_cast<float>(action.aim_mm[1]) * 0.001f,
+                                                static_cast<float>(action.aim_mm[2]) * 0.001f)});
+        m_requests->actions.pop_front();
+    }
+}
+
+std::optional<SessionGuest::Answer> SessionGuest::TakeAnswer() {
+    if (m_requests->answers.empty())
+        return std::nullopt;
+    const auto answer = m_requests->answers.front();
+    m_requests->answers.pop_front();
+    return answer;
+}
+
+const world::SessionHands* SessionGuest::hands() const {
+    return m_world ? m_world->SessionActionState(player()) : nullptr;
 }
 
 void SessionGuest::Leave() {

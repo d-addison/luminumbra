@@ -51,6 +51,11 @@ namespace Luminumbra::Replay {
 struct ReplayHeader;
 }
 
+namespace Luminumbra::world {
+struct SessionAction;
+struct SessionHands;
+} // namespace Luminumbra::world
+
 namespace Luminumbra::Server {
 
 inline constexpr std::uint64_t kDefaultActiveRegionsAutosaveTicks = 9000;
@@ -237,6 +242,9 @@ struct ServerWorldRunnerConfig {
     std::optional<Net::SessionJoinLimits> session_host;
     // Boot only prepares an isolated world that RestoreSession replaces with the host's.
     bool joins_session = false;
+    // What the players of a session can plant. Empty means the bundled species. The host and
+    // every joining process need the same files.
+    std::filesystem::path species_directory;
     // Runs before any tick or restore, so that game state travels with a checkpoint. The
     // host and every joining process need the same modules. False refuses the boot.
     std::function<bool(world::GameSession&)> register_modules;
@@ -395,6 +403,12 @@ public:
     SessionWalk(const luminumbra::body::BodyState& state, float x, float z);
     [[nodiscard]] static std::vector<std::uint8_t>
     EncodeSessionInput(std::span<const luminumbra::body::BodyIntentV1> commands);
+    // The same with an action in front.
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(const world::SessionAction& action,
+                       std::span<const luminumbra::body::BodyIntentV1> commands);
+    // What the player carries and how its last action ended. Null before its first action.
+    [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,

@@ -21,21 +21,21 @@ namespace Luminumbra::world {
 namespace {
 constexpr std::size_t kCommandHeader = 3;
 
-SessionModule RosterModule(World::SessionRoster& roster) {
+template<typename State>
+SessionModule StateModule(State& state) {
     SessionModule module;
-    module.checkpoint =
-        SessionModuleState{.version = World::SessionRoster::kStateVersion,
-                           .max_bytes = World::SessionRoster::kMaxStateBytes,
-                           .state = &roster,
-                           .capture =
-                               [](const void* state, std::string& bytes) {
-                                   static_cast<const World::SessionRoster*>(state)->Capture(bytes);
-                                   return true;
-                               },
-                           .restore =
-                               [](void* state, std::string_view bytes) {
-                                   return static_cast<World::SessionRoster*>(state)->Restore(bytes);
-                               }};
+    module.checkpoint = SessionModuleState{.version = State::kStateVersion,
+                                           .max_bytes = State::kMaxStateBytes,
+                                           .state = &state,
+                                           .capture =
+                                               [](const void* self, std::string& bytes) {
+                                                   static_cast<const State*>(self)->Capture(bytes);
+                                                   return true;
+                                               },
+                                           .restore =
+                                               [](void* self, std::string_view bytes) {
+                                                   return static_cast<State*>(self)->Restore(bytes);
+                                               }};
     return module;
 }
 
@@ -83,13 +83,16 @@ std::vector<std::uint8_t> EncodeSessionCommand(std::string_view line,
 }
 
 bool SessionPlayers::Register(GameSession& session,
-                              std::shared_ptr<const luminumbra::game::BipedPolicy> policy) {
+                              std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
+                              std::shared_ptr<const SessionSeeds> seeds) {
     const auto& plan = session.BodyPlan();
     if (!policy || !policy->profile || !plan || !plan->profile ||
         plan->profile->authority_sha256 != policy->profile->authority_sha256)
         return false;
     m_policy = std::move(policy);
-    return session.RegisterModule("players", RosterModule(m_roster)) == SessionModuleResult::Ok;
+    m_actions.SetSeeds(std::move(seeds));
+    return session.RegisterModule("players", StateModule(m_roster)) == SessionModuleResult::Ok &&
+           session.RegisterModule("actions", StateModule(m_actions)) == SessionModuleResult::Ok;
 }
 
 bool SessionPlayers::AdoptHost(GameSession& session,
@@ -146,6 +149,12 @@ bool SessionPlayers::Change(GameSession& session,
     std::string error;
     if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
         return false;
+    std::vector<std::pair<std::uint64_t, Vec3>> departed;
+    for (const auto& event : record.events) {
+        const auto* entry = m_roster.Find(event.player);
+        if (event.kind == Net::SessionEventKind::Depart && entry && entry->avatar < avatars.size())
+            departed.emplace_back(event.player, avatars[entry->avatar].position);
+    }
     std::vector<World::PlayerAvatar> projected;
     projected.reserve(change.order.size());
     if (!session.ChangeBodyOwners(change, m_policy, error)) {
@@ -158,6 +167,8 @@ bool SessionPlayers::Change(GameSession& session,
                                      session.BodyRoster().Find(key)->ledger.state()));
     avatars = std::move(projected);
     m_roster = std::move(next);
+    for (const auto& [player, position] : departed)
+        m_actions.Depart(session, player, position);
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;
@@ -189,7 +200,17 @@ bool SessionPlayers::Apply(GameSession& session,
             return false;
         // Refused commands are refused in every world, and the body then follows the rules
         // for missing input.
-        (void)AdmitSessionInput(session, entry->body, record.tick, input.bytes);
+        std::span<const std::uint8_t> bytes = input.bytes;
+        SessionAction action;
+        if (!bytes.empty() && bytes[0] == static_cast<std::uint8_t>(SessionInputKind::Action)) {
+            const auto length = std::min(kSessionActionBytes, bytes.size() - 1);
+            if (DecodeSessionAction(bytes.subspan(1, length), action))
+                m_actions.Apply(session, avatars, m_roster, input.player, record.tick, action);
+            bytes = bytes.subspan(1 + length);
+            if (bytes.empty())
+                continue;
+        }
+        (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
     }
     return true;
 }
@@ -197,12 +218,13 @@ bool SessionPlayers::Apply(GameSession& session,
 std::optional<std::uint64_t> SessionPlayers::Hash(GameSession& session) const {
     const auto world =
         session.CaptureAuthorityHashes({}, Persistence::AuthorityCaptureParts::Composite);
-    std::string avatars, players;
+    std::string avatars, players, actions;
     if (!world.capture || !session.CaptureOwnerContinuation(avatars))
         return std::nullopt;
     m_roster.Capture(players);
+    m_actions.Capture(actions);
     const std::string text =
-        world.capture->composite + Persistence::StableChecksum(avatars) + players;
+        world.capture->composite + Persistence::StableChecksum(avatars) + players + actions;
     return Core::Fnv1a64(text.data(), text.size(), Core::kFnv1a64StandardBasis);
 }
 

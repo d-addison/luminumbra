@@ -73,7 +73,11 @@ bool ServerWorldRunner::PrepareSession() {
         return false;
     }
     m_parts = std::make_shared<SessionParts>();
-    if (!m_parts->players.Register(*m_session, m_config.body_plan->biped)) {
+    auto seeds = world::LoadSessionSeeds(m_config.species_directory.empty()
+                                             ? std::filesystem::path(m_config.root_path) /
+                                                   "data/common/foliage/species"
+                                             : m_config.species_directory);
+    if (!m_parts->players.Register(*m_session, m_config.body_plan->biped, std::move(seeds))) {
         m_bootError = "Session player state refused";
         return false;
     }
@@ -214,6 +218,19 @@ ServerWorldRunner::SessionWalk(const luminumbra::body::BodyState& state, float x
 std::vector<std::uint8_t>
 ServerWorldRunner::EncodeSessionInput(std::span<const luminumbra::body::BodyIntentV1> commands) {
     return world::EncodeSessionIntents(commands);
+}
+
+std::vector<std::uint8_t>
+ServerWorldRunner::EncodeSessionInput(const world::SessionAction& action,
+                                      std::span<const luminumbra::body::BodyIntentV1> commands) {
+    return world::JoinSessionInput(
+        action,
+        world::EncodeSessionIntents(commands,
+                                    Net::kMaxSessionInputBytes - 1 - world::kSessionActionBytes));
+}
+
+const world::SessionHands* ServerWorldRunner::SessionActionState(std::uint64_t player) const {
+    return m_parts ? m_parts->players.actions().Find(player) : nullptr;
 }
 
 bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,

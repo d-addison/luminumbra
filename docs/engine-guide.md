@@ -633,6 +633,14 @@ inside the 256-byte limit. Every peer admits them through the ledger of the body
 that arrives late moves to the next tick once. A body without a command keeps its movement
 for two ticks and then stands still. Bad input is dropped and never fails a tick.
 
+An input can carry one `SessionAction` in front of the commands: dig, fill, plant, water,
+fertilize, harvest, pick up, throw, equip or strike. `SessionActions` decides about it at the
+same tick in every world, and the hosting player's own actions take the same way. It checks
+the distance from the eyes of the body, who carries an item, and the time since the last
+action. A refused action also costs its time. The answer and the carried items are part of the
+checkpoint and of the session hash. A strike pushes a player away and does no damage. Plants
+belong to nobody.
+
 An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
@@ -691,8 +699,9 @@ or a typed address and port. A typed address must also answer server discovery.
 - Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
   the client returns with the credential that it saved. After a refused credential the page
   offers to join as a new player.
-- The client only draws a visited world and sends input. Movement follows the host's ticks,
-  other players are plain figures, and digging, planting and building are not sent yet.
+- A visited world follows the host's ticks, and other players are plain figures. Digging,
+  filling, planting and tending work as at home. The Grab, Throw, Reload and Melee bindings
+  pick up, throw, choose a carried item and strike. When the host refuses an action, the player reads why.
 
 #### Reconnecting lockstep peers {#lockstep-reconnect}
 

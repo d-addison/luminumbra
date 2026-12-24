@@ -719,6 +719,7 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
@@ -744,6 +745,7 @@ add_executable(session_visit_test
     ../src/luminumbra_client/session/SessionCredentials.cpp
     ../src/luminumbra_client/session/SessionVisit.cpp
     ../src/luminumbra_client/session/PlayTogether.cpp
+    ../src/luminumbra_client/session/VisitActions.cpp
     ../src/luminumbra_client/session/VisitScreen.cpp
 )
 target_include_directories(session_visit_test PRIVATE ../src ../src/luminumbra_common)

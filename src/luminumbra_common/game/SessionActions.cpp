@@ -1,0 +1,435 @@
+#include "SessionActions.h"
+
+#include "../components/PlantComponents.h"
+#include "../core/IntegerPrimitives.h"
+#include "../core/Log.h"
+#include "../foliage/SpeciesRegistry.h"
+#include "../net/SessionJoinProtocol.h"
+#include "../systems/FarmingSystem.h"
+#include "../systems/SHIELD_WorldSystem.h"
+#include "../world/GameSession.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <utility>
+
+namespace Luminumbra::world {
+
+struct SessionSeeds {
+    std::vector<luminumbra::foliage::SpeciesTemplate> species;
+    std::uint64_t digest = 0;
+};
+
+namespace {
+using Kind = SessionActionKind;
+using Result = SessionActionResult;
+using luminumbra::foliage::FarmingController;
+
+constexpr float kEyeHeight = 1.7f;
+constexpr float kPlantRadius = 3.0f; // as for the player of a world of its own
+constexpr float kItemRadius = 1.0f;
+constexpr float kStrikeRadius = 1.0f;
+constexpr float kBodyHeight = 1.8f;
+constexpr float kBodyRadius = 0.5f;
+constexpr std::int32_t kStrikePush = 2500; // mm/s
+constexpr std::uint64_t kActionTicks = 6;
+constexpr std::uint64_t kStrikeTicks = 15;
+constexpr std::uint16_t kMaxCount = 999;
+
+template<std::unsigned_integral T, typename Output>
+void Put(Output& out, T value) {
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        out.push_back(static_cast<typename Output::value_type>((value >> (8 * i)) & 255u));
+}
+
+template<std::unsigned_integral T, typename Input>
+T Get(const Input& in, std::size_t& at) {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        value |= std::uint64_t{static_cast<std::uint8_t>(in[at++])} << (8 * i);
+    return static_cast<T>(value);
+}
+
+void PutItem(std::string& out, const GroundObject& item) {
+    Put(out, item.id);
+    Put(out, item.type);
+    Put(out, std::bit_cast<std::uint64_t>(item.x_mm));
+    Put(out, std::bit_cast<std::uint64_t>(item.y_mm));
+    Put(out, std::bit_cast<std::uint64_t>(item.z_mm));
+    Put(out, item.spawn_tick);
+    Put(out, item.active_age);
+    Put(out, item.despawn_after);
+    Put(out, item.payload);
+    Put(out, item.flags);
+}
+
+GroundObject GetItem(std::string_view in, std::size_t& at) {
+    GroundObject item;
+    item.id = Get<std::uint64_t>(in, at);
+    item.type = Get<std::uint32_t>(in, at);
+    item.x_mm = std::bit_cast<std::int64_t>(Get<std::uint64_t>(in, at));
+    item.y_mm = std::bit_cast<std::int64_t>(Get<std::uint64_t>(in, at));
+    item.z_mm = std::bit_cast<std::int64_t>(Get<std::uint64_t>(in, at));
+    item.spawn_tick = Get<std::uint64_t>(in, at);
+    item.active_age = Get<std::uint32_t>(in, at);
+    item.despawn_after = Get<std::uint32_t>(in, at);
+    item.payload = Get<std::uint32_t>(in, at);
+    item.flags = Get<std::uint16_t>(in, at);
+    return item;
+}
+
+std::uint64_t SpeciesDigest(const std::vector<luminumbra::foliage::SpeciesTemplate>& species) {
+    std::string bytes;
+    for (const auto& entry : species) {
+        Put(bytes, static_cast<std::uint32_t>(entry.id.size()));
+        bytes += entry.id;
+        Put(bytes, static_cast<std::uint8_t>(entry.perennial));
+        Put(bytes, entry.lifespan_ticks);
+        for (std::size_t i = 0; i < entry.gene_lo.size(); ++i) {
+            Put(bytes, std::bit_cast<std::uint32_t>(entry.gene_lo[i]));
+            Put(bytes, std::bit_cast<std::uint32_t>(entry.gene_hi[i]));
+        }
+    }
+    return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
+}
+
+// The first free place, counted from the one in the hand.
+std::optional<std::uint8_t> FreePlace(const SessionActions::Player& player) {
+    for (std::size_t i = 0; i < player.items.size(); ++i) {
+        const auto place = (player.in_hand + i) % player.items.size();
+        if (!player.items[place])
+            return static_cast<std::uint8_t>(place);
+    }
+    return std::nullopt;
+}
+
+struct Actor {
+    GameSession& session;
+    std::span<const World::PlayerAvatar> avatars;
+    const World::SessionRoster& roster;
+    const World::SessionRoster::Entry& self;
+    std::uint64_t tick;
+    const SessionAction& action;
+    Vec3 aim;
+    SessionActions::Player& player;
+    const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
+
+    Result EditGround(bool fill) const {
+        // Ground must not grow into anybody.
+        const auto touched = [&](const World::PlayerAvatar& avatar) {
+            Vec3 near = avatar.position;
+            near.y = std::clamp(aim.y, near.y, near.y + kBodyHeight);
+            return glm::distance(near, aim) < kSessionDigRadius + kBodyRadius;
+        };
+        if (fill && std::ranges::any_of(avatars, touched))
+            return Result::Occupied;
+        return session.EditTerrain(aim, kSessionDigRadius, fill) ? Result::Done
+                                                                 : Result::Unavailable;
+    }
+
+    Result Plant() const {
+        const auto found = std::ranges::find_if(species, [&](const auto& entry) {
+            return luminumbra::foliage::SpeciesId16(entry.id) == action.subject;
+        });
+        const auto* world = session.GetWorldSystem();
+        if (found == species.end() || !world)
+            return Result::Unsupported;
+        if (player.seeds == 0)
+            return Result::NoSeeds;
+        Vec3 at = aim;
+        at.y = world->GetTerrainHeightAt(at.x, at.z);
+        auto rng = luminumbra::core::DeterministicRng::seeded(
+            luminumbra::foliage::kPlantSeedOffset,
+            (std::uint64_t{std::bit_cast<std::uint32_t>(action.aim_mm[0])} << 32U) |
+                std::bit_cast<std::uint32_t>(action.aim_mm[2]),
+            tick);
+        FarmingController farm{.seeds = player.seeds};
+        if (farm.Seed(session.GetRegistry(), at, *found, rng, tick) == entt::null)
+            return Result::Unavailable;
+        --player.seeds;
+        return Result::Done;
+    }
+
+    Result Tend() const {
+        auto& registry = session.GetRegistry();
+        const auto plant = FarmingController::NearestPlant(registry, aim, kPlantRadius);
+        if (plant == entt::null)
+            return Result::NothingThere;
+        FarmingController farm{.seeds = player.seeds};
+        if (action.kind == Kind::Water)
+            return farm.Water(registry, plant) ? Result::Done : Result::Unavailable;
+        if (action.kind == Kind::Fertilize)
+            return farm.Fertilize(registry, plant) ? Result::Done : Result::Unavailable;
+        if (!farm.Harvest(registry, plant).harvestable)
+            return Result::NotRipe;
+        player.seeds = static_cast<std::uint16_t>(std::clamp(farm.seeds, 0, int{kMaxCount}));
+        player.harvests = std::min<std::uint16_t>(player.harvests + 1U, kMaxCount);
+        return Result::Done;
+    }
+
+    Result PickUp() const {
+        const auto place = FreePlace(player);
+        if (!place)
+            return Result::HandsFull;
+        const auto& store = session.GetGroundObjects();
+        constexpr auto kReach = static_cast<std::int64_t>(kItemRadius * 1000.0f);
+        auto best = kReach * kReach + 1;
+        std::uint64_t chosen = 0;
+        const auto visit = [&](const GroundObject& item) {
+            const std::int64_t x = item.x_mm - action.aim_mm[0];
+            const std::int64_t y = item.y_mm - action.aim_mm[1];
+            const std::int64_t z = item.z_mm - action.aim_mm[2];
+            if (std::max({std::abs(x), std::abs(y), std::abs(z)}) > kReach)
+                return;
+            const auto distance = x * x + y * y + z * z;
+            if (distance < best || (distance == best && item.id < chosen)) {
+                best = distance;
+                chosen = item.id;
+            }
+        };
+        // The aim is close to at most four regions.
+        std::vector<RegionKey> regions;
+        for (const auto x : {-kReach, kReach}) {
+            for (const auto z : {-kReach, kReach}) {
+                GroundObject probe;
+                probe.x_mm = action.aim_mm[0] + x;
+                probe.z_mm = action.aim_mm[2] + z;
+                const auto key = GroundObjectStore::region_of(probe);
+                if (std::ranges::find(regions, key) == regions.end())
+                    regions.push_back(key);
+            }
+        }
+        for (const auto& key : regions)
+            store.for_each_in_region(key, visit);
+        if (chosen == 0)
+            return Result::NothingThere;
+        player.items[*place] = session.TakeGroundObject(chosen);
+        if (!player.items[*place])
+            return Result::Unavailable;
+        if (!player.items[player.in_hand])
+            player.in_hand = *place;
+        return Result::Done;
+    }
+
+    Result Throw() const {
+        auto& held = player.items[player.in_hand];
+        if (!held)
+            return Result::NothingHeld;
+        auto item = *held;
+        item.x_mm = action.aim_mm[0];
+        item.y_mm = action.aim_mm[1];
+        item.z_mm = action.aim_mm[2];
+        if (!session.ReturnGroundObject(item))
+            return Result::Unavailable;
+        held.reset();
+        return Result::Done;
+    }
+
+    Result Equip() const {
+        if (action.subject >= player.items.size())
+            return Result::Unsupported;
+        if (!player.items[action.subject])
+            return Result::NothingHeld;
+        player.in_hand = static_cast<std::uint8_t>(action.subject);
+        return Result::Done;
+    }
+
+    Result Strike() const {
+        const World::SessionRoster::Entry* target = nullptr;
+        float best = kStrikeRadius;
+        for (const auto& entry : roster.entries()) {
+            Vec3 near = avatars[entry.avatar].position;
+            near.y = std::clamp(aim.y, near.y, near.y + kBodyHeight);
+            const float distance = glm::distance(near, aim);
+            if (entry.player == self.player || entry.suspended || distance >= best)
+                continue;
+            best = distance;
+            target = &entry;
+        }
+        if (!target)
+            return Result::NothingThere;
+        const Vec3 away = avatars[target->avatar].position - avatars[self.avatar].position;
+        const float length = std::sqrt(away.x * away.x + away.z * away.z);
+        if (length < 0.01f)
+            return Result::NothingThere;
+        const auto push = [&](float part) {
+            return static_cast<std::int32_t>(
+                std::lround(part / length * static_cast<float>(kStrikePush)));
+        };
+        return session.QueueBodyImpulse(target->body, {push(away.x), 0, push(away.z)}, tick)
+                   ? Result::Done
+                   : Result::Unavailable;
+    }
+
+    Result Run() const {
+        const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
+        if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
+            return Result::TooFar;
+        switch (action.kind) {
+            case Kind::Dig:
+            case Kind::Fill:
+                return EditGround(action.kind == Kind::Fill);
+            case Kind::Plant:
+                return Plant();
+            case Kind::Water:
+            case Kind::Fertilize:
+            case Kind::Harvest:
+                return Tend();
+            case Kind::PickUp:
+                return PickUp();
+            case Kind::Throw:
+                return Throw();
+            case Kind::Equip:
+                return Equip();
+            case Kind::Strike:
+                return Strike();
+        }
+        return Result::Unsupported;
+    }
+};
+} // namespace
+
+std::shared_ptr<const SessionSeeds>
+MakeSessionSeeds(const std::vector<luminumbra::foliage::SpeciesTemplate>& species) {
+    return std::make_shared<const SessionSeeds>(species, SpeciesDigest(species));
+}
+
+std::shared_ptr<const SessionSeeds> LoadSessionSeeds(const std::filesystem::path& directory) {
+    luminumbra::foliage::SpeciesRegistry species;
+    std::vector<std::string> errors;
+    species.LoadFromDirectory(directory, errors);
+    for (const auto& error : errors)
+        LUMINUMBRA_CORE_WARN("Session species: {}", error);
+    return MakeSessionSeeds(species.all());
+}
+
+SessionActions::SessionActions()
+    : m_seeds(MakeSessionSeeds({})) {}
+
+void SessionActions::SetSeeds(std::shared_ptr<const SessionSeeds> seeds) {
+    m_seeds = seeds ? std::move(seeds) : MakeSessionSeeds({});
+}
+
+void SessionActions::Apply(GameSession& session,
+                           std::span<const World::PlayerAvatar> avatars,
+                           const World::SessionRoster& roster,
+                           std::uint64_t player,
+                           std::uint64_t tick,
+                           const SessionAction& action) {
+    const auto* self = roster.Find(player);
+    if (!self || self->suspended || self->avatar >= avatars.size())
+        return;
+    auto& state = m_players[player];
+    if (action.sequence <= state.last_sequence)
+        return;
+    state.last_sequence = action.sequence;
+    state.last_kind = action.kind;
+    if (tick < state.ready_tick) {
+        state.last_result = Result::TooSoon;
+        return;
+    }
+    // A refused action takes its time too, so asking again and again cannot load the host.
+    state.ready_tick = tick + (action.kind == Kind::Strike ? kStrikeTicks : kActionTicks);
+    const Vec3 aim(static_cast<float>(action.aim_mm[0]) * 0.001f,
+                   static_cast<float>(action.aim_mm[1]) * 0.001f,
+                   static_cast<float>(action.aim_mm[2]) * 0.001f);
+    state.last_result =
+        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species}.Run();
+}
+
+void SessionActions::Depart(GameSession& session, std::uint64_t player, const Vec3& position) {
+    const auto found = m_players.find(player);
+    if (found == m_players.end())
+        return;
+    const auto aim = SessionActionAim(position);
+    for (auto& item : found->second.items) {
+        if (!item)
+            continue;
+        if (aim) {
+            item->x_mm = (*aim)[0];
+            item->y_mm = (*aim)[1];
+            item->z_mm = (*aim)[2];
+        }
+        if (!aim || !session.ReturnGroundObject(*item))
+            LUMINUMBRA_CORE_WARN("An item of a player that left could not be put down.");
+    }
+    m_players.erase(found);
+}
+
+const SessionActions::Player* SessionActions::Find(std::uint64_t player) const {
+    const auto found = m_players.find(player);
+    return found == m_players.end() ? nullptr : &found->second;
+}
+
+void SessionActions::Capture(std::string& bytes) const {
+    bytes.clear();
+    Put(bytes, m_seeds->digest);
+    Put(bytes, static_cast<std::uint32_t>(m_players.size()));
+    for (const auto& [id, player] : m_players) {
+        Put(bytes, id);
+        Put(bytes, player.last_sequence);
+        Put(bytes, static_cast<std::uint8_t>(player.last_kind));
+        Put(bytes, static_cast<std::uint8_t>(player.last_result));
+        Put(bytes, player.ready_tick);
+        Put(bytes, player.seeds);
+        Put(bytes, player.harvests);
+        Put(bytes, player.in_hand);
+        // One spare byte keeps the fixed part at 28.
+        Put(bytes, std::uint8_t{0});
+        for (const auto& item : player.items) {
+            Put(bytes, static_cast<std::uint8_t>(item.has_value()));
+            PutItem(bytes, item.value_or(GroundObject{}));
+        }
+    }
+}
+
+bool SessionActions::Restore(std::string_view bytes) {
+    std::size_t at = 0;
+    if (bytes.size() < 12 || Get<std::uint64_t>(bytes, at) != m_seeds->digest)
+        return false;
+    const auto count = Get<std::uint32_t>(bytes, at);
+    if (count > Net::kMaxSessionPlayers || bytes.size() != 12 + count * kPlayerBytes)
+        return false;
+    std::map<std::uint64_t, Player> players;
+    std::vector<std::uint64_t> items;
+    std::uint64_t previous = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto id = Get<std::uint64_t>(bytes, at);
+        Player player;
+        player.last_sequence = Get<std::uint32_t>(bytes, at);
+        const auto kind = Get<std::uint8_t>(bytes, at);
+        const auto result = Get<std::uint8_t>(bytes, at);
+        player.ready_tick = Get<std::uint64_t>(bytes, at);
+        player.seeds = Get<std::uint16_t>(bytes, at);
+        player.harvests = Get<std::uint16_t>(bytes, at);
+        player.in_hand = Get<std::uint8_t>(bytes, at);
+        if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
+            result > static_cast<std::uint8_t>(Result::Unsupported) || player.seeds > kMaxCount ||
+            player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
+            Get<std::uint8_t>(bytes, at) != 0)
+            return false;
+        previous = id;
+        player.last_kind = static_cast<Kind>(kind);
+        player.last_result = static_cast<Result>(result);
+        for (auto& slot : player.items) {
+            const auto present = Get<std::uint8_t>(bytes, at);
+            const auto item = GetItem(bytes, at);
+            if (present > 1 || (present == 0 && item != GroundObject{}) ||
+                (present == 1 && !GroundObjectStore::valid(item)))
+                return false;
+            if (present == 0)
+                continue;
+            items.push_back(item.id);
+            slot = item;
+        }
+        players.emplace(id, player);
+    }
+    std::ranges::sort(items);
+    if (std::ranges::adjacent_find(items) != items.end())
+        return false;
+    m_players = std::move(players);
+    return true;
+}
+
+} // namespace Luminumbra::world

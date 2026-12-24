@@ -1134,6 +1134,15 @@ public:
                                     Vec3 position,
                                     std::uint32_t despawn_after,
                                     std::uint32_t payload);
+    // Digs or fills a sphere of ground and lets the objects on it settle again. False when
+    // the ground is not available or stays as it was.
+    bool EditTerrain(const Vec3& centre, float radius, bool fill);
+    // Takes an object out of the world, for example into a player's hands. The caller keeps
+    // the record. Empty when there is no such object.
+    [[nodiscard]] std::optional<GroundObject> TakeGroundObject(std::uint64_t id);
+    // Puts a taken object back at its new position under its own id. It may lie down where a
+    // new one of its type could not be placed.
+    bool ReturnGroundObject(GroundObject object);
 
     // Fold only when enabled, inside the existing ecology hash slot.
     [[nodiscard]] std::string FoldClockIntoEcologyHash(const std::string& ecology_hash) const;

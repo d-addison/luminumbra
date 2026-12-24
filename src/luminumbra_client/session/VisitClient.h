@@ -7,6 +7,7 @@
 #include "VisitScreen.h"
 
 #include "app/PlayerStandIns.h"
+#include "luminumbra_common/world/SessionAction.h"
 
 #include <chrono>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace Luminumbra {
 namespace Client {
@@ -75,6 +77,22 @@ public:
     App::RemoteBody& TakeBody();
     void DropBody();
     [[nodiscard]] App::RemoteBody* body() const;
+
+    // Asks the host to change the world in front of the eye. `species` is for planting. False
+    // when there is nothing to ask for or enough requests wait.
+    bool Act(world::SessionActionKind kind,
+             const Vec3& eye,
+             const Vec3& front,
+             std::string_view species = {});
+    struct Answer {
+        world::SessionActionKind kind{};
+        world::SessionActionResult result{};
+        Vec3 at{0.0f};
+        std::string text; // for the player, or empty
+    };
+    [[nodiscard]] std::optional<Answer> TakeAnswer();
+    // What the player carries. Null before its first action.
+    [[nodiscard]] const world::SessionHands* hands() const;
 
     [[nodiscard]] std::string Activity() const;
     [[nodiscard]] std::optional<float> progress() const;

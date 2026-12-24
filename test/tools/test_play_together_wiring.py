@@ -72,7 +72,11 @@ class PlayTogetherWiring(unittest.TestCase):
         self.assertLess(game.index(visit), game.index("PrepareSimulationCollisions("))
         for change in ("TickSimulation", "->update(", "SetLocalPlayerSimulationPosition"):
             self.assertNotIn(change, visit)
-        self.assertRegex(self.main, r"if \(!gameSession\.visiting\(\)\) HandlePlayerVerbs\(")
+        # The keys ask the host. They never reach the verbs that change a world of one's own.
+        self.assertRegex(self.main, r"HandlePlayerVerbs\([^;]*"
+                                    r"gameSession\.visiting\(\) \? together\.get\(\) : nullptr")
+        verbs = between(self.main, "if (visit) {", "HandleTerraformVerbs(verbs);")
+        self.in_order(verbs, "HandleVisitVerbs(", "return;", "HandleFarmingVerbs(")
         self.assertRegex(self.main, r"if \(!gameSession\.visiting\(\)\) SpawnDebugGlassPanes\(")
 
     def test_quitting_a_visit_does_not_save_it(self):

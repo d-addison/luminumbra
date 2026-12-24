@@ -18,7 +18,7 @@
 namespace Luminumbra::Net {
 
 // Changes whenever a join frame or its meaning changes.
-inline constexpr std::uint16_t kSessionJoinVersion = 5;
+inline constexpr std::uint16_t kSessionJoinVersion = 6;
 // No request is larger, even with the most packages. A host can refuse a larger first frame
 // before it buffers anything.
 inline constexpr std::size_t kMaxSessionJoinRequestBytes =
