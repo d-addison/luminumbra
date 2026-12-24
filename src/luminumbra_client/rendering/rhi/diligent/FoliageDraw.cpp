@@ -3,6 +3,7 @@
 #include "../../SurfaceWeatherFrame.h"
 #include "../AsyncReadbackRing.h"
 #include "../SceneDraw.h"
+#include "BuiltinShaders.h"
 #include "FullscreenDevice.h"
 
 #include <cstddef>
@@ -16,26 +17,9 @@ constexpr std::uint32_t blade_vertices = 12;
 constexpr std::size_t ramp_words = 3; // Red, green and blue keys, packed.
 constexpr const char* ramp_name = "u_seasonRamps";
 
-// Diligent has no transform feedback, so the vertex stage stores the same eight numbers for
-// each vertex itself. It runs before the flip for Vulkan, so the position is that of OpenGL.
+// As in feedback_main in BuiltinShaders.h.
 constexpr std::uint32_t feedback_binding = 15;
 constexpr const char* feedback_first = "lumin_first";
-constexpr std::string_view feedback_main = R"(
-layout(std430, binding = 15) writeonly buffer LuminFeedback { float lumin_feedback[]; };
-uniform int lumin_first;
-void main() {
-    lumin_foliage_main();
-    int at = ((gl_InstanceID - lumin_first) * 12 + gl_VertexID) * 8;
-    lumin_feedback[at] = vs_out.worldPos.x;
-    lumin_feedback[at + 1] = vs_out.worldPos.y;
-    lumin_feedback[at + 2] = vs_out.worldPos.z;
-    lumin_feedback[at + 3] = vs_out.heightT;
-    lumin_feedback[at + 4] = gl_Position.x;
-    lumin_feedback[at + 5] = gl_Position.y;
-    lumin_feedback[at + 6] = gl_Position.z;
-    lumin_feedback[at + 7] = gl_Position.w;
-}
-)";
 
 const VertexLayout& blade_layout() {
     constexpr auto at = [](std::size_t offset) {
@@ -207,15 +191,11 @@ bool FullscreenDevice::add_foliage_feedback(ProgramHandle handle,
         error = "the vertex stage of this device cannot write to a buffer";
         return false;
     }
-    constexpr std::string_view entry = "void main()";
-    const auto main = vertex.rfind(entry);
-    if (!lookup(programs_, handle) || main == std::string_view::npos) {
+    const auto text = foliage_feedback_vertex(vertex);
+    if (!lookup(programs_, handle) || text.empty()) {
         error = "the plant program is not registered";
         return false;
     }
-    std::string text(vertex);
-    text.replace(main, entry.size(), "void lumin_foliage_main()");
-    text += feedback_main;
     auto source = to_vulkan(text, fragment, error);
     if (!source)
         return false;

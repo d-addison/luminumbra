@@ -1,5 +1,6 @@
 #include "../ImGuiOverlay.h"
 
+#include "../EmbeddedShaders.h"
 #include "../GraphicsDevice.h"
 #include "../UiBackend.h"
 #include "ResourceTable.h"
@@ -213,6 +214,10 @@ void ImGuiOverlay::draw(const ImDrawData& data, const ImDrawList& list) {
     }
     backend_.release_ui(mesh);
     handles_->retire(mesh);
+}
+
+EmbeddedShader imgui_shader() {
+    return {"imgui", vertex_source, fragment_source, {}};
 }
 
 } // namespace Luminumbra::Rendering::Rhi
