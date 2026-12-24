@@ -68,9 +68,11 @@ protected:
 };
 
 TEST_F(RhiVulkanProgram, DrawsLikeOpenGlAndFollowsReloads) {
-    const Rhi::SampledTexture inputs[] = {{"u_image", image("picture", pattern(5))}};
+    const Rhi::SampledTexture inputs[] = {
+        {.name = "u_image", .texture = image("picture", pattern(5)), .binding = 3}};
     const auto target_handle = output("copy");
     const auto draw = [&](const Shader& shader) {
+        shader.use();
         shader.setFloat("u_scale", .5f);
         return Rhi::current_device().graphics().draw_fullscreen(
             {.program = shader.handle(),
@@ -94,11 +96,12 @@ TEST_F(RhiVulkanProgram, DrawsLikeOpenGlAndFollowsReloads) {
     EXPECT_EQ(Rhi::Gl::program_name(shader->handle()), 0u) << "OpenGL has the program too";
     ASSERT_TRUE(shader->ValidateLayout(image_layout()));
     const auto compare = [&](const char* what) {
+        Pixels expected{};
         {
             const Rhi::DeviceScope gl_scope(opengl);
             ASSERT_TRUE(draw(*on_gl)) << what;
+            expected = gl_pixels();
         }
-        const auto expected = gl_pixels();
         expect_vertical_detail(expected, what);
         ASSERT_TRUE(draw(*shader)) << what << ": " << draws->last_refusal();
         expect_near(vulkan_pixels(*drawn), expected, 1, what);

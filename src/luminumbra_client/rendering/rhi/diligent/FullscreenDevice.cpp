@@ -866,6 +866,9 @@ bool FullscreenDevice::plan(const Draw& draw,
     step.outputs[0] = target.color;
     const auto* overlay = std::get_if<Overlay>(&draw.state);
     const auto* blend = std::get_if<Blend>(&draw.state);
+    // OpenGL would write them all. No pass needs that except to fill whole targets.
+    if (!target.more.empty() && !std::holds_alternative<ClearColor>(draw.state))
+        return refuse("this kind of draw writes one color image");
     if (!resolve_masks(draw.transparency, step.extent, blend || overlay, step))
         return false;
     if (blend) {
@@ -878,6 +881,12 @@ bool FullscreenDevice::plan(const Draw& draw,
                                   BLEND_FACTOR_ONE};
     } else if (std::holds_alternative<ClearColor>(draw.state)) {
         step.clears[0] = opaque_black;
+        for (std::size_t i = 0; i < target.more.size(); ++i) {
+            if (i + 1 >= max_outputs || step.outputs[i + 1])
+                return refuse("the target has too many color images");
+            step.outputs[i + 1] = target.more[i];
+            step.clears[i + 1] = opaque_black;
+        }
     } else if (std::holds_alternative<Presentation>(draw.state)) {
         step.clears[0] = opaque_black;
     } else if (overlay) {

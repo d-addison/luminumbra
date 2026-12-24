@@ -112,13 +112,15 @@ TEST_F(RhiVulkanRegistry, TargetsDrawLikeOpenGlBeforeAndAfterAResize) {
     const auto gl_shader = shader();
     ASSERT_TRUE(allocate(on_gl, width, height));
     ASSERT_TRUE(draw(*gl_shader, on_gl));
+    // Read before Vulkan is in use, because the reader works on the device in use.
+    const std::array pictures{std::pair{"color", gl_image(on_gl, "color")},
+                              std::pair{"place", gl_image(on_gl, "place")}};
 
     const Rhi::DeviceScope scope(*draws);
     const auto vulkan_shader = shader();
     const auto compare = [&] {
         ASSERT_TRUE(draw(*vulkan_shader, on_vulkan)) << draws->last_refusal();
-        for (const char* name : {"color", "place"}) {
-            const auto expected = gl_image(on_gl, name);
+        for (const auto& [name, expected] : pictures) {
             expect_vertical_detail(expected, name);
             EXPECT_EQ(Resources::texture_name(on_vulkan, name), 0u) << "OpenGL has it too";
             auto* texture = draws->texture(on_vulkan.texture(name));
@@ -128,6 +130,16 @@ TEST_F(RhiVulkanRegistry, TargetsDrawLikeOpenGlBeforeAndAfterAResize) {
     };
     ASSERT_TRUE(allocate(on_vulkan, width, height)) << draws->last_refusal();
     ASSERT_NO_FATAL_FAILURE(compare());
+    EXPECT_FALSE(draws->graphics().draw_fullscreen({.program = vulkan_shader->handle(),
+                                                    .resources = on_vulkan,
+                                                    .target = on_vulkan.fbo("both"),
+                                                    .width = width,
+                                                    .height = height,
+                                                    .geometry = quad,
+                                                    .state = Rhi::Blend::Additive,
+                                                    .binding_exit = Rhi::BindingExit::Unbind,
+                                                    .textures = inputs}))
+        << "only the first image would be drawn";
 
     const auto old_color = on_vulkan.texture("color");
     const auto old_depth = on_vulkan.renderbuffer("depth");
