@@ -1,6 +1,7 @@
 #include "AtlasGlowFixture.h"
 #include "RouteReadability.h"
 #include "core/Environment.h"
+#include "pass_resource_probe.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/passes/LightingPass.h"
@@ -192,9 +193,18 @@ TEST(RhiMigration, StaticAlphaAndIsolation) {
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &bound);
         ASSERT_NE(bound, 0);
         GBuffer target;
-        target.fbo_id = static_cast<GLuint>(bound);
-        target.position_texture = Panels::attachment(target.fbo_id, GL_COLOR_ATTACHMENT0);
-        target.authored_texture = Panels::attachment(target.fbo_id, GL_COLOR_ATTACHMENT5);
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        target.owner = &fixture_resources;
+        target.target = RenderProbe::Resources::import_target(
+            fixture_resources, "preview", static_cast<GLuint>(bound));
+        target.images[0] = RenderProbe::Resources::import_texture(
+            fixture_resources,
+            "position",
+            Panels::attachment(RenderProbe::Framebuffer(target), GL_COLOR_ATTACHMENT0));
+        target.images[6] = RenderProbe::Resources::import_texture(
+            fixture_resources,
+            "authored",
+            Panels::attachment(RenderProbe::Framebuffer(target), GL_COLOR_ATTACHMENT5));
         DiagnosticTargets targets;
         DiagnosticDrawTable table;
         GBufferDiagnosticCapture diagnostic(targets, table);
@@ -212,8 +222,14 @@ TEST(RhiMigration, StaticAlphaAndIsolation) {
         EXPECT_EQ(frame.draw_count, 4u);
         EXPECT_EQ(frame.index_count, 24u);
         draws += static_cast<unsigned>(frame.draw_count + ordinary.draw_count);
-        Panels::read_panels(
-            capture, label, height, target.fbo_id, targets, table, false, frame.depth32f);
+        Panels::read_panels(capture,
+                            label,
+                            height,
+                            RenderProbe::Framebuffer(target),
+                            targets,
+                            table,
+                            false,
+                            frame.depth32f);
         capture.plane(label + "_lit",
                       width,
                       height,
@@ -1183,7 +1199,7 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     } cleanup{resources, quad, buffer};
     constexpr unsigned width = 160, height = 120;
     CreateGBufferTargets(gbuffer, resources, width, height, true);
-    glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
     const GLfloat position[]{0, 0, -3, 0}, normal[]{.5f, 1, 0, 0}, albedo[]{.2f, .05f, .1f, .8f},
         material[]{0, 1, 0, 0}, authored[]{0, 0, 0, 1}, zero[]{0, 0, 0, 0}, depth[]{.03f};
     for (const auto& [attachment, value] : std::array<std::pair<GLint, const GLfloat*>, 6>{
@@ -1215,20 +1231,21 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     context.screen_width = width;
     context.screen_height = height;
     context.registry = &resources;
-    context.screen_quad_vao = quad;
-    context.gbuffer_position = adopt_texture(gbuffer.position_texture);
-    context.gbuffer_normal = adopt_texture(gbuffer.normal_texture);
-    context.gbuffer_albedo = adopt_texture(gbuffer.albedo_texture);
-    context.gbuffer_material = adopt_texture(gbuffer.material_texture);
-    context.gbuffer_depth = adopt_texture(gbuffer.depth_texture);
-    context.authored_surface = adopt_texture(gbuffer.authored_texture);
+    context.fullscreen.scene = resources.lit_scene();
+    context.fullscreen.quad = RenderProbe::Quad(context, quad);
+    context.gbuffer_position = gbuffer.position();
+    context.gbuffer_normal = gbuffer.normal();
+    context.gbuffer_albedo = gbuffer.albedo();
+    context.gbuffer_material = gbuffer.material();
+    context.fullscreen.sampled_depth = gbuffer.depth();
+    context.authored_surface = gbuffer.authored();
     context.sun.direction = glm::normalize(glm::vec3(.35f, -.55f, -.75f));
     context.sun.color = glm::vec3(1);
     context.sky_ambient_color = glm::vec3(.22f);
     const auto render = [&] {
         lighting.execute(context);
         std::array<GLubyte, 4> pixel{};
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(lighting.lighting_fbo()));
         glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return pixel;
@@ -1236,7 +1253,7 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     const auto baseline = render();
     context.snow_cover = 1;
     EXPECT_EQ(render(), baseline);
-    glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, zero);
+    glClearTexImage(RenderProbe::Name(gbuffer, gbuffer.authored()), 0, GL_RGBA, GL_FLOAT, zero);
     const auto legacy_snow = render();
     context.snow_cover = 0;
     EXPECT_NE(render(), legacy_snow);
@@ -1253,10 +1270,10 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     glTextureStorage2D(field, 1, GL_R32F, 1, 1);
     const float energy = 1;
     glClearTexImage(field, 0, GL_RED, GL_FLOAT, &energy);
-    context.aether_field = adopt_texture(field);
+    context.aether_field = RenderProbe::Texture(context, "aether_field", field);
     const auto field_pair = [&](float response, float radiance) {
         const GLfloat glow[]{radiance, 0, 0, 1 + response};
-        glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, glow);
+        glClearTexImage(RenderProbe::Name(gbuffer, gbuffer.authored()), 0, GL_RGBA, GL_FLOAT, glow);
         context.aether_active = false;
         auto off = render();
         context.aether_active = true;
@@ -1278,8 +1295,8 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
     // Controller-facing step risers and adjacent flat ground patches under
     // night sky and a roofed local lantern. Mark a full row on each side.
     using namespace Luminumbra::TestSupport;
-    glClearTexImage(gbuffer.authored_texture, 0, GL_RGBA, GL_FLOAT, authored);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_id);
+    glClearTexImage(RenderProbe::Name(gbuffer, gbuffer.authored()), 0, GL_RGBA, GL_FLOAT, authored);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(gbuffer));
     glEnable(GL_SCISSOR_TEST);
     glScissor(0, 0, width, height / 2);
     const GLfloat riser[]{.5f, .5f, 0, 0};
@@ -1291,7 +1308,8 @@ TEST_F(StaticPreviewRender, TerrainSnowPreservesAuthoredMaterialButStillAffectsL
         context.sky_ambient_color = glm::vec3(cave ? .01f : .12f);
         const auto route = [&](float reflectance) {
             const GLfloat stone[]{reflectance, reflectance, reflectance, .8f};
-            glClearTexImage(gbuffer.albedo_texture, 0, GL_RGBA, GL_FLOAT, stone);
+            glClearTexImage(
+                RenderProbe::Name(gbuffer, gbuffer.albedo()), 0, GL_RGBA, GL_FLOAT, stone);
             render();
             std::array<RoutePixel, width> top{}, edge{};
             glReadPixels(0, height / 2 + 1, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, top.data());

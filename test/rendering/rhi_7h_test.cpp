@@ -2,6 +2,7 @@
 #include "core/IsolationConfig.h"
 #include "core/PresentationClock.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
@@ -13,6 +14,7 @@
 #include "rendering/passes/WaterPass.h"
 #include "rendering/rhi/DrawResources.h"
 #include "rendering/rhi/ReadPixels.h"
+#include "rendering/rhi/gl/Resources.h"
 #include "rhi_migration_capture.h"
 
 #include <algorithm>
@@ -147,14 +149,15 @@ struct WaterScene {
         glBindVertexArray(0);
         glm::mat4 right(1);
         right[3][0] = 32;
-        input.draw_items = {{glm::mat4(1), mesh, 6},
-                            {glm::mat4(1), 0, 0},
-                            {glm::mat4(1), 0, std::numeric_limits<u32>::max()},
-                            {right, mesh, 6}};
+        const auto geometry = Rhi::Gl::Resources::import_geometry(resources, "water", mesh);
+        input.draw_items = {{glm::mat4(1), geometry, 6},
+                            {glm::mat4(1), {}, 0},
+                            {glm::mat4(1), {}, std::numeric_limits<u32>::max()},
+                            {right, geometry, 6}};
         ctx.registry = &resources;
         ctx.screen_width = 40;
         ctx.screen_height = 30;
-        ctx.screen_quad_vao = quad;
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad);
         ctx.sun.direction = glm::normalize(glm::vec3(0, -1, -1));
         ctx.sun.color = glm::vec3(1);
         ctx.sun.intensity = 1;
@@ -177,10 +180,8 @@ struct WaterScene {
         const auto& lit = lighting.lighting_fbo();
         ctx.internal_width = w;
         ctx.internal_height = h;
-        ctx.lit_scene = adopt_fbo(lit.fbo_id);
-        ctx.lit_scene_depth = {lit.depth_texture};
-        ctx.opaque_scene = adopt_texture(lit.opaque_color_texture);
-        ctx.gbuffer_depth = adopt_texture(gbuffer.gbuffer().depth_texture);
+        ctx.fullscreen.scene = lit.scene;
+        ctx.fullscreen.sampled_depth = gbuffer.gbuffer().depth();
         ctx.set_gbuffer_depth_contract(ladder,
                                        camera.GetProjectionMatrix(40, 30),
                                        ladder ? glm::vec2(.013f, -.009f) : glm::vec2(0));
@@ -204,7 +205,7 @@ struct WaterScene {
             pattern[4 * i + 2] = (i / w % 2 == 0) ? .625f : .25f;
             pattern[4 * i + 3] = 1;
         }
-        glTextureSubImage2D(lit.color_texture,
+        glTextureSubImage2D(RenderProbe::Name(lit, lit.scene.color),
                             0,
                             0,
                             0,
@@ -214,8 +215,9 @@ struct WaterScene {
                             GL_FLOAT,
                             pattern.data());
         lighting.copy_lighting_color_to_opaque_texture(ctx);
-        const auto snapshot = rgba<unsigned short>(lit.color_texture, w, h, GL_HALF_FLOAT);
-        glBindFramebuffer(GL_FRAMEBUFFER, lit.fbo_id);
+        const auto snapshot =
+            rgba<unsigned short>(RenderProbe::Name(lit, lit.scene.color), w, h, GL_HALF_FLOAT);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(lit));
         glViewport(0, 0, static_cast<int>(w), static_cast<int>(h));
         glDepthMask(GL_TRUE);
         glClearColor(.125f, .25f, .375f, .25f);
@@ -229,8 +231,13 @@ struct WaterScene {
         glClear(GL_DEPTH_BUFFER_BIT);
         glDisable(GL_SCISSOR_TEST);
         const float zero = 0;
-        glClearTexImage(ctx.gbuffer_depth.id, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &zero);
-        const auto before = rgba<unsigned short>(lit.color_texture, w, h, GL_HALF_FLOAT);
+        glClearTexImage(RenderProbe::Name(ctx, ctx.fullscreen.sampled_depth),
+                        0,
+                        GL_DEPTH_COMPONENT,
+                        GL_FLOAT,
+                        &zero);
+        const auto before =
+            rgba<unsigned short>(RenderProbe::Name(lit, lit.scene.color), w, h, GL_HALF_FLOAT);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, buffers[3]);
         glPixelStorei(GL_PACK_ALIGNMENT, 8);
         glPixelStorei(GL_PACK_ROW_LENGTH, 73);
@@ -252,8 +259,10 @@ struct WaterScene {
         EXPECT_EQ(state(GL_ACTIVE_TEXTURE), GL_TEXTURE5);
         EXPECT_EQ(static_cast<GLuint>(state(GL_TEXTURE_BINDING_2D)), water.underwater_texture());
         EXPECT_EQ(state(GL_VERTEX_ARRAY_BINDING), 0);
-        EXPECT_EQ(static_cast<GLuint>(state(GL_DRAW_FRAMEBUFFER_BINDING)), lit.fbo_id);
-        EXPECT_EQ(static_cast<GLuint>(state(GL_READ_FRAMEBUFFER_BINDING)), lit.fbo_id);
+        EXPECT_EQ(static_cast<GLuint>(state(GL_DRAW_FRAMEBUFFER_BINDING)),
+                  RenderProbe::Framebuffer(lit));
+        EXPECT_EQ(static_cast<GLuint>(state(GL_READ_FRAMEBUFFER_BINDING)),
+                  RenderProbe::Framebuffer(lit));
         EXPECT_TRUE(glIsEnabled(GL_CULL_FACE));
         EXPECT_FALSE(glIsEnabled(GL_BLEND));
         EXPECT_EQ(state(GL_DEPTH_WRITEMASK), GL_TRUE);
@@ -269,8 +278,10 @@ struct WaterScene {
         glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
         glPixelStorei(GL_PACK_SKIP_ROWS, 0);
 
-        const auto color = rgba<unsigned short>(lit.color_texture, w, h, GL_HALF_FLOAT);
-        const auto opaque = rgba<unsigned short>(lit.opaque_color_texture, w, h, GL_HALF_FLOAT);
+        const auto color =
+            rgba<unsigned short>(RenderProbe::Name(lit, lit.scene.color), w, h, GL_HALF_FLOAT);
+        const auto opaque =
+            rgba<unsigned short>(RenderProbe::Name(lit, lit.scene.opaque), w, h, GL_HALF_FLOAT);
         std::vector<float> depth(w * h);
         glReadPixels(0,
                      0,
@@ -353,7 +364,8 @@ void isolation(MigrationCapture& capture) {
     ASSERT_GT(pipeline.water_visibility_mask().visible_pixels_in_target(), 0u);
     plane(capture, "live_mask", 64, 48, "R8", pipeline.water_visibility_mask().pixels);
     const auto& lit = pipeline.lighting_fbo();
-    const auto live = rgba<unsigned short>(lit.color_texture, 64, 48, GL_HALF_FLOAT);
+    const auto live =
+        rgba<unsigned short>(RenderProbe::Name(lit, lit.scene.color), 64, 48, GL_HALF_FLOAT);
     plane(capture, "live_color", 64, 48, "RGBA16F", live);
     pipeline.set_isolation_config({.layer_mask = IsolationLayer::All & ~IsolationLayer::Water,
                                    .backdrop = BackdropMode::Scene});
@@ -361,7 +373,8 @@ void isolation(MigrationCapture& capture) {
     EXPECT_EQ(pipeline.get_last_render_pass_stats().water_draws, 0u);
     pipeline.set_isolation_config({});
     EXPECT_FALSE(pipeline.water_visibility_mask().valid());
-    const auto isolated = rgba<unsigned short>(lit.color_texture, 64, 48, GL_HALF_FLOAT);
+    const auto isolated =
+        rgba<unsigned short>(RenderProbe::Name(lit, lit.scene.color), 64, 48, GL_HALF_FLOAT);
     EXPECT_NE(live, isolated);
     plane(capture, "isolated_color", 64, 48, "RGBA16F", isolated);
     const auto& trace = pipeline.frame_stage_trace();
@@ -478,8 +491,9 @@ TEST(RhiMigration, WaterRejectsWritableSnapshot) {
     ASSERT_TRUE(scene.water.caustics_fbo());
     // A second import names the live writable attachment. Reject the entire
     // batch before changing the program, generating caustics or drawing.
-    scene.ctx.opaque_scene = adopt_texture(scene.lighting.lighting_fbo().color_texture);
-    glBindFramebuffer(GL_FRAMEBUFFER, scene.ctx.lit_scene.id);
+    scene.ctx.fullscreen.scene.opaque = scene.lighting.lighting_fbo().scene.color;
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      RenderProbe::Name(scene.ctx, scene.ctx.fullscreen.scene.target));
     glViewport(0, 0, 40, 30);
     glDisable(GL_DEPTH_TEST);
     glActiveTexture(GL_TEXTURE7);
@@ -530,11 +544,13 @@ TEST(RhiMigration, WaterRejectsInvalidMeshAndStaleInputs) {
     glVertexArrayVertexBuffer(scene.mesh, 0, scene.buffers[1], 0, 8);
     reject();
     glVertexArrayVertexBuffer(scene.mesh, 0, scene.buffers[1], 0, 12);
-    scene.ctx.fullscreen = Rhi::draw_inputs(scene.ctx, scene.resources).shared;
+    const auto stale = scene.ctx.fullscreen;
     scene.resize(40, 30, false);
+    const auto fresh = scene.ctx.fullscreen;
+    scene.ctx.fullscreen = stale;
     reject();
     // Rebuilding the context with the new generations permits the same meshes.
-    scene.ctx.fullscreen = {};
+    scene.ctx.fullscreen = fresh;
     EXPECT_EQ(scene.water.execute(scene.ctx, scene.input, scene.camera, true).water_draws, 2u);
     EXPECT_TRUE(scene.water.visibility_mask().valid());
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -546,7 +562,7 @@ TEST(RhiMigration, WaterReadRegionAndPackRestore) {
     WaterScene scene;
     scene.resize(40, 30, false);
     const auto target = scene.resources.lit_scene().target;
-    const auto fbo = scene.ctx.lit_scene.id;
+    const auto fbo = RenderProbe::Name(scene.ctx, scene.ctx.fullscreen.scene.target);
     const Rhi::ColorAttachment source{scene.resources, target};
     const Rhi::PixelRegion area{37, 29, {3, 1}};
     constexpr auto format = Rhi::PixelFormat::RGB8;

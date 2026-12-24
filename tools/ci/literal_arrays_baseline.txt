@@ -120,7 +120,6 @@ test/rendering/shader_scene_render_test.cpp vertices
 test/rendering/shader_scene_render_test.cpp vertices
 test/rendering/shader_uniform_lookup_test.cpp matrix3
 test/rendering/shader_uniform_lookup_test.cpp matrix4
-test/rendering/synthetic_mesh_fixture.cpp kIndices
 test/shield/height_sampling_equivalence_test.cpp kShippingPresets
 test/shield/height_sampling_equivalence_test.cpp xs
 test/shield/meshing_determinism_test.cpp samples

@@ -254,6 +254,9 @@ TEST_P(SimBudgetWorldParity, Populated3600TicksPreserveWorldHashAndReplayWork) {
         }
         const auto report = runner.RunFixedTicks(ticks);
         ASSERT_EQ(report.ticks_executed, ticks);
+        // Recorded in every pass, including the one whose hash is the baseline.
+        EXPECT_EQ(report.stage_telemetry.ticks, ticks);
+        EXPECT_EQ(report.stage_telemetry.regions_enabled, GetParam());
         // Oracle is the previous hard-coded order, repeated once per executed tick.
         Luminumbra::ExecutionTrace expected_schedule;
         for (std::uint64_t tick = 0; tick < ticks; ++tick) {
@@ -562,6 +565,7 @@ TEST_P(RegionalCadenceRunner, WorkloadReportsEachWaterTickAndEmitsFinalPublicati
     if (!empty.regional_cadence) {
         return;
     }
+    EXPECT_EQ(empty.stage_telemetry.ticks, 0u);
     EXPECT_EQ(empty.regional_cadence->observations, 0u);
     EXPECT_EQ(empty.regional_cadence->water_publications, 0u);
     S::SmokeRunResult run;
@@ -577,6 +581,14 @@ TEST_P(RegionalCadenceRunner, WorkloadReportsEachWaterTickAndEmitsFinalPublicati
         run.ticks = runner.RunFixedTicks(1);
         ASSERT_NO_FATAL_FAILURE(
             ExpectCurrentRegionalWater(run.ticks, *water, sources_before, tick));
+        const auto& stages = run.ticks.stage_telemetry;
+        EXPECT_EQ(stages.ticks, 1u);
+        EXPECT_EQ(stages[S::ServerStage::Water].work_total, water->cells_stepped_last_update());
+        EXPECT_DOUBLE_EQ(stages[S::ServerStage::Simulation].total_ms,
+                         run.ticks.timing.simulation_ms);
+        EXPECT_TRUE(stages.regions_enabled);
+        EXPECT_EQ(stages.regions.due_total, session->GetRegionSchedule().due.size());
+        EXPECT_GT(stages.regions.records_max, 0u);
         if (run.ticks.regional_cadence) {
             completed_cells += run.ticks.regional_cadence->water_completed_cells;
         }

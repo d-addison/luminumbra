@@ -16,6 +16,7 @@ layout (location = 6) out uvec4 gDiagnosticIds;
 uniform uvec4 u_diagnosticIds;
 #endif
 in vec3 worldPosition;
+in vec3 previousWorldPosition;
 in vec3 worldNormal;
 in vec3 viewPosition;
 in vec2 rawUv;
@@ -26,6 +27,10 @@ uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform bool u_mipDebug = false;
 uniform float u_snowCover = 0.0; // the lighting pass snows only surfaces without authored data
+uniform bool u_temporal = false;
+uniform mat4 u_prev_view_proj;
+uniform vec2 u_inv_screen_size;
+uniform vec2 u_jitter_ndc; // Raster offset removed from the current position.
 uniform float u_firstMip;
 uniform vec4 u_propState = vec4(0.0); // live char, ember glow, grime darkening, grime matting
 uniform sampler2D u_metallicRoughness;
@@ -228,8 +233,14 @@ void main() {
         float t = clamp(floor(max(mip, 0.0) + u_firstMip) / 8.0, 0.0, 1.0);
         gAlbedoRoughness.rgb = vec3(t, 1.0 - abs(2.0 * t - 1.0), 1.0 - t);
     }
-    // The first static profile has no temporal history; its caller refuses TAAU.
+    // World draws stand still, so only the camera moves them. Hosts without a
+    // temporal resolve keep the zero vector.
     gMotionVector = vec2(0.0);
+    if (u_temporal) {
+        vec2 current = gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 - u_jitter_ndc;
+        vec4 previous = u_prev_view_proj * vec4(previousWorldPosition, 1.0);
+        if (previous.w > 1e-5) gMotionVector = current - previous.xy / previous.w;
+    }
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor + ember * (1.0 - snow),
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.

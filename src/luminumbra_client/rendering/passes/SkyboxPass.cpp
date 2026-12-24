@@ -218,9 +218,16 @@ void SkyboxPass::execute_external(const RenderContext& ctx,
 bool SkyboxPass::execute_dome(const RenderContext& ctx,
                               const Camera& camera,
                               const CallerState& caller,
-                              GLuint target) {
+                              Rhi::TextureHandle target) {
     LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute_dome");
-    if (!target || !m_skybox_shader || !m_skybox_shader->IsValid() ||
+    if (!m_registry || ctx.registry != m_registry || !m_registry->valid(target) ||
+        (caller.target && !m_registry->valid(caller.target)) ||
+        (ctx.sky_lut_ready &&
+         (!m_registry->valid(ctx.sky_view) || !m_registry->valid(ctx.transmittance)))) {
+        invalidate_dome();
+        return false;
+    }
+    if (!m_skybox_shader || !m_skybox_shader->IsValid() ||
         !PerformanceLevers().Enabled(PerfLever::CloudReuse) || ctx.frozen_replay) {
         invalidate_dome();
         execute(ctx, camera, false, caller);
@@ -249,8 +256,8 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                       daylight ? 0.f : ctx.time_seconds,
                       glm::clamp(ResolveWeatherOvercast(weather), 0.f, 1.f),
                       ctx.sky_lut_ready,
-                      ctx.sky_view_lut.id,
-                      ctx.transmittance_lut.id,
+                      ctx.sky_view,
+                      ctx.transmittance,
                       cloud.scroll_offset,
                       cloud.coverage_amount,
                       cloud.biome_variation,
@@ -274,7 +281,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
                          bool draw_weather_overlay,
                          const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute");
-    if (!m_skybox_shader || !m_skybox_shader->IsValid())
+    if (ctx.registry != m_registry || !m_skybox_shader || !m_skybox_shader->IsValid() ||
+        (ctx.fullscreen.scene.target && !m_registry->valid(ctx.fullscreen.scene.target)))
         return;
     glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
                                                 (float)ctx.screen_width / (float)ctx.screen_height,
@@ -450,7 +458,9 @@ void SkyboxPass::execute_weather_overlay(const RenderContext& ctx,
         return;
     }
     // The pipeline has already copied the post-water scene to the opaque snapshot.
-    auto& registry = ctx.registry ? *ctx.registry : *m_registry;
+    if (!ctx.registry)
+        return;
+    auto& registry = *ctx.registry;
     const auto inputs = Rhi::draw_inputs(ctx, registry);
     const auto& [scene, depth, quad] = inputs.shared;
     if (!registry.valid(scene.target) || !registry.valid(scene.opaque) || !registry.valid(quad) ||

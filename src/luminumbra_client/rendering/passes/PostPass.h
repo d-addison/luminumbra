@@ -96,7 +96,9 @@ public:
         auto& registry = *ctx.registry;
         const auto inputs = ctx.fullscreen_inputs();
         if (!registry.valid(inputs.scene.target) || !registry.valid(inputs.scene.color) ||
-            !registry.valid(inputs.quad) || (ctx.offscreen_active && !registry.valid(destination)))
+            !registry.valid(inputs.quad) || destination != ctx.presentation ||
+            (inputs.sampled_depth && !registry.valid(inputs.sampled_depth)) ||
+            !ctx.presentation_valid())
             return false;
 
         const auto draw = [&](const BloomTargets::Level& level,

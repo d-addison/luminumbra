@@ -27,6 +27,7 @@
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_server/ServerStageTelemetry.h"
 #include "luminumbra_server/ServerStreamingBudget.h"
 #include "luminumbra_server/SimBudgetArtifact.h"
 #include "luminumbra_server/modes/JsonArtifact.h"
@@ -35,6 +36,7 @@
 namespace {
 using luminumbra::simulation::SimBudgetStage;
 using luminumbra::simulation::SimBudgetTelemetry;
+using luminumbra::simulation::SimRegionStage;
 
 TEST(JsonArtifact, SuccessfulWriteClosesAndPreservesPayload) {
     const Luminumbra::TestSupport::ScopedTempFile file("json_artifact_", ".json");
@@ -152,6 +154,94 @@ TEST(ServerTickTiming, ExclusiveSubsystemMeansAndCheckpointSurviveSmokeSerializa
     EXPECT_EQ(second.at("replay_checkpoint"), 4);
     EXPECT_EQ(second.at("body_step"), 0);
     EXPECT_EQ(second.at("other"), 1250);
+}
+
+TEST(ServerStageTelemetry, PercentilesAreNearestRankPerStage) {
+    using namespace Luminumbra::Server;
+    ServerStageSampler sampler(100);
+    ServerStageMs total{};
+    // Descending, so an unsorted summary would report the wrong ranks.
+    for (int tick = 100; tick >= 1; --tick) {
+        const ServerStageMs before = total;
+        total[static_cast<std::size_t>(ServerStage::Terrain)] += tick;
+        ServerStageWork work{};
+        work[static_cast<std::size_t>(ServerStage::Terrain)] = static_cast<std::uint64_t>(tick);
+        sampler.Record(before, total, work);
+    }
+    ServerStageTelemetry telemetry;
+    sampler.Summarize(telemetry);
+    EXPECT_EQ(telemetry.ticks, 100u);
+    const auto& terrain = telemetry[ServerStage::Terrain];
+    EXPECT_DOUBLE_EQ(terrain.p50_ms, 50);
+    EXPECT_DOUBLE_EQ(terrain.p95_ms, 95);
+    EXPECT_DOUBLE_EQ(terrain.p99_ms, 99);
+    EXPECT_DOUBLE_EQ(terrain.max_ms, 100);
+    EXPECT_DOUBLE_EQ(terrain.total_ms, 5050);
+    EXPECT_EQ(terrain.work_total, 5050u);
+    EXPECT_EQ(terrain.work_max, 100u);
+    EXPECT_DOUBLE_EQ(telemetry[ServerStage::Water].max_ms, 0);
+    EXPECT_EQ(telemetry[ServerStage::Water].work_total, 0u);
+}
+
+TEST(ServerStageTelemetry, StageOrderMatchesTheTimingTotals) {
+    using namespace Luminumbra::Server;
+    ServerTickTiming timing;
+    timing.physics_ms = 1;
+    timing.simulation_ms = 2;
+    timing.body_step_ms = 3;
+    timing.terrain_ms = 4;
+    timing.water_ms = 5;
+    timing.activation_ms = 6;
+    timing.replication_ms = 7;
+    timing.autosave_ms = 8;
+    EXPECT_EQ(timing.StageTotals(), (ServerStageMs{1, 2, 3, 4, 5, 6, 7, 8}));
+    EXPECT_EQ(kServerStageNames[static_cast<std::size_t>(ServerStage::Autosave)], "autosave");
+}
+
+// The runs report different times and counts, yet the verdict and hashes stay the same.
+TEST(ServerStageTelemetry, SmokeArtifactReportsStagesWithoutChangingTheVerdict) {
+    using namespace Luminumbra::Server;
+    const Luminumbra::TestSupport::ScopedTempFile file("stage_telemetry_", ".json");
+    ServerCliOptions options;
+    SmokeRunResult first, replay;
+    FixedSmokeInputs(0, options, first, replay);
+    options.artifact_path = file.Path().string();
+    const auto write = [&] {
+        EXPECT_EQ(WriteSmokeArtifact(options, first, replay), 0);
+        std::ifstream input(file.Path());
+        return nlohmann::json::parse(input);
+    };
+    const auto plain = write();
+    ASSERT_FALSE(plain.at("runs").at(0).contains("stage_telemetry"));
+
+    ServerStageSampler sampler(1);
+    sampler.Record({}, {1, 2, 3, 4, 5, 6, 7, 8}, {10, 20, 30, 40, 50, 60, 70, 80});
+    sampler.Summarize(first.ticks.stage_telemetry);
+    first.ticks.stage_telemetry.regions_enabled = true;
+    first.ticks.stage_telemetry.regions.Add(3, 9, 1, 12, 2);
+    first.ticks.stage_telemetry.regions.Add(5, 7, 0, 11, 0);
+    auto observed = write();
+    const auto telemetry = observed.at("runs").at(0).at("stage_telemetry");
+    EXPECT_EQ(telemetry.at("schema"), "luminumbra.server_stages.v1");
+    EXPECT_EQ(telemetry.at("ticks"), 1);
+    ASSERT_EQ(telemetry.at("stages").size(), kServerStageCount);
+    for (std::size_t i = 0; i < kServerStageCount; ++i) {
+        const auto& stage = telemetry.at("stages").at(std::string(kServerStageNames[i]));
+        for (const char* key : {"p50_ms", "p95_ms", "p99_ms", "max_ms", "total_ms"})
+            EXPECT_EQ(stage.at(key), static_cast<double>(i + 1)) << key;
+        EXPECT_EQ(stage.at("work_total"), 10 * (i + 1));
+        EXPECT_EQ(stage.at("work_max"), 10 * (i + 1));
+    }
+    const nlohmann::json regions = {{"due_total", 8},
+                                    {"due_max", 5},
+                                    {"work_total", 16},
+                                    {"work_max", 9},
+                                    {"transitions_total", 1},
+                                    {"records_max", 12},
+                                    {"rejected_total", 2}};
+    EXPECT_EQ(telemetry.at("regions"), regions);
+    observed.at("runs").at(0).erase("stage_telemetry");
+    EXPECT_EQ(observed, plain);
 }
 
 TEST(SimBudgetTelemetry, DisabledProductionArtifactMatchesDevelBytes) {
@@ -1169,6 +1259,40 @@ TEST(SimBudgetTelemetry, ArtifactSeparatesWorkTraceFromDurationDistribution) {
     EXPECT_EQ(plants.at("duration_ms").at("p99"), 2.0);
     EXPECT_TRUE(
         stages.at(static_cast<std::size_t>(SimBudgetStage::Animation)).at("duration_ms").is_null());
+}
+
+TEST(SimBudgetTelemetry, RegionStagesStayOutsideTheFrozenOrderAndAreEnforceable) {
+    SimBudgetTelemetry first;
+    SimBudgetTelemetry replay;
+    first.MeasureRegion(SimRegionStage::RegionalWater, 1, [] {}, [] { return std::uint64_t{9}; });
+    EXPECT_TRUE(first.RegionSamples().back().empty()) << "a disabled collector records nothing";
+    first.SetEnabled(true);
+    replay.SetEnabled(true);
+    nlohmann::json without_regions;
+    Luminumbra::Server::AppendSimBudgetArtifact(without_regions, first, replay);
+    EXPECT_FALSE(without_regions.at("sim_budget").contains("region_stages"));
+    first.RecordRegion(SimRegionStage::RegionalWater, 1, 4, 1.0);
+    first.RecordRegion(SimRegionStage::RegionalWater, 1, 3, 2.0);
+    EXPECT_FALSE(first.WorkMatches(replay));
+    replay.RecordRegion(SimRegionStage::RegionalWater, 1, 7, 50.0);
+    EXPECT_TRUE(first.WorkMatches(replay));
+    EXPECT_TRUE(first.StageOrder().empty());
+    nlohmann::json artifact;
+    Luminumbra::Server::AppendSimBudgetArtifact(artifact, first, replay);
+    const auto& block = artifact.at("sim_budget").at("region_stages");
+    EXPECT_EQ(block.at("schema"), "luminumbra.sim_region_stages.v1");
+    const auto& water =
+        block.at("stages").at(static_cast<std::size_t>(SimRegionStage::RegionalWater));
+    EXPECT_EQ(water.at("name"), "regional_water");
+    EXPECT_EQ(water.at("work_total"), 7);
+    EXPECT_EQ(water.at("duration_ms").at("maximum"), 3.0);
+    luminumbra::simulation::SimBudgetProfile profile;
+    profile.stage_max_work["regional_water"] = 7;
+    EXPECT_TRUE(Luminumbra::Server::EvaluateSimBudgetProfile(profile, first).violations.empty());
+    profile.stage_max_work["regional_water"] = 6;
+    EXPECT_EQ(Luminumbra::Server::EvaluateSimBudgetProfile(profile, first).violations.size(), 1u);
+    first.Clear();
+    EXPECT_TRUE(first.RegionSamples().back().empty());
 }
 
 TEST(SimBudgetTelemetry, BatchedTicksKeepAbsoluteIdsAndClearOnToggle) {

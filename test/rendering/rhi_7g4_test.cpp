@@ -2,6 +2,7 @@
 #include "TerrainCullingTestPeer.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rhi_7g_fixture.h"
 #include "synthetic_mesh_fixture.h"
@@ -77,7 +78,7 @@ struct MixedFrame : DeferredScene {
         : DeferredScene(output) {
         pass.init_skinned_mesh(input.root_path);
         luminumbra::test::WriteTwoBoneMesh(asset.Path());
-        ctx.skinned_textures = {layers};
+        ctx.skinned_textures = RenderProbe::Array(*ctx.registry, "skinned_textures", layers);
         ctx.skinned_albedo_layer = 0;
         ctx.skinned_normal_layer = 1;
     }

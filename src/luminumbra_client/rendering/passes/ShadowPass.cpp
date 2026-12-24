@@ -164,8 +164,8 @@ ShadowPass::execute(const RenderContext& ctx,
     if (held) {
         input.held_items->plan_held_shadows(render_cascade, light_space_matrices);
     }
-    const bool have_glass = input.glass_items && !input.glass_items->empty() &&
-                            input.glass_vao != 0 && m_tint_shader && m_tint_shader->IsValid();
+    const bool have_glass = input.glass_items && !input.glass_items->empty() && input.pane &&
+                            m_tint_shader && m_tint_shader->IsValid();
     std::array<Rhi::ShadowLayer, ShadowMap::CASCADE_COUNT> layers{};
     bool cast = false;
     for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {

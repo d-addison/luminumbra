@@ -51,7 +51,9 @@ struct PropSurfaceState {
     float grime = 0;
 
     [[nodiscard]] constexpr bool Valid() const {
-        const auto unit = [](float value) { return value >= 0 && value <= 1; };
+        const auto unit = [](float value) {
+            return value >= 0 && value <= 1;
+        };
         return unit(char_fraction) && unit(ember_glow) && unit(grime);
     }
     bool operator==(const PropSurfaceState&) const = default;

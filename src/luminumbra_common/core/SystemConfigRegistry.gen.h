@@ -46,7 +46,7 @@
 // PARAM(enum, owner, "json_name", is_vec3, default_scalar, vx, vy, vz)
 #define LUMIN_CONFIG_PARAM_TABLE(PARAM) \
   PARAM(PlantMutationRate, SimPlantGrowth, "mutation_rate", false, 0.05f, 0.0f, 0.0f, 0.0f) \
-  PARAM(MoonlightStrength, RenderMoonlight, "strength", false, 0.0f, 0.0f, 0.0f, 0.0f) \
+  PARAM(RetiredMoonlightStrength, RenderMoonlight, "retired_strength", false, 0.0f, 0.0f, 0.0f, 0.0f) \
   PARAM(MoonlightColor, RenderMoonlight, "color", true, 0.0f, 0.6f, 0.7f, 1.0f) \
   PARAM(EcoEnergyDrain, SimEcology, "energy_drain_per_second", false, 0.006f, 0.0f, 0.0f, 0.0f) \
   PARAM(EcoEnergyRestRecover, SimEcology, "energy_rest_recover", false, 0.08f, 0.0f, 0.0f, 0.0f) \

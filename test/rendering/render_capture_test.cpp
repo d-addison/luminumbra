@@ -2323,15 +2323,17 @@ TEST(RenderGraph, WeatherSnapshotFollowsTheOverlay) {
 // Transient target pool: lifetimes come from the declared reads/writes and the schedule, same-shape
 // targets with disjoint lifetimes share a slot, and history targets never do.
 namespace {
-Luminumbra::Rendering::TransientTargetDesc TransientTarget(const char* resource,
-                                                           std::uint32_t format = 0x822Du,
-                                                           std::uint32_t width = 64,
-                                                           bool history = false) {
+using Luminumbra::Rendering::Rhi::StorageFormat;
+Luminumbra::Rendering::TransientTargetDesc
+TransientTarget(const char* resource,
+                StorageFormat format = StorageFormat::R16F,
+                std::uint32_t width = 64,
+                bool history = false) {
     Luminumbra::Rendering::TransientTargetDesc target;
     target.resource = resource;
     target.shape.width = width;
     target.shape.height = 32;
-    target.shape.internal_format = format;
+    target.shape.format = format;
     target.bytes = static_cast<std::size_t>(width) * 32u * 2u;
     target.history = history;
     return target;
@@ -2418,13 +2420,18 @@ TEST(TransientTargetPool, DifferentShapesNeverShare) {
     namespace R = Luminumbra::Rendering;
     const R::RenderGraph g = TransientChainGraph();
     const R::TransientTargetPlan format = R::PlanTransientTargets(
-        g, g.schedule(), {TransientTarget("A", 0x822Du), TransientTarget("B", 0x881Au)});
+        g,
+        g.schedule(),
+        {TransientTarget("A", StorageFormat::R16F), TransientTarget("B", StorageFormat::RGBA16F)});
     EXPECT_EQ(format.slots.size(), 2u);
-    const R::TransientTargetPlan extent = R::PlanTransientTargets(
-        g, g.schedule(), {TransientTarget("A", 0x822Du, 64), TransientTarget("B", 0x822Du, 128)});
+    const R::TransientTargetPlan extent =
+        R::PlanTransientTargets(g,
+                                g.schedule(),
+                                {TransientTarget("A", StorageFormat::R16F, 64),
+                                 TransientTarget("B", StorageFormat::R16F, 128)});
     EXPECT_EQ(extent.slots.size(), 2u);
     R::TransientTargetDesc filtered = TransientTarget("B");
-    filtered.shape.min_filter = 0x2601u;
+    filtered.shape.min_filter = R::Rhi::SamplerFilter::Linear;
     const R::TransientTargetPlan filter =
         R::PlanTransientTargets(g, g.schedule(), {TransientTarget("A"), filtered});
     EXPECT_EQ(filter.slots.size(), 2u);
@@ -2435,7 +2442,9 @@ TEST(TransientTargetPool, HistoryAndCrossFrameTargetsStayPermanent) {
     const R::RenderGraph g = TransientChainGraph();
     // Declared history: never pooled, even though its scheduled span is disjoint from A.
     const R::TransientTargetPlan declared = R::PlanTransientTargets(
-        g, g.schedule(), {TransientTarget("A"), TransientTarget("B", 0x822Du, 64, true)});
+        g,
+        g.schedule(),
+        {TransientTarget("A"), TransientTarget("B", StorageFormat::R16F, 64, true)});
     EXPECT_EQ(declared.stats().pooled_targets, 0u);
     EXPECT_EQ(declared.slot_of("B"), -1);
     const std::vector<std::string> permanent = {"B"};
@@ -2471,11 +2480,12 @@ TEST(TransientTargetPool, CanonicalGraphLetsGlassRevealReuseTheSsaoRawTexture) {
     const R::RenderGraph g = R::BuildLuminumbraFrameGraph();
     const std::vector<std::string> order = g.schedule();
     const auto r16f = [](const char* name) {
-        return TransientTarget(name, 0x822Du, 1920);
+        return TransientTarget(name, StorageFormat::R16F, 1920);
     };
-    R::TransientTargetDesc accum = TransientTarget("oit.accum", 0x881Au, 1920);
-    R::TransientTargetDesc scatter = TransientTarget("froxel.scatter", 0x881Au, 160);
-    R::TransientTargetDesc integrated = TransientTarget("froxel.integrated", 0x881Au, 160);
+    R::TransientTargetDesc accum = TransientTarget("oit.accum", StorageFormat::RGBA16F, 1920);
+    R::TransientTargetDesc scatter = TransientTarget("froxel.scatter", StorageFormat::RGBA16F, 160);
+    R::TransientTargetDesc integrated =
+        TransientTarget("froxel.integrated", StorageFormat::RGBA16F, 160);
     const R::TransientTargetPlan plan = R::PlanTransientTargets(
         g,
         order,
@@ -2596,21 +2606,22 @@ TEST(TransientTargetPool, CheckedPlanRefusesInsteadOfAliasing) {
 TEST(TransientTargetPool, CanonicalGraphDeclaresMoreTargetsThanItAllocates) {
     namespace R = Luminumbra::Rendering;
     const auto graph = R::BuildLuminumbraFrameGraph();
-    auto accum = TransientTarget("oit.accum", 0x881Au, 1920);
+    auto accum = TransientTarget("oit.accum", StorageFormat::RGBA16F, 1920);
     accum.bytes *= 4u; // RGBA16F rather than R16F.
-    auto scatter = TransientTarget("froxel.scatter", 0x881Au, 160);
+    auto scatter = TransientTarget("froxel.scatter", StorageFormat::RGBA16F, 160);
     scatter.shape.height = 90;
     scatter.shape.depth = 64;
     scatter.bytes = 160u * 90u * 64u * 8u;
     auto integrated = scatter;
     integrated.resource = "froxel.integrated";
-    const auto raw = TransientTarget("ssao.raw", 0x822Du, 1920);
-    const std::vector<R::TransientTargetDesc> targets{raw,
-                                                      TransientTarget("ssao.blur", 0x822Du, 1920),
-                                                      accum,
-                                                      TransientTarget("oit.reveal", 0x822Du, 1920),
-                                                      scatter,
-                                                      integrated};
+    const auto raw = TransientTarget("ssao.raw", StorageFormat::R16F, 1920);
+    const std::vector<R::TransientTargetDesc> targets{
+        raw,
+        TransientTarget("ssao.blur", StorageFormat::R16F, 1920),
+        accum,
+        TransientTarget("oit.reveal", StorageFormat::R16F, 1920),
+        scatter,
+        integrated};
     const auto plan = R::PlanTransientTargetsChecked(graph, graph.schedule(), targets);
     const auto stats = plan.stats();
     EXPECT_TRUE(plan.violations.empty());
@@ -2646,10 +2657,11 @@ TEST(TransientTargetPool, CanonicalPlannerInvariantsAcrossShapesAndHistory) {
         for (std::size_t i = 0; i < names.size(); ++i) {
             const unsigned choice = choices % 4u;
             choices /= 4u;
-            targets.push_back(TransientTarget(names[i].c_str(),
-                                              (choice & 1u) ? 0x881Au : 0x822Du,
-                                              (choice & 1u) ? 128u : 64u,
-                                              (choice & 2u) != 0));
+            targets.push_back(
+                TransientTarget(names[i].c_str(),
+                                (choice & 1u) ? StorageFormat::RGBA16F : StorageFormat::R16F,
+                                (choice & 1u) ? 128u : 64u,
+                                (choice & 2u) != 0));
         }
         const auto plan = R::PlanTransientTargets(graph, order, targets);
         ASSERT_TRUE(R::VerifyTransientTargetPlan(graph, order, targets, plan).empty());
@@ -2679,20 +2691,27 @@ TEST(TransientTargetPool, TrackerKeepsTheHighWaterMarkAcrossReplans) {
     R::TransientPoolTracker tracker;
     EXPECT_EQ(tracker.stats().high_water_pooled_bytes, 0u);
     EXPECT_EQ(tracker.stats().high_water_physical_bytes, 0u);
-    const R::TransientTargetPlan large = R::PlanTransientTargets(
-        g, g.schedule(), {TransientTarget("A", 0x822Du, 256), TransientTarget("B", 0x822Du, 256)});
+    const R::TransientTargetPlan large =
+        R::PlanTransientTargets(g,
+                                g.schedule(),
+                                {TransientTarget("A", StorageFormat::R16F, 256),
+                                 TransientTarget("B", StorageFormat::R16F, 256)});
     tracker.record(large);
     EXPECT_EQ(tracker.stats().pooled_bytes, 256u * 32u * 2u);
     // A smaller extent after a resize lowers the live bytes but not the high-water mark.
-    const R::TransientTargetPlan shrunk_plan = R::PlanTransientTargets(
-        g, g.schedule(), {TransientTarget("A", 0x822Du, 64), TransientTarget("B", 0x822Du, 64)});
+    const R::TransientTargetPlan shrunk_plan =
+        R::PlanTransientTargets(g,
+                                g.schedule(),
+                                {TransientTarget("A", StorageFormat::R16F, 64),
+                                 TransientTarget("B", StorageFormat::R16F, 64)});
     tracker.record(shrunk_plan);
     EXPECT_EQ(tracker.stats().pooled_bytes, 64u * 32u * 2u);
     EXPECT_EQ(tracker.stats().high_water_pooled_bytes, 256u * 32u * 2u);
     EXPECT_EQ(tracker.stats().physical_bytes, 64u * 32u * 2u);
     EXPECT_EQ(tracker.stats().high_water_physical_bytes, 256u * 32u * 2u);
-    tracker.record(R::RefuseUnsafeTransientPlan(
-        {TransientTarget("A", 0x822Du, 256), TransientTarget("B", 0x822Du, 256)}, {"refused"}));
+    tracker.record(R::RefuseUnsafeTransientPlan({TransientTarget("A", StorageFormat::R16F, 256),
+                                                 TransientTarget("B", StorageFormat::R16F, 256)},
+                                                {"refused"}));
     EXPECT_EQ(tracker.stats().high_water_physical_bytes, 2u * 256u * 32u * 2u);
     tracker.record(shrunk_plan);
     EXPECT_EQ(tracker.stats().high_water_physical_bytes, 2u * 256u * 32u * 2u);

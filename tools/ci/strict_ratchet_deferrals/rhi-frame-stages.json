@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "aab432b56a9820a7d69a1aeca9e7caadd8783b6b940629efea9d6322540d8e23",
+  "reason": "The client and test manifests select all compilation units. The integration queue covers compiler diagnostics for frame stages, preview targets and their rendering fixtures."
+}

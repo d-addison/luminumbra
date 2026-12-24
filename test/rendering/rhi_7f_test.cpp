@@ -1,12 +1,14 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "compute_readback.h"
 #include "foliage_rebuild_fixture.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/LightingPass.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rendering/rhi/FoliageDraw.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -153,12 +155,13 @@ void main() { color = vec4(.75, .25, .5, 1); })");
         width = ctx.internal_width = ctx.screen_width / scale;
         height = ctx.internal_height = ctx.screen_height / scale;
         lighting.init_lighting_fbo(registry, width, height);
-        ctx.lit_scene = adopt_fbo(lighting.lighting_fbo().fbo_id);
-        ASSERT_NE(ctx.lit_scene.id, 0u);
+        ctx.registry = &registry;
+        ctx.fullscreen.scene = lighting.lighting_fbo().scene;
+        ASSERT_NE(RenderProbe::Name(ctx, ctx.fullscreen.scene.target), 0u);
     }
     void frame(FoliagePass& pass, const std::string& label, bool external = false) {
         SCOPED_TRACE(label);
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
         glClearColor(0, 0, 0, 0);
         glClearDepth(0);
@@ -179,7 +182,7 @@ void main() { color = vec4(.75, .25, .5, 1); })");
         glDepthMask(GL_FALSE);
         const auto before = BladeProbe::draws;
         BladeProbe::next = 0;
-        ctx.registry = external ? nullptr : &registry;
+        ctx.registry = &registry;
         if (external) {
             glDisable(GL_CULL_FACE);
             pass.execute_external(ctx, camera);
@@ -191,9 +194,12 @@ void main() { color = vec4(.75, .25, .5, 1); })");
         EXPECT_EQ(glIsEnabled(GL_CULL_FACE), external ? GL_FALSE : GL_TRUE);
         if (pass.enabled()) {
             EXPECT_GT(BladeProbe::draws, before);
-            EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING), static_cast<GLint>(ctx.lit_scene.id));
-            EXPECT_EQ(state(GL_READ_FRAMEBUFFER_BINDING), static_cast<GLint>(ctx.lit_scene.id));
-            EXPECT_EQ(state(GL_CURRENT_PROGRAM), static_cast<GLint>(pass.shader()->Id()));
+            EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING),
+                      static_cast<GLint>(RenderProbe::Name(ctx, ctx.fullscreen.scene.target)));
+            EXPECT_EQ(state(GL_READ_FRAMEBUFFER_BINDING),
+                      static_cast<GLint>(RenderProbe::Name(ctx, ctx.fullscreen.scene.target)));
+            EXPECT_EQ(state(GL_CURRENT_PROGRAM),
+                      static_cast<GLint>(RenderProbe::Program(pass.shader()->handle())));
             EXPECT_EQ(state(GL_VERTEX_ARRAY_BINDING), 0);
             EXPECT_EQ(state(GL_DRAW_INDIRECT_BUFFER_BINDING), 0);
             EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
@@ -208,7 +214,8 @@ void main() { color = vec4(.75, .25, .5, 1); })");
         } else {
             EXPECT_EQ(BladeProbe::draws, before);
             EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING), 0);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.lit_scene.id);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER,
+                              RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         }
         std::vector<std::uint16_t> color(width * height * 4);
         std::vector<float> depth(width * height);
@@ -665,10 +672,10 @@ TEST(FoliageDraw, UnsupportedFeedbackKeepsIndirectRenderingLive) {
     // The pipeline captures a quad for later fullscreen draws. The foliage
     // context carries just the lighting target and must leave that quad live.
     scene.ctx.registry = &scene.registry;
-    scene.ctx.screen_quad_vao = scene.vao;
+    scene.ctx.fullscreen.quad = RenderProbe::Quad(scene.ctx, scene.vao);
     const auto quad = scene.ctx.fullscreen_inputs().quad;
     ASSERT_TRUE(scene.registry.valid(quad));
-    scene.ctx.screen_quad_vao = 0;
+    scene.ctx.fullscreen.quad = {};
     scene.frame(pass, "unsupported");
     EXPECT_TRUE(scene.registry.valid(quad));
     EXPECT_EQ(pass.vertex_submission_frame(1), 0u);

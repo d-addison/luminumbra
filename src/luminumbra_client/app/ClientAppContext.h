@@ -14,7 +14,9 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
+#include "app/GaitRig.h"
 #include "app/PhotoEnvironment.h"
+#include "app/WorldKits.h"
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
@@ -24,6 +26,7 @@
 #include "luminumbra_common/game/Objectives.h"
 #include "luminumbra_common/game/PhotoMode.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "rendering/EffectHost.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/LiveStrikeTracker.h"
 #include "rendering/ScentFieldRenderMirror.h"
@@ -33,6 +36,7 @@
 #include <glm/glm.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -102,13 +106,14 @@ struct HudState {
     // binding.
     bool paused = false; //  in-game pause overlay active
     int rebindCaptureAction = -1;
+    std::string rebindStatus; // why the last rebind was refused; empty otherwise
     //  player farming state. The controller holds the seed/harvest inventory;
     // the species registry is loaded once for player seeding. Interactive-only
     // (never touched by gates).
     luminumbra::foliage::FarmingController farming;
     FarmSpeciesCache farmSpecies;
-    // Player-selected species to plant (index into farmSpecies.all; V cycles
-    // it). So FarmPlant isn't hard-coded to wheat — the player picks
+    // Player-selected species to plant (index into farmSpecies.all;
+    // FarmCycleSpecies cycles it). So FarmPlant isn't hard-coded to wheat — the player picks
     // oak/wheat/etc. from the data-driven registry.
     int farmSelectedSpecies = 0;
 };
@@ -196,6 +201,9 @@ struct CaptureModes {
     // render/streaming paths instead of the gate-mode paths a scenario
     // normally forces.
     bool play_paths = false;
+    // --effect-heat-shimmer or scene-config "heat_shimmer": warm haze over sunlit
+    // ground. Off until the owner approves the look.
+    bool heat_shimmer = false;
     // --profile-fly <seconds> drives the player FORWARD at a constant noclip
     // speed in NORMAL-PLAY mode (no scenario, no gate-mode). 0 = off.
     double profile_fly_seconds = 0.0;
@@ -308,6 +316,7 @@ struct ForagerRenderState {
     std::unordered_map<std::uint32_t, float> cellHeight;
     float forageLog = 0.0f;
     std::uint32_t lastDeliveries = 0;
+    double antTime = 0.0; // drawn walk clock; stops while the game is paused
     bool scentDecalInitialized = false;
     bool scentDecal = true;
     Luminumbra::Rendering::ScentFieldRenderMirror scentMirror;
@@ -330,8 +339,10 @@ struct ProfileFlyState {
 // One-time live-world dressing state. Skeleton and clip addresses remain
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
-    luminumbra::animation::Skeleton wildlifeSkeleton;
-    luminumbra::animation::AnimationClip wildlifeIdle;
+    GaitRig wildlife; // empty until the ambient animals of normal play are loaded
+    // Animals come from the session's founder list instead of the ambient ring.
+    bool regionalWildlife = false;
+    std::size_t wildlifeCursor = 0;
     bool dispatched = false;
 };
 
@@ -430,7 +441,9 @@ struct ClientAppContext {
     ProfileFlyState profileFly;
     WorldDressingState worldDressing;
     LiveWeatherState weather;
+    Luminumbra::Rendering::EffectHost effects;
     FoliageRenderState foliage;
+    Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;
     SceneCaptureState sceneCapture;
     RuntimeTelemetryState telemetry;

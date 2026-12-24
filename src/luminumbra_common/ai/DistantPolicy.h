@@ -5,10 +5,12 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -72,6 +74,13 @@ public:
     [[nodiscard]] bool
     TryAdd(DistantPopulation& counts, std::uint16_t species, std::int32_t x, std::int32_t z) const;
 
+    // Absent keeps manual admission. An explicit empty list requests notifications only.
+    static constexpr std::uint32_t kMaxFounders = 8;
+    using FounderList = std::vector<std::uint16_t>;
+    [[nodiscard]] const std::optional<FounderList>& Founders() const {
+        return m_founders;
+    }
+
     // Three fixed-width hex digests in policy, species manifest, population order.
     [[nodiscard]] const std::string& Identity() const {
         return m_identity;
@@ -103,6 +112,7 @@ private:
     std::map<std::uint16_t, Entry> m_entries;
     std::map<std::uint16_t, std::pair<std::string, DistantPlantRules>> m_plants;
     PopulationLimits m_limits{};
+    std::optional<FounderList> m_founders;
     std::string m_identity;
     bool m_authored = false;
 };

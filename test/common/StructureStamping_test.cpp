@@ -230,6 +230,62 @@ TEST(StructureStampingTest, CairnStoneVoxelsAppearInChunk) {
     EXPECT_TRUE(any_stone_vertex) << "expected a Stone-classified mesh vertex on the cairn";
 }
 
+TEST(StructureStampingTest, PiecesNameTheStampedStoneUntilItIsDug) {
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, FixedParams(), kSeed);
+    const auto cairn = LoadCairn();
+    ASSERT_TRUE(cairn.ok());
+    const auto site = FindInteriorCairnSite(cairn);
+    ASSERT_TRUE(site.has_value());
+    if (!site.has_value())
+        return;
+    const int x = site->origin.x;
+    const int z = site->origin.z;
+    const auto find = [&] {
+        std::optional<Systems::SHIELD_WorldSystem::StructurePieceView> found;
+        for (const auto& placed : world.StructurePieces(x, z, x + 1, z + 1))
+            if (placed.pool->type == "cairn" && placed.origin.x == x && placed.origin.z == z)
+                found = placed;
+        return found;
+    };
+    const auto piece = find();
+    ASSERT_TRUE(piece.has_value());
+    if (!piece.has_value())
+        return;
+    EXPECT_TRUE(piece->intact);
+
+    const auto coords = Systems::SHIELD_WorldSystem::world_to_chunk_coords(Vec3(piece->origin));
+    const auto chunk = std::make_shared<Chunk>(coords);
+    world.GenerateChunkData(*chunk, 1);
+    const IVec3 base = coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+    std::size_t checked = 0;
+    for (const auto& box : piece->piece->boxes)
+        for (int dz = 0; dz < box.size.z; ++dz)
+            for (int dy = 0; dy < box.size.y; ++dy)
+                for (int dx = 0; dx < box.size.x; ++dx) {
+                    const IVec3 local = piece->origin + box.min + IVec3(dx, dy, dz) - base;
+                    if (local.y > CHUNK_SIZE_Y)
+                        continue; // Stamped into the chunk above.
+                    const auto index = static_cast<std::size_t>(local.x) +
+                                       static_cast<std::size_t>(CHUNK_SIZE_X + 1) *
+                                           (static_cast<std::size_t>(local.y) +
+                                            static_cast<std::size_t>(CHUNK_SIZE_Y + 1) *
+                                                static_cast<std::size_t>(local.z));
+                    EXPECT_EQ(chunk->material_data.at(index), 1);
+                    EXPECT_LT(chunk->sdf_data.at(index), 0.0f);
+                    ++checked;
+                }
+    EXPECT_GE(checked, 9u); // At least the whole lowest layer.
+
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    ASSERT_GT(world.EditTerrainVoxel(Vec3(piece->origin), 1.2f, false, nullptr), 0);
+    const auto dug = find();
+    ASSERT_TRUE(dug.has_value());
+    if (dug.has_value()) {
+        EXPECT_FALSE(dug->intact);
+        EXPECT_EQ(dug->id, piece->id);
+    }
+}
+
 TEST(StructureStampingTest, MiningClearsStructureVoxel) {
     Systems::TerrainGenParams params = FixedParams();
     Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, kSeed);

@@ -184,15 +184,14 @@ bool CaptureFog(const CoverageSink& write,
                 GLuint program,
                 const RenderContext& context,
                 GLuint froxel) {
-    if (context.screen_quad_vao == 0 || glIsVertexArray(context.screen_quad_vao) != GL_TRUE) {
+    const auto quad = Resources::name(context.registry, context.fullscreen.quad);
+    if (!quad || glIsVertexArray(quad) != GL_TRUE) {
         return false;
     }
-    if (Resources::name(*context.registry, context.fullscreen.quad) != context.screen_quad_vao ||
-        Resources::name(*context.registry, context.fullscreen.sampled_depth) !=
-            context.gbuffer_depth.id)
-        return false;
     const std::array<GLuint, 3> inputs{
-        context.gbuffer_depth.id, context.sky_view_lut.id, context.transmittance_lut.id};
+        Resources::name(context.registry, context.fullscreen.sampled_depth),
+        Resources::name(context.registry, context.sky_view),
+        Resources::name(context.registry, context.transmittance)};
     for (const auto input : inputs) {
         if (!HasTextureStorage(input)) {
             return false;
@@ -242,7 +241,7 @@ bool CaptureFog(const CoverageSink& write,
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_3D, froxel);
     AttributedGl::UseProgram(glUseProgram, program);
-    glBindVertexArray(context.screen_quad_vao);
+    glBindVertexArray(quad);
     AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
     return glGetError() == GL_NO_ERROR &&
            CaptureTexture(write, "aerial-inscatter", restore.texture, GL_RGB, 3) &&
@@ -290,13 +289,9 @@ bool capture_coverage_sources(const RenderContext& context,
         return false;
     const auto& resources = *context.registry;
     const auto& scene = context.fullscreen.scene;
-    if (Resources::name(resources, scene.color) != context.lit_scene_color.id ||
-        Resources::name(resources, scene.opaque) != context.opaque_scene.id ||
-        Resources::texture_name(resources, "shadow_depth_cascades") !=
-            context.shadow_depth_array.id ||
-        Resources::texture_name(resources, "shadow_tint_cascades") !=
-            context.shadow_tint_array.id ||
-        Resources::texture_name(resources, "ssao_blur") != context.ssao_blur.id)
+    if (resources.texture("shadow_depth_cascades") != context.shadow_depth_array ||
+        resources.texture("shadow_tint_cascades") != context.shadow_tint_array ||
+        resources.texture("ssao_blur") != context.ssao_blur)
         return false;
     const auto program = Gl::program_name(aerial);
     if (aerial && (!program || !glIsProgram(program)))
@@ -307,14 +302,29 @@ bool capture_coverage_sources(const RenderContext& context,
         return false;
     {
         const Gl::ScopedPack pack;
-        if (!CaptureTexture(write, "lit-scene", context.lit_scene_color.id, GL_RGB, 3) ||
-            !CaptureTexture(write, "opaque-scene", context.opaque_scene.id, GL_RGB, 3) ||
-            !CaptureTexture(write, "sky-view", context.sky_view_lut.id, GL_RGB, 3) ||
-            !CaptureTexture(write, "transmittance", context.transmittance_lut.id, GL_RGB, 3) ||
-            !CaptureTexture(write, "ambient-ssao", context.ssao_blur.id, GL_RED, 1) ||
+        if (!CaptureTexture(
+                write, "lit-scene", Resources::name(resources, scene.color), GL_RGB, 3) ||
             !CaptureTexture(
-                write, "shadow-depth", context.shadow_depth_array.id, GL_DEPTH_COMPONENT, 1) ||
-            !CaptureTexture(write, "shadow-tint", context.shadow_tint_array.id, GL_RGB, 3) ||
+                write, "opaque-scene", Resources::name(resources, scene.opaque), GL_RGB, 3) ||
+            !CaptureTexture(
+                write, "sky-view", Resources::name(resources, context.sky_view), GL_RGB, 3) ||
+            !CaptureTexture(write,
+                            "transmittance",
+                            Resources::name(resources, context.transmittance),
+                            GL_RGB,
+                            3) ||
+            !CaptureTexture(
+                write, "ambient-ssao", Resources::name(resources, context.ssao_blur), GL_RED, 1) ||
+            !CaptureTexture(write,
+                            "shadow-depth",
+                            Resources::name(resources, context.shadow_depth_array),
+                            GL_DEPTH_COMPONENT,
+                            1) ||
+            !CaptureTexture(write,
+                            "shadow-tint",
+                            Resources::name(resources, context.shadow_tint_array),
+                            GL_RGB,
+                            3) ||
             !CaptureTexture(write, "fog-inscatter", froxel, GL_RGB, 3) ||
             !CaptureTexture(write, "fog-transmittance", froxel, GL_RGBA, 4))
             return false;

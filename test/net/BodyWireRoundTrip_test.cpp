@@ -206,9 +206,9 @@ TEST(BodyWireRoundTrip, Tags) {
     EXPECT_FALSE(BodyTagIsReliable(ReplMessageType::BodyState));
     EXPECT_FALSE(BodyTagIsReliable(ReplMessageType::BodySnapshot));
     EXPECT_FALSE(BodyTagIsReliable(ReplMessageType::BodyAck));
-    // The legacy protocol constants are untouched.
+    // The body wire never moves the replication or lockstep constants.
     EXPECT_EQ(kReplProtocolVersion, 1);
-    EXPECT_EQ(kLockstepProtocolVersion, 4);
+    EXPECT_EQ(kLockstepProtocolVersion, 5);
     EXPECT_EQ(kUsercmdPayloadBytes, 19u);
 
     // Canonical BodyHello bytes: envelope, magic, then the fixed little-endian block.

@@ -69,6 +69,7 @@
                     <div id="page_controls" class="hidden">
                         <div id="fields_controls"></div>
                         <button id="open_developer_console" class="btn">Developer shortcuts</button>
+                        <div id="keybind_status"></div>
                         <!-- Keybind rows bound to real input actions; click a row to rebind
                         (the next key press is captured). Chips are filled from the current
                         bindings on load. -->
@@ -88,13 +89,109 @@
                             <span class="keybind-label">move back</span>
                             <span class="keybind-chip" id="kb_MoveBack">S</span>
                         </div>
+                        <div class="keybind-row keybind-rebind" data-action="MoveLeft">
+                            <span class="keybind-label">move left</span>
+                            <span class="keybind-chip" id="kb_MoveLeft">A</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="MoveRight">
+                            <span class="keybind-label">move right</span>
+                            <span class="keybind-chip" id="kb_MoveRight">D</span>
+                        </div>
                         <div class="keybind-row keybind-rebind" data-action="Jump">
                             <span class="keybind-label">jump</span>
                             <span class="keybind-chip" id="kb_Jump">Space</span>
                         </div>
+                        <div class="keybind-row keybind-rebind" data-action="Crouch">
+                            <span class="keybind-label">crouch</span>
+                            <span class="keybind-chip" id="kb_Crouch">Ctrl</span>
+                        </div>
                         <div class="keybind-row keybind-rebind" data-action="Sprint">
                             <span class="keybind-label">sprint</span>
                             <span class="keybind-chip" id="kb_Sprint">Shift</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="NoclipUp">
+                            <span class="keybind-label">fly up (noclip)</span>
+                            <span class="keybind-chip" id="kb_NoclipUp">Space</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="NoclipDown">
+                            <span class="keybind-label">fly down (noclip)</span>
+                            <span class="keybind-chip" id="kb_NoclipDown">Ctrl</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="TerrainDig">
+                            <span class="keybind-label">dig terrain</span>
+                            <span class="keybind-chip" id="kb_TerrainDig">R</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="TerrainFill">
+                            <span class="keybind-label">fill terrain</span>
+                            <span class="keybind-chip" id="kb_TerrainFill">T</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmPlant">
+                            <span class="keybind-label">farm plant</span>
+                            <span class="keybind-chip" id="kb_FarmPlant">F</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmCycleSpecies">
+                            <span class="keybind-label">farm cycle species</span>
+                            <span class="keybind-chip" id="kb_FarmCycleSpecies">V</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmWater">
+                            <span class="keybind-label">farm water</span>
+                            <span class="keybind-chip" id="kb_FarmWater">G</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmFertilize">
+                            <span class="keybind-label">farm fertilize</span>
+                            <span class="keybind-chip" id="kb_FarmFertilize">H</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmHarvest">
+                            <span class="keybind-label">farm harvest</span>
+                            <span class="keybind-chip" id="kb_FarmHarvest">J</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="ToggleCodex">
+                            <span class="keybind-label">codex</span>
+                            <span class="keybind-chip" id="kb_ToggleCodex">C</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensApertureUp">
+                            <span class="keybind-label">lens aperture up</span>
+                            <span class="keybind-chip" id="kb_LensApertureUp">]</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensApertureDown">
+                            <span class="keybind-label">lens aperture down</span>
+                            <span class="keybind-chip" id="kb_LensApertureDown">[</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensFocusUp">
+                            <span class="keybind-label">lens focus up</span>
+                            <span class="keybind-chip" id="kb_LensFocusUp">=</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensFocusDown">
+                            <span class="keybind-label">lens focus down</span>
+                            <span class="keybind-chip" id="kb_LensFocusDown">-</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensShutterUp">
+                            <span class="keybind-label">lens shutter up</span>
+                            <span class="keybind-chip" id="kb_LensShutterUp">.</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensShutterDown">
+                            <span class="keybind-label">lens shutter down</span>
+                            <span class="keybind-chip" id="kb_LensShutterDown">,</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensIsoUp">
+                            <span class="keybind-label">lens iso up</span>
+                            <span class="keybind-chip" id="kb_LensIsoUp">'</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="LensIsoDown">
+                            <span class="keybind-label">lens iso down</span>
+                            <span class="keybind-chip" id="kb_LensIsoDown">;</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="PhotoTodBack">
+                            <span class="keybind-label">photo time back</span>
+                            <span class="keybind-chip" id="kb_PhotoTodBack">K</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="PhotoTodForward">
+                            <span class="keybind-label">photo time forward</span>
+                            <span class="keybind-chip" id="kb_PhotoTodForward">L</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="PhotoWeatherCycle">
+                            <span class="keybind-label">photo weather cycle</span>
+                            <span class="keybind-chip" id="kb_PhotoWeatherCycle">T</span>
                         </div>
                     </div>
                     <div id="page_accessibility" class="hidden">

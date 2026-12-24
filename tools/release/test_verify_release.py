@@ -33,6 +33,7 @@ import verify_release as verifier  # noqa: E402
 import resolve_release_target as resolver  # noqa: E402
 import generate_sbom as generator  # noqa: E402
 import validate_sbom as sbom_validator  # noqa: E402
+import signing_fixtures as signing  # noqa: E402
 
 
 REPO = "example-owner/example-repo"
@@ -55,7 +56,9 @@ WINDOWS_SUMS = "SHA256SUMS-windows"
 PLATFORM_PACKAGES = {"linux": LINUX_PACKAGE, "windows": WINDOWS_PACKAGE}
 PLATFORM_SPDX = {"linux": LINUX_SPDX, "windows": WINDOWS_SPDX}
 PLATFORM_SUMS = {"linux": LINUX_SUMS, "windows": WINDOWS_SUMS}
-CHECK_COUNT = 27
+MANIFEST = f"luminumbra-{VERSION}-SHA256SUMS"
+SIGNATURE = MANIFEST + ".sig"
+CHECK_COUNT = 29
 SIGNER = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 SLSA_PRED = verifier.SLSA_PREDICATE
 SIGNER_CHECKS = ("attestation-provenance-archive", "attestation-provenance-spdx",
@@ -142,7 +145,7 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
     spdx = (json.dumps(spdx_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
     sums = (f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
             f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
-    linux_package, windows_package = b"linux package bytes", b"windows package bytes"
+    linux_package, windows_package = b"linux package bytes", signing.windows_package()
     inventory = {"bin/luminumbra": generator.checksums(io.BytesIO(b"staged executable"))}
 
     def binary_document(platform, package, data):
@@ -171,6 +174,10 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
             {"name": package, "digest": {"sha256": hashlib.sha256(data).hexdigest()}}]
         return json.dumps(results)
 
+    assets = {archive_name: archive, spdx_name: spdx, SUMS: sums,
+              LINUX_PACKAGE: linux_package, LINUX_SPDX: linux_spdx, LINUX_SUMS: linux_sums,
+              WINDOWS_PACKAGE: windows_package, WINDOWS_SPDX: windows_spdx, WINDOWS_SUMS: windows_sums}
+    assets.update(signing.sign_assets(assets, version))
     return {
         "record": json.dumps({
             "schema_version": 1, "version": version, "qualified_commit": QUALIFIED,
@@ -184,13 +191,8 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
         "tag": {"sha": TAG_OBJECT, "object": {"type": "commit", "sha": COMMIT},
                 "verification": {"verified": True, "reason": "valid"}},
         "release": {"draft": False, "prerelease": False,
-                    "assets": [{"name": name} for name in (
-                        archive_name, spdx_name, SUMS, LINUX_PACKAGE, LINUX_SPDX, LINUX_SUMS,
-                        WINDOWS_PACKAGE, WINDOWS_SPDX, WINDOWS_SUMS)]},
-        "assets": {archive_name: archive, spdx_name: spdx, SUMS: sums,
-                   LINUX_PACKAGE: linux_package, LINUX_SPDX: linux_spdx, LINUX_SUMS: linux_sums,
-                   WINDOWS_PACKAGE: windows_package, WINDOWS_SPDX: windows_spdx,
-                   WINDOWS_SUMS: windows_sums},
+                    "assets": [{"name": name} for name in assets]},
+        "assets": assets,
         "git_rc": 0,
         "validators": {},
         "attest": {
@@ -301,6 +303,8 @@ class FakeRunner(verifier.Runner):
                 return 1, "", "missing --output="
             Path(output[0].split("=", 1)[1]).write_bytes(self.s["tar"])
             return self.s["git_rc"], "", "" if self.s["git_rc"] == 0 else "git failed"
+        if "Get-AuthenticodeSignature" in argv[-1]:  # asked only on Windows
+            return self.s.get("authenticode", signing.signature_status())
         if argv[:2] == ["gh", "api"]:
             path = argv[2]
             if "/git/ref/tags/" in path:
@@ -401,6 +405,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.scenario = build_scenario()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.trust(["release"], [signing.PUBLISHER])
         self.out = Path(self.tmp.name) / "out"
         self.verdicts = Path(self.tmp.name) / "verdicts"
         self.verdicts.mkdir()
@@ -425,6 +430,67 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def assertFailed(self, results, name: str) -> None:
         self.assertEqual(results[name].status, "FAIL", results[name].detail)
+
+    def trust(self, keys, publishers, **options) -> None:
+        """Replace the committed list of trusted signers with throwaway ones."""
+        path = signing.write_config(Path(self.tmp.name) / "signing.json", keys, publishers, **options)
+        patch = mock.patch.object(verifier.release_signing, "CONFIG", path)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def without_signatures(self):
+        scenario = copy.deepcopy(self.scenario)
+        scenario["release"]["assets"] = [
+            entry for entry in scenario["release"]["assets"] if entry["name"] not in (MANIFEST, SIGNATURE)]
+        del scenario["assets"][MANIFEST], scenario["assets"][SIGNATURE]
+        return scenario
+
+    def test_missing_signature_fails(self) -> None:
+        results = self.run_with(self.without_signatures())
+        for name in ("release-assets", "download-assets", "release-signature"):
+            self.assertFailed(results, name)
+
+    def test_signature_from_an_untrusted_key_fails(self) -> None:
+        self.trust(["other"], [signing.PUBLISHER])
+        self.assertFailed(self.run_with(), "release-signature")
+
+    def test_replaced_asset_with_a_matching_checksum_file_fails_the_signature(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        assets = scenario["assets"]
+        assets[LINUX_PACKAGE] += b" replaced"
+        assets[LINUX_SUMS] = "".join(f"{hashlib.sha256(assets[name]).hexdigest()}  {name}\n"
+                                     for name in (LINUX_PACKAGE, LINUX_SPDX)).encode()
+        results = self.run_with(scenario)
+        self.assertEqual(results["binary-linux-checksum"].status, "PASS")
+        self.assertFailed(results, "release-signature")
+
+    def test_unsigned_windows_program_fails(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        scenario["assets"][WINDOWS_PACKAGE] = signing.windows_package(
+            luminumbra_client_app=signing.program(), luminumbra_server_app=signing.program(signed=False))
+        results = self.run_with(scenario)
+        self.assertFailed(results, "windows-authenticode")
+        self.assertIn("luminumbra_server_app.exe", results["windows-authenticode"].detail)
+
+    def test_unsigned_release_before_1_0_passes_and_is_labelled(self) -> None:
+        version = "0.9.9"
+        packages = verifier.gates.binary_package_names(version)
+        self.out.mkdir()
+        (self.out / packages["windows"]).write_bytes(
+            signing.windows_package(luminumbra_client_app=signing.program(signed=False)))
+        assets = verifier.all_asset_names(version)
+        for keys, publishers, expected in (([], [], "PASS"), (["release"], [signing.PUBLISHER], "FAIL")):
+            with self.subTest(trusted=keys):
+                self.trust(keys, publishers)
+                checks = []
+                verifier.check_signatures(checks, FakeRunner(self.scenario), self.out, version, assets)
+                self.assertEqual([check.status for check in checks], [expected] * 2)
+                if expected == "PASS":
+                    self.assertTrue(all("unsigned" in check.detail for check in checks))
+                    self.assertEqual(verifier.signature_assets(version, False, assets), [])
+                    # One leftover signature file is never mistaken for an unsigned release.
+                    names = verifier.release_signing.signature_names(version)
+                    self.assertEqual(verifier.signature_assets(version, False, names[:1]), names)
 
     def test_pass_when_everything_matches(self) -> None:
         results = self.run_with()

@@ -19,6 +19,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -192,6 +193,17 @@ HoldObserver& ActiveHoldObserver() {
     return observer;
 }
 
+// Lab guest only. An external controller kills or resets the machine here.
+[[noreturn]] void BlockUntilInterrupted() {
+    for (;;) {
+#if defined(_WIN32)
+        ::Sleep(INFINITE);
+#else
+        ::pause();
+#endif
+    }
+}
+
 struct Cut {
     fs::path root;
     std::string_view step;
@@ -223,14 +235,7 @@ struct Cut {
             // Test seam: report the hold, then behave as the killed process.
             ActiveHoldObserver()(name);
         } else if (mode == Interrupt::Hold) {
-            // Lab guest only. An external controller kills or resets the machine here.
-            for (;;) {
-#if defined(_WIN32)
-                ::Sleep(INFINITE);
-#else
-                ::pause();
-#endif
-            }
+            BlockUntilInterrupted();
         }
         dead = true;
         throw std::runtime_error("interrupted at " + std::string(name));
@@ -345,7 +350,54 @@ bool PreparePhase(Case id, const FixturePaths& paths, Errors& errors) {
     return trace.append("seeded", Describe(before), errors);
 }
 
-bool ArmPhase(Case id, Interrupt interrupt, const FixturePaths& paths, Errors& errors) {
+// Creates, flushes and removes a file, so that on NTFS the metadata log is written through the
+// removals before it. A no-op result elsewhere: POSIX syncs the directory itself.
+bool FlushRemovals(const fs::path& directory) {
+#if defined(_WIN32)
+    const auto barrier = directory / "red-control-barrier.tmp";
+    std::FILE* file = ::_wfopen(barrier.c_str(), L"wb");
+    if (file == nullptr)
+        return false;
+    bool ok =
+        std::fputc('x', file) == 'x' && std::fflush(file) == 0 && ::_commit(::_fileno(file)) == 0;
+    ok = (std::fclose(file) == 0) && ok;
+    std::error_code ec;
+    return fs::remove(barrier, ec) && !ec && ok;
+#else
+    const int handle = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    if (handle < 0)
+        return false;
+    const bool ok = ::fsync(handle) == 0;
+    return (::close(handle) == 0) && ok;
+#endif
+}
+
+// The red control. The interrupted transaction is already unwound, so nothing holds the journal.
+bool BreakCommitPoint(const fs::path& volume, Errors& errors) {
+    std::error_code ec;
+    const auto journal = P::journal_directory(volume);
+    fs::remove_all(journal, ec);
+    std::vector<fs::path> evidence;
+    for (fs::directory_iterator it(volume, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().generic_string().starts_with("journal.receipts."))
+            evidence.push_back(it->path());
+    }
+    for (const auto& path : evidence)
+        fs::remove_all(path, ec);
+    const bool flushed = FlushRemovals(volume) && (!fs::is_directory(journal.parent_path(), ec) ||
+                                                   FlushRemovals(journal.parent_path()));
+    if (!flushed || P::journal_pending(volume)) {
+        Fail(errors, "cannot break the commit point");
+        return false;
+    }
+    return true;
+}
+
+bool ArmPhase(Case id,
+              Interrupt interrupt,
+              CommitPoint commit_point,
+              const FixturePaths& paths,
+              Errors& errors) {
     const auto& definition = Definition(id);
     ExternalTrace trace(paths.trace, paths.volume);
     if (!trace.usable(errors))
@@ -392,14 +444,27 @@ bool ArmPhase(Case id, Interrupt interrupt, const FixturePaths& paths, Errors& e
         }
         return true;
     };
+    const bool broken = commit_point == CommitPoint::Broken;
+    // A broken commit point is held only after the cut has unwound and the evidence is gone.
+    const auto at_cut = broken ? Interrupt::Fault : interrupt;
     if (definition.cut_during_recovery) {
         // The first stop only leaves the journal that recovery then replays. It is always an
         // in-process fault, so a lab hold lands on the recovery-time cut and nowhere else.
         if (!stop("before-replace", false, Interrupt::Fault) ||
-            !stop(definition.cut_step, true, interrupt))
+            !stop(definition.cut_step, true, at_cut))
             return false;
-    } else if (!stop(definition.cut_step, false, interrupt)) {
+    } else if (!stop(definition.cut_step, false, at_cut)) {
         return false;
+    }
+    if (broken) {
+        if (!BreakCommitPoint(paths.volume, errors) ||
+            !trace.append(kCommitPointBrokenEvent, definition.cut_step, errors))
+            return false;
+        if (interrupt == Interrupt::Hold) {
+            if (ActiveHoldObserver() == nullptr)
+                BlockUntilInterrupted();
+            ActiveHoldObserver()(definition.cut_step);
+        }
     }
     return trace.append("armed", definition.cut_step, errors);
 }
@@ -570,6 +635,22 @@ TreeImage CaptureTree(const fs::path& root) {
     return image;
 }
 
+namespace {
+// The images may live in the guest that is about to be reset, where a stream flush only
+// reaches the cache. The Linux model keeps its images outside the guest and is unchanged.
+bool CommitImageFile([[maybe_unused]] const fs::path& path) {
+#if defined(_WIN32)
+    std::FILE* file = ::_wfopen(path.c_str(), L"r+b");
+    if (file == nullptr)
+        return false;
+    const bool ok = ::_commit(::_fileno(file)) == 0;
+    return (std::fclose(file) == 0) && ok;
+#else
+    return true;
+#endif
+}
+} // namespace
+
 bool WriteImage(const fs::path& directory, const TreeImage& image, std::string& error) {
     std::error_code ec;
     if (fs::exists(directory, ec)) {
@@ -586,8 +667,8 @@ bool WriteImage(const fs::path& directory, const TreeImage& image, std::string& 
         fs::create_directories(file.parent_path(), ec);
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         out.write(member.bytes.data(), static_cast<std::streamsize>(member.bytes.size()));
-        out.flush();
-        if (!out.good()) {
+        out.close();
+        if (!out.good() || !CommitImageFile(file)) {
             error = "cannot persist member " + path;
             return false;
         }
@@ -596,8 +677,8 @@ bool WriteImage(const fs::path& directory, const TreeImage& image, std::string& 
     fs::create_directories(directory, ec);
     std::ofstream out(directory / "manifest.json", std::ios::binary | std::ios::trunc);
     out << manifest.dump(1) << "\n";
-    out.flush();
-    if (!out.good()) {
+    out.close();
+    if (!out.good() || !CommitImageFile(directory / "manifest.json")) {
         error = "cannot persist the image manifest";
         return false;
     }
@@ -713,12 +794,21 @@ void SetHoldObserverForTesting(HoldObserver observer) {
 
 bool RunPhase(
     Case id, Phase phase, Interrupt interrupt, const FixturePaths& paths, Errors& errors) {
+    return RunPhase(id, phase, interrupt, CommitPoint::Sound, paths, errors);
+}
+
+bool RunPhase(Case id,
+              Phase phase,
+              Interrupt interrupt,
+              CommitPoint commit_point,
+              const FixturePaths& paths,
+              Errors& errors) {
     try {
         switch (phase) {
             case Phase::Prepare:
                 return PreparePhase(id, paths, errors);
             case Phase::Arm:
-                return ArmPhase(id, interrupt, paths, errors);
+                return ArmPhase(id, interrupt, commit_point, paths, errors);
             case Phase::Inspect:
                 return InspectPhase(id, paths, errors);
             case Phase::Retry:

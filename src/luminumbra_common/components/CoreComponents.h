@@ -65,6 +65,10 @@ struct SkinnedMeshComponent {
     // Zero is bare skin. RENDER-only, never hashed.
     float coatStrength = 0.0f;
     float coatLay = 0.0f;
+    // Extra drawing transform, applied between the entity's rotation and scale. Lets a
+    // client turn or lay down the drawn mesh without touching the simulated transform.
+    // RENDER-only, never hashed.
+    Mat4 drawOffset{1.0f};
 };
 
 //  marks an entity for network REPLICATION to clients. The authoritative

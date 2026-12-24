@@ -513,11 +513,11 @@ class HdrScene : public ShaderScene {
 protected:
     static constexpr auto vertex = R"(#version 450 core
 out vec2 TexCoords, rawUv;
-out vec3 worldPosition, worldNormal, viewPosition;
+out vec3 worldPosition, previousWorldPosition, worldNormal, viewPosition;
 out vec4 wearData;
 void main() {
     TexCoords = rawUv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-    worldPosition = viewPosition = vec3(rawUv, -1.0);
+    worldPosition = previousWorldPosition = viewPosition = vec3(rawUv, -1.0);
     worldNormal = vec3(0,0,1);
     // Flat, unworn bake data; u_wearActive stays 0 so static_wear.glsl skips it.
     wearData = vec4(0.0, 0.0, 1.0, 128.0 / 255.0);

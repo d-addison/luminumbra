@@ -1,4 +1,6 @@
 #include "foliage_rebuild_fixture.h"
+#include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
@@ -139,6 +141,33 @@ TEST(SpeciesPlacement, FixedSeedsChooseEveryPartUniformlyAndRepeatByteForByte) {
     }
 }
 
+// The kit and the profile are authored apart, so their variant counts may differ.
+TEST(SpeciesPlacement, TheShorterVariantListRepeatsSoEveryPartAndShapeIsUsed) {
+    using namespace Luminumbra::Rendering;
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    const auto doc = nlohmann::json::parse(std::ifstream(palette));
+    const auto shapes = doc["cover"]["profiles"]["fern"]["variants"].size();
+    for (const std::size_t parts : {std::size_t{1}, shapes, shapes + 2}) {
+        Luminumbra::Client::App::WorldContentKit kit;
+        auto& ids = kit.speciesVariants["fern"];
+        ids.push_back("fern");
+        while (ids.size() < parts)
+            ids.push_back("fern_" + std::to_string(ids.size()));
+        const auto cover = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+        std::map<std::string, std::size_t> seen;
+        for (const auto& card : cover.cards)
+            if (card.part.starts_with("fern"))
+                ++seen[card.part];
+        EXPECT_EQ(seen.size(), parts);
+        std::size_t cards = 0;
+        for (const auto& [part, count] : seen)
+            cards += count;
+        EXPECT_EQ(cards % std::max(parts, shapes), 0u);
+        EXPECT_GE(cards, std::max(parts, shapes));
+    }
+}
+
 class GroundCoverTest : public FoliageRebuildTest {
 protected:
     Luminumbra::World::BiomeTable atlas =
@@ -179,8 +208,10 @@ protected:
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
         RenderContext ctx;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        ctx.registry = &fixture_resources;
         ctx.screen_width = ctx.screen_height = 32;
-        ctx.lit_scene = {fbo, true};
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
         glEnable(GL_RASTERIZER_DISCARD);
         GLuint submitted = 0;
         glGenQueries(1, &submitted);
@@ -860,7 +891,8 @@ TEST_F(GroundCoverTest, OneInstancedDrawHoldsRootsWithinOneMillimeterUnderWind) 
         glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
         glBindVertexArray(pass.vao());
         pass.shader()->use();
-        const auto amplitude = glGetUniformLocation(pass.shader()->Id(), "u_swayAmplitude");
+        const auto amplitude =
+            glGetUniformLocation(RenderProbe::Program(pass.shader()->handle()), "u_swayAmplitude");
         const auto feedback = [&](float wind) {
             Feedback data{};
             glUniform1f(amplitude, wind);

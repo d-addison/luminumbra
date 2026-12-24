@@ -87,8 +87,11 @@ int RunNetHost(const ServerCliOptions& options) {
         while (std::chrono::steady_clock::now() < hello_deadline) {
             if (transport->TryReceiveFrame(frame)) {
                 if (!Luminumbra::Net::DecodeHello(frame, hello)) {
-                    LUMINUMBRA_CORE_ERROR(
-                        "net-host: an accepted client's first frame was not a valid Hello");
+                    const auto problem = Luminumbra::Net::UnsupportedHelloVersion(frame);
+                    LUMINUMBRA_CORE_ERROR("net-host: {}",
+                                          problem.empty() ? "an accepted client's first frame was "
+                                                            "not a valid Hello"
+                                                          : problem);
                     for (auto& t : transports)
                         t->Close();
                     transport->Close();
@@ -114,10 +117,11 @@ int RunNetHost(const ServerCliOptions& options) {
         }
         // Reject a mis-paired client LOUDLY (a mismatched world would silently desync), mirroring
         // the lockstep handshake's protocol/seed/preset discipline.
-        if (hello.protocol_version != Luminumbra::Net::kLockstepProtocolVersion) {
-            LUMINUMBRA_CORE_ERROR("net-host: client protocol mismatch (host {} != client {})",
-                                  Luminumbra::Net::kLockstepProtocolVersion,
-                                  hello.protocol_version);
+        // DecodeHello has already refused every other lockstep version.
+        if (const auto verdict =
+                Luminumbra::Net::NegotiateSessionProtocol(expected_hello.protocol, hello.protocol);
+            !verdict.accepted) {
+            LUMINUMBRA_CORE_ERROR("net-host: {}", verdict.reason);
             for (auto& t : transports)
                 t->Close();
             transport->Close();

@@ -88,6 +88,8 @@ PYTHON_TESTS = (
     "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
+    "tools/ci/test_windows_split.py",
+    "tools/ci/test_windows_handoff.py",
     "tools/ci/test_ctest_headroom.py",
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
@@ -95,6 +97,7 @@ PYTHON_TESTS = (
     "tools/ci/test_ci_image.py",
     "tools/ci/test_devel_health.py",
     "tools/ci/test_devel_issue_sync.py",
+    "tools/ci/test_gns_loopback.py",
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_self_hosted_listener.py",
@@ -114,6 +117,7 @@ PYTHON_TESTS = (
 
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
+    "tools/ci/test_vertex_format_contract.py",
     "tools/ci/test_water_mesh_contract.py",
     "tools/ci/test_storm_lighting.py",
     "tools/ci/test_shader_hash_contract.py",
@@ -207,6 +211,7 @@ PYTHON_TESTS = (
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_notes.py",
+    "tools/release/test_release_signing.py",
     "tools/release/test_release_records.py",
     "tools/release/test_native_smoke.py",
     "tools/release/test_check_binary_identity.py",
@@ -215,6 +220,7 @@ PYTHON_TESTS = (
     "tools/release/test_v1_milestone_gate.py",
     "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
+    "tools/assets/test_check_provenance.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
     "tools/audio/test_loudness_spectral_reference.py",
@@ -307,6 +313,8 @@ PYTHON_MODULES = {
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
     "tools/release/release_cut.py", "tools/release/release_records.py",
     "tools/release/release_notes.py",
+    "tools/release/authenticode.py", "tools/release/release_signing.py",
+    "tools/release/signing_fixtures.py",
     "tools/release/native_smoke.py",
     "tools/release/check_binary_identity.py",
     "tools/release/resolve_release_target.py",
@@ -314,6 +322,7 @@ PYTHON_MODULES = {
     "tools/release/v1_milestone_gate.py",
     "tools/release/cross_platform_determinism.py",
     "tools/assets/acquire.py",
+    "tools/assets/check_provenance.py",
     "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/audio/validate_acoustic_materials.py",
     "tools/audio/loudness_spectral_reference.py",
@@ -433,7 +442,7 @@ CI_ENTRYPOINTS = (
     | {
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
-        "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/assets/acquire.py", "tools/assets/check_provenance.py", "tools/blender/authoring/probes/run.py",
         "tools/ui/check_l10n_a11y.py",
         "tools/assets/test_kit_lod_visual.py",
         "tools/gates/shader-scenes.py",
@@ -453,6 +462,8 @@ CI_ENTRYPOINTS = (
         "tools/release/verify_release.py",
         "tools/release/release_cut.py", "tools/release/release_records.py",
         "tools/release/release_notes.py",
+        "tools/release/authenticode.py", "tools/release/release_signing.py",
+        "tools/release/signing_fixtures.py",
         "tools/release/native_smoke.py",
         "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
@@ -529,6 +540,7 @@ NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/acquire.py", "tools/check_runtime_data_manifest.py", "tools/blender/validate_glb.py",
     "test/fixtures/fracture/make_fracture_fixture.py", "test/tools/check_audio_shutdown_contract.py",
     "test/fixtures/world_content/kit_browser.py", "test/fixtures/world_content/kit_materials.py",
+    "test/fixtures/world_content/world_kit.py",
     "tools/assets/prepare_kit_browser.py", "tools/assets/make_matlib_seed.py",
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
     "tools/ui/check_l10n_a11y.py",
@@ -711,7 +723,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
 NATIVE_CONTRACT_NAMES = (
     "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
-    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence",
 )
 NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
                               for name in NATIVE_CONTRACT_NAMES)

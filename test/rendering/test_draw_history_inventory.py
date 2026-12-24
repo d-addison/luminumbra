@@ -67,7 +67,8 @@ PRODUCERS = {
     "passes/AerialPass.cpp": [("draw_fullscreen", "Blend")],
     "passes/DecalBoxPass.cpp": [("draw", "DecalBoxDraw")],
     "passes/FoliagePass.cpp": [("draw_foliage", "FoliageDraw")],
-    "passes/GBufferPass.cpp": [("draw_casters", "CasterDraw"), ("draw_gbuffer", "FarRegionDraw"),
+    "passes/GBufferPass.cpp": [("draw_casters", "CasterDraw"),
+                               ("DrawCasters", "StaticCasterBatch"), ("draw_gbuffer", "FarRegionDraw"),
                                ("draw_casters", "CasterDraw"),
                                ("draw_instances", "InstanceDraw"), ("draw_impostors", "ImpostorDraw"),
                                ("draw_skinned_caster", "SkinnedCasterDraw"),
@@ -85,7 +86,8 @@ PRODUCERS = {
     "passes/SkyboxPass.cpp": [("draw", "Dome"), ("draw_fullscreen", "Overlay"),
                               ("draw_fullscreen", "Composite")],
     "passes/SsaoPass.cpp": [("draw_fullscreen", "ClearColor"), ("draw_fullscreen", "ClearColor")],
-    "passes/StaticDrawPass.cpp": [("draw_static", "StaticBatch")],
+    "passes/StaticDrawPass.cpp": [("draw_static", "StaticBatch"),
+                                  ("draw_static_casters", "StaticCasterBatch")],
     "passes/TaauPass.cpp": [("draw_fullscreen", "Resolve")],
     "passes/WaterPass.cpp": [("draw_water", "WaterDraw")],
     "passes/WaterfallPass.cpp": [("draw_waterfalls", "WaterfallDraw")],
@@ -125,7 +127,8 @@ SUBMISSIONS = {
         "glDrawElementsInstancedBaseVertexBaseInstance", "glMultiDrawElementsIndirect",
         "glMultiDrawArraysIndirect")],
     "rhi/gl/ShadowDraw.cpp": [("glDrawArrays", "GlassPaneItem")],
-    "rhi/gl/StaticDraw.cpp": [("glDrawElements", "StaticDraw StaticBatch StaticGlass")],
+    "rhi/gl/StaticDraw.cpp": [("glDrawElements", "StaticDraw StaticBatch StaticGlass"),
+                              ("glDrawElementsInstanced", "StaticCasterBatch")],
     "rhi/gl/TerrainPool.cpp": [("glDrawElementsIndirect", "DiagnosticTerrainDraw"),
                               ("glMultiDrawElementsIndirect", "Submission"),
                               ("glMultiDrawElementsIndirect", "Submission")],
@@ -200,8 +203,9 @@ class DrawHistoryInventory(unittest.TestCase):
             self.assertIn(state.strip(), tags)
         self.assertIn("return State::history_class;", device)
         self.assertRegex(device, r"is_same_v<State, Blend>\)\s*return HistoryClass::Transparent;")
-        for name in ("InstanceDraw", "CasterDraw", "FarWorldDrawCommand"):
-            header = "FarWorldSelection.h" if name == "FarWorldDrawCommand" else "rhi/GBufferDraw.h"
+        for name in ("InstanceDraw", "CasterDraw", "StaticCasterBatch", "FarWorldDrawCommand"):
+            header = {"FarWorldDrawCommand": "FarWorldSelection.h",
+                      "StaticCasterBatch": "rhi/StaticDraw.h"}.get(name, "rhi/GBufferDraw.h")
             body = self.sources[header].split("struct " + name + " {", 1)[1].split("}", 1)[0]
             self.assertIn("HistoryClass history_class(", body)
             self.assertIn("HistoryClass::Rigid", body)
@@ -217,7 +221,7 @@ class DrawHistoryInventory(unittest.TestCase):
                                     self.sources["FarLodSystem.cpp"]), ["Rigid", "Water"])
         self.assertIn("HistoryClass history_class(const StaticDraw& draw)",
                       self.sources["rhi/gl/StaticDraw.cpp"])
-        owners = tags.keys() | {"Draw", "InstanceDraw", "CasterDraw", "FarWorldDrawCommand",
+        owners = tags.keys() | {"Draw", "InstanceDraw", "CasterDraw", "StaticCasterBatch", "FarWorldDrawCommand",
                                "SceneDraw", "FarRegionDraw", "StaticDraw"}
         for file, code in self.sources.items():
             if file.startswith("rhi/") and file.endswith(".h"):

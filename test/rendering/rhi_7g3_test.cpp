@@ -1,6 +1,7 @@
 #include "../support/UniqueTempPath.h"
 #include "canopy_fixture.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
 #include "rendering/FarLodSystem.h"
 #include "rendering/ImpostorBake.h"
 #include "rendering/PassShaderLayouts.h"
@@ -152,12 +153,17 @@ struct Forest : DeferredScene {
             glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             return image;
         };
-        input.static_model_texture_array = materials.albedo =
-            array({Color{190, 50, 17, 255}, Color{130, 82, 51, 255}, crown});
-        input.static_model_normal_array = materials.normal = array(
+        materials.albedo = array({Color{190, 50, 17, 255}, Color{130, 82, 51, 255}, crown});
+        materials.normal = array(
             {Color{108, 121, 251, 255}, Color{128, 128, 255, 255}, Color{153, 129, 249, 255}});
-        input.static_model_surface_array = materials.surface =
+        materials.surface =
             array({Color{71, 191, 24, 255}, Color{86, 179, 92, 255}, Color{99, 148, 122, 255}});
+        input.static_model_texture_array =
+            RenderProbe::Array(resources, "model_texture", materials.albedo);
+        input.static_model_normal_array =
+            RenderProbe::Array(resources, "model_normal", materials.normal);
+        input.static_model_surface_array =
+            RenderProbe::Array(resources, "model_surface", materials.surface);
         for (std::size_t i = 0; i < 3; ++i) {
             const auto layer = static_cast<int>(i);
             auto& part = materials.parts[i];
@@ -302,7 +308,7 @@ struct Forest : DeferredScene {
                                      {camera.Position,
                                       ctx.time_seconds,
                                       layer,
-                                      materials.albedo,
+                                      input.static_model_texture_array,
                                       input.static_model_tex});
             EXPECT_EQ(pass.shadow_caster_work().submitted_instances, 8u);
         });
@@ -316,7 +322,7 @@ struct Forest : DeferredScene {
         EXPECT_EQ(probe.instances, 16u);
         draws += probe.draws;
         std::vector<float> values(side * side * ShadowMap::CASCADE_COUNT);
-        glGetTextureImage(shadow.shadow_map().depth_texture_array,
+        glGetTextureImage(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,

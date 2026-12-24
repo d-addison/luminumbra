@@ -612,6 +612,23 @@ def run(directory, profile="gcc"):
                            "--timeout", str(timeout), "--output-junit", "ctest.junit.xml"]).returncode
 
 
+def executed_names(root, label):
+    """Names in a JUnit report whose every test ran and passed."""
+    cases = list(root.iter("testcase"))
+    executed = [case.get("name") for case in cases]
+    require(executed and all(executed), f"{label} ran zero tests or unnamed tests")
+    require(len(executed) == len(set(executed)), f"{label} contains duplicate tests")
+    require(not any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped")),
+            "shard has failed or unevaluated tests")
+    for element in root.iter():
+        if element.tag in ("testsuite", "testsuites"):
+            for attribute in ("failures", "errors", "skipped", "disabled"):
+                require(int(element.get(attribute, "0")) == 0, "JUnit has failed or unevaluated totals")
+    require(all(case.get("status", "run") == "run" and case.get("result") in (None, "completed") for case in cases),
+            "JUnit has unevaluated test status")
+    return executed
+
+
 def merge(directory, output, profile="gcc", evidence=True, full=False, selection=None, reason=""):
     require(not full or selection in (None, "full"), "qualification requires full selection")
     merged = ET.Element("testsuites")
@@ -644,19 +661,8 @@ def merge(directory, output, profile="gcc", evidence=True, full=False, selection
                 require(parts == reports[0][0], "shards disagree on partitions")
             reports.append((parts, manifest["inventory_digest"], manifest["roots"]))
         root = ET.parse(source / "ctest.junit.xml").getroot()
-        cases = list(root.iter("testcase"))
-        executed = [case.get("name") for case in cases]
-        require(executed and all(executed), f"shard {shard} ran zero tests or unnamed tests")
-        require(len(executed) == len(set(executed)), f"shard {shard} contains duplicate tests")
+        executed = executed_names(root, f"shard {shard}")
         require(not observed.intersection(executed), "tests ran in multiple shards")
-        require(not any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped")),
-                "shard has failed or unevaluated tests")
-        for element in root.iter():
-            if element.tag in ("testsuite", "testsuites"):
-                for attribute in ("failures", "errors", "skipped", "disabled"):
-                    require(int(element.get(attribute, "0")) == 0, "JUnit has failed or unevaluated totals")
-        require(all(case.get("status", "run") == "run" and case.get("result") in (None, "completed") for case in cases),
-                "JUnit has unevaluated test status")
         if evidence:
             require(set(executed) == set(parts[0 if full else shard - 1]), "report differs from assigned partition")
         observed.update(executed)
@@ -709,9 +715,9 @@ def merge(directory, output, profile="gcc", evidence=True, full=False, selection
     print(f"Merged {len(observed)} tests")
 
 
-def collect(directory, prefix, attempt, full=False, profile="gcc"):
+def collect(directory, prefix, attempt, full=False, profile="gcc", expected=None):
     """Select each producer's latest attempt, preserving successful older shards."""
-    expected = (0,) if full else tuple(shard_ids(profile))
+    expected = (0,) if full else tuple(shard_ids(profile) if expected is None else expected)
     entries = sorted(directory.iterdir())
     if full and entries and all(path.is_file() for path in entries):
         # download-artifact extracts a lone pattern match straight into its path, so the

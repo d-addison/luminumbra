@@ -154,6 +154,44 @@ class SimBudgetGateTests(unittest.TestCase):
             valid["metadata"] = "diagnostic"
             capture.validate_work_items(valid, 4)
 
+    def test_region_stage_extension_is_validated(self):
+        reference = self.capture_dir("region-reference")
+        budgets = self.root / "region-budgets.json"
+        emit_budgets(reference, budgets)
+        duration = {"p50": 0.1, "p95": 0.2, "p99": 0.2, "maximum": 0.3}
+        valid = {"schema": "luminumbra.sim_region_stages.v1", "stages": [
+            {"name": name, "samples": 2, "work_total": 5, "duration_ms": duration,
+             "work_trace": [{"tick": 1, "work": 2}, {"tick": 3, "work": 3}]}
+            for name in capture.REGION_STAGES]}
+        valid["stages"][1].update(samples=0, work_total=0, work_trace=[], duration_ms=None)
+        invalid = [None, {}, dict(valid, schema="luminumbra.sim_region_stages.v2"),
+                   dict(valid, stages=valid["stages"][::-1]),
+                   dict(valid, stages=valid["stages"][:-1])]
+        for key, value in (("samples", 1), ("work_total", 6), ("duration_ms", None),
+                           ("duration_ms", dict(duration, p50=1.0)),
+                           ("work_trace", [{"tick": 3, "work": 3}, {"tick": 1, "work": 2}]),
+                           ("work_trace", [{"tick": 1, "work": 2}, {"tick": 5, "work": 3}])):
+            changed = copy.deepcopy(valid)
+            changed["stages"][0][key] = value
+            invalid.append(changed)
+        for index, extension in enumerate([valid] + invalid):
+            with self.subTest(case=index):
+                directory = self.capture_dir(f"region-extension-{index}")
+                path = directory / "default.json"
+                data = sim_budget_io.read_json(path)
+                data["sim_budget"]["region_stages"] = extension
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assert_workload_acceptance(directory, reference, budgets,
+                                                "region stage" if index > 3 else "region_stages",
+                                                index == 0)
+
+    def test_region_stage_names_match_the_native_producer(self):
+        root = Path(__file__).resolve().parents[2]
+        header = (root / "src/luminumbra_common/simulation/SimBudgetTelemetry.h").read_text(
+            encoding="utf-8")
+        names = re.search(r'kSimRegionStageNames\{(.*?)\};', header, re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', names)), capture.REGION_STAGES)
+
     def test_work_counter_names_match_all_native_producers(self):
         root = Path(__file__).resolve().parents[2]
         header = (root / "src/luminumbra_common/simulation/SimWorkCounters.h").read_text(encoding="utf-8")

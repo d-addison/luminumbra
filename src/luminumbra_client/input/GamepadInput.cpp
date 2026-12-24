@@ -55,7 +55,6 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::Sprint, GamepadButton::LeftStick);
     bindings.Bind(InputAction::NoclipUp, GamepadButton::RightBumper);
     bindings.Bind(InputAction::NoclipDown, GamepadButton::LeftBumper);
-    bindings.Bind(InputAction::ToggleNoclip, GamepadButton::Back);
     bindings.Bind(InputAction::TogglePhotoMode, GamepadButton::DpadUp);
     bindings.Bind(InputAction::Shutter, GamepadButton::RightTrigger);
     bindings.Bind(InputAction::ToggleCodex, GamepadButton::DpadDown);

@@ -1,3 +1,4 @@
+#include "luminumbra_client/rendering/StaticPropRegions.h"
 #include "luminumbra_client/rendering/StaticPropSpatialIndex.h"
 
 #include <gtest/gtest.h>
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <vector>
 
 namespace {
@@ -195,6 +197,92 @@ TEST(StaticPropSpatialIndex, SeededDrawListMatchesFullScanAcrossAtlasAndCoverage
             }
         }
     }
+}
+
+// Streamed scatter adds and removes whole regions. After any history the region
+// index must draw what a scan of every live prop draws, in the same order, and must
+// rebuild only the regions that changed.
+TEST(StaticPropRegionIndex, ChurnKeepsTheDrawListOfAFullScan) {
+    std::uint32_t state = 40961;
+    auto random = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state >> 8) / 16777216.0f;
+    };
+    std::vector<Instance> instances(4096);
+    const auto place = [&](Instance& instance) {
+        for (auto& coordinate : instance.position)
+            coordinate = (random() - 0.5f) * 2000.0f;
+        instance.authored = random() > 0.5f;
+        instance.tree = random() > 0.25f;
+        instance.leaf = random() > 0.5f;
+        instance.available = static_cast<unsigned>(random() * 32.0f);
+        for (auto& sphere : instance.spheres) {
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                sphere[axis] = instance.position[axis] + (random() - 0.5f) * 80.0f;
+            sphere[3] = random() * 60.0f;
+        }
+        instance.atlas = instance.spheres[0];
+    };
+    const auto region = [&](std::size_t slot) {
+        return StaticPropRegionOf(instances[slot].position[0], instances[slot].position[2]);
+    };
+    StaticPropRegionIndex index;
+    std::vector<bool> live(instances.size(), false);
+    const auto build = [&](const std::vector<std::size_t>& slots) {
+        std::vector<Instance> members;
+        for (const auto slot : slots)
+            members.push_back(instances[slot]);
+        StaticPropSpatialIndex built;
+        built.Build(Bounds(members));
+        return built;
+    };
+    for (std::size_t slot = 0; slot < instances.size(); ++slot) {
+        place(instances[slot]);
+        index.Insert(region(slot), slot);
+        live[slot] = true;
+    }
+    EXPECT_GT(index.RebuildDirty(build), 100u);
+    EXPECT_FALSE(index.dirty());
+    EXPECT_EQ(index.RebuildDirty(build), 0u);
+    for (unsigned round = 0; round < 40; ++round) {
+        std::set<StaticPropRegionKey> touched;
+        for (unsigned change = 0; change < 60; ++change) {
+            const auto slot = static_cast<std::size_t>(random() * 4096.0f);
+            if (live[slot]) {
+                touched.insert(region(slot));
+                index.Remove(region(slot), slot);
+            } else {
+                place(instances[slot]); // a reused slot stands somewhere else
+                touched.insert(region(slot));
+                index.Insert(region(slot), slot);
+            }
+            live[slot] = !live[slot];
+        }
+        EXPECT_LE(index.RebuildDirty(build), touched.size());
+        std::vector<std::size_t> full;
+        for (std::size_t slot = 0; slot < live.size(); ++slot) {
+            if (live[slot])
+                full.push_back(slot);
+        }
+        const std::array<float, 3> camera{
+            (random() - 0.5f) * 2000.0f, (random() - 0.5f) * 200.0f, (random() - 0.5f) * 2000.0f};
+        const auto planes = BoxPlanes(camera, 40.0f + random() * 900.0f);
+        for (const bool atlasOn : {false, true}) {
+            const auto& candidates = index.Query(camera, planes, atlasOn);
+            ASSERT_TRUE(std::is_sorted(candidates.begin(), candidates.end()));
+            for (const auto slot : candidates)
+                ASSERT_TRUE(live[slot]);
+            for (const bool supported : {false, true})
+                ExpectSame(DrawList(instances, full, camera, planes, atlasOn, supported),
+                           DrawList(instances, candidates, camera, planes, atlasOn, supported));
+        }
+    }
+    for (std::size_t slot = 0; slot < live.size(); ++slot) {
+        if (live[slot])
+            index.Remove(region(slot), slot);
+    }
+    index.RebuildDirty(build);
+    EXPECT_TRUE(index.Query({0, 0, 0}, BoxPlanes({0, 0, 0}, 5000.0f), true).empty());
 }
 
 TEST(StaticPropSpatialIndex, DistanceRejectsInvisibleLodsWithoutCullingSelectedSphere) {

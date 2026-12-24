@@ -8,6 +8,7 @@
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "core/StrictNumeric.h"
+#include "debug/GpuInspector.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
@@ -811,37 +812,48 @@ static void DrawModelDetail(const char* pass, const Rendering::ModelDetailStats&
 }
 
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                             Luminumbra::Client::Rml_UIManager* uiManager) {
+                             Luminumbra::Client::Rml_UIManager* uiManager,
+                             const Debug::GpuInspection& inspection) {
     const auto& gp = renderPipeline.get_last_render_pass_stats();
-    const double total_ms = gp.shadow_gpu_ms + gp.gbuffer_gpu_ms + gp.ssao_gpu_ms +
-                            gp.ssao_blur_gpu_ms + gp.lighting_gpu_ms + gp.water_gpu_ms +
-                            gp.skybox_gpu_ms + gp.particle_gpu_ms + gp.foliage_gpu_ms +
-                            gp.aerial_gpu_ms + gp.final_blit_gpu_ms;
-    if (!gp.gpu_timers_supported) {
-        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered),
-                           "GPU timers unsupported on this context");
-    }
     const auto& over = ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered);
     const auto& okc = ImGui::GetStyleColorVec4(ImGuiCol_PlotLines);
-    ImGui::TextColored(total_ms > 3.333 ? over : okc,
-                       "Selected GPU passes: %6.3f ms   (reference 3.333 ms @ 300fps)",
-                       total_ms);
+    if (inspection.total_ms) {
+        ImGui::TextColored(*inspection.total_ms > 3.333 ? over : okc,
+                           "Selected GPU passes: %6.3f ms   (reference 3.333 ms @ 300fps)",
+                           *inspection.total_ms);
+    } else {
+        ImGui::TextUnformatted("Selected GPU passes: unavailable");
+    }
     const double ui_ms = uiManager ? uiManager->GetLastUiFrameMs() : 0.0;
-    ImGui::Text("UI submit (CPU): %6.3f ms", ui_ms);
+    if (std::isfinite(ui_ms) && ui_ms > 0)
+        ImGui::Text("UI submit (CPU, age unknown): %6.3f ms", ui_ms);
+    else
+        ImGui::TextUnformatted("UI submit (CPU): unavailable");
     ImGui::Separator();
-    auto row = [&](const char* name, double ms) {
-        ImGui::TextColored(ms > 1.0 ? over : okc, "  %-11s %7.3f ms", name, ms);
-    };
-    row("gbuffer", gp.gbuffer_gpu_ms);
-    row("shadow", gp.shadow_gpu_ms);
-    row("lighting", gp.lighting_gpu_ms);
-    row("foliage", gp.foliage_gpu_ms);
-    row("particle", gp.particle_gpu_ms);
-    row("water", gp.water_gpu_ms);
-    row("ssao", gp.ssao_gpu_ms + gp.ssao_blur_gpu_ms);
-    row("aerial", gp.aerial_gpu_ms);
-    row("skybox", gp.skybox_gpu_ms);
-    row("final_blit", gp.final_blit_gpu_ms);
+    for (const auto& panel : inspection.panels) {
+        if (!panel)
+            continue;
+        for (std::size_t i = 0; i < panel->metric_count; ++i) {
+            const auto& metric = panel->metrics[i];
+            if (metric.value)
+                ImGui::TextColored(*metric.value > 1.0 ? over : okc,
+                                   "  %-11s %7.3f ms",
+                                   metric.label.data(),
+                                   *metric.value);
+            else
+                ImGui::Text("  %s: unavailable (%s)",
+                            metric.label.data(),
+                            luminumbra::core::MetricAvailabilityName(metric.availability));
+            ImGui::SameLine();
+            ImGui::Text("%s, age %s",
+                        metric.source.data(),
+                        metric.age_frames ? std::to_string(*metric.age_frames).c_str() : "unknown");
+        }
+    }
+    if (inspection.ssao_total_ms)
+        ImGui::Text("  SSAO including blur: %.3f ms", *inspection.ssao_total_ms);
+    else
+        ImGui::TextUnformatted("  SSAO including blur: unavailable");
     ImGui::Separator();
     DrawModelDetail("Camera G-buffer", gp.model_detail.gbuffer);
     DrawModelDetail("Camera glass", gp.model_detail.glass);
@@ -1010,6 +1022,14 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
     ImGui::Text("particle: %5zu draws  %7zu instances", gp.particle_draws, gp.particles_drawn);
     ImGui::Text("shadow: %5zu draws", gp.shadow_draws);
     ImGui::Text("water: %5zu draws", gp.water_draws);
+}
+
+void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                             Luminumbra::Client::Rml_UIManager* uiManager) {
+    luminumbra::core::InspectorRegistry registry;
+    const auto& timing = renderPipeline.get_last_render_pass_stats().gpu_timing;
+    DrawGpuProfilerContents(
+        renderPipeline, uiManager, Debug::GpuInspector(registry).Observe(timing, timing.observed));
 }
 
 void SpawnDebugGlassPanes(ClientAppContext& app,

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <utility>
 
 namespace {
@@ -85,14 +86,19 @@ std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::H
         Luminumbra::Net::HelloMsg hello;
         if (!Luminumbra::Net::DecodeHello(frame, hello) ||
             Luminumbra::Net::EncodeHello(hello) != frame) {
-            LUMINUMBRA_CORE_WARN("net-host: malformed or incompatible Hello");
+            const auto problem = Luminumbra::Net::UnsupportedHelloVersion(frame);
+            LUMINUMBRA_CORE_WARN("net-host: {}", problem.empty() ? "malformed Hello" : problem);
             continue;
         }
         if (!Luminumbra::Net::HelloMatches(expected, hello)) {
-            const auto* reason = expected.preset_content_hash != hello.preset_content_hash
-                                     ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
-                                                                       hello.preset_content_hash)
-                                     : "incompatible session identity";
+            const auto verdict =
+                Luminumbra::Net::NegotiateSessionProtocol(expected.protocol, hello.protocol);
+            const std::string reason =
+                !verdict.accepted ? verdict.reason
+                : expected.preset_content_hash != hello.preset_content_hash
+                    ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
+                                                      hello.preset_content_hash)
+                    : "incompatible session identity";
             LUMINUMBRA_CORE_WARN("net-host: {} for client {}", reason, hello.client_id);
             continue;
         }

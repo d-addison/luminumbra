@@ -104,7 +104,7 @@ class ParticleMotionWiringTests(unittest.TestCase):
     def test_pipeline_wires_motion_target_and_history_buffers(self):
         pipeline = read(RENDER / "RenderPipeline.cpp")
         particle_ctx = body(pipeline, "RenderContext RenderPipeline::make_particle_context(")
-        self.assertIn('"gbuffer_motion"', particle_ctx)
+        self.assertIn("ctx.motion_vectors = m_gbuffer_pass->gbuffer().motion();", particle_ctx)
         self.assertIn("ctx.prev_view_proj = m_prev_view_proj;", particle_ctx)
         self.assertIn("ctx.prev_view_proj_valid = m_prev_view_proj_valid;", particle_ctx)
         self.assertIn("ctx.taau_jitter_ndc = m_taau_jitter_ndc;", particle_ctx)

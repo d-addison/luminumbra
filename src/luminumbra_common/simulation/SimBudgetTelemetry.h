@@ -82,6 +82,17 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(SimBudget
                             "server_streaming",
                             "server_water"};
 
+// Region-system phases that run between the ordered stages above. Kept apart from them so the
+// frozen stage order never changes and no duration is counted twice.
+enum class SimRegionStage : std::uint8_t {
+    RegionSchedule,
+    FieldPages,
+    RegionalWater,
+    Count
+};
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(SimRegionStage::Count)>
+    kSimRegionStageNames{"region_schedule", "field_pages", "regional_water"};
+
 // Current CPU payload and high-water mark at completed tick boundaries.
 enum class SimResidency : std::uint8_t {
     StreamedSdf,
@@ -132,6 +143,8 @@ public:
             stage.clear();
         for (auto& counter : work_items_)
             counter.clear();
+        for (auto& stage : region_samples_)
+            stage.clear();
         residency_ = {};
     }
     [[nodiscard]] const Samples& SamplesByStage() const {
@@ -174,6 +187,38 @@ public:
         return work_items_;
     }
 
+    void
+    RecordRegion(SimRegionStage stage, std::uint64_t tick, std::uint64_t work, double duration_ms) {
+        if (!enabled_)
+            return;
+        auto& samples = region_samples_[static_cast<std::size_t>(stage)];
+        if (!samples.empty() && samples.back().tick == tick) {
+            AddWork(samples.back().work, work);
+            samples.back().duration_ms += duration_ms;
+        } else {
+            samples.push_back({tick, work, duration_ms});
+        }
+    }
+    [[nodiscard]] const auto& RegionSamples() const {
+        return region_samples_;
+    }
+
+    // Runs one region phase and records it. `count` executes only when enabled, after the timer
+    // stops, because a phase's work is known only once it has run.
+    template<typename Run, typename Count>
+    void MeasureRegion(SimRegionStage stage, std::uint64_t tick, Run run, Count count) {
+        if (!enabled_) {
+            run();
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        run();
+        const double elapsed =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+        RecordRegion(stage, tick, count(), elapsed);
+    }
+
     void RecordResidency(SimResidency cls, std::uint64_t bytes, std::uint64_t count) {
         if (!enabled_)
             return;
@@ -188,22 +233,31 @@ public:
     [[nodiscard]] bool WorkMatches(const SimBudgetTelemetry& other) const {
         if (work_items_ != other.work_items_ || residency_ != other.residency_)
             return false;
-        for (std::size_t stage = 0; stage < samples_.size(); ++stage) {
-            const auto& left = samples_[stage];
-            const auto& right = other.samples_[stage];
-            if (left.size() != right.size())
-                return false;
-            for (std::size_t i = 0; i < left.size(); ++i)
-                if (left[i].tick != right[i].tick || left[i].work != right[i].work)
+        const auto same_work = [](const auto& left_stages, const auto& right_stages) {
+            for (std::size_t stage = 0; stage < left_stages.size(); ++stage) {
+                const auto& left = left_stages[stage];
+                const auto& right = right_stages[stage];
+                if (left.size() != right.size())
                     return false;
-        }
-        return true;
+                for (std::size_t i = 0; i < left.size(); ++i)
+                    if (left[i].tick != right[i].tick || left[i].work != right[i].work)
+                        return false;
+            }
+            return true;
+        };
+        return same_work(samples_, other.samples_) &&
+               same_work(region_samples_, other.region_samples_);
     }
 
     [[nodiscard]] SimBudgetSummary Summarize(SimBudgetStage stage) const {
+        return Summarize(samples_[static_cast<std::size_t>(stage)]);
+    }
+    [[nodiscard]] SimBudgetSummary Summarize(SimRegionStage stage) const {
+        return Summarize(region_samples_[static_cast<std::size_t>(stage)]);
+    }
+    [[nodiscard]] static SimBudgetSummary Summarize(const std::vector<SimBudgetSample>& samples) {
         SimBudgetSummary result;
         std::vector<double> durations;
-        const auto& samples = samples_[static_cast<std::size_t>(stage)];
         durations.reserve(samples.size());
         for (const auto& sample : samples) {
             AddWork(result.work_total, sample.work);
@@ -286,6 +340,7 @@ private:
     std::uint64_t order_tick_ = 0;
     std::vector<SimBudgetStage> order_;
     Samples samples_;
+    std::array<std::vector<SimBudgetSample>, kSimRegionStageNames.size()> region_samples_;
     // Finite captures only, with the same lifetime/reset policy as stage traces.
     std::array<std::vector<SimWorkSample>, kSimWorkNames.size()> work_items_;
 };

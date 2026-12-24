@@ -39,6 +39,24 @@ class PrefabContracts(unittest.TestCase):
                 self.assertEqual(selector["texCoord"], 1)
                 self.assertNotIn("extensions", selector)
 
+    def test_wind_weights_reach_only_the_meshes_that_carry_them(self):
+        document, binary = fixture()
+        primitive = document["meshes"][0]["primitives"][0]
+        count = document["accessors"][primitive["attributes"]["POSITION"]]["count"]
+        document["bufferViews"].append(dict(buffer=0, byteOffset=len(binary), byteLength=4 * count))
+        document["accessors"].append(dict(bufferView=len(document["bufferViews"]) - 1, count=count,
+                                          componentType=5121, normalized=True, type="VEC4"))
+        primitive["attributes"] = dict(primitive["attributes"], _WIND=len(document["accessors"]) - 1)
+        binary += bytes(4 * count)
+        document["buffers"][0]["byteLength"] = len(binary)
+        tasks = PrefabPlan(encode_glb(document, binary), "fixture.prefab").tasks.values()
+        self.assertEqual(sorted(task["arguments"] for task in tasks if task["kind"] == "mesh"),
+                         [[], ["--wind"]])
+        for task in tasks:
+            if task["kind"] == "mesh":
+                attributes = task["payload"]["meshes"][0]["primitives"][0]["attributes"]
+                self.assertEqual("_WIND" in attributes, task["arguments"] == ["--wind"])
+
     def test_refractive_material_pins_linear_maps_even_without_base_texture(self):
         document, binary = fixture()
         glass = document["materials"][1]

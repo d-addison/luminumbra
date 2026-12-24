@@ -10,7 +10,9 @@
 // link-time dependency) so non-NVIDIA / headless / CI builds keep building and
 // running — supported simply returns false and sampling is skipped.
 
+#include <array>
 #include <cstdint>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -24,6 +26,38 @@ namespace Client {
 
 class NvmlSampler {
 public:
+    // An NVML index is not a GL adapter identity. With no PCI identity in the
+    // GL snapshot, accept only an unambiguous single-board name match.
+    static bool matches_renderer(std::string_view vendor,
+                                 std::string_view renderer,
+                                 unsigned int device_count,
+                                 std::string_view device_name) {
+        return vendor == "NVIDIA Corporation" && device_count == 1 && !device_name.empty() &&
+               renderer.substr(0, renderer.find('/')) == device_name;
+    }
+
+    bool init(std::string_view vendor, std::string_view renderer) {
+#if defined(_WIN32)
+        if (!init())
+            return false;
+        const auto count = reinterpret_cast<int (*)(unsigned int*)>(
+            reinterpret_cast<void*>(::GetProcAddress(m_lib, "nvmlDeviceGetCount_v2")));
+        const auto name = reinterpret_cast<int (*)(void*, char*, unsigned int)>(
+            reinterpret_cast<void*>(::GetProcAddress(m_lib, "nvmlDeviceGetName")));
+        unsigned int devices = 0;
+        std::array<char, 128> board{};
+        if (count && name && count(&devices) == 0 &&
+            name(m_dev, board.data(), static_cast<unsigned int>(board.size() - 1)) == 0 &&
+            matches_renderer(vendor, renderer, devices, board.data()))
+            return true;
+        shutdown();
+#else
+        (void)vendor;
+        (void)renderer;
+#endif
+        return false;
+    }
+
     // Returns true if NVML loaded + a device handle was acquired. Safe to call
     // once; cheap no-op + false on non-NVIDIA / headless / non-Windows.
     bool init() {
@@ -50,12 +84,14 @@ public:
         m_getClock =
             reinterpret_cast<int (*)(void*, int, unsigned int*)>(load("nvmlDeviceGetClockInfo"));
         m_shutdown = reinterpret_cast<int (*)()>(load("nvmlShutdown"));
-        if (!p_init || !m_getHandle || !m_getPower || !m_getClock)
+        if (!p_init || !m_getHandle || !m_getPower || !m_getClock || !m_shutdown)
             return false;
         if (p_init() != 0)
             return false; // NVML_SUCCESS == 0
-        if (m_getHandle(0u, &m_dev) != 0)
+        if (m_getHandle(0u, &m_dev) != 0) {
+            m_shutdown();
             return false;
+        }
         m_ok = true;
         return true;
 #else
