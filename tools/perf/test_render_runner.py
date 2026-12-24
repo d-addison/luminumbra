@@ -562,8 +562,10 @@ class RenderRunnerTests(unittest.TestCase):
         document = json.loads(manifest.read_bytes())
         external = self.root / 'external.ltex'
         external.write_bytes(b'outside the inventoried trees')
-        document['models'][0]['albedo'] = (str(external) if absolute
-                                           else 'data/../external.ltex')
+        reference = str(external) if absolute else 'data/../external.ltex'
+        # A separate entry keeps the trees' own materials, so only the path can fail.
+        document['models'].insert(0, {'mesh': 'external.lmesh', 'albedo': reference,
+                                      'normal': reference, 'surface': reference})
         # The fixture may share a hard link with the source; replace its inode.
         _atomic_write(manifest, json.dumps(document).encode('utf-8'))
         log = self.run_client('refused', ['--traversal', str(self.short_save_load_script())],

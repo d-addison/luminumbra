@@ -223,8 +223,7 @@ GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
     // Match geometry_pass_static_meshes, including its procedural fallback when no array exists.
     const bool isLeaf = batch.basePath.ends_with("_leaf");
     const bool isBush = batch.basePath.starts_with("procgen://bush_");
-    const bool isFarLod = batch.drawPath.find(".lod") != std::string::npos;
-    const bool leafCards = isLeaf || (isBush && !isFarLod);
+    const bool leafCards = isLeaf || isBush;
     return {.albedo = view.static_model_texture_array,
             .alpha_test = leafCards ? 2 : 0,
             .albedo_layer = -1,
@@ -878,8 +877,11 @@ void GBufferPass::request_mesh(const std::string& key,
     auto& cache = skinned ? m_skinnedMeshCache : m_meshCache;
     if (cache.contains(key))
         return;
-    if (key.starts_with("procgen://")) {
-        // Procedural meshes live only in memory; never probe the filesystem for missing LODs.
+    if (key.starts_with("procgen://") ||
+        (!skinned && !m_canopies.empty() &&
+         (key.starts_with(TreeMeshPrefix()) || key.starts_with("canopy/")))) {
+        // These meshes live only in memory; never probe the filesystem for missing LODs. Bound
+        // trees supply three levels, so their fourth has no mesh.
         cache.emplace(key, nullptr);
         return;
     }
@@ -3078,8 +3080,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             identity_path_unrecordable =
                 batch.basePath.size() > 1024 || batch.drawPath.size() > 1024;
         }
-        // Look up the base material even on a coarser mesh. Procedural cards
-        // and distant shrub hulls keep distinct wind and reflectance policies.
+        // Look up the base material even on a coarser mesh. A bush is leaf sprays at
+        // every distance, so its cutout, light and wind never change with the mesh.
         const auto* material =
             input.static_model_tex ? input.static_model_tex(batch.basePath) : nullptr;
         const auto* texture = pipeline.models.albedo ? material : nullptr;
@@ -3087,7 +3089,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         UploadStaticSeasonAndWeather(*shader, ctx, input, material, texture, batch.basePath, leaf);
         const bool bush = batch.basePath.starts_with("procgen://bush_");
         const bool distant = batch.drawPath.find(".lod") != std::string::npos;
-        const bool cards = leaf || (bush && !distant);
+        const bool cards = leaf || bush;
         const bool two_sided = texture ? texture->doubleSided : cards;
         const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);
         const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);

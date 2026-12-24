@@ -233,7 +233,8 @@ rosters should not be confused with missing simulation wiring.
   Native plugins use the C ABI. Hosts own their output surface, which can be
   an in-memory buffer or an X11 window. The standalone package ships no game
   renderer, world simulation, game modules or authored content. The full
-  engine build adds [SessionHost](@ref sdk-session-host) and its default content.
+  engine build adds [SessionHost](@ref sdk-session-host) with its default content
+  and the game-free [EngineHost](@ref sdk-engine-host).
   Tagged releases attach Linux x86_64 and Windows AMD64 runtime packages next to
   the source archive. A local build generates them only with
   `ENABLE_BINARY_RELEASES=ON` (default OFF).

@@ -5146,6 +5146,24 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         }
         first = last;
     }
+    // Columns without a grid are presented from their worldgen seed. Publish every seed
+    // border before the first mesh, so both sides of a chunk edge read the same cells.
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto coords = chunks[index]->get_coords();
+        if (index != 0 && chunks[index - 1]->get_coords().x == coords.x &&
+            chunks[index - 1]->get_coords().z == coords.z) {
+            continue;
+        }
+        const auto key = horizontal_chunk_key(coords.x, coords.z);
+        if (m_generated_water_borders.contains(key) ||
+            column_water_mesh_source(*chunks[index]).has_water_sim.load()) {
+            continue;
+        }
+        Chunk seed(coords);
+        m_water_system->InitializeGeneratedWater(seed);
+        m_generated_water_borders.emplace(key, capture_water_mesh_border(seed));
+        refresh_column_water_mesh_border(*chunks[index]);
+    }
     for (std::size_t index = 0; index < count; ++index) {
         auto* chunk = chunks[index];
         if (chunk->water_mesh_generated.load()) {
@@ -7008,6 +7026,14 @@ SHIELD_WorldSystem::capture_water_mesh_border(const Chunk& source) {
     return border;
 }
 
+std::size_t SHIELD_WorldSystem::WaterMeshBorder::slot(int x, int z) const {
+    // The order in which capture_water_mesh_border visits the perimeter.
+    if (z == 0 || z == resolution - 1) {
+        return static_cast<std::size_t>(2 * x + (z == 0 ? 0 : 1));
+    }
+    return static_cast<std::size_t>(2 * resolution + 2 * (z - 1) + (x == 0 ? 0 : 1));
+}
+
 void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                                                  int resolution,
                                                  std::vector<float>& ring_level,
@@ -7033,16 +7059,22 @@ void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                 continue;
             }
             const Chunk* source = SelectColumnWaterSource(column->second);
+            const auto generated = source == nullptr ? m_generated_water_borders.find(key)
+                                                     : m_generated_water_borders.end();
+            const bool seeded = generated != m_generated_water_borders.end();
             // Only a same-resolution neighbour shares cell boundaries with this grid.
-            if (source == nullptr ||
-                source->current_water_resolution.load(std::memory_order_acquire) != resolution) {
+            if (source == nullptr ? !seeded || generated->second.resolution != resolution
+                                  : source->current_water_resolution.load(
+                                        std::memory_order_acquire) != resolution) {
                 continue;
             }
             // A direct presentation can be the first consumer after initialization.
             // A zero-resolution entry records its presence without acknowledging
             // the first wake owed to other consumers that still hold an absent ring.
-            m_water_mesh_borders.try_emplace(key);
-            const bool have_depth = source->water_depth_mm.size() == cells;
+            if (source != nullptr) {
+                m_water_mesh_borders.try_emplace(key);
+            }
+            const bool have_depth = source != nullptr && source->water_depth_mm.size() == cells;
             // Ring cell (rx, rz) in [-1, resolution]. The neighbour's cell is the
             // one across the shared border: the last along a negative step, the
             // first along a positive step.
@@ -7059,6 +7091,14 @@ void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                         static_cast<std::size_t>(source_x);
                     const auto ring_index =
                         World::MarchingCubes::WaterRingIndex(resolution, rx, rz);
+                    if (source == nullptr) {
+                        const auto cell =
+                            generated->second.cells[generated->second.slot(source_x, source_z)];
+                        ring_level[ring_index] = std::bit_cast<float>(static_cast<u32>(cell));
+                        ring_depth_mm[ring_index] =
+                            std::bit_cast<std::int32_t>(static_cast<u32>(cell >> 32u));
+                        continue;
+                    }
                     ring_level[ring_index] = source->water_level_data[source_index];
                     // A neighbour without a depth grid has no wet/dry evidence;
                     // treat its finite cells as standing water like the mesher does.
@@ -7140,10 +7180,16 @@ void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
     const Chunk* border_source = column == m_activation_index.columns().end()
                                      ? nullptr
                                      : SelectColumnWaterSource(column->second);
+    // A real grid, or the loss of the column, retires the border of its worldgen seed.
+    if (border_source != nullptr || column == m_activation_index.columns().end()) {
+        m_generated_water_borders.erase(key);
+    }
+    const auto generated = m_generated_water_borders.find(key);
     const auto previous = m_water_mesh_borders.find(key);
     bool border_changed = false;
-    if (border_source != nullptr) {
-        const auto border = capture_water_mesh_border(*border_source);
+    if (border_source != nullptr || generated != m_generated_water_borders.end()) {
+        const auto border = border_source != nullptr ? capture_water_mesh_border(*border_source)
+                                                     : generated->second;
         border_changed = previous == m_water_mesh_borders.end() || previous->second != border;
         if (border_changed) {
             m_water_mesh_borders.insert_or_assign(key, border);
@@ -8648,6 +8694,7 @@ void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
     m_water_columns_generated = 0;
     m_parked_columns.clear();
     m_durable_chunks.clear();
+    m_saved_ground.clear();
     m_collision_columns.clear();
     for (auto& sample : m_collision_samples) {
         sample.valid = false;
@@ -8664,6 +8711,7 @@ void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
     m_unadmitted_meshing_candidates = 0;
     m_activation_index.clear();
     m_water_mesh_borders.clear();
+    m_generated_water_borders.clear();
     m_activation_plan_valid = false;
     m_activation_has_run = false;
     m_last_eviction_radius = -1;
@@ -8699,9 +8747,13 @@ void SHIELD_WorldSystem::SetWaterSystem(WaterSystem* water_system) {
 }
 
 IVec3 SHIELD_WorldSystem::world_to_chunk_coords(const Vec3& position) {
-    return IVec3(static_cast<int>(std::floor(position.x / CHUNK_SIZE_X)),
-                 static_cast<int>(std::floor(position.y / CHUNK_SIZE_Y)),
-                 static_cast<int>(std::floor(position.z / CHUNK_SIZE_Z)));
+    // In float, a negative value next to zero divides to -0 and lands in the wrong chunk.
+    const auto chunk = [](float value, int size) {
+        return static_cast<int>(std::floor(static_cast<double>(value) / size));
+    };
+    return {chunk(position.x, CHUNK_SIZE_X),
+            chunk(position.y, CHUNK_SIZE_Y),
+            chunk(position.z, CHUNK_SIZE_Z)};
 }
 
 void SHIELD_WorldSystem::wait_for_admitted_streaming_jobs() {
@@ -8780,6 +8832,34 @@ bool SHIELD_WorldSystem::capture_resident_chunk_ids(std::vector<ChunkID>& ids,
     return true;
 }
 
+bool SHIELD_WorldSystem::saved_ground(const IVec3& coords,
+                                      std::shared_ptr<const world::SimulationTerrain>& out) const {
+    using Terrain = world::SimulationTerrain;
+    const auto id = Chunk::calculate_id(coords);
+    if (m_durable_read_failed || !m_durable_chunks.contains(id))
+        return false;
+    const auto held = std::ranges::find(m_saved_ground, id, &SavedGround::id);
+    if (held != m_saved_ground.end()) {
+        out = held->terrain;
+        return true;
+    }
+    const auto chunk = read_committed_chunk(coords, false);
+    if (!chunk || !chunk->has_simulation_authority())
+        return false;
+    out.reset();
+    if (chunk->has_terrain_authority()) {
+        auto terrain = std::make_shared<Terrain>(Terrain::Limits{.lattices = 1});
+        if (terrain->admit({coords.x, coords.y, coords.z}, chunk->sdf_data) !=
+            Terrain::Admission::Accepted)
+            return false;
+        out = std::move(terrain);
+    }
+    if (m_saved_ground.size() == kSavedGroundLimit)
+        m_saved_ground.erase(m_saved_ground.begin());
+    m_saved_ground.push_back({id, out});
+    return true;
+}
+
 world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
     std::int64_t x_mm, std::int64_t start_mm, std::int64_t z_mm, double procedural_mm) const {
     using Terrain = world::SimulationTerrain;
@@ -8823,16 +8903,13 @@ world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
                 continue;
             edit = slab->ground_edit.get();
         }
-        Terrain saved(Terrain::Limits{.lattices = 1});
+        std::shared_ptr<const Terrain> saved;
         if (!edit) {
-            const auto chunk = read_committed_chunk({x, y, z}, false);
-            if (!chunk || !chunk->has_simulation_authority())
+            if (!saved_ground({x, y, z}, saved))
                 return {};
-            if (!chunk->has_terrain_authority())
+            if (!saved)
                 continue; // A water-only record does not replace the procedural surface.
-            if (saved.admit({x, y, z}, chunk->sdf_data) != Terrain::Admission::Accepted)
-                return {};
-            edit = &saved;
+            edit = saved.get();
         }
         const auto hit = edit->first_surface(x_mm, z_mm, std::min(start_mm, top), bottom);
         if (hit.status != Terrain::Status::NoSurface)
@@ -8904,6 +8981,8 @@ std::optional<float> SHIELD_WorldSystem::LoadedSurfaceHeightAt(i32 world_x, i32 
 void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
                                                const std::shared_ptr<Chunk>& source,
                                                std::span<const bool> changed) const {
+    std::erase_if(m_saved_ground,
+                  [id = Chunk::calculate_id(coords)](const auto& held) { return held.id == id; });
     const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
     if (source && !source->has_terrain_authority()) {
         // Generated SDF cannot affect collision. Only revisit a prior authority
@@ -10604,6 +10683,7 @@ SHIELD_WorldSystem::snapshot_authoritative_chunks() const {
 void SHIELD_WorldSystem::set_durable_chunk_loader(
     std::function<std::shared_ptr<Chunk>(const IVec3&)> loader,
     std::function<void(std::string)> fault) {
+    m_saved_ground.clear();
     for (auto& sample : m_collision_samples) {
         sample.valid = false;
     }
@@ -10815,6 +10895,7 @@ std::vector<std::pair<i32, i32>> SHIELD_WorldSystem::authority_region_keys() con
 
 void SHIELD_WorldSystem::remember_durable_chunks(const std::vector<IVec3>& coords) {
     // Called after each committed save generation, even for already known ids.
+    m_saved_ground.clear();
     for (auto& sample : m_collision_samples) {
         sample.valid = false;
     }
@@ -10903,6 +10984,7 @@ void SHIELD_WorldSystem::replace_durable_chunks(const std::vector<IVec3>& coords
         }
     }
     m_durable_chunks.clear();
+    m_saved_ground.clear();
     remember_durable_chunks(coords);
     // The inventory now comes from a validated snapshot; a read fault against the
     // replaced inventory no longer blocks reads, edits or generation.

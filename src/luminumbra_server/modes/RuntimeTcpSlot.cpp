@@ -1,11 +1,12 @@
 #include "JsonArtifact.h"
-#include "ModeHelpers.h"
+#include "RuntimeTcpHost.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <utility>
 
@@ -65,8 +66,13 @@ std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::H
     LUMIN_PROFILE_ZONE_N("TCP admission poll");
     std::vector<RuntimeTcpClientSlot*> joined;
     // Matching identities have the same encoded length. Allow room for mismatch diagnostics
-    // without granting an unauthenticated peer the full replication frame budget.
-    const auto limit = std::max<std::size_t>(4096, Luminumbra::Net::EncodeHello(expected).size());
+    // without granting an unauthenticated peer the full replication frame budget. A peer with
+    // the most packages must still hear which one differs.
+    using luminumbra::mods::PackageIdentity;
+    constexpr std::size_t kPackageListBytes =
+        PackageIdentity::kMaxCount * (4 + PackageIdentity::kMaxIdBytes + 8);
+    const auto limit = std::max<std::size_t>(4096 + kPackageListBytes,
+                                             Luminumbra::Net::EncodeHello(expected).size());
     for (std::size_t i = 0; i < kAcceptsPerPoll; ++i) {
         auto transport = m_listener.AcceptOne(limit);
         if (!transport)

@@ -281,10 +281,12 @@ TEST(CreatureTextures, EachModelSamplesItsOwnPair) {
                                          luminumbra_shieldrt::GlString(GL_VERSION));
     SkinScene scene(output);
     // frame() expects this colour. Only the second pair has it now.
-    constexpr Color expected{88, 172, 224, 255};
+    constexpr DeferredScene::Color expected{88, 172, 224, 255};
     glTextureSubImage3D(
         scene.skin, 0, 0, 0, 2, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, expected.data());
     scene.ctx.skinned_albedo_layer = 0;
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
     scene.entities.get<Components::SkinnedMeshComponent>(scene.visible).textureSet = 1;
     scene.frame("second_pair", false, false, false, -1);
 }
@@ -333,7 +335,7 @@ TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
         EXPECT_EQ(scene.pass.creature_caster_count(), casters);
         shadow.execute_external({}, input);
         EXPECT_EQ(layers, rendered);
-        glGetTextureImage(shadow.shadow_map().depth_texture_array,
+        glGetTextureImage(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,

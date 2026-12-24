@@ -190,16 +190,23 @@ Multiplayer and lockstep networking use strict **same-minor negotiation**:
 
 ### Frozen network frames
 
-Session Hello version 5 ends with a mandatory 16-byte block after the
-retention limits. It carries the engine major, minor, patch and replication
+Session Hello version 5 ends with a mandatory 24-byte block and a package list
+after the retention limits. The block carries the engine major, minor, patch and replication
 version as four little-endian unsigned 16-bit integers, then the ordered
-authoritative mod-set digest as a little-endian unsigned 64-bit integer. The
-fields before it already bind the lockstep version and content hash. An
-unmodded session uses the dependency solver's empty-set identity.
+authoritative mod-set digest and the rock-kit identity as little-endian
+unsigned 64-bit integers. The fields before it already bind the lockstep
+version and content hash. An unmodded session uses the dependency solver's
+empty-set identity, and a build without kit rocks sends a zero kit identity.
+
+The package list names the [script packages](scripting.md) in
+load order. It is a little-endian unsigned 16-bit count of at most 64, and for
+each package its id as a string and a 64-bit digest of its content. A session
+without packages sends a count of zero.
 
 A Hello of any other lockstep version is refused as soon as its version is
 read, with text naming both versions. Lockstep version, replication version,
-content identity and mod-set identity must match in every build.
+content identity, mod-set identity, rock-kit identity and the package list must
+match in every build.
 
 The freeze follows the engine version, like the save freeze. In `0.x` builds
 it is off: the wire versions may still change, and the engine version is sent
@@ -327,6 +334,7 @@ asynchronous streaming arrival order and arbitrary intermediate floats.
 | Active regions disabled | `kNonRegionalAuthorityRulesRevision = 21` |
 | World hash revision | `1`, corresponding to `luminumbra.persistence.world_hash.v1` and `fnv1a_64_stable_json` |
 | Complete ordinary replay with boot descriptor | `LREC1` version `5` |
+| Replay of a session with script packages | `LREC1` version `11`, which holds one of the versions `3` to `10` |
 
 The world hash is a 16-digit lowercase hexadecimal checksum. Its canonical
 input preserves chunk order, the water cursor when present, and the ordered

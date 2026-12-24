@@ -21,6 +21,14 @@ struct ServerWorldRunner::SessionParts {
     std::unique_ptr<world::WorldSessionHost> host;
 };
 
+bool ServerWorldRunner::LoadPackages() {
+    // The session is new, so nothing uses an earlier set of packages.
+    if (world::LoadScriptPackages(*m_session, m_config.packages_path, m_packages, m_bootError))
+        return true;
+    LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+    return false;
+}
+
 bool ServerWorldRunner::RefuseSessionConfig() {
     if (!m_config.session_host && !m_config.joins_session)
         return false;
@@ -71,6 +79,10 @@ bool ServerWorldRunner::PrepareSession() {
 }
 
 bool ServerWorldRunner::OpenHostSession() {
+    if (!m_config.session_host) {
+        m_bootError = "This server is not configured to host a session";
+        return false;
+    }
     const auto own = static_cast<std::size_t>(m_config.avatar_count);
     const auto saved = m_avatars.size();
     if (!m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
@@ -125,7 +137,7 @@ Net::SessionJoinStatus ServerWorldRunner::SessionStatus() const {
 }
 
 Net::ServerPopulation ServerWorldRunner::SessionPopulation() const {
-    if (!HostsSession())
+    if (!HostsSession() || !m_config.session_host)
         return {};
     const auto status = SessionStatus();
     const auto own = static_cast<std::uint32_t>(m_spawnedAvatarCount);

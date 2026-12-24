@@ -132,7 +132,9 @@ public:
     std::size_t terrain_fallback_layers() const {
         return m_terrain_texture_fallback_layers;
     }
-    static std::size_t pinned_bytes(bool include_models, unsigned first_mip);
+    static std::size_t pinned_bytes(bool include_models, unsigned first_mip, u32 skinned_sets);
+    // Albedo and normal pairs in the skinned array, one per animal model.
+    u32 skinned_set_count() const;
     std::size_t static_model_texture_bytes() const;
     std::size_t texture_count() const;
 

@@ -25,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Luminumbra::Net {
@@ -37,7 +38,12 @@ struct SessionJoinLimits {
     std::size_t connections = 8;
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     std::size_t piece_bytes = 16u * 1024u;
-    std::size_t piece_window = 8;
+    // Pieces in flight. A host serves a link once per tick, so this sets the transfer rate.
+    // With 8 pieces an 80 MiB world used up all of the tick records below.
+    // One joining player costs the host at most kMaxJoinWindowBytes (1 MiB) in flight plus
+    // the resent pieces, beside the checkpoint that all joiners share. A player holds at
+    // most 1 MiB of early pieces beside the bytes it has already put in order.
+    std::size_t piece_window = 64;
     // Tick records kept for players that are behind.
     std::size_t history_ticks = 900;
     std::size_t history_bytes = 8u * 1024u * 1024u;
@@ -82,6 +88,7 @@ struct SessionJoinHostHooks {
 struct SessionJoinHostConfig {
     std::uint64_t fingerprint = 0;
     std::uint64_t rock_kit = 0;
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
     // Players below this id belong to the host. Joining players get ids from here on.
     std::uint64_t first_player = 2;
     std::size_t host_players = 1;
@@ -150,7 +157,11 @@ private:
         std::uint32_t attempt = 0;
         std::uint64_t started = 0;
         std::uint64_t heard = 0;
+        // The last progress or resend, and the last progress alone.
         std::uint64_t progress = 0;
+        std::uint64_t advanced = 0;
+        // It has a world to apply ticks to.
+        bool restored = false;
         bool accept_sent = false;
         JoinCheckpoint source;
         SessionJoinAccept accept;
@@ -158,6 +169,8 @@ private:
         std::uint32_t piece_next = 0;
         std::uint32_t piece_sent = 0;
         std::uint32_t piece_acked = 0;
+        // Nothing arrived for a while. Only one piece goes out until the player answers.
+        bool piece_probe = false;
         std::uint64_t tick_next = 0;
         std::uint64_t tick_sent = 0;
         std::uint64_t tick_acked = 0;
@@ -185,12 +198,15 @@ private:
     void Admit(Connection& connection);
     // False once the connection belongs to a member or is refused.
     [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
-    void Readmit(Connection& connection, const SessionProof& proof);
+    void
+    Readmit(Connection& connection, const SessionJoinRequest& request, const SessionProof& proof);
     [[nodiscard]] SessionJoinAccept Answer(std::uint64_t player, const Member& member) const;
     void Attach(Member& member, Connection& connection);
     void Receive(Member& member);
     [[nodiscard]] bool Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why);
-    void Refuse(std::shared_ptr<ILockstepTransport> link, SessionJoinRefusal reason);
+    void Refuse(std::shared_ptr<ILockstepTransport> link,
+                SessionJoinRefusal reason,
+                std::string_view detail = {});
     // Ends the membership. Lose only ends the connection of a player with an avatar.
     void Drop(Member& member, SessionJoinRefusal reason);
     void Lose(Member& member, SessionJoinRefusal reason);
@@ -203,6 +219,7 @@ private:
     void Pump(Member& member);
     void Sweep();
     [[nodiscard]] bool Covered(std::uint64_t completed) const;
+    [[nodiscard]] bool Stalled(const Member& member) const;
     [[nodiscard]] const History* Find(std::uint64_t tick) const;
     [[nodiscard]] std::size_t Joining() const;
 
@@ -245,11 +262,14 @@ struct SessionResume {
     std::uint64_t completed_tick = 0;
     // Authority hash after that tick. Zero when the host did not ask for one there.
     std::uint64_t completed_hash = 0;
+    // The player has had its avatar. Until then a host that forgot it cost it nothing.
+    bool entered = false;
 };
 
 struct SessionJoinClientConfig {
     std::uint64_t fingerprint = 0;
     std::uint64_t rock_kit = 0;
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
     // Set for a return. apply then continues the player's own world when the host still has
     // the records it missed. Otherwise restore replaces that world.
     std::optional<SessionResume> resume;
@@ -295,6 +315,10 @@ public:
     [[nodiscard]] SessionJoinRefusal refusal() const {
         return m_refusal;
     }
+    // What the host said about a Package refusal. Empty for any other.
+    [[nodiscard]] const std::string& refusal_detail() const {
+        return m_refusalDetail;
+    }
     [[nodiscard]] std::uint64_t player() const {
         return m_request.player;
     }
@@ -310,8 +334,12 @@ public:
     // cannot forget to. It stays suspended while the avatar is not active, and after a
     // reset until the next full correction.
     void BindPrediction(std::weak_ptr<BodyPrediction> prediction);
-    // Empty until the host has accepted the player, and after Leave.
+    // Empty until the host has accepted the player, after Leave, and when forgotten().
     [[nodiscard]] std::optional<SessionResume> resume() const;
+    // The host no longer knows a player that never had its avatar. It can join as a new one.
+    [[nodiscard]] bool forgotten() const {
+        return m_forgotten;
+    }
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
     }
@@ -337,6 +365,7 @@ private:
     std::optional<SessionNonce> m_challenge;
     SessionJoinPhase m_phase = SessionJoinPhase::Requesting;
     SessionJoinRefusal m_refusal = SessionJoinRefusal::None;
+    std::string m_refusalDetail;
     SessionJoinAccept m_accept;
     std::string m_staged;
     std::uint32_t m_nextPiece = 0;
@@ -347,6 +376,8 @@ private:
     // The caller has a world at m_completed.
     bool m_hasWorld = false;
     bool m_left = false;
+    bool m_entered = false;
+    bool m_forgotten = false;
     std::optional<SessionTickAck> m_verified;
     std::uint32_t m_epoch = 0;
     std::uint32_t m_sequence = 0;

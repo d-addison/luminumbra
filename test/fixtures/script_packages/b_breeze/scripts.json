@@ -1,0 +1,11 @@
+{
+  "schema": "luminumbra.script_package.v1",
+  "components": ["components/breeze.json"],
+  "scripts": [
+    {
+      "id": "blow",
+      "source": "scripts/blow.luau",
+      "task": {"phase": "Behaviour", "function": "tick"}
+    }
+  ]
+}

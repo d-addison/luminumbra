@@ -69,6 +69,8 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/Log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/PaletteTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/BoundedConsoleSink.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/ComponentRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/DeclaredComponent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/SystemConfig.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresets.cpp
 
@@ -109,6 +111,7 @@ set(COMMON_ENGINE_SOURCES
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/PackageIdentity.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModArchive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModSignature.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
@@ -120,6 +123,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp
     #  authoritative-server state-replication wire protocol.
+    ${CMAKE_CURRENT_LIST_DIR}/net/ComponentReplication.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
@@ -152,6 +156,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/ComponentMember.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
@@ -165,8 +170,12 @@ set(COMMON_ENGINE_SOURCES
     # Scripting
     ${CMAKE_CURRENT_LIST_DIR}/core/DeterministicScriptMath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/DeterministicScriptMath.h
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/BoundedScript.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/BoundedScript.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/SimCommandBuffer.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/SimScriptHost.h
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/StagedComponents.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/StagedComponents.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaApiManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaState.cpp
 
@@ -249,6 +258,7 @@ set(COMMON_ENGINE_SOURCES
 # Game policy compiled into luminumbra_common on top of the engine.
 set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
@@ -261,6 +271,8 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp

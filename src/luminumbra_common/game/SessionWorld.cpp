@@ -47,6 +47,7 @@ Net::SessionJoinHostConfig HostConfig(const GameSession& session,
     limits.players = std::min(limits.players + 1, Net::kMaxSessionPlayers);
     return {.fingerprint = fingerprint,
             .rock_kit = session.RockKitDigest(),
+            .packages = session.PackageIdentities(),
             .first_player = kSessionCommandPlayer + 1,
             .host_players = own + 1,
             .completed_tick = session.GetSimulationTickCount(),

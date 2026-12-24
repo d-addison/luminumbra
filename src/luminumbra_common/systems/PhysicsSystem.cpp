@@ -3180,6 +3180,13 @@ void PhysicsSystem::step_creature_avatar(std::size_t handle, glm::vec2 wish, flo
           !m_simulation_collisions->horizon.covers(get_avatar_position(handle))))) {
         return;
     }
+    // Following the ground downhill depends on the support found before the step. Find it
+    // from the saved state, so a creature that was just loaded moves like one that was not.
+    avatar.character->RefreshContacts(BroadPhaseLayerFilterAll(),
+                                      ObjectLayerFilterAll(),
+                                      JPH::BodyFilter(),
+                                      JPH::ShapeFilter(),
+                                      *m_temp_allocator);
     step_character(*avatar.character, wish, avatar.grounded, dt);
     avatar.grounded =
         avatar.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;

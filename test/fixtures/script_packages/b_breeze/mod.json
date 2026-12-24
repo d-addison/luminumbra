@@ -1,0 +1,6 @@
+{
+  "schema": "luminumbra.mod.manifest.v1",
+  "id": "test.breeze",
+  "version": "1.2.0",
+  "tier": "sim_script"
+}

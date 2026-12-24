@@ -296,7 +296,7 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
     switch (request.preferred_backend) {
         case CaptureBackend::RenderDoc: {
             RENDERDOC_API_1_6_0* api = get_renderdoc_api();
-            if (!IsCaptureSdkAvailable(CaptureBackend::RenderDoc, session.graphics_api)) {
+            if (!api || !api->StartFrameCapture || !api->EndFrameCapture) {
                 break;
             }
             if (api->IsFrameCapturing && api->IsFrameCapturing()) {
@@ -316,7 +316,7 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
             }
             api->StartFrameCapture(nullptr, nullptr);
             if (api->IsFrameCapturing && !api->IsFrameCapturing()) {
-                if (session.previous_template)
+                if (session.previous_template && api->SetCaptureFilePathTemplate)
                     api->SetCaptureFilePathTemplate(session.previous_template->c_str());
                 session.diagnostic = "RenderDoc unavailable (start refused)";
                 return session;
@@ -381,10 +381,10 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
     switch (session.sdk_backend) {
         case CaptureBackend::RenderDoc: {
             RENDERDOC_API_1_6_0* api = get_renderdoc_api();
-            if (!IsCaptureSdkAvailable(CaptureBackend::RenderDoc, session.graphics_api))
+            if (!api || !api->EndFrameCapture)
                 break;
             const uint32_t ended_ok = api->EndFrameCapture(nullptr, nullptr);
-            if (session.previous_template)
+            if (session.previous_template && api->SetCaptureFilePathTemplate)
                 api->SetCaptureFilePathTemplate(session.previous_template->c_str());
             result.capture_started = (ended_ok == 1u);
             if (result.capture_started && api->GetNumCaptures != nullptr &&

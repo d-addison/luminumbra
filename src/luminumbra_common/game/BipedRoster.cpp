@@ -153,8 +153,9 @@ bool BipedRoster::Add(body::BodyEntry& entry,
 
 body::GroundActions* BipedRoster::Find(const body::BodyKey& key) {
     for (std::size_t i = 0; i < m_used; ++i) {
-        if (m_seats[i]->key == key)
-            return &*m_seats[i]->actions;
+        auto& seat = *m_seats[i];
+        if (seat.key == key)
+            return seat.actions ? &*seat.actions : nullptr;
     }
     return nullptr;
 }

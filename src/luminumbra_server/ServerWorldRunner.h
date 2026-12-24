@@ -41,6 +41,7 @@
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/ScriptPackages.h"
 
 namespace luminumbra::game {
 struct BipedPolicy;
@@ -126,6 +127,8 @@ private:
 struct ServerWorldRunnerConfig {
     // Runtime root with trailing separator (GameSession concatenates paths).
     std::string root_path;
+    // A folder of script packages. Empty means none.
+    std::string packages_path;
     std::optional<luminumbra::core::SystemConfig> systems_config_override;
     std::optional<std::string> preset_json_override;
     // Playback preserves historical omission; fresh worlds select current sampling.
@@ -457,6 +460,11 @@ public:
     // have their own sub-hashes in the composite world hash.
     Persistence::WorldStreamingStateSubHashes ComputeWorldSubHashes();
 
+    // The entities sub-hash of the state that a save carries. It leaves out the contacts of
+    // the last body step: they are a result of that tick, the next tick does not read them,
+    // and a world that was just loaded has none.
+    std::string ComputeSavedEntitiesHash();
+
     //  replay checkpoint capture: computes the top-level world_hash AND
     // the per-system sub-hashes from a SINGLE quiesce + chunk snapshot (instead
     // of two independent snapshots via ComputeWorldHash + ComputeWorldSubHashes).
@@ -598,6 +606,7 @@ private:
     [[nodiscard]] ServerStageWork MeasureStageWork(std::uint64_t tick) const;
     bool RefuseSessionConfig();
     bool PrepareSession();
+    bool LoadPackages();
     bool OpenHostSession();
     // Names the owner of every body again, after players came or went.
     void SyncSessionOwners();
@@ -635,6 +644,8 @@ private:
     // players and reads cold data from the scratch directory of the restored world.
     struct SessionParts;
     std::shared_ptr<SessionParts> m_parts;
+    // m_session calls into the packages until it is destroyed.
+    world::ScriptPackages m_packages;
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

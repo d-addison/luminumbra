@@ -428,7 +428,7 @@ bool IsArchivePath(const fs::path& path) {
     return fs::is_regular_file(fs::symlink_status(path, error));
 }
 
-TemporaryFolder::TemporaryFolder(const fs::path& prefix) {
+TemporaryFolder::TemporaryFolder(const std::filesystem::path& prefix) {
     std::random_device random;
     std::string suffix;
     for (int digit = 0; digit < 32; ++digit) {

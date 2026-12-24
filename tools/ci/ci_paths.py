@@ -405,6 +405,9 @@ PYTHON_SELF_CHECKS = {
     "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
     "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
     "tools/assets/test_matlib.py": ("tools/assets/test_matlib.py",),
+    "tools/assets/ground_textures.py": ("tools/assets/test_ground_textures.py",),
+    "tools/assets/ground_preview.py": ("tools/assets/test_ground_textures.py",),
+    "tools/assets/test_ground_textures.py": ("tools/assets/test_ground_textures.py",),
     "tools/blender/validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
     "tools/blender/test_validate_fracture.py": ("tools/blender/test_validate_fracture.py",),
     "test/fixtures/fracture/make_fracture_fixture.py": ("tools/blender/test_validate_fracture.py",),
@@ -600,7 +603,8 @@ def needs_python(path: str) -> bool:
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
             or path == "tools/perf/qualification/reference-workloads.v1.json"
             or path == "docs/schemas/reference-workloads.v1.schema.json"
-            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json"}
+            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json",
+                        "docs/schemas/script-package.v1.schema.json"}
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
             or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"

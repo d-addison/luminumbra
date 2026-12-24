@@ -1,6 +1,7 @@
 #include "app/FrameAudio.h"
 #include "app/WildlifeContacts.h"
 
+#include "app/FarmSpeciesCache.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
 #include "audio/EnvironmentalAudioSystem.h" // day/night beds + biome/weather reverb
 #include "audio/IAudioManager.h"
@@ -302,7 +303,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 // has a call event in the bank; an unspecified/legacy id falls back to
                 // grovestrider.
                 std::string ev = "creature_grovestrider_call";
-                for (const auto& sp : app.hud.creatureSpecies.all()) {
+                for (const auto& sp : app.hud.game->creatureSpecies.all()) {
                     if (sp.species_id() == bestSpecies) {
                         ev = "creature_" + sp.id + "_call";
                         break;
@@ -426,9 +427,9 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 std::exchange(dressing.wildlifeContacts, {}),
                 pc,
                 [&](const glm::vec3& at) -> std::string {
-                    const auto* world = gameSession->GetWorldSystem();
-                    return world ? StepOn(*world, at + glm::vec3(0.0f, 0.5f, 0.0f)).event
-                                 : "footstep_soil";
+                    const auto* ground = gameSession->GetWorldSystem();
+                    return ground ? StepOn(*ground, at + glm::vec3(0.0f, 0.5f, 0.0f)).event
+                                  : "footstep_soil";
                 });
             audio.BeginCreatureFrame();
             const auto& reg = gameSession->GetRegistry();

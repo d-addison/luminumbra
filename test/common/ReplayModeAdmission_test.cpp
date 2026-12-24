@@ -420,9 +420,14 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
 
     const auto recorded = replay::ReadReplay(options.record_path);
-    ASSERT_TRUE(recorded.has_value() && recorded->header.authority_boot.has_value());
+    if (!recorded.has_value()) {
+        FAIL() << "the recording cannot be read";
+    }
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     auto legacy_player = recorded->header;
+    if (!legacy_player.authority_boot.has_value()) {
+        FAIL() << "the recording has no boot descriptor";
+    }
     legacy_player.system_config_identity = "c2fa782446b278e3";
     legacy_player.authority_boot->system_config_identity = "c2fa782446b278e3";
     legacy_player.authority_boot->authority_rules_revision = 20;
@@ -1001,6 +1006,40 @@ TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeB
     ExpectAdmissionRefused("truncated (no valid trailer)");
 }
 
+TEST_F(ReplayModeAdmission, PlaybackNeedsTheRecordedPackages) {
+    const fs::path fixtures = fs::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/script_packages";
+    options.packages_path = fixtures.string();
+    options.ticks = 3;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    const auto& header = recorded->header;
+    ASSERT_EQ(header.packages.size(), 2u);
+    EXPECT_EQ(header.packages.front().id, "test.breeze");
+    ASSERT_EQ(RunReplay(options), 0) << logs.str();
+
+    const auto expect_refused = [&](const replay::ReplayHeader& other, const std::string& reason) {
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, other).has_value());
+        const auto refusal = ReplayPackageRefusal(options, other);
+        EXPECT_NE(refusal.find(reason), std::string::npos) << refusal;
+    };
+    auto changed = header;
+    changed.packages.back().digest ^= 1;
+    expect_refused(changed, "Package 'test.embers' is not the version");
+    changed = header;
+    std::swap(changed.packages.front(), changed.packages.back());
+    expect_refused(changed, "loads in another order");
+    changed.packages.clear();
+    expect_refused(changed, "Package 'test.breeze' is loaded, but the recording was made without");
+
+    options.packages_path.clear();
+    expect_refused(header, "The recording needs package 'test.breeze', which is not loaded");
+    ExpectAdmissionRefused("replay: The recording needs package 'test.breeze'");
+}
+
 INSTANTIATE_TEST_SUITE_P(WeatherBackends, ReplayModeWeatherRoundtrip, testing::Bool());
 
 TEST_F(ReplayModeAdmission, ScheduledRecordWithNonDefaultWorkloadRefusesBeforeBoot) {
@@ -1485,6 +1524,11 @@ TEST_F(ReplayModeAdmission, HeavyAvatarBodiesRoundTripAndContinue) {
         const auto artifact = Artifact();
         EXPECT_EQ(artifact.at("roundtrip_match"), true);
         EXPECT_EQ(artifact.at("resim_match"), true);
+        const auto saved = artifact.at("original_at_save").at("saved_entities");
+        EXPECT_NE(saved, "");
+        EXPECT_EQ(saved, artifact.at("loaded_at_load").at("saved_entities"));
+        EXPECT_EQ(artifact.at("original_final").at("sub_hashes").at("entities"),
+                  artifact.at("loaded_final").at("sub_hashes").at("entities"));
     }
 }
 

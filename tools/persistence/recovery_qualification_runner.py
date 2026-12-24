@@ -7,6 +7,7 @@ Only a child created here in its own session can be signaled, on deadline expiry
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -440,13 +441,14 @@ def main(argv=None):
     parser.add_argument("--cells", nargs="+")
     parser.add_argument("--sandbox", choices=("auto", "bwrap", "process"), default="auto")
     parser.add_argument("--timeout-seconds", type=float, default=120)
+    parser.add_argument("--jobs", type=int, default=1, help="cells to run at the same time")
     parser.add_argument("--require-complete", action="store_true")
     parser.add_argument("--require-linux-model", action="store_true",
                         help="require all 18 Linux cells including the six simulated resets")
     args = parser.parse_args(argv)
     allowed = {f"{case}.{mechanism}" for case in CASES for mechanism in MECHANISMS}
-    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0 or (args.cells and not set(args.cells) <= allowed):
-        parser.error("invalid timeout or cell selection")
+    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0 or args.jobs < 1 or (args.cells and not set(args.cells) <= allowed):
+        parser.error("invalid timeout, job count or cell selection")
     try:
         out = prepare_output(args.out_dir)
         command, unavailable, worker_identity = worker_command(args.worker)
@@ -468,6 +470,7 @@ def main(argv=None):
             candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
                                                 text=True).strip()
         cells = []
+        selected = []
         for lane in LANES:
             for case in CASES:
                 for mechanism in MECHANISMS:
@@ -483,23 +486,24 @@ def main(argv=None):
                         item["reason"] = unavailable
                     else:
                         cell_dir = out / "cells" / lane / f"{case}.{mechanism}"
-                        result, duration = run_cell(cell_dir, DEFINITIONS[case], mechanism, command,
-                                                    library, sandbox, readonly, args.timeout_seconds)
-                        item["checks"] = result["checks"]
-                        # Durations live in cell.json; stable verdicts exclude wall time.
-                        del duration
-                        if "unevaluated_reason" in result:
-                            item.update(status="unevaluated", reason=result["unevaluated_reason"])
-                            if mechanism == "abrupt_vm_reset":
-                                item["fidelity"] = "user-mode-power-loss-simulation"
-                            cells.append(item)
-                            continue
-                        item["status"] = ("simulated_passed" if mechanism == "abrupt_vm_reset" else "passed") if result["passed"] else "failed"
-                        item["reason"] = "quiet" if result["passed"] else "; ".join(
-                            check["reason"] for check in result["checks"] if check["status"] == "failed")
+                        selected.append((item, (cell_dir, DEFINITIONS[case], mechanism, command,
+                                                library, sandbox, readonly, args.timeout_seconds)))
                     if mechanism == "abrupt_vm_reset" and lane == "posix":
                         item["fidelity"] = "user-mode-power-loss-simulation"
                     cells.append(item)
+        # A cell owns its directory and processes, so cells may overlap. Verdicts keep their order.
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            results = list(pool.map(lambda entry: run_cell(*entry[1]), selected))
+        # Durations live in cell.json; stable verdicts exclude wall time.
+        for (item, _), (result, _) in zip(selected, results):
+            item["checks"] = result["checks"]
+            if "unevaluated_reason" in result:
+                item["reason"] = result["unevaluated_reason"]
+                continue
+            passed = "simulated_passed" if item["mechanism"] == "abrupt_vm_reset" else "passed"
+            item["status"] = passed if result["passed"] else "failed"
+            item["reason"] = "quiet" if result["passed"] else "; ".join(
+                check["reason"] for check in result["checks"] if check["status"] == "failed")
         counts = {status: sum(cell["status"] == status for cell in cells)
                   for status in ("passed", "simulated_passed", "failed", "unevaluated")}
         tooling_hashes = {}

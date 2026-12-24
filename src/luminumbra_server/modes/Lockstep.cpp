@@ -200,6 +200,7 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         c.system_config_identity = host_runner->Session()->SystemConfigIdentity();
         c.preset_content_hash = host_runner->Session()->PresetContentHash();
         c.protocol.rock_kit = host_runner->Session()->RockKitDigest();
+        c.protocol.packages = host_runner->Session()->PackageIdentities();
         return c;
     }();
     host_cfg.reconnect = options.lockstep_drops > 0;
@@ -342,7 +343,11 @@ int RunLockstepLoopback(const ServerCliOptions& options,
             host_transport->Close();
             peer_transport->Close();
         }
-        if (host.Status().suspended && peer.Status().suspended) {
+        // A session stays suspended, and keeps its new link, until its reconnection ends.
+        const auto needs_link = [](const Luminumbra::Net::LockstepStatus& status) {
+            return status.suspended && !status.reconnecting;
+        };
+        if (needs_link(host.Status()) && needs_link(peer.Status())) {
             std::tie(host_transport, peer_transport) = Luminumbra::Net::MakeLoopbackPair();
             if (!host.Reconnect(host_transport.get()) || !peer.Reconnect(peer_transport.get())) {
                 LUMINUMBRA_CORE_ERROR("lockstep: reconnect refused: {} {}",

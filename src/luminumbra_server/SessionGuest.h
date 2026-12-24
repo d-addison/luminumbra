@@ -58,8 +58,16 @@ public:
     [[nodiscard]] Net::SessionJoinPhase phase() const {
         return m_join ? m_join->phase() : Net::SessionJoinPhase::Failed;
     }
+    // The next Connect joins as a new player.
+    [[nodiscard]] bool forgotten() const {
+        return m_join && m_join->forgotten();
+    }
     [[nodiscard]] Net::SessionJoinRefusal refusal() const {
         return m_join ? m_join->refusal() : Net::SessionJoinRefusal::Closed;
+    }
+    // More about the refusal, such as the package that differs. Often empty.
+    [[nodiscard]] std::string refusal_detail() const {
+        return m_join ? m_join->refusal_detail() : std::string();
     }
     [[nodiscard]] std::uint64_t player() const {
         return m_join ? m_join->player() : 0;
@@ -86,7 +94,7 @@ public:
 
 private:
     struct Restore {
-        std::uint64_t tick = 0;
+        std::uint64_t tick;
         std::stop_source stop;
         // Null when the checkpoint was refused.
         std::future<std::unique_ptr<ServerWorldRunner>> world;

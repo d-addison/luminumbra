@@ -197,6 +197,56 @@ TEST(SessionJoinProtocolTest, RefusesOversizedAndInvalidFields) {
 }
 
 // Test cases 1 and 6 of RFC 4231.
+TEST(SessionJoinProtocolTest, ARequestCarriesItsPackages) {
+    SessionJoinRequest request{.version = kSessionJoinVersion, .fingerprint = 5};
+    request.packages = {{"test.beta", 7}, {"test.alpha", 0x0102030405060708}};
+    const auto frame = EncodeSessionJoinRequest(request);
+    ExpectExact(frame, With(&DecodeSessionJoinRequest));
+    SessionJoinRequest out;
+    ASSERT_TRUE(DecodeSessionJoinRequest(frame, out));
+    // The order is the load order, so it stays.
+    EXPECT_EQ(out.packages, request.packages);
+
+    const auto accepts = [&](std::vector<luminumbra::mods::PackageIdentity> packages) {
+        request.packages = std::move(packages);
+        return DecodeSessionJoinRequest(EncodeSessionJoinRequest(request), out);
+    };
+    EXPECT_FALSE(accepts({{"test.alpha", 0}}));
+    EXPECT_FALSE(accepts({{"", 1}}));
+    EXPECT_FALSE(accepts({{"Test alpha", 1}}));
+    EXPECT_FALSE(accepts({{"test.alpha", 1}, {"test.alpha", 2}}));
+    EXPECT_FALSE(accepts({{std::string(81, 'a'), 1}}));
+
+    std::vector<luminumbra::mods::PackageIdentity> most;
+    for (std::size_t i = 0; i < luminumbra::mods::PackageIdentity::kMaxCount; ++i)
+        most.push_back({std::string(78, 'a') + std::to_string(10 + i), i + 1});
+    EXPECT_TRUE(accepts(most));
+    // A host refuses a larger first frame unread.
+    EXPECT_LE(EncodeSessionJoinRequest(request).size(), kMaxSessionJoinRequestBytes);
+    most.push_back({"one.more", 1});
+    EXPECT_FALSE(accepts(most));
+}
+
+TEST(SessionJoinProtocolTest, APackageRefusalCarriesItsDetail) {
+    SessionJoinRefusal refusal{};
+    std::string detail;
+    const auto decodes = [&](std::string_view text) {
+        return DecodeSessionJoinRefuseDetail(
+            EncodeSessionJoinRefuse(SessionJoinRefusal::Package, text), refusal, detail);
+    };
+    ASSERT_TRUE(decodes("Package 'x' differs."));
+    EXPECT_EQ(refusal, SessionJoinRefusal::Package);
+    EXPECT_EQ(detail, "Package 'x' differs.");
+    EXPECT_TRUE(decodes(std::string(kMaxRefusalDetailBytes, 'a')));
+    EXPECT_FALSE(decodes(std::string(kMaxRefusalDetailBytes + 1, 'a')));
+    EXPECT_FALSE(decodes(""));
+    // A host's text goes to the player's log.
+    EXPECT_FALSE(decodes("line\nbreak"));
+    ASSERT_TRUE(DecodeSessionJoinRefuseDetail(
+        EncodeSessionJoinRefuse(SessionJoinRefusal::Full), refusal, detail));
+    EXPECT_TRUE(detail.empty());
+}
+
 TEST(SessionJoinProtocolTest, ProofUsesHmacSha256) {
     const auto hex = [](std::size_t key, std::uint8_t fill, std::string_view text) {
         const std::vector<std::uint8_t> secret(key, fill), message(text.begin(), text.end());

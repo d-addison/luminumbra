@@ -318,6 +318,11 @@ std::vector<std::uint8_t> EncodeHello(const HelloMsg& m) {
     PutU16(p, m.protocol.replication_protocol_version);
     PutU64(p, m.protocol.mod_set_identity);
     PutU64(p, m.protocol.rock_kit);
+    PutU16(p, static_cast<std::uint16_t>(m.protocol.packages.size()));
+    for (const auto& package : m.protocol.packages) {
+        PutString(p, package.id);
+        PutU64(p, package.digest);
+    }
     return Frame(MessageType::Hello, p);
 }
 
@@ -377,6 +382,20 @@ std::string UnsupportedHelloVersion(const std::vector<std::uint8_t>& frame) {
            ", peer " + std::to_string(version) + "). Both sides need the same game version.";
 }
 
+namespace {
+bool GetPackages(Cursor& c, std::vector<luminumbra::mods::PackageIdentity>& out) {
+    std::uint16_t count = 0;
+    if (!c.GetU16(count) || count > luminumbra::mods::PackageIdentity::kMaxCount)
+        return false;
+    out.assign(count, {});
+    for (auto& package : out) {
+        if (!c.GetString(package.id) || !c.GetU64(package.digest))
+            return false;
+    }
+    return luminumbra::mods::ValidPackageIdentities(out);
+}
+} // namespace
+
 bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
     Cursor c;
     if (!OpenHello(frame, c, out.protocol_version))
@@ -405,7 +424,8 @@ bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
            c.GetU64(out.retained_byte_limit) && c.GetU64(out.retained_message_limit) &&
            c.GetU16(out.protocol.major) && c.GetU16(out.protocol.minor) &&
            c.GetU16(out.protocol.patch) && c.GetU16(out.protocol.replication_protocol_version) &&
-           c.GetU64(out.protocol.mod_set_identity) && c.GetU64(out.protocol.rock_kit);
+           c.GetU64(out.protocol.mod_set_identity) && c.GetU64(out.protocol.rock_kit) &&
+           GetPackages(c, out.protocol.packages);
 }
 
 bool DecodeInput(const std::vector<std::uint8_t>& frame, InputMsg& out) {
@@ -2193,6 +2213,7 @@ bool LockstepSession::OpenReplayRecorder() {
     header.preset_hash =
         std::strtoull(Luminumbra::Replay::Fnv1a64Hex(m_config.preset).c_str(), nullptr, 16);
     header.engine_version = std::string(luminumbra::core::GetEngineVersionString());
+    header.packages = m_config.protocol.packages;
     if (m_config.replay_header) {
         const auto& captured = *m_config.replay_header;
         if (!ReplayBootMatches(captured, m_config)) {
@@ -2373,6 +2394,9 @@ bool LockstepSession::PumpResume() {
     auto& resume = *m_resume;
     if (!resume.link)
         return false;
+    if (!resume.key)
+        return RefuseResume("this session has no key");
+    const auto& key = *resume.key;
     // A refused send on an open link is tried again with the next call.
     if (!resume.request_sent)
         resume.request_sent = resume.link->SendFrame(EncodeLockstepResumeRequest(resume.mine));
@@ -2392,14 +2416,14 @@ bool LockstepSession::PumpResume() {
         }
         SessionProof proof;
         if (!DecodeLockstepResumeProof(frame, proof) ||
-            !SameProof(proof, ProveLockstepResume(*resume.key, *resume.peer, resume.mine)))
+            !SameProof(proof, ProveLockstepResume(key, *resume.peer, resume.mine)))
             return RefuseResume("the peer does not know the key of this session");
         resume.peer_proven = true;
     }
     if (resume.request_sent && resume.peer && !resume.proof_sent)
         resume.proof_sent = resume.link->SendFrame(
-            EncodeLockstepResumeProof(ProveLockstepResume(*resume.key, resume.mine, *resume.peer)));
-    if (!resume.peer_proven || !resume.proof_sent) {
+            EncodeLockstepResumeProof(ProveLockstepResume(key, resume.mine, *resume.peer)));
+    if (!resume.peer || !resume.peer_proven || !resume.proof_sent) {
         // Checked after the receive, so a last answer on a closed link still counts.
         return resume.link->IsPeerConnected() ? false
                                               : RefuseResume("the new link closed too early");

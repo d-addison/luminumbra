@@ -212,8 +212,8 @@ private:
         ASSERT_EQ(m_errors.size(), counts.comparisons);
         ASSERT_GT(m_errors.size(), kTicks / 2);
         std::sort(m_errors.begin(), m_errors.end());
-        const auto rank = (m_errors.size() * 99 + 99) / 100;
-        const double p99 = m_errors[rank - 1], worst = m_errors.back();
+        const auto count = (m_errors.size() * 99 + 99) / 100;
+        const double p99 = m_errors[count - 1], worst = m_errors.back();
         const std::string id = "client_" + std::to_string(m_id);
         testing::Test::RecordProperty(id + "_samples", std::to_string(m_errors.size()));
         testing::Test::RecordProperty(id + "_p99_mm", std::to_string(p99));

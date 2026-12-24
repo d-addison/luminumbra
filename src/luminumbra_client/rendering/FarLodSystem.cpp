@@ -578,6 +578,64 @@ bool derive_assembly_water(World::FarLodTile& tile,
 
 } // namespace
 
+void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
+                             const World::FarLodTile& tile,
+                             World::FarLodRegionMesh& out) {
+    const u32 n = tile.samples_per_side;
+    const std::size_t count = static_cast<std::size_t>(n) * n;
+    const auto& params = world.get_params();
+    if (n < 2 || tile.height_q.size() < count || (!params.rivers_enabled && !params.lakes_enabled))
+        return;
+    const int step = World::FarLodSampleStepMeters(tile.tier);
+    const float origin_x = static_cast<float>(tile.rx) * kRegionSize;
+    const float origin_z = static_cast<float>(tile.rz) * kRegionSize;
+    constexpr float kDry = std::numeric_limits<float>::lowest();
+    std::vector<float> surface(count, kDry);
+    for (u32 z = 0; z < n; ++z)
+        for (u32 x = 0; x < n; ++x) {
+            const std::size_t i = static_cast<std::size_t>(z) * n + x;
+            const float level =
+                world.WaterLevelAt(origin_x + static_cast<float>(x * static_cast<u32>(step)),
+                                   origin_z + static_cast<float>(z * static_cast<u32>(step))) -
+                kFarInlandWaterDrop;
+            if (level > SEA_LEVEL && level > World::DequantizeFarLodHeight(tile.height_q[i]))
+                surface[i] = level;
+        }
+    for (u32 z = 0; z + 1 < n; ++z)
+        for (u32 x = 0; x + 1 < n; ++x) {
+            const std::size_t i = static_cast<std::size_t>(z) * n + x;
+            std::array<float, 4> level{
+                surface[i], surface[i + 1], surface[i + n + 1], surface[i + n]};
+            float wet_sum = 0.0f;
+            int wet = 0;
+            for (const float y : level)
+                if (y != kDry) {
+                    wet_sum += y;
+                    ++wet;
+                }
+            if (wet == 0)
+                continue;
+            // A dry corner continues the wet level into the bank, so the terrain
+            // depth draws the waterline instead of the sample grid.
+            for (float& y : level)
+                if (y == kDry)
+                    y = wet_sum / static_cast<float>(wet);
+            const float x0 = static_cast<float>(x * static_cast<u32>(step));
+            const float z0 = static_cast<float>(z * static_cast<u32>(step));
+            const float x1 = x0 + static_cast<float>(step);
+            const float z1 = z0 + static_cast<float>(step);
+            const Vec3 a(x0, level[0], z0), b(x1, level[1], z0), c(x1, level[2], z1),
+                d(x0, level[3], z1);
+            const Vec3 normal = glm::normalize(glm::cross(d - b, c - a));
+            const u32 base = static_cast<u32>(out.vertices.size());
+            for (const Vec3& position : {a, b, c, d})
+                out.vertices.push_back({position, normal, FarLodSystem::kFarWaterMaterialId});
+            // Counter-clockwise from above, like the sea sheet.
+            for (const u32 corner : {0u, 2u, 1u, 0u, 3u, 2u})
+                out.indices.push_back(base + corner);
+        }
+}
+
 FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem& world,
                                                const Systems::FarLodSdfSnapshot& snapshot,
                                                World::FarLodTier tier,
@@ -1390,9 +1448,12 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
                 result.max_height = World::DequantizeFarLodHeight(max_q);
                 result.mesh = std::move(outcome.mesh);
                 result.terrain_has_sdf = outcome.terrain_has_sdf;
-                // build the flat water sheet from the same
-                // tile's water flags (river channels + seabeds beyond the live ring).
+                // Sea beyond the live ring from the tile's water flags, and river and
+                // lake surfaces from the generated water level.
                 BuildFarLodWaterSheet(tile, result.water_mesh);
+                AppendFarLodInlandWater(*world, tile, result.water_mesh);
+                for (const auto& vertex : result.water_mesh.vertices)
+                    result.max_height = std::max(result.max_height, vertex.position.y);
                 result.has_edited_samples =
                     std::any_of(tile.flags.begin(), tile.flags.end(), [](u8 flags) {
                         return (flags & World::kFarLodSampleFlagEdited) != 0;

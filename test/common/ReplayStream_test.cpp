@@ -342,6 +342,67 @@ protected:
     std::string m_path;
 };
 
+TEST_F(ReplayStreamTest, PackagesAreRecordedWithoutChangingOtherRecordings) {
+    const auto write = [&](const replay::ReplayHeader& header) {
+        replay::ReplayWriter writer;
+        const bool written = writer.Open(m_path, header) && writer.Finalize(0);
+        return written ? ReadBytes() : std::string{};
+    };
+    const auto plain = write(MakeHeader());
+    ASSERT_GT(plain.size(), 42u);
+    EXPECT_EQ(plain[6], static_cast<char>(replay::kLrec1Version));
+
+    auto header = MakeHeader();
+    header.packages = {{"test.breeze", 0x0102030405060708u}, {"test.embers", 9}};
+    const auto packed = write(header);
+    ASSERT_FALSE(packed.empty());
+    EXPECT_EQ(packed[6], static_cast<char>(replay::kLrec1PackagesVersion));
+    const auto read = replay::ReadReplay(m_path);
+    ASSERT_TRUE(read.has_value());
+    if (!read.has_value()) {
+        return;
+    }
+    EXPECT_EQ(read->header.packages, header.packages);
+    EXPECT_EQ(read->header.version, replay::kLrec1Version);
+    EXPECT_EQ(read->header.seed_string, header.seed_string);
+    EXPECT_EQ(read->header.preset_content_hash, header.preset_content_hash);
+
+    // Version, count and the two entries come between the fixed fields and the strings.
+    constexpr std::size_t kFixed = 42;
+    constexpr std::size_t kList = 2 + 4 + 2 * (4 + 11 + 8);
+    ASSERT_EQ(packed.size(), plain.size() + kList);
+    auto without = packed;
+    without.erase(kFixed, kList);
+    without[6] = plain[6];
+    EXPECT_EQ(without, plain);
+
+    const auto refused = [](std::string bytes, const std::string& reason) {
+        std::istringstream input(std::move(bytes));
+        std::string error;
+        EXPECT_FALSE(replay::ReadReplay(input, {}, error).has_value()) << reason;
+        EXPECT_NE(error.find(reason), std::string::npos) << error;
+    };
+    auto damaged = packed;
+    damaged[kFixed] = 11;
+    refused(damaged, "unsupported LREC1 version");
+    damaged = packed;
+    damaged[kFixed + 2] = 0;
+    refused(damaged, "invalid package list");
+    damaged = packed;
+    damaged[kFixed + 2] = 65;
+    refused(damaged, "invalid package list");
+    damaged = packed;
+    damaged[kFixed + 10] = 'T';
+    refused(damaged, "invalid package list");
+    damaged = packed;
+    damaged[5] = 1;
+    refused(damaged, "reserved byte");
+
+    header.packages.push_back(header.packages.front());
+    replay::ReplayWriter writer;
+    EXPECT_FALSE(writer.Open(m_path, header));
+}
+
 // The existing publication hook executes on the finalizing thread. Each test
 // arms it only after recording has drained, and restores it on every exit.
 struct OutputFailure {
@@ -4976,8 +5037,10 @@ TEST(BodyReplayCheckpoints, Format) {
         EXPECT_NE(error.find(field), std::string::npos) << error;
     };
     auto corrupt = original;
-    corrupt[6] = 11;
+    corrupt[6] = 12;
     refused(corrupt, "unsupported LREC1 version");
+    corrupt[6] = 11;
+    refused(corrupt, "invalid package list");
     corrupt[6] = 10;
     refused(corrupt, "body prefix");
     corrupt = original;

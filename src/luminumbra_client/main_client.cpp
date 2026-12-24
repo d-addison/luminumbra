@@ -134,6 +134,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/RockSites.h"
+#include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
 #include "platform/PlatformSession.h"
@@ -350,6 +351,7 @@ struct AuthoringPreview {
 struct ClientRuntimeState {
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     std::unique_ptr<Luminumbra::Rendering::CaptureVerdict> capture_verdict;
+    Luminumbra::Client::App::HudGameState hudGame;
     ClientAppContext app;
     Luminumbra::Client::CreatureBodyAttachmentCursor creatureBodyAttachmentCursor;
     luminumbra::core::SystemConfig systemConfig;
@@ -423,7 +425,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     reg.emplace<Luminumbra::Components::WaterHoleComponent>(he).radius = 6.0f;
                     continue;
                 }
-                const auto& roster = g_app.hud.creatureSpecies.all();
+                const auto& roster = g_app.hud.game->creatureSpecies.all();
                 if (c.species_index < 0 ||
                     static_cast<std::size_t>(c.species_index) >= roster.size())
                     continue; // defensive: the roster never changes mid-session
@@ -1317,14 +1319,14 @@ struct PlayerVerbs {
 static void UpdateFarmSpecies(ClientAppContext& g_app,
                               const std::filesystem::path& root_dir,
                               double frame_seconds) {
-    if (!g_app.hud.farmSpecies.NeedsUpdate(frame_seconds))
+    if (!g_app.hud.game->farmSpecies.NeedsUpdate(frame_seconds))
         return;
     using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
     const auto species_update =
-        g_app.hud.farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
+        g_app.hud.game->farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
     if (species_update == SpeciesUpdate::Unchanged)
         return;
-    for (const auto& error : g_app.hud.farmSpecies.diagnostics())
+    for (const auto& error : g_app.hud.game->farmSpecies.diagnostics())
         LUMINUMBRA_CORE_WARN("Farm species: {}", error);
     if (species_update == SpeciesUpdate::Recovered)
         LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
@@ -1333,34 +1335,35 @@ static void UpdateFarmSpecies(ClientAppContext& g_app,
 // FarmCycleSpecies (V) cycles the selected species to plant.
 static void CycleFarmSpecies(const PlayerVerbs& verbs) {
     auto& hud = verbs.app.hud;
-    const auto& species = hud.farmSpecies.all();
+    const auto& species = hud.game->farmSpecies.all();
     if (!verbs.Pressed(Luminumbra::Client::InputAction::FarmCycleSpecies,
                        verbs.app.interactions.farmCycleSpecies) ||
         species.empty())
         return;
-    hud.farmSelectedSpecies = (hud.farmSelectedSpecies + 1) % static_cast<int>(species.size());
+    hud.game->farmSelectedSpecies =
+        (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
     if (verbs.audio)
         verbs.audio->PlayOneShot2D("ui_button_click");
     LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
-                         species[static_cast<std::size_t>(hud.farmSelectedSpecies)].id);
+                         species[static_cast<std::size_t>(hud.game->farmSelectedSpecies)].id);
 }
 
 static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
     auto& hud = verbs.app.hud;
-    const auto& species = hud.farmSpecies.all();
+    const auto& species = hud.game->farmSpecies.all();
     if (species.empty())
         return;
     const std::uint64_t tick = verbs.session.GetSimulationTickCount();
     const luminumbra::foliage::SpeciesTemplate& tmpl =
-        species[static_cast<std::size_t>(hud.farmSelectedSpecies) % species.size()];
+        species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()];
     auto rng = luminumbra::core::DeterministicRng::seeded(
         luminumbra::foliage::kPlantSeedOffset,
         static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.x * 8.0f)),
         static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
-    if (hud.farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
+    if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
         return;
     verbs.Play("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
-    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.farming.seeds);
+    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
 // Plant / water / fertilize / harvest (F/G/H/J) the plant nearest the player's aim point,
@@ -1376,7 +1379,7 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_pr
     const Luminumbra::Vec3 aim(aimXZ.x, aimY, aimXZ.z);
     const glm::vec3 aimSnd(aim.x, aim.y, aim.z);
     auto& registry = verbs.session.GetRegistry();
-    auto& farming = verbs.app.hud.farming;
+    auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
     if (verbs.Pressed(IA::FarmPlant, held.farmPlant))
         PlantAtAim(verbs, aim);
@@ -1537,6 +1540,7 @@ int main(int argc, char* argv[]) {
     ClientRuntimeState runtime;
     auto& g_camera = runtime.camera;
     auto& g_app = runtime.app;
+    g_app.hud.game = &runtime.hudGame;
     auto& g_systemConfig = runtime.systemConfig;
     auto& s_worldDressing = runtime.worldDressing;
     auto& s_worldDressingHandle = runtime.worldDressingHandle;
@@ -1613,6 +1617,7 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("{}", error.what());
         return 2;
     }
+    scenario_config.packages_path = path_options.packages;
     if (scenario_config.temporal_audit) {
         Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     }
@@ -2292,6 +2297,7 @@ int main(int argc, char* argv[]) {
         try {
             if (const auto t0 = ParseCommandLineFloatOption(argc, argv, "--timelapse-tod")) {
                 g_app.capture.timelapse_tod = *t0;
+                g_app.capture.timelapse_tod_explicit = true;
             }
         } catch (const std::invalid_argument& error) {
             LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture: {}",
@@ -2444,6 +2450,15 @@ int main(int argc, char* argv[]) {
         // Retain player settings and their load report, including Recovery save protection.
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
+    // The game's layer goes over the runtime defaults. An explicit configuration is complete.
+    auto game_package = Luminumbra::world::GameSession::ComposedPackage(root_dir);
+    if (scenario_config.systems_config_override)
+        game_package.config.clear();
+    if (std::string package_error;
+        !game_package.config.empty() &&
+        !g_systemConfig.ApplyGamePackage(game_package.config, package_error)) {
+        return refuse_verdict_run(package_error);
+    }
 
     // The window is always created windowed, then ApplyWindowMode moves it to the chosen mode.
     auto startup_window_mode = scenario_config.window_mode;
@@ -2525,6 +2540,8 @@ int main(int argc, char* argv[]) {
     };
     GameStateManager gameStateManager;
     Luminumbra::JobSystem jobSystem;
+    // The session calls into the packages until it ends, so they are destroyed after it.
+    Luminumbra::world::ScriptPackages script_packages;
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
@@ -2693,6 +2710,14 @@ int main(int argc, char* argv[]) {
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);
+        // g_systemConfig already holds the game's configuration layer.
+        game_package.config.clear();
+        if (std::string package_error;
+            !gameSession->SetGamePackage(game_package, package_error) ||
+            !Luminumbra::world::LoadScriptPackages(
+                *gameSession, path_options.packages, script_packages, package_error)) {
+            return refuse_verdict_run(package_error);
+        }
         if (scenario_config.temporal_audit &&
             scenario_config.temporal_audit->plan.request.span ==
                 Luminumbra::Rendering::TemporalAuditSpan::WeatherCycle) {
@@ -2712,9 +2737,9 @@ int main(int argc, char* argv[]) {
         {
             std::vector<std::string> species_errors;
             const std::filesystem::path species_dir =
-                std::filesystem::path(root_path_str) / "data" / "common" / "creatures" / "species";
+                std::filesystem::path(root_path_str) / "data" / gameSession->ContentRoots().species;
             const std::size_t loaded =
-                g_app.hud.creatureSpecies.LoadFromDirectory(species_dir, species_errors);
+                g_app.hud.game->creatureSpecies.LoadFromDirectory(species_dir, species_errors);
             LUMINUMBRA_CORE_INFO(
                 "Loaded {} creature species from {}", loaded, species_dir.string());
             for (const std::string& e : species_errors)
@@ -6202,6 +6227,14 @@ int main(int argc, char* argv[]) {
                          scenario_config,
                          g_localPlayer ? g_localPlayer->TakeSounds()
                                        : Luminumbra::Client::BodySoundUpdate{});
+        if (currentState == GameState::IN_GAME && gameSession)
+            g_app.components.Present(gameSession->RegisteredComponents(),
+                                     std::as_const(*gameSession).GetRegistry(),
+                                     renderPipeline.light_submissions(),
+                                     audioManager.get(),
+                                     !g_app.hud.paused && scenario_config.audio_playback_enabled());
+        else
+            g_app.components.Silence(audioManager.get());
 
         // The frame that leaves the world stops refreshing the ants, so stop drawing them.
         if (currentState != GameState::IN_GAME)
@@ -6967,7 +7000,7 @@ int main(int argc, char* argv[]) {
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         pending->wildlife =
-                            interactive_play && g_app.hud.creatureSpecies.size() > 0;
+                            interactive_play && g_app.hud.game->creatureSpecies.size() > 0;
                         g_app.worldDressing.ambientWildlife = pending->wildlife;
                         // One-time model load (file IO — never the slow part). Failure costs
                         // the drawing, never the animals themselves.
@@ -6976,7 +7009,7 @@ int main(int argc, char* argv[]) {
                             auto& library = g_app.worldDressing.wildlife;
                             std::vector<std::string> errors;
                             const bool loaded = Luminumbra::Client::LoadWildlife(
-                                root_dir, g_app.hud.creatureSpecies, library, errors);
+                                root_dir, g_app.hud.game->creatureSpecies, library, errors);
                             for (const auto& error : errors)
                                 LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
                             if (!loaded)
@@ -7032,11 +7065,12 @@ int main(int argc, char* argv[]) {
                             // inhabit the local biome (generalists included); fall back
                             // to the full roster if the biome lists none.
                             const luminumbra::ai::CreatureSpecies* sp_sel =
-                                g_app.hud.creatureSpecies.SelectForBiome(biome, pick);
+                                g_app.hud.game->creatureSpecies.SelectForBiome(biome, pick);
                             if (!sp_sel)
-                                return static_cast<int>(pick % g_app.hud.creatureSpecies.size());
+                                return static_cast<int>(pick %
+                                                        g_app.hud.game->creatureSpecies.size());
                             return static_cast<int>(sp_sel -
-                                                    g_app.hud.creatureSpecies.all().data());
+                                                    g_app.hud.game->creatureSpecies.all().data());
                         };
                         if (pending->synchronous) {
                             pending->result =
@@ -7406,10 +7440,13 @@ int main(int argc, char* argv[]) {
                         authoringPreview.Apply(renderPipeline, authoring.Preview());
                     // Time-lapse day drift: the live clock above rewrites time of day every
                     // frame, so re-apply the capture's drifting value here (frame order,
-                    // like the scene pins). Only the moon camera pins a zero daystep. It runs
-                    // before the scenario pins so a scenario's fixed time of day still wins.
-                    if (g_app.capture.timelapse_frames > 0 &&
-                        (g_app.capture.timelapse_daystep > 0.0f || g_app.capture.timelapse_moon)) {
+                    // like the scene pins). It runs before the scenario pins so a scenario's
+                    // fixed time of day still wins.
+                    if (Luminumbra::TimelapseVista::PinsTimeOfDay(
+                            g_app.capture.timelapse_frames,
+                            g_app.capture.timelapse_daystep,
+                            g_app.capture.timelapse_moon,
+                            g_app.capture.timelapse_tod_explicit)) {
                         renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);
                     }
                     if (g_app.capture.timelapse_moon) {
@@ -7456,7 +7493,7 @@ int main(int argc, char* argv[]) {
                         auto& wreg = gameSession->GetRegistry();
                         const double wdt = g_app.hud.paused ? 0.0 : deltaTime;
                         Luminumbra::Client::DressNewbornWildlife(
-                            wreg, g_app.hud.creatureSpecies, g_app.worldDressing.wildlife);
+                            wreg, g_app.hud.game->creatureSpecies, g_app.worldDressing.wildlife);
                         if (const auto* table = gameSession->GetSpeciesTable();
                             table && g_app.worldDressing.regionalWildlife) {
                             Luminumbra::Client::DressRegionalWildlife(

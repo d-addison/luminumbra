@@ -251,20 +251,16 @@ bool SubmitGenerated(Luminumbra::Rendering::DiagnosticDrawTable& table,
 }
 } // namespace
 
-TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturing) {
+TEST(GroundCoverContract, BushesUseLeafSpraysAtEveryDistanceAndNeverTerrainGrassTexturing) {
+    // Generated leaf sprays with the trees' leaf texture, at every distance.
     const auto palette = Body(Read("src/luminumbra_client/app/ProcgenPalettes.cpp"),
                               "void BuildProcgenBushPalette(");
-    Contains(palette, "BuildBushLeafCard(center, normal, 0.24f, 0.18f)");
-    for (const char* vertex : {"card[0], normal, {0.0f, 0.0f}",
-                               "card[1], normal, {1.0f, 0.0f}",
-                               "card[2], normal, {1.0f, 1.0f}",
-                               "card[3], normal, {0.0f, 1.0f}"}) {
-        Contains(palette, vertex);
-    }
+    Contains(palette, "Luminumbra::Rendering::GenerateBush(");
+    Contains(palette, "rp.share_leaf_texture(base);");
     const auto draw = Read("src/luminumbra_client/rendering/passes/GBufferPass.cpp");
-    Contains(draw, "const bool leafCards = isLeaf || (isBush && !isFarLod);");
+    Contains(draw, "const bool leafCards = isLeaf || isBush;");
     const auto batch = Body(draw, "void GBufferPass::geometry_pass_static_meshes(");
-    Contains(batch, "const bool cards = leaf || (bush && !distant);");
+    Contains(batch, "const bool cards = leaf || bush;");
     Contains(batch, "const bool two_sided = texture ? texture->doubleSided : cards;");
     Contains(
         batch,
@@ -273,7 +269,7 @@ TEST(GroundCoverContract, NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturin
     Contains(batch, ".wind = wind,");
     Contains(batch, ".alpha_test = alpha,");
     Contains(batch, ".cull = cull_was_enabled && !two_sided,");
-    // Far closed hulls use leaf reflectance instead of the grass material albedo.
+    // Without the leaf texture a bush still uses leaf reflectance, not grass material albedo.
     Contains(batch, ".flat = !texture && (bush || (leaf && distant)),");
     Contains(batch, ".leaf_surface = !texture && bush,");
     const auto adapter = Body(Read("src/luminumbra_client/rendering/rhi/gl/GBufferDraw.cpp"),
@@ -2900,8 +2896,10 @@ TEST_F(GBufferLeaseGl, EveryRegistryRetirementRefusesCaptureWithoutRestoringReti
         }
         EXPECT_TRUE(capture.attachment_failed());
         Contains(table_.json(), "gbuffer_retired_during_capture");
-        // These cached handles are no longer the registry's current objects.
-        gbuffer_.images[2] = {};
+        // Checked handles already name nothing once the registry retires them. Adopt
+        // whatever it still owns, so destruction releases every remaining target.
+        Rhi::refresh_gbuffer(gbuffer_, registry_);
+        glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(gbuffer_, gbuffer_.albedo()));
         ExpectCallerBindingsAndMask();
         EXPECT_TRUE(targets_.reset());
         DestroyGBufferTargets(gbuffer_, registry_);
@@ -4188,9 +4186,9 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xc2be702d4d44a98dull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xdef33ac40e9d006eull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2a058a91573947c8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x990fcebae0ee4f9dull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x58dae93fc13828e2ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
 }
@@ -4971,6 +4969,9 @@ TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOrigi
     WaterPass water;
     water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
     ASSERT_TRUE(water.shader()->IsValid());
+    // This target carries the G-buffer's depth texture, not the scene renderbuffer.
+    // The water adapter refuses a declared depth that its target does not hold.
+    ctx_.fullscreen.scene.depth = {};
     const GLuint vao = MakeWaterVao();
     const auto geometry = Rhi::Gl::Resources::import_geometry(*ctx_.registry, "water", vao);
     const glm::mat4 exact(1.0f);

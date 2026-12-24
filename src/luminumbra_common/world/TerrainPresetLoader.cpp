@@ -70,6 +70,7 @@ std::string HashPresetIdentity(const nlohmann::json& preset, const nlohmann::jso
 
 bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
                                const std::filesystem::path& data_root,
+                               const WorldgenContentRoots& roots,
                                nlohmann::json& manifest,
                                std::vector<std::string>& errors,
                                const World::WorldgenFileStatusReader& read_status,
@@ -165,23 +166,27 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
             }
         }
         if (preset.params.structures_enabled) {
-            const auto structures = data_root / "common/structures";
+            const auto structures_root = logical_path(Filesystem::PathFromUtf8(roots.structures));
+            if (structures_root.empty())
+                return false;
+            const auto structures = data_root / Filesystem::PathFromUtf8(structures_root);
             if (!dependency_exists(structures)) {
-                errors.push_back("missing worldgen structure pools: common/structures");
+                errors.push_back("missing worldgen structure pools: " + structures_root);
                 return false;
             } else {
                 if (!std::filesystem::is_directory(structures)) {
-                    errors.push_back("unreadable worldgen dependency directory: common/structures");
+                    errors.push_back("unreadable worldgen dependency directory: " +
+                                     structures_root);
                     return false;
                 }
-                state("common/structures", "structures-directory-present");
+                state(structures_root, "structures-directory-present");
                 std::vector<std::filesystem::path> type_dirs;
                 for (const auto& type : std::filesystem::directory_iterator(structures)) {
                     if (type.is_directory())
                         type_dirs.push_back(type.path());
                 }
                 if (type_dirs.empty()) {
-                    errors.push_back("missing worldgen structure pools: common/structures");
+                    errors.push_back("missing worldgen structure pools: " + structures_root);
                     return false;
                 }
                 std::sort(type_dirs.begin(), type_dirs.end(), [](const auto& a, const auto& b) {
@@ -190,7 +195,7 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
                 });
                 for (const auto& type : type_dirs) {
                     const auto relative_type =
-                        std::filesystem::path("common/structures") / type.filename();
+                        Filesystem::PathFromUtf8(structures_root) / type.filename();
                     const auto logical = logical_path(relative_type);
                     if (logical.empty())
                         return false;
@@ -229,10 +234,16 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
         // Species are session inputs even when biome/structure generation is off.
         // Parse through the manifest reader, then retain that exact registry so
         // GameSession cannot reopen different bytes after identity construction.
-        const auto species_dir = data_root / "common/creatures/species";
-        const bool has_species = dependency_exists(species_dir);
+        // An empty root means the game has no species.
+        const auto species_root = roots.species.empty()
+                                      ? std::string()
+                                      : logical_path(Filesystem::PathFromUtf8(roots.species));
+        if (species_root.empty() && !roots.species.empty())
+            return false;
+        const auto species_dir = data_root / Filesystem::PathFromUtf8(species_root);
+        const bool has_species = !species_root.empty() && dependency_exists(species_dir);
         if (has_species)
-            state("common/creatures/species", "species-directory-present");
+            state(species_root, "species-directory-present");
         auto species =
             World::LoadSessionSpecies(has_species ? &species_dir : nullptr, read_file, read_status);
         if (species.failed) {
@@ -588,6 +599,13 @@ TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_pa
 TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_path,
                                           const std::filesystem::path& data_root,
                                           const std::stop_token& stop) {
+    return LoadTerrainPreset(preset_path, data_root, WorldgenContentRoots{}, stop);
+}
+
+TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_path,
+                                          const std::filesystem::path& data_root,
+                                          const WorldgenContentRoots& roots,
+                                          const std::stop_token& stop) {
     LUMIN_PROFILE_ZONE_N("File preset load");
     TerrainPresetLoadResult result;
 
@@ -611,6 +629,7 @@ TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_pa
 
     return LoadTerrainPresetFromJson(data,
                                      data_root,
+                                     roots,
                                      Filesystem::GenericUtf8PathString(preset_path),
                                      World::ReadWorldgenSymlinkStatus,
                                      World::ReadWorldgenFile,
@@ -620,6 +639,23 @@ TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_pa
 TerrainPresetLoadResult
 LoadTerrainPresetFromJson(const nlohmann::json& source,
                           const std::filesystem::path& data_root,
+                          const std::string& provenance,
+                          const World::WorldgenFileStatusReader& read_status,
+                          const World::WorldgenFileReader& dependency_reader,
+                          const std::stop_token& stop) {
+    return LoadTerrainPresetFromJson(source,
+                                     data_root,
+                                     WorldgenContentRoots{},
+                                     provenance,
+                                     read_status,
+                                     dependency_reader,
+                                     stop);
+}
+
+TerrainPresetLoadResult
+LoadTerrainPresetFromJson(const nlohmann::json& source,
+                          const std::filesystem::path& data_root,
+                          const WorldgenContentRoots& roots,
                           const std::string& provenance,
                           const World::WorldgenFileStatusReader& read_status,
                           const World::WorldgenFileReader& dependency_reader,
@@ -863,10 +899,11 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
     params.structures_enabled = result.extras.features.structures_enabled;
     params.structures_data_dir.clear();
     if (params.structures_enabled) {
-        // Resolve <data_root>/common/structures to an absolute path (the same
+        // Resolve the game's structure root to an absolute path (the same
         // data root the biome table resolves against, supplied by the caller).
-        params.structures_data_dir = Filesystem::GenericUtf8PathString(
-            Filesystem::LexicallyNormalPath(data_root / "common" / "structures"));
+        params.structures_data_dir =
+            Filesystem::GenericUtf8PathString(Filesystem::LexicallyNormalPath(
+                data_root / Filesystem::PathFromUtf8(roots.structures)));
     }
     params.rivers_enabled = result.extras.features.rivers_enabled;
     if (params.rivers_enabled) {
@@ -950,8 +987,14 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                     result.warnings);
 
     nlohmann::json manifest;
-    if (!ResolveDependencyManifest(
-            result, data_root, manifest, result.errors, read_status, dependency_reader, stop))
+    if (!ResolveDependencyManifest(result,
+                                   data_root,
+                                   roots,
+                                   manifest,
+                                   result.errors,
+                                   read_status,
+                                   dependency_reader,
+                                   stop))
         return result;
     if (stop.stop_requested()) {
         result.errors.push_back("Saved-world validation cancelled.");

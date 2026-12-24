@@ -29,19 +29,42 @@ include that goes from an engine file to a game file, per CMake target. There we
    the photo objectives are deleted, not moved to the game. A free camera stays: it
    hides the HUD, flies, and takes a plain screenshot (`player/FreeCamera.h`).
 
-Engine-only graphical start and the installed consumer were already covered by the
-hosts in `test/sdk/runtime_hosts`. They use the installed runtime SDK only, which
-does not contain the renderer.
+6. **Installed engine.** The SDK component `EngineHost` is a shared library that holds
+   the engine. Its one public header is `include/luminumbra/engine/EngineHost.h`; the
+   engine's own headers and dependencies stay private. `InstalledSdkEngine` builds the
+   headless host from the installed package.
+7. **Server engine part.** `luminumbra_server_engine` holds the server modes that
+   start no game session: the wind, weather and aether benches and the TCP slot code.
+   It links the engine only, and the check treats it like the engine library.
+8. **Client engine part.** `luminumbra_client_engine` holds the renderer, audio, input
+   and UI, and links the engine only. `luminumbra_client` adds the 17 files that present
+   the game or read a game session.
+9. **Renderer start without a game.** `luminumbra_engine_graphical` opens a window and
+   draws plain terrain. It links the engine and `luminumbra_client_engine` only, and reads
+   its own content, the shaders and two material files. `EngineOnlyGraphicalHost` runs it
+   under Xvfb and compares the frame before and after the terrain arrives.
+
+The renderer is not in the installed SDK yet. The graphical host in
+`test/sdk/runtime_hosts` uses the installed runtime SDK only.
+
+## Building without the game
+
+`-DLUMINUMBRA_ENGINE_ONLY=ON` defines the engine targets only. It needs no game source,
+test or content, and refuses the options that do (packages, tools, networking runtimes).
+`tools/ci/test_engine_only_build.py` copies the tree without the game and configures it
+(CTest `EngineOnlyConfigure`). With `--build` it also compiles the engine and runs the
+headless host.
 
 ## Next
 
-1. **Install `luminumbra_engine`.** Decide which of its headers are public, then
-   export it from the SDK and build the headless host from the installed package.
-2. **Client library split.** Give `luminumbra_client` the same engine and game
-   libraries. Game presentation goes to `src/luminumbra_client/game/`, which the
-   check already treats as game code. Then start the full renderer without a game.
-3. **Server modes.** Move the game modes of `luminumbra_server_app` behind the
-   session runner interface.
+1. **Client loop.** `main_client.cpp` still drives the game session, creatures and
+   farming directly, and the QA scenarios drive a game session because that is what they
+   test. Both are compiled only into the composed client. They keep baseline rows until
+   the files move to the game repository. The shared `ClientAppContext.h` no longer names
+   the game: the game owns `HudGameState` and the context holds a pointer to it.
+2. **Session runner.** The game supplies its server modes as a table (`ServerModes.h`), so
+   the engine names none of them. `ServerWorldRunner` itself is still a concrete game
+   class, and `ServerCliOptions` still holds the game's flags.
 
 ## Last
 

@@ -380,8 +380,8 @@ struct Scene {
     std::function<bool(const Moment&)> ready;
     std::vector<SweepCandidate> solids{Solid(1, {0, -500, 0}, {12000, 500, 12000})};
     Vec3i spawn{0, 2, 0};
-    int look_down = 0;          // degrees
-    std::optional<float> water; // metres above the stage origin
+    int look_down = 0;            // degrees
+    std::optional<float> water{}; // metres above the stage origin
     Hold hold = Hold::Nothing;
     bool walk = false;
     glm::vec3 observer{3.2f, 1.5f, 2.4f}; // from the body, metres

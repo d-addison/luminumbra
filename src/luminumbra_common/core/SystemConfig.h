@@ -23,6 +23,7 @@
 #include <string_view>
 
 #include <glm/glm.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "ConfigRegistry.h"
 #include "DeveloperBindingSetting.h"
@@ -208,6 +209,13 @@ public:
     [[nodiscard]] static bool
     TryLoadFromFile(const std::filesystem::path& path, SystemConfig& config, std::string& error);
 
+    // The game's own layer, between the engine defaults and the player's settings. The file
+    // has the systems.json shape, limited to "sim" and "render", and changes only what it
+    // names. Unknown names, wrong types and unreadable files are refused with this config
+    // unchanged; names starting with "_" are comments. Changed sim values take part in the config
+    // hash like any other value.
+    [[nodiscard]] bool ApplyGamePackage(const std::filesystem::path& path, std::string& error);
+
     // Replace all sim/render flags and tuning, including resetting omitted params to fallback.
     // Keep this config's player settings and load report together, so systems overrides/reloads
     // cannot clear Recovery protection or first-launch detection state. Ignores source user.*.
@@ -268,6 +276,8 @@ public:
     [[nodiscard]] static std::filesystem::path DefaultUserSaveRoot();
 
 private:
+    void ApplySystems(const nlohmann::json& data);
+
     static constexpr std::size_t kParamCount = static_cast<std::size_t>(SysParam::Count);
 
     static_assert(static_cast<unsigned>(SysKey::Count) < 32);

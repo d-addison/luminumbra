@@ -27,6 +27,12 @@ struct SessionHost::Impl {
         game.SetRockFieldSource(
             Luminumbra::World::WorldRockFields(Luminumbra::World::InstalledRockShapes(root)));
         game.SetRockKitRequired(true);
+        std::string error;
+        if (!game.SetGamePackage({.config = paths.game_config,
+                                  .content_roots = {.structures = paths.structures_folder,
+                                                    .species = paths.species_folder}},
+                                 error))
+            throw std::invalid_argument(error);
     }
 };
 

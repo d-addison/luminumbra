@@ -3,8 +3,8 @@
   "normal_convention": "tangent_opengl",
   "layers": [
     {"name": "Stone", "byte": 1, "part": "stone", "texture": 0, "normal": 0, "repeat_m": 4, "texels_per_m": 256, "sound_id": "sound_stone", "linear_albedo": [0.087, 0.083, 0.065], "roughness": 0.85, "plate": "rock"},
-    {"name": "Soil", "byte": 2, "part": "soil", "texture": 1, "normal": 1, "repeat_m": 3, "texels_per_m": 341.3333, "sound_id": "sound_soil", "linear_albedo": [0.114, 0.061, 0.041], "roughness": 0.9, "plate": "soil"},
-    {"name": "Grass", "byte": 3, "part": "turf", "texture": 2, "normal": 2, "repeat_m": 3, "texels_per_m": 341.3333, "sound_id": "sound_turf", "linear_albedo": [0.056, 0.071, 0.014], "roughness": 0.8, "plate": "grass"},
+    {"name": "Soil", "byte": 2, "part": "soil", "texture": 1, "normal": 1, "repeat_m": 3, "texels_per_m": 341.3333, "sound_id": "sound_soil", "linear_albedo": [0.11, 0.063, 0.039], "roughness": 0.9, "plate": "soil"},
+    {"name": "Grass", "byte": 3, "part": "turf", "texture": 2, "normal": 2, "repeat_m": 3, "texels_per_m": 341.3333, "sound_id": "sound_turf", "linear_albedo": [0.062, 0.086, 0.024], "roughness": 0.8, "plate": "grass"},
     {"name": "Sand", "byte": 4, "part": "sand", "texture": 3, "normal": 3, "repeat_m": 2.5, "texels_per_m": 409.6, "sound_id": "sound_sand", "linear_albedo": [0.517, 0.323, 0.106], "roughness": 0.75, "plate": "sand"},
     {"name": "Deepslate", "byte": 5, "part": "deepslate", "texture": 4, "normal": 4, "repeat_m": 4, "texels_per_m": 256, "sound_id": "sound_deepslate", "linear_albedo": [0.135, 0.134, 0.113], "roughness": 0.95, "plate": "deepslate"}
   ]

@@ -35,6 +35,8 @@ inline bool HeavyBootSettleContract(std::size_t water_chunks,
 struct HeavyHashes {
     std::string world_hash;
     Luminumbra::Persistence::WorldStreamingStateSubHashes sub;
+    // sub.entities without the contacts of the last body step. See SavedStateEqual.
+    std::string saved_entities;
     RegionalHashes regional;
     std::string ecology, plants;
     std::string scent_hash;
@@ -339,6 +341,15 @@ inline bool AuthoritativeStateEqual(const HeavyHashes& a, const HeavyHashes& b) 
     return a.sub.terrain == b.sub.terrain && a.sub.water == b.sub.water &&
            a.sub.entities == b.sub.entities && a.ground_objects == b.ground_objects &&
            a.ground_notifications == b.ground_notifications;
+}
+
+// Equality across a save and its load, before either world ticks again. sub.entities also
+// covers the contacts of the last body step, which a save does not carry. The comparison
+// after resimulation uses AuthoritativeStateEqual and so checks the contacts too.
+inline bool SavedStateEqual(HeavyHashes a, HeavyHashes b) {
+    a.sub.entities = a.saved_entities;
+    b.sub.entities = b.saved_entities;
+    return AuthoritativeStateEqual(a, b);
 }
 
 inline bool MeshEqual(const HeavyHashes& a, const HeavyHashes& b) {

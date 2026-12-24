@@ -238,8 +238,11 @@ Json Row(const World::CaveRoute& route,
          const CaveSet::Part& entry,
          std::size_t index) {
     const auto& part = set.kit.parts.at(entry.part);
-    const auto socket = std::ranges::find(part.prop->sockets, entry.attachment, &KitSocket::name);
-    if (socket == part.prop->sockets.end())
+    if (!part.prop)
+        throw std::invalid_argument("missing cave prop");
+    const auto& sockets = part.prop->sockets;
+    const auto socket = std::ranges::find(sockets, entry.attachment, &KitSocket::name);
+    if (socket == sockets.end())
         throw std::invalid_argument("missing cave attachment");
     const auto x = glm::normalize(Point(mount.x));
     const auto z = glm::normalize(glm::cross(x, Point(mount.y)));
