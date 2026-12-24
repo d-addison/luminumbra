@@ -27,6 +27,7 @@ publication order remains a deterministic function of simulation inputs.
 - [Architecture](architecture.md) — layer ownership and dependency boundaries.
 - [Development and testing](development.md) — toolchains, CMake presets, test tiers, and local validation.
 - [Known limitations](known-limitations.md) — honest inventory of current engine boundaries.
+- [Player guide](player-guide.md), [server host guide](server-host-guide.md), [modder guide](modder-guide.md) — what works today and what is planned.
 - [Generated roadmap](roadmap-generated.md) — milestone dependency graph (`tools/roadmap/generate_roadmap.py`).
 
 ### World, Terrain & Distant Simulation

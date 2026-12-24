@@ -16,6 +16,9 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Known Limitations](known-limitations.md) | Current boundaries and explicitly deferred capabilities |
 | [Roadmap](roadmap.md) | Milestone scope and release tracking ([Generated dependency graph](roadmap-generated.md)) |
 | [Doxygen Main Page](index.md) | Landing page for the generated C++ API reference |
+| [Player Guide](player-guide.md) | Starting, controls, saves and current limits |
+| [Server Host Guide](server-host-guide.md) | What the headless server can and cannot do |
+| [Modder Guide](modder-guide.md) | What exists for modding today, and what is planned |
 
 ---
 
