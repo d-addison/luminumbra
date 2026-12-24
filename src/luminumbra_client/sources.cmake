@@ -268,6 +268,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp

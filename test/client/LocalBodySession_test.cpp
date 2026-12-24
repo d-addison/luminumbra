@@ -8,9 +8,11 @@
 #include "../support/GameSessionTestWorld.h"
 #include "app/ActiveSession.h"
 #include "app/LocalBodySession.h"
+#include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "player/FreeCamera.h"
@@ -416,6 +418,64 @@ TEST(ActiveSessionTest, AVisitDrawsWithoutTouchingTheVisitedWorld) {
     active.Visit(hosted);
     active.reset(); // The visit owns the hosted world, so only the own one ends here.
     EXPECT_FALSE(active);
+}
+
+// Red: a joined player sees nobody, sees themself from inside, or keeps seeing a player who has
+// left. Green: one figure for each other player, moved between the last two ticks.
+TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr body::BodyKey animal{body::BodyKind::Creature, 3, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    const auto put = [&](const body::BodyKey& key, std::uint64_t tick, std::int64_t x) {
+        static_cast<void>(roster.Remove(key));
+        body::BodyState state;
+        state.key = key;
+        state.tick = tick;
+        state.position_mm[0] = x;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    };
+    put(kPlayer, 1, 0);
+    put(other, 1, 2000);
+    put(animal, 1, 4000);
+
+    client::App::PlayerStandIns players;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(players.size(), 0u) << "nothing is drawn before the figure exists";
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    ASSERT_EQ(players.size(), 1u);
+    const auto view = scene.view<TransformComponent, SkinnedMeshComponent>();
+    ASSERT_NE(view.begin(), view.end());
+    const auto figure = *view.begin();
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(figure).position.x, 2.0f);
+    const auto& animated = scene.get<AnimationPlayerComponent>(figure);
+    ASSERT_NE(animated.skeleton, nullptr);
+    EXPECT_EQ(animated.palette.size(), animated.skeleton->joints.size() * 16u);
+
+    put(other, 2, 2100);
+    players.Update(scene, roster, kPlayer, 0.5f * tick_seconds, tick_seconds);
+    players.Update(scene, roster, kPlayer, 0.5f * tick_seconds, tick_seconds);
+    EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 2.05f, 1e-3f);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 2.1f, 1e-3f);
+
+    put(other, 3, 90000); // Too far for one step, so the figure must not slide there.
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 90.0f, 1e-3f);
+
+    ASSERT_TRUE(roster.Remove(other));
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(players.size(), 0u);
+    EXPECT_FALSE(scene.valid(figure));
 }
 
 } // namespace
