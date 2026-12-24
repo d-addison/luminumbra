@@ -40,9 +40,9 @@ enum class InputAction : int {
     // second one the prompt offers. `Use` below is the body's verb for a held item.
     Interact,
     InteractOther,
-    // Body controls (body-controller plan, input parity). They stay last: the settings screen
-    // lists only the actions before them. Saved bindings use names, not indices. BodyBindings.h
-    // maps each one to a body axis, held bit or manual verb; the legacy controller ignores them.
+    // Body controls (body-controller plan, input parity). Saved bindings use names, not indices.
+    // BodyBindings.h maps each one to a body axis, held bit or manual verb; the legacy controller
+    // ignores them.
     LeanLeft,       // lean axis, negative
     LeanRight,      // lean axis, positive
     BankLeft,       // bank (roll) axis, negative

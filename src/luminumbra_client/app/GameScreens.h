@@ -1,5 +1,6 @@
 #pragma once
 #include "player/BindingRules.h"
+#include "ui/ScreenText.h"
 #include "ui/core/ScreenRegistry.h"
 
 namespace Luminumbra::Client::App {
@@ -20,7 +21,8 @@ inline UI::Parameter Choice(std::string id,
             std::move(choices)};
 }
 
-inline std::vector<UI::Parameter> SettingsParameters() {
+inline std::vector<UI::Parameter>
+SettingsParameters(const std::vector<UI::Language>& languages = {}) {
     std::vector<UI::Parameter> result;
     const auto page = [&](const char* name, std::vector<UI::Parameter> parameters) {
         for (auto& p : parameters) {
@@ -90,7 +92,26 @@ inline std::vector<UI::Parameter> SettingsParameters() {
                  "automatic",
                  {"automatic", "speakers", "headphones"}),
           Choice("setting_audio_preset", "Loudness", "natural", {"natural", "clear", "night"})});
-    page("controls", {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005}});
+    page("controls",
+         {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005},
+          {"setting_invert_look", "Invert look up and down", false}});
+    auto color_vision = Choice("setting_color_vision",
+                               "Colour vision",
+                               "default",
+                               {"default", "protanopia", "deuteranopia", "tritanopia"});
+    color_vision.choice_labels = {"Standard colours",
+                                  "Protanopia (weak red)",
+                                  "Deuteranopia (weak green)",
+                                  "Tritanopia (weak blue)"};
+    // Every catalog in data/locales is offered under its own name.
+    auto language = Choice("setting_language", "Language", "en-US", {});
+    for (const auto& found : languages) {
+        language.choices.push_back(found.tag);
+        language.choice_labels.push_back(found.name);
+    }
+    if (language.choices.empty())
+        language.choices.push_back("en-US");
+    page("accessibility", {std::move(language), std::move(color_vision)});
     page("accessibility",
          {Choice("setting_theme_id", "Theme", "C", {"C", "A", "B"}),
           {"setting_ui_scale",
@@ -119,6 +140,14 @@ inline std::vector<UI::Parameter> SettingsParameters() {
            "Adjust text independently of the interface"},
           {"setting_high_contrast", "High contrast", false},
           {"setting_reduced_motion", "Reduce motion", false}});
+    // Every action that is held gets the choice to press once instead.
+    for (const auto& def : kInputActionDefs) {
+        if (ListedInSettings(def.action) && BodyToggleable(def.action))
+            page("accessibility",
+                 {{std::string("setting_toggle_") + def.name,
+                   "Press once to keep on: " + ActionLabel(def.action),
+                   false}});
+    }
     return result;
 }
 
@@ -164,15 +193,17 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
                                                "apply_settings_btn",
                                                "back_btn"};
     for (const auto& def : kInputActionDefs) {
-        if (ListedInSettings(def.action))
-            settings_elements.push_back(std::string("kb_") + def.name);
+        if (!ListedInSettings(def.action))
+            continue;
+        settings_elements.push_back(std::string("kb_") + def.name);
+        settings_elements.push_back(std::string("pad_") + def.name);
     }
     add("settings.rml",
         "Settings",
         "tab_display",
         "main_menu.rml",
         std::move(settings_elements),
-        SettingsParameters());
+        SettingsParameters(UI::FindLanguages(registry.ResolveFile("data/locales"))));
     add("hud.rml",
         "Heads-up display",
         "",

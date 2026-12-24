@@ -1,5 +1,6 @@
 #include "player/LocalBodyHost.h"
 
+#include "luminumbra_common/core/SystemConfig.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 
@@ -43,8 +44,16 @@ void LocalBodyHost::Observe(const body::BodyState& state) {
 
 void LocalBodyHost::ApplyKeyBindings(const luminumbra::core::SystemConfig& config) {
     m_keys = ResolvePlayerKeys(config);
+    m_mouse = ResolveMouseButtons(config);
+    m_lookYSign = config.user().invert_look ? -1.0f : 1.0f;
     m_keysDown.reset();
-    m_capture.Rebind(m_keys);
+    m_mouseDown.reset();
+    m_capture.Rebind(m_keys, m_mouse, ResolveToggles(config, m_config.toggle));
+}
+
+bool LocalBodyHost::DeviceHeld(InputAction action) const {
+    const auto index = static_cast<std::size_t>(action);
+    return m_capture.Open() && (m_mouseDown.test(index) || m_pad.active.test(index));
 }
 
 int LocalBodyHost::key(InputAction action) const {
@@ -96,7 +105,7 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     allowed.pressed &= ~m_blockedPad;
     m_pad = BodySampleFromGamepad(allowed);
     allowed.look_x *= static_cast<float>(LookScale());
-    allowed.look_y *= static_cast<float>(LookScale());
+    allowed.look_y *= static_cast<float>(LookScale()) * m_lookYSign;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
         if (allowed.pressed.test(i))
             ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
@@ -110,6 +119,15 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
 }
 
 void LocalBodyHost::OnMouseButton(int button, int event) {
+    for (std::size_t i = 0; i < m_mouse.size(); ++i) {
+        if (m_mouse[i] != button || i == static_cast<std::size_t>(InputAction::ToggleNoclip))
+            continue;
+        const bool press = event == GLFW_PRESS && m_capture.Open() && !m_mouseDown.test(i);
+        if (press || event == GLFW_RELEASE)
+            m_mouseDown.set(i, press);
+        if (press)
+            ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
+    }
     if (!m_detached)
         m_capture.OnMouseButton(button, event);
 }
@@ -132,6 +150,7 @@ void LocalBodyHost::OnLook(double dx, double dy) {
 void LocalBodyHost::ReleaseControls() {
     m_commands.Clear();
     m_keysDown.reset();
+    m_mouseDown.reset();
     m_blockedPad |= m_pad.active;
     m_pad = {};
     m_look.Clear();
@@ -294,7 +313,7 @@ void LocalBodyHost::UpdateNoclip(float seconds) {
     m_camera.SetBodyFrame(
         m_camera.Position, std::fmod(yaw, 360.0f), std::clamp(pitch, -89.0f, 89.0f), 0);
     auto controls = m_pad;
-    controls.active |= m_keysDown;
+    controls.active |= m_keysDown | m_mouseDown;
     const auto motion = ComposeBodyMotion(controls);
     const auto axis = [&](body::BodyAxis a) {
         return motion.axes[static_cast<std::size_t>(a)];

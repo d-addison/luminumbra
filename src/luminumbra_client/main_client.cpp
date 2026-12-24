@@ -38,6 +38,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/MenuScreens.h"
+#include "app/PlayerChoices.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
 #include "app/RegionPanel.h"
@@ -1316,8 +1317,12 @@ struct PlayerVerbs {
     [[nodiscard]] bool Down(int key) const {
         return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
     }
+    // The action's key, or the mouse or controller button the player gave it.
+    [[nodiscard]] bool Down(Luminumbra::Client::InputAction action) const {
+        return Down(player.key(action)) || player.DeviceHeld(action);
+    }
     [[nodiscard]] bool Pressed(Luminumbra::Client::InputAction action, bool& previous) const {
-        const bool now = Down(player.key(action));
+        const bool now = Down(action);
         const bool fired = now && !previous;
         previous = now;
         return fired;
@@ -1422,8 +1427,8 @@ static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
     auto& game = *verbs.app.hud.game;
     const int use_key = verbs.player.key(IA::Interact);
     const int other_key = verbs.player.key(IA::InteractOther);
-    const bool use = verbs.Down(use_key);
-    const bool other = verbs.Down(other_key);
+    const bool use = verbs.Down(IA::Interact);
+    const bool other = verbs.Down(IA::InteractOther);
     const auto* hearth = game.hearths
                              ? App::HearthInReach(game.hearths->All(), verbs.player.GetPosition())
                              : nullptr;
@@ -3295,6 +3300,7 @@ int main(int argc, char* argv[]) {
         inputCallbackBindings.uiManager = &g_uiManager;
         glfwSetWindowUserPointer(window, &inputCallbackBindings);
         RefreshInputSettings(window);
+        gamepadInput.Bindings() = Luminumbra::Client::App::ResolvePadBindings(g_systemConfig);
         glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 
         // Apply the requested interactive window mode now that the GL context and
@@ -4496,6 +4502,24 @@ int main(int argc, char* argv[]) {
         sb.Save = [&] {
             return developerConsole.SavePreferences();
         };
+        Luminumbra::Client::App::WirePlayerChoices(
+            sb,
+            {.app = g_app,
+             .config = g_systemConfig,
+             .pad = gamepadInput,
+             .apply =
+                 [&] {
+                     if (g_localPlayer)
+                         g_localPlayer->Host().ApplyKeyBindings(g_systemConfig);
+                     RefreshInputSettings(window);
+                 },
+             .set_color_vision = [&](const std::string& id) { g_uiManager->SetColorVision(id); },
+             .set_language =
+                 [&](const std::string& tag) {
+                     g_uiManager->SetLanguage(tag);
+                 }});
+        g_uiManager->SetColorVision(g_systemConfig.user().color_vision);
+        g_uiManager->SetLanguage(g_systemConfig.user().language);
         g_uiManager->SetSettingsBridge(std::move(sb));
         // Pause document actions and keyboard/controller Back share the same transition.
         g_uiManager->Actions().Register(

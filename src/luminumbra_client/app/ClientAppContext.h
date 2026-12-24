@@ -92,6 +92,11 @@ struct HudState {
     // binding.
     bool paused = false; //  in-game pause overlay active
     int rebindCaptureAction = -1;
+    // The capture waits for a controller button instead of a key or mouse button.
+    bool rebindCapturePad = false;
+    int rebindPadModifier = -1; // bumper held first, for a two-button binding
+    // A controller binding changed without the controller; the next poll applies it.
+    bool padBindingsChanged = false;
     std::string rebindStatus; // why the last rebind was refused; empty otherwise
 };
 

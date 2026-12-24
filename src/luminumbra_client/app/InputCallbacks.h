@@ -56,7 +56,7 @@ struct InputCallbackBindings {
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
-void DispatchUiNavigation(GLFWwindow* window, const Input::GamepadInput& pad);
+void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad);
 void content_scale_callback(GLFWwindow* window, float xscale, float yscale);
 void char_callback(GLFWwindow* window, unsigned int codepoint);
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods);
