@@ -547,6 +547,35 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
     EXPECT_EQ(host->status().suspended, 0u);
 }
 
+// The client resets the prediction itself. Nobody else calls it here.
+TEST_F(SessionJoinTest, EveryNewEpochResetsTheBoundPrediction) {
+    namespace body = luminumbra::body;
+    body::BodyState state;
+    state.key = {body::BodyKind::Avatar, 7, 2};
+    body::SweepShapeSet shapes;
+    shapes.count = 1;
+    shapes.shapes[0] = {.a = {0, 300, 0}, .b = {0, 1500, 0}, .radius = 300};
+    body::BodyRegistry group;
+    ASSERT_TRUE(group.Add(body::BodyEntry(state, shapes)));
+    const auto prediction = std::make_shared<BodyPrediction>(
+        group, state.key, 1, [](std::uint64_t) { return BodyPredictionProxy{{1, 1, 1}, {}}; });
+
+    Start();
+    auto* client = &Join();
+    client->join->BindPrediction(prediction);
+    EXPECT_TRUE(prediction->suspended()) << "there is no avatar yet";
+    for (std::uint32_t round = 1; round <= 3; ++round) {
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
+        EXPECT_EQ(client->join->epoch(), round);
+        EXPECT_EQ(prediction->owner().session_epoch, round);
+        EXPECT_TRUE(prediction->suspended()) << "until a full correction of this epoch";
+        Break(*client);
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        client = &Return(*client);
+        client->join->BindPrediction(prediction);
+    }
+}
+
 TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
     config.limits.history_ticks = 60;
     Start();
@@ -664,6 +693,151 @@ TEST_F(SessionJoinTest, WrongCredentialsAndConfigurationsCannotReturn) {
     auto& back = Return(client);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
     ExpectOneAvatar(2, 1);
+}
+
+TEST_F(SessionJoinTest, AReturnProvesTheCredentialWithoutSendingIt) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    const auto resume = *client.join->resume();
+    const auto& secret = resume.credential;
+    const auto carries = [&](const Client& on) {
+        for (const auto& side : on.link->sent)
+            for (const auto& frame : side)
+                if (!std::ranges::search(frame, secret).empty())
+                    return true;
+        return false;
+    };
+    EXPECT_TRUE(carries(client)) << "a first join delivers it once";
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Return(client);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_FALSE(carries(back));
+    EXPECT_EQ(back.join->resume()->credential, secret);
+
+    // The recorded return is of no use on another connection.
+    auto copied = std::make_shared<LinkState>();
+    LinkEnd thief(copied, 1);
+    ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(copied, 0)));
+    ASSERT_GE(back.link->sent[1].size(), 2u);
+    ASSERT_EQ(PeekSessionJoinTag(back.link->sent[1][1]), SessionJoinTag::Proof);
+    ASSERT_TRUE(thief.SendFrame(back.link->sent[1][0]));
+    ASSERT_TRUE(thief.SendFrame(back.link->sent[1][1]));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    SessionJoinRefusal refusal{};
+    ASSERT_FALSE(copied->sent[0].empty());
+    ASSERT_TRUE(DecodeSessionJoinRefuse(copied->sent[0].back(), refusal));
+    EXPECT_EQ(refusal, SessionJoinRefusal::Credential);
+    EXPECT_TRUE(Active(back));
+    ExpectOneAvatar(2, 1);
+}
+
+TEST_F(SessionJoinTest, AProofWithoutARequestIsRefused) {
+    Start();
+    auto state = std::make_shared<LinkState>();
+    LinkEnd peer(state, 1);
+    ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
+    ASSERT_TRUE(peer.SendFrame(EncodeSessionProof({})));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    std::vector<std::uint8_t> frame;
+    SessionJoinRefusal refusal{};
+    ASSERT_TRUE(peer.TryReceiveFrame(frame));
+    ASSERT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+    EXPECT_EQ(refusal, SessionJoinRefusal::Protocol);
+    ExpectNoTrace();
+}
+
+// Somebody else listens at the address of the host.
+TEST_F(SessionJoinTest, AReturnChecksTheHostToo) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    const auto resume = *client.join->resume();
+    for (const bool returning : {true, false}) {
+        SCOPED_TRACE(returning);
+        Client victim;
+        victim.link = std::make_shared<LinkState>();
+        SessionJoinClientConfig settings;
+        settings.fingerprint = kFingerprint;
+        settings.resume = resume;
+        victim.join = std::make_unique<SessionJoinClient>(
+            std::make_shared<LinkEnd>(victim.link, 1), settings, victim.Hooks());
+        LinkEnd impostor(victim.link, 0);
+        victim.join->Poll();
+        ASSERT_TRUE(impostor.SendFrame(EncodeSessionChallenge({})));
+        ASSERT_TRUE(impostor.SendFrame(EncodeSessionJoinAccept({.attempt = 1,
+                                                                .player = 2,
+                                                                .returning = returning,
+                                                                .base_tick = 1,
+                                                                .checkpoint_bytes = 10,
+                                                                .piece_bytes = 10})));
+        victim.join->Poll();
+        EXPECT_EQ(victim.join->refusal(),
+                  returning ? SessionJoinRefusal::Credential : SessionJoinRefusal::Protocol);
+        EXPECT_EQ(victim.restores, 0);
+    }
+}
+
+TEST_F(SessionJoinTest, PublicPlaintextLinksNeedPermissionAtBothEnds) {
+    const auto link = std::make_shared<LinkState>();
+    link->public_plaintext = true;
+    Client client;
+    SessionJoinClientConfig settings;
+    settings.fingerprint = kFingerprint;
+    const auto connect = [&] {
+        client.join = std::make_unique<SessionJoinClient>(
+            std::make_shared<LinkEnd>(link, 1), settings, client.Hooks());
+    };
+    connect();
+    EXPECT_EQ(client.join->refusal(), SessionJoinRefusal::Unprotected);
+    EXPECT_TRUE(link->sent[1].empty());
+
+    link->open[1] = true;
+    settings.allow_public_plaintext = true;
+    Start();
+    (void)host->AddConnection(std::make_shared<LinkEnd>(link, 0));
+    connect();
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    client.join->Poll();
+    EXPECT_EQ(client.join->refusal(), SessionJoinRefusal::Unprotected);
+    ExpectNoTrace();
+
+    config.limits.allow_public_plaintext = true;
+    config.completed_tick = world.tick;
+    Start();
+    auto& state = *link;
+    state = LinkState{};
+    state.public_plaintext = true;
+    ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(link, 0)));
+    connect();
+    for (int i = 0; i < 400 && client.join->phase() != SessionJoinPhase::Active; ++i) {
+        ASSERT_NO_FATAL_FAILURE(Step());
+        state.Advance();
+        client.join->Poll();
+    }
+    EXPECT_EQ(client.join->phase(), SessionJoinPhase::Active);
+}
+
+TEST(TcpAddressTest, OnlyPrivateRangesAreLocal) {
+    const auto local = [](unsigned a, unsigned b, unsigned c, unsigned d) {
+        return TcpTransport::IsLocalAddress(a << 24 | b << 16 | c << 8 | d);
+    };
+    EXPECT_TRUE(local(127, 0, 0, 1));
+    EXPECT_TRUE(local(10, 255, 0, 1));
+    EXPECT_TRUE(local(172, 16, 0, 1));
+    EXPECT_TRUE(local(172, 31, 255, 255));
+    EXPECT_TRUE(local(192, 168, 3, 4));
+    EXPECT_TRUE(local(169, 254, 1, 1));
+    EXPECT_FALSE(local(11, 0, 0, 1));
+    EXPECT_FALSE(local(172, 15, 0, 1));
+    EXPECT_FALSE(local(172, 32, 0, 1));
+    EXPECT_FALSE(local(192, 169, 0, 1));
+    EXPECT_FALSE(local(8, 8, 8, 8));
+    EXPECT_FALSE(local(0, 0, 0, 0));
 }
 
 TEST_F(SessionJoinTest, ReturnReplacesAConnectionTheHostStillBelievesIn) {

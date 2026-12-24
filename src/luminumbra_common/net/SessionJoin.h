@@ -6,11 +6,13 @@
 // in every world at the same tick. The host never waits for a joiner.
 //
 // A player that is lost keeps its avatar, with neutral input, for a limited time. It comes
-// back with its credential, catches up, proves its hash and gets the same avatar again.
+// back by proving that it knows its credential, catches up, proves its hash and gets the same
+// avatar again. The credential itself crosses the link once, when the player first joins.
 //
 // Single-threaded: call each object from the thread that steps its world. Protocol and
 // content admission (ReplicationAdmission) can wrap the transports passed in here.
 
+#include "BodyPrediction.h"
 #include "LockstepSession.h"
 #include "SessionJoinProtocol.h"
 
@@ -31,7 +33,7 @@ struct SessionJoinLimits {
     // Includes the players that the host created itself.
     std::size_t players = 8;
     std::size_t joining = 2;
-    // Connections that have not sent a request yet.
+    // Connections that belong to no player yet.
     std::size_t connections = 8;
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     std::size_t piece_bytes = 16u * 1024u;
@@ -53,6 +55,8 @@ struct SessionJoinLimits {
     std::uint64_t reserve_ticks = 9000;
     // How long a refused connection stays open so that its peer can read the reason.
     std::uint64_t close_ticks = 30;
+    // Accepts links that show the credential and the world to anybody between the two ends.
+    bool allow_public_plaintext = false;
 };
 
 struct JoinCheckpoint {
@@ -125,6 +129,9 @@ private:
     struct Connection {
         std::shared_ptr<ILockstepTransport> link;
         std::uint64_t since = 0;
+        // Set for a return, until the player has answered the challenge.
+        std::optional<SessionJoinRequest> request;
+        SessionNonce nonce{};
     };
     enum class Phase {
         AwaitCheckpoint,
@@ -134,6 +141,8 @@ private:
     struct Member {
         std::shared_ptr<ILockstepTransport> link;
         SessionCredential credential{};
+        // The answer to the latest return.
+        std::optional<SessionProof> proof;
         Phase phase = Phase::AwaitCheckpoint;
         std::uint32_t attempt = 0;
         std::uint64_t started = 0;
@@ -170,8 +179,11 @@ private:
     };
     using Members = std::map<std::uint64_t, Member>;
 
-    void Admit(Connection& connection, const SessionJoinRequest& request);
-    void Readmit(Connection& connection, const SessionJoinRequest& request);
+    void Admit(Connection& connection);
+    // False once the connection belongs to a member or is refused.
+    [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
+    void Readmit(Connection& connection, const SessionProof& proof);
+    [[nodiscard]] SessionJoinAccept Answer(std::uint64_t player, const Member& member) const;
     void Attach(Member& member, Connection& connection);
     void Receive(Member& member);
     [[nodiscard]] bool Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why);
@@ -243,6 +255,8 @@ struct SessionJoinClientConfig {
     // Counted in Poll calls.
     std::uint64_t resend_polls = 30;
     std::uint64_t stall_polls = 900;
+    // As in SessionJoinLimits.
+    bool allow_public_plaintext = false;
 };
 
 enum class SessionJoinPhase {
@@ -287,6 +301,10 @@ public:
     [[nodiscard]] std::uint32_t epoch() const {
         return m_epoch;
     }
+    // The prediction of the player's avatar. Each new epoch() resets it, so the caller
+    // cannot forget to. It stays suspended while the avatar is not active, and after a
+    // reset until the next full correction.
+    void BindPrediction(std::weak_ptr<BodyPrediction> prediction);
     // Empty until the host has accepted the player, and after Leave.
     [[nodiscard]] std::optional<SessionResume> resume() const;
     [[nodiscard]] std::size_t staged_bytes() const {
@@ -301,11 +319,17 @@ private:
     void Apply();
     void Acknowledge();
     void Fail(SessionJoinRefusal reason);
+    void SetEpoch(std::uint32_t epoch);
+    void UpdatePrediction();
 
     std::shared_ptr<ILockstepTransport> m_link;
+    std::weak_ptr<BodyPrediction> m_prediction;
     SessionJoinClientConfig m_config;
     SessionJoinClientHooks m_hooks;
     SessionJoinRequest m_request;
+    SessionCredential m_credential{};
+    // Set once this connection has answered a challenge.
+    std::optional<SessionNonce> m_challenge;
     SessionJoinPhase m_phase = SessionJoinPhase::Requesting;
     SessionJoinRefusal m_refusal = SessionJoinRefusal::None;
     SessionJoinAccept m_accept;

@@ -80,6 +80,10 @@ enum class MessageType : std::uint8_t {
     Input = 0x02, // per-tick input: tick, client id, opaque input blob (empty ok)
     Hash = 0x03,  // periodic desync oracle: tick + world_hash + sub-hashes
     Bye = 0x04,   // clean disconnect: the disconnect tick
+    // See LockstepResume.h. A peer that does not know a type ignores it.
+    Ticket = 0x05,        // half of the key that a reconnect proves
+    ResumeRequest = 0x06, // first on a new link: where this side stands
+    ResumeProof = 0x07,   // answers the other side's ResumeRequest
 };
 
 // Handshake. Both peers send a Hello first; mismatched protocol/version/seed/preset/
@@ -266,6 +270,12 @@ public:
 
     // Marks this end disconnected (so the peer observes IsPeerConnected==false).
     virtual void Close() = 0;
+
+    // True when others can read the frames: no encryption, and a peer outside this machine
+    // and the local network. Wrappers forward it.
+    [[nodiscard]] virtual bool IsPublicPlaintext() const {
+        return false;
+    }
 };
 
 // --- Single-listen-socket connection acceptor ( dedicated-server shape) --------
@@ -413,6 +423,9 @@ public:
     bool TryReceiveFrame(std::vector<std::uint8_t>& out) override;
     [[nodiscard]] bool IsPeerConnected() const override;
     void Close() override;
+    [[nodiscard]] bool IsPublicPlaintext() const override;
+    // Loopback, private and link-local IPv4 addresses, in host byte order.
+    [[nodiscard]] static bool IsLocalAddress(std::uint32_t address);
 
 private:
     std::size_t ReceiveBytesNeeded(); // validates the prefix; closes on an oversized frame
@@ -513,6 +526,9 @@ struct LockstepConfig {
     // Immutable fresh boot captured by the authority owner before tick one.
     // Omission retains legacy diagnostics for engine-generic callers.
     std::shared_ptr<const Replay::ReplayHeader> replay_header = nullptr;
+    // Pause on a lost link, until Reconnect, instead of ending. Both sides must ask for it.
+    // Has no effect over a link that would show the key to the internet.
+    bool reconnect = false;
 };
 
 // Construct the same negotiated Hello for sessions and single-process drivers.
@@ -526,6 +542,7 @@ enum class TickOutcome {
     Desync,           // a hash mismatch was detected -- session HALTED, dump emitted
     PeerDisconnected, // a clean Bye/close -- session ENDED cleanly (not a desync)
     Finished,         // tick budget reached, pending sends accepted and receive drain empty
+    Suspended,        // the link is lost; no tick runs until Reconnect (LockstepConfig::reconnect)
 };
 
 // The result the host/driver acts on each pump.
@@ -553,6 +570,11 @@ struct LockstepStatus {
     std::string handshake_error;
     std::uint64_t rejected_peer_messages = 0; // invalid, stale or conflicting
     std::string replay_error;                 // diagnostics only; never changes tick/hash outcomes
+    bool resumable = false;                   // a lost link now suspends instead of ending
+    bool suspended = false;
+    bool reconnecting = false;   // a new link waits for the other side's proof
+    std::uint32_t epoch = 0;     // links used so far; 0 before the handshake
+    std::string reconnect_error; // why the last Reconnect failed; empty while it can succeed
 };
 
 // Const diagnostics for all retained session history (no polling or I/O).
@@ -626,6 +648,8 @@ struct LockstepHooks {
     bool (*apply_body_step)(Replay::BodyTickRecord& input, void* user) = nullptr;
 };
 
+struct LockstepResumeRequest;
+
 // --- LockstepSession ---------------------------------------------------------------
 // Drives one end of a 2-peer (<=2 clients, ONE remote) delay-based lockstep session
 // over an ILockstepTransport. Construct, Handshake, then PumpTick in a loop until it
@@ -671,7 +695,18 @@ public:
     // Shares PumpTick's receive bounds. If saturated, keep the session/transport
     // alive and call Disconnect or PumpTick again until Status is terminal.
     // No further simulation runs after a local close request. Idempotent.
+    // Also gives up a suspended session, which otherwise waits without limit.
     void Disconnect();
+
+    // Takes a suspended session up again over a new link. Both sides must call it, then keep
+    // calling PumpTick: ticks run again once each has proven to the other that it knows the
+    // key of this session. What the old link lost is sent again, so no input is collected
+    // twice and no hash goes unchecked. A link that fails the proof is closed and the session
+    // stays suspended, so another can be tried. A newer call replaces an unfinished one.
+    // The old link is no longer used once the session is suspended. False when it is not
+    // suspended or the link is unusable. A process that lost its world cannot come back this
+    // way; continuing sessions (SessionJoin.h) can admit it again.
+    bool Reconnect(ILockstepTransport* transport);
 
     // Blocking recording barrier for explicit persistence/lifecycle boundaries.
     // PumpTick never waits for recording. Returns false for an incomplete replay.
@@ -739,7 +774,19 @@ private:
     bool FlushPendingOutbound();
 
     // Compares available peer hashes before closing and recording a sticky disconnect.
+    // With LockstepConfig::reconnect, a link that closed by itself only suspends.
     void TransportDisconnected(std::optional<std::uint64_t> stop_tick = std::nullopt);
+
+    [[nodiscard]] bool CanResume() const;
+    bool SendTicket();
+    void ReceiveTicket(const std::vector<std::uint8_t>& frame);
+    void Suspend();
+    // Advances an unfinished Reconnect. True once ticks may run again.
+    bool PumpResume();
+    bool RefuseResume(const char* reason);
+    // Sends again what the other side lacks. False when that is no longer kept.
+    [[nodiscard]] bool HistoryCovers(const LockstepResumeRequest& peer) const;
+    bool ResendTo(const LockstepResumeRequest& peer);
 
     // Emits the LREC1 desync dump of the local session up to `divergence_tick`.
     void EmitDesyncDump(std::uint64_t divergence_tick, const std::string& section);
@@ -802,6 +849,12 @@ private:
     std::unique_ptr<Replay::QueuedReplayRecorder> m_replay;
     bool m_replay_open = false;
     bool m_replay_failed = false;
+
+    // Reconnect only. The tickets and the key never leave this object except as described in
+    // LockstepResume.h. At most two maximum horizons of sent inputs are kept: neither side
+    // can lack more.
+    struct ResumeState;
+    std::unique_ptr<ResumeState> m_resume;
 
     LockstepStatus m_status;
     std::string m_dump_path;

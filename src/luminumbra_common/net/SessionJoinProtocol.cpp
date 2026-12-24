@@ -72,7 +72,8 @@ public:
         return {source.begin(), source.end()};
     }
 
-    void credential(SessionCredential& out) {
+    // Credentials, nonces and proofs.
+    void secret(std::array<std::uint8_t, 32>& out) {
         const auto source = take(out.size());
         std::copy(source.begin(), source.end(), out.begin());
     }
@@ -152,13 +153,15 @@ const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
             return "the peer sent an invalid frame";
         case SessionJoinRefusal::Closed:
             return "the connection closed";
+        case SessionJoinRefusal::Unprotected:
+            return "the connection has no encryption and leaves the local network";
     }
     return "unknown refusal";
 }
 
 std::optional<SessionJoinTag> PeekSessionJoinTag(Bytes frame) {
     if (frame.empty() || frame[0] < static_cast<std::uint8_t>(SessionJoinTag::Request) ||
-        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::Leave))
+        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::Proof))
         return std::nullopt;
     return static_cast<SessionJoinTag>(frame[0]);
 }
@@ -168,7 +171,7 @@ SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message) {
     out.put(message.version);
     out.put(message.fingerprint);
     out.put(message.player);
-    out.bytes(message.credential);
+    out.bytes(message.nonce);
     out.put(message.completed_tick);
     out.put(message.completed_hash);
     return out.finish();
@@ -182,7 +185,7 @@ bool DecodeSessionJoinRequest(Bytes frame, SessionJoinRequest& out) {
         return true;
     out.fingerprint = in.get<std::uint64_t>();
     out.player = in.get<std::uint64_t>();
-    in.credential(out.credential);
+    in.secret(out.nonce);
     out.completed_tick = in.get<std::uint64_t>();
     out.completed_hash = in.get<std::uint64_t>();
     return in.end();
@@ -192,7 +195,8 @@ SessionFrame EncodeSessionJoinAccept(const SessionJoinAccept& message) {
     Writer out(SessionJoinTag::Accept);
     out.put(message.attempt);
     out.put(message.player);
-    out.bytes(message.credential);
+    out.put(static_cast<std::uint8_t>(message.returning));
+    out.bytes(message.returning ? message.proof : message.credential);
     out.put(message.base_tick);
     out.put(message.checkpoint_bytes);
     out.put(message.piece_bytes);
@@ -204,7 +208,10 @@ bool DecodeSessionJoinAccept(Bytes frame, SessionJoinAccept& out) {
     Reader in(frame, SessionJoinTag::Accept);
     out.attempt = in.get<std::uint32_t>();
     out.player = in.get<std::uint64_t>();
-    in.credential(out.credential);
+    const auto returning = in.get<std::uint8_t>();
+    in.require(returning <= 1);
+    out.returning = returning != 0;
+    in.secret(out.returning ? out.proof : out.credential);
     out.base_tick = in.get<std::uint64_t>();
     out.checkpoint_bytes = in.get<std::uint32_t>();
     out.piece_bytes = in.get<std::uint32_t>();
@@ -222,7 +229,8 @@ bool DecodeSessionJoinRefuse(Bytes frame, SessionJoinRefusal& out) {
     Reader in(frame, SessionJoinTag::Refuse);
     const auto value = in.get<std::uint8_t>();
     out = static_cast<SessionJoinRefusal>(value);
-    return in.end() && value != 0 && value <= static_cast<std::uint8_t>(SessionJoinRefusal::Closed);
+    return in.end() && value != 0 &&
+           value <= static_cast<std::uint8_t>(SessionJoinRefusal::Unprotected);
 }
 
 SessionFrame EncodeSessionJoinPiece(std::uint32_t attempt, std::uint32_t index, Bytes bytes) {
@@ -355,6 +363,30 @@ SessionFrame EncodeSessionLeave() {
 
 bool DecodeSessionLeave(Bytes frame) {
     return Reader(frame, SessionJoinTag::Leave).end();
+}
+
+SessionFrame EncodeSessionChallenge(const SessionNonce& nonce) {
+    Writer out(SessionJoinTag::Challenge);
+    out.bytes(nonce);
+    return out.finish();
+}
+
+bool DecodeSessionChallenge(Bytes frame, SessionNonce& out) {
+    Reader in(frame, SessionJoinTag::Challenge);
+    in.secret(out);
+    return in.end();
+}
+
+SessionFrame EncodeSessionProof(const SessionProof& proof) {
+    Writer out(SessionJoinTag::Proof);
+    out.bytes(proof);
+    return out.finish();
+}
+
+bool DecodeSessionProof(Bytes frame, SessionProof& out) {
+    Reader in(frame, SessionJoinTag::Proof);
+    in.secret(out);
+    return in.end();
 }
 
 } // namespace Luminumbra::Net

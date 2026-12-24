@@ -103,6 +103,10 @@ public:
     Reconcile(std::uint64_t server_tick, std::span<const std::uint8_t> canonical, bool full);
     void NoteResults(std::span<const body::EdgeReceipt> receipts);
     void Suspend(PredictionStatus reason);
+    // The owner returned to its avatar under a newer session epoch. Drops all recorded
+    // input and history of the older one, and waits for a full correction of the new
+    // one. False, without any change, unless the epoch is newer.
+    bool BeginSession(std::uint32_t session_epoch);
     [[nodiscard]] bool suspended() const {
         return m_suspended;
     }

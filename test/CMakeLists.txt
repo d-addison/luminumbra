@@ -475,7 +475,6 @@ add_executable(common_tests
     # by common_tests for both active-region settings.
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
-    common/RuntimeCheckpoint_test.cpp
     common/GameSessionPlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
@@ -505,9 +504,6 @@ add_executable(common_tests
     common/PlayerAvatar_test.cpp
     common/ReplicationProtocol_test.cpp
     common/ReplicationAdmission_test.cpp
-    common/SessionJoinProtocol_test.cpp
-    common/SessionJoin_test.cpp
-    common/SessionJoinWorld_test.cpp
     common/ReplicationEndpoint_test.cpp
     common/config_constant_drift_test.cpp
     common/config_hot_reload_rollback_test.cpp
@@ -653,15 +649,40 @@ target_link_libraries(common_tests PRIVATE
     server_smoke_artifact_test_support
 )
 
+# Runtime checkpoints, joins and reconnects, up to two shipping server runners.
+add_executable(runtime_join_test
+    ${_authority_profile_test_seam}
+    common/LockstepReconnect_test.cpp
+    common/RuntimeCheckpoint_test.cpp
+    common/SessionJoinProtocol_test.cpp
+    common/SessionJoin_test.cpp
+    common/SessionJoinWorld_test.cpp
+    ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/TerrainEditRoster.cpp
+)
+target_include_directories(runtime_join_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(runtime_join_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(runtime_join_test PRIVATE
+    gtest_main
+    luminumbra_common
+    luminumbra_save_fixture_support
+    server_smoke_artifact_test_support
+)
+
 add_test(NAME RuntimeCheckpointSeparateProcess
     COMMAND "${Python3_EXECUTABLE}" -I -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:common_tests>")
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:runtime_join_test>")
 set_tests_properties(RuntimeCheckpointSeparateProcess PROPERTIES TIMEOUT 180)
 
 add_test(NAME SessionJoinSeparateProcesses
     COMMAND "${Python3_EXECUTABLE}" -I -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/common/session_join_process.py" "$<TARGET_FILE:common_tests>")
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/session_join_process.py" "$<TARGET_FILE:runtime_join_test>")
 set_tests_properties(SessionJoinSeparateProcesses PROPERTIES TIMEOUT 360)
+
+add_test(NAME LockstepReconnectSeparateProcesses
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/lockstep_reconnect_process.py" "$<TARGET_FILE:runtime_join_test>")
+set_tests_properties(LockstepReconnectSeparateProcesses PROPERTIES TIMEOUT 120)
 
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)
@@ -3846,6 +3867,7 @@ add_test(NAME TemporalMontagesPython COMMAND "${Python3_EXECUTABLE}" -I -B
 set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60)
 
 set(LUMINUMBRA_GTEST_TARGETS
+    runtime_join_test
     atlas_features_test
     inspector_registry_test
     lumpack_test

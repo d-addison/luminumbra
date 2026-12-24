@@ -1,9 +1,12 @@
 #include "luminumbra_common/net/SessionJoinProtocol.h"
+#include "luminumbra_common/net/SessionProof.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -54,7 +57,7 @@ auto With(bool (*decode)(std::span<const std::uint8_t>, Message&)) {
 TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     const SessionJoinRequest request{.fingerprint = 11,
                                      .player = 12,
-                                     .credential = Credential(),
+                                     .nonce = Credential(),
                                      .completed_tick = 13,
                                      .completed_hash = 14};
     auto frame = EncodeSessionJoinRequest(request);
@@ -63,7 +66,7 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
     EXPECT_EQ(request_out.fingerprint, 11u);
     EXPECT_EQ(request_out.player, 12u);
-    EXPECT_EQ(request_out.credential, Credential());
+    EXPECT_EQ(request_out.nonce, Credential());
     EXPECT_EQ(request_out.completed_tick, 13u);
     EXPECT_EQ(request_out.completed_hash, 14u);
 
@@ -80,6 +83,29 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     ASSERT_TRUE(DecodeSessionJoinAccept(frame, accept_out));
     EXPECT_EQ(accept_out.base_tick, 3u);
     EXPECT_EQ(accept_out.checkpoint_digest, 6u);
+    EXPECT_EQ(accept_out.credential, Credential());
+
+    // An accepted return has a proof where a first join has the credential.
+    auto returning = accept;
+    returning.returning = true;
+    returning.proof.fill(0x55);
+    frame = EncodeSessionJoinAccept(returning);
+    ExpectExact(frame, With(&DecodeSessionJoinAccept));
+    accept_out = {};
+    ASSERT_TRUE(DecodeSessionJoinAccept(frame, accept_out));
+    EXPECT_TRUE(accept_out.returning);
+    EXPECT_EQ(accept_out.proof, returning.proof);
+    EXPECT_EQ(accept_out.credential, SessionCredential{});
+
+    frame = EncodeSessionChallenge(Credential());
+    ExpectExact(frame, With(&DecodeSessionChallenge));
+    SessionNonce nonce{};
+    ASSERT_TRUE(DecodeSessionChallenge(frame, nonce));
+    EXPECT_EQ(nonce, Credential());
+    EXPECT_FALSE(DecodeSessionProof(frame, nonce));
+    frame = EncodeSessionProof(Credential());
+    ExpectExact(frame, With(&DecodeSessionProof));
+    EXPECT_FALSE(DecodeSessionChallenge(frame, nonce));
 
     ExpectExact(EncodeSessionJoinRefuse(SessionJoinRefusal::Full), With(&DecodeSessionJoinRefuse));
     ExpectExact(EncodeSessionPieceAck({7, 8}), With(&DecodeSessionPieceAck));
@@ -166,6 +192,52 @@ TEST(SessionJoinProtocolTest, RefusesOversizedAndInvalidFields) {
         DecodeSessionJoinRefuse(EncodeSessionJoinRefuse(SessionJoinRefusal::None), refusal));
     EXPECT_FALSE(DecodeSessionJoinRefuse(
         EncodeSessionJoinRefuse(static_cast<SessionJoinRefusal>(200)), refusal));
+}
+
+// Test cases 1 and 6 of RFC 4231.
+TEST(SessionJoinProtocolTest, ProofUsesHmacSha256) {
+    const auto hex = [](std::size_t key, std::uint8_t fill, std::string_view text) {
+        const std::vector<std::uint8_t> secret(key, fill), message(text.begin(), text.end());
+        std::string out;
+        for (const auto byte : HmacSha256(secret, message))
+            for (const int shift : {4, 0})
+                out += "0123456789abcdef"[byte >> shift & 15];
+        return out;
+    };
+    EXPECT_EQ(hex(20, 0x0b, "Hi There"),
+              "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    EXPECT_EQ(hex(131, 0xaa, "Test Using Larger Than Block-Size Key - Hash Key First"),
+              "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+TEST(SessionJoinProtocolTest, ProofCoversTheWholeRequestAndItsSide) {
+    const SessionJoinRequest request{
+        .fingerprint = 1, .player = 2, .nonce = Credential(), .completed_tick = 3};
+    SessionNonce nonce{};
+    const auto prove = [&](const SessionJoinRequest& r) {
+        return ProveSession(Credential(), SessionProofSide::Player, r, nonce);
+    };
+    const auto proof = prove(request);
+    EXPECT_TRUE(SameProof(proof, prove(request)));
+    EXPECT_FALSE(
+        SameProof(proof, ProveSession(Credential(), SessionProofSide::Host, request, nonce)));
+    EXPECT_FALSE(SameProof(proof, ProveSession({}, SessionProofSide::Player, request, nonce)));
+    for (int field = 0; field < 5; ++field) {
+        auto other = request;
+        if (field == 0)
+            ++other.fingerprint;
+        else if (field == 1)
+            ++other.player;
+        else if (field == 2)
+            ++other.nonce[31];
+        else if (field == 3)
+            ++other.completed_tick;
+        else
+            ++other.completed_hash;
+        EXPECT_FALSE(SameProof(proof, prove(other))) << field;
+    }
+    nonce[0] = 1;
+    EXPECT_FALSE(SameProof(proof, prove(request)));
 }
 
 TEST(SessionJoinProtocolTest, TickRecordsAreOrderedAndBounded) {

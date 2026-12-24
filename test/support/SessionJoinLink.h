@@ -33,6 +33,9 @@ struct LinkState {
     bool open[2] = {true, true};
     // Accepts frames and loses all of them, as a dead route does.
     bool silent = false;
+    bool public_plaintext = false;
+    // Everything each side sent, as somebody on the network path would see it.
+    std::vector<std::vector<std::uint8_t>> sent[2];
 
     void Advance() {
         ++now;
@@ -50,6 +53,7 @@ public:
         auto& link = *m_state;
         if (!link.open[0] || !link.open[1])
             return false;
+        link.sent[m_side].push_back(frame);
         const auto order = ++link.order;
         const auto random = luminumbra::core::DeterministicRng::mix(link.faults.seed * 977 + order);
         if (link.silent || (link.faults.drop_one_in && random % link.faults.drop_one_in == 0))
@@ -76,6 +80,9 @@ public:
     }
     void Close() override {
         m_state->open[m_side] = false;
+    }
+    [[nodiscard]] bool IsPublicPlaintext() const override {
+        return m_state->public_plaintext;
     }
 
 private:

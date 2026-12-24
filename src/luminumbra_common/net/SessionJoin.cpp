@@ -1,9 +1,9 @@
 #include "SessionJoin.h"
 
 #include "../core/IntegerPrimitives.h"
+#include "SessionProof.h"
 
 #include <algorithm>
-#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -14,25 +14,6 @@ constexpr std::uint32_t kEarlyPieces = 16;
 
 std::uint64_t Digest(const std::string& bytes) {
     return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
-}
-
-SessionCredential MakeCredential() {
-    SessionCredential credential{};
-    std::random_device entropy;
-    for (std::size_t i = 0; i < credential.size(); i += 4) {
-        const std::uint32_t word = entropy();
-        for (std::size_t byte = 0; byte < 4; ++byte)
-            credential[i + byte] = static_cast<std::uint8_t>(word >> (8 * byte));
-    }
-    return credential;
-}
-
-// Takes the same time wherever the first difference is.
-bool SameCredential(const SessionCredential& a, const SessionCredential& b) {
-    unsigned difference = 0;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        difference |= static_cast<unsigned>(a[i] ^ b[i]);
-    return difference == 0;
 }
 
 template<typename Visitor>
@@ -70,7 +51,10 @@ SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoi
 bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
     if (!link || m_connections.size() >= m_config.limits.connections)
         return false;
-    m_connections.push_back({std::move(link), m_completed});
+    if (link->IsPublicPlaintext() && !m_config.limits.allow_public_plaintext)
+        Refuse(std::move(link), SessionJoinRefusal::Unprotected);
+    else
+        m_connections.push_back({std::move(link), m_completed, std::nullopt, {}});
     return true;
 }
 
@@ -79,7 +63,7 @@ void SessionJoinHost::Refuse(std::shared_ptr<ILockstepTransport> link, SessionJo
     m_lastRefusal = reason;
     const bool sent = link->IsPeerConnected() && link->SendFrame(EncodeSessionJoinRefuse(reason));
     if (sent && m_closing.size() < m_config.limits.connections)
-        m_closing.push_back({std::move(link), m_completed});
+        m_closing.push_back({std::move(link), m_completed, std::nullopt, {}});
     else
         link->Close();
 }
@@ -133,13 +117,8 @@ void SessionJoinHost::Poll() {
         bool taken = false;
         auto& link = *connection.link;
         const bool open = Drain(link, [&](const SessionFrame& frame) {
-            SessionJoinRequest request;
-            taken = true;
-            if (DecodeSessionJoinRequest(frame, request))
-                Admit(connection, request);
-            else
-                Refuse(connection.link, SessionJoinRefusal::Protocol);
-            return false;
+            taken = !Challenge(connection, frame);
+            return !taken;
         });
         if (taken)
             continue;
@@ -158,21 +137,48 @@ void SessionJoinHost::Poll() {
     Sweep();
 }
 
-void SessionJoinHost::Admit(Connection& connection, const SessionJoinRequest& request) {
+// One frame of a connection that has no player yet.
+bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& frame) {
+    const auto refuse = [&](SessionJoinRefusal reason) {
+        Refuse(connection.link, reason);
+        return false;
+    };
+    if (connection.request && PeekSessionJoinTag(frame) == SessionJoinTag::Proof) {
+        SessionProof proof;
+        if (!DecodeSessionProof(frame, proof))
+            return refuse(SessionJoinRefusal::Protocol);
+        Readmit(connection, proof);
+        return false;
+    }
+    SessionJoinRequest request;
+    if (!DecodeSessionJoinRequest(frame, request))
+        return refuse(SessionJoinRefusal::Protocol);
+    if (request.version != kSessionJoinVersion)
+        return refuse(SessionJoinRefusal::Version);
+    if (request.fingerprint != m_config.fingerprint)
+        return refuse(SessionJoinRefusal::Incompatible);
+    if (request.player == 0) {
+        Admit(connection);
+        return false;
+    }
+    // The player repeats its request until it sees the challenge. Unknown players get one too.
+    if (!connection.request) {
+        connection.request = request;
+        connection.nonce = MakeSessionSecret();
+    }
+    (void)connection.link->SendFrame(EncodeSessionChallenge(connection.nonce));
+    return true;
+}
+
+void SessionJoinHost::Admit(Connection& connection) {
     const auto& limits = m_config.limits;
     const auto& link = connection.link;
-    if (request.version != kSessionJoinVersion)
-        return Refuse(link, SessionJoinRefusal::Version);
-    if (request.fingerprint != m_config.fingerprint)
-        return Refuse(link, SessionJoinRefusal::Incompatible);
-    if (request.player != 0)
-        return Readmit(connection, request);
     if (m_config.host_players + m_members.size() >= limits.players)
         return Refuse(link, SessionJoinRefusal::Full);
     if (Joining() >= limits.joining)
         return Refuse(link, SessionJoinRefusal::Busy);
     Member member;
-    member.credential = MakeCredential();
+    member.credential = MakeSessionSecret();
     Attach(member, connection);
     m_members.emplace(m_nextPlayer++, std::move(member));
 }
@@ -185,12 +191,15 @@ void SessionJoinHost::Attach(Member& member, Connection& connection) {
     member.verified = 0;
 }
 
-void SessionJoinHost::Readmit(Connection& connection, const SessionJoinRequest& request) {
+void SessionJoinHost::Readmit(Connection& connection, const SessionProof& proof) {
+    const auto request = *connection.request;
     const auto found = m_members.find(request.player);
     const bool known = found != m_members.end() && !found->second.departing;
-    // An unknown player costs the same comparison and gets the same answer.
-    const SessionCredential none{};
-    if (!SameCredential(known ? found->second.credential : none, request.credential) || !known)
+    // An unknown player costs the same work and gets the same answer.
+    const auto credential = known ? found->second.credential : SessionCredential{};
+    const bool same = SameProof(
+        proof, ProveSession(credential, SessionProofSide::Player, request, connection.nonce));
+    if (!same || !known)
         return Refuse(connection.link, SessionJoinRefusal::Credential);
     auto& member = found->second;
     const bool counted = member.link && !member.driven;
@@ -204,6 +213,7 @@ void SessionJoinHost::Readmit(Connection& connection, const SessionJoinRequest& 
     // Without reserved time the old avatar is gone, and so is the right to return.
     if (member.departing)
         return Refuse(connection.link, SessionJoinRefusal::Credential);
+    member.proof = ProveSession(credential, SessionProofSide::Host, request, connection.nonce);
     Attach(member, connection);
     const auto* history = Find(request.completed_tick);
     const bool differs = request.completed_hash != 0 && history && history->hash &&
@@ -246,6 +256,11 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
                 return invalid();
             member.heard = m_completed;
             return true;
+        }
+        case SessionJoinTag::Proof: {
+            // An answer to a repeated challenge. The first one already counted.
+            SessionProof proof;
+            return DecodeSessionProof(frame, proof) || invalid();
         }
         case SessionJoinTag::PieceAck: {
             SessionPieceAck ack;
@@ -325,6 +340,7 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
         case SessionJoinTag::Refuse:
         case SessionJoinTag::Piece:
         case SessionJoinTag::Tick:
+        case SessionJoinTag::Challenge:
             break;
     }
     return invalid();
@@ -475,6 +491,16 @@ void SessionJoinHost::ServeCheckpoints() {
     }
 }
 
+SessionJoinAccept SessionJoinHost::Answer(std::uint64_t player, const Member& member) const {
+    SessionJoinAccept accept{.attempt = member.attempt, .player = player};
+    accept.returning = member.proof.has_value();
+    if (member.proof)
+        accept.proof = *member.proof;
+    else
+        accept.credential = member.credential;
+    return accept;
+}
+
 void SessionJoinHost::StartTransfer(std::uint64_t player,
                                     Member& member,
                                     const JoinCheckpoint& source) {
@@ -483,13 +509,11 @@ void SessionJoinHost::StartTransfer(std::uint64_t player,
     member.source = source;
     member.pieces = static_cast<std::uint32_t>((source.bytes->size() + piece - 1) / piece);
     member.piece_next = member.piece_sent = member.piece_acked = 0;
-    member.accept = {.attempt = member.attempt,
-                     .player = player,
-                     .credential = member.credential,
-                     .base_tick = source.tick,
-                     .checkpoint_bytes = static_cast<std::uint32_t>(source.bytes->size()),
-                     .piece_bytes = static_cast<std::uint32_t>(piece),
-                     .checkpoint_digest = Digest(*source.bytes)};
+    member.accept = Answer(player, member);
+    member.accept.base_tick = source.tick;
+    member.accept.checkpoint_bytes = static_cast<std::uint32_t>(source.bytes->size());
+    member.accept.piece_bytes = static_cast<std::uint32_t>(piece);
+    member.accept.checkpoint_digest = Digest(*source.bytes);
     member.accept_sent = false;
     member.tick_next = source.tick + 1;
     member.tick_sent = member.tick_acked = source.tick;
@@ -501,10 +525,9 @@ void SessionJoinHost::StartTransfer(std::uint64_t player,
 // The player has its own world at that tick and only needs the records since then.
 void SessionJoinHost::StartReplay(std::uint64_t player, Member& member, std::uint64_t completed) {
     member.pieces = member.piece_next = member.piece_sent = member.piece_acked = 0;
-    member.accept = {.attempt = ++member.attempt,
-                     .player = player,
-                     .credential = member.credential,
-                     .base_tick = completed};
+    ++member.attempt;
+    member.accept = Answer(player, member);
+    member.accept.base_tick = completed;
     member.accept_sent = false;
     member.tick_next = completed + 1;
     member.tick_sent = member.tick_acked = completed;
@@ -599,17 +622,20 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
     m_request.fingerprint = config.fingerprint;
     if (config.resume) {
         m_request.player = config.resume->player;
-        m_request.credential = config.resume->credential;
+        m_request.nonce = MakeSessionSecret();
+        m_credential = config.resume->credential;
         m_request.completed_tick = m_completed = config.resume->completed_tick;
         m_request.completed_hash = config.resume->completed_hash;
         m_hasWorld = m_completed != 0;
     }
+    if (m_link->IsPublicPlaintext() && !config.allow_public_plaintext)
+        Fail(SessionJoinRefusal::Unprotected);
 }
 
 std::optional<SessionResume> SessionJoinClient::resume() const {
     if (m_request.player == 0 || m_left)
         return std::nullopt;
-    SessionResume result{m_request.player, m_request.credential, 0, 0};
+    SessionResume result{m_request.player, m_credential, 0, 0};
     if (m_hasWorld) {
         result.completed_tick = m_completed;
         if (m_verified && m_verified->tick == m_completed)
@@ -620,6 +646,28 @@ std::optional<SessionResume> SessionJoinClient::resume() const {
     return result;
 }
 
+void SessionJoinClient::BindPrediction(std::weak_ptr<BodyPrediction> prediction) {
+    m_prediction = std::move(prediction);
+    UpdatePrediction();
+}
+
+void SessionJoinClient::SetEpoch(std::uint32_t epoch) {
+    if (epoch == m_epoch)
+        return;
+    m_epoch = epoch;
+    UpdatePrediction();
+}
+
+void SessionJoinClient::UpdatePrediction() {
+    const auto prediction = m_prediction.lock();
+    if (!prediction)
+        return;
+    if (m_epoch == 0)
+        prediction->Suspend(PredictionStatus::Discontinuity);
+    else
+        prediction->BeginSession(m_epoch);
+}
+
 void SessionJoinClient::Fail(SessionJoinRefusal reason) {
     if (m_phase == SessionJoinPhase::Failed)
         return;
@@ -628,7 +676,7 @@ void SessionJoinClient::Fail(SessionJoinRefusal reason) {
     m_staged = {};
     m_early.clear();
     m_ticks.clear();
-    m_epoch = 0;
+    SetEpoch(0);
     m_link->Close();
 }
 
@@ -637,7 +685,7 @@ void SessionJoinClient::Leave() {
     if (m_phase == SessionJoinPhase::Failed || m_phase == SessionJoinPhase::Leaving)
         return;
     m_phase = SessionJoinPhase::Leaving;
-    m_epoch = 0;
+    SetEpoch(0);
     m_staged = {};
     m_early.clear();
     m_ticks.clear();
@@ -697,6 +745,18 @@ void SessionJoinClient::Handle(const SessionFrame& frame) {
         SessionJoinRefusal reason{};
         return Fail(DecodeSessionJoinRefuse(frame, reason) ? reason : SessionJoinRefusal::Protocol);
     }
+    if (tag == SessionJoinTag::Challenge) {
+        SessionNonce nonce;
+        // Only a return is ever asked, and only one question belongs to a connection.
+        if (!DecodeSessionChallenge(frame, nonce) || !m_config.resume ||
+            (m_challenge && *m_challenge != nonce))
+            return Fail(SessionJoinRefusal::Protocol);
+        m_challenge = nonce;
+        if (m_phase == SessionJoinPhase::Requesting)
+            (void)m_link->SendFrame(EncodeSessionProof(
+                ProveSession(m_credential, SessionProofSide::Player, m_request, nonce)));
+        return;
+    }
     if (tag == SessionJoinTag::Accept) {
         SessionJoinAccept accept;
         if (!DecodeSessionJoinAccept(frame, accept))
@@ -733,17 +793,25 @@ void SessionJoinClient::OnAccept(const SessionJoinAccept& accept) {
     const bool replay = accept.checkpoint_bytes == 0;
     if ((replay && (m_accept.attempt != 0 || !m_hasWorld || accept.base_tick != m_completed)) ||
         accept.checkpoint_bytes > m_config.checkpoint_bytes ||
-        (m_request.player != 0 && m_request.player != accept.player))
+        (m_request.player != 0 && m_request.player != accept.player) ||
+        accept.returning != m_config.resume.has_value())
         return Fail(SessionJoinRefusal::Protocol);
+    // Somebody else may answer at the host's address.
+    if (accept.returning &&
+        (!m_challenge ||
+         !SameProof(accept.proof,
+                    ProveSession(m_credential, SessionProofSide::Host, m_request, *m_challenge))))
+        return Fail(SessionJoinRefusal::Credential);
     m_accept = accept;
     m_request.player = accept.player;
-    m_request.credential = accept.credential;
+    if (!accept.returning)
+        m_credential = accept.credential;
     m_staged = {};
     m_early.clear();
     m_nextPiece = 0;
     m_ticks.clear();
     m_verified.reset();
-    m_epoch = 0;
+    SetEpoch(0);
     m_phase = replay ? SessionJoinPhase::CatchingUp : SessionJoinPhase::Transferring;
 }
 
@@ -795,7 +863,7 @@ void SessionJoinClient::Apply() {
             const bool active =
                 event.kind == SessionEventKind::Activate || event.kind == SessionEventKind::Resume;
             m_phase = active ? SessionJoinPhase::Active : SessionJoinPhase::CatchingUp;
-            m_epoch = active ? event.epoch : 0;
+            SetEpoch(active ? event.epoch : 0);
             m_sequence = 0;
         }
     }
