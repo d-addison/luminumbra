@@ -15,6 +15,7 @@
 #include "luminumbra_common/persistence/TraceFieldPersistence.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/TraceWalkers.h"
 
 #include <gtest/gtest.h>
 
@@ -695,6 +696,101 @@ TEST(SimulatedTraceFieldTest, StandaloneMemberIoRefusesNonRegularAndInvalidPaylo
     EXPECT_FALSE(P::ReadTraceFieldMember(save_dir, loaded, error));
     EXPECT_FALSE(error.empty());
     EXPECT_EQ(loaded, "untouched");
+}
+
+TEST(SimulatedTraceFieldTest, TracksFadeOnTimeAndRoadsStay) {
+    SimulatedTraceField field;
+    ASSERT_TRUE(field.seed_road({0.5f, 2.0f, 0.5f}, 0));
+    ASSERT_TRUE(field.stamp_step({0.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 0));
+    ASSERT_TRUE(field.stamp_step({5.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 0));
+    ASSERT_TRUE(field.stamp_spill({6.5f, 2.0f, 0.5f}, 0));
+    constexpr auto kGone = SimulatedTraceField::kDefaultTrackMaxAgeTicks;
+    EXPECT_EQ(field.advance(kGone - 1), 0u);
+    EXPECT_EQ(field.cell_count(), 3u);
+    (void)field.advance(kGone);
+    ASSERT_EQ(field.cell_count(), 1u);
+    EXPECT_EQ(field.cells().begin()->second.actor, TraceActorKind::Road);
+}
+
+// A copy that joins late or was reloaded holds the same cells but not the same past.
+TEST(SimulatedTraceFieldTest, FadingDependsOnTheCellsAndNotOnTheirHistory) {
+    SimulatedTraceField lived;
+    for (std::uint64_t tick = 0; tick < 2'000; tick += 100) {
+        const float x = static_cast<float>(tick / 100) + 0.5f;
+        ASSERT_TRUE(lived.stamp_step({x, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, tick));
+        lived.advance(tick);
+    }
+    SimulatedTraceField joined;
+    for (const auto& [key, cell] : lived.cells())
+        ASSERT_TRUE(joined.upsert_cell(key, cell));
+    ASSERT_TRUE(joined.equivalent_state(lived));
+    for (std::uint64_t tick = 17'000; tick <= 21'000; ++tick) {
+        lived.advance(tick);
+        joined.advance(tick);
+        ASSERT_TRUE(joined.equivalent_state(lived)) << tick;
+    }
+    EXPECT_TRUE(lived.empty());
+}
+
+TEST(SimulatedTraceFieldTest, AFullFieldForgetsItsOldestTracksAndKeepsRecording) {
+    SimulatedTraceField field;
+    const auto at = [](std::size_t i) {
+        return Vec3{static_cast<float>(i % 256) + 0.5f, 2.0f, static_cast<float>(i / 256) + 0.5f};
+    };
+    for (std::size_t i = 0; i < SimulatedTraceField::kMaxCells; ++i)
+        ASSERT_TRUE(field.stamp_step(at(i), {1.0f, 0.0f, 0.0f}, i));
+    ASSERT_EQ(field.cell_count(), SimulatedTraceField::kMaxCells);
+    const std::uint64_t now = SimulatedTraceField::kMaxCells;
+    ASSERT_TRUE(field.stamp_step(at(now), {1.0f, 0.0f, 0.0f}, now));
+    EXPECT_LE(field.cell_count(), SimulatedTraceField::kMaxCells);
+    EXPECT_TRUE(field.query_track(at(now), now).has_value());
+    EXPECT_EQ(field.find_cell({0, 0}), nullptr) << "the oldest track makes room";
+    EXPECT_TRUE(field.query_track(at(now - 1), now).has_value());
+    EXPECT_LT(P::SerializeTraceField(field).size(), std::size_t{3} << 20U);
+}
+
+TEST(SimulatedTraceFieldTest, ReadersLearnWhatChangedSinceTheyLooked) {
+    SimulatedTraceField field;
+    ASSERT_TRUE(field.stamp_step({0.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 1));
+    const auto seen = field.generation();
+    auto changes = field.changes_since(seen);
+    ASSERT_TRUE(changes.has_value());
+    EXPECT_TRUE(changes->empty());
+    ASSERT_TRUE(field.stamp_step({9.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 2));
+    changes = field.changes_since(seen);
+    ASSERT_TRUE(changes.has_value());
+    ASSERT_FALSE(changes->empty());
+    EXPECT_EQ(changes->back().x, 9);
+    EXPECT_FALSE(field.changes_since(field.generation() + 1).has_value());
+}
+
+TEST(SimulatedTraceFieldTest, WalkingAnimalsLeaveTracksAndRestingOnesDoNot) {
+    using namespace Luminumbra::Components;
+    entt::registry registry;
+    const auto animal = [&](const Vec3& at, float wish) {
+        const auto entity = registry.create();
+        registry.emplace<TransformComponent>(entity).position = at;
+        registry.emplace<CreatureComponent>(entity).wish_x = wish;
+        return entity;
+    };
+    const auto walker = animal({0.5f, 2.0f, 0.5f}, 1.0f);
+    animal({20.5f, 2.0f, 0.5f}, 0.0f);
+    const auto caught = animal({30.5f, 2.0f, 0.5f}, 1.0f);
+    registry.get<CreatureComponent>(caught).eaten = true;
+
+    const luminumbra::body::BodyRegistry nobody;
+    SimulatedTraceField field;
+    W::TraceWalkers::Record(field, nobody, registry, 10);
+    ASSERT_EQ(field.cell_count(), 1u);
+    const auto& cell = field.cells().begin()->second;
+    EXPECT_EQ(cell.actor, TraceActorKind::Creature);
+    EXPECT_EQ(cell.dir_x_milli, 1000);
+    const auto generation = field.generation();
+    W::TraceWalkers::Record(field, nobody, registry, 11);
+    EXPECT_EQ(field.generation(), generation) << "still the same step";
+    registry.get<TransformComponent>(walker).position.x = 1.5f;
+    W::TraceWalkers::Record(field, nobody, registry, 12);
+    EXPECT_EQ(field.cell_count(), 2u);
 }
 
 } // namespace

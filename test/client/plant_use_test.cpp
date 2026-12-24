@@ -1,0 +1,102 @@
+// What the use key offers and does at a plant or a wild tree.
+#include "../support/GameSessionTestWorld.h"
+
+#include "luminumbra_client/app/PlantUse.h"
+#include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
+#include "luminumbra_common/systems/WildTrees.h"
+#include "luminumbra_common/world/GameSession.h"
+
+#include <gtest/gtest.h>
+
+#include <optional>
+#include <string>
+
+namespace {
+using namespace Luminumbra::Client::App;
+namespace Farm = luminumbra::foliage;
+constexpr double kFrame = 1.0 / 60.0;
+
+class PlantUseTest : public testing::Test {
+protected:
+    PlantUse use;
+    double now = 10.0;
+
+    std::optional<PlantVerb> Hold(PlantOffer offer, double seconds) {
+        for (const double end = now + seconds; now < end; now += kFrame)
+            if (const auto verb = use.Update(offer, true, now))
+                return verb;
+        return std::nullopt;
+    }
+    std::optional<PlantVerb> LetGo(PlantOffer offer) {
+        now += kFrame;
+        return use.Update(offer, false, now);
+    }
+};
+
+TEST_F(PlantUseTest, ATapWatersAndHarvestsWhatIsRipe) {
+    EXPECT_EQ(Hold({}, 0.1), std::nullopt);
+    EXPECT_EQ(LetGo({}), PlantVerb::Water);
+    EXPECT_EQ(LetGo({}), std::nullopt) << "once";
+    EXPECT_EQ(Hold({.ripe = true}, 0.1), std::nullopt);
+    EXPECT_EQ(LetGo({.ripe = true}), PlantVerb::Harvest);
+}
+
+TEST_F(PlantUseTest, HoldingFeedsOnceAndAnEarlyReleaseDoesNothing) {
+    EXPECT_EQ(Hold({.ripe = true}, 1.5), PlantVerb::Feed);
+    EXPECT_EQ(Hold({.ripe = true}, 3.0), std::nullopt);
+    EXPECT_EQ(LetGo({.ripe = true}), std::nullopt);
+    EXPECT_EQ(Hold({}, 0.6), std::nullopt);
+    EXPECT_GT(use.Progress(), 0.4f);
+    EXPECT_EQ(LetGo({}), std::nullopt);
+}
+
+TEST_F(PlantUseTest, AKeyThatWasAlreadyDownDoesNothing) {
+    use.Leave(true);
+    EXPECT_EQ(Hold({}, 2.0), std::nullopt);
+    EXPECT_EQ(LetGo({}), std::nullopt);
+}
+
+TEST_F(PlantUseTest, ThePromptNamesTheKeyAndTheAction) {
+    const auto ripe = PlantPrompt({.ripe = true}, "F", 0.0f);
+    EXPECT_NE(ripe.find("<strong>F</strong> Harvest"), std::string::npos);
+    EXPECT_NE(PlantPrompt({}, "F", 0.0f).find("Water"), std::string::npos);
+    EXPECT_NE(PlantPrompt({}, "F", 0.5f).find("50%"), std::string::npos);
+    EXPECT_NE(PlantPrompt({}, "<", 0.0f).find("&lt;"), std::string::npos);
+}
+
+TEST_F(PlantUseTest, AWildTreeIsOfferedAndUsedInARealWorld) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Wild trees", "1337", "default"));
+    const auto& world = *session.GetWorldSystem();
+    auto& registry = session.GetRegistry();
+    std::optional<Luminumbra::Vec3> tree;
+    for (int i = 0; i < 3600 && !tree; ++i) {
+        const float x = 100.0f + 4.0f * static_cast<float>(i % 60);
+        const float z = 100.0f + 4.0f * static_cast<float>(i / 60);
+        const Luminumbra::Vec3 at(x, world.GetTerrainHeightAt(x, z), z);
+        const auto offer = use.OfferAt(registry, world, at);
+        if (!offer)
+            continue;
+        EXPECT_TRUE(offer->ripe);
+        tree = at;
+    }
+    ASSERT_TRUE(tree.has_value());
+    const auto at = tree.value_or(Luminumbra::Vec3(0.0f));
+    const auto plant = Farm::TendedPlantAt(registry, world, at, 0);
+    ASSERT_TRUE(registry.valid(plant));
+    EXPECT_EQ(Farm::TendedPlantAt(registry, world, at, 1), plant) << "one tree is one plant";
+    Farm::FarmingController farm;
+    ASSERT_TRUE(farm.Harvest(registry, plant).harvestable);
+    ASSERT_TRUE(registry.valid(plant));
+    const auto after = use.OfferAt(registry, world, at);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->ripe) << "now it needs care again";
+}
+
+} // namespace

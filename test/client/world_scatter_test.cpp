@@ -999,4 +999,30 @@ TEST(WorldScatterKitRocks, OnlyAKitClearsRocksFromTheSpawn) {
     EXPECT_EQ(near_spawn(rules), 0u);
 }
 
+// A tree is tended where it is drawn.
+TEST(WorldScatterTest, TheTreesOfTheSimulationAreTheOnesDrawn) {
+    const auto params = SyntheticParams();
+    const auto queries = SyntheticQueries();
+    const WorldScatter scatter(params, queries);
+    const Luminumbra::World::PlantSiteRules rules{.spawn = params.spawn_anchor};
+    std::size_t trees = 0;
+    for (const auto& cell : Block(ScatterLayer::Tree, 1)) {
+        for (const auto& drawn : scatter.cell(cell)) {
+            ++trees;
+            const auto found = Luminumbra::World::NearestWildTree(
+                params.seed, params.biome_names, rules, queries, drawn.position, 0.5f);
+            ASSERT_TRUE(found.has_value());
+            EXPECT_EQ(found->position, drawn.position);
+        }
+    }
+    EXPECT_GT(trees, 0u);
+    EXPECT_FALSE(
+        Luminumbra::World::NearestWildTree(params.seed,
+                                           params.biome_names,
+                                           rules,
+                                           queries,
+                                           {params.spawn_anchor.x, 0, params.spawn_anchor.y},
+                                           3.0f));
+}
+
 } // namespace

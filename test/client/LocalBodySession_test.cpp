@@ -519,4 +519,20 @@ TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
     EXPECT_FALSE(scene.valid(figure));
 }
 
+TEST(BodyHostCutover, WalkingLeavesTracksInTheWorld) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    const auto own = [&] {
+        return std::ranges::count_if(world.session().GetTraceField().cells(), [](const auto& it) {
+            return it.second.actor == Luminumbra::world::TraceActorKind::Player;
+        });
+    };
+    world.Tick(60);
+    const auto standing = own();
+    world.Key(InputAction::MoveForward, true);
+    world.Tick(60);
+    world.Key(InputAction::MoveForward, false);
+    EXPECT_GE(own(), standing + 3) << "two seconds of walking";
+}
+
 } // namespace
