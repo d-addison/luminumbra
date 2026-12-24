@@ -337,7 +337,8 @@ TEST_F(BodyHostCutover, LocalConsoleNoclipIgnoresTheClosedGate) {
     app.hud.paused = false;
     RefreshInputOwnership(window);
     host.ProfileDriveNoclip(0.25f, {1, 0, 0});
-    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(5, 0, 0));
+    // 5 m/s at the unscrolled 3x multiplier, for a quarter second.
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(3.75f, 0, 0));
 }
 
 // Leaving noclip inside a rock lands on the clear ground the session names.
@@ -369,7 +370,8 @@ TEST_F(BodyHostCutover, LocalProfileFlightNeedsNoGate) {
     const auto anchor = host.SavedSpawnAnchor();
     host.ProfileFly(0.25f, {1, 0, 0});
     EXPECT_TRUE(host.Detached());
-    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(5, 0, 0));
+    // 5 m/s at the unscrolled 3x multiplier, for a quarter second.
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(3.75f, 0, 0));
 }
 
 TEST_F(BodyHostCutover, LocalLookFollowsTheSensitivitySetting) {
