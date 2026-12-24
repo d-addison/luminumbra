@@ -53,6 +53,8 @@ DressingProps(const Systems::SHIELD_WorldSystem& world, double anchor_x, double 
     params.rock_palette_count = 1;
     params.bush_palette_count = 1;
     params.compute_wildlife = false;
+    // Sweep anchors are sample points, not spawns, so the overlook needs no clearing here.
+    params.spawn_clear_overlook_m = 0.0f;
     Client::WorldDressingCallbacks callbacks;
     callbacks.terrain_height = [&world](float x, float z) {
         return world.GetTerrainHeightAt(x, z);

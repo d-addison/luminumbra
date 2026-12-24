@@ -1,14 +1,18 @@
 #include "LightingPass.h"
 #include "../FarWorldReplay.h"
+#include "../FarWorldTerrainCoverage.h"
 #include "../IndexedUniformNames.h"
 #include "../PerfLeverEnvironment.h"
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
 #include "PassGlHelpers.h"
+#include "app/FrameAttribution.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "rendering/PerfLeverProbe.h"
+#include "rendering/rhi/Compute.h"
 #include "rendering/rhi/DrawResources.h"
+#include "rendering/rhi/GraphicsDevice.h"
 
 #include "../EnvironmentBrdfLut.gen.h"
 #include "../PassShaderLayouts.h"
@@ -25,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <glm/gtc/matrix_transform.hpp>
@@ -32,8 +37,134 @@
 #include <luminumbra/rendering/RenderView.h>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace Luminumbra::Rendering {
+
+// One SSBO keeps the immutable input prefix and the disjoint compute output
+// together through deferred shading. The slot is rebound by every dispatch.
+struct LightingPass::FarSunResources {
+    using Tiles = FarWorldTerrainCoverage::SunTiles;
+    static constexpr u32 kColumns = 320 * 256;
+    static constexpr auto kBytes = sizeof(Tiles) + kColumns * sizeof(float);
+    static_assert(offsetof(Tiles, heights) == 320 * 16);
+    static_assert(sizeof(Tiles) == 320 * 16 + kColumns * sizeof(u32));
+    std::unique_ptr<Tiles> tiles;
+    Rhi::Program program;
+    Rhi::StorageBuffer field;
+    glm::vec3 travel{0.0f};
+    bool uploaded = false;
+    bool ready = false;
+
+    static constexpr const char* kSource = R"glsl(#version 450 core
+layout(local_size_x = 64) in;
+layout(std430, binding = 6) buffer FarSun {
+    vec4 farOrigins[320];
+    uint farHeights[81920];
+    float farVisibility[81920];
+};
+uniform vec3 u_toSun;
+uniform int u_refresh;
+uniform int u_steps;
+
+// Trace in the receiver's own tier. Missing and folded columns cannot cast.
+// Compare the lowest possible blocker to the highest receiver to avoid slope acne.
+float terrainVisibility(uint slot, uint cell) {
+    vec4 source = farOrigins[slot];
+    if (source.w == 0.0) return 1.0;
+    uint bounds = farHeights[slot * 256u + cell];
+    if ((bounds & 65535u) > (bounds >> 16)) return 1.0;
+    float stepSize = source.w / 16.0;
+    float dy = source.w / 8192.0;
+    vec2 center = source.xz + (vec2(cell % 16u, cell / 16u) + 0.5) * stepSize;
+    float height = source.y + float(bounds >> 16) * dy;
+    vec3 stepRay = u_toSun * (stepSize / max(length(u_toSun.xz), 0.0001));
+    uint base = (slot / 64u) * 64u;
+    float horizon = 0.0;
+    for (int i = 1; i <= u_steps; ++i) {
+        vec2 p = center + float(i) * stepRay.xz;
+        ivec2 key = ivec2(floor(p / source.w));
+        uint other = base + uint(key.x & 7) + 8u * uint(key.y & 7);
+        vec4 tile = farOrigins[other];
+        if (tile.w != source.w || any(notEqual(tile.xz, vec2(key) * source.w))) continue;
+        ivec2 xy = ivec2(floor((p - tile.xz) / stepSize));
+        if (any(lessThan(xy, ivec2(0))) || any(greaterThanEqual(xy, ivec2(16)))) continue;
+        uint rangeY = farHeights[int(other) * 256 + xy.y * 16 + xy.x];
+        if ((rangeY & 65535u) > (rangeY >> 16)) continue;
+        float blocker = tile.y + float(rangeY & 65535u) * dy;
+        horizon = max(horizon, (blocker - height - float(i) * stepRay.y) / stepSize);
+    }
+    return 1.0 - 0.8 * smoothstep(0.02, 0.25, horizon);
+}
+
+void main() {
+    if (u_refresh == 0) return;
+    uint id = gl_GlobalInvocationID.x;
+    farVisibility[id] = terrainVisibility(id / 256u, id % 256u);
+}
+)glsl";
+
+    bool init(Rhi::Program compiled) {
+        program = std::move(compiled);
+        if (!program)
+            return false;
+        program.label("shader.far_terrain_sun");
+        using Rhi::ValueType;
+        return Rhi::prepare_compute(program.handle(),
+                                    {.name = "far_terrain_sun",
+                                     .buffers = {{6, Rhi::Access::ReadWrite, kBytes}},
+                                     .constants = {{"u_toSun", ValueType::Float3},
+                                                   {"u_refresh", ValueType::Int},
+                                                   {"u_steps", ValueType::Int}}});
+    }
+};
+
+bool LightingPass::prepare_far_sun(const FarWorldTerrainCoverage& terrain, glm::vec3 sun_travel) {
+    m_far_sun_stats = {};
+    if (!(sun_travel.y < 0) || !std::isfinite(glm::dot(sun_travel, sun_travel)))
+        return false;
+    if (!m_far_sun)
+        return false;
+    auto& sun = *m_far_sun;
+    if (!sun.tiles)
+        sun.tiles = std::make_unique<FarSunResources::Tiles>();
+    auto& tiles = *sun.tiles;
+    if (terrain.UpdateSunTiles(tiles)) {
+        sun.uploaded = false;
+        sun.ready = false;
+    }
+    if (!sun.uploaded) {
+        if (std::none_of(tiles.origins.begin(),
+                         tiles.origins.end(),
+                         [](const auto& origin) { return origin[3] > 0; }) ||
+            (!sun.field.handle() &&
+             !sun.field.allocate(FarSunResources::kBytes, "lighting.far_terrain_sun")) ||
+            !sun.field.update(0, sizeof(tiles), &tiles))
+            return false;
+        sun.uploaded = true;
+        m_far_sun_stats.uploaded_bytes = static_cast<u32>(sizeof(tiles));
+    }
+    // An unchanged capture needs only a binding refresh. Neither the frame number
+    // nor the order of tile arrivals participates in the result.
+    constexpr int steps = 16;
+    const bool refresh = !sun.ready || sun.travel != sun_travel;
+    const Rhi::ComputeValue constants[]{-sun_travel, refresh ? 1 : 0, steps};
+    const Rhi::BufferView buffers[]{
+        {sun.field.handle(), Rhi::NextUse::Storage | Rhi::NextUse::CopySource}};
+    sun.ready = Rhi::current_device().graphics().dispatch(
+        {.program = sun.program.handle(),
+         .x = refresh ? FarSunResources::kColumns / 64 : 1u,
+         .buffers = buffers,
+         .constants = constants,
+         .exit = Rhi::ComputeExit::KeepBindings});
+    if (!sun.ready)
+        return false;
+    sun.travel = sun_travel;
+    m_far_sun_stats.dispatches = 1;
+    m_far_sun_stats.columns = refresh ? FarSunResources::kColumns : 0;
+    m_far_sun_stats.max_probes = m_far_sun_stats.columns * steps;
+    return true;
+}
 
 struct LightingPass::UniformNames {
     struct Lighting {
@@ -108,6 +239,7 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
     m_contribution_shader.reset();
     m_contribution_source_program = {};
     reset_contributions();
+    m_far_sun.reset();
     m_root_path = root_path; // retained for the lazy lightning overlay ()
     m_uniform_names->normal = {};
     m_lighting_shader =
@@ -119,7 +251,17 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("lighting");
             layout && !m_lighting_shader->ValidateLayout(*layout)) {
             m_lighting_shader.reset();
+            return;
         }
+        // Compile with the other lighting programs at startup. Allocate the
+        // field only for the first daylight draw with submitted ladder terrain.
+        const Client::Attribution::PhaseScope shader_phase(Client::Attribution::Phase::ShaderLoad);
+        auto sun = std::make_unique<FarSunResources>();
+        auto compiled = CreateCachedComputeProgram(FarSunResources::kSource);
+        if (sun->init(std::move(compiled.program)))
+            m_far_sun = std::move(sun);
+        else
+            LUMINUMBRA_CORE_ERROR("Far terrain sun initialization failed: {}", compiled.log);
     }
 }
 
@@ -190,6 +332,8 @@ void LightingPass::destroy_lighting_fbo(RenderResourceRegistry& registry) {
 }
 
 void LightingPass::reset_shader() {
+    m_far_sun.reset();
+    m_far_sun_stats = {};
     m_contribution_shader.reset();
     m_contribution_source_program = {};
     reset_contributions();
@@ -227,6 +371,7 @@ void LightingPass::execute(const RenderContext& ctx,
                            bool skybox_follows) {
     LUMIN_PROFILE_ZONE_N("GL LightingPass.execute");
     m_depth_copied_from_gbuffer = false;
+    m_far_sun_stats = {};
     if (!m_lighting_shader || !m_lighting_shader->IsValid())
         return;
     if (!ctx.render_view && !ctx.camera)
@@ -288,6 +433,8 @@ void LightingPass::execute(const RenderContext& ctx,
                               prepared ? m_contribution : Rhi::TextureHandle{},
                               prepared ? m_contribution_shader->handle() : Rhi::ProgramHandle{},
                               inputs.terrain};
+    const bool far_sun = caller.terrain && ctx.far_world_ladder && !ctx.frozen_replay &&
+                         !ctx.static_studio && prepare_far_sun(*caller.terrain, caller.sun_travel);
     bool contribution = false;
     const auto write = [&](Rhi::ProgramHandle selected) {
         contribution = selected == state.second_output_program;
@@ -298,6 +445,7 @@ void LightingPass::execute(const RenderContext& ctx,
         const auto generation = lighting_shader->ProgramGeneration();
         if (contribution)
             lighting_shader->setInt("u_contributionMode", diagnostics.view);
+        lighting_shader->setInt("u_farSunEnabled", far_sun ? 1 : 0);
         lighting_shader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
         lighting_shader->setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection);
         lighting_shader->setInt("u_staticStudio", ctx.static_studio ? 1 : 0);

@@ -24,6 +24,11 @@ uniform int u_reject_history;
 // Documented reject-history sentinel (kWaterRejectHistoryNdc in WaterMotion.h).
 const vec2 kRejectHistoryNdc = vec2(4.0, 4.0);
 
+vec2 motionPixels(vec2 currentMinusPrevious)
+{
+    return currentMinusPrevious * vec2(-0.5, 0.5) * u_screen_size;
+}
+
 bool has_opaque_depth(float depth)
 {
     return depth > 0.0;
@@ -57,7 +62,7 @@ void main()
     vec4 flow_data = texture(u_flow_map, fs_in.world_pos.xz * 0.05);
 
     if (u_reject_history != 0) {
-        o_motion_vector = kRejectHistoryNdc;
+        o_motion_vector = motionPixels(kRejectHistoryNdc);
         return;
     }
 
@@ -70,7 +75,7 @@ void main()
     vec4 curr_clip = u_unjittered_view_projection * vec4(fs_in.world_pos, 1.0);
     vec4 prev_clip = u_prev_view_projection * vec4(prev_world_pos, 1.0);
     if (curr_clip.w <= 1e-5 || prev_clip.w <= 1e-5) {
-        o_motion_vector = kRejectHistoryNdc;
+        o_motion_vector = motionPixels(kRejectHistoryNdc);
         return;
     }
 
@@ -78,9 +83,9 @@ void main()
     vec2 prev_ndc = prev_clip.xy / prev_clip.w;
     vec2 motion_ndc = curr_ndc - prev_ndc;
     if (any(isnan(motion_ndc)) || any(isinf(motion_ndc))) {
-        o_motion_vector = kRejectHistoryNdc;
+        o_motion_vector = motionPixels(kRejectHistoryNdc);
         return;
     }
 
-    o_motion_vector = motion_ndc;
+    o_motion_vector = motionPixels(motion_ndc);
 }

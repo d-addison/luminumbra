@@ -849,7 +849,14 @@ TEST(TemporalAuditSequence, ReplacedCaptureDirectoryIsRefusedBetweenAcknowledgem
     ASSERT_TRUE(WriteBytes(captures / "frame-1.ppm", "abc"));
     auto relocated = sequence;
     if (!SwapDirectoryAway(captures, moved)) {
-        GTEST_SKIP() << "an open directory cannot be renamed on this host";
+        // Windows refuses renaming an open capture directory, blocking the swap race at the OS
+        // boundary.
+        EXPECT_FALSE(std::filesystem::exists(moved));
+        EXPECT_TRUE(std::filesystem::is_directory(captures));
+        const std::array<std::string, 1> second{"frame-1.ppm"};
+        EXPECT_TRUE(sequence.acknowledgeCaptureFiles(tick, captures, second));
+        EXPECT_EQ(sequence.captured_frames(), 2U);
+        return;
     }
     ASSERT_TRUE(WriteBytes(captures / "frame-1.ppm", "foreign"));
     const std::array<std::string, 1> second{"frame-1.ppm"};
@@ -875,7 +882,15 @@ TEST(TemporalAuditSequence, ReplacedCaptureDirectoryNeverReceivesOrDescribesFore
     ASSERT_FALSE(text.empty());
     auto relocated = sequence;
     if (!SwapDirectoryAway(captures, moved)) {
-        GTEST_SKIP() << "an open directory cannot be renamed on this host";
+        // Windows refuses renaming an open capture directory, blocking the swap race at the OS
+        // boundary.
+        EXPECT_FALSE(std::filesystem::exists(moved));
+        EXPECT_TRUE(std::filesystem::is_directory(captures));
+        ASSERT_TRUE(sequence.publishCompletionManifest(captures / "sequence.json"));
+        std::ifstream input(captures / "sequence.json", std::ios::binary);
+        const std::string written{std::istreambuf_iterator<char>(input), {}};
+        EXPECT_EQ(written, text);
+        return;
     }
     // Same payload names under the old spelling, but not the hashed directory.
     for (const auto& entry : std::filesystem::directory_iterator(moved)) {

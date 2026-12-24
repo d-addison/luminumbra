@@ -521,6 +521,7 @@ public:
     // resize_generation so callers (the WindowModeStress gate) can assert
     // targets were actually rebuilt.
     void on_resize(u32 new_width, u32 new_height);
+    void on_window_mode_change();
 
     // set the internal render scale (SystemConfig user.render_scale).
     // Clamped to [0.5, 1.0]; 1.0 is byte-identical (internal==output). Call BEFORE startup
@@ -627,7 +628,7 @@ public:
     bool taau_enabled() const {
         return m_taau_enabled;
     }
-    // Opt in before startup. The camera-only skinned shader needs no retained poses.
+    // Configure before startup. Zero keeps only camera reprojection for skinned meshes.
     bool set_palette_history_cap(u32 cap) {
         if (m_started)
             return false;
@@ -637,6 +638,7 @@ public:
     HistoryStorage history_storage() const {
         return m_render_registry.history_storage();
     }
+    HistoryState history_state(HistoryResource resource) const;
     bool taau_history_valid() const; // render.taau (client wires from SystemConfig)
     //  route sky-view LUT (init + refresh) through GPU compute. render.sky_lut_gpu, enabled by
     //  SystemConfig.
@@ -681,7 +683,11 @@ public:
     // Passes the frame graph skipped last frame because no live pass read their output.
     // Render-only observability; never hashed.
     const std::vector<std::string>& frame_pruned_passes() const {
-        return m_frame_pruned_passes;
+        return m_frame_plan.pruned;
+    }
+    // Live execution order, idle slots and pruned producers for the last dispatch.
+    const Rendering::RenderGraphPlan& frame_graph_plan() const {
+        return m_frame_plan;
     }
     RuntimeRenderStats get_runtime_render_stats() const;
     // Read-only logical allocation inventory for diagnostics and reconciliation.
@@ -691,7 +697,7 @@ public:
     RenderResourceRegistryStats get_resource_registry_stats() const;
     // Pooled vs permanent render targets and the pooled-bytes high-water mark, from the
     // transient target plan (a few targets are considered; see refresh_transient_target_plan).
-    // Render-only observability; never hashed. Zero until the first glass stage runs.
+    // Planned live storage, excluding dormant allocations retained by the GL owners.
     const Rendering::TransientPoolStats& transient_target_stats() const {
         return m_transient_pool.stats();
     }
@@ -1518,7 +1524,7 @@ private:
     bool weather_overlay_will_run() const;
     // Derives which same-shape targets take turns on one backing texture from the frame graph's
     // declared reads/writes and schedule, and records the pooled/permanent diagnostic. Replans
-    // after each target reallocation (the resize generation); otherwise a no-op.
+    // when the live order, external reads or resize generation change.
     void refresh_transient_target_plan();
     void execute_stage_opaque_snapshot(const Camera& camera);
     void execute_stage_water(const Camera& camera);
@@ -1666,7 +1672,7 @@ private:
     // graphics configures the scale; at 1.0 m_internal_* == m_screen_*.
     bool resize_graphics_targets(float scale, u32 shadow_resolution);
     float m_render_scale = 1.0f;
-    u32 m_palette_history_cap = 0;
+    u32 m_palette_history_cap = 64;
     LodPolicy m_lod_policy{};
     bool m_lod_crossfade_all = false;
     luminumbra::core::UiBlurQuality m_ui_blur = luminumbra::core::UiBlurQuality::Full;
@@ -1675,17 +1681,22 @@ private:
     //  (Group K): one glfwGetTime snapshot per frame (set at render_frame
     // top), fed to RenderContext.time_seconds for every converted pass.
     float m_wall_clock_time = 0.0f;
-    //  TAAU: previous-frame UNJITTERED view-projection, used by the G-buffer to write
-    // screen-space motion vectors (current screen pos - reprojected previous screen pos).
-    // Advanced at render_frame end; identity on frame 0 (the shader's w<=0 guard => zero motion).
-    glm::mat4 m_prev_view_proj = glm::mat4(1.0f);
+    struct HistoryCamera {
+        glm::vec3 position;
+        glm::vec3 forward;
+    };
+    std::optional<HistoryCamera> m_history_camera;
+    void reset_view_history(HistoryReset reason);
+    // Publish the unjittered camera with the completed poses. A zero matrix
+    // gives w = 0 and suppresses motion before the first valid frame.
+    glm::mat4 m_prev_view_proj = glm::mat4(0.0f);
     bool m_prev_view_proj_valid = false;
     float m_prev_time = 0.0f; //  TAAU: prev-frame wind wall-clock (instanced vert prev-pos)
     bool m_prev_motion_valid = false;
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
     u64 m_resize_generation = 0;
-    // The transient target plan for the current extent. Valid for one resize generation.
+    // The transient target plan for the current extent and live schedule.
     Rendering::TransientTargetPlan m_transient_plan;
     Rendering::TransientPoolTracker m_transient_pool;
     bool m_transient_plan_valid = false;
@@ -1815,7 +1826,7 @@ private:
     bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
-    glm::mat4 m_far_world_pair_prev_view_proj{1.0f};
+    glm::mat4 m_far_world_pair_prev_view_proj{0.0f};
     bool m_far_world_pair_prev_view_proj_valid = false;
     float m_far_world_pair_prev_time = 0;
     bool m_far_world_pair_prev_motion_valid = false;
@@ -1922,8 +1933,9 @@ private:
     RenderPassFrameStats m_last_render_pass_stats;
     RenderPassMetadataCache m_render_pass_metadata;
     std::vector<std::string> m_frame_stage_trace; //  ( ): last frame's dispatch order
-    // Dead passes the frame graph skipped last frame.
-    std::vector<std::string> m_frame_pruned_passes;
+    Rendering::RenderGraphPlan m_frame_plan;
+    bool m_frame_deferred_only = false;
+    RenderContext m_frame_god_rays_ctx;
 
     // the prepared per-frame state dispatch_stages reads (see prepare_frame).
     FramePrepared m_frame_prepared;
@@ -1959,7 +1971,6 @@ private:
     // switch and damped exposure servo consumed by lighting.
     bool m_auto_exposure_metered = false;
     float m_metered_exposure = 1.0f;
-    bool m_metered_valid = false;
 
     // Froxel quality remains pipeline orchestration state; the pass owns both
     // compute programs and volumes and reads this value through RenderContext.

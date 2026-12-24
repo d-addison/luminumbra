@@ -263,43 +263,29 @@ struct OwnedDriver final : FakeDriver {
 };
 
 struct PooledDriver : FakeDriver {
-    FarTileRangeAllocator vertices, indices;
+    FarTilePoolAllocator geometry;
     unsigned acquired = 0, released = 0, owned_draws = 0, legacy_draws = 0, object_draws = 0;
     bool owned = true, enabled = true, draw_result = true, detach_after_acquire = false;
     FarVolumePoolSlot submitted;
     std::int32_t submitted_count = 0;
-    explicit PooledDriver(std::uint64_t vertex_capacity = 1792 * 8,
+    explicit PooledDriver(std::uint64_t vertex_capacity = 768 * 8,
                           std::uint64_t index_capacity = 256 * 8)
-        : vertices(vertex_capacity, 1792, 8)
-        , indices(index_capacity, 256, 8) {}
+        : geometry(vertex_capacity, index_capacity, 256, 8) {}
     bool AcquirePooledTile(const void*,
                            std::uint64_t vertex_bytes,
                            const void*,
                            std::uint64_t index_bytes,
                            FarVolumePoolSlot& slot) noexcept override {
-        if (!enabled)
+        if (!enabled || !geometry.Allocate(vertex_bytes, index_bytes, slot))
             return false;
-        FarTileRange vertex_range, index_range;
-        if (!vertices.Allocate(vertex_bytes, vertex_range))
-            return false;
-        if (!indices.Allocate(index_bytes, index_range)) {
-            vertices.Release(vertex_range);
-            return false;
-        }
-        slot = {vertex_range.offset,
-                vertex_bytes,
-                index_range.offset,
-                index_bytes,
-                static_cast<std::int32_t>(vertex_range.offset / sizeof(FarTileVertex))};
         ++acquired;
         if (detach_after_acquire)
             current_context = 0;
         return true;
     }
     void ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept override {
-        vertices.Release({slot.vertex_offset, slot.vertex_bytes});
-        indices.Release({slot.index_offset, slot.index_bytes});
-        ++released;
+        if (geometry.Release(slot))
+            ++released;
     }
     bool SubmissionStateOwned() const noexcept override {
         return owned;
@@ -885,6 +871,90 @@ TEST(FarTileRangeAllocator, OtherThreadCannotAllocateOrRelease) {
     EXPECT_TRUE(allocator.Release(range));
 }
 
+TEST(FarTilePoolAllocator, RetiresOnlyCompleteOwnerPairsAndCoalescesBothStores) {
+    FarTilePoolAllocator pool(3 * 768, 3 * 256, 256, 3);
+    FarVolumePoolSlot first, middle, last, spare;
+    ASSERT_TRUE(pool.Allocate(36, 12, first));
+    bool allocated = true, released = true;
+    std::thread worker([&] {
+        allocated = pool.Allocate(36, 12, spare);
+        released = pool.Release(first);
+    });
+    worker.join();
+    EXPECT_FALSE(allocated);
+    EXPECT_FALSE(released);
+    EXPECT_FALSE(spare.valid());
+    EXPECT_FALSE(pool.Allocate(36, 516, spare));
+    EXPECT_FALSE(spare.valid());
+    EXPECT_EQ(pool.vertices().used_bytes(), 768u);
+    EXPECT_EQ(pool.indices().used_bytes(), 256u);
+    ASSERT_TRUE(pool.Allocate(48, 24, middle));
+    ASSERT_TRUE(pool.Allocate(36, 12, last));
+    EXPECT_FALSE(pool.Allocate(36, 12, spare));
+    auto mixed = first;
+    mixed.index_offset = last.index_offset;
+    EXPECT_FALSE(pool.Release(mixed));
+    EXPECT_EQ(pool.vertices().live_count(), 3u);
+    EXPECT_EQ(pool.indices().live_count(), 3u);
+
+    ASSERT_TRUE(pool.Release(first));
+    ASSERT_TRUE(pool.Release(last));
+    EXPECT_FALSE(pool.Allocate(780, 264, spare));
+    ASSERT_TRUE(pool.Release(middle));
+    EXPECT_FALSE(pool.Release(middle));
+    EXPECT_EQ(pool.vertices().free_range_count(), 1u);
+    EXPECT_EQ(pool.indices().free_range_count(), 1u);
+    ASSERT_TRUE(pool.Allocate(3 * 768, 3 * 256, spare));
+    EXPECT_EQ(spare.vertex_offset, 0u);
+    EXPECT_EQ(spare.index_offset, 0u);
+    EXPECT_TRUE(pool.Release(spare));
+    EXPECT_EQ(pool.vertices().used_bytes(), 0u);
+    EXPECT_EQ(pool.indices().used_bytes(), 0u);
+}
+
+TEST(FarTilePoolAllocator, IndirectOffsetsFollowRecycledGeometryInVisibleOrder) {
+    PooledDriver driver;
+    auto first = UploadFarVolumeGpu(Mesh(), driver);
+    const auto second = UploadFarVolumeGpu(Mesh(), driver);
+    ASSERT_TRUE(first && second);
+    first.reset();
+    auto triangle = Mesh();
+    triangle.vertices.resize(3);
+    triangle.indices.resize(3);
+    const auto replacement = UploadFarVolumeGpu(triangle, driver);
+    ASSERT_TRUE(replacement);
+    EXPECT_EQ(second->bytes(), 48u + 24u);
+    EXPECT_EQ(replacement->bytes(), 36u + 12u);
+    EXPECT_EQ(driver.geometry.vertices().used_bytes(), 1536u);
+    EXPECT_EQ(driver.geometry.indices().used_bytes(), 512u);
+
+    const auto& a = dynamic_cast<const FarVolumeGlAllocation&>(*second);
+    const auto& b = dynamic_cast<const FarVolumeGlAllocation&>(*replacement);
+    ASSERT_TRUE(a.pooled() && b.pooled());
+    using Command = FarTilePoolAllocator::DrawElementsIndirectCommand;
+    Command command;
+    ASSERT_TRUE(driver.geometry.BuildCommand(a.pool_slot(), a.index_count(), 0, command));
+    EXPECT_EQ(command.count, 6u);
+    EXPECT_EQ(command.instance_count, 1u);
+    EXPECT_EQ(command.first_index, 256u / sizeof(std::uint32_t));
+    EXPECT_EQ(command.base_vertex, 64);
+    EXPECT_EQ(command.base_instance, 0u);
+    ASSERT_TRUE(driver.geometry.BuildCommand(b.pool_slot(), b.index_count(), 1, command));
+    EXPECT_EQ(command.count, 3u);
+    EXPECT_EQ(command.instance_count, 1u);
+    EXPECT_EQ(command.first_index, 0u);
+    EXPECT_EQ(command.base_vertex, 0);
+    EXPECT_EQ(command.base_instance, 1u);
+
+    const auto saved = command;
+    auto invalid = a.pool_slot();
+    ++invalid.base_vertex;
+    EXPECT_FALSE(driver.geometry.BuildCommand(invalid, 6, 0, command));
+    EXPECT_FALSE(driver.geometry.BuildCommand(a.pool_slot(), 7, 0, command));
+    EXPECT_FALSE(driver.geometry.BuildCommand(a.pool_slot(), 6, kFarDrawRecordCapacity, command));
+    EXPECT_EQ(command, saved);
+}
+
 TEST(FarVolumeGpuBackend, ContextChangeDuringAcquisitionReturnsBothRangesBeforePublication) {
     PooledDriver driver;
     driver.detach_after_acquire = true;
@@ -893,8 +963,8 @@ TEST(FarVolumeGpuBackend, ContextChangeDuringAcquisitionReturnsBothRangesBeforeP
     EXPECT_EQ(result, nullptr);
     EXPECT_EQ(driver.acquired, 1u);
     EXPECT_EQ(driver.released, 1u);
-    EXPECT_EQ(driver.vertices.used_bytes(), 0u);
-    EXPECT_EQ(driver.indices.used_bytes(), 0u);
+    EXPECT_EQ(driver.geometry.vertices().used_bytes(), 0u);
+    EXPECT_EQ(driver.geometry.indices().used_bytes(), 0u);
     EXPECT_EQ(driver.operation_count, 0u);
     driver.ExpectOldBindings();
 }
@@ -926,8 +996,8 @@ TEST(FarVolumeGpuBackend, PooledUploadChargeParityHasNoObjectsAndReusesReleasedS
         EXPECT_EQ(pooled.next_name, 8u);
         const auto slot = allocation->pool_slot();
         resource.reset();
-        EXPECT_EQ(pooled.vertices.used_bytes(), 0u);
-        EXPECT_EQ(pooled.indices.used_bytes(), 0u);
+        EXPECT_EQ(pooled.geometry.vertices().used_bytes(), 0u);
+        EXPECT_EQ(pooled.geometry.indices().used_bytes(), 0u);
         EXPECT_EQ(pooled.released, 1u);
         resource = UploadFarVolumeGpu(mesh, pooled);
         ASSERT_TRUE(resource);
@@ -940,7 +1010,7 @@ TEST(FarVolumeGpuBackend, PooledUploadChargeParityHasNoObjectsAndReusesReleasedS
 
 TEST(FarVolumeGpuBackend, FullPoolOrIndexExhaustionFallsBackWithoutRetainingPartialRanges) {
     for (const auto index_capacity : {256u, 512u}) {
-        PooledDriver driver(index_capacity == 256u ? 3584 : 1792, index_capacity);
+        PooledDriver driver(index_capacity == 256u ? 1536 : 768, index_capacity);
         auto first = UploadFarVolumeGpu(Mesh(), driver);
         auto second = UploadFarVolumeGpu(Mesh(), driver);
         ASSERT_TRUE(first);
@@ -953,11 +1023,11 @@ TEST(FarVolumeGpuBackend, FullPoolOrIndexExhaustionFallsBackWithoutRetainingPart
         EXPECT_FALSE(fallback->pooled());
         EXPECT_EQ(first->bytes(), second->bytes());
         EXPECT_EQ(driver.next_name, 11u);
-        EXPECT_EQ(driver.vertices.used_bytes(), 1792u);
-        EXPECT_EQ(driver.indices.used_bytes(), 256u);
+        EXPECT_EQ(driver.geometry.vertices().used_bytes(), 768u);
+        EXPECT_EQ(driver.geometry.indices().used_bytes(), 256u);
         EXPECT_EQ(driver.acquired, 1u);
         second.reset();
-        EXPECT_EQ(driver.vertices.live_count(), 1u);
+        EXPECT_EQ(driver.geometry.vertices().live_count(), 1u);
     }
 }
 
@@ -1101,7 +1171,7 @@ TEST(FarVolumeGpuBackend, PooledRetirementRejectsWrongContextAndOwnerBeforeRelea
         },
         "");
     EXPECT_EQ(driver.released, 0u);
-    EXPECT_EQ(driver.vertices.live_count(), 1u);
+    EXPECT_EQ(driver.geometry.vertices().live_count(), 1u);
     resource.reset();
     EXPECT_EQ(driver.released, 1u);
 }

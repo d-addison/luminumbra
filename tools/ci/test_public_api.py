@@ -54,6 +54,8 @@ class PublicApiCompatibility(unittest.TestCase):
 
     def test_checkout_against_published_snapshot(self):
         self.assertEqual([], gate.check(Inputs(self.files)))
+        self.assertIn("include/luminumbra/modules/AuthorityContributor.h", self.old["headers"])
+        self.assertIn("include/luminumbra/modules/ConfigRegistry.h", self.old["headers"])
         self.assertIn("include/luminumbra/modules/ModuleRegistry.h", self.old["headers"])
         self.assertIn("include/luminumbra/core/SimulationClock.h", self.old["headers"])
         structs = self.old["abi"][api.ABI_HEADER]["structs"]
@@ -62,6 +64,13 @@ class PublicApiCompatibility(unittest.TestCase):
         self.assertIn("24 const char * mod_id", structs["LumPluginInfo"]["fields"])
         self.assertIn("LumBodyFeatureTable", self.old["abi"][BODY]["structs"])
         self.assertIn("world.sample_energy_field", self.old["lua"]["entries"][1]["signature"])
+
+    def test_conditional_sdk_header_lists_are_published(self):
+        services = {"Behavior", "SimulationClock", "OrderedEventBus", "CommandRegistry", "FieldService"}
+        self.assertLessEqual({f"include/luminumbra/core/{name}.h" for name in services},
+                             set(self.old["headers"]))
+        self.tree.replace(api.SDK, "runtime_headers FieldService.h", "runtime_headers")
+        self.assertIn("removed header include/luminumbra/core/FieldService.h", self.run_gate(1))
 
     def run_gate(self, status):
         output = io.StringIO()

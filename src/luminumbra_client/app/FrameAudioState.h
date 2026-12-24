@@ -83,7 +83,6 @@ struct FrameAudioState {
     float feedTimer = 0.0f;
     float colonyTimer = 0.0f;
     float thunderTimer = 0.0f;
-    bool rainOn = false;
     bool waterOn = false;
     glm::vec3 streamPosition{};
     std::shared_ptr<const Rendering::Liquid::Body> streamTile;
@@ -128,8 +127,6 @@ struct FrameAudioState {
                 audioManager->StopEvent(canopyHandle);
             if (rustleHandle)
                 audioManager->StopEvent(rustleHandle);
-            if (rainOn)
-                audioManager->StopAmbientLoop("ambient_rain");
             if (waterOn)
                 audioManager->StopAmbientLoop("ambient_stream");
             if (waterfallRoarOn)

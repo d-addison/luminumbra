@@ -25,6 +25,9 @@ namespace Luminumbra::World {
 class FarWorldAuthorityProducer final {
 public:
     static constexpr std::size_t kSlots = 512;
+    // One outstanding batch, one parser at a time. All result storage shares
+    // the source pool and the capture's remaining compressed/decoded budgets.
+    static constexpr std::size_t kReadBatchWindows = 4;
     // Chunk membership is independent of the tile/window envelope.
     // Residents obey the streaming budget; parked chunks obey kMaxParkedChunks,
     // which the world enforces at every parking site.
@@ -114,6 +117,7 @@ public:
     };
     struct CaptureProgress {
         std::uint64_t operations = 0, reads = 0, columns = 0, members = 0;
+        std::uint64_t io_batches = 0;
         std::uint64_t compressed_bytes = 0, decoded_bytes = 0;
         Persistence::WorldSaveService::AuthorityWindow last_window{};
         std::uint64_t last_columns = 0, last_members = 0;
@@ -210,8 +214,8 @@ public:
     // One frame, at most budget assembly units. A unit copies the bounded
     // published snapshot, performs one bounded read, inserts one
     // evidence/record, or publishes one entry. Zero performs no work or aging.
-    // In play, use nonblocking I/O for one window at a time. A poll never
-    // spends a read unit twice. A frame slice yields without expiring capture.
+    // In play, poll one ordered I/O batch. Each window spends one read unit
+    // on consumption. A frame slice yields without expiring capture.
     // before_copy runs only right before the published-image copy and is not
     // kept across assembly slices.
     using BeforeCopy = std::function<void()>;
@@ -219,6 +223,10 @@ public:
                                IoExecutor* io = nullptr,
                                const FarFrozenCaptureDeadline& frame_slice = {},
                                const BeforeCopy& before_copy = {});
+    // Loading screens and benchmark warmup can wait for accepted batches.
+    // Call on the owner outside snapshot locks. Backpressure still yields.
+    std::uint64_t
+    pump_loading_capture(std::uint64_t budget, IoExecutor& io, const BeforeCopy& before_copy = {});
     // Cancel partial assembly, preserving the accepted source and successor.
     void cancel_capture();
     // Constant-size receipt for the current/last transaction; no source aliases.
@@ -246,8 +254,13 @@ public:
                                 std::shared_ptr<const FarFrozenObservation>& output) const;
 
 private:
+    enum class PumpMode {
+        DeferReads,
+        Poll,
+        Loading
+    };
     std::uint64_t pump_capture(std::uint64_t budget,
-                               bool defer_reads,
+                               PumpMode mode,
                                IoExecutor* io,
                                const FarFrozenCaptureDeadline& frame_slice,
                                const BeforeCopy& before_copy);

@@ -510,28 +510,35 @@ private:
                        const std::array<bool, kPassCount>& repeated) {
         if (!supported_)
             return true;
+        bool all_ready = true;
         for (std::size_t pass = 0; pass < kPassCount; ++pass) {
             if (begun[pass] && ended[pass] && !repeated[pass]) {
-                if (!backend_.available(pass_queries[pass * 2]) ||
-                    !backend_.available(pass_queries[pass * 2 + 1]))
-                    return false;
+                const bool start_ready = backend_.available(pass_queries[pass * 2]);
+                const bool end_ready = backend_.available(pass_queries[pass * 2 + 1]);
+                if (!start_ready || !end_ready)
+                    all_ready = false;
             }
         }
-        return true;
+        return all_ready;
     }
     bool slot_passes_ready(const Slot& slot) {
+        bool all_ready = true;
         for (const auto& bank : checkpoint_banks_) {
             if (bank.pending && bank.owner == &slot &&
                 !segment_ready(bank.queries.data(), bank.begun, bank.ended, bank.repeated))
-                return false;
+                all_ready = false;
         }
-        return segment_ready(slot.queries.data() + 2, slot.begun, slot.ended, slot.repeated);
+        if (!segment_ready(slot.queries.data() + 2, slot.begun, slot.ended, slot.repeated))
+            all_ready = false;
+        return all_ready;
     }
     bool slot_all_ready(const Slot& slot) {
         if (!supported_)
             return true;
-        return backend_.available(slot.queries[1]) && backend_.available(slot.queries[0]) &&
-               slot_passes_ready(slot);
+        const bool end_ready = backend_.available(slot.queries[1]);
+        const bool start_ready = backend_.available(slot.queries[0]);
+        const bool passes_ready = slot_passes_ready(slot);
+        return end_ready && start_ready && passes_ready;
     }
     template<class ReadyFn>
     bool wait_until_ready(ReadyFn&& ready) {

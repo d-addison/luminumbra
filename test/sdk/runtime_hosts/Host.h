@@ -4,6 +4,7 @@
 #include <luminumbra/modules/ModuleRegistry.h>
 #include <luminumbra/modules/PhaseScheduler.h>
 
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <string_view>
@@ -19,7 +20,7 @@ int RunHost(Output& output) {
         Output& output;
         bool active = false;
         bool stopped = false;
-    } state{output};
+    } state{output, false, false};
     ModuleRegistry modules;
     const ModuleDescriptor sink{"output",
                                 {},
@@ -46,7 +47,8 @@ int RunHost(Output& output) {
         &state};
     if (modules.register_module(sink) != ModuleResult::Ok ||
         modules.register_module(time) != ModuleResult::Ok ||
-        modules.startup() != ModuleResult::Ok || !modules.running()) {
+        modules.startup() != ModuleResult::Ok || !modules.running() ||
+        modules.startup() != ModuleResult::Ok) {
         return 1;
     }
 
@@ -56,24 +58,38 @@ int RunHost(Output& output) {
         return 2;
     }
     luminumbra::core::SimulationClock clock;
+    // Split one tick across frames, then deliver two ticks together. The clock
+    // reports the end of the batch, so dispatch each tick with its own id.
+    struct Frame {
+        double seconds;
+        std::uint32_t ticks;
+    };
+    constexpr auto frames =
+        std::to_array<Frame>({{1.0 / 60.0, 0}, {1.0 / 60.0, 1}, {2.0 / 30.0, 2}, {1.0 / 30.0, 1}});
     std::uint64_t value = 0;
-    for (int frame = 0; frame < 4; ++frame) {
-        bool emitted = false;
-        if (clock.advance(clock.fixed_dt()) != 1 ||
-            scheduler.execute(0,
-                              [&](std::string_view task) {
-                                  if (task == "step") {
-                                      value += clock.tick_count();
-                                  } else if (task == "emit") {
-                                      emitted = output.emit(value);
-                                  }
-                              }) != ScheduleResult::Ok ||
-            !emitted) {
+    for (const auto& frame : frames) {
+        const auto ticks = clock.advance(frame.seconds);
+        if (ticks != frame.ticks) {
             return 3;
         }
+        for (auto remaining = ticks; remaining > 0; --remaining) {
+            const auto tick = clock.tick_count() - remaining + 1;
+            bool emitted = false;
+            const auto result = scheduler.execute(0, [&](std::string_view task) {
+                if (task == "step") {
+                    value += tick;
+                } else if (task == "emit") {
+                    emitted = output.emit(value);
+                }
+            });
+            if (result != ScheduleResult::Ok || !emitted) {
+                return 3;
+            }
+        }
     }
-    if (modules.shutdown() != ModuleResult::Ok || modules.running() || state.active ||
-        !state.stopped || value != 10) {
+    if (modules.shutdown() != ModuleResult::Ok || modules.running() ||
+        modules.shutdown() != ModuleResult::Ok || state.active || !state.stopped ||
+        clock.tick_count() != 4 || clock.dropped_frame_count() != 0 || value != 10) {
         return 4;
     }
     std::cout << "ticks=" << clock.tick_count() << " value=" << value

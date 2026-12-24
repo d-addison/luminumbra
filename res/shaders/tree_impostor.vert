@@ -12,6 +12,7 @@ layout(location = 4) in vec4 iTint;
 uniform mat4 u_view;
 uniform mat4 u_proj;
 uniform mat4 u_prev_view_proj;
+uniform mat4 u_current_view_proj;
 uniform vec2 u_quadExtent = vec2(1.0);
 uniform vec3 u_cameraPos;
 uniform float u_radius;   // tree local bounding-sphere radius
@@ -55,7 +56,7 @@ void main() {
         vTint *= seasonTint(u_leafRamp, iModel[3].xz);
     // The baked silhouette is static. Reproject its visible surface through
     // the previous camera using the same world-space convention as the mesh.
-    vCurrClip = gl_Position;
+    vCurrClip = u_current_view_proj * vec4(worldPos, 1.0);
     vPrevClip = u_prev_view_proj * vec4(worldPos, 1.0);
     vViewPos = (u_view * vec4(worldPos, 1.0)).xyz;
 }

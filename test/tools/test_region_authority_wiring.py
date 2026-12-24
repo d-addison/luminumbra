@@ -1,33 +1,63 @@
 """Source checks for independent mesh publication and pending work."""
 
+from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"
+_LITERALS_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|' + r"'(?:\\.|[^'\\\n])*'",
+    flags=re.S,
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_BRACE_RE = re.compile(r"[{}]")
 
 
+@lru_cache(maxsize=64)
+def _mask_literals(source):
+    return _LITERALS_RE.sub(lambda match: " " * len(match.group()), source)
+
+
+@lru_cache(maxsize=256)
 def function(source, name):
     # Mask comments and literals before balancing production C++ braces.
-    literals = (r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"'
-                r"|'(?:\\.|[^'\\\n])'")
-    masked = re.sub(literals,
-                    lambda match: " " * len(match.group()), source, flags=re.S)
+    masked = _mask_literals(source)
     start = masked.index("{", source.index(name))
     depth = 1
-    for index in range(start + 1, len(masked)):
-        depth += (masked[index] == "{") - (masked[index] == "}")
+    for match in _BRACE_RE.finditer(masked, start + 1):
+        depth += 1 if match.group() == "{" else -1
         if depth == 0:
-            body = re.sub(literals,
-                          lambda match: " " if match.group().startswith(("//", "/*"))
-                          else match.group(),
-                          source[start + 1:index], flags=re.S)
-            return re.sub(r"\s+", " ", body).strip()
+            body = _LITERALS_RE.sub(
+                lambda m: " " if m.group().startswith(("//", "/*"))
+                else m.group(),
+                source[start + 1:match.start()],
+            )
+            return _WHITESPACE_RE.sub(" ", body).strip()
     raise AssertionError(f"Unclosed function {name}")
 
 
 class RegionAuthorityWiring(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        orig_read_text = Path.read_text
+        cache = {}
+
+        def cached_read_text(path, encoding="utf-8", errors=None):
+            key = (str(path), encoding, errors)
+            text = cache.get(key)
+            if text is None:
+                text = orig_read_text(path, encoding=encoding, errors=errors)
+                cache[key] = text
+            return text
+
+        patcher = patch.object(Path, "read_text", cached_read_text)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+
     def test_water_admission_uses_one_derived_five_by_five_cap(self):
         header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
             encoding="utf-8")
@@ -433,10 +463,15 @@ class RegionAuthorityWiring(unittest.TestCase):
         seam = (ROOT / "test/common" / seam_name).read_text(encoding="utf-8")
         self.assertIn("AuthorityProfileTestOnly /*test_only*/)", seam)
         self.assertIn(": GameSession(authority_profile, AuthorityProfileTag{}) {}", seam)
-        for path in sorted(ROOT.rglob("CMakeLists.txt")) + sorted(ROOT.rglob("*.cmake")):
+        cmake_files = []
+        pruned = {"build", ".git", "vendor", "_deps", "scratch", ".claude"}
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = sorted(d for d in dirnames if d not in pruned)
+            for fname in sorted(filenames):
+                if fname == "CMakeLists.txt" or fname.endswith(".cmake"):
+                    cmake_files.append(Path(dirpath) / fname)
+        for path in cmake_files:
             rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith(("build/", ".git/", "vendor/", "_deps/")) or "/_deps/" in rel:
-                continue
             text = path.read_text(encoding="utf-8", errors="replace")
             expected = 1 if rel == "test/CMakeLists.txt" else 0
             self.assertEqual(text.count(seam_name), expected, rel)
@@ -492,9 +527,13 @@ class RegionAuthorityWiring(unittest.TestCase):
         tail = tick[tick.index("const auto deliver_events"):]
         idle = function(tail, "if (!foliage_step)")
         self.assertEqual(idle, "deliver_events();")
-        active = function(tail, "if (foliage_step)")
-        self.assertLess(active.index("foliage_step->Commit(*this);"),
-                        active.index("deliver_events();"))
+        publication = function(tail, "schedule.Run(schedule.publication,")
+        active = function(publication, "if (foliage_step)")
+        self.assertEqual(active, "foliage_step->Commit(*this);")
+        after_commit = tail[tail.index("foliage_step->Commit(*this);"):]
+        self.assertIn("deliver_events();", function(after_commit, "if (foliage_step)"))
+        self.assertIn("schedule.Boundary(foliage_step ? schedule.late_events : "
+                      "schedule.early_events,", function(tail, "const auto deliver_events"))
         idle_ticks = function(session, "void CompleteIdleTicks(")
         self.assertEqual(function(idle_ticks, "if (blocked)"),
                          "RestoreUnpublishedTicks(session);")
@@ -509,9 +548,12 @@ class RegionAuthorityWiring(unittest.TestCase):
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))
         self.assertIn("if (m_regionFault) { return i + 1; } "
-                      "MeasureTickSlotIf(RegionalWaterEnabled(), timing, "
-                      "&SimulationTickTiming::water_ms, "
-                      "[&] { UpdateRegionalWaterFromSimulation(); });", tail)
+                      "schedule.Run(schedule.completion,", tail)
+        completion = function(tail, "schedule.Run(schedule.completion,")
+        self.assertEqual(function(completion, 'if (id == "water.regional")'),
+                         "MeasureTickSlotIf(RegionalWaterEnabled(), timing, "
+                         "&SimulationTickTiming::water_ms, "
+                         "[&] { UpdateRegionalWaterFromSimulation(); });")
         self.assertEqual(tail.count("PublishRegionCompletedWork("), 1)
         consumers = function(session, "void GameSession::PublishRegionConsumers(")
         legacy = function(consumers, "if (!RegionalWaterEnabled())")
@@ -802,29 +844,35 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers", tick)
         self.assertLess(tick.index("m_foliageStep->CaptureWindows(*this);"),
                         tick.index("CaptureCreatureTickAdmission("))
-        dispatch = function(session, "struct GameSession::EcologySchedule {")
-        self.assertIn("m_ecologySchedule->RunPlantEcology(", tick)
-        self.assertIn("EcologySchedule::SpreadFire(", tick)
+        dispatch = function(session, "struct GameSession::SimulationSchedule {")
+        growth = function(session, "void GameSession::RunGrowthStages(")
+        ecology = function(session, "void GameSession::RunEcologyStages(")
+        wildlife = function(session, "void GameSession::RunWildlifeStages(")
+        self.assertLess(tick.index("RunGrowthStages("), tick.index("RunEcologyStages("))
+        self.assertLess(tick.index("RunEcologyStages("), tick.index("RunWildlifeStages("))
+        self.assertIn('chain("Ecology", {"ecology.pollination", "ecology.disease", '
+                      '"ecology.crops"}, {"plants.growth"})', dispatch)
+        self.assertIn("schedule.Run(schedule.ecology,", ecology)
         crop = function(session, "static void RunCropLifecycle(GameSession& session,")
         self.assertIn("fol::RunCropLifecycleRegional(", crop)
-        self.assertLess(tick.index("m_ecologySchedule->RunPlantEcology("),
-                        tick.index("FoliageStep::RunCropLifecycle("))
-        self.assertLess(tick.index("EcologySchedule::SpreadFire("),
-                        tick.index("RunWildlifeFoliageOnTick<true>("))
+        self.assertLess(ecology.index("RunPollinationRegional("),
+                        ecology.index("FoliageStep::RunCropLifecycle("))
+        self.assertLess(wildlife.index("SimulationSchedule::SpreadFire("),
+                        wildlife.index("RunWildlifeFoliageOnTick<true>("))
         for consumer in ("RunRegionalPlantGrowthOnTick", "RunPollinationRegional",
                          "RunPlantDiseaseRegional", "RunCropLifecycleRegional",
                          "RunFireSpreadOnTick<false, true>", "RunWildlifeFoliageOnTick<true>",
                          "RunLifespanOnTick<true>", "RunHerdAlarmOnTick",
                          "RunDecompositionStage", "RunCircadianOnTick", "RunTerritoryOnTick",
                          "RunPredatorPackOnTick", "RunMigrationOnTick"):
-            self.assertIn(consumer, tick + dispatch + crop)
+            self.assertIn(consumer, growth + ecology + wildlife + dispatch + crop)
         for consumer in ("RunHerdAlarmOnTick", "RunDecompositionStage"):
-            self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
+            self.assertRegex(wildlife, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
         for consumer in ("RunCircadianOnTick", "RunTerritoryOnTick",
                          "RunPredatorPackOnTick", "RunMigrationOnTick"):
-            self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_gate\);")
-        self.assertIn("auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;", tick)
-        self.assertIn("const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;", tick)
+            self.assertRegex(wildlife, rf"(?s){consumer}\([^;]*,\s*elapsed_gate\);")
+        self.assertIn("auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;", wildlife)
+        self.assertIn("const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;", wildlife)
         self.assertLess(tick.index("foliage_step->Commit(*this);"),
                         tick.index("deliver_events();", tick.index("foliage_step->Commit(*this);")))
 
@@ -1061,7 +1109,7 @@ class SimulationCollisionWiring(unittest.TestCase):
          "bool NetSessionApplyStep(", "physics_system->update("),
         ("src/luminumbra_client/main_client.cpp", None, "physics->update("),
         ("src/luminumbra_common/world/GameSession.cpp",
-         "std::uint32_t GameSession::TickSimulation(", "StepCreaturePhysicsAvatars("),
+         "std::uint32_t GameSession::TickSimulation(", "RunCreatureStages("),
     )
 
     def assert_barrier(self, source, name, step):
@@ -1078,6 +1126,9 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn("break;", body[prepare:body.index(step)])
         elif "GameSession" in name:
             self.assertIn("return i;", body[prepare:body.index(step)])
+            creatures = function(source, "void GameSession::RunCreatureStages(")
+            self.assertIn("StepCreaturePhysicsAvatars(creature_admission);",
+                          function(creatures, 'if (id == "creatures.physics")'))
             self.assertIn("StepCreatureAvatars(m_registry,",
                           function(source, "void GameSession::StepCreaturePhysicsAvatars("))
             self.assertLess(prepare, body.index("m_worldClock.set_tick("))
