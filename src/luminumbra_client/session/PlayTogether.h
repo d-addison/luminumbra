@@ -29,6 +29,8 @@ struct PlayTogetherConfig {
     std::filesystem::path directory;
     // The hosted world listens here. Zero takes a free one.
     std::uint16_t port = 0;
+    // Takes a free one when `port` is in use.
+    bool any_port = false;
     std::string listen = "0.0.0.0";
     std::uint16_t lan_port = Net::kLanDiscoveryPort;
 };
@@ -69,7 +71,8 @@ public:
     bool JoinAsNewPlayer();
     [[nodiscard]] bool CanJoinAsNewPlayer() const;
 
-    // Gives up the player's place. A hosted world is saved and closed after it.
+    // Gives up the player's place in somebody else's world. The player's own hosted world is
+    // saved and closed, and keeps the place for the next time.
     void Leave();
     // Stops, but keeps the player's place in somebody else's world for the next start.
     void Cancel();
@@ -118,7 +121,7 @@ private:
                     std::uint16_t port,
                     std::string seed,
                     std::string preset,
-                    bool remember);
+                    std::string remember_as = {});
     void PollHost();
     void PollAddress(Clock::time_point now);
     void PollVisit(Clock::time_point now);

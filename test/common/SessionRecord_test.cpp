@@ -1,0 +1,114 @@
+// What a saved world remembers about its players, and the secret their credentials come from.
+
+#include "../support/GameSessionTestWorld.h"
+
+#include "luminumbra_common/game/SessionRecord.h"
+#include "luminumbra_common/net/SessionProof.h"
+#include "luminumbra_server/HostSecret.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <utility>
+
+namespace {
+namespace fs = std::filesystem;
+namespace Net = Luminumbra::Net;
+using Luminumbra::Server::OpenHostSecret;
+using Luminumbra::world::DecodeSessionRecord;
+using Luminumbra::world::EncodeSessionRecord;
+using Luminumbra::world::SessionRecord;
+using Luminumbra::world::SessionRecordStatus;
+
+Net::SessionCredential Secret(std::uint8_t first) {
+    Net::SessionCredential secret{};
+    secret.fill(7);
+    secret[0] = first;
+    return secret;
+}
+
+SessionRecord Example() {
+    SessionRecord record;
+    record.own = 1;
+    record.roster = std::string("ros\0ter", 7);
+    record.actions = "actions";
+    record.members.next_player = 9;
+    record.members.members = {{3, 4, true, false, Secret(1)}, {8, 1, false, true, Secret(2)}};
+    return record;
+}
+
+TEST(SessionRecordTest, KeepsEverything) {
+    const auto text = EncodeSessionRecord(Example(), Secret(5));
+    SessionRecord read;
+    ASSERT_EQ(DecodeSessionRecord(text, Secret(5), read), SessionRecordStatus::Ok);
+    EXPECT_EQ(read.own, 1u);
+    EXPECT_EQ(read.roster, Example().roster);
+    EXPECT_EQ(read.actions, "actions");
+    EXPECT_EQ(read.members.next_player, 9u);
+    ASSERT_EQ(read.members.members.size(), 2u);
+    const auto& first = read.members.members[0];
+    EXPECT_EQ(first.player, 3u);
+    EXPECT_EQ(first.epoch, 4u);
+    EXPECT_TRUE(first.suspended);
+    EXPECT_FALSE(first.departing);
+    EXPECT_EQ(first.salt, Secret(1));
+    EXPECT_TRUE(read.members.members[1].departing);
+}
+
+TEST(SessionRecordTest, AnotherHostAndDamageAreToldApart) {
+    const auto text = EncodeSessionRecord(Example(), Secret(5));
+    SessionRecord read;
+    read.own = 77;
+    EXPECT_EQ(DecodeSessionRecord(text, Secret(6), read), SessionRecordStatus::OtherHost);
+    for (std::size_t size = 0; size < text.size(); ++size)
+        ASSERT_EQ(DecodeSessionRecord(text.substr(0, size), Secret(5), read),
+                  SessionRecordStatus::Damaged)
+            << size;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        auto changed = text;
+        changed[at] = changed[at] == '0' ? '1' : '0';
+        ASSERT_EQ(DecodeSessionRecord(changed, Secret(5), read), SessionRecordStatus::Damaged)
+            << at;
+    }
+    EXPECT_EQ(DecodeSessionRecord(text + "00", Secret(5), read), SessionRecordStatus::Damaged);
+    EXPECT_EQ(DecodeSessionRecord(std::string(std::size_t{64} << 20, '0'), Secret(5), read),
+              SessionRecordStatus::Damaged);
+    EXPECT_EQ(read.own, 77u) << "a refused record changes nothing";
+}
+
+TEST(SessionRecordTest, TooManyPlayersAreNotWritten) {
+    auto record = Example();
+    record.members.members.resize(Net::kMaxSessionPlayers + 1);
+    EXPECT_EQ(EncodeSessionRecord(record, Secret(5)), "");
+}
+
+TEST(HostSecretTest, StaysTheSameAndADamagedOneIsKept) {
+    const auto folder = Luminumbra::TestSupport::CreateUniqueTempDirectory("luminumbra_host_key_");
+    const auto file = folder / "saves" / "session_host.key";
+    Net::SessionCredential first{};
+    Net::SessionCredential again{};
+    std::string error;
+    ASSERT_TRUE(OpenHostSecret(file, first, error)) << error;
+    EXPECT_NE(first, Net::SessionCredential{});
+#if !defined(_WIN32)
+    EXPECT_EQ(fs::status(file).permissions(), fs::perms::owner_read | fs::perms::owner_write);
+#endif
+    ASSERT_TRUE(OpenHostSecret(file, again, error)) << error;
+    EXPECT_EQ(first, again);
+
+    for (const std::string& damaged : {std::string(), std::string(31, 'a'), std::string(33, 'a')}) {
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << damaged;
+        error.clear();
+        EXPECT_FALSE(OpenHostSecret(file, again, error));
+        EXPECT_NE(error.find("session_host.key"), std::string::npos) << error;
+        std::ifstream in(file, std::ios::binary);
+        EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), damaged);
+    }
+    std::error_code ignored;
+    fs::remove_all(folder, ignored);
+}
+} // namespace

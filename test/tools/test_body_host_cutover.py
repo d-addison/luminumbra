@@ -90,7 +90,8 @@ def host_errors(files):
         errors.append("SetAvatarMove writes a legacy avatar beside a body")
     hosting = body_of(files[HOSTING], "bool ServerWorldRunner::RefuseSessionConfig(")
     if not re.search(r"if \(!m_config\.body_plan && !UseSessionBodies\(m_config\)\) \{[^}]*"
-                     r"return true;[^}]*\}\s*if \(!m_config\.body_plan->durable_world \|\| "
+                     r"return true;[^}]*\}\s*if \(!m_config\.body_plan \|\| "
+                     r"!m_config\.body_plan->durable_world \|\| "
                      r"!m_config\.body_plan->biped\) \{[^}]*return true;", hosting):
         errors.append("a joinable session walks legacy avatars")
     npc = body_of(server, "bool ServerWorldRunner::SetNpcMove(")

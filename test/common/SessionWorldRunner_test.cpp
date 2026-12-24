@@ -13,10 +13,13 @@
 #include "luminumbra_server/SessionGuest.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -38,12 +41,13 @@ using Luminumbra::world::GameSession;
 using Luminumbra::World::SessionBodyKey;
 using Trace = std::map<std::uint64_t, std::uint64_t>;
 
-// A command of the game that digs next to the world spawn.
-bool RegisterDig(GameSession& session) {
+// Commands of the game that dig, and that leave an object, next to the world spawn.
+bool RegisterCommands(GameSession& session) {
+    const Commands::Argument offset{"offset", Commands::ArgumentType::Float, false, {}, -64, 64};
     Commands::Definition dig;
     dig.name = "test.dig";
     dig.description = "Dig near the spawn";
-    dig.arguments = {{"offset", Commands::ArgumentType::Float, false, {}, -64, 64}};
+    dig.arguments = {offset};
     dig.authority = Commands::Authority::Authoritative;
     dig.state = &session;
     dig.execute = [](void* opaque, const Commands::Invocation& invocation) {
@@ -56,8 +60,23 @@ bool RegisterDig(GameSession& session) {
         return Commands::Result{changed > 0 ? Commands::Status::Ok : Commands::Status::Failed,
                                 std::to_string(changed)};
     };
+    auto drop = dig;
+    drop.name = "test.drop";
+    drop.description = "Leave an object near the spawn";
+    drop.arguments = {offset, offset};
+    drop.arguments[1].name = "across";
+    drop.execute = [](void* opaque, const Commands::Invocation& invocation) {
+        auto& game = *static_cast<GameSession*>(opaque);
+        auto at = game.GetMetadata().spawnPoint;
+        at.x += std::get<float>(invocation.arguments[0]);
+        at.z += std::get<float>(invocation.arguments[1]);
+        at.y = game.GetWorldSystem()->GetTerrainHeightAt(at.x, at.z);
+        const auto mm = Luminumbra::world::SessionActionAim(at);
+        const bool left = mm && game.SpawnGroundObject(7, (*mm)[0], (*mm)[1], (*mm)[2], 0, 0) != 0;
+        return Commands::Result{left ? Commands::Status::Ok : Commands::Status::Failed, {}};
+    };
     Luminumbra::world::SessionModule module;
-    module.commands.push_back(dig);
+    module.commands = {dig, drop};
     return session.RegisterModule("test", module) == Luminumbra::world::SessionModuleResult::Ok;
 }
 
@@ -88,7 +107,7 @@ protected:
         config.collision_radius = 1;
         config.test_streaming_radius_cap = 2;
         config.autosave_interval_ticks = 0;
-        config.register_modules = RegisterDig;
+        config.register_modules = RegisterCommands;
         return config;
     }
     void Host(ServerWorldRunnerConfig config, std::size_t places = 4) {
@@ -141,6 +160,16 @@ protected:
         for (const auto& file : std::filesystem::recursive_directory_iterator(root.path()))
             count += file.path().filename() == "world_info.json" ? 1u : 0u;
         return count;
+    }
+    std::filesystem::path MetadataFile() const {
+        for (const auto& file : std::filesystem::recursive_directory_iterator(root.path()))
+            if (file.path().filename() == "world_info.json")
+                return file.path();
+        throw std::runtime_error("No world was saved");
+    }
+    nlohmann::json SavedMetadata() const {
+        std::ifstream in(MetadataFile());
+        return nlohmann::json::parse(in);
     }
     void UntilActive() {
         const auto active = [this] {
@@ -305,9 +334,87 @@ TEST_F(SessionWorldRunnerTest, AnUnattendedSmokeKeepsItsWaterSeamBesideFounders)
     }
 }
 
-// A new host process knows no memberships. The avatars that its saved world still holds
-// leave, and the old credential is refused.
-TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
+// The host process ends and another one opens the save. Its players come back as themselves.
+TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    // It walks away from the place where it appeared, and carries something.
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    auto item = host->Avatars()[1].position + Luminumbra::Vec3(1.0f, 0.0f, 0.5f);
+    item.y = host->Session()->GetWorldSystem()->GetTerrainHeightAt(item.x, item.z);
+    const auto from = item - host->Session()->GetMetadata().spawnPoint;
+    ASSERT_EQ(
+        host->SubmitCommand("test.drop " + std::to_string(from.x) + " " + std::to_string(from.z),
+                            Commands::Permission::Modify)
+            .status,
+        Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(4));
+    ASSERT_TRUE(guest->Do(Kind::PickUp, item));
+    const auto player = guest->player();
+    ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
+        const auto* hands = host->SessionActionState(player);
+        return hands && hands->items[0].has_value();
+    }));
+    const auto carried = *host->SessionActionState(player);
+    ASSERT_TRUE(carried.items[0]);
+    const auto body = HostBody(player);
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    link->open[0] = false;
+    guest->Poll();
+    guest->Poll();
+    ASSERT_EQ(guest->phase(), SessionJoinPhase::Failed);
+
+    host_trace.clear();
+    guest_trace.clear();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_EQ(host->Avatars().size(), 2u);
+    EXPECT_EQ(HostBody(player).key, body.key);
+    for (const std::size_t axis : {0u, 2u})
+        EXPECT_LE(std::abs(HostBody(player).position_mm[axis] - body.position_mm[axis]), 1000);
+    ASSERT_NE(host->SessionActionState(player), nullptr);
+    EXPECT_EQ(host->SessionActionState(player)->items, carried.items);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_EQ(host->SessionStatus().suspended, 1u);
+
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    EXPECT_EQ(guest->player(), player);
+    EXPECT_EQ(host->Avatars().size(), 2u);
+    ASSERT_NE(guest->hands(), nullptr);
+    EXPECT_EQ(guest->hands()->items, carried.items);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    auto metadata = SavedMetadata();
+    ASSERT_TRUE(metadata.contains("session_players"));
+    metadata["session_players"] = "00";
+    std::ofstream(MetadataFile()) << metadata;
+    config.session_host = SessionJoinLimits{};
+    host = std::make_unique<ServerWorldRunner>(config);
+    EXPECT_FALSE(host->Boot());
+    EXPECT_EQ(host->GetBootError(), "The saved record of the session players is damaged");
+    host.reset();
+    EXPECT_EQ(SavedMetadata(), metadata) << "the save stays as it was";
+}
+
+// A save without the record of its players, as an older host wrote it. The avatars that it
+// still holds leave, and the old credential is refused.
+TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutPlayersItHasNoRecordOf) {
     auto config = Config();
     config.avatar_count = 1;
     ASSERT_NO_FATAL_FAILURE(Host(config));
@@ -326,6 +433,9 @@ TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
     guest->Poll();
     ASSERT_EQ(guest->phase(), SessionJoinPhase::Failed);
 
+    auto metadata = SavedMetadata();
+    ASSERT_EQ(metadata.erase("session_players"), 1u);
+    std::ofstream(MetadataFile()) << metadata;
     ASSERT_NO_FATAL_FAILURE(Host(config));
     EXPECT_EQ(host->Avatars().size(), 1u);
     ASSERT_NO_FATAL_FAILURE(Connect());

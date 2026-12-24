@@ -42,7 +42,9 @@ SessionModule StateModule(State& state) {
 Net::SessionJoinHostConfig HostConfig(const GameSession& session,
                                       std::uint64_t fingerprint,
                                       std::size_t own,
-                                      Net::SessionJoinLimits limits) {
+                                      Net::SessionJoinLimits limits,
+                                      const std::optional<Net::SessionCredential>& secret,
+                                      Net::SessionSavedMembers saved) {
     // The commands take one place in the records.
     limits.players = std::min(limits.players + 1, Net::kMaxSessionPlayers);
     return {.fingerprint = fingerprint,
@@ -51,7 +53,9 @@ Net::SessionJoinHostConfig HostConfig(const GameSession& session,
             .first_player = kSessionCommandPlayer + 1,
             .host_players = own + 1,
             .completed_tick = session.GetSimulationTickCount(),
-            .limits = limits};
+            .limits = limits,
+            .secret = secret,
+            .saved = std::move(saved)};
 }
 } // namespace
 
@@ -119,16 +123,66 @@ bool SessionPlayers::AdoptHost(GameSession& session,
     return true;
 }
 
-bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
+bool SessionPlayers::BodiesMatch(GameSession& session, const World::SessionRoster& roster) {
     const auto plan = session.BodyPlan();
+    const auto& entries = roster.entries();
+    return plan && plan->avatars.size() == entries.size() &&
+           session.BodyRoster().size() == entries.size() &&
+           std::ranges::all_of(entries, [&](const auto& entry) {
+               const auto* body = session.BodyRoster().Find(entry.body);
+               return plan->avatars[entry.avatar] == entry.body && body &&
+                      (entry.epoch == 0 || body->ledger.state().session_epoch == entry.epoch);
+           });
+}
+
+bool SessionPlayers::AdoptSaved(GameSession& session,
+                                const std::vector<World::PlayerAvatar>& avatars,
+                                const SessionRecord& record,
+                                std::string& error) {
+    World::SessionRoster roster;
+    auto actions = m_actions;
+    const auto& members = record.members.members;
+    const auto fits = [&] {
+        const auto& entries = roster.entries();
+        if (entries.size() != avatars.size() || entries.size() != record.own + members.size())
+            return false;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const auto& entry = entries[i];
+            if (entry.body != World::SessionBodyKey(entry.player))
+                return false;
+            if (i < record.own) {
+                if (entry.player != i + 1 || entry.avatar != i || entry.epoch != 0 ||
+                    entry.suspended)
+                    return false;
+                continue;
+            }
+            const auto& member = members[i - record.own];
+            if (entry.player != member.player || entry.epoch != member.epoch ||
+                entry.suspended != member.suspended)
+                return false;
+        }
+        return BodiesMatch(session, roster);
+    };
+    if (!m_roster.entries().empty() || !roster.Restore(record.roster) ||
+        !actions.RestoreSaved(record.actions) || !fits()) {
+        error = "The saved session players do not belong to the bodies of this world.";
+        return false;
+    }
+    m_roster = std::move(roster);
+    m_actions = std::move(actions);
+    session.ConfigureOwnerContinuation(
+        avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
+    return true;
+}
+
+void SessionPlayers::Save(SessionRecord& record) const {
+    m_roster.Capture(record.roster);
+    m_actions.Capture(record.actions);
+}
+
+bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
     const auto& entries = m_roster.entries();
-    if (!plan || plan->avatars.size() != entries.size() ||
-        session.BodyRoster().size() != entries.size() ||
-        !std::ranges::all_of(entries, [&](const auto& entry) {
-            const auto* body = session.BodyRoster().Find(entry.body);
-            return plan->avatars[entry.avatar] == entry.body && body &&
-                   (entry.epoch == 0 || body->ledger.state().session_epoch == entry.epoch);
-        })) {
+    if (!BodiesMatch(session, m_roster)) {
         error = "The restored bodies do not belong to the restored players.";
         return false;
     }
@@ -294,12 +348,21 @@ WorldSessionHost::WorldSessionHost(GameSession& session,
                                    std::vector<World::PlayerAvatar>& avatars,
                                    SessionPlayers& players,
                                    Net::SessionJoinLimits limits)
+    : WorldSessionHost(session, avatars, players, limits, avatars.size(), std::nullopt, {}) {}
+
+WorldSessionHost::WorldSessionHost(GameSession& session,
+                                   std::vector<World::PlayerAvatar>& avatars,
+                                   SessionPlayers& players,
+                                   Net::SessionJoinLimits limits,
+                                   std::size_t own,
+                                   std::optional<Net::SessionCredential> secret,
+                                   Net::SessionSavedMembers saved)
     : m_session(session)
     , m_avatars(avatars)
     , m_players(players)
     , m_fingerprint(RuntimeCheckpoint::Fingerprint(session))
     , m_source(session, {.bytes = limits.checkpoint_bytes})
-    , m_join(HostConfig(session, m_fingerprint, avatars.size(), limits),
+    , m_join(HostConfig(session, m_fingerprint, own, limits, secret, std::move(saved)),
              {.checkpoint = [this](Net::JoinCheckpoint& out) { return m_source.Poll(out); },
               .spawn =
                   [this](std::uint64_t player, std::vector<std::uint8_t>& bytes) {

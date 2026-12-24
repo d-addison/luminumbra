@@ -18,6 +18,8 @@ PlayTogetherConfig ControllerConfig(const VisitClientConfig& from) {
     config.world.packages_path = from.packages_path;
     config.world.species_directory = ResolveFoliageDirectory(from.root_path) / "species";
     config.directory = from.directory;
+    config.port = Server::kSessionPort;
+    config.any_port = true;
     return config;
 }
 } // namespace

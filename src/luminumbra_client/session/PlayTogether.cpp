@@ -99,6 +99,7 @@ bool PlayTogether::StartHost(Server::ServerWorldRunnerConfig world, std::string 
     host.world = std::move(world);
     host.address = m_config.listen;
     host.port = m_config.port;
+    host.any_port = m_config.any_port;
     host.lan_port = m_config.lan_port;
     // A name that cannot be announced still hosts for typed addresses and this player.
     if (!Net::ValidDiscoveryText(server_name, Net::kMaxServerNameBytes))
@@ -137,8 +138,11 @@ bool PlayTogether::HostSaved(const std::string& world_id) {
     return StartHost(std::move(world), "Luminumbra world");
 }
 
-bool PlayTogether::BeginVisit(
-    std::string address, std::uint16_t port, std::string seed, std::string preset, bool remember) {
+bool PlayTogether::BeginVisit(std::string address,
+                              std::uint16_t port,
+                              std::string seed,
+                              std::string preset,
+                              std::string remember_as) {
     VisitTarget target;
     target.world = m_config.world;
     target.world.world_id.clear();
@@ -146,7 +150,7 @@ bool PlayTogether::BeginVisit(
     target.world.preset = std::move(preset);
     target.address = std::move(address);
     target.port = port;
-    target.remember = remember;
+    target.remember_as = std::move(remember_as);
     return m_visit.Begin(std::move(target)) || Refuse("The last world is still closing.");
 }
 
@@ -162,8 +166,7 @@ bool PlayTogether::Join(const Net::BrowserServer& row) {
     return BeginVisit(Net::FormatIpv4Address(endpoint->address),
                       endpoint->port,
                       std::to_string(row.server.identity.seed),
-                      row.server.identity.preset,
-                      true);
+                      row.server.identity.preset);
 }
 
 bool PlayTogether::JoinAddress(std::string_view address, ServerRows rows, Clock::time_point now) {
@@ -196,7 +199,10 @@ bool PlayTogether::JoinAsNewPlayer() {
 void PlayTogether::Leave() {
     m_asking = false;
     m_host_starting = false;
-    m_visit.Leave();
+    if (m_hosting)
+        m_visit.Cancel();
+    else
+        m_visit.Leave();
     // PollHost closes the hosted world when its player is out.
 }
 
@@ -219,9 +225,12 @@ void PlayTogether::PollHost() {
     if (m_host_starting) {
         if (status.state == HostState::Running) {
             m_host_starting = false;
-            // This player's place ends with the hosted world, so nothing is kept for later.
-            if (!BeginVisit(
-                    kLoopback, status.port, std::to_string(status.seed), status.preset, false))
+            // The saved world keeps this player's place, whatever port it gets next time.
+            if (!BeginVisit(kLoopback,
+                            status.port,
+                            std::to_string(status.seed),
+                            status.preset,
+                            "hosted/" + status.world_id))
                 m_host.RequestStop();
         } else if (status.state == HostState::Failed) {
             m_host_starting = false;
@@ -273,7 +282,11 @@ void PlayTogether::PollAddress(Clock::time_point now) {
 void PlayTogether::PollVisit(Clock::time_point now) {
     const auto before = m_visit.state();
     m_visit.Poll(now);
-    if (before != VisitState::Failed && m_visit.state() == VisitState::Failed)
+    if (before == VisitState::Failed || m_visit.state() != VisitState::Failed)
+        return;
+    // Their own world can be older than the place in it, for example after a crash.
+    const bool forgotten = m_hosting && m_visit.refusal() == Refusal::Credential;
+    if (!forgotten || !m_visit.BeginAsNewPlayer())
         m_notice = DescribeVisitFailure(m_visit.failure(), m_visit.refusal(), m_visit.detail());
 }
 

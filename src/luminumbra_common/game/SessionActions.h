@@ -62,6 +62,9 @@ public:
 
     void Capture(std::string& bytes) const;
     [[nodiscard]] bool Restore(std::string_view bytes);
+    // From a saved world. The species may have changed since, because every world starts from
+    // the host's state again.
+    [[nodiscard]] bool RestoreSaved(std::string_view bytes);
 
 private:
     std::shared_ptr<const SessionSeeds> m_seeds;

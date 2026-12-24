@@ -386,8 +386,14 @@ void SessionActions::Capture(std::string& bytes) const {
 
 bool SessionActions::Restore(std::string_view bytes) {
     std::size_t at = 0;
-    if (bytes.size() < 12 || Get<std::uint64_t>(bytes, at) != m_seeds->digest)
+    return bytes.size() >= 12 && Get<std::uint64_t>(bytes, at) == m_seeds->digest &&
+           RestoreSaved(bytes);
+}
+
+bool SessionActions::RestoreSaved(std::string_view bytes) {
+    if (bytes.size() < 12)
         return false;
+    std::size_t at = 8;
     const auto count = Get<std::uint32_t>(bytes, at);
     if (count > Net::kMaxSessionPlayers || bytes.size() != 12 + count * kPlayerBytes)
         return false;

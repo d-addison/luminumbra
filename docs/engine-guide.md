@@ -675,9 +675,18 @@ credential, and someone who can change the traffic can take over an admitted con
 Therefore both ends refuse a TCP peer outside the local network unless
 `allow_public_plaintext` is set.
 
-The host keeps memberships in memory only. After it restarts, an old credential is refused,
-guests' avatars in its saved world are removed, and the players join again as new players. The
-same holds for a player lost before its activation.
+Players also return after the host restarts. Every save of a hosted world holds, as
+`session_players` in `world_info.json`, who owns its avatars and what they carry. It does not
+hold credentials: the host makes each one from a random salt in the record and its own secret,
+`session_host.key` in the save root. Keep that file private. A returning player's place is kept
+for `restart_reserve_ticks` (30 minutes at 30 Hz) from the start of the host.
+
+- A damaged record or key stops the host with an error that names it, and nothing is changed.
+- A record from another host's key, one with another number of the host's own avatars, or none
+  at all lets nobody return. Those avatars leave, with what they carried, and a warning is logged.
+- A player lost before its activation is not in the record.
+- The client keeps its credential per address, port, seed and preset, so a host that changes
+  its address or port is a new server to it.
 
 `Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
 `Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk

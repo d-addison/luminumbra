@@ -219,6 +219,10 @@ protected:
             Until([this] { return host.status().state != Server::SessionHostState::Starting; }));
         ASSERT_EQ(host.status().state, Server::SessionHostState::Running) << host.status().error;
     }
+    // Without its secret a host cannot tell who somebody was.
+    bool ForgetPlayers() const {
+        return fs::remove(root.path() / "hosted" / "session_host.key");
+    }
     VisitTarget Target() const {
         VisitTarget target;
         target.world = World();
@@ -291,6 +295,23 @@ TEST_F(SessionVisitTest, ALostConnectionContinuesTheSameWorld) {
     EXPECT_EQ(host.status().players, 1u);
 }
 
+TEST_F(SessionVisitTest, ARestartedHostGivesThePlaceBack) {
+    ASSERT_NO_FATAL_FAILURE(Host());
+    const auto port = host.status().port;
+    const auto world_id = host.status().world_id;
+    SessionVisit visit(&credentials);
+    ASSERT_TRUE(visit.Begin(Target()));
+    ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+    const auto player = visit.guest()->player();
+
+    host.Stop();
+    ASSERT_TRUE(Until(visit, VisitState::Reconnecting));
+    ASSERT_NO_FATAL_FAILURE(Host(port, world_id));
+    ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+    EXPECT_EQ(visit.guest()->player(), player);
+    EXPECT_EQ(host.status().players, 1u);
+}
+
 TEST_F(SessionVisitTest, AHostThatForgotThePlayerTakesItAsSomebodyNew) {
     ASSERT_NO_FATAL_FAILURE(Host());
     const auto port = host.status().port;
@@ -301,6 +322,7 @@ TEST_F(SessionVisitTest, AHostThatForgotThePlayerTakesItAsSomebodyNew) {
 
     host.Stop();
     ASSERT_TRUE(Until(visit, VisitState::Reconnecting));
+    ASSERT_TRUE(ForgetPlayers());
     ASSERT_NO_FATAL_FAILURE(Host(port, world_id));
     ASSERT_TRUE(Until(visit, VisitState::Failed));
     EXPECT_EQ(visit.failure(), VisitFailure::Refused);
@@ -393,6 +415,7 @@ TEST_F(PlayTogetherTest, AHostedWorldIsSavedAndCanBeHostedAgain) {
     EXPECT_TRUE(play.hosting());
     EXPECT_EQ(play.host_status().players, 1u);
     const auto first = play.host_status();
+    const auto player = play.visit().guest()->player();
     ASSERT_NE(play.visit().world(), nullptr);
     play.Leave();
     ASSERT_TRUE(Until(play, PlayStage::Idle));
@@ -404,6 +427,7 @@ TEST_F(PlayTogetherTest, AHostedWorldIsSavedAndCanBeHostedAgain) {
     ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
     EXPECT_EQ(play.host_status().world_id, first.world_id);
     EXPECT_EQ(play.host_status().seed, first.seed);
+    EXPECT_EQ(play.visit().guest()->player(), player) << "its own place, on another port too";
     play.Shutdown();
     EXPECT_EQ(play.stage(), PlayStage::Idle);
     EXPECT_EQ(play.visit().world(), nullptr);
@@ -420,6 +444,15 @@ TEST_F(PlayTogetherTest, AHostThatCannotStartSaysWhy) {
     EXPECT_FALSE(play.HostNew("two\nlines", "1", "default"));
     EXPECT_NE(play.notice(), "");
     EXPECT_FALSE(play.HostSaved(""));
+
+    auto other = Config("you");
+    other.port = host.status().port;
+    other.any_port = true;
+    PlayTogether elsewhere(std::move(other));
+    ASSERT_TRUE(elsewhere.HostNew("Our valley", "1", "default"));
+    ASSERT_TRUE(Until(elsewhere, PlayStage::Playing)) << elsewhere.notice();
+    EXPECT_NE(elsewhere.host_status().port, host.status().port);
+    elsewhere.Shutdown();
 }
 
 TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) {
@@ -440,9 +473,9 @@ TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) 
     ASSERT_TRUE(Until(play, PlayStage::Idle));
     play.visit().Clear();
 
-    // A restarted host starts without the players of the last one.
     const auto before = host.status();
     host.Stop();
+    ASSERT_TRUE(ForgetPlayers());
     Host(before.port, before.world_id);
     ASSERT_TRUE(play.Join(Row()));
     ASSERT_TRUE(Until(play, PlayStage::Idle));

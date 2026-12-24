@@ -51,8 +51,10 @@ struct VisitTarget {
     Server::ServerWorldRunnerConfig world;
     std::string address;
     std::uint16_t port = 0;
-    // Keep the credential for a later start of the game. Pointless for a host that ends with it.
+    // Keep the credential for a later start of the game.
     bool remember = true;
+    // The name to keep it under. Empty takes the address and the world.
+    std::string remember_as = {};
 };
 
 class SessionVisit {

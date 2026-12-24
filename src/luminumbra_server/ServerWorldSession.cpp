@@ -1,10 +1,13 @@
 // The session side of ServerWorldRunner: hosting players, and following a host.
 
 #include "BalancedBodies.h"
+#include "HostSecret.h"
 #include "ServerWorldRunner.h"
 
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/SessionWorld.h"
+#include "luminumbra_common/persistence/SavedInputLimits.h"
+#include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 
@@ -93,18 +96,34 @@ bool ServerWorldRunner::OpenHostSession() {
     }
     const auto own = static_cast<std::size_t>(m_config.avatar_count);
     const auto saved = m_avatars.size();
-    if (!m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
+    std::optional<Net::SessionCredential> secret;
+    world::SessionRecord record;
+    bool returning = false;
+    if (!OpenSessionRecord(secret, record, returning))
+        return false;
+    if (returning && !m_parts->players.AdoptSaved(*m_session, m_avatars, record, m_bootError))
+        return false;
+    if (!returning && !m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
         m_bootError = "The world does not hold the avatars of the session host";
         return false;
     }
     SyncSessionOwners();
     m_spawnedAvatarCount = own;
-    if (saved != own)
+    if (returning && saved != own)
+        LUMINUMBRA_CORE_INFO("ServerWorldRunner: {} player(s) of an earlier session can return.",
+                             saved - own);
+    else if (saved != own)
         LUMINUMBRA_CORE_INFO("ServerWorldRunner: removed {} avatar(s) of an earlier session.",
                              saved - own);
     try {
         m_parts->host = std::make_unique<world::WorldSessionHost>(
-            *m_session, m_avatars, m_parts->players, *m_config.session_host);
+            *m_session,
+            m_avatars,
+            m_parts->players,
+            *m_config.session_host,
+            own,
+            secret,
+            returning ? std::move(record.members) : Net::SessionSavedMembers{});
     } catch (const std::exception& error) {
         m_bootError = error.what();
         return false;
@@ -114,10 +133,62 @@ bool ServerWorldRunner::OpenHostSession() {
             on_session_hash(tick, hash);
     };
     m_sessionFingerprint = m_parts->host->fingerprint();
+    if (secret)
+        m_session->SetSessionRecord([this, own, secret = *secret] {
+            world::SessionRecord now;
+            now.own = static_cast<std::uint32_t>(own);
+            now.members = m_parts->host->SaveMembers();
+            m_parts->players.Save(now);
+            return world::EncodeSessionRecord(now, secret);
+        });
+    return true;
+}
+
+bool ServerWorldRunner::OpenSessionRecord(std::optional<Net::SessionCredential>& secret,
+                                          world::SessionRecord& record,
+                                          bool& usable) {
+    usable = false;
+    const auto directory = m_session->GetWorldSaveDir();
+    // A world without an id is never saved.
+    if (m_session->GetMetadata().worldId.empty() || directory.empty())
+        return true;
+    Net::SessionCredential own{};
+    if (!OpenHostSecret(m_session->GetSaveRootPath() / "session_host.key", own, m_bootError))
+        return false;
+    secret = own;
+    nlohmann::json metadata;
+    bool missing = false;
+    if (!Persistence::ReadSavedJson(directory / "world_info.json",
+                                    Persistence::SavedInputLimits::kMetadataBytes,
+                                    metadata,
+                                    missing)) {
+        m_bootError = "The record of the saved session cannot be read";
+        return false;
+    }
+    if (missing)
+        return true;
+    const auto text = metadata.find(Persistence::kSessionPlayersKey);
+    if (text == metadata.end())
+        return true;
+    const auto status =
+        text->is_string()
+            ? world::DecodeSessionRecord(text->get_ref<const std::string&>(), own, record)
+            : world::SessionRecordStatus::Damaged;
+    if (status == world::SessionRecordStatus::Damaged) {
+        m_bootError = "The saved record of the session players is damaged";
+        return false;
+    }
+    usable = status == world::SessionRecordStatus::Ok &&
+             record.own == static_cast<std::uint32_t>(m_config.avatar_count);
+    if (!usable)
+        LUMINUMBRA_CORE_WARN("ServerWorldRunner: the players of the saved session belong to "
+                             "another host and cannot return.");
     return true;
 }
 
 void ServerWorldRunner::StopHostSession() {
+    if (m_session)
+        m_session->SetSessionRecord({});
     if (m_parts)
         m_parts->host.reset();
 }

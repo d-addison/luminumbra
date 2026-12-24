@@ -4,6 +4,7 @@
 #include "SessionProof.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <utility>
 
@@ -46,6 +47,60 @@ SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoi
         limits.piece_window * limits.piece_bytes > kMaxJoinWindowBytes || limits.tick_window == 0 ||
         limits.history_ticks == 0 || limits.resend_ticks == 0 || limits.attempts == 0)
         throw std::invalid_argument("Invalid session join limits");
+    RestoreMembers();
+}
+
+void SessionJoinHost::RestoreMembers() {
+    const auto& saved = m_config.saved;
+    if (saved.members.empty() && saved.next_player == 0)
+        return;
+    // A smaller session than before still keeps every place. It only takes nobody new.
+    bool valid = m_config.secret && saved.next_player >= m_config.first_player &&
+                 m_config.host_players + saved.members.size() <= kMaxSessionPlayers;
+    std::uint64_t previous = m_config.first_player - 1;
+    for (const auto& entry : saved.members) {
+        valid = valid && entry.player > previous && entry.player < saved.next_player;
+        previous = entry.player;
+    }
+    if (!valid)
+        throw std::invalid_argument("The saved session players are invalid");
+    m_nextPlayer = saved.next_player;
+    for (const auto& entry : saved.members) {
+        Member member;
+        member.salt = entry.salt;
+        member.credential = MakeCredential(entry.player, entry.salt);
+        member.reserve = m_config.limits.restart_reserve_ticks;
+        member.lost = m_completed;
+        member.epoch = entry.epoch;
+        member.in_world = true;
+        member.departing = entry.departing || member.reserve == 0;
+        member.suspended = entry.suspended;
+        member.suspending = !entry.suspended;
+        m_members.emplace(entry.player, std::move(member));
+    }
+}
+
+SessionSavedMembers SessionJoinHost::Save() const {
+    SessionSavedMembers saved;
+    if (!m_config.secret)
+        return saved;
+    saved.next_player = m_nextPlayer;
+    for (const auto& [player, member] : m_members)
+        if (member.in_world)
+            saved.members.push_back(
+                {player, member.epoch, member.suspended, member.departing, member.salt});
+    return saved;
+}
+
+SessionCredential SessionJoinHost::MakeCredential(std::uint64_t player,
+                                                  const SessionCredential& salt) const {
+    if (!m_config.secret)
+        return MakeSessionSecret();
+    std::array<std::uint8_t, std::tuple_size_v<SessionCredential> + sizeof(player)> label{};
+    std::ranges::copy(salt, label.begin());
+    for (std::size_t i = 0; i < sizeof(player); ++i)
+        label[salt.size() + i] = static_cast<std::uint8_t>(player >> (8 * i));
+    return HmacSha256(*m_config.secret, label);
 }
 
 bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
@@ -195,7 +250,9 @@ void SessionJoinHost::Admit(Connection& connection) {
     if (Joining() >= limits.joining)
         return Refuse(link, SessionJoinRefusal::Busy);
     Member member;
-    member.credential = MakeSessionSecret();
+    member.salt = MakeSessionSecret();
+    member.credential = MakeCredential(m_nextPlayer, member.salt);
+    member.reserve = limits.reserve_ticks;
     Attach(member, connection);
     m_members.emplace(m_nextPlayer++, std::move(member));
 }
@@ -399,7 +456,7 @@ const SessionTickRecord& SessionJoinHost::BeginTick(std::span<const SessionInput
             member.suspended = true;
             continue;
         }
-        if (member.suspended && !member.link && m_completed - member.lost >= limits.reserve_ticks) {
+        if (member.suspended && !member.link && m_completed - member.lost >= member.reserve) {
             m_record.events.push_back({SessionEventKind::Depart, player, member.epoch, {}});
             member.in_world = false;
             member.departing = true;
@@ -418,6 +475,7 @@ const SessionTickRecord& SessionJoinHost::BeginTick(std::span<const SessionInput
             continue;
         if (spawn.size() > kMaxSpawnBytes)
             throw std::logic_error("Session spawn data is too long");
+        member.reserve = limits.reserve_ticks;
         const auto kind = std::exchange(member.suspended, false) ? SessionEventKind::Resume
                                                                  : SessionEventKind::Activate;
         member.in_world = member.driven = true;

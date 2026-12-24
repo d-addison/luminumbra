@@ -35,6 +35,8 @@ SessionVisit::~SessionVisit() {
 }
 
 std::string SessionVisit::ServerName() const {
+    if (!m_target.remember_as.empty())
+        return m_target.remember_as;
     return m_target.address + ":" + std::to_string(m_target.port) + "/" + m_target.world.preset +
            "/" + m_target.world.seed;
 }

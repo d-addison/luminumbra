@@ -11,6 +11,7 @@
 #include "RuntimeCheckpoint.h"
 #include "SessionActions.h"
 #include "SessionInput.h"
+#include "SessionRecord.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,10 +51,18 @@ public:
     [[nodiscard]] bool Register(GameSession& session,
                                 std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
                                 std::shared_ptr<const SessionSeeds> seeds = {});
-    // Names the host's own avatars and removes every later one. A saved world can still hold
-    // avatars of guests, whose memberships ended with the host that saved it.
+    // Names the host's own avatars and removes every later one. A saved world can hold avatars
+    // of guests that nobody can return to, because it has no usable record of them.
     [[nodiscard]] bool
     AdoptHost(GameSession& session, std::vector<World::PlayerAvatar>& avatars, std::size_t own);
+    // Takes up the players of a saved world instead: the same avatars, bodies and items. The
+    // bodies have their modules already. Changes nothing when the record does not fit them.
+    [[nodiscard]] bool AdoptSaved(GameSession& session,
+                                  const std::vector<World::PlayerAvatar>& avatars,
+                                  const SessionRecord& record,
+                                  std::string& error);
+    // The part of a record that this class knows.
+    void Save(SessionRecord& record) const;
     // Checks the restored bodies against the restored roster and gives them their modules.
     // Once, after a checkpoint and before the first tick.
     [[nodiscard]] bool BindRestored(GameSession& session, std::string& error);
@@ -74,6 +83,7 @@ public:
     }
 
 private:
+    [[nodiscard]] static bool BodiesMatch(GameSession& session, const World::SessionRoster& roster);
     [[nodiscard]] bool Change(GameSession& session,
                               std::vector<World::PlayerAvatar>& avatars,
                               const Net::SessionTickRecord& record);
@@ -105,6 +115,14 @@ public:
                      std::vector<World::PlayerAvatar>& avatars,
                      SessionPlayers& players,
                      Net::SessionJoinLimits limits);
+    // `own` avatars belong to the host and the others to the saved members.
+    WorldSessionHost(GameSession& session,
+                     std::vector<World::PlayerAvatar>& avatars,
+                     SessionPlayers& players,
+                     Net::SessionJoinLimits limits,
+                     std::size_t own,
+                     std::optional<Net::SessionCredential> secret,
+                     Net::SessionSavedMembers saved);
 
     // False when too many connections wait already. The caller closes the link.
     [[nodiscard]] bool AddPlayer(std::shared_ptr<Net::ILockstepTransport> link) {
@@ -127,6 +145,9 @@ public:
     }
     [[nodiscard]] Net::SessionJoinStatus status() const {
         return m_join.status();
+    }
+    [[nodiscard]] Net::SessionSavedMembers SaveMembers() const {
+        return m_join.Save();
     }
     [[nodiscard]] const RuntimeCheckpointReport& checkpoint_report() const {
         return m_source.report();

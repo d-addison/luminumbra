@@ -267,6 +267,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionAction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp

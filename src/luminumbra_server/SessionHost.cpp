@@ -96,8 +96,15 @@ void SessionHost::Run(SessionHostConfig config) {
     const auto limits = *config.world.session_host;
     // Listens before the boot, so that a taken port is known at once.
     Net::TcpListener listener;
-    if (!listener.Listen(config.port, static_cast<int>(limits.connections), config.address))
+    const auto listen = [&](std::uint16_t port) {
+        return listener.Listen(port, static_cast<int>(limits.connections), config.address);
+    };
+    if (!listen(config.port) && !(config.any_port && config.port != 0 && listen(0)))
         return Fail("Port " + std::to_string(config.port) + " cannot be opened. It may be in use.");
+    if (config.port != 0 && listener.port() != config.port)
+        LUMINUMBRA_CORE_WARN("Session host: port {} is in use, so players join at port {}.",
+                             config.port,
+                             listener.port());
     ServerWorldRunner runner(std::move(config.world));
     if (!runner.Boot())
         return Fail(runner.GetBootError());

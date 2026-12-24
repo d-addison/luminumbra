@@ -1208,6 +1208,84 @@ TEST_F(SessionJoinTest, OnlyALostPlayerIsKept) {
     EXPECT_EQ(world.avatars.size(), 1u);
 }
 
+// The host process ends and another one opens the saved world with the same secret.
+TEST_F(SessionJoinTest, PlayersReturnToARestartedHost) {
+    config.secret.emplace().fill(9);
+    config.limits.restart_reserve_ticks = 400;
+    Start();
+    auto& left = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(left); }));
+    left.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    auto& client = Join();
+    auto& never = Join();
+    client.input = 4;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client) && Active(never); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    const auto player = client.player();
+    const auto place = world.avatars.at(player).place;
+    const auto resume = ResumeOf(client);
+
+    config.saved = host->Save();
+    EXPECT_EQ(config.saved.members.size(), 2u);
+    for (const auto& member : config.saved.members)
+        EXPECT_NE(member.salt, resume.credential) << "a save lets nobody in";
+    config.completed_tick = world.tick;
+    clients.clear();
+    events.clear();
+    Start();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_TRUE(world.avatars.at(player).suspended);
+    EXPECT_EQ(world.avatars.at(player).place, place);
+
+    // Without the credential the place cannot be taken.
+    auto wrong = resume;
+    wrong.credential[0] ^= 1;
+    auto& thief = Join({}, kFingerprint, wrong);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(thief); }));
+    EXPECT_EQ(thief.join->refusal(), SessionJoinRefusal::Credential);
+
+    auto fresh = resume;
+    fresh.completed_tick = fresh.completed_hash = 0;
+    auto& back = Join({}, kFingerprint, fresh);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), player);
+    EXPECT_EQ(world.avatars.at(player).place, place);
+    EXPECT_EQ(world.avatars.at(player).epoch, 2u);
+    EXPECT_EQ(Count(SessionEventKind::Activate, player), 0);
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(other); }));
+    EXPECT_EQ(other.player(), 5u) << "no id is given twice, also not that of a player that left";
+    ExpectSame(back);
+
+    // The place of the player that does not come is given up. The other has its normal time.
+    Break(back);
+    ASSERT_NO_FATAL_FAILURE(Steps(450));
+    EXPECT_FALSE(world.avatars.contains(4));
+    EXPECT_TRUE(world.avatars.contains(player));
+}
+
+TEST_F(SessionJoinTest, SavedPlayersThatCannotBeRightAreRefused) {
+    Start();
+    EXPECT_TRUE(host->Save().members.empty()) << "nothing can return without a secret";
+    config.saved = {5, {{2, 1, false, false, {}}}};
+    EXPECT_THROW(Start(), std::invalid_argument);
+    config.secret.emplace().fill(9);
+    for (const auto& saved :
+         {SessionSavedMembers{1, {}},
+          SessionSavedMembers{5, {{1, 1, false, false, {}}}},
+          SessionSavedMembers{5, {{5, 1, false, false, {}}}},
+          SessionSavedMembers{5, {{3, 1, false, false, {}}, {3, 1, false, false, {}}}},
+          SessionSavedMembers{5, {{3, 1, false, false, {}}, {2, 1, false, false, {}}}}}) {
+        config.saved = saved;
+        EXPECT_THROW(Start(), std::invalid_argument);
+    }
+    config.saved = {1000, {}};
+    for (std::uint64_t player = 2; player < 2 + kMaxSessionPlayers; ++player)
+        config.saved.members.push_back({player, 1, false, false, {}});
+    EXPECT_THROW(Start(), std::invalid_argument);
+}
+
 // A client's memory follows the bytes that arrived, not the length the host announced.
 TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
     const auto run = [](const auto& talk) {

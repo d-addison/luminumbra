@@ -8038,6 +8038,10 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
 
 // Destination identity, extensions and recovery are resolved by the writer. Only
 // the inputs that depend on live simulation state are captured at the boundary.
+void GameSession::SetSessionRecord(std::function<std::string()> record) {
+    m_sessionRecord = std::move(record);
+}
+
 struct GameSession::SaveMetadata {
     WorldMetadata m_metadata;
     std::uint32_t m_numericSeed = 0;
@@ -8054,6 +8058,7 @@ struct GameSession::SaveMetadata {
     std::uint64_t tick = 0;
     std::optional<std::size_t> cursor;
     nlohmann::json destructibles = nlohmann::json::object();
+    std::string session_record;
 
     bool Capture(const GameSession& session, const std::string* owner_bytes);
     bool PrepareWorldMetadataTo(const fs::path& save_dir,
@@ -8082,6 +8087,8 @@ bool GameSession::SaveMetadata::Capture(const GameSession& session,
     if (!cursor) {
         return false;
     }
+    if (owner_bytes && session.m_sessionRecord)
+        session_record = session.m_sessionRecord();
     spawn = session.m_metadata.spawnPoint;
     const auto& plan = session.m_continuationOptions.body_plan;
     write_spawn = plan && plan->player.valid() && !owner_bytes && !session.m_bodyRoster.empty();
@@ -8227,6 +8234,10 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
             metadata["rockKit"] = RockKitText(m_metadata.rockKit);
         if (owner_bytes) {
             metadata["owner_continuation"] = *owner_bytes;
+            // It names the owners of these avatars, so the two always change together.
+            metadata.erase(Persistence::kSessionPlayersKey);
+            if (!session_record.empty())
+                metadata[Persistence::kSessionPlayersKey] = session_record;
         }
         if (transient_owners && m_weatherSchedule) {
             metadata["container_version"] = Persistence::kScheduledWeatherMetadataVersion;
@@ -8293,6 +8304,8 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
     }
     if (owner_bytes) {
         metadata_json["owner_continuation"] = *owner_bytes;
+        if (!detached && !session_record.empty())
+            metadata_json[Persistence::kSessionPlayersKey] = session_record;
     }
     if (!destructibles.empty())
         metadata_json.update(destructibles);

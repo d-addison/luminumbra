@@ -54,6 +54,7 @@ struct ReplayHeader;
 namespace Luminumbra::world {
 struct SessionAction;
 struct SessionHands;
+struct SessionRecord;
 } // namespace Luminumbra::world
 
 namespace Luminumbra::Server {
@@ -624,6 +625,11 @@ private:
     bool PrepareSession();
     bool LoadPackages();
     bool OpenHostSession();
+    // Reads who played in the saved world. `usable` stays false when there is nobody to take
+    // up. False, with the reason in m_bootError, for a damaged record or host secret.
+    bool OpenSessionRecord(std::optional<Net::SessionCredential>& secret,
+                           world::SessionRecord& record,
+                           bool& usable);
     // Names the owner of every body again, after players came or went.
     void SyncSessionOwners();
     // Ends hosting before m_session goes.

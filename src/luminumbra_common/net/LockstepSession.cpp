@@ -781,12 +781,13 @@ bool TcpListener::Listen(std::uint16_t port, int backlog, const std::string& add
     m_listen_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (m_listen_socket < 0)
         return false;
-    BOOL reuse = TRUE;
+    // SO_REUSEADDR would let a second program take a port that is in use here.
+    BOOL exclusive = TRUE;
     ::setsockopt(static_cast<SOCKET>(m_listen_socket),
                  SOL_SOCKET,
-                 SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&reuse),
-                 sizeof(reuse));
+                 SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&exclusive),
+                 sizeof(exclusive));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     if (::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {

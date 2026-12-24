@@ -207,6 +207,9 @@ public:
                                     bool moving_anchor,
                                     bool water_smoke);
     void SetOwnerContinuationAnchor(const Vec3& origin, const Vec3& anchor, std::uint64_t tick);
+    // Text about the players of a hosted session, asked for on the owner thread with every save
+    // that also writes the avatars. Empty text, or no function, removes an earlier one.
+    void SetSessionRecord(std::function<std::string()> record);
     // Const owner-thread diagnostic using the same bounded capture as explicit saves.
     // Refusal leaves bytes unchanged; call only between completed simulation ticks.
     bool CaptureOwnerContinuation(std::string& bytes) const;
@@ -1300,6 +1303,7 @@ private:
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
                              const std::string* owner_bytes = nullptr) const;
     struct SaveMetadata;
+    std::function<std::string()> m_sessionRecord;
     struct SaveSnapshot;
     struct PendingAutosave;
     std::unique_ptr<PendingAutosave> m_autosave;

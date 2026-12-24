@@ -14,6 +14,9 @@
 
 namespace Luminumbra::Server {
 
+// Where a hosted world listens unless it is told otherwise. Returning players look for it here.
+inline constexpr std::uint16_t kSessionPort = 24642;
+
 struct SessionHostConfig {
     // Names the new world, or an existing one that an earlier host saved. session_host holds
     // the limits. Start fills in defaults when it is empty.
@@ -21,6 +24,8 @@ struct SessionHostConfig {
     std::string address = "0.0.0.0";
     // Zero takes a free one.
     std::uint16_t port = 0;
+    // Takes a free one when `port` is in use.
+    bool any_port = false;
     // Shown to players who search the local network. Empty keeps the world out of their list.
     std::string server_name;
     std::uint16_t lan_port = Net::kLanDiscoveryPort;

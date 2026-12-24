@@ -255,7 +255,7 @@ TEST_F(SessionActionsTest, AStrikePushesTheOtherPlayerOnly) {
     for (int i = 0; i < 10; ++i)
         ASSERT_TRUE(Tick());
     EXPECT_GT(body(2)[0], other[0] + 50);
-    EXPECT_NEAR(body(1)[0], self[0], 20);
+    EXPECT_LE(std::abs(body(1)[0] - self[0]), 20);
     EXPECT_EQ(Do(1, Kind::Strike, Ground(98.0f, 100.0f)), Result::NothingThere);
 }
 
@@ -264,7 +264,7 @@ TEST_F(SessionActionsTest, ADamagedActionDoesNothingAndNeverFailsATick) {
     const auto good = Input(1, Kind::Dig, at);
     ASSERT_EQ(good.size(), 1 + kSessionActionBytes);
     for (std::size_t size = 1; size < good.size(); ++size)
-        ASSERT_TRUE(Tick({}, {{1, Bytes(good.begin(), good.begin() + size)}})) << size;
+        ASSERT_TRUE(Tick({}, {{1, Bytes(good.data(), good.data() + size)}})) << size;
     EXPECT_EQ(players.actions().Find(1), nullptr);
     EXPECT_FLOAT_EQ(Ground(100.0f, 104.0f).y, at.y);
     // A damaged body input behind it costs only the movement.

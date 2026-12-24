@@ -707,6 +707,7 @@ target_link_libraries(common_tests PRIVATE
 add_library(server_world_test_support STATIC
     ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/HostSecret.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
 )
@@ -724,6 +725,7 @@ add_executable(runtime_join_test
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
+    common/SessionRecord_test.cpp
     common/SessionWorldRunner_test.cpp
     common/SessionHost_test.cpp
     ../src/luminumbra_server/SessionGuest.cpp
