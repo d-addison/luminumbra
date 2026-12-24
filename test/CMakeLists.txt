@@ -2269,6 +2269,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_static_test.cpp
         rendering/rhi_vulkan_glass_test.cpp
         rendering/rhi_vulkan_waterfall_test.cpp
+        rendering/synthetic_mesh_fixture.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp
