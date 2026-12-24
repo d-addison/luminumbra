@@ -190,16 +190,17 @@ Multiplayer and lockstep networking use strict **same-minor negotiation**:
 
 ### Frozen network frames
 
-Session Hello version 5 ends with a mandatory 16-byte block after the
+Session Hello version 5 ends with a mandatory 24-byte block after the
 retention limits. It carries the engine major, minor, patch and replication
 version as four little-endian unsigned 16-bit integers, then the ordered
-authoritative mod-set digest as a little-endian unsigned 64-bit integer. The
-fields before it already bind the lockstep version and content hash. An
-unmodded session uses the dependency solver's empty-set identity.
+authoritative mod-set digest and the rock-kit identity as little-endian
+unsigned 64-bit integers. The fields before it already bind the lockstep
+version and content hash. An unmodded session uses the dependency solver's
+empty-set identity, and a build without kit rocks sends a zero kit identity.
 
 A Hello of any other lockstep version is refused as soon as its version is
 read, with text naming both versions. Lockstep version, replication version,
-content identity and mod-set identity must match in every build.
+content identity, mod-set identity and rock-kit identity must match in every build.
 
 The freeze follows the engine version, like the save freeze. In `0.x` builds
 it is off: the wire versions may still change, and the engine version is sent
