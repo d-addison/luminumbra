@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include "luminumbra_common/ai/CreatureTickAdmission.h"
+#include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/systems/FieldEmitterSystem.h"
+#include "luminumbra_common/systems/RegionConsumerGate.h"
 
 #include <algorithm>
 #include <array>

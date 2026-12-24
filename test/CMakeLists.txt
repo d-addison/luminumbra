@@ -3434,6 +3434,8 @@ target_link_libraries(input_capture_one_shot_test PRIVATE
 # (constructor only; Init() never opens a device).
 add_executable(audio_physics_binding_test
     audio/audio_physics_binding_test.cpp
+    # FrameAudioState owns the cave voices, so its Reset() needs them.
+    ../src/luminumbra_client/app/CaveLive.cpp
 )
 target_include_directories(audio_physics_binding_test PRIVATE
 ../src

@@ -1273,6 +1273,13 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
         return {mode: compact_capture_source(read_source(MODES + mode + ".cpp"))
                 for mode, *_ in self.sites}
 
+    @staticmethod
+    def boot_check(runner, access):
+        # make_runner returns null when a runner refuses durable bodies, so a
+        # pointer runner is checked before it boots.
+        null_check = "!" + runner + "||" if access == "->" else ""
+        return "if(" + null_check + "!" + runner + access + "Boot())"
+
     def assert_cleanup(self, sources):
         for mode, entry, guard, runner, access in self.sites:
             body = capture_body(sources[mode], entry)
@@ -1281,7 +1288,7 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
                                   "Luminumbra::Server::ServerWorldRunner" + runner + "(")
             self.assertIn(declaration, body)
             self.assertLess(body.index(declaration), body.index(runner_declaration))
-            boot = "if(!" + runner + access + "Boot())"
+            boot = self.boot_check(runner, access)
             arm = guard + ".Arm(" + runner + access + "Session()->GetWorldSaveDir());"
             # Arming is the first statement after successful Boot, before any
             # capture, snapshot, other boot, or refusal return can intervene.
@@ -1298,7 +1305,7 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
             if mode == "Lockstep":
                 self.assertLess(body.index(declaration), body.index("autohost_runner="))
                 self.assertLess(body.index(declaration), body.index("autopeer_runner="))
-                self.assertLess(body.index("host_cleanup.Arm("), body.index("if(!peer_runner->Boot())"))
+                self.assertLess(body.index("host_cleanup.Arm("), body.index("if(!peer_runner||!peer_runner->Boot())"))
 
     def test_every_throwaway_mode_arms_cleanup_before_capture_and_outlives_runners(self):
         self.assert_cleanup(self.sources())
@@ -1309,7 +1316,7 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
             body = capture_body(sources[mode], entry)
             declaration = "Luminumbra::Server::ThrowawaySaveDirGuard" + guard + ";"
             arm = guard + ".Arm(" + runner + access + "Session()->GetWorldSaveDir());"
-            boot = "if(!" + runner + access + "Boot())"
+            boot = self.boot_check(runner, access)
             boot_block = boot + capture_body(body, boot)
             mutations = (
                 body.replace(declaration, "", 1),
