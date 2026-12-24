@@ -427,18 +427,17 @@ bool ServerWorldRunner::Boot() {
     // validated and every voxel field uses the authoritative CPU generator.
 
     bool world_ready = false;
+    if (m_config.body_plan && !PrepareBodyPlan()) {
+        m_bootError = "Invalid body plan or roster";
+        return false;
+    }
+    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
     if (m_config.joins_session) {
+        // The checkpoint fills this world, so it stays empty and never opens a save.
         m_config.autosave_interval_ticks = 0;
         world_ready =
             m_session->CreateTransientWorld(m_config.world_name, m_config.seed, m_config.preset);
-    } else if (m_config.body_plan) {
-        if (!PrepareBodyPlan()) {
-            m_bootError = "Invalid body plan or roster";
-            return false;
-        }
-    }
-    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
-    if (transient) {
+    } else if (transient) {
         m_config.autosave_interval_ticks = 0;
         world_ready = m_session->CreateTransientWorld(
             m_config.world_name,
@@ -664,10 +663,14 @@ bool ServerWorldRunner::Boot() {
     // Only region-owned creatures enter the snapshot. Admit them in spawn order before
     // the first tick and leave the restored roster (including any deaths) authoritative.
     const auto* policy = m_session->GetDistantPolicy();
-    const bool regional_snapshot = m_session->ActiveRegionsEnabled() &&
-                                   (m_config.heavy_snapshot || (policy && policy->Founders()));
-    if (m_config.ecology_roster && (!regional_snapshot || m_config.world_id.empty())) {
-        if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_snapshot)) {
+    const bool regional_snapshot = m_session->ActiveRegionsEnabled() && m_config.heavy_snapshot;
+    // Founders put region-owned creatures in every world, so the roster beside them
+    // needs identities too. They do not change where an unattended host simulates.
+    const bool regional_roster =
+        m_session->ActiveRegionsEnabled() &&
+        (m_config.heavy_snapshot || (policy && policy->Founders().has_value()));
+    if (m_config.ecology_roster && (!regional_roster || m_config.world_id.empty())) {
+        if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_roster)) {
             m_bootError = "Regional creature roster admission refused";
             LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
             return false;
