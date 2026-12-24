@@ -206,9 +206,23 @@ def repository_edges(tree):
     return collect_edges(sources, targets), targets
 
 
-# The full engine library and its headless host. Unlike the mixed targets above
+# The full engine library, its hosts and the engine parts. Unlike the mixed targets above
 # they have no baseline: one include, source, link or content path is a failure.
-ENGINE_TARGETS = ("luminumbra_engine", "luminumbra_engine_headless")
+ENGINE_HOSTS = {
+    "luminumbra_engine_headless": {"luminumbra_engine"},
+    "luminumbra_engine_host": {"luminumbra_engine"},
+    "luminumbra_engine_graphical": {"luminumbra_engine", "luminumbra_client_engine"},
+}
+# Engine parts of a composed executable. They link the engine and never the game library.
+ENGINE_PARTS = {
+    "luminumbra_server_engine": {"luminumbra_engine", "luminumbra_profiler"},
+    "luminumbra_client_engine": {
+        "luminumbra_engine", "luminumbra_profiler", "luminumbra_matlib", "luminumbra_rhi_startup",
+        "luminumbra_reverb", "luminumbra_gameinput", "kit_texture", "lod_deviation", "meshoptimizer", "rmlui",
+        "glfw", "miniaudio", "soil2", "glad", "Jolt::Jolt", "spdlog", "glm", "nlohmann_json", "imgui",
+        "stb_headers", "winmm"},
+}
+ENGINE_TARGETS = ("luminumbra_engine", *ENGINE_HOSTS, *ENGINE_PARTS)
 ENGINE_HOST = "src/luminumbra_engine_host/"
 ENGINE_ONLY_STUBS = frozenset({"src/luminumbra_common/world/EngineOnlySession.cpp",
                                "src/luminumbra_common/persistence/EngineOnlyAuthority.cpp"})
@@ -218,9 +232,10 @@ GAME_CONTENT = re.compile(r"\b(?:species|creatures|plants|crops|codex|aether|wor
 
 def verify_engine(tree):
     current, sources = repository_edges(tree)
-    links = {target: details["links"] - {"PUBLIC", "PRIVATE", "INTERFACE"} for target, details in
-             CMAKE["targets_in"](tree.root, tree.root / "src/luminumbra_common/CMakeLists.txt",
-                                 strict_sources=True).items()}
+    links = {target: details["links"] - {"PUBLIC", "PRIVATE", "INTERFACE"}
+             for manifest in ("src/CMakeLists.txt", "src/luminumbra_common/CMakeLists.txt")
+             for target, details in CMAKE["targets_in"](tree.root, tree.root / manifest,
+                                                        strict_sources=True).items()}
     problems = [f"game include: {source} -> {header}" for target, source, header in sorted(current)
                 if target in ENGINE_TARGETS]
     for target in ENGINE_TARGETS:
@@ -230,12 +245,14 @@ def verify_engine(tree):
     problems += [f"baseline allowance: {row}" for row in sorted(read_baseline(tree)) if row[0] in ENGINE_TARGETS]
     if "luminumbra_common" in links["luminumbra_engine"]:
         problems.append("luminumbra_engine links the game library")
-    if links["luminumbra_engine_headless"] != {"luminumbra_engine"}:
-        problems.append(f"headless host links: {sorted(links['luminumbra_engine_headless'])}")
-    # Refusing definitions belong to the host only; in the library they would
+    problems += [f"engine host links: {target}: {sorted(links[target])}" for target, allowed in ENGINE_HOSTS.items()
+                 if links[target] != allowed]
+    problems += [f"engine part links: {target}: {sorted(links[target] - allowed)}"
+                 for target, allowed in ENGINE_PARTS.items() if links[target] - allowed]
+    # Refusing definitions belong to the hosts only; in the library they would
     # replace the game's own definitions.
     for target, owned in sources.items():
-        if owned & ENGINE_ONLY_STUBS and target != "luminumbra_engine_headless":
+        if owned & ENGINE_ONLY_STUBS and target not in ENGINE_HOSTS:
             problems.append(f"refusing definitions compiled into {target}")
     for path in sorted(tree.paths):
         if path.startswith(ENGINE_HOST) and GAME_CONTENT.search(path + "\n" + tree.read(path)):
@@ -368,19 +385,31 @@ class EngineGameBoundary(unittest.TestCase):
             subprocess.run(["git", "init", "--quiet", str(root)], check=True)
             common, manifest = "src/luminumbra_common/", "src/luminumbra_common/CMakeLists.txt"
             files = {
-                "src/CMakeLists.txt": "",
+                "src/CMakeLists.txt": "".join(f'add_library({part} OBJECT {part}/Part.cpp)\n'
+                                              f'target_link_libraries({part} PUBLIC luminumbra_engine)\n'
+                                              for part in ENGINE_PARTS) +
+                                      'add_executable(luminumbra_engine_graphical luminumbra_engine_host/GraphicalHost.cpp '
+                                      'luminumbra_common/world/EngineOnlySession.cpp)\n'
+                                      'target_link_libraries(luminumbra_engine_graphical PRIVATE '
+                                      'luminumbra_client_engine luminumbra_engine)\n',
+                **{f"src/{part}/Part.cpp": '#include "luminumbra_common/core/Service.h"\n' for part in ENGINE_PARTS},
                 manifest: 'add_library(luminumbra_engine OBJECT core/Service.cpp)\n'
                           'add_library(luminumbra_common STATIC game/PhotoMode.cpp)\n'
                           'target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)\n'
                           'add_executable(luminumbra_engine_headless ../luminumbra_engine_host/HeadlessHost.cpp '
                           'world/EngineOnlySession.cpp)\n'
-                          'target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)\n',
+                          'target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)\n'
+                          'add_library(luminumbra_engine_host SHARED ../luminumbra_engine_host/EngineHost.cpp '
+                          'world/EngineOnlySession.cpp)\n'
+                          'target_link_libraries(luminumbra_engine_host PRIVATE luminumbra_engine)\n',
                 common + "core/Service.cpp": '#include "Service.h"\n',
                 common + "core/Service.h": "",
                 common + "game/PhotoMode.cpp": '#include "PhotoMode.h"\n',
                 common + "game/PhotoMode.h": "",
                 common + "world/EngineOnlySession.cpp": "",
                 ENGINE_HOST + "HeadlessHost.cpp": '#include "../luminumbra_common/core/Service.h"\n',
+                ENGINE_HOST + "GraphicalHost.cpp": '#include "../luminumbra_common/core/Service.h"\n',
+                ENGINE_HOST + "EngineHost.cpp": '#include "../luminumbra_common/core/Service.h"\n',
                 ENGINE_HOST + "content/presets/plain.json": '{"name": "plain"}',
                 BASELINE: '{"schema": 1, "edges": []}',
             }
@@ -398,12 +427,23 @@ class EngineGameBoundary(unittest.TestCase):
                  "game source in luminumbra_engine"),
                 (manifest, files[manifest] + "target_link_libraries(luminumbra_engine PUBLIC luminumbra_common)",
                  "links the game library"),
-                (manifest, files[manifest].replace("PRIVATE luminumbra_engine)", "PRIVATE luminumbra_common)"),
-                 "headless host links"),
+                *((manifest, files[manifest].replace(f"{host} PRIVATE luminumbra_engine)",
+                                                     f"{host} PRIVATE luminumbra_common)"),
+                   "engine host links: " + host) for host in ("luminumbra_engine_headless", "luminumbra_engine_host")),
+                ("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace("PRIVATE luminumbra_client_engine",
+                                                                            "PRIVATE luminumbra_client"),
+                 "engine host links: luminumbra_engine_graphical"),
+                (ENGINE_HOST + "GraphicalHost.cpp", '#include "../luminumbra_common/game/PhotoMode.h"', "game include"),
+                (ENGINE_HOST + "EngineHost.cpp", '#include "../luminumbra_common/game/PhotoMode.h"', "game include"),
                 (manifest, files[manifest].replace("core/Service.cpp", "core/Service.cpp world/EngineOnlySession.cpp", 1),
                  "refusing definitions"),
-                (manifest, files[manifest].replace("luminumbra_engine_headless", "renamed_host"),
+                (manifest, files[manifest].replace("luminumbra_engine_host SHARED", "renamed_host SHARED"),
                  "missing engine target"),
+                *((f"src/{part}/Part.cpp", '#include "luminumbra_common/game/PhotoMode.h"', "game include")
+                  for part in ENGINE_PARTS),
+                *(("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace(f"{part} PUBLIC luminumbra_engine",
+                                                                            f"{part} PUBLIC luminumbra_common"),
+                   "engine part links: " + part) for part in ENGINE_PARTS),
                 (ENGINE_HOST + "content/presets/plain.json", '{"flora": "common/plants/fern.json"}', "game content"),
                 (BASELINE, f'{{"schema": 1, "edges": [["luminumbra_engine", "{common}core/Service.cpp", "{header}"]]}}',
                  "baseline allowance"),
@@ -472,6 +512,7 @@ class EngineGameBoundary(unittest.TestCase):
         self.assertIn('add_test(NAME InstalledSdkRuntime COMMAND', cmake)
         self.assertIn('test/sdk/test_installed_sdk.py" --hosts --prepared)', cmake)
         self.assertIn('add_test(NAME InstalledSdkSurface COMMAND', cmake)
+        self.assertIn('add_test(NAME InstalledSdkEngine COMMAND', cmake)
         self.assertIn('test/sdk/test_installed_sdk.py" --surface)', cmake)
         self.assertIn('add_test(NAME EngineGameBoundarySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
                       '    ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_game_boundary.py)', cmake)

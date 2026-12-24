@@ -192,16 +192,6 @@
       "src/luminumbra_common/world/PlayerAvatar.h"
     ],
     [
-      "headers",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/PlayerAvatar.h"
-    ],
-    [
       "luminumbra_client",
       "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_client/app/FarmSpeciesCache.h"
@@ -253,21 +243,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/app/LocalBodySession.cpp",
-      "src/luminumbra_client/app/LocalBodySession.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/LocalBodySession.cpp",
-      "src/luminumbra_common/game/BipedRoster.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/LocalBodySession.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/app/PlantVisuals.cpp",
       "src/luminumbra_client/app/ProcgenPalettes.h"
     ],
@@ -285,11 +260,6 @@
       "luminumbra_client",
       "src/luminumbra_client/app/RuntimeStateRecorder.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/audio/MiniaudioManager.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioModel.h"
     ],
     [
       "luminumbra_client",
@@ -518,22 +488,7 @@
     ],
     [
       "luminumbra_client_qa",
-      "src/luminumbra_client/core/RuntimeScenarioHarness.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/RuntimeScenarioHarness.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/RuntimeScenarioHarness.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/RuntimeScenarioHarness.cpp",
+      "src/luminumbra_client/core/ScenarioRunnerBodyViews.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
@@ -553,43 +508,8 @@
     ],
     [
       "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/AtmosphereAudio.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/AtmosphereAudio.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/AtmosphereAudio.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/CloudShadow.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/CloudShadow.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/CloudShadow.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/CloudShadow.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/CreatureSliceSmoke.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
+      "src/luminumbra_client/core/scenarios/BodyViewStage.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
     ],
     [
       "luminumbra_client_qa",
@@ -599,107 +519,17 @@
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/CreatureSliceSmoke.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/CreatureSliceSmoke.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/FarLodHorizonSmoke.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/FarLodHorizonSmoke.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/FarLodHorizonSmoke.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/FarLodHorizonSmoke.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LightningStrike.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LightningStrike.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LightningStrike.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LightningStrike.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/LodGround.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LodGround.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LodGround.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/LodGround.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialLodAnalysis.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialLodAnalysis.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialLodAnalysis.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialLodAnalysis.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialVisual.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialVisual.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/MaterialVisual.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
     ],
     [
       "luminumbra_client_qa",
@@ -709,26 +539,6 @@
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/ParticleEmitterDeterminism.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/ParticleEmitterDeterminism.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/ParticleEmitterDeterminism.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/ParticleEmitterDeterminism.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
@@ -744,47 +554,7 @@
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/PlayerViewSmoke.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/PlayerViewSmoke.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/PlayerViewSmoke.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/PlayerViewSmoke.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/Precipitation.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/Precipitation.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/Precipitation.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/Precipitation.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/SkinnedMeshVisualSmoke.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
     ],
     [
       "luminumbra_client_qa",
@@ -804,37 +574,7 @@
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/SkyboxVisual.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/SkyboxVisual.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/SkyboxVisual.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/SkyboxVisual.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/StreamingLodBoundary.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/StreamingLodBoundary.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/StreamingLodBoundary.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
     ],
     [
       "luminumbra_client_qa",
@@ -844,132 +584,17 @@
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/TimeOfDaySeasonSweep.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/TimeOfDaySeasonSweep.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/TimeOfDaySeasonSweep.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/TimeOfDaySeasonSweep.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/WaterVisual.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterVisual.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterVisual.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterVisual.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterfallVisual.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterfallVisual.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterfallVisual.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WaterfallVisual.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WeatherVisual.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WeatherVisual.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WeatherVisual.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WeatherVisual.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WindowModeStressSmoke.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WindowModeStressSmoke.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WindowModeStressSmoke.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WindowModeStressSmoke.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_common",
-      "src/luminumbra_common/game/BipedRoster.cpp",
-      "src/luminumbra_common/game/BipedRoster.h"
-    ],
-    [
-      "luminumbra_common",
-      "src/luminumbra_common/world/GameSession.cpp",
-      "src/luminumbra_common/game/BipedRoster.h"
     ],
     [
       "luminumbra_server_app",
@@ -1043,28 +668,8 @@
     ],
     [
       "luminumbra_server_app",
-      "src/luminumbra_server/main_server.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/main_server.cpp",
-      "src/luminumbra_common/world/PlayerAvatar.h"
-    ],
-    [
-      "luminumbra_server_app",
       "src/luminumbra_server/modes/ModeHelpers.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/PlayerAvatar.h"
     ],
     [
       "luminumbra_server_app",
