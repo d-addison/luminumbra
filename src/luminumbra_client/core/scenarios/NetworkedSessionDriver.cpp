@@ -274,6 +274,10 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     // tuning) before the host world exists, so both peers select the same identity and hash
     // recipe. Never substitute runtime defaults: the client may run an overridden config.
     m_impl->host_session->ApplySystemConfig(client_session->AppliedSystemConfig());
+    // That configuration already holds the game's layer; only the content folders remain.
+    if (!m_impl->host_session->SetGamePackage({.content_roots = client_session->ContentRoots()},
+                                              m_failure_reason))
+        return false;
     if (!m_impl->host_session->CreateWorld(
             "Networked Host",
             std::to_string(config.seed),

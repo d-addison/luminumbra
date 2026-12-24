@@ -273,7 +273,7 @@ the generated SystemConfig registry. Tuning-only gates report whether the config
 override is enabled; runtime gates report their applied session state, including
 actual energy-field allocation and water resolution. The existing `finite_hydrology`
 and `weather_rain` fields remain present. Qualification derives required gate names
-from `data/common/systems.json`, ignoring comment entries, and refuses any absent
+from `data/common/systems.json` and `data/common/game/systems.json`, ignoring comment entries, and refuses any absent
 or non-true gate. Adding a shipping gate therefore requires artifact coverage
 automatically. Capture, comparison and budget consumers share this validation.
 Use the same compiler, build preset, hardware, content and command arguments

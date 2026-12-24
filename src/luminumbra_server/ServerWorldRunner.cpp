@@ -249,10 +249,12 @@ ServerWorldRunner::DescribeReplayBoot(const ServerWorldRunnerConfig& config) {
         throw std::invalid_argument("Replay boot description requires a nonempty seed");
     }
     world::GameSession session;
-    session.ApplySystemConfig(
-        config.systems_config_override
-            ? *config.systems_config_override
-            : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(config.root_path));
+    std::string package_error;
+    if (!session.RegisterComposedGame(
+            config.root_path,
+            config.systems_config_override ? &*config.systems_config_override : nullptr,
+            package_error))
+        throw std::invalid_argument(package_error);
     session.SetFiniteHydrologyEnabled(config.finite_hydrology);
     if (config.region_scheduler) {
         session.SetRegionSchedulerConfig(*config.region_scheduler);
@@ -390,17 +392,17 @@ bool ServerWorldRunner::Boot() {
     if (m_config.region_scheduler)
         m_session->SetRegionSchedulerConfig(*m_config.region_scheduler);
     // host==peer: the headless host must run the SAME water-sim resolution the
-    // client derives from data/common/systems.json — sim.water_high_res is baked into
+    // client derives from the same root — sim.water_high_res is baked into
     // the hashed mm grids, so a mismatched host could never agree with its peers.
     // Missing runtime defaults use compiled defaults, independently of the launch directory.
-    {
-        const auto sys_cfg =
-            m_config.systems_config_override
-                ? *m_config.systems_config_override
-                : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(m_config.root_path);
-        m_session->ApplySystemConfig(sys_cfg);
-        m_session->SetParkedBytesLimit(static_cast<std::size_t>(m_config.parked_bytes_limit));
+    if (!m_session->RegisterComposedGame(
+            m_config.root_path,
+            m_config.systems_config_override ? &*m_config.systems_config_override : nullptr,
+            m_bootError)) {
+        LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+        return false;
     }
+    m_session->SetParkedBytesLimit(static_cast<std::size_t>(m_config.parked_bytes_limit));
     m_session->SetFiniteHydrologyEnabled(m_config.finite_hydrology);
     if (m_config.regional_cadence_workload && !m_session->SimulationHostIntegrationEnabled()) {
         m_bootError = "Regional workload requires the runtime regional authority profile";

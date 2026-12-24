@@ -1241,7 +1241,8 @@ Runtime inputs have explicit homes:
 | Path | Contract |
 |---|---|
 | `src/luminumbra_common/core/ConfigSchema.json` | Typed system configuration schema and simulation/render residency source of truth |
-| `data/common/systems.json` | Runtime configuration defaults |
+| `data/common/systems.json` | Engine configuration defaults |
+| `data/common/game/systems.json` | The composed game's tuning of its own systems, applied over the engine defaults |
 | `src/luminumbra_common/core/*.gen.h` and `res/shaders/config_constants.gen.glsl` | Generated outputs; regenerate with `tools/config_codegen.py` |
 | `config/public-asset-inventory.json` | Classification and hashes for published non-source assets |
 | `data/` | Manifested runtime data copied into build trees |
@@ -1465,6 +1466,12 @@ defaults, call `SystemConfig::ApplyGamePackage`: the file has the `systems.json`
 shape, limited to `sim` and `render`, and changes only what it names. Unknown
 names, wrong types and unreadable files are refused with the config unchanged.
 Player settings stay in their own layer.
+
+The composed client and server do this with `data/common/game/systems.json`,
+through `GameSession::RegisterComposedGame`. An explicit
+configuration, such as one frozen in a replay, is complete and skips the file.
+A file that does not parse stops the boot. The file names no `enabled` flags,
+so `"enabled": false` in `data/common/systems.json` still turns a system off.
 
 Hosts take the same choices as fields. `EngineConfig` and `SessionPaths` have
 an optional `game_config` file and a `structures_folder`. `SessionPaths` also
@@ -1700,8 +1707,10 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 ## Shipping defaults
 
 All registered `sim.*` and `render.*` SystemConfig gates, including
-`render.far_world_ladder`, are enabled in both the compiled mask and
-`data/common/systems.json`. Missing or malformed enabled fields
+`render.far_world_ladder`, are enabled in the compiled mask and
+in the shipped configuration. `data/common/systems.json` states the engine's
+gates; the game's own systems are tuned in `data/common/game/systems.json` and
+keep their compiled gate. Missing or malformed enabled fields
 retain defaults; an explicit boolean false clears its bit. Simulation tuning
 selectors use the packaged tuning. `sim.erosion`, `render.moonlight` and
 `render.tree_wind` are declared gates without runtime activation consumers;
