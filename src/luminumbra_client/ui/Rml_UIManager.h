@@ -52,12 +52,14 @@ struct SettingsBridge {
     std::function<bool()> GetContrast;
     std::function<void(bool)> SetContrast;
     // Video
-    std::function<std::string()> GetResolution; // "" = native/default, else "WxH"
+    std::function<std::string()> GetResolution; // "" = default, else "WxH"
     std::function<void(const std::string&)> SetResolution;
     std::function<std::string()> GetWindowMode; // "windowed" | "borderless" | "fullscreen"
     std::function<void(const std::string&)> SetWindowMode;
     std::function<bool()> GetVSync;
     std::function<void(bool)> SetVSync;
+    // True when this run ignores the saved VSync and frame cap.
+    std::function<bool()> FramePacingOverridden;
     std::function<int()> GetFrameCap; // 0 = unlimited; choices in core::kFrameCaps.
     std::function<void(int)> SetFrameCap;
     std::function<float()> GetFov;

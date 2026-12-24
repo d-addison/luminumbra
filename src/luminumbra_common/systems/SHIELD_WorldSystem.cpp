@@ -3845,6 +3845,7 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                 const std::vector<Vec3>& anchor_positions,
                                 PhysicsSystem* physics_system,
                                 bool advance_simulation) {
+    LUMIN_PROFILE_ZONE_N("World streaming");
     const MeshingSnapshotPass snapshot_pass(m_last_meshing_snapshot_bytes,
                                             m_meshing_snapshot_pass_active);
     if (m_durable_read_failed)

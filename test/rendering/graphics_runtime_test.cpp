@@ -622,6 +622,27 @@ TEST_F(GraphicsRuntime, NewSelectionsApplyApprovedPassValues) {
     EXPECT_EQ(state().allocations, 0);
 }
 
+TEST_F(GraphicsRuntime, ShadowDistanceReachesTheCascadesAndSurvivesTargetRecreation) {
+    RenderPipeline pipeline;
+    auto resolved = Resolve(GraphicsPreset::Ultra);
+    EXPECT_FLOAT_EQ(pipeline.graphics_runtime_config().shadow_distance_m, 250.0f);
+    resolved.values.shadow_splits_m = {0.1, 6.0, 16.0, 40.0, 100.0};
+    ASSERT_TRUE(pipeline.apply_graphics(resolved));
+    EXPECT_FLOAT_EQ(pipeline.graphics_runtime_config().shadow_distance_m, 100.0f);
+
+    Targets owner;
+    ShadowPass shadow;
+    shadow.set_cascade_splits({0.1f, 6.0f, 16.0f, 40.0f, 100.0f});
+    const std::vector<float> expected{0.1f, 6.0f, 16.0f, 40.0f, 100.0f};
+    EXPECT_EQ(shadow.shadow_map().cascade_splits, expected);
+    ASSERT_TRUE(shadow.init_shadow_map(owner.registry()));
+    EXPECT_EQ(shadow.shadow_map().cascade_splits, expected);
+    shadow.destroy_shadow_map(owner.registry());
+    ASSERT_TRUE(shadow.init_shadow_map(owner.registry()));
+    EXPECT_EQ(shadow.shadow_map().cascade_splits, expected);
+    shadow.destroy_shadow_map(owner.registry());
+}
+
 TEST_F(GraphicsRuntime, SessionOverridesWinAcrossLivePresetChangesWithoutMutatingSavedSettings) {
     auto config = SystemConfig::Defaults();
     config.user().graphics.overrides["render_scale"] = .9;

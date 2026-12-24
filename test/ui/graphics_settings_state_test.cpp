@@ -1,3 +1,5 @@
+#include "luminumbra_client/core/HardwareInfo.h"
+#include "luminumbra_client/ui/FarWorldSettingMessage.h"
 #include "luminumbra_client/ui/GraphicsSettingsState.h"
 #include "luminumbra_client/ui/TgaTexture.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -257,6 +259,145 @@ TEST(GraphicsSettingsState, SessionOverridesDisplayEffectiveValuesAndNeverEnterS
     ASSERT_TRUE(ResolveGraphics(state.Settings(), {}, saved, error));
     EXPECT_DOUBLE_EQ(saved.values.render_scale, 1.0);
     EXPECT_EQ(saved.values.volumetric_quality, 1);
+}
+
+GraphicsEdit Feature(std::string key, std::string value) {
+    GraphicsEdit edit = Override(std::move(key), std::move(value));
+    edit.kind = GraphicsEditKind::Feature;
+    return edit;
+}
+
+bool Apply(GraphicsSettingsState& state, const AdapterCapabilities& adapter) {
+    ResolvedGraphics resolved;
+    std::string error;
+    const bool ready = state.ResolveForApply(adapter, 45.0f, 1.0f, resolved, error, {});
+    if (!state.Pending())
+        state.ConfirmCapabilities();
+    state.Applied(ready, 0.0);
+    return ready;
+}
+
+TEST(GraphicsSettingsState, UnsupportedRowsAreLockedWithAReasonAndCannotBeSaved) {
+    AdapterCapabilities adapter;
+    adapter.gl = adapter.compute = adapter.temporal_aa = true;
+    GraphicsSettingsState state({}, {});
+    ASSERT_TRUE(Apply(state, adapter));
+    const auto rows = state.Display().rows;
+    for (const char* key : {"backend", "upscaler", "ray_tracing", "hdr", "latency"}) {
+        ASSERT_TRUE(rows.contains(key)) << key;
+        EXPECT_TRUE(rows.at(key).locked) << key;
+        EXPECT_FALSE(rows.at(key).reason.empty()) << key;
+    }
+    EXPECT_FALSE(rows.contains("temporal_aa"));
+    for (const auto& edit : {Feature("backend", "vulkan"),
+                             Feature("upscaler", "dlss"),
+                             Feature("ray_tracing", "full"),
+                             Feature("hdr", "on"),
+                             Feature("latency", "on"),
+                             Feature("upscaler", "xess")}) {
+        EXPECT_FALSE(state.Stage(edit)) << edit.key;
+        EXPECT_FALSE(state.Pending());
+        EXPECT_FALSE(state.Display().status.empty());
+    }
+    EXPECT_EQ(state.Settings().features, GraphicsFeatures{});
+}
+
+TEST(GraphicsSettingsState, SupportedFeatureEditsApplyAndDefaultsRestoreThem) {
+    AdapterCapabilities adapter;
+    adapter.gl = adapter.compute = adapter.temporal_aa = adapter.fsr = true;
+    GraphicsSettingsState state({}, {});
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_FALSE(state.Display().rows.at("upscaler").locked);
+    EXPECT_EQ(state.Display().rows.at("upscaler").unavailable_options,
+              std::vector<std::string>{"dlss"});
+    ASSERT_TRUE(state.Stage(Feature("temporal_aa", "off")));
+    ASSERT_TRUE(state.Stage(Feature("upscaler", "fsr")));
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_FALSE(state.Settings().features.temporal_aa);
+    EXPECT_FALSE(state.Display().effective.values.taau);
+    EXPECT_EQ(state.Display().features.upscaler, GraphicsUpscaler::Fsr);
+    GraphicsEdit defaults;
+    defaults.kind = GraphicsEditKind::ResetFeatures;
+    ASSERT_TRUE(state.Stage(defaults));
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_TRUE(state.Display().effective.values.taau);
+    EXPECT_EQ(state.Settings().features, GraphicsFeatures{});
+}
+
+TEST(GraphicsSettingsState, ShadowDistanceScalesTheCascadesOnlyWhereItIsAdjustable) {
+    const auto adapter = ClientGraphicsCapabilities({}, true);
+    GraphicsSettingsState state({}, {});
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_FALSE(state.Display().rows.contains("shadow_distance"));
+    EXPECT_EQ(GraphicsFeatureValues(state.Display().features).at("shadow_distance"), "250");
+    for (const char* refused : {"49", "251", "nan", "far", "100m", ""})
+        EXPECT_FALSE(state.Stage(Feature("shadow_distance", refused))) << refused;
+    ASSERT_TRUE(state.Stage(Feature("shadow_distance", "100")));
+    ASSERT_TRUE(Apply(state, adapter));
+    const auto& splits = state.Display().effective.values.shadow_splits_m;
+    EXPECT_DOUBLE_EQ(splits.front(), 0.1);
+    EXPECT_NEAR(splits[1], 6.05, 0.02);
+    EXPECT_DOUBLE_EQ(splits.back(), 100.0);
+
+    auto fixed = adapter;
+    fixed.adjustable_shadow_distance = false;
+    ASSERT_TRUE(Apply(state, fixed));
+    EXPECT_TRUE(state.Display().rows.at("shadow_distance").locked);
+    EXPECT_FALSE(state.Display().rows.at("shadow_distance").reason.empty());
+    EXPECT_FALSE(state.Stage(Feature("shadow_distance", "150")));
+}
+
+TEST(GraphicsSettingsState, LiveMenuBackgroundIsASavedSwitch) {
+    GraphicsSettingsState state({}, {});
+    AdapterCapabilities adapter;
+    adapter.gl = adapter.compute = adapter.temporal_aa = true;
+    EXPECT_FALSE(state.Stage(Override("live_menu_preview", 0.0)));
+    ASSERT_TRUE(state.Stage(Override("live_menu_preview", false)));
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_FALSE(state.Display().effective.values.live_menu_preview);
+}
+
+TEST(FarWorldSettingMessage, SpeaksOnlyWhenTheDetailedFarViewWasRefused) {
+    using namespace Luminumbra::Rendering;
+    FarWorldSelection selection{.requested = FarWorldMode::Ladder,
+                                .effective = FarWorldMode::Ladder};
+    EXPECT_TRUE(FarWorldSettingMessage(selection).empty());
+    selection.effective = FarWorldMode::Legacy;
+    for (const auto quiet : {FarWorldRefusal::None,
+                             FarWorldRefusal::PreviewOverride,
+                             FarWorldRefusal::OffscreenSuppressed}) {
+        selection.refusal = quiet;
+        EXPECT_TRUE(FarWorldSettingMessage(selection).empty());
+    }
+    for (int value = 1; value <= static_cast<int>(FarWorldRefusal::HostAttachFailed); ++value) {
+        selection.refusal = static_cast<FarWorldRefusal>(value);
+        if (selection.refusal == FarWorldRefusal::PreviewOverride ||
+            selection.refusal == FarWorldRefusal::OffscreenSuppressed)
+            continue;
+        EXPECT_NE(FarWorldSettingMessage(selection).find("Detailed far view is off"),
+                  std::string::npos)
+            << value;
+    }
+    selection.refusal = FarWorldRefusal::BackendUnavailable;
+    EXPECT_NE(FarWorldSettingMessage(selection).find("graphics driver"), std::string::npos);
+    selection.requested = FarWorldMode::Legacy;
+    EXPECT_TRUE(FarWorldSettingMessage(selection).empty());
+}
+
+TEST(GraphicsSettingsState, ASavedUnsupportedFeatureShowsWhatReallyRuns) {
+    GraphicsSettings settings;
+    settings.features.upscaler = GraphicsUpscaler::Dlss;
+    AdapterCapabilities adapter;
+    adapter.gl = adapter.compute = adapter.temporal_aa = true;
+    adapter.vram_budget_bytes = 2ULL * 1024 * 1024 * 1024;
+    GraphicsSettingsState state(settings, {});
+    ASSERT_TRUE(Apply(state, adapter));
+    const auto display = state.Display();
+    EXPECT_EQ(display.features.upscaler, GraphicsUpscaler::Off);
+    EXPECT_EQ(display.rows.at("upscaler").reason, "DLSS unavailable.");
+    EXPECT_FALSE(display.rows.at("preset").reason.empty());
+    EXPECT_FALSE(display.rows.at("preset").locked);
+    EXPECT_EQ(state.Settings().features.upscaler, GraphicsUpscaler::Dlss);
 }
 
 TEST(GraphicsSettingsState, StartupMigrationReportDistinguishesFirstLaunchFromExistingChoices) {

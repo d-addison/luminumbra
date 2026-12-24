@@ -8,6 +8,7 @@
 #include "../containers/ContainerPersistence.h"
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
+#include "../core/Profiler.h"
 #include "../core/SystemConfig.h"
 #include "../game/RuntimeCheckpoint.h"
 #include "../persistence/DestructionPersistence.h"
@@ -3724,6 +3725,7 @@ void GameSession::RunWildlifeStages(
 std::uint32_t GameSession::TickSimulation(double frame_dt,
                                           bool defer_water_authority,
                                           SimulationTickTiming* timing) {
+    LUMIN_PROFILE_ZONE_N("Simulation");
     if (m_regionFault) {
         // No later tick will execute the queue.
         if (m_simulationCommands.PendingCount() != 0)

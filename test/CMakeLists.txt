@@ -310,6 +310,25 @@ target_include_directories(hardware_info_test PRIVATE support/hardware_info ../s
 target_link_libraries(hardware_info_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(hardware_info_test)
 
+# Client decisions that need neither a window nor a GL context.
+add_executable(client_services_test
+    client/DynamicResolution_test.cpp
+    client/PlatformServices_test.cpp
+    client/StartupDisplay_test.cpp)
+target_include_directories(client_services_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(client_services_test PRIVATE capture_launch_test_support gtest_main
+    luminumbra_common nlohmann_json glm)
+luminumbra_configure_first_party_target(client_services_test)
+
+# The PIX branch of Profiler.h against a recording pix3.h, so it runs without the package.
+add_executable(pix_profiler_test
+    core/PixProfiler_test.cpp
+    ../src/luminumbra_common/core/PixProfiler.cpp)
+target_include_directories(pix_profiler_test PRIVATE ../src/luminumbra_common support/fake_pix)
+target_compile_definitions(pix_profiler_test PRIVATE LUMINUMBRA_ENABLE_PIX_MARKERS)
+target_link_libraries(pix_profiler_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(pix_profiler_test)
+
 # Table-driven volume generation has no client, GL or world-service dependency.
 add_executable(far_volume_tile_test
     common/FarVolumeTile_test.cpp)
@@ -4057,6 +4076,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     graphics_preset_classifier_test
     palette_table_test
     hardware_info_test
+    client_services_test
+    pix_profiler_test
     far_volume_tile_test
     far_volume_mesher_test
     far_volume_facade_test

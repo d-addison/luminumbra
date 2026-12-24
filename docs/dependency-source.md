@@ -163,3 +163,18 @@ verifies the header and loader pins as usual. The hosted runner has no pad and
 may have no GameInput runtime, so the job's step summary lists the recorded
 `backend` and `fallback_reason` and either result passes. The hardware check
 above is still needed.
+
+## PIX timing markers {#pix-dependency}
+
+`LUMINUMBRA_ENABLE_PIX_MARKERS=ON` requires a Windows MSVC build. Extract the
+public [WinPixEventRuntime 1.0.240308001 NuGet package](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001)
+outside the checkout. Pass the directory that contains `Include` and `bin`:
+
+```text
+-DLUMINUMBRA_ENABLE_PIX_MARKERS=ON -DLUMINUMBRA_PIX_ROOT="<package-root>"
+```
+
+CMake checks that the header, x64 import library and DLL exist, then copies the
+DLL beside the executables. It never downloads the package. It does not check
+hashes: compare the package with the version above. The package is MIT licensed.
+With the option off, no PIX source is compiled.

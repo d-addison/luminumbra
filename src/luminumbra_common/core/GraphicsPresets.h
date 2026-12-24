@@ -81,7 +81,7 @@ struct GraphicsValues {
     bool taau = true;
     bool gpu_sky_lut = true;
     bool exposure_meter = false;
-    // Saved preference for the main-menu preview; no render path consumes it yet.
+    // Whether the main menu renders its live world background.
     // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
     int texture_pool_mib = 0; // Zero follows the startup driver budget.
