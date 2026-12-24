@@ -1695,3 +1695,101 @@ for surfaces without a physical binding. The initial values are 0.65 for
 `matte_dielectric`, 0.08 for `painted_worn_metal` and 0 for `glass`.
 The client reads these defaults at configure time. Changing the registry
 changes its content digest. Regenerate any kit pin that covers the edited data.
+
+### Authored prop surface shader contract
+
+The CPU reference lives in `rendering/kit/SurfaceStateModel.h`,
+`rendering/kit/SurfaceDetail.h` and `rendering/PropSurface.h`. Inputs come from
+the current render snapshot. Sample in linear space. Keep these values out
+of the material registry, saved props and replay records.
+
+1. For grounded props, rocks and ruins, subtract the terrain height at world
+   XZ from fragment Y in metres. With a positive band, use
+   `smoothstep(0, 1, 1 - height / band) * clamp(terrainNormal.y, 0, 1)` for
+   terrain albedo, roughness, metalness and AO. Multiply that weight by
+   `smoothstep(0, 1, dot(propNormal, terrainNormal))` for normals. Use geometric
+   normals for the weights and normalize the blended normal in a common frame.
+   Keep opacity and response channels. Skip terrain sampling for ungrounded
+   instances, disabled bands and heights at or above the band.
+2. Composite marks, then apply `Modulate` using the authored zone ID. Multiply
+   colour by the albedo scale, then blend toward the componentwise minimum of
+   authored char and one quarter of that colour. Move roughness toward 1 by
+   the roughness gain. Copy `char_fraction` and `ember_glow` from `PresentFire`
+   into the exposure. Heat and char use the simulation's milli-unit scales.
+   Burning and residual embers emit at most the chosen ember radiance times
+   normalized heat to the fourth power. Quenching preserves char.
+3. Apply wetting once. Use `surfacePrecipitation(position)` for sky visibility
+   and collection, and the geometric normal Y for upward alignment.
+   `WeatherExposure` reads the accumulated `SnowCover::State` and surface
+   history. Supply ambient temperature in degrees Celsius. For each reservoir,
+   clamp its product with collection before multiplying by sky visibility,
+   positive normal Y and `smoothstep(0, 5, -ambientC)`. Film gets one more
+   normal Y factor and blends roughness toward 0.08 for ice. Pore water
+   supplies frost. Combine frost and snow as
+   `cover = 1 - (1 - 0.5 * frost) * (1 - snow)`. Blend toward the snow colour
+   and roughness 0.9 and attenuate ember emission by `1 - cover`. Apply snow
+   once on any path that also runs deferred snow.
+
+#### Detail sampling
+
+`DetailParameters` occupies two consecutive std140 vec4s. The opt-in
+`sampler2DArray` uses repeating linear RGBA8 with a full mip chain. In layer
+order the tiles are cloth weave, wood grain, leather grain and stone grain.
+Use the authored detail mask when resolving `Detail`. The first vector carries
+layer, repeats per metre, normal scale and roughness scale. The second carries
+mip bias, height in tile UV units, step count and fade. A negative layer skips
+the sample. Use the original gradients through parallax traversal.
+
+```glsl
+void applyGrain(sampler2DArray tiles, vec4 grain, vec4 relief,
+                vec2 uvMetres, vec3 tangentView,
+                inout vec3 tangentNormal, inout float roughness) {
+    vec2 uv = uvMetres * grain.y;
+    vec2 dx = dFdx(uv) * exp2(relief.x);
+    vec2 dy = dFdy(uv) * exp2(relief.x);
+    if (grain.x < 0.0 || relief.w <= 0.0) return;
+    int steps = clamp(int(relief.z), 0, 24);
+    if (steps > 0 && tangentView.z > 0.0) {
+        vec2 ray = tangentView.xy * (relief.y / max(tangentView.z, 0.2));
+        for (int i = 0; i < steps; ++i) {
+            float h = textureGrad(tiles, vec3(uv, grain.x), dx, dy).a;
+            if (float(i) / float(steps) >= 1.0 - h) break;
+            uv -= ray / float(steps);
+        }
+    }
+    vec3 data = textureGrad(tiles, vec3(uv, grain.x), dx, dy).rgb * 2.0 - 1.0;
+    vec3 mapped = tangentNormal + vec3(data.xy * (grain.z * relief.w), 0.0);
+    if (dot(mapped, mapped) > 0.0) tangentNormal = normalize(mapped);
+    roughness = clamp(roughness + data.z * grain.w * relief.w, 0.0, 1.0);
+}
+```
+
+#### Tangent finish and distance policy
+
+Use the rotated UV tangent and its orthogonal bitangent. Signed anisotropy
+exchanges the axes for negative values. Square the returned perceptual
+roughnesses for the two GGX widths. Reciprocal stretching preserves their
+product before the evaluation floor. For the half-vector H in this frame,
+use the normalized distribution in `SurfaceDetail.h`.
+
+For metallic film, multiply the conductor F0 by `Iridescence` before Fresnel.
+With film IOR clamped to 1.2–1.8 and thickness clamped to 100–800 nm, the
+round-trip path is `2 * thickness * sqrt(ior² - 1 + cosView²)`. Divide by
+650, 530 and 460 nm respectively. For the fractional cycles t, attenuate
+each channel by `1 - 0.85 * amount * smoothstep(0, 1, 2 * min(t, 1 - t))`.
+Amount is metalness times film strength times distance fade. Zero strength
+or absent film gives white. Keep the base diffuse budget and emission separate.
+
+| Effect | Last mesh level | Full through | Off at |
+| --- | --- | --- | --- |
+| Parallax, 4–24 steps and at most 0.04 UV height when enabled | LOD0 | 3.75 m | 5 m |
+| Grain normal and roughness | LOD1 | 15 m | 20 m |
+| Anisotropy and film | LOD1 | 30 m | 40 m |
+
+Fade with a smooth cubic between the distance limits. Static submissions
+measure to the nearest point of the world bounds. They scale the existing
+brushed and pearl strengths and select polished and glossy respectively at
+the cutoff, on merged proxies or from LOD2. The base roughness, metalness
+and dielectric F0 remain available. The additional grain and metallic film
+interfaces are reference contracts. The shipping shader programs retain
+their existing bindings and exclusive finish tags.
