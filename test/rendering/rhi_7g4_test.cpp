@@ -78,9 +78,12 @@ struct MixedFrame : DeferredScene {
         : DeferredScene(output) {
         pass.init_skinned_mesh(input.root_path);
         luminumbra::test::WriteTwoBoneMesh(asset.Path());
-        ctx.skinned_textures = RenderProbe::Array(*ctx.registry, "skinned_textures", layers);
+        import_skin();
         ctx.skinned_albedo_layer = 0;
         ctx.skinned_normal_layer = 1;
+    }
+    void import_skin() {
+        ctx.skinned_textures = RenderProbe::Array(resources, "skinned_textures", layers);
     }
     void populate(bool replacement) {
         auto& pool = Peer::TerrainPool(*pipeline);
@@ -92,6 +95,8 @@ struct MixedFrame : DeferredScene {
             entities = entt::registry{};
             pass.destroy_gbuffer(resources);
             resources.reset();
+            import_samples();
+            import_skin();
         }
         std::array<u32, 4> handles{};
         constexpr std::array indices{0u, 1u, 2u, 0u, 2u, 3u};

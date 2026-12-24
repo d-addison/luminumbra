@@ -354,7 +354,12 @@ protected:
         const std::array<GLenum, 4> surface_buffers{
             GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
         glDrawBuffers(static_cast<GLsizei>(surface_buffers.size()), surface_buffers.data());
+        // Plants join the G-buffer stage, which tests and writes reversed depth.
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_GREATER);
+        glDepthMask(GL_TRUE);
         plants_.execute(ctx_, camera_);
+        glDisable(GL_DEPTH_TEST);
         const GLenum albedo_buffer = GL_COLOR_ATTACHMENT2;
         glDrawBuffers(1, &albedo_buffer);
         glEnable(GL_BLEND);
