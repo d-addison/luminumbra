@@ -87,7 +87,7 @@ Creatures sharing a region hold it until the final departure. Releasing the
 flag leaves every other eviction condition in force, including ambient pages
 and completed work. Live runtime-only creatures also protect their current
 region through the ownership probe. The optional
-[regional wildlife history](creature-entities.md#regional-wildlife-activation)
+[regional wildlife history](creature-entities.md)
 records first population separately and survives record eviction.
 
 Idle retention probes ownership only for otherwise evictable records. On the first ownership probe that needs it each tick,

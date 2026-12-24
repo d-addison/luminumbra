@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DiscoveryOptions.h"
 #include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/simulation/SimBudgetProfile.h"
@@ -121,6 +122,8 @@ struct ServerCliOptions {
     // listens; --net-join connects. Same replication stack as --replicate, off-loopback.
     bool net_host = false;
     bool net_join = false;
+    // The IPv4 address to listen on or join. A host accepts only this computer until
+    // --host names one of its network addresses, or 0.0.0.0 for every interface.
     std::string host = "127.0.0.1";
     std::uint16_t port = 27015;
     // Multi-client accept: host accepts client ids 1..clients. Each joiner passes
@@ -130,6 +133,7 @@ struct ServerCliOptions {
     // Dedicated server runtime mode: --net-host --server-mode starts ticking
     // immediately, accepts late TCP clients, and keeps running after clients leave.
     bool server_mode = false;
+    DiscoveryOptions discovery;
     //   (-C1): MULTIPROCESS soak harness over real TCP.
     //   --net-soak          authoritative server: accepts up to --clients TCP peers
     //                       (one shared port), ticks at 30 Hz for --ticks, RE-ARMS the

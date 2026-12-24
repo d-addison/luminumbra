@@ -135,15 +135,6 @@ const FrameSchedule& frame_schedule(bool authored) {
     return ordinary;
 }
 
-void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
-    shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
-    shadow_map.cascade_splits[0] = 0.1f;
-    shadow_map.cascade_splits[1] = 15.0f;
-    shadow_map.cascade_splits[2] = 40.0f;
-    shadow_map.cascade_splits[3] = 100.0f;
-    shadow_map.cascade_splits[4] = 250.0f;
-}
-
 bool has_valid_shadow_cascade_splits(const ShadowMap& shadow_map) {
     return shadow_map.cascade_splits.size() >= ShadowMap::CASCADE_COUNT + 1;
 }
@@ -543,7 +534,7 @@ bool RenderPipeline::startup(u32 screen_width,
         // startup runs after successful GL loading, with the client context
         // current. Never capture a GL context in the independent constructor.
         m_far_world->InstallBackend(Rhi::make_far_volume_driver());
-        set_default_shadow_cascade_splits(m_shadow_pass->shadow_map());
+        m_shadow_pass->restore_cascade_splits();
 
         init_shaders();
         m_post_pass->init(root_path, m_render_registry);
@@ -1429,8 +1420,8 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ShadowMap& shadow_map = m_shadow_pass->shadow_map();
     if (!PassGl::has_valid_shadow_cascade_splits(shadow_map)) {
         LUMINUMBRA_CORE_ERROR(
-            "Shadow cascade splits were invalid during lighting; restoring defaults.");
-        PassGl::set_default_shadow_cascade_splits(shadow_map);
+            "Shadow cascade splits were invalid during lighting; restoring them.");
+        m_shadow_pass->restore_cascade_splits();
     }
     if (shadow_map.light_space_matrices.size() < ShadowMap::CASCADE_COUNT) {
         shadow_map.light_space_matrices = get_light_space_matrices(camera);
@@ -3077,6 +3068,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
                                   UploadPresentation presentation,
                                   DiagnosticCapturePolicy capture_policy,
                                   SkyAtmosphereLut::Publication sky_publication) {
+    LUMIN_PROFILE_ZONE_N("Render submit");
     end_diagnostic_capture();
     m_water_pass->invalidate_visibility();
     if (!m_started) {
@@ -5008,6 +5000,11 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
             intervals = {1, 1, 2, 2};
     }
     m_shadow_pass->set_cascade_update_intervals(intervals);
+    ShadowPass::CascadeSplits splits;
+    std::ranges::transform(resolved.values.shadow_splits_m, splits.begin(), [](double metres) {
+        return static_cast<float>(metres);
+    });
+    m_shadow_pass->set_cascade_splits(splits);
     m_shadow_pass->set_tree_casters_enabled(TreeCastersForPreset(resolved.base_preset));
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
@@ -5081,7 +5078,8 @@ GraphicsRuntimeConfig RenderPipeline::graphics_runtime_config() const {
             .mip_debug = m_texture_pool.debug,
             .shared_tree_impostors = m_sharedTreeImpostors,
             .grass_enabled = m_foliage_pass->enabled(),
-            .ui_blur = m_ui_blur};
+            .ui_blur = m_ui_blur,
+            .shadow_distance_m = m_shadow_pass->cascade_splits().back()};
 }
 
 void RenderPipeline::set_offscreen_target(u32 fbo, u32 fbo_w, u32 fbo_h) {
@@ -6467,8 +6465,8 @@ void RenderPipeline::set_lightning_state(const LightningRenderState& state) {
 std::vector<glm::mat4> RenderPipeline::get_light_space_matrices(const Camera& camera) {
     ShadowMap& shadow_map = m_shadow_pass->shadow_map();
     if (!has_valid_shadow_cascade_splits(shadow_map)) {
-        LUMINUMBRA_CORE_ERROR("Shadow cascade splits were not initialized; restoring defaults.");
-        set_default_shadow_cascade_splits(shadow_map);
+        LUMINUMBRA_CORE_ERROR("Shadow cascade splits were not initialized; restoring them.");
+        m_shadow_pass->restore_cascade_splits();
     }
 
     std::vector<glm::mat4> matrices;

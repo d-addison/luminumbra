@@ -1015,6 +1015,36 @@
       "text": "once C4 stores cadence in the ledger, the all-zero record omission in the table applies without losing that phase."
     },
     {
+      "id": "dw.policy.040",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "Active regions persist admitted creatures and select Full or coarse simulation from the scheduler state and anchor distance.",
+      "text": "Active regions persist admitted creatures and select Full or coarse simulation from the scheduler state and anchor distance."
+    },
+    {
+      "id": "dw.policy.041",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "Game data can enable [regional wildlife activation](creature-entities.md).",
+      "text": "Game data can enable [regional wildlife activation](creature-entities.md)."
+    },
+    {
+      "id": "dw.policy.037",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "Scent, soil and irrigation are spawn-anchored with `sim.active_regions` off and are stored in region-owned world cells with it on.",
+      "text": "Scent, soil and irrigation are spawn-anchored with `sim.active_regions` off and are stored in region-owned world cells with it on."
+    },
+    {
+      "id": "dw.policy.038",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "With `sim.active_regions` off, an empty energy layer's non-aligned legacy cadence is preserved in an EFS1 header-only record;",
+      "text": "With `sim.active_regions` off, an empty energy layer's non-aligned legacy cadence is preserved in an EFS1 header-only record;"
+    },
+    {
+      "id": "dw.policy.042",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "loading that record with active regions on moves the cadence into the ledger's energy ages;",
+      "text": "loading that record with active regions on moves the cadence into the ledger's energy ages;"
+    },
+    {
       "id": "dw.calendar.001",
       "source": "docs/distant-world.md#simulation-clock-and-calendar",
       "quote": "One persisted absolute tick base continues across save and load.",
@@ -1157,6 +1187,12 @@
       "source": "docs/distant-world.md#persistence-and-format-contract",
       "quote": "| `ground-objects.json` | `<save>/chunks/region/` | no objects | refuse | refuse as future format |",
       "text": "| `ground-objects.json` | `<save>/chunks/region/` | no objects | refuse | refuse as future format |"
+    },
+    {
+      "id": "dw.persistence.063",
+      "source": "docs/distant-world.md#persistence-and-format-contract",
+      "quote": "| `explored-areas.exa` (visited chunk columns and the generator revision that made each, not hashed) | `<save>/chunks/region/` | history unknown | refuse | refuse, including land from a newer generator |",
+      "text": "| `explored-areas.exa` (visited chunk columns and the generator revision that made each, not hashed) | `<save>/chunks/region/` | history unknown | refuse | refuse, including land from a newer generator |"
     },
     {
       "id": "dw.persistence.010",
@@ -2259,8 +2295,8 @@
     {
       "id": "ar.file.045",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Corrupt, truncated, oversized, duplicate, misordered or inconsistent records refuse with `Corrupt active-region ledger.` A valid magic followed by a version greater than 3 refuses distinctly with `Unsupported future active-region ledger version.` Version zero is corrupt.",
-      "text": "Corrupt, truncated, oversized, duplicate, misordered or inconsistent records refuse with `Corrupt active-region ledger.` A valid magic followed by a version greater than 3 refuses distinctly with `Unsupported future active-region ledger version.` Version zero is corrupt."
+      "quote": "Corrupt, truncated, oversized, duplicate, misordered or inconsistent records refuse with `Corrupt active-region ledger.` A valid magic followed by a version greater than 4 refuses distinctly with `Unsupported future active-region ledger version.` Version zero is corrupt.",
+      "text": "Corrupt, truncated, oversized, duplicate, misordered or inconsistent records refuse with `Corrupt active-region ledger.` A valid magic followed by a version greater than 4 refuses distinctly with `Unsupported future active-region ledger version.` Version zero is corrupt."
     },
     {
       "id": "ar.file.046",
@@ -2295,8 +2331,8 @@
     {
       "id": "ar.file.051",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "All integers are little endian, signed integers use two's complement, floats are IEEE binary32 (finite, with positive zero as the sole zero encoding), and the following table shows historical versions 1 and 2 with version 3 using the value 3 in the same version field.",
-      "text": "All integers are little endian, signed integers use two's complement, floats are IEEE binary32 (finite, with positive zero as the sole zero encoding), and the following table shows historical versions 1 and 2 with version 3 using the value 3 in the same version field."
+      "quote": "All integers are little endian, signed integers use two's complement, floats are IEEE binary32 (finite, with positive zero as the sole zero encoding), and the version field identifies the extension set.",
+      "text": "All integers are little endian, signed integers use two's complement, floats are IEEE binary32 (finite, with positive zero as the sole zero encoding), and the version field identifies the extension set."
     },
     {
       "id": "ar.file.052",
@@ -2313,8 +2349,8 @@
     {
       "id": "ar.file.054",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "| 4 | 2 | version = 1 or 2 |",
-      "text": "| 4 | 2 | version = 1 or 2 |"
+      "quote": "| 4 | 2 | version = 1 through 4 |",
+      "text": "| 4 | 2 | version = 1 through 4 |"
     },
     {
       "id": "ar.file.055",
@@ -2499,8 +2535,8 @@
     {
       "id": "ar.file.085",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Total length must be exactly 56 + count * 104 + 8 for version 1, or 56 + count * 104 + 4 + ext_len + 8 for versions 2 and 3.",
-      "text": "Total length must be exactly 56 + count * 104 + 8 for version 1, or 56 + count * 104 + 4 + ext_len + 8 for versions 2 and 3."
+      "quote": "Total length must be exactly 56 + count * 104 + 8 for version 1, or 56 + count * 104 + 4 + ext_len + 8 for versions 2 through 4.",
+      "text": "Total length must be exactly 56 + count * 104 + 8 for version 1, or 56 + count * 104 + 4 + ext_len + 8 for versions 2 through 4."
     },
     {
       "id": "ar.file.086",
@@ -3369,8 +3405,8 @@
     {
       "id": "ar.file.102",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Versions 2 and 3 use the same header and records, then a LE u32 `ext_len` followed by exactly that many extension bytes.",
-      "text": "Versions 2 and 3 use the same header and records, then a LE u32 `ext_len` followed by exactly that many extension bytes."
+      "quote": "Versions 2 through 4 use the same header and records, then a LE u32 `ext_len` followed by exactly that many extension bytes.",
+      "text": "Versions 2 through 4 use the same header and records, then a LE u32 `ext_len` followed by exactly that many extension bytes."
     },
     {
       "id": "ar.file.103",
@@ -3423,14 +3459,26 @@
     {
       "id": "ar.file.111",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "The encoder emits version 1 when the extension set is empty, version 2 when type 2 is the only extension, and version 3 whenever any of types 1 (persistent id allocator), 4 (energy ages), 5 (water debts) or 6 (completed work) is present, optionally with type 2, while readers retain historical extended-v2 compatibility and refuse envelope versions above 3 as future formats.",
-      "text": "The encoder emits version 1 when the extension set is empty, version 2 when type 2 is the only extension, and version 3 whenever any of types 1 (persistent id allocator), 4 (energy ages), 5 (water debts) or 6 (completed work) is present, optionally with type 2, while readers retain historical extended-v2 compatibility and refuse envelope versions above 3 as future formats."
+      "quote": "The encoder emits version 1 when the extension set is empty, version 2 when type 2 is the only extension, and version 3 whenever any of types 1 (persistent id allocator), 4 (energy ages), 5 (water debts), 6 (completed work) or 7 (foliage completion) is present without a creature binding.",
+      "text": "The encoder emits version 1 when the extension set is empty, version 2 when type 2 is the only extension, and version 3 whenever any of types 1 (persistent id allocator), 4 (energy ages), 5 (water debts), 6 (completed work) or 7 (foliage completion) is present without a creature binding."
+    },
+    {
+      "id": "ar.file.122",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "A type 3 creature binding selects version 4, which also permits type 8 population history.",
+      "text": "A type 3 creature binding selects version 4, which also permits type 8 population history."
+    },
+    {
+      "id": "ar.file.123",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "Readers retain historical extended-v2 compatibility and refuse envelope versions above 4 as future formats.",
+      "text": "Readers retain historical extended-v2 compatibility and refuse envelope versions above 4 as future formats."
     },
     {
       "id": "ar.file.112",
       "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "The declaration belongs only to the persistence envelope and adds no canonical hash term.",
-      "text": "The declaration belongs only to the persistence envelope and adds no canonical hash term."
+      "quote": "The frozen projection declaration belongs only to the persistence envelope and adds no canonical hash term.",
+      "text": "The frozen projection declaration belongs only to the persistence envelope and adds no canonical hash term."
     },
     {
       "id": "ar.file.113",
@@ -3875,6 +3923,12 @@
       "source": "docs/active-regions.md#activation-and-ordering",
       "quote": "Live runtime-only creatures also protect their current region through the ownership probe.",
       "text": "Live runtime-only creatures also protect their current region through the ownership probe."
+    },
+    {
+      "id": "ar.activation.072",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "The optional [regional wildlife history](creature-entities.md) records first population separately and survives record eviction.",
+      "text": "The optional [regional wildlife history](creature-entities.md) records first population separately and survives record eviction."
     },
     {
       "id": "dw.station.001",
@@ -5523,26 +5577,10 @@
       "category": "current-behaviour"
     },
     {
-      "id": "dw.policy.031",
-      "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "Current behaviour: every creature and plant in the registry ticks every tick regardless of distance;",
-      "text": "Current behaviour: every creature and plant in the registry ticks every tick regardless of distance;",
-      "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
-      "category": "current-behaviour"
-    },
-    {
-      "id": "dw.policy.032",
-      "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "creatures are not persisted.",
-      "text": "creatures are not persisted.",
-      "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
-      "category": "current-behaviour"
-    },
-    {
       "id": "dw.policy.033",
       "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
-      "text": "With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
+      "quote": "Current behaviour: With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
+      "text": "Current behaviour: With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
       "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
       "category": "current-behaviour"
     },
@@ -5559,22 +5597,6 @@
       "source": "docs/distant-world.md#per-system-distant-policy",
       "quote": "These fixed grids do not follow the player;",
       "text": "These fixed grids do not follow the player;",
-      "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
-      "category": "current-behaviour"
-    },
-    {
-      "id": "dw.policy.037",
-      "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "Scent, soil and irrigation remain spawn-anchored.",
-      "text": "Scent, soil and irrigation remain spawn-anchored.",
-      "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
-      "category": "current-behaviour"
-    },
-    {
-      "id": "dw.policy.038",
-      "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "C1 also preserves an empty energy layer's non-aligned legacy cadence in an EFS1 header-only record;",
-      "text": "C1 also preserves an empty energy layer's non-aligned legacy cadence in an EFS1 header-only record;",
       "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
       "category": "current-behaviour"
     },

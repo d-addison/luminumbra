@@ -5827,6 +5827,21 @@ TEST_F(WorldOpenRefusal, OwnerContinuationRunnerRefusesRosterBoundsAndExhaustedC
     EXPECT_EQ(DiskBytes(root), before);
 }
 
+TEST_F(WorldOpenRefusal, ServerAvatarsRecordTheLandTheyExploreWithAndWithoutRegions) {
+    for (const bool active_regions : {false, true}) {
+        SCOPED_TRACE(active_regions);
+        auto config = SnapshotRunnerConfig(RootString(), active_regions);
+        config.avatar_count = 1;
+        Server::ServerWorldRunner runner(config);
+        ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+        ASSERT_EQ(runner.RunFixedTicks(2).ticks_executed, 2u);
+        const auto column = world::ExploredAreaRecord::column_at(runner.Avatars()[0].position);
+        ASSERT_TRUE(column);
+        EXPECT_EQ(runner.Session()->GetExploredAreas().revision_at(*column),
+                  WorldSaveService::kTerrainGenerationRevision);
+    }
+}
+
 TEST_F(WorldOpenRefusal, OwnerContinuationRefusesStreamingPastTheCoordinateBound) {
     auto config = SnapshotRunnerConfig(RootString(), false);
     config.moving_anchor = true;

@@ -8,6 +8,7 @@
 #include "../containers/ContainerPersistence.h"
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
+#include "../core/Profiler.h"
 #include "../core/SystemConfig.h"
 #include "../game/RuntimeCheckpoint.h"
 #include "../persistence/DestructionPersistence.h"
@@ -78,6 +79,7 @@
 #include "../core/Log.h"
 #include "../fields/EnergyFieldState.h"
 #include "../persistence/CreatedWorldArtifacts.h"
+#include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SaveTransaction.h"
 #include "../persistence/SavedEnergyInput.h"
@@ -640,6 +642,7 @@ struct GameSession::LoadedWorldState {
     luminumbra::ai::CreatureSnapshot creatures;
     Containers::ContainerSnapshot containers;
     SimulatedTraceField trace_field;
+    ExploredAreaRecord explored_areas;
     Persistence::DestructionRoster destructibles;
     Destruction::FractureLibrary fractures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
@@ -2748,6 +2751,7 @@ void GameSession::ResetWorldSystems() {
     m_groundObjects.clear();
     m_fieldPages.clear();
     m_traceField.clear();
+    m_exploredAreas.clear();
     ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionalFieldView = nullptr;
@@ -3001,12 +3005,29 @@ CaptureCreatureTickAdmission(entt::registry& registry,
 } // namespace
 
 // Regional water runs after the tick's events and before its completed work is published.
+namespace {
+std::uint64_t CompletedUnits(std::span<const RegionWork> completed,
+                             std::uint64_t RegionWork::*units) {
+    std::uint64_t total = 0;
+    for (const auto& work : completed)
+        total += work.*units;
+    return total;
+}
+} // namespace
+
 void GameSession::UpdateRegionalWaterFromSimulation() {
     if (RegionalWaterEnabled() && m_waterSystem) {
         const auto anchors = RegionalWaterAnchors(m_replicatedSimulationAnchors,
                                                   m_activeRegionLedger.local_anchor());
-        m_waterSystem->UpdateRegionalFromSimulation(
-            m_registry, anchors, m_activeRegionLedger, m_regionSchedule, m_regionCompletedWork);
+        const auto update = [&] {
+            m_waterSystem->UpdateRegionalFromSimulation(
+                m_registry, anchors, m_activeRegionLedger, m_regionSchedule, m_regionCompletedWork);
+        };
+        m_simBudgetTelemetry.MeasureRegion(
+            luminumbra::simulation::SimRegionStage::RegionalWater,
+            m_regionSchedule.tick,
+            update,
+            [&] { return CompletedUnits(m_regionCompletedWork, &RegionWork::water_cells); });
     }
 }
 
@@ -3705,6 +3726,7 @@ void GameSession::RunWildlifeStages(
 std::uint32_t GameSession::TickSimulation(double frame_dt,
                                           bool defer_water_authority,
                                           SimulationTickTiming* timing) {
+    LUMIN_PROFILE_ZONE_N("Simulation");
     if (m_regionFault) {
         // No later tick will execute the queue.
         if (m_simulationCommands.PendingCount() != 0)
@@ -3784,6 +3806,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
         using Stage = luminumbra::simulation::SimBudgetStage;
         luminumbra::simulation::SimBudgetTelemetry::TickScope budget(m_simBudgetTelemetry,
                                                                      current_tick);
+        using RegionStage = luminumbra::simulation::SimRegionStage;
         if (m_activeRegionsEnabled)
             m_worldClock.set_tick(current_tick);
 
@@ -3803,7 +3826,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 if (id == "regions.sync") {
                     SyncCreatureRegionsWhen(m_activeRegionsEnabled);
                 } else if (id == "regions.schedule") {
-                    RunRegionScheduler(current_tick);
+                    if (!m_activeRegionsEnabled)
+                        return;
+                    m_simBudgetTelemetry.MeasureRegion(
+                        RegionStage::RegionSchedule,
+                        current_tick,
+                        [&] { RunRegionScheduler(current_tick); },
+                        [&] { return static_cast<std::uint64_t>(m_regionSchedule.due.size()); });
                 } else {
                     throw std::logic_error("Unknown activation task");
                 }
@@ -3846,7 +3875,17 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             });
 
             auto scheduled_fields = schedule.Boundary(schedule.field_preparation, [&] {
-                return PrepareScheduledFieldPages(current_tick);
+                if (!m_activeRegionsEnabled)
+                    return PrepareScheduledFieldPages(current_tick);
+                std::optional<FieldPageState> prepared;
+                m_simBudgetTelemetry.MeasureRegion(
+                    RegionStage::FieldPages,
+                    current_tick,
+                    [&] { prepared = PrepareScheduledFieldPages(current_tick); },
+                    [&] {
+                        return CompletedUnits(m_regionCompletedWork, &RegionWork::page_updates);
+                    });
+                return prepared;
             });
             auto* field_candidate = scheduled_fields ? &*scheduled_fields : nullptr;
             m_regionalFieldView = field_candidate;
@@ -3961,7 +4000,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                     if (field_candidate) {
                         m_activeRegionLedger.commit_owner_adoption();
                         m_fieldPages.adopt_weather_state(*field_candidate);
-                        m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));
+                        m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate),
+                                                           m_scheduledFieldBuffers);
                     }
                     m_regionalFieldView = nullptr;
                 } else if (id == "creatures.sync") {
@@ -4920,13 +4960,13 @@ std::optional<FieldPageState> GameSession::PrepareScheduledFieldPages(std::uint6
         }
     }
     const std::vector<RegionKey> page_participants(page_owners.begin(), page_owners.end());
-    const auto previous = m_fieldPages.scheduled_snapshot(page_participants);
-    if (due.empty() && previous.page_count() == 0 && !weather_due && !boundary_due)
-        return std::nullopt;
     // The candidate holds only the participating pages, so a tick copies a bounded snapshot rather
     // than the whole store. The live state stays untouched even if a later consumer or work
-    // publication fails; publication assigns the stepped pages back without allocating.
-    auto next = previous;
+    // publication fails, so it also serves as the sealed input; publication exchanges page nodes
+    // without allocating.
+    auto next = m_fieldPages.scheduled_candidate(page_participants, m_scheduledFieldBuffers);
+    if (due.empty() && next.page_count() == 0 && !weather_due && !boundary_due)
+        return std::nullopt;
     const auto seed = static_cast<std::uint64_t>(m_numericSeed);
     std::map<RegionKey, std::uint64_t> activation_work;
     // The schedule bounds this pass. Each owner has at most 22 x 22 ambient cells;
@@ -4937,13 +4977,16 @@ std::optional<FieldPageState> GameSession::PrepareScheduledFieldPages(std::uint6
         if (found == records.end() || found->second.state == RegionState::Frozen)
             continue;
         const auto initialized = m_fieldPages.owned_initialized_cells(owner);
+        if (initialized == FieldPageState::owned_cells(owner))
+            continue; // Fully seeded already; activation only ever adds cells.
         if (!next.activate_region(owner, seed, tick))
             throw std::runtime_error("Regional ambient activation refused");
         const auto added = next.owned_initialized_cells(owner) - initialized;
         if (added != 0)
             activation_work.emplace(owner, added);
     }
-    auto work = next.step_scheduled(records, due, seed, tick, &previous);
+    auto work =
+        next.step_scheduled(records, due, seed, tick, m_fieldPages, m_scheduledFieldBuffers);
     for (const auto& [owner, updates] : activation_work)
         work[owner] += updates;
     // A shared physical page can contain only frozen cells. It contributes no candidate work.
@@ -5723,6 +5766,7 @@ void GameSession::SetRegionSchedulerConfig(RegionSchedulerConfig config) {
     m_groundObjects.clear();
     m_fieldPages.clear();
     m_traceField.clear();
+    m_exploredAreas.clear();
     ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionSchedulerOverride = config;
@@ -5767,7 +5811,13 @@ void GameSession::LatchRegionFault(std::uint64_t tick, const std::string& messag
     RestoreAmbientFieldsAtTick(tick);
     LUMINUMBRA_CORE_ERROR("Region scheduler fault at tick {}: {}", tick, message);
 }
+void GameSession::RecordExploredAreas(std::span<const Vec3> players) {
+    for (const Vec3& player : players)
+        m_exploredAreas.visit(player, Persistence::WorldSaveService::kTerrainGenerationRevision);
+}
 void GameSession::SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking) {
+    // Flying players and worlds without regions explore land too.
+    RecordExploredAreas({&feet, 1});
     if (!m_activeRegionsEnabled || !walking) {
         return;
     }
@@ -5782,6 +5832,7 @@ void GameSession::SetLocalPlayerSimulationPosition(const Vec3& feet, bool walkin
     }
 }
 void GameSession::SetReplicatedSimulationAnchors(std::vector<Vec3> anchors) {
+    RecordExploredAreas(anchors);
     if (m_activeRegionsEnabled)
         m_replicatedSimulationAnchors = std::move(anchors);
 }
@@ -5802,6 +5853,7 @@ bool GameSession::SetHostSimulationAnchors(std::span<const Vec3> anchors) {
         !std::all_of(anchors.begin(), anchors.end(), ActiveRegionLedger::valid_anchor)) {
         return false;
     }
+    RecordExploredAreas(anchors);
     if (!m_replicatedSimulationAnchors) {
         std::vector<Vec3> prepared;
         prepared.reserve(Systems::PhysicsSystem::kSimulationOwnerBudget);
@@ -7765,14 +7817,16 @@ struct SavePayloadRemovals {
     bool creatures;
     bool containers;
     bool trace_fields;
+    bool explored_areas;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Six optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 6> members{{
+    // Seven optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 7> members{{
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
         {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
+        {removals.explored_areas, directory / Persistence::kExploredAreaPath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
@@ -7920,6 +7974,27 @@ bool PublishTraceFieldMember(const fs::path& save_dir,
         return true;
     return Persistence::WorldSaveService::write_member_bytes(
         save_dir, Persistence::kTraceFieldStatePath, bytes, errors);
+}
+
+bool ProtectExploredAreaMember(const fs::path& save_dir,
+                               bool remove,
+                               const std::string& bytes,
+                               std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Persistence::kExploredAreaPath}, errors);
+}
+
+bool PublishExploredAreaMember(const fs::path& save_dir,
+                               bool remove,
+                               const std::string& bytes,
+                               std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Persistence::kExploredAreaPath, errors);
+    return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
+                                save_dir, Persistence::kExploredAreaPath, bytes, errors);
 }
 
 bool LoadTraceFieldMemberForSession(const fs::path& save_dir,
@@ -8259,6 +8334,7 @@ struct GameSession::SaveSnapshot : SaveMetadata {
     std::string creature_bytes;
     std::string container_bytes;
     std::string trace_bytes;
+    std::string explored_bytes;
     std::string pending_bytes;
     ActiveRegionLedger m_activeRegionLedger;
     GroundObjectStore m_groundObjects;
@@ -8302,6 +8378,7 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         !PrepareTraceFieldSave(snapshot.trace_bytes) ||
         !snapshot.Capture(*this, snapshot.owner ? &*snapshot.owner : nullptr))
         return false;
+    snapshot.explored_bytes = Persistence::SerializeExploredAreas(m_exploredAreas);
 
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
@@ -8412,6 +8489,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         m_activeRegionsEnabled && stale(luminumbra::ai::kCreaturePath, creature_bytes);
     const bool remove_containers = stale(Containers::kContainerStatePath, container_bytes);
     const bool remove_traces = stale(Persistence::kTraceFieldStatePath, trace_bytes);
+    const bool remove_explored = stale(Persistence::kExploredAreaPath, explored_bytes);
     const bool remove_pending = m_activeRegionsEnabled &&
                                 stale(Persistence::SimulationPendingState::kMember, pending_bytes);
     std::error_code target_path_error;
@@ -8476,6 +8554,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         .creatures = remove_creatures,
         .containers = remove_containers,
         .trace_fields = remove_traces,
+        .explored_areas = remove_explored,
     };
     if (!AdmitSavePayloadRemovals(save_dir, removals)) {
         return false;
@@ -8511,7 +8590,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                               trace_bytes,
                               remove_pending,
                               pending_bytes,
-                              &errors))
+                              &errors) ||
+        !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors))
         return false;
     bool ok = true;
     if (write_chunks)
@@ -8536,7 +8616,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                                   container_bytes,
                                   remove_traces,
                                   trace_bytes,
-                                  &errors);
+                                  &errors) &&
+             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors);
     if (ok && write_fields)
         ok = prepared_fields.publish(save_dir, &errors);
     if (ok && prepared_energy.state.has_value()) {
@@ -9282,7 +9363,8 @@ bool GameSession::ReadPreparedWorldState(
             error.starts_with("inconsistent snapshot: aether_state.efs") ||
             error.find("Corrupt creature authority:") == 0 ||
             error.find("Corrupt container authority:") == 0 ||
-            error.find("Corrupt trace field:") == 0 ||
+            error.find("Corrupt trace field:") == 0 || error.find("Corrupt explored areas:") == 0 ||
+            error.find(Persistence::kExploredAreaPath) != std::string::npos ||
             error.find(Persistence::kTraceFieldStatePath) != std::string::npos ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
             error.find("Corrupt plant authority:") == 0;
@@ -9475,6 +9557,15 @@ bool GameSession::ReadPreparedWorldState(
         return false;
     if (!LoadTraceFieldMemberForSession(
             save_dir, stop, state.trace_field, state.input_refused, error)) {
+        return false;
+    }
+    if (!Persistence::ReadExploredAreaMember(
+            save_dir,
+            stop,
+            Persistence::WorldSaveService::kTerrainGenerationRevision,
+            state.explored_areas,
+            error)) {
+        state.input_refused = !stop.stop_requested();
         return false;
     }
 
@@ -9770,6 +9861,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     }
     m_fieldPages = std::move(saved.field_pages);
     m_traceField = std::move(saved.trace_field);
+    m_exploredAreas = std::move(saved.explored_areas);
     ClearTraceObserverState();
     m_renderCalendar = saved.render_calendar;
     const bool replace_weather = m_weatherSchedule || saved.weather_schedule;

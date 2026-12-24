@@ -6,6 +6,7 @@
 #include "../containers/ContainerPersistence.h"
 #include "../core/IntegerPrimitives.h"
 #include "../persistence/DestructionPersistence.h"
+#include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SavedInputLimits.h"
 #include "../persistence/SimulationPendingState.h"
@@ -160,7 +161,7 @@ private:
 // Empty optional members are framed too, so a failed owner cannot shift slots.
 struct CheckpointMembers {
     std::string metadata, ledger, plants, creatures, ground, fields, energy, pending, containers,
-        traces;
+        traces, explored;
 };
 struct CheckpointMemberSlot {
     const char* path;
@@ -187,7 +188,8 @@ constexpr CheckpointMemberSlot kMembers[] = {
     {Containers::kContainerStatePath,
      &CheckpointMembers::containers,
      Containers::kMaxPersistedBytes},
-    {P::kTraceFieldStatePath, &CheckpointMembers::traces, P::kMaxTraceFieldBytes}};
+    {P::kTraceFieldStatePath, &CheckpointMembers::traces, P::kMaxTraceFieldBytes},
+    {P::kExploredAreaPath, &CheckpointMembers::explored, P::kMaxExploredAreaBytes}};
 
 void CaptureCheckpointEntities(GameSession& host,
                                CheckpointMembers& members,
@@ -554,6 +556,8 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         members.traces = state.runtime.trace_fields;
         charge(members.traces.size() + state.runtime.trace_fields.size() +
                state.runtime.containers.size());
+        members.explored = P::SerializeExploredAreas(host.m_exploredAreas);
+        charge(members.explored.size());
         for (const auto& slot : kMembers) {
             const auto& member = members.*slot.value;
             RequireCheckpoint(member.size() <= slot.limit && (!slot.mandatory || !member.empty()),

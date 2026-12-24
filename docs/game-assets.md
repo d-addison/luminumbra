@@ -106,7 +106,7 @@ mesh level against the full-detail tree from every atlas direction and bakes a
 full-sphere atlas per shape for distant trees.
 
 A kit can replace the generated trees; see
-[Canopy qualification](parts-library.md#parts-canopy). The QA launcher uses the same content as the game. Generic
+[Canopy qualification](parts-library.md). The QA launcher uses the same content as the game. Generic
 renderer unit tests may use explicit synthetic inputs.
 
 Private audio recordings and Steam payloads are not included in public art packs.

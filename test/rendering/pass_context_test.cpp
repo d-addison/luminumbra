@@ -6976,8 +6976,7 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     ASSERT_TRUE(registry.create_texture("second", image));
     image.format = Rhi::StorageFormat::RG16F;
     ASSERT_TRUE(registry.create_texture("velocity", image));
-    image.internal_format = GL_R32F;
-    image.format = GL_RED;
+    image.format = Rhi::StorageFormat::R32F;
     ASSERT_TRUE(registry.create_texture("first_depth", image));
     ASSERT_TRUE(registry.create_texture("second_depth", image));
     const auto bound = HistoryStorageBound(8, 6, 1.0f, 2);
@@ -7026,6 +7025,40 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     EXPECT_EQ(after.allocations, baseline.allocations + 1);
     ASSERT_TRUE(registry.resize_texture("velocity", image.width, image.height));
     EXPECT_EQ(registry.history_storage().allocations, after.allocations + 1);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(HistoryStorageGl, DepthHistoryTargetsKeepFullFloatPrecision) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    const auto depth = Rhi::create_color(registry,
+                                         "depth",
+                                         {4, 2},
+                                         Rhi::ColorFormat::R32,
+                                         Rhi::Sampling::Nearest,
+                                         "depth",
+                                         Rhi::ColorUse::History);
+    ASSERT_TRUE(registry.valid(depth));
+    const auto* desc = registry.owned_texture_desc("depth");
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->format, Rhi::StorageFormat::R32F);
+    EXPECT_EQ(registry.history_storage().texture_bytes, 4u * 2u * 4u);
+    const auto image = Rhi::Gl::Resources::name(registry, depth);
+    GLint format = 0;
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    EXPECT_EQ(format, GL_R32F);
+    // Half precision rounds this device depth to 1, which would hide the difference.
+    constexpr float kDepth = 0.99999F;
+    const auto target = Rhi::create_color_target(registry, "target", "depth", "target");
+    ASSERT_TRUE(registry.valid(target));
+    glClearNamedFramebufferfv(Rhi::Gl::Resources::name(registry, target), GL_COLOR, 0, &kDepth);
+    std::array<float, 4 * 2> pixels{};
+    glGetTextureImage(
+        image, 0, GL_RED, GL_FLOAT, static_cast<GLsizei>(sizeof(pixels)), pixels.data());
+    for (const float pixel : pixels)
+        EXPECT_EQ(pixel, kDepth);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

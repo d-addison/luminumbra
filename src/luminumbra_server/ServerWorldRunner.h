@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "RegionalCadenceWorkload.h"
+#include "ServerStageTelemetry.h"
 #include "TerrainEditRoster.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -235,6 +236,18 @@ struct ServerTickTiming {
         activation_ms += wait_ms;
     }
 
+    // In ServerStage order. The terminal checkpoint is not a per-tick stage.
+    [[nodiscard]] ServerStageMs StageTotals() const {
+        return {physics_ms,
+                simulation_ms,
+                body_step_ms,
+                terrain_ms,
+                water_ms,
+                activation_ms,
+                replication_ms,
+                autosave_ms};
+    }
+
     [[nodiscard]] double OtherMs(double wall_ms) const {
         return std::max(0.0,
                         wall_ms - physics_ms - simulation_ms - body_step_ms - terrain_ms -
@@ -244,6 +257,7 @@ struct ServerTickTiming {
 
 struct ServerTickReport {
     ServerTickTiming timing;
+    ServerStageTelemetry stage_telemetry;
     std::optional<RegionalCadenceDiagnostics> regional_cadence;
     std::uint64_t ticks_executed = 0;
     std::uint64_t frames_executed = 0;
@@ -511,6 +525,7 @@ public:
 private:
     void CollectAutosave(ServerTickReport& report, bool wait);
     void ServiceAutosave(ServerTickReport& report, std::uint64_t tick);
+    [[nodiscard]] ServerStageWork MeasureStageWork(std::uint64_t tick) const;
     bool PrepareBodyPlan();
     bool SpawnBody(const World::PlayerAvatar& avatar);
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;

@@ -325,6 +325,7 @@ class MenuCaptureEvaluation:
             content_ready = cpp_expression(self.content.group(1), **{
                 "previewState.capture_document_ready": document,
                 "app.menu.menu_backdrop_active": False, "scenic": False,
+                "app.menu.live_background": True,
                 "expects_preview": preview, "previewActive": preview,
                 "worldgenPreview": preview, "worldgenPreview->world_ready()": ready,
                 "worldgenPreview->candidate_ready()": ready if candidate_ready is None else candidate_ready,
@@ -3163,6 +3164,7 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(fragment, content)
         ready = {"previewState.capture_document_ready": True,
                  "app.menu.menu_backdrop_active": False, "scenic": False,
+                "app.menu.live_background": True,
                  "previewActive": True, "expects_preview": True, "worldgenPreview": True,
                  "worldgenPreview->world_ready()": True,
                  "worldgenPreview->candidate_ready()": True,

@@ -276,6 +276,7 @@ include(cmake/diligent.cmake)
 # INTERFACE target (empty + no fetch when LUMINUMBRA_ENABLE_TRACY=OFF, the default),
 # so gate/release builds are byte-identical. Must precede the target subdirectories.
 include(cmake/tracy.cmake)
+include(cmake/pix.cmake)
 
 # 1. Add the tools subdirectory so the asset_processor target is created.
 add_subdirectory(tools)
@@ -484,9 +485,10 @@ include(cmake/first_party_exceptions.cmake)
 if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   target_compile_definitions(luminumbra_server_app PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
-  install(TARGETS luminumbra_client_app luminumbra_server_app
+  install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
   install(FILES config/game-asset-packs.json DESTINATION config)
+  install(FILES config/luminumbra-directory.service DESTINATION config)
   install(FILES tools/assets/acquire.py DESTINATION tools/assets)
   # Install only manifest-listed files, with no OPTIONAL rules for partial packs.
   foreach(_binary_asset_file IN LISTS _binary_asset_files)

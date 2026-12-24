@@ -29,8 +29,7 @@ SessionProtocol CurrentSessionProtocol() {
 
 ProtocolVerdict NegotiateSessionProtocol(const SessionProtocol& local,
                                          const SessionProtocol& peer) {
-    if ((local.frozen() || peer.frozen()) &&
-        (local.major != peer.major || local.minor != peer.minor)) {
+    if (!EngineVersionsInteroperate(local, peer)) {
         return {false,
                 "Engine version mismatch (local " + VersionText(local) + ", peer " +
                     VersionText(peer) + "). Matching major and minor versions required."};

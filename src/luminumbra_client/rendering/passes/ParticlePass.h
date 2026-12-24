@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../FallFrame.h"
+#include "../ParticleQuota.h"
 #include "../RenderContext.h"
 #include "../RenderFrameTypes.h"
 #include "../RenderResourceRegistry.h"
@@ -135,6 +136,12 @@ public:
         bool loaded = false;
     };
 
+    // One instance prepared outside the pool, with its previous world position.
+    struct EffectInstance {
+        InstanceRecord record{};
+        HistoryRecord history{};
+    };
+
     // Sim-deterministic emitter descriptor: the snapshot surface for the gate.
     // POD, trivially serializable byte-for-byte. NOTHING here depends on render
     // time or particle motion.
@@ -224,6 +231,18 @@ public:
     static constexpr uint32_t kInvalidEmitter = 0xFFFFFFFFu;
     uint32_t add_emitter(const std::filesystem::path& json_path, const glm::vec3& world_origin);
     void clear_emitters();
+    // Seeds the spawn pattern of every present and later emitter from the world,
+    // so equal worlds and time steps produce equal frames. Repeating the same
+    // seed is a no-op. Without it emitters keep the fixed fallback stream.
+    void set_world_seed(uint64_t world_seed);
+    // Replaces the host instances drawn by the next update() and by that update
+    // only, so an effect that stops submitting cannot leave stale instances.
+    // Lit dust (rotation -128) needs the ambient motes emitter to be registered.
+    void set_effect_instances(std::span<const EffectInstance> instances);
+    // Live population and refusals per category for the most recent update.
+    const ParticleQuotaTelemetry& quota_telemetry() const {
+        return m_quota;
+    }
     // Remove the previous world's waterfall spray and its live particles,
     // preserving other emitters and their particle/template indices.
     void clear_waterfall_spray();
@@ -358,6 +377,7 @@ private:
         float authored_rise = 0.0f;
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
+        ParticleCategory category = ParticleCategory::Authored;
         std::size_t waterfall_site = kInvalidEmitter;
     };
 
@@ -371,6 +391,7 @@ private:
         uint32_t emitter_index = 0;
         bool alive = false;
         bool has_prev_pos = false;
+        ParticleCategory category = ParticleCategory::Authored;
     };
 
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
@@ -378,7 +399,16 @@ private:
     void retire_switched_precipitation();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.
-    void spawn_splash_burst(const glm::vec3& world_pos, int count, ActiveEmitter& splash_template);
+    void spawn_splash_burst(const glm::vec3& world_pos,
+                            int count,
+                            ActiveEmitter& splash_template,
+                            ParticleCategory category);
+    // Takes the slot of the next new particle, or kMaxInstances with a recorded
+    // refusal of `remaining` particles when the category has no room.
+    std::size_t claim_slot(ParticleCategory category, uint32_t remaining);
+    void release_slot(std::size_t slot);
+    void append_effect_instances(InstanceRecord* records, HistoryRecord* history);
+    void report_new_refusals();
 
     std::unique_ptr<Shader> m_shader;
     std::unique_ptr<Shader> m_geometry_shader;
@@ -397,6 +427,12 @@ private:
     std::size_t m_update_slot_visits = 0;
     std::size_t m_ring_head = 0; // next write slot
     std::size_t m_live_count = 0;
+
+    ParticleQuotaTelemetry m_quota;
+    std::array<bool, static_cast<std::size_t>(ParticleCategory::Count)> m_refusal_reported{};
+    std::vector<EffectInstance> m_effect_instances;
+    bool m_world_seeded = false;
+    uint64_t m_world_seed = 0;
 
     // Per-frame instance count actually written to the mapping.
     std::size_t m_frame_instance_count = 0;

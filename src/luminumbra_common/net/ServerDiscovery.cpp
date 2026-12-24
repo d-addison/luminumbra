@@ -6,9 +6,8 @@
 #include <utility>
 
 namespace Luminumbra::Net {
-namespace {
-bool ValidName(std::string_view name) {
-    if (name.empty() || name.size() > 64 || name.front() == ' ' || name.back() == ' ')
+bool ValidDiscoveryText(std::string_view name, std::size_t limit) {
+    if (name.empty() || name.size() > limit || name.front() == ' ' || name.back() == ' ')
         return false;
     while (!name.empty()) {
         const auto lead = static_cast<unsigned char>(name.front());
@@ -39,6 +38,7 @@ bool ValidName(std::string_view name) {
     return true;
 }
 
+namespace {
 bool ValidLabel(std::string_view text, std::size_t limit) {
     constexpr std::string_view allowed =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:";
@@ -53,18 +53,47 @@ DiscoveryIdentity PublicIdentity(const HelloMsg& hello) {
             hello.tick_rate_hz,
             hello.preset,
             hello.system_config_identity,
-            hello.preset_content_hash};
+            hello.preset_content_hash,
+            hello.protocol};
+}
+
+ServerMismatch CompareDiscoveryIdentity(const DiscoveryIdentity& local,
+                                        const DiscoveryIdentity& server) {
+    if (local.protocol_version != server.protocol_version ||
+        local.protocol.replication_protocol_version !=
+            server.protocol.replication_protocol_version ||
+        !EngineVersionsInteroperate(local.protocol, server.protocol))
+        return ServerMismatch::Protocol;
+    if (local.protocol.mod_set_identity != server.protocol.mod_set_identity)
+        return ServerMismatch::Mods;
+    if (local.tick_rate_hz != server.tick_rate_hz)
+        return ServerMismatch::TickRate;
+    if (local.system_config_identity != server.system_config_identity)
+        return ServerMismatch::Configuration;
+    return local.seed == server.seed && local.preset == server.preset &&
+                   local.preset_content_hash == server.preset_content_hash
+               ? ServerMismatch::None
+               : ServerMismatch::World;
 }
 
 namespace DiscoveryWire {
 bool ValidIdentity(const DiscoveryIdentity& identity) {
-    return identity.protocol_version != 0 && identity.tick_rate_hz != 0 &&
-           ValidLabel(identity.preset, 64) && ValidLabel(identity.system_config_identity, 64) &&
+    return identity.protocol_version != 0 && identity.protocol.replication_protocol_version != 0 &&
+           identity.tick_rate_hz != 0 && ValidLabel(identity.preset, 64) &&
+           ValidLabel(identity.system_config_identity, 64) &&
            ValidLabel(identity.preset_content_hash, 128);
 }
 
 bool ReadIdentity(std::string_view input, DiscoveryIdentity& identity) {
-    if (!Number(Take(input), identity.protocol_version) || !Number(Take(input), identity.seed) ||
+    auto& protocol = identity.protocol;
+    if (!Number(Take(input), identity.protocol_version))
+        return false;
+    // An absent dot is an empty number, so all three parts are required.
+    auto version = Take(input);
+    if (!Number(Take(version, '.'), protocol.major) ||
+        !Number(Take(version, '.'), protocol.minor) || !Number(version, protocol.patch) ||
+        !Number(Take(input), protocol.replication_protocol_version) ||
+        !Number(Take(input), protocol.mod_set_identity) || !Number(Take(input), identity.seed) ||
         !Number(Take(input), identity.tick_rate_hz))
         return false;
     identity.preset = Take(input);
@@ -74,7 +103,11 @@ bool ReadIdentity(std::string_view input, DiscoveryIdentity& identity) {
 }
 
 std::string WriteIdentity(const DiscoveryIdentity& identity) {
-    return std::to_string(identity.protocol_version) + '\t' + std::to_string(identity.seed) + '\t' +
+    const auto& protocol = identity.protocol;
+    return std::to_string(identity.protocol_version) + '\t' + std::to_string(protocol.major) + '.' +
+           std::to_string(protocol.minor) + '.' + std::to_string(protocol.patch) + '\t' +
+           std::to_string(protocol.replication_protocol_version) + '\t' +
+           std::to_string(protocol.mod_set_identity) + '\t' + std::to_string(identity.seed) + '\t' +
            std::to_string(identity.tick_rate_hz) + '\t' + identity.preset + '\t' +
            identity.system_config_identity + '\t' + identity.preset_content_hash;
 }
@@ -98,30 +131,44 @@ bool ValidDiscoveryEndpoint(std::string_view endpoint) {
 }
 
 bool ValidAdvertisement(const ServerAdvertisement& server) {
-    return ValidDiscoveryEndpoint(server.endpoint) && ValidName(server.name) &&
-           server.max_players != 0 && server.players <= server.max_players &&
+    return ValidDiscoveryEndpoint(server.endpoint) &&
+           ValidDiscoveryText(server.name, kMaxServerNameBytes) &&
+           ValidDiscoveryText(server.world, kMaxWorldNameBytes) && server.max_players != 0 &&
+           server.players <= server.max_players && server.bots <= server.players &&
+           (server.admission == ServerAdmission::AcceptingNew ||
+            server.admission == ServerAdmission::ReturningOnly) &&
            DiscoveryWire::ValidIdentity(server.identity);
 }
 
 std::string EncodeBeacon(const ServerAdvertisement& server) {
     if (!ValidAdvertisement(server))
         return {};
-    return "LUM1\t" + server.endpoint + '\t' + server.name + '\t' + std::to_string(server.players) +
-           '\t' + std::to_string(server.max_players) + '\t' +
+    return "LUM2\t" + server.endpoint + '\t' + server.name + '\t' + server.world + '\t' +
+           std::to_string(server.players) + '\t' + std::to_string(server.max_players) + '\t' +
+           std::to_string(server.bots) + '\t' +
+           (server.admission == ServerAdmission::AcceptingNew ? 'N' : 'R') + '\t' +
            DiscoveryWire::WriteIdentity(server.identity) + '\n';
 }
 
 std::optional<ServerAdvertisement> DecodeBeacon(std::string_view datagram) {
     using namespace DiscoveryWire;
     if (datagram.empty() || datagram.size() > kMaxBeaconBytes || datagram.back() != '\n' ||
-        Take(datagram) != "LUM1")
+        Take(datagram) != "LUM2")
         return std::nullopt;
     datagram.remove_suffix(1);
     ServerAdvertisement server;
     server.endpoint = Take(datagram);
     server.name = Take(datagram);
+    server.world = Take(datagram);
     if (!Number(Take(datagram), server.players) || !Number(Take(datagram), server.max_players) ||
-        !ReadIdentity(datagram, server.identity) || !ValidAdvertisement(server))
+        !Number(Take(datagram), server.bots))
+        return std::nullopt;
+    const auto admission = Take(datagram);
+    if (admission != "N" && admission != "R")
+        return std::nullopt;
+    server.admission =
+        admission == "N" ? ServerAdmission::AcceptingNew : ServerAdmission::ReturningOnly;
+    if (!ReadIdentity(datagram, server.identity) || !ValidAdvertisement(server))
         return std::nullopt;
     return server;
 }
@@ -148,6 +195,13 @@ void LanDiscovery::Prune(std::uint64_t now_ms) {
     std::erase_if(m_hosts, [this](const auto& entry) {
         return m_now - entry.second.received_ms >= kLanLifetimeMs;
     });
+}
+
+std::optional<std::uint64_t> LanDiscovery::LastHeardMs(const std::string& endpoint) const {
+    const auto found = m_hosts.find(endpoint);
+    if (found == m_hosts.end())
+        return std::nullopt;
+    return found->second.received_ms;
 }
 
 std::vector<ServerAdvertisement> LanDiscovery::Snapshot(std::uint64_t now_ms) {

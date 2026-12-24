@@ -5,19 +5,32 @@ include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 add_library(luminumbra_discovery STATIC
     net/ServerDiscovery.cpp
     net/DirectoryService.cpp
+    net/DirectoryExchange.cpp
+    net/DiscoveryHost.cpp
+    net/DiscoverySocket.cpp
+    net/ServerBrowser.cpp
 )
 target_include_directories(luminumbra_discovery PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(luminumbra_discovery PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(WIN32)
+    target_link_libraries(luminumbra_discovery PUBLIC ws2_32)
+endif()
 luminumbra_configure_first_party_target(luminumbra_discovery)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(luminumbra_directory net/DirectoryMain.cpp)
-    target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
-    luminumbra_configure_first_party_target(luminumbra_directory)
-endif()
+add_executable(luminumbra_directory net/DirectoryMain.cpp)
+target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
+luminumbra_configure_first_party_target(luminumbra_directory)
+
+# Ed25519 for mod package signatures; see vendor/monocypher/README.md.
+set(_monocypher "${CMAKE_SOURCE_DIR}/vendor/monocypher")
+add_library(luminumbra_monocypher OBJECT
+    "${_monocypher}/monocypher.c" "${_monocypher}/monocypher-ed25519.c")
+target_include_directories(luminumbra_monocypher SYSTEM PUBLIC "${_monocypher}")
+set_target_properties(luminumbra_monocypher PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Create the static library with all its source files at once.
-add_library(luminumbra_common STATIC ${COMMON_SOURCES})
+add_library(luminumbra_common STATIC ${COMMON_SOURCES} $<TARGET_OBJECTS:luminumbra_monocypher>)
+set_property(SOURCE mods/ModSignature.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_monocypher}")
 set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Composed hosts use the same implementations that standalone hosts import.
 target_link_libraries(luminumbra_common PRIVATE
@@ -109,8 +122,8 @@ target_include_directories(luminumbra_common SYSTEM PUBLIC
 )
 
 target_link_libraries(luminumbra_common PUBLIC
-    luminumbra_discovery
     luminumbra_profiler
+    luminumbra_discovery
     entt
     Jolt
     nlohmann_json

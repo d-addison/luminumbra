@@ -98,7 +98,7 @@ TEST(SinglePortHostClientIntegration, ClientsFanIntoHelloDeclaredIdsOrderIndepen
 
     // ONE listen socket on an OS-assigned ephemeral port (no fixed port -> no collision/flake).
     TcpListener listener;
-    if (!listener.Listen(/*port=*/0, /*backlog=*/kNumClients + 4)) {
+    if (!listener.Listen(/*port=*/0, /*backlog=*/kNumClients + 4, "127.0.0.1")) {
         GTEST_SKIP() << "TCP loopback listen unavailable on this platform";
     }
     ASSERT_TRUE(listener.IsListening());
