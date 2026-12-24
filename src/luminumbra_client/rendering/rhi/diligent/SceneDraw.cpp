@@ -158,9 +158,8 @@ bool FullscreenDevice::scene_target(const SceneDraw& draw, Step& step) {
             return refuse("the outputs of a window draw are not valid");
         if (!window_.color)
             return refuse("there is no Vulkan window");
-        if (deep)
-            return refuse("the window has no depth image");
         colors[0] = window_.color;
+        depth = window_.depth;
     } else if (target.framebuffer && target.framebuffer == draw.resources.fbo("gbuffer_fbo")) {
         constexpr std::array keys{"gbuffer_position",
                                   "gbuffer_normal",

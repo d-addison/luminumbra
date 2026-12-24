@@ -367,6 +367,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/VulkanClient.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterfallDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/LineDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Window.cpp
 )
 

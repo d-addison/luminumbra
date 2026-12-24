@@ -1211,7 +1211,7 @@ bool FullscreenDevice::copy_color(const RenderResourceRegistry&,
                                   TargetHandle source,
                                   TextureHandle destination,
                                   Extent extent) {
-    const auto* target = images_.find(source);
+    const auto* target = output(source, !source);
     Steps steps;
     if (!copy_image(target ? target->color.RawPtr() : nullptr,
                     extent,

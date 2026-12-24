@@ -49,7 +49,8 @@ FIXED = {
                     "Overlay ShadowDraw"),
     "sky": "Dome Composite",
     "other": ("AtlasBake DecalDraw DecalBoxes Presentation ClearColor Deferred Resolve UiDraw "
-              "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw ImGuiBackend"),
+              "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw LineDraw "
+              "ImGuiBackend"),
 }
 
 # In source order, including repeat submissions. The second column names the
@@ -104,6 +105,8 @@ PRODUCERS = {
     "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],
     "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
+    "rhi/gl/LoadingDraw.cpp": [("draw_lines", "LoadingDraw")],
+    "rhi/gl/ImGuiOverlay.cpp": [("draw_ui", "UiDraw")],
 }
 
 # A shared GL helper can submit several kinds of command. Keep all owners here.

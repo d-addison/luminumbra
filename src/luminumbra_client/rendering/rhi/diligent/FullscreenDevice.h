@@ -596,6 +596,7 @@ private:
     bool draw_impostors(const ImpostorDraw&) override;
     bool draw_terrain(const TerrainDraw&) override;
     bool draw_region(const RegionMesh&, u32 count) override;
+    bool draw_lines(const LineDraw&) override;
     bool draw_glass(const GlassAccum&) override;
     bool resolve_glass(const GlassResolve&) override;
 

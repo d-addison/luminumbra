@@ -2,14 +2,18 @@
 #include "../../AttributedGl.h"
 #include "../../Camera.h"
 #include "../../Shader.h"
+#include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
+#include "core/Log.h"
 
 #include <array>
 #include <cstddef>
 #include <glad/glad.h>
 #include <limits>
 #include <utility>
+#include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -81,6 +85,10 @@ struct LoadingDraw::Storage {
     std::unique_ptr<Shader> shader;
     GLuint vao = 0, vertex = 0, element = 0, instance = 0;
     GLsizei count = 0;
+    // Without OpenGL each draw brings its own buffers, and only the instances are kept.
+    bool other_device = false;
+    std::vector<LoadingInstance> kept;
+    bool refused = false;
 
     ~Storage() {
         if (vao)
@@ -100,6 +108,13 @@ bool LoadingDraw::startup(const std::filesystem::path& root_path) {
     next->shader = std::make_unique<Shader>(
         (root_path / "res/shaders/loading_hologram.vert").string().c_str(),
         (root_path / "res/shaders/loading_hologram.frag").string().c_str());
+    if (without_opengl()) {
+        if (!next->shader->IsValid())
+            return false;
+        next->other_device = true;
+        storage_ = std::move(next);
+        return true;
+    }
     if (!Gl::program_name(next->shader->handle()))
         return false;
 
@@ -143,6 +158,10 @@ void LoadingDraw::shutdown() {
 bool LoadingDraw::upload(std::span<const LoadingInstance> instances) {
     if (!storage_)
         return false;
+    if (storage_->other_device) {
+        storage_->kept.assign(instances.begin(), instances.end());
+        return true;
+    }
     storage_->count = 0;
     if (instances.empty())
         return true;
@@ -155,15 +174,30 @@ bool LoadingDraw::upload(std::span<const LoadingInstance> instances) {
 }
 
 void LoadingDraw::draw(const Camera& camera, float time) const {
-    if (!storage_ || !storage_->count || !Gl::program_name(storage_->shader->handle()))
+    if (!storage_)
+        return;
+    const auto& shader = *storage_->shader;
+    const auto set_parameters = [&] {
+        shader.setMat4("projection", camera.GetProjectionMatrix(1280, 720));
+        shader.setMat4("view", camera.GetViewMatrix());
+        shader.setFloat("u_time", time);
+        shader.setVec3("u_viewPos", camera.Position);
+    };
+    if (storage_->other_device) {
+        if (storage_->kept.empty())
+            return;
+        set_parameters();
+        const LineDraw lines{shader.handle(), vertices, indices, storage_->kept};
+        if (!current_device().graphics().draw_lines(lines) &&
+            !std::exchange(storage_->refused, true))
+            LUMINUMBRA_CORE_ERROR("The loading screen could not be drawn");
+        return;
+    }
+    if (!storage_->count || !Gl::program_name(shader.handle()))
         return;
     LoadingState state;
-    const auto& shader = *storage_->shader;
     shader.use();
-    shader.setMat4("projection", camera.GetProjectionMatrix(1280, 720));
-    shader.setMat4("view", camera.GetViewMatrix());
-    shader.setFloat("u_time", time);
-    shader.setVec3("u_viewPos", camera.Position);
+    set_parameters();
     glBindVertexArray(storage_->vao);
     AttributedGl::Submit(glDrawElementsInstanced,
                          GLenum{GL_LINES},

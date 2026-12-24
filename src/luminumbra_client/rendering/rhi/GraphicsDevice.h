@@ -248,6 +248,7 @@ struct Blit {
 struct ComputeDispatch;
 struct SceneDraw;
 struct ShadowDraw;
+struct LineDraw;
 struct ParticleDraw;
 struct WaterfallDraw;
 struct WaterDraw;
@@ -306,6 +307,7 @@ public:
     [[nodiscard]] virtual bool dispatch(const ComputeDispatch& command) = 0;
     [[nodiscard]] virtual bool present(const Blit& blit) = 0;
     [[nodiscard]] virtual bool copy_depth(const Blit& blit, bool already_copied) = 0;
+    // Without a source it reads the window, on a device that has no OpenGL.
     [[nodiscard]] virtual bool
     copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
     [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
@@ -333,6 +335,10 @@ public:
     // OpenGL draws its regions itself.
     [[nodiscard]] virtual bool draw_region(const RegionMesh&, u32 count) {
         (void)count;
+        return false;
+    }
+    // The lines of the loading screen, to the window. OpenGL draws them itself.
+    [[nodiscard]] virtual bool draw_lines(const LineDraw&) {
         return false;
     }
     [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
