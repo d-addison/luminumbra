@@ -1,9 +1,13 @@
 #pragma once
 
+#include "../body/RockSolids.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "TerrainCollision.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <optional>
 
 namespace Luminumbra::World {
 
@@ -32,6 +36,83 @@ inline bool ViableSpawn(const Systems::SHIELD_WorldSystem& world, float x, float
         }
     }
     return true;
+}
+
+// Whether a standing body with these feet and this half width overlaps a kit rock. It tests the
+// boxes that stop the body controller, and the round shapes that they stand for.
+inline bool
+RockBlocks(const Systems::SHIELD_WorldSystem& world, const Vec3& feet, float half_width) {
+    constexpr float kHeight = 1.8f;
+    constexpr float kSkin = 0.05f; // A body may stand on a rock.
+    const int column_x = static_cast<int>(std::floor(feet.x / static_cast<float>(CHUNK_SIZE_X)));
+    const int column_z = static_cast<int>(std::floor(feet.z / static_cast<float>(CHUNK_SIZE_Z)));
+    const auto overlaps = [&](const ::luminumbra::body::ColumnRocks& rocks, float x, float z) {
+        return std::ranges::any_of(rocks.poses, [&](const ::luminumbra::body::RockPose& pose) {
+            const float dx = x - pose.origin.x;
+            const float dz = z - pose.origin.z;
+            const float c = std::cos(pose.yaw);
+            const float s = std::sin(pose.yaw);
+            const float part_x = c * dx - s * dz;
+            const float part_z = s * dx + c * dz;
+            return std::ranges::any_of((*rocks.shapes)[pose.shape].solids, [&](const auto& solid) {
+                using Kind = ::luminumbra::body::RockSolid::Kind;
+                const auto box = ::luminumbra::body::BoxOf(solid);
+                const Vec3 center = box.center * pose.scale;
+                const Vec3 extent = box.half_extents * pose.scale;
+                const float middle = pose.origin.y + center.y;
+                if (feet.y + kSkin >= middle + extent.y || feet.y + kHeight <= middle - extent.y)
+                    return false;
+                const float away_x = std::abs(part_x - center.x);
+                const float away_z = std::abs(part_z - center.z);
+                const bool round = solid.kind == Kind::Sphere || solid.kind == Kind::Capsule;
+                return (away_x < extent.x + half_width && away_z < extent.z + half_width) ||
+                       (round &&
+                        std::hypot(away_x, away_z) < solid.radius * pose.scale + half_width);
+            });
+        });
+    };
+    for (int z = column_z - 1; z <= column_z + 1; ++z) {
+        for (int x = column_x - 1; x <= column_x + 1; ++x) {
+            const auto rocks = world.collision_rocks(x, z);
+            if (rocks && overlaps(*rocks,
+                                  feet.x - static_cast<float>(x * CHUNK_SIZE_X),
+                                  feet.z - static_cast<float>(z * CHUNK_SIZE_Z)))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Where a player whose feet would be inside a kit rock stands instead: the first free, dry and
+// walkable ground around it, in a fixed order. Empty when nothing is in the way, and always
+// without a kit. Host and clients hold the same rocks, so they agree on the place.
+inline std::optional<Vec3> GroundClearOfRocks(const Systems::SHIELD_WorldSystem& world,
+                                              const Vec3& feet) {
+    constexpr int kReach = 32;
+    if (world.rock_field_digest() == 0 || !std::isfinite(feet.y) ||
+        !Systems::SHIELD_WorldSystem::ValidWaterPosition(feet.x, feet.z) ||
+        !RockBlocks(world, feet, 0.3f))
+        return std::nullopt;
+    std::optional<Vec3> dry_or_not;
+    for (int r = 1; r <= kReach; ++r) {
+        for (int j = -r; j <= r; ++j) {
+            for (int i = -r; i <= r; ++i) {
+                if (std::max(std::abs(i), std::abs(j)) != r)
+                    continue;
+                Vec3 ground{feet.x + static_cast<float>(i), 0, feet.z + static_cast<float>(j)};
+                ground.y = world.GetTerrainHeightAt(ground.x, ground.z);
+                // Spawns drop a player from a little above the ground.
+                if (RockBlocks(world, ground, 0.6f) ||
+                    RockBlocks(world, ground + Vec3(0, 0.3f, 0), 0.6f))
+                    continue;
+                if (ViableSpawn(world, ground.x, ground.z))
+                    return ground;
+                if (!dry_or_not)
+                    dry_or_not = ground;
+            }
+        }
+    }
+    return dry_or_not;
 }
 
 inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {

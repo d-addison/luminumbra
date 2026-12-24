@@ -44,6 +44,7 @@
 #include "luminumbra_common/world/RockField.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
+#include "luminumbra_common/world/TerrainSpawn.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "luminumbra_server/HeavyComparison.h"
 #include "luminumbra_server/ServerCliOptions.h"
@@ -797,6 +798,92 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
         }
     }
     EXPECT_EQ(DiskBytes(save), original);
+}
+
+TEST_F(WorldOpenRefusal, NobodySpawnsInsideAKitRock) {
+    luminumbra::body::RockShape shape;
+    shape.solids.push_back({.center = {0, 1, 0}, .half_extents = {1, 1, 1}});
+    shape.height = 2;
+    const auto rocks =
+        std::make_shared<const std::vector<luminumbra::body::RockShape>>(std::vector{shape});
+    const auto open = [&](GameSession& session, bool kit) {
+        session.SetRootPath(RootString());
+        session.SetJobSystem(&jobs);
+        if (kit)
+            session.SetRockFieldSource(Luminumbra::World::WorldRockFields(rocks));
+    };
+    constexpr float kEye = 1.8f * 0.95f;
+    const auto blocked = [](GameSession& session, const Luminumbra::Vec3& eye) {
+        return Luminumbra::World::RockBlocks(
+            *session.GetWorldSystem(), eye - Luminumbra::Vec3(0, kEye, 0), 0.3f);
+    };
+
+    GameSession host;
+    GameSession peer;
+    GameSession plain;
+    open(host, true);
+    open(peer, true);
+    open(plain, false);
+    ASSERT_TRUE(host.CreateWorld("Host", "1337", "default"));
+    ASSERT_TRUE(peer.CreateWorld("Peer", "1337", "default"));
+    ASSERT_TRUE(plain.CreateWorld("Plain", "1337", "default"));
+    const auto created = host.GetMetadata().spawnPoint;
+    EXPECT_FALSE(blocked(host, created));
+    host.SetSpawnPoint(created);
+    EXPECT_EQ(host.GetMetadata().spawnPoint, created);
+
+    std::optional<Luminumbra::Vec3> inside;
+    for (int z = -16; z <= 16 && !inside; ++z) {
+        for (int x = -16; x <= 16 && !inside; ++x) {
+            const auto column = host.GetWorldSystem()->collision_rocks(x, z);
+            if (!column)
+                continue;
+            const auto& origin = column->poses.front().origin;
+            inside = Luminumbra::Vec3(static_cast<float>(x) * 16 + origin.x,
+                                      origin.y + 0.5f + kEye,
+                                      static_cast<float>(z) * 16 + origin.z);
+        }
+    }
+    ASSERT_TRUE(inside);
+    ASSERT_TRUE(blocked(host, *inside));
+
+    host.SetSpawnPoint(*inside);
+    peer.SetSpawnPoint(*inside);
+    plain.SetSpawnPoint(*inside);
+    const auto moved = host.GetMetadata().spawnPoint;
+    EXPECT_FALSE(blocked(host, moved));
+    EXPECT_LT(glm::distance(moved, *inside), 48.0f);
+    EXPECT_NEAR(
+        moved.y, host.GetWorldSystem()->GetTerrainHeightAt(moved.x, moved.z) + 1.95f, 1e-3f);
+    EXPECT_EQ(peer.GetMetadata().spawnPoint, moved);
+    EXPECT_EQ(plain.GetMetadata().spawnPoint, *inside); // nothing changes without a kit
+    host.SetSpawnPoint(moved);
+    EXPECT_EQ(host.GetMetadata().spawnPoint, moved);
+
+    // The client's own body uses the same rule.
+    const auto feet = *inside - Luminumbra::Vec3(0, kEye, 0);
+    const auto clear = host.GetPhysicsSystem()->feet_clear_of_rocks(feet);
+    EXPECT_FALSE(Luminumbra::World::RockBlocks(*host.GetWorldSystem(), clear, 0.3f));
+    EXPECT_EQ(plain.GetPhysicsSystem()->feet_clear_of_rocks(feet), feet);
+    // On top of the rock is a fine place to stand.
+    auto top = *inside;
+    top.y += 1.5f + 0.01f;
+    while (blocked(host, top)) // the part is scaled
+        top.y += 0.05f;
+    host.SetSpawnPoint(top);
+    EXPECT_EQ(host.GetMetadata().spawnPoint, top);
+
+    // A save from before the kit was installed.
+    ASSERT_TRUE(plain.SaveWorld());
+    const auto id = plain.GetMetadata().worldId;
+    GameSession later;
+    open(later, true);
+    ASSERT_TRUE(later.LoadWorld(id)) << later.GetWorldOpenError();
+    EXPECT_EQ(later.GetMetadata().spawnPoint, moved);
+    GameSession still_plain;
+    open(still_plain, false);
+    ASSERT_TRUE(still_plain.LoadWorld(id)) << still_plain.GetWorldOpenError();
+    EXPECT_EQ(still_plain.GetMetadata().spawnPoint, *inside);
 }
 
 TEST_F(WorldOpenRefusal, AWorldWithKitRocksNeedsAKitOnADedicatedServer) {

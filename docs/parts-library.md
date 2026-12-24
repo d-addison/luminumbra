@@ -519,7 +519,7 @@ with production inputs before enabling a replacement.
 
 ```json
 {
-  "schema": "canopy_surface.v1",
+  "schema": "canopy_kit_surface.v1",
   "pages": [
     {"material": "bark_0",
      "base_color": {"path": "bark_color.ktx2", "sha256": "..."},
@@ -544,19 +544,23 @@ with production inputs before enabling a replacement.
   the engine turns into BC7. A 2048 page then takes about 17 MB of video memory. A BC5 normal
   map, as from `--encode-ktx2 normal`, works but is unpacked to 22 MB, 34 MB for the page. A
   GPU without BC7 needs 67 MB for each page.
-- The alpha of `base_color` is the cutout. `alpha_test` and `double_sided` are optional, and
+- The alpha of `base_color` is the cutout, with a fixed threshold of 0.5 for the near mesh, its
+  shadow and the far picture. The far picture applies it twice: to the texture when it is baked,
+  and to the baked coverage when it is drawn. `alpha_test` and `double_sided` are optional, and
   default to true for leaves and false for wood.
 - `transmitted_light` (0 to 1, default 0) is the share of light that crosses a leaf, and
-  `transmitted_tint` (three values from 0 to 1, default white) its colour. A pixel's share is
-  `transmitted_light` x `COLOR_0` alpha x cutout alpha. That share is lit from the far side in
-  base colour x tint, the rest as usual. Values outside the range are refused.
+  `transmitted_tint` (three values from 0 to 1, default white) its colour. The tint is
+  linear RGB, not sRGB. A pixel's share is `transmitted_light` x `COLOR_0` alpha x cutout alpha.
+  That share is lit from the far side in base colour x tint, the rest as usual. Values outside
+  the range are refused.
 - `COLOR_0` must be normalized unsigned bytes with four channels. Process every mesh that
   passes light with `asset_processor --leaf-light`, which keeps the alpha in the length of the
   normal. A page that passes light without such meshes is refused.
 
 The far picture is baked from the same pages and keeps the same share. It has one tint and one
 roughness for the leaves and one roughness for the wood. The share and tint have 32 steps. The
-seasons still tint the leaves. A refused surface keeps the engine's trees and textures.
+seasons still tint the leaves. Snow settles on them and stops the light that crosses. A refused
+surface keeps the engine's trees and textures.
 
 ## Meshopt release candidates {#parts-meshopt}
 

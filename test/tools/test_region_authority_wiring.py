@@ -2587,6 +2587,73 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertTrue(opens)
         self.assertLess(source, min(opens))
 
+    def test_every_session_that_opens_a_world_has_the_kit_rocks(self):
+        # Each file that makes a session, and how many. A new one must take the kit rocks, or
+        # say here why it never opens a world that anyone plays.
+        rocks = {
+            "src/luminumbra_client/main_client.cpp": 1,
+            "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp": 1,
+            "src/luminumbra_server/modes/PopulatedContinuation.cpp": 2,
+            "src/luminumbra_server/ServerWorldRunner.cpp": 1,
+            "tools/sdk/session/SessionHost.cpp": 1,
+        }
+        no_world = {
+            "src/luminumbra_server/ServerWorldRunner.cpp": 1,  # DescribeReplayBoot: identity only
+            "src/luminumbra_server/modes/ModeHelpers.cpp": 2,  # hello and replay identity only
+            "tools/active_regions_bench.cpp": 1,  # times the scheduler in a world without kits
+        }
+        made = re.compile(
+            r"\b(?:make_unique|make_shared|optional)\s*<\s*(?:\w+::)*GameSession\s*>"
+            r"(?=\s*(?:\(|\w+\s*[;{(]))"
+            r"|\bnew\s+(?:\w+::)*GameSession\b(?!\s*\*)"
+            r"|(?<![\w:<&*])(?:\w+::)*(?<!class )GameSession\s+\w+\s*(?:;|\{|\(\s*\))")
+        found = {}
+        for top in ("src", "tools"):
+            for path in sorted((ROOT / top).rglob("*")):
+                if path.suffix not in (".cpp", ".h", ".hpp"):
+                    continue
+                code = path.read_text(encoding="utf-8", errors="replace")
+                if "GameSession" not in code:
+                    continue
+                code = _LITERALS_RE.sub(" ", code)
+                count = len(made.findall(code))
+                if count:
+                    found[path.relative_to(ROOT).as_posix()] = count
+        expected = {name: rocks.get(name, 0) + no_world.get(name, 0)
+                    for name in rocks.keys() | no_world.keys()}
+        self.assertEqual(found, expected)
+        for name in rocks:
+            code = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("SetRockFieldSource(", _LITERALS_RE.sub(" ", code), name)
+        for name in no_world.keys() - rocks.keys() - {"tools/active_regions_bench.cpp"}:
+            code = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotRegex(code, r"session\.(CreateWorld|LoadWorld)\(", name)
+        populated = (ROOT / "src/luminumbra_server/modes/PopulatedContinuation.cpp").read_text(
+            encoding="utf-8")
+        configure = populated[populated.index("const auto configure ="):
+                              populated.index("Server::ThrowawaySaveDirGuard cleanup;")]
+        self.assertIn("SetRockFieldSource(", configure)
+        self.assertEqual(len(re.findall(
+            r"make_unique<GameSession>\(\);\s*configure\(\*game\);", populated)), 2)
+
+    def test_every_way_into_the_world_keeps_clear_of_kit_rocks(self):
+        def text(name):
+            source = (ROOT / "src" / name).read_text(encoding="utf-8")
+            return " ".join(_LITERALS_RE.sub(" ", source).split())
+
+        session = text("luminumbra_common/world/GameSession.cpp")
+        self.assertIn("new_spawn = SpawnClearOfRocks(requested)",
+                      function(session, "void GameSession::SetSpawnPoint("))
+        load = function(session, "bool GameSession::AdoptLoadedWorld(")
+        self.assertLess(load.index("AdoptWorldStateFrom("), load.index("SpawnClearOfRocks("))
+        server = text("luminumbra_server/ServerWorldRunner.cpp")
+        avatar = server.index("DeterministicAvatarSpawnOffset(")
+        clear = server.index("GroundClearOfRocks(", avatar)
+        self.assertLess(clear, server.index("avatar.position = Vec3(ax, ay, az)", avatar))
+        player = text("luminumbra_client/player/PlayerController.cpp")
+        # The first body, restored feet, and the return from free flight.
+        self.assertEqual(player.count("m_position = m_physicsSystem->feet_clear_of_rocks("), 2)
+
     def test_every_hello_names_the_rock_kit(self):
         for name, value in (
             ("luminumbra_server/modes/ModeHelpers.cpp", "RockShapesDigest("),

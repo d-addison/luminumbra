@@ -292,7 +292,7 @@ def surface(directory, build, processor):
             page[name] = {"path": path.name, "sha256": digest(path.read_bytes())}
         pages.append(page)
     (directory / "surface.json").write_bytes(
-        canonical({"schema": "canopy_surface.v1", "pages": pages}))
+        canonical({"schema": "canopy_kit_surface.v1", "pages": pages}))
     return digest((directory / "surface.json").read_bytes())
 
 
