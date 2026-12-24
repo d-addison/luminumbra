@@ -275,6 +275,10 @@ public:
     // (gravity when airborne, ground-stick when grounded) against the world geometry.
     void update_avatars(float delta_time);
     // Removal holes count as slots; reuse bounds storage by the peak live count.
+    // Drops retired slots and renumbers the live avatars in creation order, which is also
+    // the order they step in. Element i of the result is the old index of avatar i.
+    // Reorder every roster that uses these indices. Creature handles are not affected.
+    std::vector<std::size_t> compact_avatar_characters();
     std::size_t avatar_character_slot_count() const {
         return m_avatars.size();
     }

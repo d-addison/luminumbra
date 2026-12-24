@@ -426,6 +426,9 @@ task must not keep the reference. Tasks must be deterministic.
 and while another module still orders its tasks around this owner. Keep the module
 loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
 
+A module with tasks must also set `SessionModule::checkpoint`, or a session that
+uses it refuses runtime checkpoints. See [Runtime checkpoints](#runtime-checkpoints).
+
 `GetSimulationScheduleTraceHash` covers the order of all tasks.
 `GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
 the ecology stages and the crop stage.
@@ -442,6 +445,35 @@ Simulation changes must not depend on unordered container iteration, wall-clock
 completion, render state, or device-specific results. If a new subsystem owns
 authoritative state, it also needs deterministic ordering, persistence behavior,
 a named diagnostic hash, and run/replay coverage.
+
+#### Runtime checkpoints {#runtime-checkpoints}
+
+`world::RuntimeCheckpoint` copies a running world with active regions so that another
+session can continue it. `Capture` runs on the simulation thread between two ticks and
+changes nothing. `Encode` can run on a worker while the host continues. `Restore`
+builds a separate session and returns it only when its physics owners and authority
+hash equal the captured ones. Byte, chunk and time limits apply to `Capture`. The
+input to `Restore` is untrusted: its version, sizes, order and digest are checked.
+
+| Runtime state | Handling |
+|---|---|
+| Tick, seed, preset, content, configuration, schedule revisions | Captured or compared |
+| Terrain, edits, water, water cursor, rest levels, cold chunks | Captured |
+| Region ledger, identity allocator | Captured |
+| Plants, creatures, containers, ground objects, destructibles | Captured |
+| Field pages (soil, irrigation, scent, weather), energy, traces | Captured |
+| Delayed events and deposits | Captured |
+| Physics bodies, avatars, player, body allocator | Captured |
+| Random streams | Derived from the seed, identity and tick. No generator state exists |
+| Module state behind `SessionModule::checkpoint` | Captured |
+| Module tasks without a codec, queued commands, a partial tick, flying debris | `Capture` refuses |
+| Retired avatar slots | `Capture` refuses. Call `PhysicsSystem::compact_avatar_characters` first |
+| Regions disabled | `Capture` refuses |
+| Script state, state of modules with commands only | Not captured. Listed in `not_captured` |
+| Event subscribers, command history, schedule trace hashes, telemetry, rendering | Not captured. The new session starts its own |
+
+A module codec has a version, a maximum size and two callbacks. The receiving session
+must register the same modules with the same tasks and codec versions before `Restore`.
 
 ### World generation and streaming
 

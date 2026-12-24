@@ -2213,6 +2213,7 @@ struct GameSession::SimulationSchedule {
     struct RegisteredModule {
         std::string owner;
         std::vector<SessionTask> tasks;
+        std::optional<SessionModuleState> checkpoint;
     };
     std::vector<RegisteredModule> session_modules;
 
@@ -2388,9 +2389,9 @@ struct GameSession::SimulationSchedule {
         return scheduler.compile(phases, tasks);
     }
 
-    bool HasModuleTasks() const {
+    bool HasUncapturedModuleTasks() const {
         return std::any_of(session_modules.begin(), session_modules.end(), [](const auto& module) {
-            return !module.tasks.empty();
+            return !module.tasks.empty() && !module.checkpoint;
         });
     }
 
@@ -2498,7 +2499,13 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
         return Result::Busy;
     }
     if (owner.size() > Commands::Registry::MaxModuleName || !IsScheduleIdentifier(owner) ||
-        (module.tasks.empty() && module.commands.empty())) {
+        (module.tasks.empty() && module.commands.empty() && !module.checkpoint)) {
+        return Result::InvalidModule;
+    }
+    if (const auto& codec = module.checkpoint;
+        codec &&
+        (codec->version == 0 || codec->max_bytes == 0 ||
+         codec->max_bytes > SessionModuleState::kMaxBytes || !codec->capture || !codec->restore)) {
         return Result::InvalidModule;
     }
     auto candidate = schedule.session_modules;
@@ -2514,7 +2521,7 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
             return Result::UnknownPhase;
         }
     }
-    candidate.push_back({std::string(owner), std::move(module.tasks)});
+    candidate.push_back({std::string(owner), std::move(module.tasks), module.checkpoint});
     // Commands first: removing them cannot fail, so a refused graph is easy to undo.
     if (!module.commands.empty() &&
         !m_simulationCommands.RegisterForModule(owner, module.commands)) {
@@ -8183,8 +8190,8 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 
 } // namespace
 
-// The checkpoint format holds neither queued commands nor state behind module tasks, so
-// a restored session would diverge without them.
+// The checkpoint format holds no queued commands, and module tasks may read state that
+// only their own codec can carry. A restored session would diverge without either.
 bool RuntimeCheckpoint::Boundary(const GameSession& session) {
     return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
            session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
@@ -8195,9 +8202,41 @@ bool RuntimeCheckpoint::Boundary(const GameSession& session) {
            session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
            session.m_worldSystem->pending_publication_chunks() == 0 &&
            session.m_simulationCommands.PendingCount() == 0 &&
-           !session.m_simulationSchedule->HasModuleTasks() &&
+           !session.m_simulationSchedule->HasUncapturedModuleTasks() &&
            !session.m_worldSystem->durable_read_failed() &&
            !GameSession::FoliageStep::PersistencePending(session);
+}
+
+std::vector<RuntimeCheckpoint::ModuleSlot>
+RuntimeCheckpoint::Modules(const GameSession& session, std::vector<std::string>& not_captured) {
+    std::vector<ModuleSlot> slots;
+    for (const auto& module : session.m_simulationSchedule->session_modules) {
+        if (!module.checkpoint) {
+            not_captured.push_back("module " + module.owner);
+            continue;
+        }
+        // Order matters to the simulation, so it is part of what must match. Lengths
+        // keep adjacent names apart.
+        std::string schedule;
+        const auto text = [&](std::string_view value) {
+            schedule += std::to_string(value.size()) + ':';
+            schedule += value;
+        };
+        for (const auto& task : module.tasks) {
+            text(task.id);
+            text(task.phase);
+            for (const auto* edges : {&task.after, &task.before}) {
+                schedule += std::to_string(edges->size()) + ';';
+                for (const auto& edge : *edges)
+                    text(edge);
+            }
+        }
+        slots.push_back({module.owner, *module.checkpoint, Persistence::StableChecksum(schedule)});
+    }
+    std::ranges::sort(slots, {}, &ModuleSlot::owner);
+    if (session.m_scriptState)
+        not_captured.emplace_back("script state");
+    return slots;
 }
 
 std::string RuntimeCheckpoint::CaptureEnergy(const GameSession& session) {

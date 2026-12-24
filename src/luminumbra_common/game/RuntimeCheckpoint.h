@@ -2,6 +2,7 @@
 
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
+#include "../world/SessionModule.h"
 
 #include <chrono>
 #include <cstddef>
@@ -32,6 +33,9 @@ struct RuntimeCheckpointReport {
     std::size_t transfer_bytes = 0;
     std::chrono::microseconds elapsed{};
     std::string authority_hash;
+    // Session state that exists but does not travel: modules with commands only and no
+    // codec, and the script state. No fixed tick reads either one.
+    std::vector<std::string> not_captured;
 };
 
 // The scratch directory backs cold reads until the isolated session shuts down.
@@ -62,7 +66,7 @@ private:
 // inputs and refuses if a required cold generation changed in the meantime.
 class RuntimeCheckpoint {
 public:
-    static constexpr std::uint32_t kVersion = 1;
+    static constexpr std::uint32_t kVersion = 2;
     [[nodiscard]] static std::unique_ptr<RuntimeCheckpoint> Capture(
         GameSession& host, RuntimeCheckpointReport& report, RuntimeCheckpointLimits limits = {});
     // The output is replaced only after every owner and the final digest succeed.
@@ -71,8 +75,9 @@ public:
                               const std::stop_token& stop = {}) const;
 
     // Supply a fresh, paused transient world with matching content/configuration
-    // and owner continuation enabled. No callbacks, jobs or paths travel on wire.
-    // The caller's scratch parent must already exist. Never adopts into a host.
+    // and owner continuation enabled, and register the same modules first. No callbacks, jobs or
+    // paths travel on wire. The caller's scratch parent must already exist. Never adopts into a
+    // host.
     [[nodiscard]] static std::unique_ptr<RestoredCheckpointWorld>
     Restore(std::string_view bytes,
             std::unique_ptr<GameSession> candidate,
@@ -90,6 +95,13 @@ private:
     std::unique_ptr<FrozenRuntime> m_frozen;
     static std::string Configuration(const GameSession& session);
     static bool Boundary(const GameSession& session);
+    struct ModuleSlot {
+        std::string owner;
+        SessionModuleState codec;
+        std::string schedule;
+    };
+    static std::vector<ModuleSlot> Modules(const GameSession& session,
+                                           std::vector<std::string>& not_captured);
     static std::string CaptureEnergy(const GameSession& session);
 };
 

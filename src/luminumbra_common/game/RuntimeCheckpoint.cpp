@@ -43,6 +43,7 @@ constexpr std::string_view kMagic = "LUMRCP";
 constexpr std::size_t kMaxAnchors = Systems::PhysicsSystem::kSimulationOwnerBudget;
 constexpr std::size_t kMaxObservers = 65536;
 constexpr std::size_t kMaxInputs = 5u * 1024u * 1024u;
+constexpr std::size_t kMaxModules = 64;
 
 void RequireCheckpoint(bool ok, std::string_view message) {
     if (!ok)
@@ -377,6 +378,7 @@ struct RuntimeCheckpoint::FrozenRuntime {
     CheckpointChunks chunks;
     std::vector<ChunkID> residents;
     std::map<ChunkID, std::vector<float>> rest_levels;
+    std::vector<std::pair<ModuleSlot, std::string>> modules;
     std::vector<IVec3> cold;
     fs::path directory;
     bool indexed = false;
@@ -584,6 +586,15 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         inputs.field(frames.finish());
         state.inputs = inputs.finish();
         charge(state.inputs.size());
+        for (auto& slot : Modules(host, report.not_captured)) {
+            RequireCheckpoint(state.modules.size() < kMaxModules, "Checkpoint module limit");
+            std::string bytes;
+            RequireCheckpoint(slot.codec.capture(slot.codec.state, bytes) &&
+                                  bytes.size() <= slot.codec.max_bytes,
+                              "Checkpoint module capture refused: " + slot.owner);
+            charge(bytes.size());
+            state.modules.emplace_back(std::move(slot), std::move(bytes));
+        }
         state.captured_bytes = report.captured_bytes;
         return checkpoint;
     } catch (const std::exception& error) {
@@ -688,6 +699,13 @@ bool RuntimeCheckpoint::Encode(std::string& output,
             writer.number(rest.size(), 4);
             for (const auto level : rest)
                 writer.number(std::bit_cast<std::uint32_t>(level), 4);
+        }
+        writer.number(state.modules.size(), 4);
+        for (const auto& [slot, value] : state.modules) {
+            writer.field(slot.owner);
+            writer.number(slot.codec.version, 4);
+            writer.field(slot.schedule);
+            writer.field(value);
         }
         auto bytes = writer.finish(true);
         check();
@@ -803,7 +821,6 @@ void RestoreWaterLevels(CheckpointReader& input,
             RequireCheckpoint(std::isfinite(level), "Nonfinite checkpoint water level");
         }
     }
-    input.end();
 }
 } // namespace
 
@@ -915,6 +932,23 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                               Boundary(receiver) && Configuration(receiver) == config,
                           "Checkpoint tick or owner mismatch");
         RestoreWaterLevels(input, receiver, report);
+        auto modules = Modules(receiver, report.not_captured);
+        RequireCheckpoint(input.count(kMaxModules) == modules.size(),
+                          "Checkpoint module roster mismatch");
+        for (const auto& slot : modules) {
+            const auto& codec = slot.codec;
+            RequireCheckpoint(input.field(Commands::Registry::MaxModuleName) == slot.owner,
+                              "Checkpoint module roster mismatch");
+            RequireCheckpoint(input.number(4) == codec.version && input.field(64) == slot.schedule,
+                              "Incompatible checkpoint module: " + slot.owner);
+            const auto value = input.field(codec.max_bytes);
+            report.captured_bytes += value.size();
+            std::string checked;
+            RequireCheckpoint(codec.restore(codec.state, value) &&
+                                  codec.capture(codec.state, checked) && checked == value,
+                              "Checkpoint module restore refused: " + slot.owner);
+        }
+        input.end();
         receiver.m_replicatedSimulationAnchors = std::move(anchors);
         receiver.m_pendingLocalSimulationAnchor = local;
         receiver.m_traceMoverPrevious = std::move(observers);
