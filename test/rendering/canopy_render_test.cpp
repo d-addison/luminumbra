@@ -6,6 +6,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
+#include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h"
 #include "rendering/LocalPrecipitation.h"
 #include "rendering/Mesh.h"
@@ -298,6 +299,33 @@ TEST_F(CanopyRender, UpperTierRepeatsEveryMipAndMatchesReferenceViews) {
     CheckTierBake(false);
 }
 
+// The shipped forest with no asset pack: startup qualifies every mesh level of every tree
+// against its own full-detail views, using the real generated bark and leaf textures.
+TEST_F(CanopyRender, GeneratedTreesQualifyWithTheirOwnTexturesAndNoPack) {
+    auto trees = GenerateTrees();
+    const auto count = trees.size();
+    auto pipeline = std::make_unique<RenderPipeline>();
+    pipeline->set_canopy_variants(std::move(trees));
+    ASSERT_NO_THROW(ASSERT_TRUE(pipeline->startup(32, 24, root)));
+    ASSERT_TRUE(pipeline->tree_impostor_enabled());
+    std::set<int> layers;
+    for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+        const auto* texture = pipeline->static_model_tex(Canopy::Key(role));
+        ASSERT_NE(texture, nullptr) << Canopy::Key(role);
+        EXPECT_GE(texture->albedoLayer, 0);
+        EXPECT_EQ(texture->alphaTest, role == 2);
+        layers.insert(texture->albedoLayer);
+    }
+    EXPECT_EQ(layers.size(), Canopy::roles.size());
+    const auto& bakes = TextureFileTestPeer::Bakes(*pipeline);
+    ASSERT_EQ(bakes.size(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        EXPECT_TRUE(bakes[i]->coverage.usable()) << bakes[i]->error;
+        for (std::size_t j = 0; j < i; ++j)
+            EXPECT_NE(bakes[i]->albedo.mips.front().rgba8, bakes[j]->albedo.mips.front().rgba8);
+    }
+}
+
 void CheckTierResidency(bool smallGpu) {
     // Use independent fixture keys so installed game assets cannot override
     // the solid material used to generate the reference masks.
@@ -541,6 +569,36 @@ TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
     EXPECT_LT(production, streakLimit);
 }
 
+TEST_F(CanopyRender, BoundTreesNeverReadMeshFiles) {
+    // A capture refuses to run once anything is sought outside its inventoried content, and
+    // tree keys name no content directory.
+    Stand stand;
+    stand.init();
+    // Variants after the first carry their own keys; the stand is wide enough to plant them all.
+    std::vector<std::shared_ptr<const Canopy>> trees{stand.tree};
+    for (const auto* part : {"oak_b", "oak_c"}) {
+        auto tree = std::make_shared<Canopy>(*stand.tree);
+        tree->part = part;
+        trees.push_back(tree);
+    }
+    stand.pass.bind_canopies(trees);
+    for (int x = -5; x <= 5; ++x)
+        for (int z = -5; z <= 5; ++z)
+            stand.plant({static_cast<float>(x), 0, static_cast<float>(z)});
+    const auto before = MeshLoader::file_read_count();
+    const auto prepared =
+        stand.pass.prepare_meshes(stand.entities, root, UploadPresentation::Settled);
+    EXPECT_GT(prepared.inventory_visits, 0u);
+    EXPECT_EQ(prepared.pending, 0u);
+    EXPECT_EQ(MeshLoader::file_read_count(), before);
+    // Drawing first asks for the variants' own keys; the next preparation would read them.
+    Camera camera({0, 2, 6}, {0, 1, 0}, -90, 0);
+    const auto near = stand.draw(camera);
+    EXPECT_EQ(near.draws, trees.size() * 3);
+    stand.pass.prepare_meshes(stand.entities, root, UploadPresentation::Settled);
+    EXPECT_EQ(MeshLoader::file_read_count(), before);
+}
+
 TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
     Stand stand;
     stand.init();
@@ -668,13 +726,13 @@ TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
                           GL_FLOAT,
                           static_cast<GLsizei>(values.size() * sizeof(float)),
                           values.data());
-        return *std::min_element(values.begin(), values.end());
+        return *std::max_element(values.begin(), values.end());
     };
     stand.ctx.prev_view_proj = glm::mat4(0);
     EXPECT_EQ(motion(), 0);
     stand.ctx.prev_view_proj = glm::translate(glm::mat4(1), glm::vec3(.15f, 0, 0)) *
                                camera.GetProjectionMatrix(side, side) * camera.GetViewMatrix();
-    EXPECT_NEAR(motion(), -.15f, .001f);
+    EXPECT_NEAR(motion(), .075f * side, 1.f / 16.f);
 }
 
 TEST_F(CanopyRender, RetiresQuadAndStreamWithStaticMeshes) {

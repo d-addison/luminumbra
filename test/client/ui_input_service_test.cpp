@@ -1,6 +1,7 @@
 #include "app/UiInputRouter.h"
 #include "app/UiInputService.h"
 #include "debug/DeveloperConsole.h"
+#include "ui/core/UiActionRegistry.h"
 
 #include <gtest/gtest.h>
 
@@ -12,6 +13,55 @@ namespace {
 constexpr InputContextPolicy kGameplay{InputOwner::Gameplay, CursorMode::Captured, false};
 constexpr InputContextPolicy kMenu{InputOwner::RmlUi, CursorMode::Visible, false};
 constexpr InputContextPolicy kText{InputOwner::Developer, CursorMode::Visible, true};
+
+TEST(UiInputService, EngineActionsComposeWithInputWithoutGameRegistration) {
+    UiInputService input;
+    UI::UiActionRegistry actions;
+    constexpr UI::ActionKey<UI::ButtonCallback> open{"tools.open"};
+    constexpr UI::ActionKey<std::function<int()>> wrong{"tools.open"};
+    constexpr UI::ActionKey<std::function<int()>> count{"tools.count"};
+    const UI::ButtonEvent event{"panel", "search", "filter"};
+    EXPECT_FALSE(actions.Dispatch(open, event));
+    EXPECT_FALSE(actions.Register(open, {}));
+    {
+        ScopedInputContext panel(input, {InputOwner::Developer, CursorMode::Visible, false});
+        ScopedInputContext text(input, {InputOwner::RmlUi, CursorMode::Visible, true});
+        ASSERT_TRUE(input.Focus(panel.Id()));
+        input.KeyDown(65);
+        ASSERT_TRUE(actions.Register(open, [&](const UI::ButtonEvent& click) {
+            EXPECT_EQ(click.value, "filter");
+            EXPECT_TRUE(input.Focus(text.Id()));
+            EXPECT_TRUE(actions.Remove(open));
+        }));
+        EXPECT_FALSE(actions.Register(open, [](const UI::ButtonEvent&) {}));
+        EXPECT_FALSE(actions.Set(wrong, [] { return 42; }));
+        EXPECT_FALSE(actions.Find(wrong));
+        EXPECT_FALSE(actions.Remove(wrong));
+        ASSERT_TRUE(actions.Dispatch(open, event));
+        EXPECT_TRUE(input.TextEntry());
+        EXPECT_TRUE(input.KeyQuarantined(65));
+        EXPECT_FALSE(input.GameplayKeyAllowed(65));
+        EXPECT_FALSE(actions.Dispatch(open, event));
+        ASSERT_TRUE(input.Back());
+        EXPECT_EQ(input.Focused(), panel.Id());
+        EXPECT_FALSE(input.TextEntry());
+        ASSERT_TRUE(actions.Register(count, [calls = 0]() mutable { return ++calls; }));
+        const auto first = actions.Find(count);
+        ASSERT_TRUE(first);
+        EXPECT_EQ(first(), 1);
+        const auto second = actions.Find(count);
+        ASSERT_TRUE(second);
+        EXPECT_EQ(second(), 2);
+        ASSERT_TRUE(actions.Set(count, [] { return 7; }));
+        const auto read = actions.Find(count);
+        ASSERT_TRUE(read);
+        EXPECT_EQ(read(), 7);
+        actions.Clear();
+        EXPECT_FALSE(actions.Find(count));
+    }
+    EXPECT_EQ(input.RegisteredCount(), 0u);
+    EXPECT_EQ(input.Owner(), InputOwner::Unfocused);
+}
 
 TEST(UiInputService, EmptyAndUnknownContextsRefuseWithoutChangingState) {
     UiInputService service;

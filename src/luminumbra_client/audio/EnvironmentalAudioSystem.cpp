@@ -9,6 +9,13 @@
 #include <stdexcept>
 
 namespace Luminumbra::Client {
+namespace {
+AudioModel::BiomeReverbParams WeatherReverb(float wet, float dry, float decay, float shift) {
+    return {std::clamp(wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f),
+            std::clamp(dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f),
+            std::max(0.0f, decay + shift * kAtmosphereReverbDecayBoost)};
+}
+} // namespace
 
 EnvironmentalAudioSystem::EnvironmentalAudioSystem(MiniaudioManager* audioManager)
     : m_audioManager(audioManager) {
@@ -25,6 +32,7 @@ EnvironmentalAudioSystem::EnvironmentalAudioSystem(MiniaudioManager* audioManage
 }
 
 EnvironmentalAudioSystem::~EnvironmentalAudioSystem() {
+    ResetAtmosphere();
     // Clean up ambient zones
     for (auto& [id, zone] : m_ambientZones) {
         if (zone->isActive && m_audioManager) {
@@ -41,6 +49,16 @@ EnvironmentalAudioSystem::~EnvironmentalAudioSystem() {
 }
 
 void EnvironmentalAudioSystem::Update(const glm::vec3& listenerPosition, float deltaTime) {
+    // Match the render camera jump threshold. Invalidate before this frame samples
+    // the destination so it need not wait for the next half-second weather poll.
+    constexpr float jumpDistance = 16.f;
+    if (m_hasListener && glm::distance(listenerPosition, m_lastListener) >= jumpDistance)
+        ResetAtmosphere();
+    m_lastListener = listenerPosition;
+    m_hasListener = true;
+    if (m_atmosphere.applied && m_audioManager &&
+        m_playbackRevision != m_audioManager->PlaybackRevision())
+        ApplyAtmosphere();
     if (m_physicsSystem != nullptr) {
         UpdateAcousticEnvironment(listenerPosition, deltaTime);
     }
@@ -49,7 +67,6 @@ void EnvironmentalAudioSystem::Update(const glm::vec3& listenerPosition, float d
 
     if (m_updateTimer >= UPDATE_INTERVAL) {
         UpdateAmbientZones(listenerPosition);
-        UpdateWeatherAudio();
         UpdateDayNightBeds(listenerPosition, m_updateTimer); //
         m_updateTimer = 0.0f;
     }
@@ -86,14 +103,12 @@ void EnvironmentalAudioSystem::SetEnvironment(AudioEnvironmentType type,
 void EnvironmentalAudioSystem::UpdateWeatherConditions(float windStrength,
                                                        const glm::vec3& windDirection,
                                                        bool isRaining) {
-    m_weatherState.windStrength = windStrength;
-    m_weatherState.windDirection = windDirection;
-    m_weatherState.isRaining = isRaining;
-
-    // Update wind parameters in audio manager
-    m_audioManager->SetWindParameters(windDirection, windStrength);
-
-    LUMINUMBRA_CORE_INFO("Weather updated - Wind: {}, Rain: {}", windStrength, isRaining);
+    const glm::vec3 horizontal(windDirection.x, 0.f, windDirection.z);
+    const auto direction =
+        glm::length(horizontal) > 1e-4f ? glm::normalize(horizontal) : m_weatherState.windDirection;
+    UpdateAtmosphere(direction * (AudioModel::Clamp01(windStrength) * kAtmosphereWindRefSpeed),
+                     isRaining ? 1.f : 0.f,
+                     0.f);
 }
 
 void EnvironmentalAudioSystem::RegisterAmbientZone(const std::string& zoneId,
@@ -149,8 +164,8 @@ void EnvironmentalAudioSystem::ApplyBiomeReverb(const std::string& preset,
                                                 float decay) {
     // Idempotent: skip when the active profile already matches (avoids churning
     // the audio backend every Update tick while the listener stays in a biome).
-    if (m_biomeReverb.applied && m_biomeReverb.preset == preset && m_biomeReverb.wet == wet &&
-        m_biomeReverb.dry == dry && m_biomeReverb.decay == decay) {
+    if (!m_useAcousticReverb && m_biomeReverb.applied && m_biomeReverb.preset == preset &&
+        m_biomeReverb.wet == wet && m_biomeReverb.dry == dry && m_biomeReverb.decay == decay) {
         return;
     }
     m_biomeReverb.applied = true;
@@ -159,9 +174,8 @@ void EnvironmentalAudioSystem::ApplyBiomeReverb(const std::string& preset,
     m_biomeReverb.dry = dry;
     m_biomeReverb.decay = decay;
     ++m_biomeReverb.apply_count;
-    if (m_audioManager) {
-        m_audioManager->SetGlobalReverb(wet, dry, decay);
-    }
+    m_useAcousticReverb = false;
+    PublishReverb();
     LUMINUMBRA_CORE_INFO(
         "Biome reverb applied: preset={} wet={} dry={} decay={}", preset, wet, dry, decay);
 }
@@ -206,9 +220,10 @@ AtmosphereAudioState EnvironmentalAudioSystem::ComputeAtmosphere(const glm::vec3
     // weather, not just wind) and bounded so it cannot invert the dry/wet mix.
     const float shift = rain01;
     state.reverb_weather_shift = shift;
-    state.reverb_wet = std::clamp(biomeWet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-    state.reverb_dry = std::clamp(biomeDry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-    state.reverb_decay = std::max(0.0f, biomeDecay + shift * kAtmosphereReverbDecayBoost);
+    const auto room = WeatherReverb(biomeWet, biomeDry, biomeDecay, shift);
+    state.reverb_wet = room.wet;
+    state.reverb_dry = room.dry;
+    state.reverb_decay = room.decay;
     return state;
 }
 
@@ -221,6 +236,10 @@ void EnvironmentalAudioSystem::UpdateAtmosphere(const glm::vec3& wind,
                                                   m_biomeReverb.wet,
                                                   m_biomeReverb.dry,
                                                   m_biomeReverb.decay);
+    // Keep the listener's storm-edge hysteresis. Either rain or a storm can
+    // open the loop, and both must subside before the release starts.
+    next.rain.present =
+        m_atmosphere.rain.present ? next.rain.intensity >= .08f : next.rain.intensity > .18f;
     next.apply_count = m_atmosphere.apply_count;
 
     // Idempotent at the backend: only push when the audible state changed (keeps
@@ -232,27 +251,18 @@ void EnvironmentalAudioSystem::UpdateAtmosphere(const glm::vec3& wind,
                          next.reverb_decay != m_atmosphere.reverb_decay;
 
     if (!changed) {
+        if (m_audioManager && m_playbackRevision != m_audioManager->PlaybackRevision())
+            ApplyAtmosphere();
         return;
     }
     ++next.apply_count;
     m_atmosphere = next;
 
-    // Keep the WeatherState mirror used by the legacy wind/rain ambience path in
-    // sync (UpdateWeatherAudio reads it), then push the weather-shifted reverb +
-    // wind parameters through the manager. All backend calls are suppressed in
-    // null-audio mode (the manager is null/Null), so the null-audio gates are
-    // unaffected -- this is optional dressing layered on the existing systems.
     m_weatherState.windStrength = m_atmosphere.wind.intensity;
-    m_weatherState.windDirection =
-        glm::length(wind) > 1e-4f ? glm::normalize(wind) : m_weatherState.windDirection;
-    m_weatherState.isRaining = m_atmosphere.rain.present;
-    m_weatherState.rainIntensity = m_atmosphere.rain.intensity;
-
-    if (m_audioManager) {
-        m_audioManager->SetWindParameters(m_weatherState.windDirection, m_atmosphere.wind.volume);
-        m_audioManager->SetGlobalReverb(
-            m_atmosphere.reverb_wet, m_atmosphere.reverb_dry, m_atmosphere.reverb_decay);
-    }
+    const glm::vec3 horizontal(wind.x, 0.f, wind.z);
+    if (glm::length(horizontal) > 1e-4f)
+        m_weatherState.windDirection = glm::normalize(horizontal);
+    ApplyAtmosphere();
 
     LUMINUMBRA_CORE_INFO("Atmosphere audio: wind={:.2f} rain={:.2f} reverb wet={:.2f} dry={:.2f} "
                          "decay={:.2f} (shift={:.2f})",
@@ -292,27 +302,29 @@ void EnvironmentalAudioSystem::UpdateAmbientZones(const glm::vec3& listenerPosit
     }
 }
 
-void EnvironmentalAudioSystem::UpdateWeatherAudio() {
-    // Handle wind intensity changes
-    if (m_weatherState.windStrength > 0.1f) {
-        AudioEventID windEvent;
-        if (m_weatherState.windStrength < 0.3f) {
-            windEvent = "wind_light";
-        } else if (m_weatherState.windStrength < 0.7f) {
-            windEvent = "wind_medium";
-        } else {
-            windEvent = "wind_strong";
-        }
+void EnvironmentalAudioSystem::ApplyAtmosphere() {
+    if (!m_audioManager)
+        return;
+    m_playbackRevision = m_audioManager->PlaybackRevision();
+    m_audioManager->SetWindParameters(m_weatherState.windDirection, m_atmosphere.wind.volume);
+    PublishReverb();
+    m_audioManager->SetAmbientBedTarget(m_windSoundEvent, m_atmosphere.wind.volume);
+    m_audioManager->SetAmbientBedTarget(m_rainSoundEvent,
+                                        m_atmosphere.rain.present ? m_atmosphere.rain.volume : 0.f);
+}
 
-        // This would need a way to transition between wind sounds
-        // For now, just ensure wind is playing
+void EnvironmentalAudioSystem::ResetAtmosphere() {
+    if (m_audioManager && m_atmosphere.applied) {
+        m_audioManager->ReleaseAmbientBed(m_windSoundEvent);
+        m_audioManager->ReleaseAmbientBed(m_rainSoundEvent);
+        m_audioManager->SetWindParameters({1.f, 0.f, 0.f}, 0.f);
+        m_audioManager->SetGlobalReverb(0.f, 1.f, 0.f);
     }
-
-    // Handle rain
-    if (m_weatherState.isRaining) {
-        // Start rain ambient if not already playing
-        // m_audioManager->PlayAmbientLoop(m_rainSoundEvent, listener_pos, 100.0f);
-    }
+    m_hasListener = false;
+    m_weatherState.windStrength = 0.f;
+    m_weatherState.windDirection = {1.f, 0.f, 0.f};
+    m_atmosphere = {};
+    m_biomeReverb = {};
 }
 
 void EnvironmentalAudioSystem::ConfigureDayNightBeds(const AudioEventID& dayBed,
@@ -398,7 +410,7 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(
     const std::string preset = (params.from_override && !params.override_label.empty())
                                    ? params.override_label
                                    : std::string("estimated_acoustics");
-    const bool unchanged = m_biomeReverb.applied && m_biomeReverb.preset == preset &&
+    const bool unchanged = m_useAcousticReverb && m_biomeReverb.preset == preset &&
                            m_biomeReverb.wet == params.wet && m_biomeReverb.dry == params.dry &&
                            m_biomeReverb.decay == params.decay &&
                            m_acousticReverb.rt60_bands == params.rt60_bands &&
@@ -410,6 +422,7 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(
         return;
     }
 
+    m_useAcousticReverb = true;
     m_acousticReverb = params;
     m_biomeReverb.applied = true;
     m_biomeReverb.preset = preset;
@@ -418,16 +431,28 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(
     m_biomeReverb.decay = params.decay;
     ++m_biomeReverb.apply_count;
 
-    if (m_audioManager) {
-        Audio::AcousticReverbParameters effective = params;
-        if (m_atmosphere.applied) {
-            const float shift = m_atmosphere.reverb_weather_shift;
-            effective.wet = std::clamp(params.wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-            effective.dry = std::clamp(params.dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-            effective.decay = std::max(0.0f, params.decay + shift * kAtmosphereReverbDecayBoost);
-        }
-        m_audioManager->SetGlobalReverb(effective);
+    PublishReverb();
+}
+
+void EnvironmentalAudioSystem::PublishReverb() {
+    if (!m_audioManager)
+        return;
+
+    // Always start from the unshifted room, whichever input changed last.
+    const float shift = m_atmosphere.reverb_weather_shift;
+    const auto room =
+        WeatherReverb(m_biomeReverb.wet, m_biomeReverb.dry, m_biomeReverb.decay, shift);
+    if (!m_useAcousticReverb) {
+        m_audioManager->SetGlobalReverb(room.wet, room.dry, room.decay);
+        return;
     }
+    auto effective = m_acousticReverb;
+    effective.wet = room.wet;
+    effective.dry = room.dry;
+    effective.decay = room.decay;
+    for (float& seconds : effective.rt60_bands)
+        seconds += shift * kAtmosphereReverbDecayBoost;
+    m_audioManager->SetGlobalReverb(effective);
 }
 
 Audio::AcousticReverbParameters

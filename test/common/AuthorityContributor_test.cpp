@@ -2,6 +2,7 @@
 #include "luminumbra_common/persistence/AuthorityContributor.h"
 #include "luminumbra_common/persistence/WorldClockAuthority.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 
 #include "../support/CalendarMetadataCases.h"
@@ -13,6 +14,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -65,6 +67,33 @@ TEST(AuthorityContributor, EmptyRegistryPreservesLegacyGoldenHashes) {
         P::ComposeWorldHash("chunk", "wind", "weather", "aether", "scent", "ecology", "plant"));
     EXPECT_EQ(WorldHash(registry), "76950c71eb8bf95e");
     EXPECT_EQ(P::ComposeWorldHash("", "", "", "", "", "", "", registry), "9deb9f80f9012248");
+}
+
+TEST(AuthorityContributor, CompositeCaptureExtendsCallerRegistryWithoutRetainingRuntimeViews) {
+    Luminumbra::WorldStreamingState state;
+    Contributor extra("extra", "registered");
+    Contributor containers("containers", "built-in");
+    P::AuthorityRuntimeHashes runtime;
+    runtime.containers = containers.bytes;
+    ASSERT_TRUE(runtime.contributors.Register(extra));
+    const auto before = runtime.contributors.SerializeCanonicalState();
+    const auto result = P::CaptureAuthorityHashes(state, 7, std::nullopt, {}, runtime);
+    ASSERT_EQ(result.status, P::AuthorityCaptureStatus::Ready);
+    ASSERT_TRUE(result.capture.has_value());
+    if (!result.capture) {
+        return;
+    }
+    EXPECT_EQ(runtime.contributors.SerializeCanonicalState(), before);
+    P::AuthorityContributorRegistry expected;
+    ASSERT_TRUE(expected.Register(containers));
+    ASSERT_TRUE(expected.Register(extra));
+    EXPECT_EQ(result.capture->composite,
+              P::ComposeWorldHash(result.capture->chunk, "", "", "", "", "", "", expected));
+
+    ASSERT_TRUE(runtime.contributors.Register(containers));
+    const auto refused = P::CaptureAuthorityHashes(state, 7, std::nullopt, {}, runtime);
+    EXPECT_EQ(refused.status, P::AuthorityCaptureStatus::PreparationRefused);
+    EXPECT_FALSE(refused.capture.has_value());
 }
 
 TEST(AuthorityContributor, OnlyEmptyStatesPreserveLegacyGoldenHashes) {
@@ -230,9 +259,10 @@ TEST(AuthorityContributor, GameClockContributorRegistersThroughEngineRegistry) {
     ASSERT_NE(adapter, nullptr);
     EXPECT_EQ(adapter->contributor_id(), WorldClockAuthority::kContributorId);
     ModuleRegistry modules;
-    RegisterModule(modules, WorldClockAuthority::kModuleId);
     P::AuthorityContributorRegistry registry;
-    ASSERT_TRUE(registry.RegisterMetadata(*adapter, WorldClockAuthority::kModuleId));
+    WorldClockAuthority::Register(*adapter, modules, registry);
+    EXPECT_FALSE(modules.running());
+    RegisterModule(modules, "optional.presentation");
     ASSERT_EQ(modules.startup(), ModuleResult::Ok);
     const std::string pinned = std::string("world_clock:v1:") +
                                std::string("\x39\x30\0\0\0\0\0\0\xc0\x4b\x03\0\x08\0\0\0", 16);
@@ -250,6 +280,21 @@ TEST(AuthorityContributor, GameClockContributorRegistersThroughEngineRegistry) {
     nlohmann::json registered{{"unrelated", "retained"}};
     ASSERT_TRUE(registry.WriteMetadata(modules, WorldClockAuthority::kRequiredModules, registered));
     EXPECT_EQ(registered, expected);
+}
+
+TEST(AuthorityContributor, ClockBindingCollisionLeavesBothRegistriesIntact) {
+    WorldClock clock(7);
+    auto adapter = MakeWorldClockContributor(clock);
+    ModuleRegistry modules;
+    RegisterModule(modules, WorldClockAuthority::kModuleId);
+    P::AuthorityContributorRegistry registry;
+    EXPECT_THROW(WorldClockAuthority::Register(*adapter, modules, registry), std::invalid_argument);
+    EXPECT_TRUE(registry.SerializeCanonicalState().empty());
+    EXPECT_EQ(modules.size(), 1u);
+    ModuleRegistry fresh;
+    ASSERT_TRUE(registry.Register(*adapter));
+    EXPECT_THROW(WorldClockAuthority::Register(*adapter, fresh, registry), std::invalid_argument);
+    EXPECT_EQ(fresh.size(), 0u);
 }
 
 TEST(AuthorityContributor, ClockAdapterPreservesLegacyAndCurrentBytesAndRoundTrips) {

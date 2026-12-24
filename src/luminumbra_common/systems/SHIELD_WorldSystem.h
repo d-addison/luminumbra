@@ -637,6 +637,21 @@ public:
     // beds/depths (including edits and rainfall), with worldgen fallback before
     // a column's water grid is ready. A dry cave below a lake bed is not water.
     bool IsUnderwater(const Vec3& world_pos) const;
+    // Owner-thread capture in signed slab order. A dry live grid still overrides
+    // generated water. Never lend a loading worker's arrays to the visitor.
+    template<class Visitor>
+    void visit_resident_water(int x, int z, Visitor visit) const {
+        const auto& columns = m_activation_index.columns();
+        const auto it = columns.find(World::ActivationResidencyIndex::column_key(x, z));
+        if (it == columns.end())
+            return;
+        for (const auto& [y, chunk] : it->second.water_layers) {
+            (void)y;
+            if (chunk && chunk->get_state() != ChunkState::Loading && chunk->has_water_sim.load())
+                visit(*chunk);
+        }
+    }
+
     // coarse-LOD height. Identical to
     // GetTerrainHeightAt for step <= 1 (full-res byte-identical). For step > 1
     // the river carve - and ONLY the carve - is anti-aliased over the
@@ -1273,6 +1288,12 @@ public:
                                      std::span<float> heights,
                                      std::span<const float> baseline = {},
                                      ::luminumbra::body::TerrainLayerPtr* layers = nullptr) const;
+    // Owner-thread query after collision preparation. A procedural density
+    // sample cannot describe a column containing an authoritative lattice.
+    bool has_collision_sdf_override(i32 x, i32 z) const {
+        const auto it = m_collision_columns.find(World::ActivationResidencyIndex::column_key(x, z));
+        return it != m_collision_columns.end() && !it->second.runs.empty();
+    }
     u64 simulation_collision_layer_rebuilds() const {
         return m_collision_layer_rebuilds;
     }
@@ -1384,6 +1405,9 @@ public:
     void forget_durable_chunks(const std::vector<IVec3>& coords);
     // Adopting another snapshot replaces the committed inventory instead of extending it.
     void replace_durable_chunks(const std::vector<IVec3>& coords);
+    std::size_t durable_chunk_count() const {
+        return m_durable_chunks.size();
+    }
     std::vector<IVec3> durable_chunk_inventory() const;
     // Owner-thread membership is maintained at adoption/parking/eviction, never rebuilt per probe.
     Persistence::RegionDigestInputs region_digest_inputs(i32 rx, i32 rz) const;

@@ -136,8 +136,8 @@ struct FakeFrame {
     float previous_time = 2.5f;
     std::array<float, 2> jitter_offset{.125f, -.25f};
     bool replay = false, suppress_timers = false;
-    TaauHistoryState history{{41, 42}, 1, true}; // post-ON
-    TaauHistoryState frozen{{41, 42}, 0, false}; // ON input, reset history
+    TaauHistoryState history{{41, 42}, 1, HistoryKey{1, 1, 1}, HistoryKey{1, 1, 1}}; // post-ON
+    TaauHistoryState frozen{{41, 42}, 0, {}, {}}; // ON input, reset history
     std::array<unsigned char, 4> on_pixels{7, 12, 3, 255};
     int timers = 0, reads = 0, writes = 0, evidence = 0, uploads = 0;
 
@@ -163,13 +163,13 @@ struct FakeFrame {
             exposure = 2;
         }
         const auto plan = PlanTaauResolve(replay ? frozen : history, 99, replay);
-        EXPECT_EQ(plan.read_texture, 42u);
+        EXPECT_EQ(plan.read_texture, 0u);
         EXPECT_EQ(plan.output_texture, 99u);
         EXPECT_FALSE(plan.history_valid); // same reset flag ON read
         if (plan.commit_history) {
             ++writes;
             history.write_index = 1 - history.write_index;
-            history.valid = true;
+            history.color = history.depth = history.pending;
             ++jitter;
             on_pixels.fill(0);
         }
@@ -311,9 +311,12 @@ TEST(FarWorldReplay, TaauFrozenHistoryDoesNotWriteSwapOrAdvanceJitter) {
     EXPECT_EQ(frame.on_pixels, on.on_pixels);
     for (const bool valid : {false, true})
         for (const int index : {0, 1}) {
-            const TaauHistoryState input{{71, 72}, index, valid};
+            const auto key = valid ? std::optional{HistoryKey{1, 1, 1}} : std::nullopt;
+            const TaauHistoryState input{{71, 72}, index, key, key};
             const auto normal = PlanTaauResolve(input, 99, false);
             const auto replay = PlanTaauResolve(input, 99, true);
+            EXPECT_EQ(normal.history_valid, valid);
+            EXPECT_EQ(normal.read_texture, valid ? (index == 0 ? 72u : 71u) : 0u);
             EXPECT_EQ(normal.read_texture, replay.read_texture);
             EXPECT_EQ(normal.history_valid, replay.history_valid);
             EXPECT_EQ(replay.output_texture, 99u);

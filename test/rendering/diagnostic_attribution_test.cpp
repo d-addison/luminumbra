@@ -361,18 +361,18 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
-    // Includes the per-instance variation and story inputs, their G-buffer application, and the
-    // distant cutout leaf roughening.
+    // The default path projects both poses into unjittered render pixels.
+    // Distant cutout leaves are roughened.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0xca1ca54e89da1edaull);
-    // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway motion
-    // vectors.
+              0x425cafde68dc31ddull);
+    // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
+    // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x0dddd272c1e09019ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x10eb1292a31dbee1ull);
+              0x75bc6535f9c1e040ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x63c6e0b4ee37f6e8ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xad2adafabdb7e93eull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x18e3beac741bdd52ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -1741,8 +1741,7 @@ TEST_F(UnavailableImpostorGl, UnavailableProducerProgramFailsAnAttachedCapture) 
     input.tree_impostor_radius = 1;
     for (const bool queued : {false, true}) {
         if (queued) {
-            ASSERT_NE(AddMesh("game-assets/tree-small-02/diagnostic-leaf.lmesh", position),
-                      nullptr);
+            ASSERT_NE(AddMesh(TreeMeshPrefix() + "diagnostic-leaf.lmesh", position), nullptr);
         }
         for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
             table_.clear();

@@ -56,7 +56,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Installed Static Preview](static-preview.md) | Neutral production renderer, materials, camera, and capture API |
 | [Persistent Viewport Host](persistent-viewport.md) | Authenticated complete-state viewport updates and Blender integration |
 | [Authoring Recipes](authoring-recipes.md) | Reviewed Blender ID repairs and authoring workflows |
-| [Game Assets](game-assets.md) | Acquiring the separately versioned tree pack, offline staging, and repair |
+| [Game Assets](game-assets.md) | Acquiring the versioned asset packs, provenance records, offline staging, and repair |
 | [Lua Scripting](scripting.md) | Supported scripting API surface and sandbox boundaries |
 | [Static Mesh & Texture Import](static-mesh-import.md) | Mesh conversion ([Texture import](texture-import.md) · [Static morphs](static-morph-assets.md)) |
 

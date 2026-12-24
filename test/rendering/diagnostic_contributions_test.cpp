@@ -1,15 +1,19 @@
 #include "../support/UniqueTempPath.h"
+#include "TerrainCullingTestPeer.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
+#include "rendering/FarWorldRenderer.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/PerfLeverProbe.h"
 #include "rendering/RenderContext.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
+#include "rendering/TimeOfDayModel.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/LightingPass.h"
 #include "rendering/passes/PassGlHelpers.h"
+#include "rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "rhi_8_fixture.h"
 #include <glad/glad.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -396,6 +400,203 @@ void main() {
 private:
     GLuint program = 0, framebuffer = 0, output = 0, vao = 0;
 };
+
+TEST_F(DiagnosticContributionsGl, PresetApplicationSchedulesOnlyTheLowerCascadeTiers) {
+    using namespace luminumbra::core;
+    using Intervals = ShadowCascadeSchedule::Intervals;
+    for (auto preset : {GraphicsPreset::Low,
+                        GraphicsPreset::Medium,
+                        GraphicsPreset::High,
+                        GraphicsPreset::Ultra}) {
+        GraphicsSettings settings;
+        ASSERT_TRUE(SelectGraphicsPreset(settings, preset));
+        ResolvedGraphics resolved;
+        std::string error;
+        ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
+        RenderPipeline pipeline;
+        ASSERT_TRUE(pipeline.apply_graphics(resolved));
+        auto schedule = TerrainCullingTestPeer::InitShadow(pipeline, LUMINUMBRA_SOURCE_ROOT, 8)
+                            .cascade_schedule();
+        const auto expected = preset == GraphicsPreset::Low ? Intervals{1, 2, 4, 4}
+                              : preset == GraphicsPreset::Medium
+                                  ? Intervals{1, 1, 2, 2}
+                                  : ShadowCascadeSchedule::kEveryFrame;
+        ASSERT_EQ(schedule.intervals(), expected);
+        for (std::uint64_t frame = 0; frame < 9; ++frame) {
+            const auto mask = schedule.plan({.frame_index = frame});
+            for (std::size_t i = 0; i < mask.size(); ++i) {
+                const auto period = static_cast<std::uint64_t>(expected[i]);
+                EXPECT_EQ(mask[i], frame == 0 || frame % period == i % period);
+            }
+        }
+    }
+}
+
+FarVolumeRenderMesh FarSunRidge(bool ceiling) {
+    FarVolumeRenderMesh mesh;
+    mesh.request = {{1, 0, 0}, {0, 96}, 1};
+    mesh.content = mesh.terrain_content = Luminumbra::World::FarVolumeContent::Mixed;
+    const auto triangle = [&](int x, int y, int z, bool down) {
+        const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+        for (const auto offset : {glm::ivec2(-2, -2), glm::ivec2(-2, 2), glm::ivec2(2, 0)}) {
+            FarTileVertex vertex;
+            EXPECT_TRUE(EncodeFarTileVertex({double(x + offset.x), double(y), double(z + offset.y)},
+                                            {0, down ? -1.0 : 1.0, 0},
+                                            1,
+                                            512,
+                                            vertex));
+            mesh.vertices.push_back(vertex);
+        }
+        mesh.indices.insert(mesh.indices.end(),
+                            {first, first + (down ? 2u : 1u), first + (down ? 1u : 2u)});
+    };
+    // Identical upward-facing floors. Only the second has a downward-facing roof.
+    triangle(80, 0, 208, false);
+    triangle(80, 0, 304, false);
+    if (ceiling)
+        triangle(80, 4, 304, true);
+    for (int z = 16; z < 512; z += 32)
+        triangle(144, 80, z, false);
+    mesh.terrain_indices = mesh.indices.size();
+    return mesh;
+}
+
+TEST_F(DiagnosticContributionsGl, FarSunWorldClockHashAndCaveFloorUseSubmittedLadderGeometry) {
+    using Luminumbra::world::WorldCalendar;
+    using Luminumbra::world::WorldClock;
+    const auto calendar = WorldCalendar::Legacy();
+    const std::uint64_t day = calendar.dayLengthTicks;
+    const auto travel = [&](std::uint64_t tick) {
+        const WorldClock clock(tick, calendar);
+        return ComputeSunGeometry(TimeOfDayFromWorldClock(clock),
+                                  ComputeSeason(clock).sunDeclination)
+            .direction;
+    };
+    FarVolumeGlDriver driver({.vertex_pool_bytes = 0, .index_pool_bytes = 0});
+    FarWorldTerrainCoverage terrain;
+    const auto submit = [&](bool ceiling) {
+        const auto mesh = FarSunRidge(ceiling);
+        const auto allocation = UploadFarVolumeGpu(mesh, driver);
+        ASSERT_NE(allocation, nullptr);
+        FarVolumeDrawRecord record;
+        record.identity.key = {1, 0, 0};
+        record.request = mesh.request;
+        record.resource = allocation.get();
+        record.horizontal_outer_clip_meters = 1024;
+        record.terrain_indices = mesh.terrain_indices;
+        terrain.Begin({0, 0, 608});
+        terrain.RecordSubmitted(record);
+    };
+    submit(true);
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    Shader shader((root / "lighting_pass.vert").string().c_str(),
+                  (root / "lighting_pass.frag").string().c_str(),
+                  {},
+                  {"LUMIN_DIAG_CONTRIBUTIONS 1"});
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    ShadowFilterProbe target;
+    constexpr std::array<GLenum, 2> outputs{GL_NONE, GL_COLOR_ATTACHMENT0};
+    glDrawBuffers(2, outputs.data());
+    glVertexAttrib2f(1, 0.5f, 0.5f);
+    std::array<GLuint, 4> textures{};
+    glCreateTextures(GL_TEXTURE_2D, static_cast<GLsizei>(textures.size()), textures.data());
+    for (GLuint i = 0; i < textures.size(); ++i) {
+        glTextureStorage2D(textures[i], 1, GL_RGBA32F, 1, 1);
+        glTextureParameteri(textures[i], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(textures[i], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTextureUnit(i, textures[i]);
+    }
+    const auto fill = [&](std::size_t i, const std::array<float, 4>& value) {
+        glClearTexImage(textures[i], 0, GL_RGBA, GL_FLOAT, value.data());
+    };
+    fill(1, {0.5f, 1, 0, 1.0f / 255});
+    fill(2, {0, -2, 0, 0});
+    fill(3, {0.5f, 0.5f, 0.5f, 1});
+    shader.use();
+    shader.setInt("gNormalMaterial", 1);
+    shader.setInt("gMetallicAO", 2);
+    shader.setInt("gAlbedoRoughness", 3);
+    shader.setInt("u_sceneDepth", 3);
+    shader.setInt("u_shadowCascades", 4);
+    shader.setInt("u_shadowTintCascades", 4);
+    shader.setInt("u_farWorldLadder", 1);
+    shader.setInt("u_contributionMode", Pass::ShadowFactor);
+    shader.setVec3("u_sun.color", glm::vec3(1));
+    shader.setVec3("u_viewPos", glm::vec3(0, 0, 608));
+    shader.setMat4("u_inverseView", glm::translate(glm::mat4(1), glm::vec3(0, 0, 608)));
+    glm::mat4 inverse(1);
+    inverse[2][2] = -1;
+    shader.setMat4("u_gbufferInverseProjection", inverse);
+    const auto capture = [&](std::uint64_t tick, float split = 250.0f) {
+        const auto direction = travel(tick);
+        const bool ready = pass.prepare_far_sun(terrain, direction);
+        EXPECT_EQ(ready, direction.y < 0);
+        shader.use();
+        shader.setVec3("u_sun.direction", direction);
+        shader.setInt("u_farSunEnabled", ready ? 1 : 0);
+        shader.setVec4("u_cascadeSplits", glm::vec4(15, 40, 100, split));
+        std::array<float, 2> result{};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            // Stored ladder position includes the half-sample view-ray bias.
+            const glm::vec3 p(80, 0, i == 0 ? -400 : -304);
+            const auto biased = p + 2.0f * glm::normalize(p);
+            fill(0, {biased.x, biased.y, biased.z, 1});
+            AttributedGl::Submit(glDrawArrays, static_cast<GLenum>(GL_POINTS), 0, 1);
+            std::array<float, 4> pixel{};
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, pixel.data());
+            EXPECT_EQ(pixel[3], 1);
+            result[i] = pixel[0];
+        }
+        return result;
+    };
+    // Include every compute output, including empty slots. A prior frame must
+    // never contribute stale visibility to a fixed clock capture.
+    const auto field_hash = [] {
+        GLint buffer = 0;
+        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 6, &buffer);
+        EXPECT_NE(buffer, 0);
+        std::string bytes(320 * 256 * sizeof(float), '\0');
+        if (buffer != 0)
+            glGetNamedBufferSubData(static_cast<GLuint>(buffer),
+                                    sizeof(FarWorldTerrainCoverage::SunTiles),
+                                    static_cast<GLsizeiptr>(bytes.size()),
+                                    bytes.data());
+        return Hash(bytes);
+    };
+    const auto morning = 2 * day + 5 * day / 16;
+    const auto first = capture(morning);
+    const auto morning_hash = field_hash();
+    EXPECT_LT(first[0], 0.5f);
+    EXPECT_EQ(first[1], 1);
+    EXPECT_EQ(pass.far_sun_stats().dispatches, 1u);
+    EXPECT_EQ(pass.far_sun_stats().max_probes, 320u * 256 * 16);
+    EXPECT_EQ(pass.far_sun_stats().uploaded_bytes, sizeof(FarWorldTerrainCoverage::SunTiles));
+    constexpr std::array<float, 2> lit{1, 1};
+    EXPECT_EQ(capture(morning, 500), lit);
+    EXPECT_EQ(pass.far_sun_stats().columns, 0u);
+    EXPECT_EQ(capture(2 * day + day / 2), lit);
+    EXPECT_NE(field_hash(), morning_hash);
+    EXPECT_EQ(pass.far_sun_stats().uploaded_bytes, 0u);
+    EXPECT_EQ(capture(3 * day), lit);
+    EXPECT_EQ(pass.far_sun_stats().dispatches, 0u);
+    EXPECT_EQ(capture(morning), first);
+    EXPECT_EQ(field_hash(), morning_hash);
+    EXPECT_EQ(capture(morning + calendar.daysPerYear * day), first);
+    EXPECT_EQ(field_hash(), morning_hash);
+    fill(1, {0.5f, 1, 0, 200.0f / 255});
+    EXPECT_EQ(capture(morning), lit);
+    fill(1, {0.5f, 1, 0, 1.0f / 255});
+    submit(false);
+    const auto exposed = capture(morning);
+    EXPECT_LT(exposed[1], 0.5f);
+    EXPECT_NE(field_hash(), morning_hash);
+    terrain.Clear();
+    EXPECT_FALSE(pass.prepare_far_sun(terrain, travel(morning)));
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+}
 
 TEST(DiagnosticContributions, LightBoundsContainEveryCornerAndOrderDepthTowardTheLight) {
     EXPECT_NE(Source("src/luminumbra_client/rendering/RenderPipeline.cpp")
@@ -974,14 +1175,15 @@ TEST_F(DiagnosticContributionsGl, FroxelShadowSkipPreservesBoundedInscatterAcros
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    // Includes studio reflections, smooth subsurface lobes, local snow coverage and storm lighting.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x47a605b4c7cb8fe1ULL);
+    // Includes studio reflections, smooth subsurface lobes, local snow coverage, storm lighting
+    // and far terrain sun.
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x5275941418c4d8e0ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation, story finishes and distant
     // leaf cards.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x02d698137611687fULL);
+              0x7a966ebb20b6b510ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

@@ -19,17 +19,21 @@
 // approximately doubles and the geometry budget fails. The artifact is always
 // emitted so the validator can report the measured counters.
 
+#include "luminumbra_client/rendering/GeneratedTrees.h"
+#include "luminumbra_client/rendering/MeshLod.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -152,7 +156,8 @@ MeasureForestLoad(int n,
                   float spacing,
                   const TreeLodConfig& baseCfg,
                   bool impostors,
-                  const std::array<std::uint64_t, kTreeLodCount>* actual_triangles = nullptr) {
+                  const std::vector<Luminumbra::Rendering::Canopy>* trees = nullptr,
+                  const Luminumbra::Rendering::LodPolicy& policy = {}) {
     ForestBudgetResult out;
     out.tree_count = n;
 
@@ -160,19 +165,34 @@ MeasureForestLoad(int n,
     // threshold moves from 620 m in to 200 m so the impostor actually replaces the
     // far-field stand (the wide 620 m cross-billboard added overdraw and was kept far).
     TreeLodConfig cfg = baseCfg;
-    if (impostors && cfg.enabled && actual_triangles == nullptr) {
+    if (impostors && cfg.enabled && trees == nullptr) {
         cfg.lod3Distance = 200.0f;
     }
 
     const std::vector<float> distances = BuildForestDistances(n, spacing);
+    // 1080 rows at 60 degrees vertical field of view: cot(30 degrees) = sqrt(3).
+    const auto view = Luminumbra::Rendering::LodView::FromProjection(1080, std::sqrt(3.f), policy);
 
     // Per (part x LOD) instance tally for the REAL-geometry near/mid field; LOD3 trees
     // (with impostors) are pulled out into a single shared impostor draw. The draw-call
     // model groups by (part-index x LOD) since GBufferPass keys batches on mesh+variant.
-    std::map<int, std::uint64_t> instances_per_group; // group key -> instance count
-    std::uint64_t impostor_instances = 0;             // far-field billboards (1 per tree)
-    for (float d : distances) {
-        const int lod = SelectTreeLod(d, cfg);
+    std::map<int, std::uint64_t> instances_per_group;   // group key -> instance count
+    std::map<int, std::uint64_t> impostors_per_variant; // far-field billboards (1 per tree)
+    for (std::size_t i = 0; i < distances.size(); ++i) {
+        // Distinct trees have distinct meshes and atlases, so they never share a batch.
+        const int variant = trees ? static_cast<int>(i % trees->size()) : 0;
+        const auto* tree = trees ? &(*trees)[static_cast<std::size_t>(variant)] : nullptr;
+        // GBufferPass picks canopy meshes by projected error, coarsest first. The canopy's own
+        // distances only serve a view without a projection.
+        const int lod = tree ? Luminumbra::Rendering::SelectMeshLod(
+                                   view,
+                                   distances[i],
+                                   1,
+                                   std::span(tree->deviation).first(impostors ? 4 : 3),
+                                   tree->select(distances[i], 1, impostors),
+                                   -1)
+                                   .level
+                             : SelectTreeLod(distances[i], cfg);
         if (impostors && lod == 3) {
             // GBufferPass.cpp:545-553: all 3 tree parts at LOD3 fold into ONE camera-
             // facing octa-impostor billboard per tree (one quad, ~2 tris), collected
@@ -180,19 +200,19 @@ MeasureForestLoad(int n,
             out.instances_by_lod[static_cast<std::size_t>(lod)] += 1;
             out.total_instances += 1;
             out.foliage_tris += kImpostorTrisPerTree;
-            ++impostor_instances;
+            ++impostors_per_variant[variant];
             continue;
         }
         out.instances_by_lod[static_cast<std::size_t>(lod)] +=
             static_cast<std::uint64_t>(kPartsPerTree);
         out.total_instances += static_cast<std::uint64_t>(kPartsPerTree);
-        out.foliage_tris += actual_triangles != nullptr
-                                ? (*actual_triangles)[lod]
+        out.foliage_tris += tree != nullptr
+                                ? tree->triangles[static_cast<std::size_t>(lod)]
                                 : static_cast<std::uint64_t>(static_cast<double>(kLod0TrisPerTree) *
                                                              kLodTriFrac[lod]);
         // Each of the 3 parts at this LOD is its own (part x LOD) batch group.
         for (int part = 0; part < kPartsPerTree; ++part) {
-            const int group_key = lod * kPartsPerTree + part;
+            const int group_key = (variant * kTreeLodCount + lod) * kPartsPerTree + part;
             instances_per_group[group_key] += 1;
         }
     }
@@ -209,7 +229,8 @@ MeasureForestLoad(int n,
             static_cast<int>((count + static_cast<std::uint64_t>(kStaticInstanceCapacity) - 1) /
                              static_cast<std::uint64_t>(kStaticInstanceCapacity));
     }
-    if (impostor_instances > 0) {
+    for (const auto& [variant, impostor_instances] : impostors_per_variant) {
+        (void)variant;
         draw_calls += static_cast<int>(
             (impostor_instances + static_cast<std::uint64_t>(kStaticInstanceCapacity) - 1) /
             static_cast<std::uint64_t>(kStaticInstanceCapacity));
@@ -305,44 +326,39 @@ TEST(ForestPerfBudget, GreenAt16kTreeLoadWithImpostors) {
 // and the RED test above is the ONLY intended failure). These also document the
 // invariants  must preserve when it flips the budget green.
 
-TEST(ForestPerfBudget, AuthoredPackFitsSamePinnedForestAndBudgets) {
-    std::ifstream input(fs::path(LUMINUMBRA_SOURCE_ROOT) / "config/game-asset-packs.json");
-    ASSERT_TRUE(input.good());
-    const auto manifest = nlohmann::json::parse(input);
-    const auto& pack = manifest.at("packs").at("tree-small-02-runtime");
-    std::array<std::uint64_t, kTreeLodCount> triangles{};
-    std::array<int, 3> parts{};
-    for (const auto& file : pack.at("files")) {
-        const auto path = file.at("path").get<std::string>();
-        if (!path.ends_with(".lmesh"))
-            continue;
-        const int lod = path.find(".lod1.") != std::string::npos   ? 1
-                        : path.find(".lod2.") != std::string::npos ? 2
-                                                                   : 0;
-        triangles[static_cast<std::size_t>(lod)] += file.at("triangles").get<std::uint64_t>();
-        ++parts[static_cast<std::size_t>(lod)];
+// The forest as shipped: every generated tree with its real triangle counts and its own
+// levels, against the same pinned stand and the same ceilings.
+TEST(ForestPerfBudget, GeneratedTreesFitSamePinnedForestAndBudgets) {
+    const auto trees = Luminumbra::Rendering::GenerateTrees();
+    ASSERT_GE(trees.size(), 3u) << "a forest of one repeated tree is not acceptable";
+    using luminumbra::core::GraphicsPreset;
+    ForestBudgetResult result;
+    // The default policy runs last, so the artifact below records it.
+    for (const auto preset : {GraphicsPreset::Low, GraphicsPreset::Ultra, GraphicsPreset::High}) {
+        SCOPED_TRACE(static_cast<int>(preset));
+        result = MeasureForestLoad(kPinnedTreeCount,
+                                   kPinnedSpacingM,
+                                   TreeLodConfig{},
+                                   /*impostors=*/true,
+                                   &trees,
+                                   Luminumbra::Rendering::LodPolicy::ForPreset(preset));
+        EXPECT_LE(result.foliage_tris, kFoliageTriBudgetPerFrame);
+        EXPECT_LE(result.draw_calls, kFoliageDrawCallBudgetPerFrame);
+        EXPECT_GT(result.instances_by_lod[0], 0u) << "near field must keep full-detail trees";
+        EXPECT_GT(result.instances_by_lod[3], 0u) << "far field must fold into billboards";
+        EXPECT_EQ(
+            (result.instances_by_lod[0] + result.instances_by_lod[1] + result.instances_by_lod[2]) /
+                    kPartsPerTree +
+                result.instances_by_lod[3],
+            static_cast<std::uint64_t>(kPinnedTreeCount));
     }
-    for (int lod = 0; lod < 3; ++lod) {
-        ASSERT_EQ(parts[static_cast<std::size_t>(lod)], kPartsPerTree);
-        ASSERT_GT(triangles[static_cast<std::size_t>(lod)], 0u);
-    }
-    const auto result = MeasureForestLoad(kPinnedTreeCount,
-                                          kPinnedSpacingM,
-                                          Luminumbra::Rendering::AuthoredTreeLodConfig(true),
-                                          true,
-                                          &triangles);
-    EXPECT_LE(result.foliage_tris, kFoliageTriBudgetPerFrame);
-    EXPECT_LE(result.draw_calls, kFoliageDrawCallBudgetPerFrame);
-    EXPECT_EQ(
-        (result.instances_by_lod[0] + result.instances_by_lod[1] + result.instances_by_lod[2]) /
-                kPartsPerTree +
-            result.instances_by_lod[3],
-        static_cast<std::uint64_t>(kPinnedTreeCount));
+    nlohmann::json variants = nlohmann::json::array();
+    for (const auto& tree : trees)
+        variants.push_back({{"part", tree.part}, {"mesh_triangles_by_lod", tree.triangles}});
     fs::create_directories(ArtifactRoot());
-    std::ofstream output(ArtifactRoot() / "authored_forest_perf_budget.json");
-    output << nlohmann::json({{"pack_version", pack.at("version")},
-                              {"archive_sha256", pack.at("archive").at("sha256")},
-                              {"mesh_triangles_by_lod", triangles},
+    std::ofstream output(ArtifactRoot() / "generated_forest_perf_budget.json");
+    output << nlohmann::json({{"variants", variants},
+                              {"instances_by_lod", result.instances_by_lod},
                               {"foliage_triangles", result.foliage_tris},
                               {"draw_calls", result.draw_calls},
                               {"triangle_budget", kFoliageTriBudgetPerFrame},

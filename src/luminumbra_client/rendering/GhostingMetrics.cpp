@@ -4,8 +4,6 @@
 #include <cstdlib>
 #include <stdexcept>
 
-#include <glm/common.hpp>
-
 namespace Luminumbra::Rendering::Motion {
 namespace {
 
@@ -42,8 +40,7 @@ int ClampHistory(const ReferenceFrame& frame, glm::ivec2 p, int history) {
 LumaSequence Resolve(const Reference& frames, bool clamp_history) {
     LumaSequence resolved;
     RenderHistory history(1);
-    HistoryWrites writes;
-    writes.set(static_cast<std::size_t>(HistoryResource::Color));
+    const auto writes = ResolveWrites();
     for (std::size_t i = 0; i < frames.size(); ++i) {
         const auto& frame = frames[i];
         if (!ValidExtent(frames, i)) {
@@ -52,7 +49,8 @@ LumaSequence Resolve(const Reference& frames, bool clamp_history) {
         if (frame.reset) {
             history.reset(*frame.reset);
         }
-        const bool valid = history.read(HistoryResource::Color).has_value();
+        const auto color = history.read(HistoryResource::Color);
+        const bool valid = color && color == history.read(HistoryResource::Depth);
         auto& output = resolved[i];
         output.reserve(frame.pixels.size());
         for (int y = 0; y < frame.size.y; ++y) {
@@ -60,9 +58,10 @@ LumaSequence Resolve(const Reference& frames, bool clamp_history) {
                 const glm::ivec2 p(x, y);
                 const auto& pixel = frame.pixels[frame.index(p)];
                 int luma = pixel.luma;
-                const auto q = p + glm::ivec2(glm::round(pixel.motion));
+                const auto q = frame.previous_pixel(p);
                 if (valid && !pixel.disoccluded && pixel.reactive < 255 &&
-                    frames[i - 1].contains(q)) {
+                    frames[i - 1].contains(q) &&
+                    frame.depth_matches(p, frames[i - 1].pixels[frames[i - 1].index(q)].depth)) {
                     int prior = resolved[i - 1][frames[i - 1].index(q)];
                     if (clamp_history) {
                         prior = ClampHistory(frame, p, prior);

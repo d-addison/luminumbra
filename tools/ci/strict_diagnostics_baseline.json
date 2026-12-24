@@ -135,20 +135,6 @@
       "count": 1
     },
     {
-      "tu": "test/rendering/forest_perf_budget_test.cpp",
-      "compiler": "clang",
-      "file": "test/rendering/forest_perf_budget_test.cpp",
-      "option": "sign-conversion",
-      "count": 1
-    },
-    {
-      "tu": "test/rendering/forest_perf_budget_test.cpp",
-      "compiler": "gcc",
-      "file": "test/rendering/forest_perf_budget_test.cpp",
-      "option": "sign-conversion",
-      "count": 1
-    },
-    {
       "tu": "test/rendering/reversed_z_depth_test.cpp",
       "compiler": "gcc",
       "file": "test/rendering/reversed_z_depth_test.cpp",

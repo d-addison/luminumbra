@@ -6,7 +6,7 @@
 //   (u8x4, normalized so they sum to 1.0).
 // The joint palette (global * inverseBind per joint, column-major) is
 // computed on the CPU by the fixed-tick animation runtime and
-// uploaded to the SSBO at binding 0 before each draw.
+// uploaded to binding 0. Binding 1 is the last rendered pose of this entity.
 layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec3 aNormal;
 layout (location = 2) in vec2 aUV;
@@ -19,6 +19,13 @@ uniform vec4 u_morphWeights;
 layout (std430, binding = 0) readonly buffer JointPalette {
     mat4 u_jointMatrices[];
 };
+
+layout (std430, binding = 1) readonly buffer PreviousJointPalette {
+    mat4 u_previousJoints[];
+};
+uniform bool u_hasPreviousPose;
+uniform mat4 u_previousModel;
+uniform vec4 u_previousMorphWeights;
 
 // Output interface block matching g_buffer.frag ( adds world-space
 // members;  will route UV/textured sampling for skinned creatures).
@@ -35,7 +42,7 @@ out VS_OUT {
     flat vec3 PropStory;
     flat vec4 PropMarks;
     vec3 Tint;         // per-instance tint (skinned: white = no-op, matches g_buffer.frag VS_OUT)
-    vec3 PrevWorldPos; //  TAAU: camera-reprojected (prev-bone-palette skinning is a implementation note)
+    vec3 PrevWorldPos;
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
     flat uint FarRecord;
@@ -47,19 +54,24 @@ uniform mat4 projection;
 // Material comes from the entity (game data decides), not a hardcoded id.
 uniform int u_materialId;
 
+mat4 joint(uint index, bool previous)
+{
+    if (previous) return u_previousJoints[index];
+    return u_jointMatrices[index];
+}
+
+mat4 skinMatrix(bool previous)
+{
+    mat4 result = aWeights.x * joint(aJoints.x, previous);
+    if (aWeights.y > 0.0) result += aWeights.y * joint(aJoints.y, previous);
+    if (aWeights.z > 0.0) result += aWeights.z * joint(aJoints.z, previous);
+    if (aWeights.w > 0.0) result += aWeights.w * joint(aJoints.w, previous);
+    return result;
+}
+
 void main()
 {
-    mat4 skin = aWeights.x * u_jointMatrices[aJoints.x];
-    if (aWeights.y > 0.0) {
-        skin += aWeights.y * u_jointMatrices[aJoints.y];
-    }
-    if (aWeights.z > 0.0) {
-        skin += aWeights.z * u_jointMatrices[aJoints.z];
-    }
-    if (aWeights.w > 0.0) {
-        skin += aWeights.w * u_jointMatrices[aJoints.w];
-    }
-
+    mat4 skin = skinMatrix(false);
     // Disabled attributes on ordinary LMS2 meshes must never contribute.
     vec3 position = aPos;
     vec3 normal = aNormal;
@@ -76,7 +88,16 @@ void main()
     // World-space position/normal (triplanar fallback;  interface match).
     vec4 worldPos = model * skinnedPos;
     vs_out.WorldPos = vec3(worldPos);
-    vs_out.PrevWorldPos = vec3(worldPos); // Camera reprojection only; no previous bone pose.
+    vs_out.PrevWorldPos = vs_out.WorldPos;
+    if (u_hasPreviousPose) {
+        vec3 previous = aPos;
+        for (int i = 0; i < 4; ++i) {
+            if (u_previousMorphWeights[i] != 0.0)
+                previous += u_previousMorphWeights[i] * aMorphPosition[i];
+        }
+        vec4 previousSkinned = skinMatrix(true) * vec4(previous, 1.0);
+        vs_out.PrevWorldPos = vec3(u_previousModel * previousSkinned);
+    }
     vs_out.WorldNormal = normalize(mat3(model) * (skinNormal * normal));
 
     mat4 viewModel = view * model;

@@ -261,16 +261,31 @@ def install(pack: dict, root: Path, cache: Path, *, offline=False, local=None, r
     return destination
 
 
+def required_packs(manifest: dict) -> list[str]:
+    """Name every pack a game install needs. Each pin states this; none is inferred from its name."""
+    names = []
+    for name, pack in manifest["packs"].items():
+        if not isinstance(pack, dict) or not isinstance(pack.get("required"), bool):
+            raise ValueError(f"Asset pack {name} must set required to true or false")
+        if pack["required"]:
+            names.append(name)
+    if not names:
+        raise ValueError("Asset manifest has no required packs")
+    return names
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=Path("config/game-asset-packs.json"))
-    parser.add_argument("--pack", default="tree-small-02-runtime")
+    parser.add_argument("--pack", help="Install one named pack (default: every required pack)")
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--cache", type=Path, default=Path(".asset-cache"))
-    parser.add_argument("--archive", type=Path, help="Verify and reuse a local archive")
+    parser.add_argument("--archive", type=Path, help="Verify and reuse a local archive for the pack named by --pack")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--repair", action="store_true")
     args = parser.parse_args()
+    if args.archive and not args.pack:
+        parser.error("--archive needs --pack to name the pack it contains")
     try:
         if args.manifest.stat().st_size > 1024 * 1024:
             raise ValueError("Asset manifest exceeds 1 MiB")
@@ -278,14 +293,16 @@ def main() -> int:
         if manifest["schema"] != "luminumbra.game.asset-packs.v1":
             raise ValueError("Unsupported asset manifest schema")
         if args.pack == "matlib-seed":
-            pack = manifest["fixtures"][args.pack]
-            if pack["archive"]["url"] != SEED:
+            packs = {args.pack: manifest["fixtures"][args.pack]}
+            if packs[args.pack]["archive"]["url"] != SEED:
                 raise ValueError("Material seed is offline only")
         else:
-            pack = manifest["packs"][args.pack]
-        destination = install(pack, args.root, args.cache, offline=args.offline,
-                              local=args.archive, repair=args.repair)
-        print(f"Verified {args.pack} {pack['version']}: {destination}")
+            names = [args.pack] if args.pack else required_packs(manifest)
+            packs = {name: manifest["packs"][name] for name in names}
+        for name, pack in packs.items():
+            destination = install(pack, args.root, args.cache, offline=args.offline,
+                                  local=args.archive, repair=args.repair)
+            print(f"Verified {name} {pack['version']}: {destination}")
         return 0
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
         print(f"Asset setup failed: {error}")

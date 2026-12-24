@@ -13,19 +13,61 @@ const std::string& Text(const CommandArguments& args, std::size_t i) {
     return std::get<std::string>(args[i]);
 }
 } // namespace
-void DeveloperHistory::Submit(const std::string& line) {
-    if (Blank(line) || line.size() > DeveloperCommandRegistry::kInputLimit)
+void DeveloperHistory::Submit(const std::string& line, bool persist) {
+    if (line.size() > DeveloperCommandRegistry::kInputLimit || Blank(line) ||
+        line.find_first_of("\r\n\0", 0, 3) != std::string::npos)
         return;
-    if (m_entries.empty() || m_entries.back() != line)
+    if (!m_entries.empty() && m_entries.back() == line) {
+        m_persist.back() = m_persist.back() || persist;
+    } else {
+        if (m_entries.size() == kLimit) {
+            m_entries.erase(m_entries.begin());
+            m_persist.erase(m_persist.begin());
+        }
         m_entries.push_back(line);
-    if (m_entries.size() > kLimit)
-        m_entries.erase(m_entries.begin());
+        m_persist.push_back(persist);
+    }
     m_position = m_entries.size();
     m_draft.clear();
 }
+bool DeveloperHistory::Restore(std::string_view bytes) {
+    if (bytes.size() > kFileLimit)
+        return false;
+    DeveloperHistory restored;
+    std::size_t lines = 0;
+    while (!bytes.empty()) {
+        const auto end = bytes.find('\n');
+        if (++lines > kLimit || end == std::string_view::npos ||
+            end > DeveloperCommandRegistry::kInputLimit)
+            return false;
+        const std::string line(bytes.substr(0, end));
+        if (Blank(line) || line.find_first_of("\r\0", 0, 2) != std::string::npos)
+            return false;
+        restored.Submit(line);
+        bytes.remove_prefix(end + 1);
+    }
+    *this = std::move(restored);
+    return true;
+}
+std::string DeveloperHistory::Serialize() const {
+    std::string bytes;
+    for (std::size_t i = 0; i < m_entries.size(); ++i) {
+        if (m_persist[i]) {
+            bytes += m_entries[i];
+            bytes += '\n';
+        }
+    }
+    return bytes;
+}
+std::size_t DeveloperHistory::RetainedBytes() const {
+    std::size_t bytes = m_draft.size();
+    for (const auto& entry : m_entries)
+        bytes += entry.size();
+    return bytes;
+}
 std::string DeveloperHistory::Up(const std::string& draft) {
     if (m_position == m_entries.size())
-        m_draft = draft;
+        m_draft = draft.substr(0, DeveloperCommandRegistry::kInputLimit);
     if (m_position)
         --m_position;
     return m_position < m_entries.size() ? m_entries[m_position] : m_draft;
@@ -47,6 +89,12 @@ void DeveloperConsole::Initialize(DeveloperHost host, std::vector<WidgetDef> wid
         return;
     m_initialized = true;
     m_host = std::move(host);
+    if (m_host.load_history) {
+        std::string bytes;
+        if (!m_host.load_history(bytes) || !m_history.Restore(bytes)) {
+            m_log->Push(LogSeverity::Warning, "Could not restore console history");
+        }
+    }
     for (auto& def : widgets) {
         if (def.presentation == Presentation::ActionOnly)
             def.available =
@@ -176,12 +224,23 @@ void DeveloperConsole::RecordResult(const CommandResult& result) {
         m_log->Push(result.success ? LogSeverity::Info : LogSeverity::Error, result.message);
 }
 CommandResult DeveloperConsole::Submit(const std::string& line) {
-    if (Blank(line))
+    if (line.size() <= DeveloperCommandRegistry::kInputLimit &&
+        line.find_first_not_of(" \t") == std::string::npos)
         return {};
     if (line.size() <= DeveloperCommandRegistry::kInputLimit)
         m_log->Push(LogSeverity::Info, "> " + line);
-    m_history.Submit(line);
-    const auto result = m_commands.Submit(line);
+    auto result = m_commands.Submit(line);
+    if (result.status == Commands::Status::UnknownCommand && m_host.submit_session) {
+        auto session = m_host.submit_session(line);
+        // Admission succeeded. ReportSessionResults logs the outcome after the tick.
+        const bool accepted =
+            session.status == Commands::Status::Ok || session.status == Commands::Status::Queued;
+        if (session.status == Commands::Status::Queued)
+            session.message = "Queued for tick " + std::to_string(session.tick);
+        result = {accepted, std::move(session.message), session.status};
+    }
+    m_history.Submit(line, result.success);
+    m_historyDirty = m_historyDirty || result.success;
     RecordResult(result);
     return result;
 }
@@ -189,6 +248,56 @@ CommandResult DeveloperConsole::InvokeAction(const std::string& action) {
     const auto result = m_commands.InvokeAction(action);
     RecordResult(result);
     return result;
+}
+void DeveloperConsole::ReportSessionResults(std::span<const Commands::HistoryEntry> results) {
+    for (const auto& entry : results) {
+        auto message = entry.name;
+        if (entry.result.tick != 0)
+            message += " at tick " + std::to_string(entry.result.tick);
+        message += ": " + (entry.result.message.empty() ? "done" : entry.result.message);
+        RecordResult(
+            {entry.result.status == Commands::Status::Ok, std::move(message), entry.result.status});
+    }
+}
+std::vector<std::string> DeveloperConsole::Complete(std::string_view prefix) const {
+    auto matches = m_commands.Complete(prefix);
+    const auto* session = m_host.session_commands ? m_host.session_commands() : nullptr;
+    if (!session)
+        return matches;
+    const auto split = prefix.find_first_of(" \t");
+    if (split == std::string_view::npos) {
+        for (auto& name : session->Complete(prefix))
+            matches.push_back(std::move(name));
+    } else {
+        // Complete an unquoted argument of a session command.
+        const auto last = prefix.find_last_of(" \t");
+        std::vector<std::string> prior;
+        if (prefix.size() <= DeveloperCommandRegistry::kInputLimit &&
+            Commands::Registry::Tokenize(prefix.substr(split, last - split), prior).status ==
+                Commands::Status::Ok) {
+            for (const auto& choice : session->CompleteArgument(
+                     prefix.substr(0, split), prior.size(), prefix.substr(last + 1))) {
+                if (choice.find_first_of(" \t\"\\") == std::string::npos)
+                    matches.push_back(std::string(prefix.substr(0, last + 1)) + choice);
+            }
+        }
+    }
+    std::sort(matches.begin(), matches.end());
+    matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
+    if (matches.size() > Commands::Registry::MaxCommands)
+        matches.resize(Commands::Registry::MaxCommands);
+    return matches;
+}
+std::string DeveloperConsole::SessionHelp(const std::string& name) const {
+    const auto* session = m_host.session_commands ? m_host.session_commands() : nullptr;
+    if (!session)
+        return {};
+    std::string help;
+    for (const auto& command : session->Complete("")) {
+        if (name.empty() || name == command)
+            help += session->Help(command, true) + '\n';
+    }
+    return help;
 }
 void DeveloperConsole::PreferencesChanged() {
     RefreshAvailability();
@@ -214,12 +323,18 @@ std::string DeveloperConsole::HelpText() const {
         m_cachedHelp = m_commands.Help() + WidgetHelp() + BindingHelp();
         m_refreshHelp = false;
     }
-    return m_cachedHelp;
+    // Session modules can change without a console event, so their help is never cached.
+    return m_cachedHelp + SessionHelp();
 }
 bool DeveloperConsole::Dirty() const {
     return m_dirty;
 }
+const DeveloperHistory& DeveloperConsole::History() const {
+    return m_history;
+}
 void DeveloperConsole::Shutdown() {
+    if (m_historyDirty && m_host.save_history && !m_host.save_history(m_history.Serialize()))
+        m_log->Push(LogSeverity::Warning, "Could not save console history");
     m_widgets.Shutdown();
     m_bindings.changed = {};
     m_bindings.external_conflict = {};
@@ -274,37 +389,53 @@ void DeveloperConsole::RegisterCommands() {
                        std::string description,
                        std::vector<CommandArgument> args,
                        auto execute,
-                       AvailabilityFn available = {}) {
+                       AvailabilityFn available = {},
+                       Commands::Permission permission = Commands::Permission::Modify) {
         m_commands.Register({std::move(name),
                              std::move(description),
                              std::move(args),
                              std::move(available),
-                             execute});
+                             execute,
+                             permission});
     };
-    command("help",
-            "Generated command syntax, availability and bindings",
-            {{"command", ArgumentType::Enum, true, {}}},
-            [this](const CommandArguments& args) {
-                const auto help = m_commands.Help(args.empty() ? "" : Text(args, 0));
-                return CommandResult{!help.empty(),
-                                     help.empty() ? "Unknown command"
-                                                  : help + (args.empty() ? BindingHelp() : "")};
-            });
-    command("widgets", "List widget inventory", {}, [this](const CommandArguments&) {
-        return CommandResult{true, WidgetHelp()};
-    });
+    CommandArgument topic{"command", ArgumentType::String, true};
+    topic.suggestions = [this] {
+        return m_commands.LocalCommands().Complete("");
+    };
+    command(
+        "help",
+        "Generated command syntax, availability and bindings",
+        {topic},
+        [this](const CommandArguments& args) {
+            const auto topic_name = args.empty() ? std::string{} : Text(args, 0);
+            const auto help = m_commands.Help(topic_name) + SessionHelp(topic_name);
+            return CommandResult{!help.empty(),
+                                 help.empty() ? "Unknown command"
+                                              : help + (args.empty() ? BindingHelp() : "")};
+        },
+        {},
+        Commands::Permission::ReadOnly);
+    command(
+        "widgets",
+        "List widget inventory",
+        {},
+        [this](const CommandArguments&) { return CommandResult{true, WidgetHelp()}; },
+        {},
+        Commands::Permission::ReadOnly);
     for (const std::string operation : {"show", "hide", "toggle"}) {
         command("widget " + operation,
                 "Change widget visibility",
                 {{"id", ArgumentType::WidgetId}},
                 [this, operation](const CommandArguments& args) {
                     const auto& id = Text(args, 0);
+                    const auto* def = m_widgets.Find(id);
+                    if (!def || def->presentation == Presentation::ActionOnly)
+                        return CommandResult{
+                            false, "This action has no panel", Commands::Status::Unavailable};
                     const bool changed = operation == "toggle"
                                              ? m_widgets.Toggle(id)
                                              : m_widgets.SetVisible(id, operation == "show");
-                    const auto* def = m_widgets.Find(id);
-                    const auto available =
-                        def && def->available ? def->available() : Availability{};
+                    const auto available = def->available ? def->available() : Availability{};
                     return CommandResult{
                         changed,
                         available.available
@@ -330,10 +461,13 @@ void DeveloperConsole::RegisterCommands() {
                 const bool ok = m_bindings.Rebind(Text(args, 0), std::nullopt, error);
                 return CommandResult{ok, error};
             });
-    command("bindings",
-            "Show resolved developer and gameplay bindings",
-            {},
-            [this](const CommandArguments&) { return CommandResult{true, BindingHelp()}; });
+    command(
+        "bindings",
+        "Show resolved developer and gameplay bindings",
+        {},
+        [this](const CommandArguments&) { return CommandResult{true, BindingHelp()}; },
+        {},
+        Commands::Permission::ReadOnly);
     command("console toggle",
             "Open or close the developer console",
             {},
@@ -350,26 +484,39 @@ void DeveloperConsole::RegisterCommands() {
             std::move(description),
             std::move(args),
             [this, name](const CommandArguments& values) {
-                if (!m_host.execute)
-                    return CommandResult{false, "Client service unavailable"};
                 if (name == "shader reload" && !values.empty() && Text(values, 0) != "all") {
                     const auto names =
                         m_host.shader_names ? m_host.shader_names() : std::vector<std::string>{};
                     if (std::find(names.begin(), names.end(), Text(values, 0)) == names.end())
-                        return CommandResult{false, "Unknown shader: " + Text(values, 0)};
+                        return CommandResult{false,
+                                             "Unknown shader: " + Text(values, 0),
+                                             Commands::Status::InvalidInput};
                 }
                 return m_host.execute(name, values);
             },
-            renderer ? AvailabilityFn([this] {
-                return m_host.renderer_available ? m_host.renderer_available()
-                                                 : Availability{false, "Renderer unavailable"};
-            })
-                     : AvailabilityFn{});
+            [this, renderer] {
+                if (renderer) {
+                    const auto availability = m_host.renderer_available
+                                                  ? m_host.renderer_available()
+                                                  : Availability{false, "Renderer unavailable"};
+                    if (!availability.available)
+                        return availability;
+                }
+                return m_host.execute ? Availability{}
+                                      : Availability{false, "Client service unavailable"};
+            });
     };
-    host_command("shader reload",
-                 "Queue rollback-safe shader reload",
-                 {{"all|name", ArgumentType::Enum, true, {}}},
-                 true);
+    CommandArgument shader{"shader", ArgumentType::String, true};
+    shader.suggestions = [this] {
+        std::vector<std::string> names{"all"};
+        if (m_host.shader_names && m_host.renderer_available &&
+            m_host.renderer_available().available) {
+            const auto registered = m_host.shader_names();
+            names.insert(names.end(), registered.begin(), registered.end());
+        }
+        return names;
+    };
+    host_command("shader reload", "Queue rollback-safe shader reload", {shader}, true);
     host_command("shader watch",
                  "Enable independent shader watcher",
                  {{"enabled", ArgumentType::Bool}},

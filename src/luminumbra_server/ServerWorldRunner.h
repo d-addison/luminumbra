@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include <vector>
@@ -286,6 +287,8 @@ struct ServerTickReport {
         int seam_wet_pairs_max = 0; // cross-chunk continuity non-vacuity (>0 required)
     };
     WaterTelemetry water;
+    // Final results of authoritative commands, in execution order.
+    std::vector<Commands::HistoryEntry> command_results;
 };
 
 // How the shutdown save ended. WorldStateSaveReport::saved cannot say this: it is also
@@ -410,6 +413,13 @@ public:
         return m_simulationSmokeAnchor;
     }
 
+    // Queues an authoritative command for the next fixed tick. The embedding host
+    // authenticates the caller and supplies its permission. RunFixedTicks reports results.
+    Commands::Result SubmitCommand(std::string_view line,
+                                   Commands::Permission permission,
+                                   Commands::EntryPoint entry = Commands::EntryPoint::Headless);
+
+    // Modules register their tasks and commands here, between RunFixedTicks calls.
     world::GameSession* Session() {
         return m_session.get();
     }

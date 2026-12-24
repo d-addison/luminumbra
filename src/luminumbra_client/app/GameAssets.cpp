@@ -146,10 +146,17 @@ const nlohmann::json& PinnedPack(const nlohmann::json& manifest,
     return pack;
 }
 
-std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root) {
+// `missing` receives the reason when no pack is installed and the bundled palette stands in.
+std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root,
+                                              std::string* missing = nullptr) {
+    const auto bundled = [&](const std::string& reason) {
+        if (missing)
+            *missing = reason;
+        return root / "data/common/foliage";
+    };
     // No installed foliage pack at all: use the bundled palette without needing a manifest.
     if (!std::filesystem::exists(CheckedPath(root, "game-assets/foliage")))
-        return root / "data/common/foliage";
+        return bundled("game-assets/foliage does not exist");
 
     const auto manifest = ReadManifest(root);
     if (!manifest.at("packs").contains("foliage-profiles"))
@@ -158,7 +165,7 @@ std::filesystem::path CheckedFoliageDirectory(const std::filesystem::path& root)
     const auto& pack = PinnedPack(manifest, "foliage-profiles", "foliage", location);
     const auto directory = CheckedPath(root, location);
     if (!std::filesystem::exists(directory))
-        return root / "data/common/foliage";
+        return bundled(location + " does not exist");
     auto verified = VerifyFiles(pack, directory, 2);
     if (!verified.erase("data/common/foliage/scatter_set.json"))
         throw std::runtime_error("Missing foliage palette");
@@ -230,6 +237,21 @@ std::filesystem::path FoliageDirectory(const std::filesystem::path& root) {
     }
 }
 
+std::string FoliageFallbackWarning(const std::filesystem::path& root) {
+    std::string reason;
+    try {
+        CheckedFoliageDirectory(root, &reason);
+    } catch (const std::exception& error) {
+        reason = error.what();
+    }
+    if (reason.empty())
+        return {};
+    return "The game's plant profiles are not in use: " + reason +
+           ". Only the bundled annual and perennial can be planted, and saved plants of other "
+           "species keep growing but lose their name and appearance. Run python3 "
+           "tools/assets/acquire.py --repair and restart.";
+}
+
 std::string VerifyGameAssets(const std::filesystem::path& root) {
     try {
         CheckedFoliageDirectory(root);
@@ -238,38 +260,7 @@ std::string VerifyGameAssets(const std::filesystem::path& root) {
                ". Run python3 tools/assets/acquire.py --pack foliage-profiles --repair and "
                "restart.";
     }
-    try {
-        const auto manifest = ReadManifest(root);
-        std::string location;
-        const auto& pack = PinnedPack(manifest, "tree-small-02-runtime", "tree-small-02", location);
-        const auto directory = CheckedPath(root, location);
-        const auto verified = VerifyFiles(pack, directory, 18);
-        for (const std::string part : {"trunk", "branches", "leaves"})
-            for (const std::string lod : {"", ".lod1", ".lod2"})
-                if (!verified.contains("data/models/trees/tree_small_02_" + part + lod + ".lmesh"))
-                    throw std::runtime_error("Game asset manifest omits a required tree mesh LOD");
-        for (const std::string part : {"trunk", "branch", "leaves"})
-            for (const std::string map : {"albedo", "normal", "arm"})
-                if (!verified.contains("data/textures/models/tree_" + part + "_" + map +
-                                       "_512.ltex"))
-                    throw std::runtime_error("Game asset manifest omits a required tree material");
-        return {};
-    } catch (const std::exception& error) {
-        return std::string("Required game content is unavailable. ") + error.what() +
-               ". Run python3 tools/assets/acquire.py --repair from the game folder, then restart "
-               "the client.";
-    }
-}
-
-std::string TreePackId(const std::filesystem::path& root) {
-    try {
-        std::string location;
-        PinnedPack(ReadManifest(root), "tree-small-02-runtime", "tree-small-02", location);
-        CheckedPath(root, location);
-        return location.substr(std::string_view("game-assets/").size());
-    } catch (const std::exception&) {
-        return kDefaultTreePackId;
-    }
+    return {};
 }
 
 } // namespace Luminumbra::Client::App

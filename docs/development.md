@@ -35,6 +35,7 @@ when they resolve from the including file's directory without an `-I` fallback.
 | Preset | Use |
 |---|---|
 | `debug` | Normal local development |
+| `dev` | Optimized local development with fast links; not for packages, qualification or determinism captures |
 | `debug-asan` | Clang/GCC AddressSanitizer validation |
 | `release` | Optimized builds, full CI, and measurements |
 | `coverage` | GCC/Clang coverage instrumentation |
@@ -54,33 +55,44 @@ cmake --build --preset release --parallel
 ctest --preset release -LE manual --no-tests=error --output-on-failure
 ```
 
-Builds link with the toolchain's default linker (GNU ld on Linux), and Release
-builds compile Jolt with link-time optimization (Jolt's own
-`INTERPROCEDURAL_OPTIMIZATION` option, default ON), so every executable that
-links Jolt runs LTO code generation for it. To relink faster with GCC, configure
-a new build directory with `-DINTERPROCEDURAL_OPTIMIZATION=OFF
--DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold`.
-Use mold only together with Jolt LTO off: with Jolt LTO on, mold relinked slower
-than GNU ld, and lld cannot read GCC LTO objects. Without mold installed,
-CMake's compiler check fails the configure.
+For everyday optimized builds use `dev` in place of `release` in these commands.
+`release` compiles Jolt with link-time optimization (Jolt's own
+`INTERPROCEDURAL_OPTIMIZATION` option, default ON, Release only), so every
+executable that links Jolt starts parallel LTO jobs that `ninja -j` does not
+limit. `dev` turns that off, and its test preset runs four tests at a time;
+CTest resource locks and serial tests still apply. `dev` also disables
+dependency precompiled headers, which ccache refuses to cache under its default
+`sloppiness`. Release packages, qualification and determinism captures keep
+using `release` or a configure without a preset, with Jolt LTO unchanged.
+
+On Linux, `dev` and `debug` link with mold when the compiler can use it, and
+with the default linker otherwise (`cmake/fast_local_link.cmake`). An explicit
+`-fuse-ld`, `--ld-path`, `LDFLAGS` or `CMAKE_LINKER_TYPE` choice wins, and
+`-DLUMINUMBRA_PREFER_MOLD=OFF` turns mold off. With Jolt LTO on, mold relinked
+slower than GNU ld, so a Release build that sets
+`-DINTERPROCEDURAL_OPTIMIZATION=ON` keeps the default linker.
+`tools/ci/test_local_build_defaults.py` checks these defaults.
 
 `NetworkingRuntimeContract` exercises runtime selection and staging refusals
 with CMake scripts on all platforms. On Windows with CMake 3.21+, `NetworkingRuntimeBuildIntegration`
-(labels `ci;tools;net`, timeout 90 seconds) configures and builds a small DLL
-fixture through the real staging module and PE scanner. It tests the current
-generator and Ninja Multi-Config, building both Debug and Release for the latter.
-The inner configure installs the outer compiler metadata before enabling C++
-and reuses its binary-inspection tools, avoiding repeated compiler and tool discovery.
+(labels `ci;tools;net`, timeout 30 seconds) reserves four CTest slots and builds
+a small DLL fixture through the real staging module and PE scanner. The current
+generator and Ninja Multi-Config run concurrently in separate build trees.
+Ninja Multi-Config schedules Debug and Release together for the initial staging
+and preview builds. Repairs run separately to check configuration isolation.
+Each inner configure loads the outer compiler and ABI metadata before enabling
+C++ and reuses the resource compiler, launchers and binary inspection tools.
 The fixture checks generated input files, configuration-specific stamps, and
 staged DLL hashes, then deletes a scanned transitive DLL and rebuilds only the
 application to require repair without relinking. The driver prints each step's
-wall seconds (`networking-runtime-step:`) and the per-phase totals
+wall seconds (`networking-runtime-step:`) and each generator's per-phase totals
 (`networking-runtime-phases:`); a passing run keeps them in the test's JUnit
 output, so UCRT64 runs show how the time splits between configure and build.
 Both Windows CI lanes run these labels in their full test suite and provide the
 compiler and Ninja.
-UCRT64 speed qualification remains pending: the timeout stays at 90 seconds until
-configure, build and the complete test fit a 30-second deadline over 20 consecutive runs.
+UCRT64 speed qualification still needs 20 consecutive hosted runs with the
+complete test well below 15 seconds. Use the CTest wall time for this measurement
+because the two generators overlap.
 
 The earlier post-build-only wiring cannot repair a deleted DLL when the
 application is already up to date. Its combined configuration inputs also admit
@@ -227,7 +239,8 @@ Linux jobs that compile with ccache set
 and RmlUi precompiled headers and the objects that use them. Keep build
 timestamps out of cached code. A cache hit can reuse an earlier expansion
 of `__DATE__`, `__TIME__` or `__TIMESTAMP__`. Windows disables precompiled
-headers in its cached builds. Local presets keep the caller's ccache settings.
+headers in its cached builds. Local presets keep the caller's
+ccache settings, and `dev` disables precompiled headers.
 
 The runner needs room for a restored generation and a full build of misses.
 Otherwise ccache can evict restored objects that later compilations need.
@@ -263,7 +276,7 @@ package lists. Linking took 14.5-19.4 minutes of those 60-minute jobs. Relinking
 all 156 executables of a local Release build (GCC 13.3, `ninja -j3`, shared
 host) took 922.8 s with GNU ld and Jolt LTO, 1737.0 s with mold and Jolt LTO,
 46.6 s with GNU ld and no Jolt LTO, and 19.6 s with mold and no Jolt LTO.
-Local builds, presets, release packaging and the Linux GCC qualification
+The `release` preset, release packaging and the Linux GCC qualification
 builder keep Jolt LTO and the default linker. `tools/ci/test_workflow_fast_linker.py`
 fails if either lane drops a flag or the package.
 

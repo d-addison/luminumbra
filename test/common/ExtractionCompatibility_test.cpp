@@ -1,4 +1,5 @@
 #include "../support/GameSessionTestWorld.h"
+#include "luminumbra_common/core/PhaseScheduler.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
@@ -11,6 +12,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -149,6 +152,62 @@ Json Checkpoint(Runner& runner) {
             {"ecology", runner.ComputeEcologySubHash()}};
 }
 
+// Independent of the production graph. The fixture also pins the actual system
+// completions, physics owner and authoritative state on each of these ticks.
+void RecordPopulatedTick(Luminumbra::ExecutionTrace& trace, bool regions) {
+    const auto record = [&](std::string_view phase, std::initializer_list<std::string_view> ids) {
+        for (const auto id : ids)
+            trace.record("phase", phase, id);
+    };
+    if (regions)
+        record("HostPhysics", {"host.physics"});
+    record("Activation", {"regions.sync", "regions.schedule"});
+    if (regions)
+        record("Ground", {"ground.objects"});
+    record("Admission", {"creatures.regions", "creatures.admit", "creatures.coarse"});
+    record("FieldPreparation", {"fields.prepare"});
+    record("Agents",
+           {"agents.animation",
+            "agents.instinct",
+            "agents.perception",
+            "agents.scent",
+            "agents.locomotion"});
+    record("Creatures",
+           {"creatures.brain",
+            "creatures.seek_mates",
+            "creatures.steering",
+            "creatures.survival",
+            "creatures.physics",
+            "bodies.step",
+            "creatures.mating"});
+    if (regions)
+        record("RegionalClimate", {"fields.wind_weather"});
+    else
+        record("Climate", {"fields.wind", "fields.weather"});
+    record("Fields", {"fields.aether", "fields.energy"});
+    record("Foliage", {"foliage.prepare"});
+    record("Growth", {"plants.irrigation", "plants.soil", "plants.growth"});
+    record("Ecology", {"ecology.pollination", "ecology.disease", "ecology.crops"});
+    record(
+        "Wildlife",
+        {"ecology.fire", "ecology.grazing", "ecology.lifespan", "ecology.alarm", "ecology.decay"});
+    record("Behaviour",
+           {"agents.circadian", "agents.territory", "agents.packs", "agents.migration"});
+    if (!regions)
+        record("LiveEvents", {"events.live"});
+    record("Publication", {"regions.consumers", "foliage.publish"});
+    if (regions)
+        record("PublishedEvents", {"events.published"});
+    record("Completion",
+           {"water.regional",
+            "creatures.cleanup",
+            "regions.complete",
+            "fields.publish",
+            "creatures.sync",
+            "traces.advance",
+            "terrain.destruction"});
+}
+
 void ExerciseHost(bool regions) {
     const support::HeadlessRoot root;
     const auto options = Options(root, regions);
@@ -191,8 +250,16 @@ void ExerciseHost(bool regions) {
         const auto* physics = session.GetPhysicsSystem();
         ASSERT_NE(physics, nullptr);
         const auto base = physics->solver_steps();
+        Luminumbra::ExecutionTrace expected;
+        EXPECT_EQ(session.GetSimulationScheduleTraceHash(), expected.hash());
         for (std::uint64_t tick = 1; tick <= 2; ++tick) {
             ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+            RecordPopulatedTick(expected, regions);
+            EXPECT_EQ(session.GetSimulationScheduleTraceHash(), expected.hash()) << tick;
+            using Stage = luminumbra::simulation::SimBudgetStage;
+            const auto& budget = session.GetSimBudgetTelemetry();
+            EXPECT_EQ(budget.Summarize(Stage::Creatures).work_total, 8u * tick);
+            EXPECT_EQ(budget.Summarize(Stage::Crops).work_total, 6u * tick);
             EXPECT_EQ(physics->solver_steps() - base, tick);
             EXPECT_EQ(session.BodyTrace().rigid_updates, regions ? tick : 0u);
             EXPECT_EQ(session.BodyTrace().avatar_updates, regions ? tick : 0u);
@@ -219,7 +286,15 @@ void ExerciseHost(bool regions) {
         ASSERT_TRUE(writer.Finalize(2, regions ? &schedule : nullptr));
         ASSERT_GT(runner.SaveFullSnapshot(), 0u);
         config.world_id = session.GetMetadata().worldId;
+        auto callbacks = std::make_shared<int>(0);
+        const std::weak_ptr<int> subscription = callbacks;
+        session.GetSimulationEventBus().subscribe([callbacks](const auto&) { ++*callbacks; });
+        callbacks.reset();
+        ASSERT_FALSE(subscription.expired());
         ASSERT_FALSE(runner.Shutdown().save_failed);
+        EXPECT_TRUE(subscription.expired());
+        EXPECT_EQ(runner.Session(), nullptr);
+        EXPECT_FALSE(runner.Shutdown().save_failed);
     }
     // Only fresh hosts spawn the fixture entities.
     config.ecology_roster = false;
@@ -227,6 +302,8 @@ void ExerciseHost(bool regions) {
     {
         Runner loaded(config, {.owner_continuation = true});
         ASSERT_TRUE(loaded.Boot()) << loaded.GetBootError();
+        EXPECT_EQ(loaded.Session()->GetSimulationScheduleTraceHash(),
+                  Luminumbra::ExecutionTrace{}.hash());
         ASSERT_EQ(loaded.TickCount(), 2u);
         ASSERT_EQ(loaded.Avatars().size(), 1u);
         actual["loaded"] = Checkpoint(loaded);

@@ -418,7 +418,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("atlas.selection.Begin();", draw)
         self.assertIn("atlas.selection.Finish()", draw)
         cache = body(source, "void GBufferPass::build_static_prop_cache(")
-        self.assertIn('cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");', cache)
+        self.assertIn('cp.authoredTree = bp.starts_with(TreeMeshPrefix());', cache)
         self.assertIn("m_staticPropIndexValid = false;", cache)
         bounds = body(source, "StaticPropSpatialIndex BuildStaticPropSpatialIndex(")
         self.assertIn("item.lodBounds[3].Include(item.lodBounds[2]);", bounds)
@@ -4467,7 +4467,7 @@ class NightLightingSourceTests(unittest.TestCase):
                 'RenderContext RenderPipeline::' + following + '(', 1)[0]
             self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
             self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
-        self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
+        self.assertIn('m_auto_exposure_metered && m_luminance_meter_pass->history_valid()', body)
         self.assertIn('ctx.exposure = SelectRenderExposure(', body)
         self.assertIn('MoonScaledAutoExposure(', body)
         self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)

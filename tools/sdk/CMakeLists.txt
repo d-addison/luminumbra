@@ -6,9 +6,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(LUMINUMBRA_SDK_RUNTIME "Build the C++20 runtime and optional services" ON)
     if(LUMINUMBRA_SDK_RUNTIME)
         enable_language(CXX)
+        option(LUMINUMBRA_SDK_SIMULATION_CLOCK "Provide fixed ticks and ordered events" ON)
+        option(LUMINUMBRA_SDK_COMMANDS "Provide the local command registry" ON)
+        option(LUMINUMBRA_SDK_FIELDS "Provide integer field grids" ON)
     endif()
 else()
+    # The composed engine consumes all services through luminumbra_common.
     set(LUMINUMBRA_SDK_RUNTIME ON)
+    set(LUMINUMBRA_SDK_SIMULATION_CLOCK ON)
+    set(LUMINUMBRA_SDK_COMMANDS ON)
+    set(LUMINUMBRA_SDK_FIELDS ON)
 endif()
 
 get_filename_component(SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
@@ -18,7 +25,7 @@ foreach(header IN ITEMS abi/luminumbra_abi.h abi/body_feature.h body/Feature.h)
     configure_file("${SDK_ROOT}/include/luminumbra/${header}"
         "${SDK_INCLUDE_DIR}/luminumbra/${header}" COPYONLY)
 endforeach()
-foreach(header IN ITEMS ModuleRegistry.h PhaseScheduler.h)
+foreach(header IN ITEMS AuthorityContributor.h ConfigRegistry.h ModuleRegistry.h PhaseScheduler.h)
     configure_file("${SDK_ROOT}/src/luminumbra_common/core/${header}"
         "${SDK_INCLUDE_DIR}/luminumbra/modules/${header}" COPYONLY)
 endforeach()
@@ -41,20 +48,36 @@ target_compile_features(luminumbra_module_contracts INTERFACE cxx_std_20)
 if(LUMINUMBRA_SDK_RUNTIME)
     set(core "${SDK_ROOT}/src/luminumbra_common/core")
     add_library(luminumbra_runtime STATIC
+        "${core}/AuthorityContributor.cpp" "${core}/ConfigRegistry.cpp"
         "${core}/LifecycleGraph.cpp" "${core}/ModuleRegistry.cpp" "${core}/PhaseScheduler.cpp")
-    add_library(luminumbra_simulation_clock STATIC "${core}/SimulationClock.cpp")
-    add_library(luminumbra_commands STATIC "${core}/CommandRegistry.cpp")
-    add_library(luminumbra_fields STATIC "${core}/FieldService.cpp")
-
     add_library(Luminumbra::Runtime ALIAS luminumbra_runtime)
-    add_library(Luminumbra::SimulationClock ALIAS luminumbra_simulation_clock)
-    add_library(Luminumbra::Commands ALIAS luminumbra_commands)
-    add_library(Luminumbra::Fields ALIAS luminumbra_fields)
     set_target_properties(luminumbra_runtime PROPERTIES EXPORT_NAME Runtime)
-    set_target_properties(luminumbra_simulation_clock PROPERTIES EXPORT_NAME SimulationClock)
-    set_target_properties(luminumbra_commands PROPERTIES EXPORT_NAME Commands)
-    set_target_properties(luminumbra_fields PROPERTIES EXPORT_NAME Fields)
-    foreach(target IN ITEMS luminumbra_runtime luminumbra_simulation_clock luminumbra_commands luminumbra_fields)
+    set(runtime_targets luminumbra_runtime)
+    set(runtime_headers Behavior.h)
+
+    if(LUMINUMBRA_SDK_SIMULATION_CLOCK)
+        add_library(luminumbra_simulation_clock STATIC "${core}/SimulationClock.cpp")
+        add_library(Luminumbra::SimulationClock ALIAS luminumbra_simulation_clock)
+        set_target_properties(luminumbra_simulation_clock PROPERTIES EXPORT_NAME SimulationClock)
+        list(APPEND runtime_targets luminumbra_simulation_clock)
+        list(APPEND runtime_headers SimulationClock.h OrderedEventBus.h)
+    endif()
+    if(LUMINUMBRA_SDK_COMMANDS)
+        add_library(luminumbra_commands STATIC "${core}/CommandRegistry.cpp")
+        add_library(Luminumbra::Commands ALIAS luminumbra_commands)
+        set_target_properties(luminumbra_commands PROPERTIES EXPORT_NAME Commands)
+        list(APPEND runtime_targets luminumbra_commands)
+        list(APPEND runtime_headers CommandRegistry.h)
+    endif()
+    if(LUMINUMBRA_SDK_FIELDS)
+        add_library(luminumbra_fields STATIC "${core}/FieldService.cpp")
+        add_library(Luminumbra::Fields ALIAS luminumbra_fields)
+        set_target_properties(luminumbra_fields PROPERTIES EXPORT_NAME Fields)
+        list(APPEND runtime_targets luminumbra_fields)
+        list(APPEND runtime_headers FieldService.h)
+    endif()
+
+    foreach(target IN LISTS runtime_targets)
         set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_EXTENSIONS OFF)
         target_link_libraries(${target} PUBLIC luminumbra_module_contracts)
         # Match the composed build's FP contract, including inline clock operations.
@@ -68,7 +91,7 @@ if(LUMINUMBRA_SDK_RUNTIME)
         install(TARGETS ${target} EXPORT LuminumbraTargets ARCHIVE DESTINATION lib COMPONENT SDK)
     endforeach()
 
-    foreach(header IN ITEMS SimulationClock.h CommandRegistry.h Behavior.h OrderedEventBus.h FieldService.h)
+    foreach(header IN LISTS runtime_headers)
         configure_file("${core}/${header}" "${SDK_INCLUDE_DIR}/luminumbra/core/${header}" COPYONLY)
         install(FILES "${SDK_INCLUDE_DIR}/luminumbra/core/${header}"
             DESTINATION include/luminumbra/core COMPONENT SDK)
@@ -109,7 +132,9 @@ install(FILES "${SDK_INCLUDE_DIR}/luminumbra/abi/luminumbra_abi.h"
 # Header-only plugin helper over the body feature table; it adds no ABI.
 install(FILES "${SDK_INCLUDE_DIR}/luminumbra/body/Feature.h"
     DESTINATION include/luminumbra/body COMPONENT SDK)
-install(FILES "${SDK_INCLUDE_DIR}/luminumbra/modules/ModuleRegistry.h"
+install(FILES "${SDK_INCLUDE_DIR}/luminumbra/modules/AuthorityContributor.h"
+              "${SDK_INCLUDE_DIR}/luminumbra/modules/ConfigRegistry.h"
+              "${SDK_INCLUDE_DIR}/luminumbra/modules/ModuleRegistry.h"
               "${SDK_INCLUDE_DIR}/luminumbra/modules/PhaseScheduler.h"
     DESTINATION include/luminumbra/modules COMPONENT SDK)
 
