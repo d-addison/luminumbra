@@ -312,6 +312,7 @@ luminumbra_configure_first_party_target(hardware_info_test)
 
 # Client decisions that need neither a window nor a GL context.
 add_executable(client_services_test
+    client/DynamicResolution_test.cpp
     client/PlatformServices_test.cpp
     client/StartupDisplay_test.cpp)
 target_include_directories(client_services_test PRIVATE ../src ../src/luminumbra_client)
