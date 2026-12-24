@@ -30,7 +30,7 @@
     "ssao_bilateral_upsample.frag": ["far_world_position.glsl"],
     "ssao_gtao.frag": ["far_world_position.glsl"],
     "static_asset.frag": ["gbuffer_finish.glsl", "prop_variation.glsl", "specular_aa.glsl", "static_wear.glsl", "surface_weather.glsl"],
-    "tree_impostor.frag": ["lod_fade.glsl", "surface_weather.glsl"],
+    "tree_impostor.frag": ["lod_fade.glsl", "specular_aa.glsl", "surface_weather.glsl"],
     "volumetric_lighting.frag": ["far_world_position.glsl"]
   },
   "exceptions": [

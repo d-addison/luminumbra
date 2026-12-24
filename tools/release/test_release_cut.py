@@ -52,6 +52,11 @@ HEAD = "abcdef0123" * 4
 OTHER = "0123456789" * 4
 
 
+# These tests use 0.x versions as fixtures but pin the gates that apply from 1.0.0.
+from_1_0_rule = patch.object(
+    cut, "required_gates", lambda branch, core: cut.PROMOTE_GATES if branch == "devel" else cut.REQUIRED_GATES)
+
+
 def inputs(**changes):
     """Decision inputs for devel at 0.3.2-dev with every gate green."""
     result = dict(version_text="0.3.2-dev", branch="devel", head_sha=HEAD,
@@ -214,6 +219,7 @@ class DecisionTests(unittest.TestCase):
             self.noop(main_inputs(version_text=version, tags={"v0.3.2": OTHER}, gates=None), "already released")
         self.noop(inputs(tags={"v0.3.2": OTHER}, gates=None), "already released")
 
+    @from_1_0_rule
     def test_final_requires_milestone_and_current_green_gates(self):
         for version in ("0.3.2", "0.3.2-rc.1"):
             final = main_inputs(version_text=version)
@@ -250,6 +256,23 @@ class DecisionTests(unittest.TestCase):
         for tag in ("v0.3.3-rc.1", "v0.3.2-rc.01", "v0.3.2-rc.0", "v0.3.2-rc.2"):
             self.assertEqual(cut.decide(**main_inputs(tags={tag: HEAD})).tag, "v0.3.2-rc.1")
 
+    def test_windows_evidence_is_required_only_from_1_0(self):
+        for branch in ("devel", "main"):
+            full = cut.PROMOTE_GATES if branch == "devel" else cut.REQUIRED_GATES
+            for core in ("0.3.3", "0.9.0", "0.99.99"):
+                self.assertEqual(cut.required_gates(branch, core), ("release-gates",))
+            for core in ("1.0.0", "1.2.3", "10.0.0"):
+                self.assertEqual(cut.required_gates(branch, core), full)
+        ci_only = dict(commit=HEAD, results={"release-gates": "pass", "native-evidence": "fail",
+                                             "windows-self-hosted": "fail", "windows-hosted": "fail"})
+        self.assertEqual(cut.decide(**main_inputs(gates=ci_only)).action, "CUT-RC")
+        one = dict(version_text="1.0.0-rc.1", milestones=[dict(
+            title="v1.0.0", state="open", open_issues=0, closed_issues=4)])
+        self.noop(main_inputs(gates=ci_only, **one), "native-evidence")
+        self.assertEqual(cut.decide(**main_inputs(**one)).tag, "v1.0.0-rc.1")
+        ci_only["results"]["release-gates"] = "fail"
+        self.noop(main_inputs(gates=ci_only), "release-gates")
+
     def test_gates_require_current_commit(self):
         for gates in (None, {}, [], {"commit": None}, {"commit": OTHER}, {"commit": HEAD[:-1]}):
             self.noop(main_inputs(gates=gates), "commit")
@@ -257,6 +280,7 @@ class DecisionTests(unittest.TestCase):
         values["gates"]["commit"] = HEAD.upper()
         self.assertEqual(cut.decide(**values).action, "CUT-RC")
 
+    @from_1_0_rule
     def test_missing_red_and_unknown_gate_values(self):
         for name in cut.REQUIRED_GATES:
             for value in (None, "fail", "pending", "PASS", True, [], {}):
@@ -327,6 +351,7 @@ class DecisionTests(unittest.TestCase):
         self.noop(self.promotion(gates={"commit": OTHER, "results": {n: "pass" for n in cut.REQUIRED_GATES}}), "stale")
         self.noop(self.promotion(milestones=[]), "no milestone")
 
+    @from_1_0_rule
     def test_windows_evidence_is_required_for_promotion_and_hosted_for_cuts(self):
         for name in ("windows-self-hosted", "windows-hosted"):
             for value in (None, "fail", "skipped", "neutral", "success", True):
@@ -429,6 +454,7 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.noop(self.finalization(devel_in_main=value), "devel head is required")
 
+    @from_1_0_rule
     def test_finalize_needs_a_published_release_and_green_gates(self):
         for releases in (None, "x", [None], [{"tagName": "v0.3.2-rc.1"}], [{"tagName": "v0.3.2-rc.1", "isDraft": "no"}]):
             self.noop(self.finalization(releases=releases), "release list is required")
@@ -503,6 +529,7 @@ class DecisionTests(unittest.TestCase):
         self.noop(self.final_cut(releases=published("v0.3.2")), "already released")
         self.assertEqual(cut.decide(**self.finalization()).action, "FINALIZE")
 
+    @from_1_0_rule
     def test_resume_cut_verifies_the_tag_target_the_gates_and_the_release_list(self):
         self.noop(self.final_cut(tags={"v0.3.2": OTHER}), "already released")
         self.noop(self.finalization(tags={"v0.3.2-rc.1": OTHER}, releases=[]), "another commit")
@@ -667,6 +694,7 @@ class WindowsEvidenceTests(unittest.TestCase):
         return cut.windows_gates("d-addison/luminumbra", HEAD, self.NOW, api or self.api,
                                  ancestor)
 
+    @from_1_0_rule
     def test_gap_snapshot_refuses_promotion_and_old_dispatch_is_outside_window(self):
         self.runs = []
         results = self.evaluate(lambda endpoint: [self.GAP_RUNS])
@@ -696,6 +724,7 @@ class WindowsEvidenceTests(unittest.TestCase):
         # alone is never evidence of the compiled commit.
         self.assertNotEqual(self.run["head_sha"], HEAD)
 
+    @from_1_0_rule
     def test_hosted_missing_red_skipped_running_and_wrong_runner_are_refused(self):
         for mode in ("missing", "failure", "cancelled", "skipped", "neutral", "running", "runner", "self-hosted"):
             with self.subTest(mode=mode):
@@ -883,6 +912,7 @@ class WindowsEvidenceTests(unittest.TestCase):
         with patch.object(cut.time, "monotonic", side_effect=[0, 121]), self.assertRaisesRegex(ValueError, "deadline"):
             cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
 
+    @from_1_0_rule
     def test_workflow_capture_preserves_red_on_failed_or_partial_capture(self):
         workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         shell = job_blocks(workflow)["decide"].split("        run: |\n", 1)[1]

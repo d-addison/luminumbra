@@ -475,6 +475,7 @@ add_executable(common_tests
     # by common_tests for both active-region settings.
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
+    common/RuntimeCheckpoint_test.cpp
     common/GameSessionPlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
@@ -512,6 +513,7 @@ add_executable(common_tests
     common/ReplayStream_test.cpp
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
+    common/SessionModule_test.cpp
     common/BodyIntentLedger_test.cpp
     persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp
@@ -648,6 +650,11 @@ target_link_libraries(common_tests PRIVATE
     server_smoke_artifact_test_support
 )
 
+add_test(NAME RuntimeCheckpointSeparateProcess
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:common_tests>")
+set_tests_properties(RuntimeCheckpointSeparateProcess PROPERTIES TIMEOUT 180)
+
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)
 target_include_directories(region_fixture_capture PRIVATE ../src)
@@ -776,6 +783,7 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_common
     ../include)
 target_link_libraries(audio_manager_test_support PUBLIC
+    luminumbra_reverb
     acoustic_occlusion_test_support
     luminumbra_common
     miniaudio
@@ -1042,9 +1050,11 @@ add_executable(motion_history_test
     rendering/ghosting_metrics_test.cpp
     rendering/foliage_sway_test.cpp
     rendering/water_motion_test.cpp)
-target_include_directories(motion_history_test PRIVATE ../src)
+target_include_directories(motion_history_test PRIVATE ../src ../include)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE
+    gtest_main entt motion_fixture_support glm::glm nlohmann_json::nlohmann_json
+    asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -1314,16 +1324,30 @@ target_link_libraries(environmental_audio_model_test PRIVATE
     gtest_main
 )
 
+add_library(soundscape_test_support STATIC
+    ../src/luminumbra_client/audio/Soundscape.cpp
+)
+target_include_directories(soundscape_test_support PRIVATE ../include ../src)
+target_link_libraries(soundscape_test_support PRIVATE glm::glm entt nlohmann_json asset_import_test_support)
+luminumbra_configure_first_party_target(soundscape_test_support)
+
 # Exercise the actual variation loader and ecotope sampler without a client or audio backend.
 add_executable(soundscape_test
     audio/soundscape_test.cpp
-    ../src/luminumbra_client/audio/Soundscape.cpp
     ../src/luminumbra_common/authoring/VariationSet.cpp
 )
 target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(soundscape_test PRIVATE ../include ../src)
-target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support)
+target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support soundscape_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
+
+add_executable(diffuse_reverb_test audio/diffuse_reverb_test.cpp)
+target_include_directories(diffuse_reverb_test PRIVATE ../src)
+target_compile_definitions(diffuse_reverb_test PRIVATE
+    LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts/audio")
+target_link_libraries(diffuse_reverb_test PRIVATE gtest_main luminumbra_reverb)
+luminumbra_configure_first_party_target(diffuse_reverb_test)
+luminumbra_pin_fp_determinism(diffuse_reverb_test)
 
 # Offline loudness and per-band spectral regression on rendered stereo audio.
 # Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
@@ -1750,6 +1774,7 @@ add_executable(pass_context_test
     rendering/rhi_7w_test.cpp
     rendering/rhi_7g1_test.cpp
     rendering/rhi_7g2_test.cpp
+    rendering/motion_draw_test.cpp
     rendering/rhi_7g3_test.cpp
     rendering/rhi_7g4_test.cpp
     rendering/rhi_8u_test.cpp
@@ -2933,6 +2958,7 @@ add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
 # the real PhysicsSystem + a headless SHIELD_WorldSystem -- no GL needed.
 add_executable(surface_query_test
     physics/CaveCollision_test.cpp
+    physics/CaveRoute_test.cpp
     physics/surface_query_test.cpp
 )
 
@@ -2994,9 +3020,20 @@ luminumbra_configure_first_party_target(acoustic_occlusion_test)
 # Bounded ray-probe acoustic environment estimator (synthetic room ordering,
 # material-table absorption, amortised per-frame ray budget, hysteresis,
 # authored biome/zone overrides, and Jolt PhysicsSystem probe integration).
+add_library(acoustic_environment_test_support STATIC
+    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
+)
+target_include_directories(acoustic_environment_test_support PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_environment_test_support PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(acoustic_environment_test_support)
+
 add_executable(acoustic_environment_estimator_test
     audio/acoustic_environment_estimator_test.cpp
-    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
 )
 target_compile_definitions(acoustic_environment_estimator_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -3009,6 +3046,7 @@ target_include_directories(acoustic_environment_estimator_test PRIVATE
 )
 target_link_libraries(acoustic_environment_estimator_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     luminumbra_common
 )
 luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
@@ -3309,6 +3347,7 @@ target_link_libraries(audio_disabled_test PRIVATE
 # Runs device-free against ma_backend_null with synthetic temporary fixtures.
 add_executable(audio_determinism_hygiene_test
     audio/audio_determinism_hygiene_test.cpp
+    ../src/luminumbra_client/audio/EnvironmentalAudioSystem.cpp
     support/AllocationScope.cpp
 )
 target_compile_definitions(audio_determinism_hygiene_test PRIVATE
@@ -3322,7 +3361,9 @@ target_include_directories(audio_determinism_hygiene_test PRIVATE
 )
 target_link_libraries(audio_determinism_hygiene_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     audio_manager_test_support
+    soundscape_test_support
     luminumbra_common
     miniaudio
     nlohmann_json
@@ -3330,6 +3371,11 @@ target_link_libraries(audio_determinism_hygiene_test PRIVATE
 )
 luminumbra_configure_first_party_target(audio_determinism_hygiene_test)
 luminumbra_pin_fp_determinism(audio_determinism_hygiene_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(audio_determinism_hygiene_test PRIVATE LUMINUMBRA_WRAP_PTHREAD)
+    target_link_options(audio_determinism_hygiene_test PRIVATE
+        "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=pthread_mutex_trylock")
+endif()
 
 # Exercise the smoke's manifest reader without linking a renderer or creating a window.
 add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
@@ -3422,8 +3468,9 @@ target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(ecotope_graph_test)
 luminumbra_pin_fp_determinism(ecotope_graph_test)
 
-add_executable(sdk_services_test sdk/Services_test.cpp)
-target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
+add_executable(sdk_services_test sdk/Services_test.cpp sdk/Registration_test.cpp)
+target_link_libraries(sdk_services_test PRIVATE
+    gtest_main Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Fields)
 luminumbra_configure_first_party_target(sdk_services_test)
 luminumbra_pin_fp_determinism(sdk_services_test)
 
@@ -3858,6 +3905,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
+    diffuse_reverb_test
     soundscape_test
     audio_loudness_spectral_regression_test
     sample_field_effect_test

@@ -451,11 +451,13 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // into the same G-buffer afterward (plant / far-field), read by SSAO + lighting.
     const std::vector<std::string> gbuf_color = {
         "gbuffer.position", "gbuffer.normal_material", "gbuffer.albedo", "gbuffer.metallic_ao"};
-    auto gbuf_all = [&](bool include_authored = true) {
+    auto gbuf_all = [&](bool include_authored = true, bool include_motion = true) {
         std::vector<std::string> v = gbuf_color;
         if (authored_static && include_authored)
             v.push_back("gbuffer.authored_surface");
         v.push_back("gbuffer.depth");
+        if (include_motion)
+            v.push_back("gbuffer.motion_vectors");
         return v;
     };
 
@@ -463,11 +465,11 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // + ( , ) the tinted-transmission cascade the glass
     // occluder sub-pass fills (white = identity when no glass exists).
     g.add({"shadow", {}, {"shadow.depth_array", "shadow.tint_array"}, {}, false});
-    // 2. G-buffer: the deferred geometry pass writes all four attachments + depth.
+    // The deferred geometry pass writes material, motion and depth attachments.
     g.add({"gbuffer", {}, gbuf_all(), {}, false});
     // 2a/2b: procedural plants + experimental far-field raymarch draw into the SAME G-buffer,
     // depth-tested against gbuffer.depth (they read depth, over-write color + depth).
-    g.add({"plant_procgen", {"gbuffer.depth"}, gbuf_all(), {}, true});
+    g.add({"plant_procgen", {"gbuffer.depth"}, gbuf_all(true, false), {}, true});
     // 2c: pheromone ground decals additively tint the ALBEDO attachment only.
     g.add({"ground_decals", {"gbuffer.albedo"}, {"gbuffer.albedo"}, {}, true});
     // 3: SSAO reads position+normal, writes raw; blur reads raw, writes blur.
@@ -480,7 +482,7 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
         {"ssao_blur", {"ssao.raw", "gbuffer.position", "gbuffer.depth"}, {"ssao.blur"}, {}, false});
     // 4: Lighting consumes the G-buffer + shadows + AO, writes the lit color + its own depth.
     {
-        auto reads = gbuf_all();
+        auto reads = gbuf_all(true, false);
         reads.push_back("shadow.depth_array");
         reads.push_back("shadow.tint_array"); //  the glass transmission multiply
         reads.push_back("ssao.blur");
@@ -495,7 +497,7 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     g.add({"opaque_snapshot", {"lighting.color"}, {"lighting.opaque_color"}, {}, false});
     g.add({"water",
            {"lighting.opaque_color", "lighting.depth", "gbuffer.depth"},
-           {"lighting.color"},
+           {"lighting.color", "gbuffer.motion_vectors"},
            {},
            true});
     // 7-W: waterfall veils blend over the lit scene, depth-tested.
@@ -505,7 +507,7 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // pre-water opaque snapshot), then the resolve composites over lighting.color
     // BEFORE the weather snapshot so god-rays/weather see resolved glass.
     g.add({"glass_oit_accum",
-           {"lighting.depth", "lighting.opaque_color"},
+           {"lighting.depth", "lighting.opaque_color", "gbuffer.depth", "gbuffer.motion_vectors"},
            {"oit.accum", "oit.reveal"},
            {},
            true});
@@ -521,7 +523,11 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     // Ground-cover color must receive weather and aerial composition with the terrain.
     // Short blades use the underlying G-buffer surface for fog/wetness reconstruction.
     // Their depth writes still occlude subsequent depth-tested particles.
-    g.add({"foliage", {"lighting.depth"}, {"lighting.color", "lighting.depth"}, {}, true});
+    g.add({"foliage",
+           {"lighting.depth"},
+           {"lighting.color", "lighting.depth", "gbuffer.motion_vectors"},
+           {},
+           true});
     // 7a: snapshot #2 (only when the weather overlay runs), then the weather overlay reads it.
     g.add({"weather_opaque_snapshot", {"lighting.color"}, {"lighting.opaque_color"}, {}, true});
     g.add({"weather_overlay",
@@ -547,7 +553,11 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
            {},
            true});
     // TAAU resolve of the opaque lit color before the transparent particle/lightning composite.
-    g.add({"taau_resolve", {"lighting.color"}, {"lighting.color"}, {}, true});
+    g.add({"taau_resolve",
+           {"lighting.color", "gbuffer.depth", "gbuffer.motion_vectors"},
+           {"lighting.color"},
+           {},
+           true});
     // mean-log-luminance meter of the resolved lit scene ->
     // the AsyncReadbackRing (consumed next prepare_frame). The first BORN-graph-
     // native stage: it exists as a node + executor entry, never in a hand script.
@@ -559,7 +569,7 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
             "gbuffer.normal_material",
             "gbuffer.albedo",
             "shadow.depth_array"},
-           {"lighting.color"},
+           {"lighting.color", "gbuffer.motion_vectors"},
            {},
            true});
     g.add({"lightning_overlay", {"lighting.color", "gbuffer.depth"}, {"lighting.color"}, {}, true});

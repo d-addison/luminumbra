@@ -4022,6 +4022,39 @@ class CliTests(_GitFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertNotIn(b"waiting for CI", result.stderr)
 
+    def test_pre_1_0_without_evidence_still_needs_ci_notes_and_the_commit(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux")))
+        def invoke(version, conclusion="success", tag=self.tag):
+            args = ["--repo-root", str(self.root), "--branch", str(self.branch_path),
+                    "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID,
+                    "--version", version, "--tag-commit", tag,
+                    "--verdicts", str(self.root / "absent"), "--rules", str(rules_path),
+                    "--statuses", str(self.statuses_path)]
+            return self.invoke_gate(args, input=rule_stream(*pages(run(head_sha=self.tag, conclusion=conclusion))))
+        with mock.patch.object(gate, "validate_committed_notes") as notes:
+            result = invoke("0.9.9-rc.1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"not required before 1.0.0", result.stderr)
+            notes.assert_called_once()
+            self.assertEqual(invoke("0.9.9-rc.1", conclusion="failure").returncode, 1)
+            self.assertEqual(invoke("0.9.9-rc.1", tag="0" * 40).returncode, 1)
+            for version in ("1.0.0-rc.1", "1.0.0", "2.0.0"):
+                result = invoke(version)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"missing committed gate record", result.stderr)
+        result = invoke("0.9.9-rc.1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"missing release notes", result.stderr)
+
+    def test_partial_pre_1_0_evidence_is_never_waived(self):
+        for path in ("docs/release-gates/v0.9.9.json", "docs/release-gates/verdicts/v0.9.9"):
+            with mock.patch.object(gate, "git", return_value=b"100644 blob x\t" + path.encode() + b"\0"):
+                self.assertFalse(gate.native_evidence_waived(self.root, "0.9.9", self.tag))
+        with mock.patch.object(gate, "git", return_value=b""):
+            self.assertTrue(gate.native_evidence_waived(self.root, "0.9.9", self.tag))
+            self.assertFalse(gate.native_evidence_waived(self.root, "1.0.0", self.tag))
+
     def test_missing_committed_release_notes_blocks_cut_preflight(self):
         rules_path = self.root / "rules.json"
         rules_path.write_bytes(rule_stream(rules("Linux")))

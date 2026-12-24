@@ -3778,6 +3778,141 @@ TEST(RenderSmokeTest, ReversedDepthCloudMaskPreservesDistantGeometry) {
     glDeleteProgram(program);
 }
 
+// A flat leaf card has one normal, so nothing in its triangle shows that a distant
+// pixel also covers other leaves. The surface must turn matte with distance.
+TEST(RenderSmokeTest, DistantLeafCardsLoseTheirMirrorShine) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program = LinkProgram({"instanced_mesh", "instanced_mesh.vert", "g_buffer.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    const GLenum outputs[] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
+    glDrawBuffers(3, outputs);
+    glViewport(0, 0, FullscreenFloatProbe::width, FullscreenFloatProbe::width);
+    // The probe supplies positions. Every other mesh attribute is constant.
+    glDisableVertexAttribArray(1);
+    glVertexAttrib3f(1, 0, 0, 1);
+    glVertexAttrib2f(2, 0.5f, 0.5f);
+    glVertexAttrib3f(7, 1, 1, 1);
+    for (GLuint attribute = 8; attribute < 12; ++attribute)
+        glVertexAttrib4f(attribute, 0, 0, 0, 0);
+    constexpr float glossy = 0.3f;
+    std::array<GLuint, 3> textures{};
+    glGenTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    const std::array<glm::vec4, 4> lut{};
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 4, 0, GL_RGBA, GL_FLOAT, lut.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    const std::array<glm::vec4, 2> layers{glm::vec4(0.2f, 0.4f, 0.1f, 1.0f),
+                                          glm::vec4(1.0f, glossy, 0.0f, 1.0f)};
+    for (const std::size_t layer : {0u, 1u}) {
+        glActiveTexture(layer == 0 ? GL_TEXTURE1 : GL_TEXTURE6);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, textures[layer + 1]);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                     0,
+                     GL_RGBA32F,
+                     1,
+                     1,
+                     1,
+                     0,
+                     GL_RGBA,
+                     GL_FLOAT,
+                     glm::value_ptr(layers[layer]));
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    glUseProgram(program);
+    SetMat4Identity(program, "view");
+    SetMat3Identity(program, "u_normalViewMatrix");
+    glUniform1i(glGetUniformLocation(program, "u_materialId"), 3);
+    glUniform1i(glGetUniformLocation(program, "u_skinnedAlbedoLayer"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_staticSurfaceLayer"), 0);
+    for (const char* name :
+         {"u_terrainTextures", "u_terrainNormals", "u_terrainRoughness", "u_skinnedTextures"})
+        glUniform1i(glGetUniformLocation(program, name), 1);
+    glDisable(GL_CULL_FACE);
+    // The same 32-pixel view spans `metres`, so one pixel covers metres / 32.
+    const auto roughness = [&](float metres, int alpha_test) {
+        const glm::mat4 model = glm::scale(glm::mat4(1.0f), glm::vec3(metres * 0.5f));
+        const glm::mat4 projection = glm::scale(glm::mat4(1.0f), glm::vec3(2.0f / metres));
+        for (GLuint column = 0; column < 4; ++column)
+            glVertexAttrib4fv(3 + column, glm::value_ptr(model[static_cast<int>(column)]));
+        glUniformMatrix4fv(
+            glGetUniformLocation(program, "projection"), 1, GL_FALSE, glm::value_ptr(projection));
+        glUniform1i(glGetUniformLocation(program, "u_alphaTest"), alpha_test);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const auto pixels = probe.draw();
+        EXPECT_NEAR(pixels[9].g, 0.4f, 1e-3f) << "the filter must not change leaf colour";
+        return pixels[9].a;
+    };
+    // The rule grows smoothly with pixel size, so a close leaf changes slightly.
+    EXPECT_NEAR(roughness(0.02f, 3), glossy, 0.03f) << "a close leaf keeps its shine";
+    EXPECT_GT(roughness(1.0f, 3), glossy + 0.2f) << "a distant leaf still acts as a mirror";
+    EXPECT_NEAR(roughness(1.0f, 0), glossy, 1e-3f) << "bark is not a field of leaves";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    glDeleteProgram(program);
+}
+
+// A distant-tree atlas texel stores one normal for several leaves. Where the
+// surrounding texels disagree, the glossy leaf must widen or low sun leaves white dots.
+TEST(RenderSmokeTest, TreeImpostorRoughensWhereNeighbouringLeavesDisagree) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program =
+        LinkProgram({"tree_impostor", "tree_impostor.vert", "tree_impostor.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    constexpr int size = FullscreenFloatProbe::width;
+    // One atlas tile fills the view, one texel per pixel. The probe reads its lowest row.
+    glViewport(0, 0, size, size);
+    const GLenum outputs[] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
+    glDrawBuffers(3, outputs);
+    const glm::mat4 identity(1.0f);
+    for (GLuint column = 0; column < 4; ++column) {
+        glDisableVertexAttribArray(column);
+        glVertexAttrib4fv(column, glm::value_ptr(identity[static_cast<int>(column)]));
+    }
+    glDisableVertexAttribArray(4);
+    glVertexAttrib4f(4, 1, 1, 1, 1);
+    glUseProgram(program);
+    for (const char* matrix : {"u_view", "u_proj", "u_prev_view_proj"})
+        glUniformMatrix4fv(
+            glGetUniformLocation(program, matrix), 1, GL_FALSE, glm::value_ptr(identity));
+    glUniform3f(glGetUniformLocation(program, "u_cameraPos"), 0, 0, 5);
+    glUniform1f(glGetUniformLocation(program, "u_radius"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_grid"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_albedo"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_normal"), 1);
+    // Columns 0-9 share one direction, 10-19 alternate 45 degrees left and right,
+    // and column 26 stands alone in empty background.
+    constexpr float glossy = 0.3f;
+    std::vector<glm::vec4> albedo, normal;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const bool covered = x < 20 || x == 26;
+            const float lean = x < 10 || x >= 20 ? 0.5f : (x % 2 == 0 ? 0.25f : 0.75f);
+            albedo.push_back(covered ? glm::vec4(0.2f, 0.4f, 0.1f, 1.0f) : glm::vec4(0.0f));
+            normal.push_back(covered ? glm::vec4(lean, 0.5f, glossy, 1.0f) : glm::vec4(0.0f));
+        }
+    }
+    probe.texture(0, albedo, size);
+    probe.texture(1, normal, size);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const auto pixels = probe.draw();
+    for (const std::size_t agreeing : {2u, 4u, 7u, 26u})
+        EXPECT_NEAR(pixels[agreeing].a, glossy, 1e-3f) << agreeing;
+    for (const std::size_t mixed : {12u, 13u, 16u, 17u})
+        EXPECT_GT(pixels[mixed].a, glossy + 0.2f) << mixed;
+    // The filter changes only the shine, never the leaf colour.
+    EXPECT_NEAR(pixels[13].g, 0.4f, 1e-3f);
+    EXPECT_FLOAT_EQ(pixels[23].a, 0.0f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -3789,6 +3924,7 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
     glUniform1i(glGetUniformLocation(program, "u_history"), 1);
     glUniform1i(glGetUniformLocation(program, "u_motion"), 2);
     glUniform1i(glGetUniformLocation(program, "u_sceneDepth"), 3);
+    glUniform1i(glGetUniformLocation(program, "u_historyDepth"), 3);
     glUniform2f(glGetUniformLocation(program, "u_texel"), 1.0f / 32.0f, 1.0f);
     glUniform1f(glGetUniformLocation(program, "u_blend"), 0.9f);
     // Include sharpening in the test: bypass must precede both temporal operations.
@@ -3821,8 +3957,19 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
             }
         }
     }
-    // Off-screen reprojection still rejects history for positive-depth geometry.
-    probe.texture(2, {glm::vec4(4.0f, 0.0f, 0.0f, 0.0f)});
+    // Four pixels right takes column 24 to 28 and column 28 out of bounds.
+    glUniform1f(glGetUniformLocation(program, "u_sharpness"), 0.f);
+    std::vector<glm::vec4> history(32, glm::vec4(.25f));
+    history[28] = glm::vec4(.75f);
+    probe.texture(1, history);
+    probe.texture(2, {glm::vec4(4.f, 0.f, 0.f, 0.f)});
+    const auto shifted = probe.draw();
+    EXPECT_GT(shifted[24].r, current[24].r + .1f);
+    EXPECT_FLOAT_EQ(shifted[28].r, current[28].r);
+
+    // One full render width rejects history everywhere.
+    probe.texture(1, {glm::vec4(.5f)});
+    probe.texture(2, {glm::vec4(32.f, 0.f, 0.f, 0.f)});
     const auto offscreen = probe.draw();
     for (std::size_t x = 0; x < offscreen.size(); ++x) {
         EXPECT_FLOAT_EQ(offscreen[x].r, current[x].r);
@@ -6221,6 +6368,71 @@ TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyCle
     EXPECT_FLOAT_EQ(probe.draw()[16].a, 0.0f) << "only cleared sky depth bypasses aerial haze";
     glUniform1f(glGetUniformLocation(program, "u_underwater"), 1);
     EXPECT_GT(probe.draw()[16].a, 0.9f) << "underwater sky still receives water extinction";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
+// A low sun leaves almost pure red. Scaling that hue to keep the luminance of HDR
+// sky light, behind mist that may hide 90% of the ground, painted dusk neon yellow.
+TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    const GLuint program = LinkProgram({"aerial", "ssao.vert", "volumetric_lighting.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "gDepth"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 2);
+    glUniform1i(glGetUniformLocation(program, "u_froxelIntegrated"), 3);
+    SetMat4Identity(program, "u_inverseView");
+    const auto projection =
+        Luminumbra::Rendering::ReversedZPerspective(glm::radians(60.0f), 1.0f, 0.1f, 3200.0f);
+    const auto inverse = glm::inverse(projection);
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_inverseProjection"), 1, GL_FALSE, &inverse[0][0]);
+    const auto set_sun = [&](float height) {
+        glUniform3f(glGetUniformLocation(program, "u_sunDirection"),
+                    std::sqrt(1.0f - height * height),
+                    height,
+                    0);
+        glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), height);
+    };
+    glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_groundFogDensity"), 0.02f);
+    glUniform1f(glGetUniformLocation(program, "u_fogHeight"), 60.0f);
+    glUniform1f(glGetUniformLocation(program, "u_fogThickness"), 30.0f);
+    probe.texture(1, {glm::vec4(0.05f)}); // radiance 3 at the default strength
+    const auto clip = projection * glm::vec4(0, 0, -400.0f, 1);
+    probe.texture(0, {glm::vec4(clip.z / clip.w)});
+    // Sines of about 6, 12 and 19 degrees: a rule that relaxes as the sun climbs fails here.
+    for (const float height : {0.1f, 0.2f, 0.33f}) {
+        set_sun(height);
+        for (const auto& sun_path : {glm::vec4(1.0f, 0.75f, 0.35f, 1.0f),
+                                     glm::vec4(1.0f, 0.3f, 0.02f, 1.0f),
+                                     glm::vec4(1.0f, 0.02f, 0.0f, 1.0f)}) {
+            probe.texture(2, {sun_path});
+            const auto veil = probe.draw()[16];
+            const float luma = glm::dot(glm::vec3(veil), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+            const float peak = std::max({veil.r, veil.g, veil.b});
+            // The shader thins mist as the sun climbs, so only the lowest sun is dense.
+            EXPECT_GT(veil.a, height < 0.15f ? 0.8f : 0.15f) << "the scene must exercise mist";
+            EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
+            EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g
+                                  << ", sun height " << height;
+            EXPECT_LT(peak, luma * 1.8f) << "mist is oversaturated, sun path green " << sun_path.g
+                                         << ", sun height " << height;
+        }
+    }
+    set_sun(0.1f);
+    // Beyond the mist the thin aerial veil keeps HDR radiance but a bounded hue.
+    glUniform1f(glGetUniformLocation(program, "u_groundFogDensity"), 0.0f);
+    const auto aerial = probe.draw()[16];
+    const float aerial_luma = glm::dot(glm::vec3(aerial), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+    EXPECT_GT(aerial_luma, 1.0f) << "distant haze must still meet the bright horizon";
+    EXPECT_LT(std::max({aerial.r, aerial.g, aerial.b}), aerial_luma * 1.8f);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
 }
@@ -16141,14 +16353,16 @@ TEST(RenderSmokeTest, AllocationLedgerCountsOnlyAllocatedReplayAndBuffers) {
     EXPECT_TRUE(resources.allocation_ledger().empty());
     for (const Luminumbra::u32 width : {8u, 12u}) {
         pass.init(resources, width, 6);
-        const auto history_bytes = static_cast<std::size_t>(width) * 6u * 8u;
-        EXPECT_EQ(resources.allocated_bytes(), history_bytes * 2u);
+        const auto pixels = static_cast<std::size_t>(width) * 6u;
+        const auto history_bytes = pixels * 2u * (8u + 4u);
+        const auto scratch_bytes = pixels * 8u;
+        EXPECT_EQ(resources.allocated_bytes(), history_bytes);
         EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "taau_replay_output"), 0u);
         ASSERT_TRUE(pass.prepare_replay(resources));
-        EXPECT_EQ(resources.allocated_bytes(), history_bytes * 3u);
-        EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "taau_replay_output"), history_bytes);
+        EXPECT_EQ(resources.allocated_bytes(), history_bytes + scratch_bytes);
+        EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "taau_replay_output"), scratch_bytes);
         ASSERT_TRUE(pass.prepare_replay(resources));
-        EXPECT_EQ(resources.allocated_bytes(), history_bytes * 3u);
+        EXPECT_EQ(resources.allocated_bytes(), history_bytes + scratch_bytes);
         for (const auto& entry : resources.allocation_ledger()) {
             EXPECT_EQ(entry.bytes, GlTextureAllocationBytes(entry.gl_id));
         }
@@ -16211,6 +16425,8 @@ TEST(RenderSmokeTest, AllocationLedgerPipelineReconcilesTexturesAtEachRenderScal
         EXPECT_EQ(LedgerBytes(ledger, "terrain_roughness"), 27962020u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_0"), 32u * 24u * 8u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_1"), 32u * 24u * 8u);
+        EXPECT_EQ(LedgerBytes(ledger, "taau_depth_0"), 32u * 24u * 4u);
+        EXPECT_EQ(LedgerBytes(ledger, "taau_depth_1"), 32u * 24u * 4u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_replay_output"), 0u);
         std::size_t reconciled = 0;
         for (const auto& entry : ledger) {
