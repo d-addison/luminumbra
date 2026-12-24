@@ -376,8 +376,7 @@ bool SimulatedTraceField::evict_oldest() {
         return false;
     }
     const auto count = std::min(old.size(), kEvictionBatch);
-    std::nth_element(
-        old.begin(), old.begin() + static_cast<std::ptrdiff_t>(count - 1), old.end());
+    std::nth_element(old.begin(), old.begin() + static_cast<std::ptrdiff_t>(count - 1), old.end());
     old.resize(count);
     std::sort(old.begin(), old.end());
     for (const auto& entry : old) {

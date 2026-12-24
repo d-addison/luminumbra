@@ -3703,6 +3703,7 @@ int main(int argc, char* argv[]) {
         renderPipeline.set_authored_static_draws({});
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        renderPipeline.SetDecalInstances({});
         const auto& world_type = gameSession->GetMetadata().worldType;
         if (traces_enabled && !world_type.empty() &&
             world_type.find_first_of("/\\:") == std::string::npos &&
@@ -5971,6 +5972,7 @@ int main(int argc, char* argv[]) {
         together->others.Forget();
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        renderPipeline.SetDecalInstances({});
         gameSession.EndVisit();
         if (together->screen == Luminumbra::Client::VisitScreen::World) {
             together->screen = Luminumbra::Client::VisitScreen::Waiting;
@@ -8132,6 +8134,11 @@ int main(int argc, char* argv[]) {
                             gameSession->GetRegistry(), tick, feet);
                         trace_events.mirror.publish(tick);
                         renderPipeline.UpdateGroundTraces(trace_events.mirror);
+                        if (const auto* decals = renderPipeline.decal_manifest();
+                            decals && use_simulated_traces)
+                            if (auto stamps = trace_events.stamps.Update(
+                                    *decals, gameSession->GetTraceField(), g_camera->Position, tick))
+                                renderPipeline.SetDecalInstances(std::move(*stamps));
                     }
                     // Apply functional foliage QA after all camera/time overrides.
                     // Normal play, other scenarios and --play-paths retain the common path.

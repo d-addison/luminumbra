@@ -92,6 +92,15 @@ The result is capped at 8 stamps per part and ordered by layer, stamp ID and slo
 Positions are in part-local space; `StampBoxToWorld` and `AppendPartDecals`
 (`DecalStampInstances.h`) turn them into world boxes with the part transform.
 
+### Ground tracks {#decals-tracks}
+
+`TraceStamps` (`TraceStamps.h`) turns the shared trace field into stamps each time the field,
+the viewer's cell or the fade step changes. A cell last walked by a player gets two boot
+prints, one walked by an animal two paw prints, both along the recorded direction of travel
+and weaker with age; a burnt cell gets a soot stamp. Only cells within 20 m are read, and the
+quality caps apply as usual. The stamps are derived and never saved: the trace field is what
+the world saves and what every player shares.
+
 ### Persistence and replication {#decals-persistence}
 
 A prop root retains its base story alongside its part state. Cosmetic placements derive
@@ -146,8 +155,8 @@ after and requiring identical bytes, together with `draw_calls == 0` for the no-
 - Authored kit parts share one pass-level receiver mask. Per-part classes need the
   physical material id carried through the static draw path and the G-buffer, which is a
   change to the shared kit shaders and belongs with the finish classes work.
-- Nothing calls `RenderPipeline::SetDecalInstances` from live part state yet. The caller
-  that walks placed kit parts and supplies role, seed and state keys arrives with the
-  prop placement runtime.
+- Nothing calls `AppendPartDecals` for live parts yet: no shipped kit uses the two roles the
+  manifest covers. The caller that walks placed kit parts and supplies role, seed and state
+  keys arrives with the prop placement runtime.
 - The quality setting is not in the graphics presets (see above).
 - The atlas is procedural; authored atlas art is a content follow-up.

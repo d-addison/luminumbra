@@ -156,6 +156,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldKitDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/TraceStamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp

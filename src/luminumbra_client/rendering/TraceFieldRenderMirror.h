@@ -280,9 +280,9 @@ private:
         }
         if (shows_other) {
             const auto* other = simulated_->find_cell(now->second);
-            if (other && (other->last_stamp_tick > sim_cell->last_stamp_tick ||
-                          (other->last_stamp_tick == sim_cell->last_stamp_tick &&
-                           key < now->second))) {
+            if (other &&
+                (other->last_stamp_tick > sim_cell->last_stamp_tick ||
+                 (other->last_stamp_tick == sim_cell->last_stamp_tick && key < now->second))) {
                 return;
             }
         }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../rendering/TraceFieldRenderMirror.h"
+#include "../rendering/TraceStamps.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/props/Vignette.h"
@@ -22,6 +23,7 @@ namespace Luminumbra::Client {
 // creating component pools in worlds without fire or predator participants.
 struct TraceEvents {
     Rendering::TraceFieldRenderMirror mirror;
+    Rendering::TraceStamps stamps;
 
     void bind_simulated(const world::SimulatedTraceField* field) {
         mirror.bind_simulated(field);

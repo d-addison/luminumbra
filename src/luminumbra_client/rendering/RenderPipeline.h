@@ -1240,6 +1240,10 @@ public:
     // Off, issues no GL call, so scenes without decals render byte-identically.
     void SetDecalInstances(std::vector<DecalWorldInstance> instances);
     void SetDecalQuality(Materials::DecalQuality quality);
+    // Null until the pass is built, or when the shipped manifest is refused.
+    const Materials::DecalManifest* decal_manifest() const {
+        return m_decal_manifest.get();
+    }
     // Render-only G-buffer debug visualizer (DebugViewPass::Mode; 0 = off, normal render).
     // Diagnostic only: never touches sim state or world_hash. Default-OFF.
     void set_debug_view(int mode);
