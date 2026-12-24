@@ -61,8 +61,8 @@
       "files": [
         {
           "path": "matlib.json",
-          "size": 1336,
-          "sha256": "973955db9902cf7c1278756e16640568556a69459ad2908f1a86b65f24a3962d"
+          "size": 1382,
+          "sha256": "5f68ecfc1391f29733743b0e2874cba7c665025f5051cb4977465e817862bdc7"
         },
         {
           "path": "wood_raw.base_color.rgb8",
@@ -105,7 +105,7 @@
         "url": "fixture:matlib-seed",
         "size": 10263,
         "uncompressed_size": 10240,
-        "sha256": "54fcb7af856dfbd3fe55541fffe621de81a253535c83f50f2f1d2d09d2cdb77e"
+        "sha256": "dceb8cb16afb6744b4d4d0c1e621eb5197a23e92e10e3a34547f2feb2dc34c2f"
       }
     }
   }
