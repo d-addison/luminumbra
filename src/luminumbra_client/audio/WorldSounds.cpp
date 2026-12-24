@@ -1,0 +1,358 @@
+#include "audio/WorldSounds.h"
+
+#include "luminumbra_common/body/BodySoundEvents.h"
+#include "luminumbra_common/body/Buoyancy.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace Luminumbra::Client::Audio {
+namespace {
+namespace body = luminumbra::body;
+
+// Sustained sounds of the listener's surroundings. One source per key.
+enum Bed : std::uint64_t {
+    kWindOpen = 1,
+    kWindSheltered,
+    kRainOpen,
+    kRainSheltered,
+    kLeaves,
+    kShore,
+    kAir,
+};
+
+constexpr std::uint64_t kStrikeSalt = 0x53;
+constexpr std::uint64_t kCueSalt = 0x43;
+constexpr std::uint64_t kThunderSalt = 0x54;
+constexpr std::uint64_t kFireSalt = 0x46;
+constexpr std::uint64_t kSlideSalt = 0x4c;
+constexpr std::uint64_t kClimbSalt = 0x4d;
+constexpr std::uint64_t kBreathSalt = 0x42;
+
+// A sprint; faster contacts are full strength.
+constexpr float kFullStepMmS = 6'000.0f;
+// The controller counts a landing from 500 mm/s and calls 8 m/s hard.
+constexpr float kSoftLandMmS = 500.0f;
+constexpr float kHardLandMmS = 8'000.0f;
+constexpr float kFullStamina = 10'000.0f;
+constexpr float kTiredBelow = 0.5f;
+constexpr float kClimbStillMmS = 100.0f;
+constexpr float kFullClimbMmS = 2'000.0f;
+// The wind at which outdoor wind is at full strength.
+constexpr float kFullWindMps = 20.0f;
+constexpr float kFarThunderM = 1'500.0f;
+constexpr float kUpwindM = 10.0f;
+constexpr float kQuietestShare = 0.01f;
+
+float Unit(float value) {
+    return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+}
+
+std::uint64_t Mix(std::uint64_t hash, std::uint64_t value) {
+    hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+    hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ull;
+    hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebull;
+    return hash ^ (hash >> 31);
+}
+
+// Zero means "no id", so a hash never returns it.
+template<class... Values>
+std::uint64_t Id(std::uint64_t salt, Values... values) {
+    std::uint64_t hash = salt;
+    ((hash = Mix(hash, static_cast<std::uint64_t>(values))), ...);
+    return hash != 0 ? hash : 1;
+}
+
+std::uint64_t BodyKeyId(std::uint64_t salt, const body::BodyKey& key) {
+    return Id(salt, key.kind, key.id, key.generation);
+}
+
+std::uint64_t BodyId(std::uint64_t salt, const body::BodySoundId& id) {
+    return Id(salt, BodyKeyId(salt, id.key), id.session_epoch, id.tick, id.kind, id.detail);
+}
+
+WorldSound
+Named(std::string_view event, const glm::vec3& at, float intensity, float wetness = 0.0f) {
+    WorldSound sound;
+    sound.event = event;
+    sound.state.position = at;
+    sound.state.parameters = {Unit(intensity), Unit(wetness), 0.0f};
+    return sound;
+}
+
+WorldSound
+Surface(const GroundSurface& ground, SurfaceContact contact, const glm::vec3& at, float intensity) {
+    WorldSound sound = Named({}, at, intensity, ground.wetness);
+    sound.material = ground.material;
+    sound.contact = contact;
+    return sound;
+}
+
+WorldSound Lasting(WorldSound sound, std::uint64_t key) {
+    sound.sustain = key;
+    return sound;
+}
+
+float Speed(const body::BodyState& state) {
+    const glm::vec3 v(static_cast<float>(state.velocity_mm_s[0]),
+                      static_cast<float>(state.velocity_mm_s[1]),
+                      static_cast<float>(state.velocity_mm_s[2]));
+    return glm::length(v);
+}
+
+float StrikeIntensity(const body::BodySoundEvent& event) {
+    const auto speed = static_cast<float>(event.speed_mm_s);
+    if (event.id.kind == body::BodySoundKind::Land)
+        return 0.3f + 0.7f * Unit((speed - kSoftLandMmS) / (kHardLandMmS - kSoftLandMmS));
+    return std::max(0.1f, Unit(speed / kFullStepMmS));
+}
+
+std::string_view ContactName(SurfaceContact contact) {
+    switch (contact) {
+        case SurfaceContact::Footstep:
+            return "footstep";
+        case SurfaceContact::Impact:
+            return "impact";
+        case SurfaceContact::Scrape:
+            return "scrape";
+        case SurfaceContact::None:
+            break;
+    }
+    return "";
+}
+
+} // namespace
+
+std::string_view GroundMaterialId(MaterialType support) noexcept {
+    switch (support) {
+        case MaterialType::Stone:
+            return "stone";
+        case MaterialType::Soil:
+            return "soil";
+        case MaterialType::Grass:
+            return "grass";
+        case MaterialType::Sand:
+            return "sand";
+        case MaterialType::Deepslate:
+            return "deepslate";
+        case MaterialType::LuminCrystal:
+            return "lumin_crystal";
+        case MaterialType::Air:
+        case MaterialType::Water:
+            break;
+    }
+    return {};
+}
+
+void SoundGaps::UnknownMaterial(const std::string& id) {
+    if (m_materials.insert(id).second)
+        m_new.push_back(id.empty() ? "a contact without a surface material"
+                                   : "no physical material \"" + id + "\"");
+}
+
+void SoundGaps::MissingEvent(const std::string& name, bool log) {
+    if (m_events.insert(name).second && log)
+        m_new.push_back("no sound event for \"" + name + "\"");
+}
+
+std::vector<std::string> SoundGaps::TakeNew() {
+    return std::exchange(m_new, {});
+}
+
+bool SendWorldSound(SoundMixer* sounds,
+                    const Materials::PhysicalMaterialRegistry* materials,
+                    const WorldSound& sound,
+                    SoundGaps& gaps) {
+    SoundRequest request{.state = sound.state, .event_id = sound.event_id};
+    const bool log = sounds && !sounds->Library().Events().empty();
+    if (sound.contact == SurfaceContact::None) {
+        const auto event = sounds ? sounds->Library().Find(sound.event) : std::nullopt;
+        if (!event) {
+            gaps.MissingEvent(sound.event, log);
+            return false;
+        }
+        request.event = *event;
+    } else {
+        const auto* material = materials ? materials->Find(sound.material) : nullptr;
+        if (!material) {
+            gaps.UnknownMaterial(sound.material);
+            return false;
+        }
+        const auto& binding = sound.contact == SurfaceContact::Footstep ? material->footstep
+                              : sound.contact == SurfaceContact::Impact ? material->impact
+                                                                        : material->scrape;
+        const auto resolved = sounds ? sounds->Library().Resolve(binding) : std::nullopt;
+        if (!resolved) {
+            gaps.MissingEvent(sound.material + "." + std::string(ContactName(sound.contact)), log);
+            return false;
+        }
+        request.event = resolved->event;
+        request.state.gain_db += resolved->gain_db;
+        request.state.pitch *= resolved->pitch;
+    }
+    if (sound.sustain != 0)
+        sounds->Sustain(sound.sustain, request);
+    else
+        sounds->Play(request);
+    return true;
+}
+
+bool HasEvents(const SoundMixer* sounds, std::initializer_list<std::string_view> names) {
+    return sounds && std::all_of(names.begin(), names.end(), [&](std::string_view name) {
+               return sounds->Library().Find(name).has_value();
+           });
+}
+
+std::vector<WorldSound> BodyEventSounds(const body::BodySoundEvent& event,
+                                        const GroundSurface& ground,
+                                        const glm::vec3& at) {
+    std::vector<WorldSound> out;
+    const bool strikes = event.id.kind == body::BodySoundKind::Footstep ||
+                         event.id.kind == body::BodySoundKind::Land;
+    const bool wade = event.medium == static_cast<std::uint8_t>(body::SurfaceMode::Wade);
+    const float intensity = StrikeIntensity(event);
+    if (strikes && !wade) {
+        out.push_back(Surface(ground, SurfaceContact::Footstep, at, intensity));
+        out.back().event_id = BodyId(kStrikeSalt, event.id);
+    }
+    if (std::string cue(body::BodySoundCue(event)); !cue.empty()) {
+        std::replace(cue.begin(), cue.end(), '.', '_'); // Event names have no dots.
+        out.push_back(Named(cue, at, intensity, wade ? 1.0f : ground.wetness));
+        out.back().event_id = BodyId(kCueSalt, event.id);
+    }
+    return out;
+}
+
+void RejectBodyEvent(SoundMixer& sounds, const body::BodySoundId& id) {
+    sounds.Reject(BodyId(kStrikeSalt, id));
+    sounds.Reject(BodyId(kCueSalt, id));
+}
+
+std::vector<WorldSound> BodyMotionSounds::Frame(const body::BodyState& state,
+                                                const GroundSurface& ground,
+                                                const glm::vec3& at) {
+    std::vector<WorldSound> out;
+    const float speed = Speed(state);
+    const auto action = body::SoundAction(state);
+    if (action == body::BodySoundAction::Slide && state.support.kind != body::SupportKind::None) {
+        out.push_back(Lasting(Surface(ground, SurfaceContact::Scrape, at, speed / kFullStepMmS),
+                              BodyKeyId(kSlideSalt, state.key)));
+    }
+    const bool ladder = action == body::BodySoundAction::Ladder;
+    if ((ladder || action == body::BodySoundAction::Climb) && speed >= kClimbStillMmS) {
+        out.push_back(Lasting(
+            Named(ladder ? "ladder_move" : "climb_move", at, speed / kFullClimbMmS, ground.wetness),
+            BodyKeyId(kClimbSalt, state.key)));
+    }
+    m_uses_stamina = m_uses_stamina || state.stamina > 0;
+    const float left = static_cast<float>(state.stamina) / kFullStamina;
+    if (m_uses_stamina && left < kTiredBelow &&
+        state.medium != static_cast<std::uint8_t>(body::SurfaceMode::Swim)) {
+        out.push_back(Lasting(Named("body_breath", at, 1.0f - left / kTiredBelow),
+                              BodyKeyId(kBreathSalt, state.key)));
+    }
+    return out;
+}
+
+WorldSound AnimalStep(const GroundSurface& ground, bool wading, const glm::vec3& at) {
+    constexpr float kIntensity = 0.5f;
+    return wading ? Named("step_wade", at, kIntensity, 1.0f)
+                  : Surface(ground, SurfaceContact::Footstep, at, kIntensity);
+}
+
+std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
+                                          const WeatherHeard& weather,
+                                          const std::optional<TreeHeard>& tree,
+                                          const std::optional<glm::vec3>& shore) {
+    std::vector<WorldSound> out;
+    if (place.underwater) {
+        out.push_back(Lasting(Named("air_underwater", place.position, 1.0f, 1.0f), kAir));
+        return out;
+    }
+    const float open = Unit(place.openness);
+    const float speed = glm::length(weather.wind_mps);
+    const float wind = Unit(speed / kFullWindMps);
+    const float rain = weather.snow ? 0.0f : Unit(weather.precipitation);
+    // Shares of one sound's power, so moving into cover crossfades evenly.
+    const auto share =
+        [&](std::string_view event, Bed key, float part, const glm::vec3& at, float strength) {
+            if (strength <= 0.0f || part < kQuietestShare)
+                return;
+            out.push_back(Lasting(Named(event, at, strength, rain), key));
+            out.back().state.gain_db = 10.0f * std::log10(part);
+        };
+    glm::vec3 upwind = place.position;
+    if (speed > 1e-3f)
+        upwind -= glm::vec3(weather.wind_mps.x, 0.0f, weather.wind_mps.y) * (kUpwindM / speed);
+    share("wind_open", kWindOpen, open, upwind, wind);
+    share("wind_sheltered", kWindSheltered, 1.0f - open, upwind, wind);
+    share("rain_open", kRainOpen, open, place.position, rain);
+    share("rain_sheltered", kRainSheltered, 1.0f - open, place.position, rain);
+    if (tree && wind > 0.0f)
+        out.push_back(
+            Lasting(Named("leaves_wind", tree->position, wind, tree->precipitation), kLeaves));
+    if (shore)
+        out.push_back(Lasting(Named("shore_water", *shore, wind, 1.0f), kShore));
+    // The event's start_above and stop_below decide when a place counts as enclosed.
+    if (open < 1.0f)
+        out.push_back(Lasting(Named("air_enclosed", place.position, 1.0f - open), kAir));
+    return out;
+}
+
+WorldSound ThunderSound(const StrikeHeard& strike) {
+    auto sound = Named(strike.distance_m < kFarThunderM ? "thunder_near" : "thunder_far",
+                       strike.position,
+                       strike.magnitude);
+    sound.event_id = Id(kThunderSalt,
+                        strike.tick,
+                        std::llround(strike.position.x * 100.0f),
+                        std::llround(strike.position.z * 100.0f));
+    return sound;
+}
+
+std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
+                                          const glm::vec3& listener,
+                                          float precipitation) {
+    std::vector<WorldSound> out;
+    std::map<std::uint64_t, FirePhase> seen;
+    std::vector<std::pair<float, const FireSource*>> lit;
+    for (const auto& source : sources) {
+        const float distance = glm::distance(source.position, listener);
+        if (!(distance <= kRangeM))
+            continue;
+        seen.emplace(source.key, source.phase);
+        if (source.phase == FirePhase::Burning || source.embers > 0.0f)
+            lit.emplace_back(distance, &source);
+        const auto before = m_seen.find(source.key);
+        if (before == m_seen.end() || before->second == source.phase)
+            continue;
+        if (source.phase == FirePhase::Burning)
+            out.push_back(Named("fire_catch", source.position, source.fuel, source.moisture));
+        else if (before->second == FirePhase::Burning)
+            out.push_back(Named(source.phase == FirePhase::Burnt ? "fire_collapse" : "fire_douse",
+                                source.position,
+                                1.0f,
+                                source.moisture));
+    }
+    m_seen = std::move(seen);
+
+    std::sort(lit.begin(), lit.end(), [](const auto& a, const auto& b) {
+        return std::pair(a.first, a.second->key) < std::pair(b.first, b.second->key);
+    });
+    if (lit.size() > kMaxFires)
+        lit.resize(kMaxFires);
+    for (const auto& [distance, source] : lit) {
+        const bool burning = source->phase == FirePhase::Burning;
+        // Damp fuel hisses: the event decides how wetness sounds.
+        out.push_back(Lasting(Named(burning ? "fire_burn" : "fire_embers",
+                                    source->position,
+                                    burning ? std::max(0.1f, Unit(source->fuel)) : source->embers,
+                                    std::max(source->moisture, precipitation)),
+                              Id(kFireSalt, source->key)));
+    }
+    return out;
+}
+
+} // namespace Luminumbra::Client::Audio

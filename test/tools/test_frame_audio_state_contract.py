@@ -34,11 +34,27 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertIn("world.IsUnderwater(contact)", step)
         self.assertIn("FrameAudioState::FootstepEvent(support,", step)
 
-    def test_creature_feet_become_events_that_are_not_played_yet(self):
-        # Their sounds wait for approval; the distance-timed steps still play.
+    def test_animals_step_only_where_a_foot_lands(self):
+        # One source per step. Distance travelled times wingbeats, never a walk.
         frame = body(read(APP / "FrameAudio.cpp"), "void UpdateLivingWorldAudio(")
+        frame = " ".join(frame.split())
         self.assertEqual(frame.count("dressing.wildlifeFootfalls = HeardFootfalls("), 1)
-        self.assertEqual(frame.count("wildlifeFootfalls"), 1)
+        self.assertEqual(frame.count("for (const auto& footfall : dressing.wildlifeFootfalls)"), 1)
+        self.assertNotRegex(frame, r'"(?:creature_\w*)?footstep\w*"')
+        self.assertIn("if (cc.eaten || !fliers.contains(cc.species_id))", frame)
+        self.assertEqual(frame.count("audio.CreatureFootfall("), 1)
+
+    def test_the_older_recording_plays_only_when_the_engine_has_none(self):
+        source = read(APP / "FrameAudio.cpp")
+        self.assertIn("if (!heard && step.event)",
+                      body(source, "void UpdatePlayerFootsteps("))
+        self.assertIn("if (!Send(audio, *audioManager, sound) && !recorded.empty())",
+                      body(source, "void UpdateLivingWorldAudio("))
+        # An unknown surface has no stand-in.
+        surface = body(read(APP / "FrameAudioState.h"), "const char* FootstepEvent(")
+        self.assertNotIn("default:", surface)
+        self.assertIn("return nullptr;", surface)
+        self.assertIn("gaps.TakeNew()", body(source, "void UpdateFrameAudio("))
 
     def test_only_body_contacts_start_a_player_footstep(self):
         # A distance trigger in presentation steps in the air, on slides and

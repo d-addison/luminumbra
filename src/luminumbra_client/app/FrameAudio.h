@@ -16,6 +16,9 @@ class IAudioManager;
 class EnvironmentalAudioSystem;
 struct BodySoundUpdate;
 } // namespace Luminumbra::Client
+namespace luminumbra::body {
+struct BodyState;
+}
 namespace Luminumbra::Rendering {
 class Camera;
 class RenderPipeline;
@@ -34,6 +37,7 @@ namespace Luminumbra::Client::App {
 // same objects the inline code reached for (the audio manager and session are
 // main()-locals; the camera is the core singleton). `player` holds the local body's sounds
 // since the last frame: take them every frame, so a muted or paused step never plays later.
+// `body` is that body's current state, or null without one.
 void UpdateFrameAudio(ClientAppContext& app,
                       FrameAudioState& audio,
                       GameState currentState,
@@ -45,6 +49,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                       Luminumbra::world::GameSession* gameSession,
                       Luminumbra::Rendering::RenderPipeline& renderPipeline,
                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
-                      const BodySoundUpdate& player);
+                      const BodySoundUpdate& player,
+                      const luminumbra::body::BodyState* body);
 
 } // namespace Luminumbra::Client::App

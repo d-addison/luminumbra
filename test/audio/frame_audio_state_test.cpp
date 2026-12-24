@@ -258,6 +258,9 @@ TEST(FrameAudioState, FootstepNamesTheSurfaceAndWaterWins) {
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Stone, false), "footstep_stone");
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Sand, false), "footstep_sand");
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Stone, true), "footstep_water");
+    EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Grass, false), "footstep_grass");
+    // No surface, no sound: not grass.
+    EXPECT_EQ(FrameAudioState::FootstepEvent(MaterialType::Air, false), nullptr);
 }
 
 TEST(FrameAudioState, CreatureGaitsRetainRemainderTeleportAndClearThreshold) {

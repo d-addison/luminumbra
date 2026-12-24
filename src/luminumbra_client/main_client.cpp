@@ -6232,7 +6232,8 @@ int main(int argc, char* argv[]) {
                          renderPipeline,
                          scenario_config,
                          g_localPlayer ? g_localPlayer->TakeSounds()
-                                       : Luminumbra::Client::BodySoundUpdate{});
+                                       : Luminumbra::Client::BodySoundUpdate{},
+                         g_localPlayer ? &g_localPlayer->State() : nullptr);
 
         // The frame that leaves the world stops refreshing the ants, so stop drawing them.
         if (currentState != GameState::IN_GAME)

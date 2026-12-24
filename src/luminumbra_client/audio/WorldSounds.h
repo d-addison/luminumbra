@@ -1,0 +1,189 @@
+#pragma once
+
+// What the world asks the sound engine for. Every function here turns a snapshot
+// of real state into requests: which event or material, where, and how strong.
+// Nothing plays by timer and nothing is written back to the world.
+// docs/audio-sound-engine.md lists the event names.
+
+#include "audio/SoundMixer.h"
+#include "luminumbra/core/Types.h"
+
+#include <cstdint>
+#include <initializer_list>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace luminumbra::body {
+struct BodyState;
+struct BodySoundEvent;
+struct BodySoundId;
+} // namespace luminumbra::body
+namespace Luminumbra::Materials {
+class PhysicalMaterialRegistry;
+}
+
+namespace Luminumbra::Client::Audio {
+
+// Which of a physical material's sounds is meant.
+enum class SurfaceContact : std::uint8_t {
+    None, // The request names an event itself.
+    Footstep,
+    Impact,
+    Scrape,
+};
+
+struct WorldSound {
+    std::string event;    // When contact is None.
+    std::string material; // Otherwise: the physical material that names the event.
+    SurfaceContact contact = SurfaceContact::None;
+    SoundState state{};
+    std::uint64_t event_id = 0; // One happening; see SoundRequest.
+    std::uint64_t sustain = 0;  // Nonzero: lasts while it is requested every frame.
+};
+
+// The physical material ID of a terrain surface. It may be missing from
+// physical_materials.json, which SendWorldSound reports. Empty: no solid surface.
+[[nodiscard]] std::string_view GroundMaterialId(MaterialType support) noexcept;
+
+struct GroundSurface {
+    std::string_view material; // See GroundMaterialId.
+    float wetness = 0.0f;
+};
+
+// Names nothing could play for. Each name is reported once.
+class SoundGaps {
+public:
+    void UnknownMaterial(const std::string& id);
+    // While no event is approved yet every name is missing, which is not worth a log line.
+    void MissingEvent(const std::string& name, bool log);
+    [[nodiscard]] const std::set<std::string>& UnknownMaterials() const noexcept {
+        return m_materials;
+    }
+    [[nodiscard]] const std::set<std::string>& MissingEvents() const noexcept {
+        return m_events;
+    }
+    // Names added since the last call, as sentences for the log.
+    [[nodiscard]] std::vector<std::string> TakeNew();
+
+private:
+    std::set<std::string> m_materials;
+    std::set<std::string> m_events;
+    std::vector<std::string> m_new;
+};
+
+// True when the sound engine has a sound for the request and now decides about it.
+// An older recording of the same thing must then stay silent.
+bool SendWorldSound(SoundMixer* sounds,
+                    const Materials::PhysicalMaterialRegistry* materials,
+                    const WorldSound& sound,
+                    SoundGaps& gaps);
+
+[[nodiscard]] bool HasEvents(const SoundMixer* sounds,
+                             std::initializer_list<std::string_view> names);
+
+// --- Bodies -----------------------------------------------------------------
+
+// The ground under a foot or landing, and the action's own cue (gear, cloth, water).
+// Wading replaces the ground. `at` is the contact in metres.
+[[nodiscard]] std::vector<WorldSound> BodyEventSounds(const luminumbra::body::BodySoundEvent& event,
+                                                      const GroundSurface& ground,
+                                                      const glm::vec3& at);
+// A correction took the event back.
+void RejectBodyEvent(SoundMixer& sounds, const luminumbra::body::BodySoundId& id);
+
+// Sounds that last as long as the body's state: sliding, moving on a ladder or
+// wall, and breathing when tired. Request them every frame.
+class BodyMotionSounds {
+public:
+    [[nodiscard]] std::vector<WorldSound> Frame(const luminumbra::body::BodyState& state,
+                                                const GroundSurface& ground,
+                                                const glm::vec3& at);
+
+private:
+    bool m_uses_stamina = false; // Bodies without stamina report zero forever.
+};
+
+// An animal's foot on the ground, or in water deeper than its paws.
+[[nodiscard]] WorldSound AnimalStep(const GroundSurface& ground, bool wading, const glm::vec3& at);
+
+// --- Weather ----------------------------------------------------------------
+
+struct WeatherHeard {
+    glm::vec2 wind_mps{0.0f};
+    float precipitation = 0.0f;
+    bool snow = false;
+};
+
+struct ListenerPlace {
+    glm::vec3 position{0.0f};
+    float openness = 1.0f; // 0 enclosed, 1 open sky; measured around the listener.
+    bool underwater = false;
+};
+
+struct TreeHeard {
+    glm::vec3 position{0.0f};
+    float precipitation = 0.0f;
+};
+
+// Wind and rain in the open and as heard from cover, leaves and the shore moving
+// with them, and the air of an enclosed or flooded place. Request every frame.
+[[nodiscard]] std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
+                                                        const WeatherHeard& weather,
+                                                        const std::optional<TreeHeard>& tree,
+                                                        const std::optional<glm::vec3>& shore);
+
+struct StrikeHeard {
+    std::uint64_t tick = 0;
+    glm::vec3 position{0.0f};
+    float magnitude = 0.0f;
+    float distance_m = 0.0f;
+};
+[[nodiscard]] WorldSound ThunderSound(const StrikeHeard& strike);
+
+// --- Fire -------------------------------------------------------------------
+
+enum class FirePhase : std::uint8_t {
+    Unburnt,
+    Burning,
+    Burnt
+};
+
+struct FireSource {
+    std::uint64_t key = 0; // Stable while the object exists, never zero.
+    glm::vec3 position{0.0f};
+    FirePhase phase = FirePhase::Unburnt;
+    float fuel = 0.0f; // Fractions in [0, 1].
+    float moisture = 0.0f;
+    float embers = 0.0f;
+};
+
+// Follows objects that can burn. An object first seen burning is heard burning,
+// but not catching fire: nobody saw that happen.
+class FireSounds {
+public:
+    static constexpr float kRangeM = 60.0f;
+    static constexpr std::size_t kMaxFires = 12;
+    // All sources in range this frame; keeps the nearest fires.
+    [[nodiscard]] std::vector<WorldSound>
+    Frame(std::span<const FireSource> sources, const glm::vec3& listener, float precipitation);
+
+private:
+    std::map<std::uint64_t, FirePhase> m_seen;
+};
+
+// One world's history. Never saved or hashed.
+struct WorldSoundState {
+    SoundGaps gaps;
+    BodyMotionSounds motion;
+    FireSounds fire;
+    WeatherHeard weather;
+    std::optional<TreeHeard> tree;
+    std::optional<glm::vec3> shore;
+};
+
+} // namespace Luminumbra::Client::Audio

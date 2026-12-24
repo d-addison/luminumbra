@@ -1697,6 +1697,18 @@ target_link_libraries(sound_engine_test PRIVATE
     gtest_main sound_engine_test_support physical_material_test_support)
 luminumbra_configure_first_party_target(sound_engine_test)
 
+# What the world asks the sound engine for, with generated signals.
+add_executable(world_sounds_test
+    audio/world_sounds_test.cpp
+    ../src/luminumbra_client/audio/WorldSounds.cpp)
+target_compile_definitions(world_sounds_test PRIVATE
+    LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_include_directories(world_sounds_test PRIVATE
+    ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(world_sounds_test PRIVATE
+    gtest_main sound_engine_test_support luminumbra_common)
+luminumbra_configure_first_party_target(world_sounds_test)
+
 # Output device worker and file decoding; scripted devices and miniaudio's null
 # backend only, never sound hardware.
 add_executable(audio_output_test
@@ -4349,6 +4361,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     acoustic_material_table_test
     audio_device_recovery_test
     sound_engine_test
+    world_sounds_test
     audio_output_test
     acoustic_paths_test
     acoustic_spatializer_test
@@ -4556,6 +4569,7 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             TEST_LIST ${_lum_gtest_target}_TESTS)
     elseif(_lum_gtest_target STREQUAL voice_mix_policy_test OR
            _lum_gtest_target STREQUAL sound_engine_test OR
+           _lum_gtest_target STREQUAL world_sounds_test OR
            _lum_gtest_target STREQUAL thunder_propagation_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS

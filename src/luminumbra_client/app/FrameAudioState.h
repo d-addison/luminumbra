@@ -6,6 +6,7 @@
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
 #include "audio/ThunderPropagation.h"
+#include "audio/WorldSounds.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/systems/AmbientContinuation.h"
 #include "rendering/Landmarks.h"
@@ -78,11 +79,28 @@ struct FrameAudioState {
     CavePresentation caves;
     CaveLive caveLive;
     float traversalCue = 0;
+    Audio::WorldSoundState world;
     std::vector<PendingThunder> pendingThunder;
 
     // Submit during the flash frame. Backends without a device clock retain the due-time path.
     void DispatchThunder(IAudioManager& audio, double now_seconds) {
+        const bool engine = Audio::HasEvents(audio.Sounds(), {"thunder_near", "thunder_far"});
         std::erase_if(pendingThunder, [&](const PendingThunder& pending) {
+            if (engine) {
+                if (!pending.due(now_seconds))
+                    return false;
+                const auto& strike = pending.event;
+                Audio::SendWorldSound(
+                    audio.Sounds(),
+                    nullptr,
+                    Audio::ThunderSound(
+                        {.tick = strike.strike_tick,
+                         .position = {strike.world_x, pending.ground_y, strike.world_z},
+                         .magnitude = strike.magnitude,
+                         .distance_m = pending.distance_m}),
+                    world.gaps);
+                return true;
+            }
             if (audio.ScheduleThunder(pending.event,
                                       pending.ground_y,
                                       pending.listener,
@@ -149,6 +167,10 @@ struct FrameAudioState {
             hum.update(*audioManager, {}, false);
             caves.Silence(*audioManager);
             audioManager->ClearPropVoices();
+            if (auto* sounds = audioManager->Sounds()) {
+                sounds->ResetWorld();
+                sounds->ForgetEventIds();
+            }
             if (canopyHandle)
                 audioManager->StopEvent(canopyHandle);
             if (rustleHandle)
@@ -176,6 +198,8 @@ struct FrameAudioState {
         colonyTimer += deltaTime;
     }
 
+    // The recording of the older sound bank, until the sound engine has the surface.
+    // Null when nothing was recorded for it.
     static constexpr const char* FootstepEvent(MaterialType support, bool wet) {
         if (wet)
             return "footstep_water";
@@ -191,9 +215,12 @@ struct FrameAudioState {
                 return "footstep_water";
             case MaterialType::LuminCrystal:
                 return "footstep_crystal";
-            default:
+            case MaterialType::Grass:
                 return "footstep_grass";
+            case MaterialType::Air:
+                break;
         }
+        return nullptr;
     }
 
     void BeginCreatureFrame() {

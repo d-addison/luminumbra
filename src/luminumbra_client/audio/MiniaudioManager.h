@@ -9,6 +9,7 @@
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
 #include "audio/SoundMixer.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -153,6 +154,9 @@ public:
         return m_engine != nullptr;
     }
     std::string OutputUnavailableReason() const override;
+    const Materials::PhysicalMaterialRegistry* PhysicalMaterials() const override {
+        return m_physicalMaterials ? &*m_physicalMaterials : nullptr;
+    }
     Audio::SoundMixer* Sounds() override {
         return m_sounds.get();
     }
@@ -514,6 +518,7 @@ private:
     // Spatial audio clustering system
     std::unique_ptr<AudioSpatialCluster> m_spatial_cluster;
     std::unique_ptr<Audio::AcousticOcclusionMaterialTable> m_acousticMaterials;
+    std::optional<Materials::PhysicalMaterialRegistry> m_physicalMaterials;
     std::unique_ptr<Audio::AcousticOcclusionSolver> m_occlusionSolver;
     Audio::AcousticRaycastFn m_acousticRaycastOverride;
     bool m_spatial_clustering_enabled = true;

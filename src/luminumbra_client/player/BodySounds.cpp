@@ -96,9 +96,10 @@ BodySoundUpdate BodySoundTimeline::Reconcile(std::uint64_t first) {
                 match = it;
         }
         // An action sound that already faded stays silent if the action returns.
-        Heard entry{event.id};
+        Heard entry{.id = event.id, .played = event.id};
         if (match != open.end()) {
             entry.faded = match->faded;
+            entry.played = match->played;
             open.erase(match);
         } else if (last - event.id.tick <= kLateTicks) {
             update.play.push_back(event);
@@ -111,7 +112,7 @@ BodySoundUpdate BodySoundTimeline::Reconcile(std::uint64_t first) {
             entry.absent = true;
             if (Fades(entry.id.kind) && !entry.faded) {
                 entry.faded = true;
-                update.fade.push_back(entry.id);
+                update.fade.push_back(entry.played);
             }
         }
         heard_.push_back(entry);

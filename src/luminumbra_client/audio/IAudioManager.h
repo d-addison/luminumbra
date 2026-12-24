@@ -18,6 +18,9 @@ namespace Luminumbra::Systems {
 struct StrikeEvent;
 }
 
+namespace Luminumbra::Materials {
+class PhysicalMaterialRegistry;
+}
 namespace Luminumbra::Client {
 
 namespace App {
@@ -84,6 +87,10 @@ public:
     // The data-driven sound engine (docs/audio-sound-engine.md), or null when
     // playback is off. Valid until Shutdown; control thread only.
     virtual Audio::SoundMixer* Sounds() {
+        return nullptr;
+    }
+    // The surfaces that name footsteps, impacts and scrapes; null if unavailable.
+    virtual const Materials::PhysicalMaterialRegistry* PhysicalMaterials() const {
         return nullptr;
     }
     // "natural", "clear" or "night"; false for any other name.

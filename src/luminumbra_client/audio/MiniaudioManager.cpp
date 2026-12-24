@@ -6,8 +6,8 @@
 #include "audio/EnvironmentalAudioModel.h"
 #include "audio/MiniaudioOutputDevice.h"
 #include "audio/PropAudio.h"
-#include "audio/SoundFileDecoder.h"
 #include "audio/SampleRamp.h"
+#include "audio/SoundFileDecoder.h"
 #include "audio/ThunderPropagation.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
@@ -1714,8 +1714,9 @@ void MiniaudioManager::TryLoadAcousticMaterialsFromDisk() {
         if (bytes.empty() || bytes.size() > Materials::kMaxPhysicalMaterialBytes) {
             return;
         }
-        const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
-        *m_acousticMaterials = Audio::AcousticOcclusionMaterialTable::FromRegistry(registry);
+        m_physicalMaterials = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        *m_acousticMaterials =
+            Audio::AcousticOcclusionMaterialTable::FromRegistry(*m_physicalMaterials);
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_WARN("Falling back to default acoustic material table: {}", error.what());
     }
