@@ -463,9 +463,11 @@ std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
         const float flat = std::hypot(to.x, to.z);
         const glm::vec3 across =
             flat > 0.1f ? glm::vec3(-to.z, 0.0f, to.x) / flat : glm::vec3(1.0f, 0.0f, 0.0f);
+        // Close by they stay close, or a bank at one's feet would grow quieter.
+        const float reach = std::min(half_m, 0.8f * flat);
         for (std::uint64_t half = 0; half < 2; ++half) {
             out.push_back(Lasting(sound, key + half));
-            out.back().state.position += across * (half == 0 ? half_m : -half_m);
+            out.back().state.position += across * (half == 0 ? reach : -reach);
             out.back().state.gain_db += kHalfDb;
         }
     };

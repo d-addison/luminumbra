@@ -3207,8 +3207,8 @@
     ]
    ],
    "edit": "low body of a flame, highs and ticks removed",
-   "sha256": "70481512d7db48fc93274be82c3758d3c8d709867224d83eac768876995bd770",
-   "steady_highs_db": -33.6
+   "sha256": "fc12618f74b909f36b3cef056efbf40a23d603534441b68d0834e692003e95ba",
+   "steady_highs_db": -30.5
   },
   "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3": {
    "sources": [
@@ -3262,8 +3262,8 @@
     ]
    ],
    "edit": "low body of a flame, highs and ticks removed",
-   "sha256": "901632cdc71e07521886173a881bff273de10cd46eb20553b3d170fc98790645",
-   "steady_highs_db": -33.8
+   "sha256": "1f81f83a799105f40b2b9e873bc2431a012313b538a8a9b85e2f203393cb04cb",
+   "steady_highs_db": -31.0
   },
   "game-assets/sounds/1.0.0/clips/fire/pop_01.flac": {
    "sources": [

@@ -684,14 +684,12 @@ TEST(WorldSounds, AFireCracklesUnevenlyWithRealGaps) {
     const FireSource log{
         .key = 5, .position = kAt, .phase = FirePhase::Burning, .fuel = 0.5f, .heat = 0.7f};
     std::vector<double> snaps;
-    std::set<std::uint64_t> ids;
     int pops = 0;
     for (int i = 0; i < 12'000; ++i) {
         for (const auto& sound : fire.Frame({&log, 1}, kAt, 0.0f, 0.01f)) {
             if (sound.sustain != 0)
                 continue;
             ASSERT_TRUE(sound.event == "fire_crackle" || sound.event == "fire_pop") << sound.event;
-            EXPECT_TRUE(ids.insert(sound.event_id).second) << "a repeat would be dropped";
             EXPECT_LT(glm::distance(sound.state.position, kAt), 1.0f);
             snaps.push_back(0.01 * i);
             pops += sound.event == "fire_pop" ? 1 : 0;

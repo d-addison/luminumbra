@@ -51,7 +51,7 @@ std::unique_ptr<SoundMixer> Mixer() {
     AcousticSpatializerConfig space;
     space.steam.hrtf = LUMINUMBRA_TEST_HRTF;
     space.threaded = false;
-    BlockWorld world = MakeWorld();
+    static BlockWorld world = MakeWorld(); // The mixer reads it as long as it lives.
     auto spatializer = std::make_unique<AcousticSpatializer>(
         std::make_unique<BlockWorldView>(world),
         MakeAcousticSurfaces(AcousticMaterialTable::LoadFile(LUMINUMBRA_ACOUSTIC_MATERIALS)),
@@ -176,7 +176,7 @@ TEST(SoundscapeSpace, EveryPlaceSoundsAllAroundTheListener) {
 
 // Walking pace through the cave mouth and back out, in steady rain and wind.
 TEST(SoundscapeSpace, RainAndWindChangeSteadilyThroughACaveMouth) {
-    constexpr float kPace = 1.2f, kIn = 24.0f, kTurn = 30.0f;
+    static constexpr float kPace = 1.2f, kIn = 24.0f, kTurn = 30.0f;
     auto mixer = Mixer();
     WalkScript script;
     script.walker = [](float t) {

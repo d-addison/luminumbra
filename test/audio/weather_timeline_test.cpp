@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <functional>
 #include <map>
 #include <numbers>
@@ -107,6 +108,17 @@ double Rms(const std::vector<float>& audio, double from, double to) {
     return std::sqrt(sum / static_cast<double>(std::max<std::size_t>(last - first, 1)));
 }
 
+// Strength of one frequency.
+double Tone(const std::vector<float>& audio, double hz, double from, double to) {
+    const auto first = static_cast<std::size_t>(from * 48'000.0);
+    const auto last = std::min(static_cast<std::size_t>(to * 48'000.0), audio.size() / 2);
+    std::complex<double> sum;
+    for (std::size_t i = first; i < last; ++i)
+        sum += static_cast<double>(audio[2 * i]) *
+               std::polar(1.0, 2.0 * std::numbers::pi * hz * static_cast<double>(i) / 48'000.0);
+    return std::abs(sum) / static_cast<double>(std::max<std::size_t>(last - first, 1));
+}
+
 // The largest step between two samples of one channel. The highest tone here moves at most
 // 4.5 % of its amplitude per sample, so a cut loop stands far above the limit.
 void ExpectNoClick(const std::vector<float>& audio) {
@@ -150,7 +162,9 @@ TEST(WeatherTimeline, RainStormAndClearStartAndStopEachLoopOnce) {
     ExpectOnce(run, "wind_open", 3.0, 6.0 + kGrace + kFade);
     ExpectNoClick(run.audio);
     EXPECT_LT(Rms(run.audio, 0.0, 0.9), 1e-6);
-    EXPECT_GT(Rms(run.audio, 4.0, 5.0), 1.05 * Rms(run.audio, 2.2, 2.9)) << "the storm is louder";
+    // Five places play the same tone at their own phase, so only its presence is certain.
+    EXPECT_GT(Tone(run.audio, 300.0, 4.0, 5.0), 20.0 * Tone(run.audio, 300.0, 2.2, 2.9))
+        << "the storm is heard over the rain";
     EXPECT_LT(Rms(run.audio, 7.5, 8.0), 1e-6);
     EXPECT_EQ(mixer->PlayingCount(), 0u);
 }

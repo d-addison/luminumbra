@@ -69,7 +69,7 @@
           }
         }
       ],
-      "level_lufs": -28
+      "level_lufs": -27.5
     },
     "body_air_rush": {
       "role": "wind",
@@ -950,7 +950,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -30,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -980,7 +980,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -30,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -1123,7 +1123,7 @@
       "min_distance_m": 1.5,
       "max_distance_m": 30,
       "max_instances": 6,
-      "level_lufs": -24.5,
+      "level_lufs": -19.5,
       "layers": [
         {
           "clips": [
@@ -1225,7 +1225,7 @@
       "min_distance_m": 1.5,
       "max_distance_m": 30,
       "max_instances": 2,
-      "level_lufs": -22.5,
+      "level_lufs": -18.5,
       "layers": [
         {
           "clips": [
@@ -2889,7 +2889,7 @@
           }
         }
       ],
-      "level_lufs": -34
+      "level_lufs": -33.5
     },
     "mantle_end": {
       "role": "strain",
@@ -3465,7 +3465,7 @@
       "fade_in_s": 1.5,
       "fade_out_s": 2.0,
       "max_instances": 2,
-      "level_lufs": -30.5,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
