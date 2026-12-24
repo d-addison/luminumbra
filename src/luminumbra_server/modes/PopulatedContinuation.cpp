@@ -7,6 +7,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <map>
 #include <stdexcept>
@@ -139,6 +140,8 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
         game.SetRootPath(options.root);
         game.SetSaveRootPath(std::filesystem::absolute(options.artifact_path).parent_path());
         game.SetJobSystem(&jobs);
+        game.SetRockFieldSource(World::WorldRockFields(World::InstalledRockShapes(options.root)));
+        game.SetRockKitRequired(true);
         game.ApplySystemConfig(
             options.systems_config_override
                 ? *options.systems_config_override
