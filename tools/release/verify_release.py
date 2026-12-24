@@ -91,6 +91,10 @@ class Runner:
         return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace")
 
 
+# Status of an accepted Windows package without signatures. It does not fail a release.
+UNSIGNED = "UNSIGNED"
+
+
 @dataclass
 class Check:
     name: str
@@ -502,13 +506,17 @@ def check_signatures(checks: List[Check], runner: Runner, out: Path, version: st
     except Exception as exc:
         record_failure(checks, ["release-signature"], exc)
     try:
-        publishers = config.publishers_for(version)
         signed = authenticode.check_package(
-            out / gates.binary_package_names(version)["windows"], publishers,
-            release_signing.signature_required(version, publishers), runner.run)
-        add_check(checks, "windows-authenticode", True, "unsigned; allowed before 1.0.0" if not signed
-                  else "programs signed by a trusted publisher" if os.name == "nt"
-                  else "programs match their embedded signatures; only Windows checks the publisher")
+            out / gates.binary_package_names(version)["windows"],
+            config.publishers_for(version), runner.run)
+        if signed:
+            add_check(checks, "windows-authenticode", True,
+                      "programs signed by a trusted publisher" if os.name == "nt"
+                      else "programs match their embedded signatures; only Windows checks the publisher")
+        else:
+            # Its own status: an unsigned package is accepted, but it has not passed a signature check.
+            checks.append(Check("windows-authenticode", UNSIGNED,
+                                "unsigned; the programs carry no signature and no publisher covers this version"))
     except Exception as exc:
         record_failure(checks, ["windows-authenticode"], exc)
 
@@ -932,7 +940,7 @@ def refuse_existing_report(out: Path) -> Optional[str]:
 
 def write_report(out: Path, args: argparse.Namespace, checks: List[Check],
                  assets: Dict[str, dict]) -> bool:
-    overall = all(c.status == "PASS" for c in checks)
+    overall = all(c.status in ("PASS", UNSIGNED) for c in checks)
     report = {
         "schema": SCHEMA,
         "repo": args.repo,

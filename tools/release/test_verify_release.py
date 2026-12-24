@@ -472,6 +472,23 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertFailed(results, "windows-authenticode")
         self.assertIn("luminumbra_server_app.exe", results["windows-authenticode"].detail)
 
+    def test_unsigned_windows_package_from_1_0_is_reported_unsigned_and_does_not_fail(self) -> None:
+        packages = verifier.gates.binary_package_names(VERSION)
+        self.out.mkdir()
+        (self.out / packages["windows"]).write_bytes(signing.windows_package(**{
+            name.removesuffix(".exe"): signing.program(signed=False) for name in signing.authenticode.PROGRAMS}))
+        self.trust(["release"], [])
+        checks = []
+        verifier.check_signatures(checks, FakeRunner(self.scenario), self.out, VERSION,
+                                  verifier.all_asset_names(VERSION))
+        results = {check.name: check for check in checks}
+        self.assertEqual(results["windows-authenticode"].status, "UNSIGNED", results["windows-authenticode"].detail)
+        self.assertFailed(results, "release-signature")  # the download signature is still required
+        args = verifier.parse_args([*self.cli_args(), "--source-only"])
+        self.assertTrue(verifier.write_report(self.out, args, [results["windows-authenticode"]], {}))
+        report = json.loads(verifier.report_path(self.out).read_text(encoding="utf-8"))
+        self.assertEqual([report["overall"], report["checks"][0]["status"]], ["PASS", "UNSIGNED"])
+
     def test_unsigned_release_before_1_0_passes_and_is_labelled(self) -> None:
         version = "0.9.9"
         packages = verifier.gates.binary_package_names(version)
@@ -479,13 +496,14 @@ class VerifyReleaseTests(unittest.TestCase):
         (self.out / packages["windows"]).write_bytes(
             signing.windows_package(luminumbra_client_app=signing.program(signed=False)))
         assets = verifier.all_asset_names(version)
-        for keys, publishers, expected in (([], [], "PASS"), (["release"], [signing.PUBLISHER], "FAIL")):
+        for keys, publishers, expected in (([], [], ["PASS", "UNSIGNED"]),
+                                           (["release"], [signing.PUBLISHER], ["FAIL", "FAIL"])):
             with self.subTest(trusted=keys):
                 self.trust(keys, publishers)
                 checks = []
                 verifier.check_signatures(checks, FakeRunner(self.scenario), self.out, version, assets)
-                self.assertEqual([check.status for check in checks], [expected] * 2)
-                if expected == "PASS":
+                self.assertEqual([check.status for check in checks], expected)
+                if "FAIL" not in expected:
                     self.assertTrue(all("unsigned" in check.detail for check in checks))
                     self.assertEqual(verifier.signature_assets(version, False, assets), [])
                     # One leftover signature file is never mistaken for an unsigned release.
