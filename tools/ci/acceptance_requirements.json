@@ -1023,8 +1023,8 @@
     {
       "id": "dw.policy.041",
       "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "Game data can enable [regional wildlife activation](creature-entities.md#regional-wildlife-activation).",
-      "text": "Game data can enable [regional wildlife activation](creature-entities.md#regional-wildlife-activation)."
+      "quote": "Game data can enable [regional wildlife activation](creature-entities.md).",
+      "text": "Game data can enable [regional wildlife activation](creature-entities.md)."
     },
     {
       "id": "dw.calendar.001",
@@ -3903,8 +3903,8 @@
     {
       "id": "ar.activation.072",
       "source": "docs/active-regions.md#activation-and-ordering",
-      "quote": "The optional [regional wildlife history](creature-entities.md#regional-wildlife-activation) records first population separately and survives record eviction.",
-      "text": "The optional [regional wildlife history](creature-entities.md#regional-wildlife-activation) records first population separately and survives record eviction."
+      "quote": "The optional [regional wildlife history](creature-entities.md) records first population separately and survives record eviction.",
+      "text": "The optional [regional wildlife history](creature-entities.md) records first population separately and survives record eviction."
     },
     {
       "id": "dw.station.001",

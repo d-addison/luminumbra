@@ -69,7 +69,7 @@ restore. Existing unbound v1 to v3 ledgers admit a legacy roster only after
 validation. The next save carries its binding. The ledger size limit and
 the creature snapshot schema stay unchanged.
 
-## Regional wildlife activation {#regional-wildlife-activation}
+## Regional wildlife activation
 
 To populate wildlife from game data, add `"founders": ["grovestrider", "grovestrider"]`
 inside the example's `population` object. The optional list contains up to eight

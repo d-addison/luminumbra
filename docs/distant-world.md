@@ -332,7 +332,7 @@ separate decision.
 
 Active regions persist admitted creatures and select Full or coarse simulation
 from the scheduler state and anchor distance. Game data can enable
-[regional wildlife activation](creature-entities.md#regional-wildlife-activation).
+[regional wildlife activation](creature-entities.md).
 With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.
 C1's enabled path persists
 `ambientFieldAnchor` beside the clock and uses it for both live ambient updates
