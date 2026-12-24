@@ -72,6 +72,25 @@ struct ScentChangeBuffers {
     std::map<RegionKey, std::uint64_t> work_scratch;
 };
 
+// Seed targets are a pure function of (world seed, page, epoch), so a kept value can never go
+// stale.
+struct FieldPageTargets {
+    std::uint64_t epoch = 0;
+    std::array<std::uint64_t, 4> known{}; // same bit layout as FieldPage::mask
+    std::array<std::array<std::uint16_t, FieldPage::kCells>, 5> cells{};
+};
+
+// Reused runtime storage for scheduled page ticks; never serialized or hashed. `sealed` names the
+// live pages the current candidate was copied from. `spare` holds at most one retired page node per
+// page key; the next candidate reuses them, so live and candidate pages double-buffer each other.
+struct ScheduledFieldBuffers {
+    std::vector<FieldPageKey> sealed;
+    std::map<FieldPageKey, FieldPage> spare;
+    std::map<FieldPageKey, FieldPageTargets> targets;
+    std::uint64_t target_seed = 0, target_epoch = 0;
+    std::uint64_t page_allocations = 0, target_cells = 0; // diagnostics
+};
+
 class FieldPageState {
 public:
     static constexpr std::int64_t kCellMm = 24'000;
@@ -360,11 +379,29 @@ public:
     // Runtime callers supply indexed participating owners, avoiding a ledger-wide discovery pass.
     [[nodiscard]] FieldPageState scheduled_snapshot(std::span<const RegionKey> participants) const;
 
+    // Candidate for one scheduled tick, equal to the snapshot above. The live pages themselves are
+    // the sealed input: nothing may write them until the candidate is adopted or dropped.
+    [[nodiscard]] FieldPageState scheduled_candidate(std::span<const RegionKey> participants,
+                                                     ScheduledFieldBuffers& buffers) const;
+    // Same integer operations, edge order and work counts as the overload above, reading the
+    // sealed values from `live` and keeping each cell's seed target for the rest of its epoch.
+    [[nodiscard]] std::map<RegionKey, std::uint64_t>
+    step_scheduled(const std::map<RegionKey, ActiveRegionRecord>& records,
+                   std::span<const RegionKey> due,
+                   std::uint64_t world_seed,
+                   std::uint64_t tick,
+                   const FieldPageState& live,
+                   ScheduledFieldBuffers& buffers);
+    // Number of valid cells `key` owns; equals owned_initialized_cells once it is activated.
+    [[nodiscard]] static std::size_t owned_cells(RegionKey key);
+
     // Commits a prepared candidate whose combined live/new page count fits kMaxPages.
     // Transfers new nodes and updates initialized candidate cells, retaining other live masks
     // and all evolution state. Allocation-free and non-throwing; source pages must have stayed
     // unchanged since the snapshot used for preparation.
     void adopt_scheduled_pages(FieldPageState&& staged) noexcept;
+    // Same result by exchanging page nodes; the replaced live nodes become spares.
+    void adopt_scheduled_pages(FieldPageState&& staged, ScheduledFieldBuffers& buffers) noexcept;
     // Full weather copy for diagnostic callers; advancement uses begin_weather_update.
     void copy_weather_from(const FieldPageState& source);
     // Commit validated candidate weather together with its indices, without allocating.
@@ -388,6 +425,8 @@ public:
     [[nodiscard]] std::string region_bytes(RegionKey key) const;
 
 private:
+    static std::vector<FieldPageKey> scheduled_page_keys(std::span<const RegionKey> participants);
+
     std::map<FieldPageKey, FieldPage> m_pages;
     // Runtime activation bookkeeping only; never serialized or hashed. Activation visits at
     // most 3 x 3 pages per owner, without scanning live or previously staged pages.

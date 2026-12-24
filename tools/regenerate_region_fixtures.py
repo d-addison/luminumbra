@@ -158,7 +158,8 @@ def validate_index(document: dict, members: dict) -> None:
     require(isinstance(records, list) and len(records) <= 16, "invalid snapshot index")
     allowed = {REGION, MANIFEST, PLANTS, "world_info.json", "aether_state.efs",
                "chunks/region/plant-identities.json", "chunks/region/ground-objects.json",
-               "chunks/region/field-pages.fpg", "chunks/region/active-regions.arl"}
+               "chunks/region/field-pages.fpg", "chunks/region/active-regions.arl",
+               "chunks/region/explored-areas.exa"}
     previous, present = "", set()
     for record in records:
         require(isinstance(record, dict), "invalid snapshot member")

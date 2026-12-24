@@ -25,6 +25,7 @@
 #include "../systems/DestructionSystem.h"
 #include "../systems/PollinationSystem.h"
 #include "ActiveRegionLedger.h"
+#include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
@@ -785,6 +786,10 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Diagnostics for the reused storage of scheduled page ticks.
+    [[nodiscard]] const ScheduledFieldBuffers& GetScheduledFieldBuffers() const {
+        return m_scheduledFieldBuffers;
+    }
     // Authoritative simulated ground trace field (trample/paths, burn scorch, spills/blood).
     // Empty by default: worlds without traces write no member and add no hash bytes.
     [[nodiscard]] SimulatedTraceField& GetTraceField() {
@@ -793,6 +798,13 @@ public:
     [[nodiscard]] const SimulatedTraceField& GetTraceField() const {
         return m_traceField;
     }
+    // Land players have visited and the terrain generator revision that made it. Saved with the
+    // world; adds nothing to world hashes.
+    [[nodiscard]] const ExploredAreaRecord& GetExploredAreas() const {
+        return m_exploredAreas;
+    }
+    // The local-player and anchor setters call this; hosts that use neither call it directly.
+    void RecordExploredAreas(std::span<const Vec3> players);
     void SetSimulatedTracesEnabled(bool enabled) {
         m_simulatedTracesEnabled = enabled;
     }
@@ -1289,7 +1301,9 @@ private:
     GroundObjectStore m_groundObjects;
     // Authoritative field state, staged with the other saved-world members.
     FieldPageState m_fieldPages;
+    ScheduledFieldBuffers m_scheduledFieldBuffers; // Reused storage only.
     SimulatedTraceField m_traceField;
+    ExploredAreaRecord m_exploredAreas;
     bool m_simulatedTracesEnabled = false;
     std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
     std::map<std::uint64_t, std::uint8_t> m_traceFireStates;

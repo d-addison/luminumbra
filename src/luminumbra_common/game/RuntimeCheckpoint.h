@@ -62,7 +62,7 @@ private:
 // inputs and refuses if a required cold generation changed in the meantime.
 class RuntimeCheckpoint {
 public:
-    static constexpr std::uint32_t kVersion = 1;
+    static constexpr std::uint32_t kVersion = 3;
     [[nodiscard]] static std::unique_ptr<RuntimeCheckpoint> Capture(
         GameSession& host, RuntimeCheckpointReport& report, RuntimeCheckpointLimits limits = {});
     // The output is replaced only after every owner and the final digest succeed.
