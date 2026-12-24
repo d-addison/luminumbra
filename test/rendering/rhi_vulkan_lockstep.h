@@ -7,6 +7,7 @@
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
 #include "luminumbra_client/rendering/rhi/Compute.h"
+#include "luminumbra_client/rendering/rhi/DecalBoxDraw.h"
 #include "luminumbra_client/rendering/rhi/FoliageDraw.h"
 #include "luminumbra_client/rendering/rhi/GBufferDraw.h"
 #include "luminumbra_client/rendering/rhi/GlassDraw.h"
@@ -98,6 +99,9 @@ protected:
     }
     std::size_t static_scenes() const {
         return static_scenes_;
+    }
+    std::size_t decal_draws() const {
+        return decal_draws_;
     }
     std::size_t terrain_draws() const {
         return terrain_draws_;
@@ -706,6 +710,24 @@ private:
         std::ranges::copy(color, command.rgba.begin());
         return expected;
     }
+    std::uint32_t draw_decal_boxes(const Rhi::DecalBoxes& command) override {
+        begin_command();
+        const auto label = "decals " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        const auto& scene = command.gbuffer;
+        for (const auto image :
+             {scene.position(), scene.normal(), scene.albedo(), scene.depth(), scene.authored()})
+            mirror_image(image, "Lockstep decal image");
+        const auto [expected, actual] =
+            on_both([&](auto& encoder) { return encoder.draw_decal_boxes(command); });
+        EXPECT_EQ(actual, expected) << draws->last_refusal();
+        EXPECT_EQ(expected != 0, expect_accepted);
+        decal_draws_ += expected;
+        compare_image(scene.normal(), image_tolerance, label + " normal");
+        compare_image(scene.albedo(), image_tolerance, label + " albedo");
+        return expected;
+    }
     // The images of the scene, in the order the shaders write them.
     std::vector<Rhi::TextureHandle> mirror_scene_images(const RenderResourceRegistry& resources) {
         std::vector<Rhi::TextureHandle> written;
@@ -850,7 +872,7 @@ private:
     bool in_shadow_ = false;
     std::size_t casters_ = 0, shadow_casters_ = 0;
     std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0,
-                static_scenes_ = 0;
+                static_scenes_ = 0, decal_draws_ = 0;
     std::optional<Rhi::GBufferProgram> terrain_program_; // Good while its pass runs.
 };
 } // namespace VulkanTest

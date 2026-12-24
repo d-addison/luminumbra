@@ -48,7 +48,7 @@ FIXED = {
     "transparent": ("GlassAccum GlassResolve GlassPaneItem StaticGlass RuntimeGlassBatch "
                     "Overlay ShadowDraw"),
     "sky": "Dome Composite",
-    "other": ("AtlasBake DecalDraw DecalBoxDraw Presentation ClearColor Deferred Resolve UiDraw "
+    "other": ("AtlasBake DecalDraw DecalBoxes Presentation ClearColor Deferred Resolve UiDraw "
               "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw ImGuiBackend"),
 }
 
@@ -65,7 +65,7 @@ PRODUCERS = {
     "ImpostorBake.cpp": [("bake_atlas", "AtlasBake")],
     "WorldLoadingVisualizer.cpp": [("draw", "LoadingDraw")],
     "passes/AerialPass.cpp": [("draw_fullscreen", "Blend")],
-    "passes/DecalBoxPass.cpp": [("draw", "DecalBoxDraw")],
+    "passes/DecalBoxPass.cpp": [("draw_decal_boxes", "DecalBoxes")],
     "passes/FoliagePass.cpp": [("draw_foliage", "FoliageDraw")],
     "passes/GBufferPass.cpp": [("draw_casters", "CasterDraw"), ("draw_gbuffer", "FarRegionDraw"),
                                ("draw_casters", "CasterDraw"),
@@ -102,7 +102,7 @@ SUBMISSIONS = {
     "rhi/gl/CoverageCapture.cpp": [("glDrawArrays", "FogReadback")],
     "rhi/gl/DebugView.cpp": [("glDrawArrays", "DebugViewPass")] * 2,
     "rhi/gl/AtlasBake.cpp": [("glDrawElements", "AtlasBake")],
-    "rhi/gl/DecalBoxDraw.cpp": [("glDrawArraysInstanced", "DecalBoxDraw")],
+    "rhi/gl/DecalBoxDraw.cpp": [("glDrawArraysInstanced", "DecalBoxes")],
     "rhi/gl/FarDraw.cpp": [
         ("glMultiDrawElementsIndirect", "FarWorldDrawCommand"),
         ("glDrawElementsInstancedBaseVertexBaseInstance", "FarWorldDrawCommand"),
@@ -222,7 +222,9 @@ class DrawHistoryInventory(unittest.TestCase):
         self.assertIn("HistoryClass history_class(const StaticDraw& draw)",
                       self.sources["rhi/gl/StaticDraw.cpp"])
         owners = tags.keys() | {"Draw", "InstanceDraw", "CasterDraw", "FarWorldDrawCommand",
-                               "SceneDraw", "FarRegionDraw", "StaticDraw"}
+                               "SceneDraw", "FarRegionDraw", "StaticDraw",
+                               # Owns the OpenGL storage; its commands are tagged DecalBoxes.
+                               "DecalBoxDraw"}
         for file, code in self.sources.items():
             if file.startswith("rhi/") and file.endswith(".h"):
                 for name in re.findall(r"\b(?:class|struct)\s+(\w*Draw)\s*\{", code):

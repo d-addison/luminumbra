@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
 #include "../AtlasBake.h"
+#include "../DecalBoxDraw.h"
 #include "../FoliageDraw.h"
 #include "../GBufferDraw.h"
 #include "../ParticleDraw.h"
@@ -662,6 +663,9 @@ private:
     }
     BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
         return Gl::bake_atlas(command, error);
+    }
+    u32 draw_decal_boxes(const DecalBoxes& command) override {
+        return command.storage.submit(command);
     }
     bool begin_gbuffer(const GBufferBegin& command) override {
         return Gl::begin_gbuffer(command);

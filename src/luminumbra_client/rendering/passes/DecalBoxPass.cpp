@@ -4,7 +4,6 @@
 #include "../Shader.h"
 #include "core/Profiler.h"
 
-#include <algorithm>
 #include <array>
 
 namespace Luminumbra::Rendering {
@@ -99,41 +98,21 @@ void DecalBoxPass::execute(const RenderContext& ctx,
     for (const std::uint32_t index : selection.indices)
         gpu.push_back(MakeDecalBoxInstance(*m_manifest, m_instances[index], view));
 
-    if (!m_draw.begin(gbuffer, ctx.internal_width, ctx.internal_height))
-        return;
-    m_shader->use();
-    m_shader->setInt("u_gPosition", 0);
-    m_shader->setInt("u_gDepth", 1);
-    m_shader->setInt("u_normalCopy", 2);
-    m_shader->setInt("u_authoredSurface", 3);
-    m_shader->setInt("u_decalAtlas", 4);
-    m_shader->setInt("u_receiverLut", 5);
-    m_shader->setInt("u_authoredReceiverMask", static_cast<int>(m_authored_mask));
-    m_shader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
-    m_shader->setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection);
-    m_shader->setMat4("u_projection", ctx.gbuffer_projection);
-
-    constexpr std::array<Rhi::DecalBoxPass, 3> passes = {Rhi::DecalBoxPass::Colour,
-                                                         Rhi::DecalBoxPass::RoughnessPlus,
-                                                         Rhi::DecalBoxPass::RoughnessMinus};
-    for (std::size_t first = 0; first < gpu.size(); first += Rhi::kDecalBatchSize) {
-        const std::size_t count = std::min<std::size_t>(Rhi::kDecalBatchSize, gpu.size() - first);
-        const std::span<const Rhi::DecalBoxInstance> batch(gpu.data() + first, count);
-        const bool any_plus = std::any_of(
-            batch.begin(), batch.end(), [](const auto& d) { return d.shape[1] > 0.0f; });
-        const bool any_minus = std::any_of(
-            batch.begin(), batch.end(), [](const auto& d) { return d.shape[1] < 0.0f; });
-        for (const Rhi::DecalBoxPass pass : passes) {
-            if ((pass == Rhi::DecalBoxPass::RoughnessPlus && !any_plus) ||
-                (pass == Rhi::DecalBoxPass::RoughnessMinus && !any_minus))
-                continue;
-            m_shader->setInt("u_decalPass", static_cast<int>(pass));
-            m_draw.draw(batch, pass);
-            ++m_stats.draw_calls;
-        }
-    }
-    m_stats.drawn = static_cast<std::uint32_t>(gpu.size());
-    m_draw.end();
+    const auto write = [&](Rhi::ProgramHandle) {
+        m_shader->setInt("u_authoredReceiverMask", static_cast<int>(m_authored_mask));
+        m_shader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
+        m_shader->setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection);
+        m_shader->setMat4("u_projection", ctx.gbuffer_projection);
+    };
+    m_stats.draw_calls = Rhi::current_device().graphics().draw_decal_boxes(
+        {m_shader->handle(),
+         gbuffer,
+         {ctx.internal_width, ctx.internal_height},
+         m_draw,
+         gpu,
+         Rhi::ParameterWriter(write)});
+    if (m_stats.draw_calls)
+        m_stats.drawn = static_cast<std::uint32_t>(gpu.size());
 }
 
 } // namespace Luminumbra::Rendering

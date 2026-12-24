@@ -62,7 +62,7 @@ struct VertexLayout {
 // Every fullscreen state is implemented except those that need a window. So are
 // compute, water, waterfalls, particles, plants, glass, the terrain, props, animated
 // bodies and distant trees of the scene, static scenes, shadows, draws that a pass
-// describes in full, such as ground decals, and the atlas of distant trees.
+// describes in full, such as ground decals, box decals, and the atlas of distant trees.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -154,6 +154,7 @@ private:
         bool enabled = false;
         Diligent::BLEND_FACTOR source{}, destination{}, source_alpha{}, destination_alpha{};
         std::uint8_t mask = 0xf;
+        Diligent::BLEND_OPERATION alpha_operation = Diligent::BLEND_OPERATION_ADD;
         bool operator==(const Blending&) const = default;
     };
     enum class DepthTest {
@@ -178,6 +179,7 @@ private:
         std::array<Diligent::TEXTURE_FORMAT, max_outputs> formats{};
         Diligent::TEXTURE_FORMAT depth_format{};
         std::array<Blending, max_outputs> blending{};
+        std::uint32_t first_output = 0; // Outputs of the shader before this one are dropped.
         DepthTest depth_test = DepthTest::None;
         bool depth_write = false;
         int depth_bias = 0; // For the slope and the constant alike.
@@ -294,6 +296,8 @@ private:
     };
     // The meshes and images of one static scene, for the pass that owns the identity.
     struct StaticSet;
+    // What one DecalBoxDraw keeps on OpenGL.
+    struct DecalSet;
     using Views = std::vector<Ref<Diligent::ITextureView>>;
     using Steps = std::vector<Step>;
     struct TerrainState {
@@ -413,6 +417,7 @@ private:
     bool plan_static(const StaticBatch& batch, Program& program, Steps& steps);
     bool plan_static_glass(
         const StaticGlass& glass, Program& program, const Views& views, Step& next, Steps& steps);
+    std::uint32_t plan_decals(const DecalBoxes& command, Program& program, Steps& steps);
     bool atlas_steps(const AtlasBake& bake,
                      Diligent::ITexture* albedo,
                      Diligent::ITexture* normal,
@@ -433,6 +438,7 @@ private:
     bool draw_waterfalls(const WaterfallDraw&) override;
     WaterResult draw_water(const WaterDraw&) override;
     BakedAtlas bake_atlas(const AtlasBake&, std::string& error) override;
+    std::uint32_t draw_decal_boxes(const DecalBoxes&) override;
     bool begin_gbuffer(const GBufferBegin&) override;
     bool bind_gbuffer(const GBufferProgram&) override;
     bool draw_skinned(const SkinnedDraw&) override;
@@ -455,6 +461,7 @@ private:
     std::vector<Depth> depths_;
     std::vector<GlassImages> glass_;
     std::vector<std::shared_ptr<StaticSet>> static_sets_;
+    std::vector<std::shared_ptr<DecalSet>> decal_sets_;
     Ref<Diligent::IBuffer> default_attributes_, zeros_; // Built on first use.
     std::vector<std::byte> palette_history_;
     std::optional<ShadowLayerTarget> shadow_;

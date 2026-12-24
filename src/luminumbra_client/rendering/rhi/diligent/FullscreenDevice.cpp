@@ -159,7 +159,7 @@ bool FullscreenDevice::link(Program& program, std::string& error) {
         return false;
     }
     const auto readable = [](const BufferField& buffer) {
-        return buffer.read_only && !buffer.uniform;
+        return buffer.read_only || buffer.uniform;
     };
     if (!std::ranges::all_of(program.source.buffers, readable) || !program.source.images.empty()) {
         error = "a draw can only read its storage buffers, and cannot use storage images";
@@ -369,12 +369,15 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
         : key.depth_test == DepthTest::Greater ? COMPARISON_FUNC_GREATER
                                                : COMPARISON_FUNC_GREATER_EQUAL;
     graphics.DSVFormat = key.depth_format;
+    graphics.NumRenderTargets = static_cast<Uint8>(key.first_output);
     for (const auto format : key.formats)
         if (format != TEX_FORMAT_UNKNOWN)
             graphics.RTVFormats[graphics.NumRenderTargets++] = format;
     graphics.BlendDesc.IndependentBlendEnable = graphics.NumRenderTargets > 1;
     for (std::size_t i = 0; i < graphics.NumRenderTargets; ++i) {
-        const auto& blending = key.blending[i];
+        if (i < key.first_output)
+            continue;
+        const auto& blending = key.blending[i - key.first_output];
         auto& output = graphics.BlendDesc.RenderTargets[i];
         output.RenderTargetWriteMask = static_cast<COLOR_MASK>(blending.mask);
         if (!blending.enabled)
@@ -384,6 +387,7 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
         output.DestBlend = blending.destination;
         output.SrcBlendAlpha = blending.source_alpha;
         output.DestBlendAlpha = blending.destination_alpha;
+        output.BlendOpAlpha = blending.alpha_operation;
     }
     // A mesh may carry more than this program reads.
     std::vector<LayoutElement> elements;
@@ -642,6 +646,8 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
         const auto given = std::ranges::find(
             step.storage, block.gl_binding, [](const auto& e) { return e.first; });
         auto* buffer = given == step.storage.end() ? nullptr : given->second;
+        if (block.uniform && !buffer)
+            return refuse("uniform block '" + block.name + "' is missing");
         if (!buffer) {
             if (!zeros_) {
                 constexpr std::array<std::byte, 256> nothing{};
@@ -650,7 +656,9 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
             }
             buffer = zeros_;
         }
-        auto* view = buffer ? buffer->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE) : nullptr;
+        IDeviceObject* view = buffer;
+        if (buffer && !block.uniform)
+            view = buffer->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE);
         if (!view)
             return refuse("storage block '" + block.name + "' cannot be read");
         for (const auto stage : {SHADER_TYPE_VERTEX, SHADER_TYPE_PIXEL})
@@ -947,7 +955,10 @@ void FullscreenDevice::record(const Steps& steps) {
             if (depth)
                 depth = step.layer_views.back();
         }
-        context.SetRenderTargets(count, attachments.data(), depth, transition);
+        std::array<ITextureView*, MAX_RENDER_TARGETS> bound{};
+        const auto first = step.state.first_output;
+        std::ranges::copy_n(attachments.begin(), count, bound.begin() + first);
+        context.SetRenderTargets(first + count, bound.data(), depth, transition);
         for (std::size_t i = 0; i < count; ++i)
             if (step.clears[i])
                 context.ClearRenderTarget(attachments[i], step.clears[i], transition);

@@ -197,6 +197,7 @@ struct TerrainDraw;
 struct GlassAccum;
 struct GlassResolve;
 struct AtlasBake;
+struct DecalBoxes;
 class BakedAtlas;
 struct FoliageDraw;
 struct FoliageResult;
@@ -223,6 +224,8 @@ public:
     [[nodiscard]] virtual bool draw_waterfalls(const WaterfallDraw& draw) = 0;
     [[nodiscard]] virtual WaterResult draw_water(const WaterDraw& draw) = 0;
     [[nodiscard]] virtual BakedAtlas bake_atlas(const AtlasBake&, std::string& error) = 0;
+    // The number of draws. Zero means that the command was refused or had no decals.
+    [[nodiscard]] virtual u32 draw_decal_boxes(const DecalBoxes&) = 0;
     [[nodiscard]] virtual bool begin_gbuffer(const GBufferBegin&) = 0;
     [[nodiscard]] virtual bool bind_gbuffer(const GBufferProgram&) = 0;
     [[nodiscard]] virtual bool draw_skinned(const SkinnedDraw&) = 0;
