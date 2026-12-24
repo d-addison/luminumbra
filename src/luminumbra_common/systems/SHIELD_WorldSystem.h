@@ -689,6 +689,18 @@ public:
     // used by stamping, occupancy and collision sampling.
     std::vector<World::StructureVoxel> AssembleSite(const World::StructureTemplatePool& pool,
                                                     const World::StructureSite& site) const;
+    // The stamped pieces of every structure whose site lies in [min, max) on X/Z, padded by
+    // one grid cell, for drawing authored models over them. A piece that somebody has dug
+    // into is not `intact`. Main thread only.
+    struct StructurePieceView {
+        const World::StructureTemplatePool* pool = nullptr;
+        const World::StructurePiece* piece = nullptr;
+        IVec3 origin{0};
+        u64 id = 0; // stable for the life of the world
+        bool intact = true;
+    };
+    std::vector<StructurePieceView>
+    StructurePieces(int min_x, int min_z, int max_x, int max_z) const;
     // Nearest structure site of the given type to (world_x, world_z) within the
     // search radius (cells), or nullopt. Deterministic; pure function of the
     // world seed, biome culture and the type's grid. Used by gates and locate(type, near).

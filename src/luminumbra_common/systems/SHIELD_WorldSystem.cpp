@@ -1,4 +1,5 @@
 #include "SHIELD_WorldSystem.h"
+#include "../core/DeterministicRng.h"
 #include "../core/Environment.h"
 #include "../core/FilesystemPath.h"
 #include "../core/IntegerPrimitives.h"
@@ -7480,6 +7481,71 @@ SHIELD_WorldSystem::AssembleSite(const World::StructureTemplatePool& pool,
         }
     }
     return voxels;
+}
+
+std::vector<SHIELD_WorldSystem::StructurePieceView>
+SHIELD_WorldSystem::StructurePieces(int min_x, int min_z, int max_x, int max_z) const {
+    std::vector<StructurePieceView> result;
+    if (!m_structures_enabled)
+        return result;
+    // True once an edit has opened the voxel. Chunks that are not loaded, and generated
+    // ones, still hold what was stamped.
+    const auto dug = [&](const IVec3& voxel) {
+        const auto coords = world_to_chunk_coords(Vec3(voxel));
+        const auto chunk = find_streamed_chunk(coords);
+        constexpr std::size_t side_x = CHUNK_SIZE_X + 1;
+        constexpr std::size_t side_y = CHUNK_SIZE_Y + 1;
+        constexpr std::size_t side_z = CHUNK_SIZE_Z + 1;
+        if (!chunk || !chunk->has_terrain_authority() ||
+            chunk->sdf_data.size() != side_x * side_y * side_z)
+            return false;
+        const IVec3 local = voxel - coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+        const auto index = static_cast<std::size_t>(local.x) +
+                           side_x * (static_cast<std::size_t>(local.y) +
+                                     side_y * static_cast<std::size_t>(local.z));
+        return chunk->sdf_data[index] >= 0.0f;
+    };
+    const auto intact = [&](const World::PlacedStructurePiece& placed) {
+        for (const auto& box : placed.piece->boxes)
+            for (int z = 0; z < box.size.z; ++z)
+                for (int y = 0; y < box.size.y; ++y)
+                    for (int x = 0; x < box.size.x; ++x)
+                        if (dug(placed.origin + box.min + IVec3(x, y, z)))
+                            return false;
+        return true;
+    };
+    for (const auto& pool : m_structure_pools) {
+        if (!pool.ok())
+            continue;
+        for (auto site : World::SitesInArea(pool,
+                                            m_seed,
+                                            min_x - pool.spacing,
+                                            min_z - pool.spacing,
+                                            max_x + pool.spacing,
+                                            max_z + pool.spacing)) {
+            // The same site rules as StampStructuresIntoChunk.
+            const float surface = GetTerrainHeightAt(static_cast<float>(site.origin.x),
+                                                     static_cast<float>(site.origin.z));
+            if (surface < SEA_LEVEL)
+                continue;
+            site.origin.y = static_cast<int>(std::floor(surface));
+            if (AssembleSite(pool, site).empty())
+                continue;
+            const auto* culture = m_biome_table.has_cultures()
+                                      ? CultureAt(static_cast<float>(site.origin.x),
+                                                  static_cast<float>(site.origin.z))
+                                      : nullptr;
+            const auto pieces = World::AssembleStructurePieces(
+                pool, site, culture ? &culture->structures.at(pool.type) : nullptr);
+            for (std::size_t i = 0; i < pieces.size(); ++i)
+                result.push_back({&pool,
+                                  pieces[i].piece,
+                                  pieces[i].origin,
+                                  ::luminumbra::core::DeterministicRng::mix(site.site_seed + i),
+                                  intact(pieces[i])});
+        }
+    }
+    return result;
 }
 
 bool SHIELD_WorldSystem::StructureOccupiesSurfaceCell(int x, int z) const {

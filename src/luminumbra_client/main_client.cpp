@@ -7543,6 +7543,8 @@ int main(int argc, char* argv[]) {
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
                     try {
+                        if (const auto* world = gameSession->GetWorldSystem())
+                            g_app.kits.UpdateStructures(*world, g_camera->Position);
                         // Simulation may settle or remove a member after BeginFrame.
                         kitBrowser.Submit(renderPipeline,
                                           *g_camera,

@@ -29,7 +29,12 @@ StaticMatrix4 Placement(const KitSite& site) {
 }
 
 std::string InstanceId(KitChannel channel, std::uint64_t id) {
-    return (channel == KitChannel::Rock ? "world:rock:" : "world:plant:") + std::to_string(id);
+    const char* prefix = "world:structure:";
+    if (channel == KitChannel::Rock)
+        prefix = "world:rock:";
+    else if (channel == KitChannel::Plant)
+        prefix = "world:plant:";
+    return prefix + std::to_string(id);
 }
 
 bool SameView(const LodView& a, const LodView& b) {

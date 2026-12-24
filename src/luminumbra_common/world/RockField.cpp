@@ -18,14 +18,14 @@ namespace Luminumbra::World {
 namespace {
 namespace body = ::luminumbra::body;
 namespace fs = std::filesystem;
-using ::luminumbra::core::DeterministicRng;
 using Authoring::KitJson::Json;
 using Authoring::KitJson::Require;
+using ::luminumbra::core::DeterministicRng;
 
-constexpr std::uint64_t kRockShare = 4;     // One rock in four comes from the kit.
-constexpr double kRockSink = 0.08;          // Share of the height below the surface.
-constexpr std::size_t kColumnCache = 4096;  // About one kilometre around a player.
-constexpr std::size_t kMaxProxies = 8;      // docs/prop-kit-contract.md
+constexpr std::uint64_t kRockShare = 4;    // One rock in four comes from the kit.
+constexpr double kRockSink = 0.08;         // Share of the height below the surface.
+constexpr std::size_t kColumnCache = 4096; // About one kilometre around a player.
+constexpr std::size_t kMaxProxies = 8;     // docs/prop-kit-contract.md
 constexpr std::size_t kMaxHullPoints = 32;
 constexpr double kCoordinateLimit = 100;
 
@@ -136,8 +136,8 @@ RockShapes LoadRockShapes(std::span<const fs::path> packs) {
         const auto bundle = role.at("bundle").get<std::string>();
         Require(!bundle.empty() && bundle.find_first_of("/\\:.") == std::string::npos,
                 "invalid rock bundle " + bundle);
-        const auto manifest = Authoring::KitJson::Parse(
-            Read(pack / "library/manifests" / (bundle + ".json")));
+        const auto manifest =
+            Authoring::KitJson::Parse(Read(pack / "library/manifests" / (bundle + ".json")));
         for (const auto& id : role.at("parts").get<std::vector<std::string>>()) {
             const auto& parts = manifest.at("parts");
             const auto part = std::find_if(parts.begin(), parts.end(), [&](const Json& value) {
@@ -178,8 +178,8 @@ std::optional<RockChoice> ChooseRock(const glm::vec3& surface,
 }
 
 RockField::RockField(RockShapes shapes, Sites sites)
-    : m_shapes(std::move(shapes)),
-      m_sites(std::move(sites)) {
+    : m_shapes(std::move(shapes))
+    , m_sites(std::move(sites)) {
     if (!m_shapes || m_shapes->empty() || !m_sites)
         throw std::invalid_argument("a rock field needs shapes and sites");
     Digest digest;

@@ -57,7 +57,8 @@ struct KitSite {
 
 enum class KitChannel {
     Rock,
-    Plant
+    Plant,
+    Structure
 };
 
 struct KitReach {

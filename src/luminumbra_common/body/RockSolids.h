@@ -22,10 +22,10 @@ struct RockSolid {
         Hull
     };
     Kind kind = Kind::Box;
-    glm::vec3 center{0.0f};       // box, sphere and capsule
-    glm::vec3 half_extents{0.0f}; // box
-    float radius = 0.0f;          // sphere and capsule
-    float half_height = 0.0f;     // capsule cylinder
+    glm::vec3 center{0.0f};        // box, sphere and capsule
+    glm::vec3 half_extents{0.0f};  // box
+    float radius = 0.0f;           // sphere and capsule
+    float half_height = 0.0f;      // capsule cylinder
     std::vector<glm::vec3> points; // hull
 };
 

@@ -241,13 +241,16 @@ It holds:
   "cover": {"bundle": "atlas-v2"},
   "canopy": {"bundle": "atlas-v2", "anchor": "raincomb",
              "trees": [{"directory": "trees/raincomb", "sha256": "<canopy.json sha256>"}]},
-  "rocks": {"bundle": "rocks-v1", "parts": ["boulder", "geode"], "glow": []}
+  "rocks": {"bundle": "rocks-v1", "parts": ["boulder", "geode"], "glow": []},
+  "structures": {"bundle": "ruins-v1", "pieces": {
+    "cairn": {"cairn": "cairn_shell"},
+    "ruin": {"ruin_base": "ruin_floor", "ruin_pillar": "ruin_column",
+             "ruin_wall": "ruin_course"}}}
 }
 ```
 
 Every role is optional, but a pack must name at least one. An unknown role is refused, so
-that content for a later engine cannot vanish silently. Cave parts, ruins and cairns will
-add roles here together with their placement rules.
+that content for a later engine cannot vanish silently.
 
 **Cover.** The bundle must have the `kit_id` that `data/common/atlas_content.json` names,
 because the biome, density and slope rules select its anchors by id. A missing anchor keeps
@@ -279,6 +282,25 @@ most 5 cm. Characters use boxes: a box stays as it is, a sphere or capsule becom
 equal ground area and height, and a hull becomes its bounding box. Build a slanted rock from
 several small boxes. Around each character the nearest 64 solids count, game solids first.
 
+**Structures.** Prop parts that enclose the stone of cairns and ruins. The world already
+stamps that stone and places the sites, so a part changes the look only. The stone stays
+solid and blocks bodies and rays; `prop.proxies` are not used here. The part origin is the
+piece origin, in metres, with glTF axes, no turn and scale 1. Each LOD must reach at least
+these limits, or the pack is refused:
+
+| Type and piece | Stone boxes, X × Y × Z in metres |
+| --- | --- |
+| `cairn`, `cairn` | -1.5..1.5 × -0.5..0.5 × -1.5..1.5; -1.5..0.5 × 0.5..1.5 × -1.5..0.5; -0.5..0.5 × 1.5..3.5 × -0.5..0.5 |
+| `ruin`, `ruin_base` | -2.5..2.5 × -0.5..0.5 × -2.5..2.5 |
+| `ruin`, `ruin_pillar` | -0.5..0.5 × -0.5..3.5 × -0.5..0.5 |
+| `ruin`, `ruin_wall` | -0.5..2.5 × -0.5..1.5 × -0.5..0.5 |
+
+Go about 5 cm past each box, so that no stone shows through. The check compares the outer
+bounds only, so review the inner steps by eye. The lower side is in the ground and may stay
+open. The last LOD must have at most 800 triangles. A piece without a part keeps its plain
+stone. A part disappears when somebody digs into its stone. Parts draw up to 220 m
+away.
+
 **Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
 in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024
 instances and 256 groups per cascade, and trees choose first. Alpha-mask materials cast
@@ -291,7 +313,7 @@ python3 -B tools/assets/prepare_kit_browser.py --world --library <pack>/library 
   --installed <pack>/installed --cache <pack>/cache --processor <asset_processor>
 ```
 
-Each GLB takes about five files in the pack, and `acquire.py` accepts 256 files per pack.
+Each GLB takes about five files in the pack, and `acquire.py` accepts 1,024 files per pack.
 `test/fixtures/world_content/world_kit.py` builds a complete small pack from code, and
 `WorldKits` in CTest loads and places it.
 
