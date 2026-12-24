@@ -444,7 +444,8 @@ void parse_uniform(Stage& stage,
     if (const auto dimension = view_dimension(type_name, integer ? "usampler" : "sampler")) {
         if (tokens.size() != 2)
             refuse("sampler '" + name + "' is an array or shares its declaration");
-        stage.samplers.push_back({name, *dimension, 0, integer});
+        stage.samplers.push_back(
+            {name, *dimension, 0, integer, layout.number("binding").value_or(0)});
         stage.sampler_sites.emplace_back(stage.edits.size(), name);
         replace(stage, begin, end, " uniform " + type_name + " " + name + ";");
         return;

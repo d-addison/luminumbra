@@ -2,6 +2,7 @@
 
 #include "../ShaderReflection.h"
 #include "Compute.h"
+#include "Program.h"
 
 #include <cstddef>
 #include <span>
@@ -37,6 +38,10 @@ public:
     }
 
     // An empty handle means failure, here and below.
+    virtual ProgramHandle create_graphics(const GraphicsProgramDesc& desc, std::string& error) = 0;
+    // The layout that a pass expects of its graphics program, for draws and reloads.
+    virtual void declare(ProgramHandle program, const ExpectedLayout& layout) = 0;
+    virtual const ExpectedLayout* declared(ProgramHandle program) const = 0;
     virtual ProgramHandle create_compute(std::string_view source, std::string& error) = 0;
     virtual bool prepare(ProgramHandle program, ComputeLayout layout, std::string& error) = 0;
     virtual const ReflectedLayout& reflected(ProgramHandle program) = 0;

@@ -18,17 +18,47 @@ ReflectedLayout reflect(const VulkanProgram& program) {
     };
     ReflectedLayout layout;
     for (const auto& sampler : program.samplers)
-        layout.samplers.push_back({sampler.name, type(sampler), 0});
+        layout.samplers.push_back({sampler.name, type(sampler), static_cast<int>(sampler.gl_unit)});
     for (const auto& buffer : program.buffers)
         (buffer.uniform ? layout.uniform_blocks : layout.storage_blocks)
             .push_back({buffer.name, static_cast<int>(buffer.gl_binding)});
     return layout;
 }
 
-PassStorage::PassStorage(DeviceVk& device, ComputeStore& compute, ImageStore& images)
+PassStorage::PassStorage(DeviceVk& device,
+                         RasterPrograms& raster,
+                         ComputeStore& compute,
+                         ImageStore& images)
     : device_(device)
+    , raster_(raster)
     , compute_(compute)
     , images_(images) {}
+
+ProgramHandle PassStorage::create_graphics(const GraphicsProgramDesc& desc, std::string& error) {
+    if (!device_.loss().empty()) {
+        error = "the device is lost: " + device_.loss();
+        return {};
+    }
+    const auto handle = handles_.insert<ResourceKind::Program>(1);
+    Drawing program;
+    program.handle = handle;
+    if (!raster_.link(handle, desc, program.reflection, error)) {
+        handles_.retire(handle);
+        return {};
+    }
+    drawing_.push_back(std::move(program));
+    return handle;
+}
+
+void PassStorage::declare(ProgramHandle handle, const ExpectedLayout& layout) {
+    if (auto* program = lookup(drawing_, handle))
+        program->expected = layout;
+}
+
+const ExpectedLayout* PassStorage::declared(ProgramHandle handle) const {
+    const auto* program = lookup(drawing_, handle);
+    return program && program->expected ? &*program->expected : nullptr;
+}
 
 ProgramHandle PassStorage::create_compute(std::string_view source, std::string& error) {
     if (!device_.loss().empty()) {
@@ -58,6 +88,8 @@ bool PassStorage::prepare(ProgramHandle handle, ComputeLayout layout, std::strin
 
 const ReflectedLayout& PassStorage::reflected(ProgramHandle handle) {
     static const ReflectedLayout empty;
+    if (const auto* drawing = lookup(drawing_, handle))
+        return drawing->reflection;
     const auto* program = lookup(programs_, handle);
     return program ? program->reflection : empty;
 }
@@ -117,7 +149,12 @@ void PassStorage::release(ProgramHandle program) {
     if (!made(program))
         return;
     handles_.retire(program);
-    std::erase_if(programs_, [&](const Program& known) { return known.handle == program; });
+    const auto same = [&](const auto& known) {
+        return known.handle == program;
+    };
+    if (std::erase_if(drawing_, same))
+        return raster_.unlink(program);
+    std::erase_if(programs_, same);
     compute_.erase(program);
 }
 

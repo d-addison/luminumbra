@@ -46,6 +46,7 @@ struct SamplerField {
     ViewDimension dimension;
     std::uint32_t binding = 0;
     bool integer = false;
+    std::uint32_t gl_unit = 0; // Where OpenGL looks for the texture at first.
 };
 
 // OpenGL numbers buffers and images separately, so the numbers of two kinds may

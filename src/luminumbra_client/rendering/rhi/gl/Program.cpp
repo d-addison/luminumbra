@@ -170,11 +170,15 @@ const ReflectedLayout& Program::reflected() const {
 }
 
 void Program::declare_layout(const ExpectedLayout& layout) const {
+    if (auto* other = PassResources::owner(m_handle))
+        return other->declare(m_handle, layout);
     if (auto* linked = registry().find(m_handle))
         linked->expected = layout;
 }
 
 const ExpectedLayout* declared_layout(ProgramHandle program) {
+    if (const auto* other = PassResources::owner(program))
+        return other->declared(program);
     const auto* linked = registry().find(program);
     return linked && linked->graphics && linked->expected ? &*linked->expected : nullptr;
 }
@@ -294,6 +298,13 @@ Program Gl::adopt_ui_program(AttributedGl::Program program) {
 }
 
 Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnostic) {
+    if (auto* other = PassResources::current()) {
+        Program made;
+        made.m_handle = other->create_graphics(desc, diagnostic);
+        if (!made.m_handle)
+            LUMINUMBRA_CORE_ERROR("PROGRAM_CREATION_ERROR ({0})\n{1}", desc.debug_name, diagnostic);
+        return made;
+    }
     const auto& [vertexCode, fragmentCode, feedback_varyings, label, debug_name, geometryCode] =
         desc;
     auto entry = std::make_unique<LinkedProgram>();

@@ -91,7 +91,8 @@ struct FarTiles {
 class FullscreenDevice final : public Device,
                                private CommandEncoder,
                                private UniformReceiver,
-                               private UiBackend {
+                               private UiBackend,
+                               private RasterPrograms {
 public:
     explicit FullscreenDevice(DeviceVk& device);
 
@@ -412,6 +413,11 @@ private:
     static void use(const Geometry& geometry, Step& step);
     // Storage that a program writes is refused unless the caller says it has a place for it.
     bool link(Program& program, std::string& error, bool writes = false);
+    bool link(ProgramHandle program,
+              const GraphicsProgramDesc& desc,
+              ReflectedLayout& reflection,
+              std::string& error) override;
+    void unlink(ProgramHandle program) override;
     // A program of this device that covers the target with one triangle.
     bool make_internal(Program& program, std::string_view fragment, const char* what);
     // The window, or a target by its handle. Null if there is none.

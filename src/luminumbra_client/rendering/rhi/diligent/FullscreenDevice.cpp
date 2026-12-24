@@ -132,7 +132,7 @@ FullscreenDevice::FullscreenDevice(DeviceVk& device)
     : device_(device)
     , images_(device)
     , compute_(device, images_)
-    , storage_(device, compute_, images_) {}
+    , storage_(device, *this, compute_, images_) {}
 
 Capabilities FullscreenDevice::capabilities() const {
     // Vulkan promises at least sixteen samplers per stage. Diligent hides the limit.
@@ -157,6 +157,34 @@ bool FullscreenDevice::add_program(ProgramHandle handle,
         return false;
     store(programs_, std::move(program));
     return true;
+}
+
+bool FullscreenDevice::link(ProgramHandle handle,
+                            const GraphicsProgramDesc& desc,
+                            ReflectedLayout& reflection,
+                            std::string& error) {
+    if (!desc.geometry.empty()) {
+        error = "geometry shaders are not supported on Vulkan";
+        return false;
+    }
+    if (!add_program(handle, desc.vertex, desc.fragment, error))
+        return false;
+    // Only plants report where they put their vertices.
+    if (!desc.feedback_varyings.empty() &&
+        !add_foliage_feedback(handle, desc.vertex, desc.fragment, error)) {
+        unlink(handle);
+        return false;
+    }
+    reflection = reflect(lookup(programs_, handle)->source);
+    return true;
+}
+
+void FullscreenDevice::unlink(ProgramHandle handle) {
+    const auto same = [&](const Program& program) {
+        return program.handle == handle;
+    };
+    std::erase_if(programs_, same);
+    std::erase_if(foliage_feedback_, same);
 }
 
 bool FullscreenDevice::link(Program& program, std::string& error, bool writes) {

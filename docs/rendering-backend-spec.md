@@ -641,9 +641,9 @@ the only backend the client can run:
   the backend request, and `Startup` already retries once with OpenGL and restores the
   UI and input. A lost device stops submissions, hands out no pending sample and never
   starts a wait; the client does not yet restart from one, because it cannot run Vulkan.
-  `PassResources` gives compute programs, storage images and storage buffers to the
-  Vulkan device when it is the one in use. Graphics programs, render targets, meshes and
-  the terrain pool are still allocated through OpenGL.
+  `PassResources` gives compute and graphics programs, storage images and storage
+  buffers to the Vulkan device when it is the one in use. Render targets, plain textures,
+  meshes and the terrain pool are still allocated through OpenGL.
 - Row 16 is partial. Capability reports and the vendor list exist. The hardware runs and
   the qualification fixtures do not.
 - `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before
