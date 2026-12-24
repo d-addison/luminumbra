@@ -155,7 +155,8 @@ class CreatureGateTest(unittest.TestCase):
         if approve:
             (self.folder / "testling.motion_review.json").write_text(json.dumps({
                 "schema": gate.REVIEW_SCHEMA, "reviewer": "producer", "verdict": "approved",
-                "source_sha256": gate.digest(source), "gait_sha256": gate.digest(gait_path)}))
+                "source_sha256": gate.digest(source), "gait_sha256": gate.digest(gait_path)}),
+                encoding="utf-8")
         return gate.check_delivery(self.folder, table)
 
     def refused(self, errors, *rules):
@@ -284,7 +285,7 @@ class CreatureGateTest(unittest.TestCase):
         table.parent.mkdir(parents=True)
         shutil.copy(original, source)
         table.write_text(json.dumps({"models": {"elsewhere": {
-            "mesh": "data/models/other.lmesh"}}, "species": {}}))
+            "mesh": "data/models/other.lmesh"}}, "species": {}}), encoding="utf-8")
         self.refused([line.split(": ", 1)[-1] if line.startswith("elsewhere") else line
                       for line in gate.check_repository(self.root)], "table.path")
 
@@ -300,7 +301,7 @@ class CreatureGateTest(unittest.TestCase):
     def test_placeholder_is_announced(self):
         run = subprocess.run(
             [sys.executable, "-I", "-B", gate.__file__, "--repository", str(ROOT)],
-            capture_output=True, text=True, check=True)
+            capture_output=True, text=True, encoding="utf-8", check=True)
         self.assertIn("PLACEHOLDER: data/models/creatures/grovestrider", run.stdout)
 
     def test_linear_rotation_is_slerp(self):
