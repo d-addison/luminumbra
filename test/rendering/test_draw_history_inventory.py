@@ -71,6 +71,7 @@ PRODUCERS = {
                                ("draw_casters", "CasterDraw"),
                                ("draw_instances", "InstanceDraw"), ("draw_impostors", "ImpostorDraw"),
                                ("draw_skinned_caster", "SkinnedCasterDraw"),
+                               ("draw_skinned_caster", "SkinnedCasterDraw"),
                                ("draw_skinned", "SkinnedDraw")],
     "passes/GlassOitPass.cpp": [("draw_glass", "GlassAccum"), ("resolve_glass", "GlassResolve")],
     "passes/GodRaysPass.cpp": [("draw_fullscreen", "Blend")],
