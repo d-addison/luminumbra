@@ -71,7 +71,7 @@ class PathGateTests(unittest.TestCase):
 
     def test_native_contract_suites_scheduled_once(self):
         roster = gate.NATIVE_CONTRACT_TESTS
-        self.assertEqual(len(roster), 16)
+        self.assertEqual(len(roster), 17)
         self.assertEqual(len(set(roster)), len(roster))
         self.assertTrue(all(re.fullmatch(r"tools/qualify/test_native_[a-z_]+\.py", name) for name in roster))
         # Every present suite is its own command, exactly once, on the one shared path.

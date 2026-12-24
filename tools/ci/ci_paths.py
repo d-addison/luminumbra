@@ -711,7 +711,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
 NATIVE_CONTRACT_NAMES = (
     "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
-    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence",
 )
 NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
                               for name in NATIVE_CONTRACT_NAMES)
