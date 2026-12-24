@@ -1,0 +1,19 @@
+{
+  "schema": "luminumbra.particle_emitter.v1",
+  "name": "fire_flame",
+  "type": 0,
+  "spawn_rate": 80.0,
+  "lifetime": 0.8,
+  "origin": [0.0, 0.25, 0.0],
+  "origin_extent": [0.2, 0.06, 0.2],
+  "base_velocity": [0.0, 1.1, 0.0],
+  "velocity_jitter": 0.18,
+  "size_curve": [0.12, 0.26, 0.22, 0.12, 0.0],
+  "color_r_curve": [1.0, 1.0, 1.0, 0.95, 0.6],
+  "color_g_curve": [0.75, 0.6, 0.42, 0.22, 0.08],
+  "color_b_curve": [0.35, 0.2, 0.1, 0.04, 0.02],
+  "color_a_curve": [0.0, 0.55, 0.5, 0.28, 0.0],
+  "atlas_layer": 0,
+  "blend": "additive",
+  "wind_response": 0.12
+}

@@ -15,6 +15,8 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
+#include "app/HearthDraws.h"
+#include "app/HearthLook.h"
 #include "app/PlaceMotes.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
@@ -442,6 +444,8 @@ struct ClientAppContext {
     // Any system may offer an anchor before UpdateEffectFrame binds the frame's set.
     Luminumbra::Rendering::EffectAnchorSet effectAnchors;
     PlaceMotes placeMotes;
+    HearthLooks hearthLooks;
+    HearthDraws hearthDraws;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;

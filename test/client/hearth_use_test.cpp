@@ -202,6 +202,8 @@ TEST(HearthUseTest, CommandsNameTheHearth) {
     EXPECT_EQ(HearthCommand(3, HearthAction::Take), "hearth.take 3");
     EXPECT_EQ(HearthCommand(3, HearthAction::Light), "hearth.light 3");
     EXPECT_EQ(HearthCommand(64, HearthAction::PutOut), "hearth.put_out 64");
+    EXPECT_EQ(HearthPlaceCommand({-1.5f, 0.25f, 12.0f}, 0.5f),
+              "hearth.place -1.500 0.250 12.000 0.500 8");
 }
 
 TEST(HearthUseTest, UseOwnsItsKeysByDefault) {

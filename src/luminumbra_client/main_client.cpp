@@ -1369,6 +1369,30 @@ static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
     LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
+// For trying a fire: a stand-in hearth on the ground two metres ahead of the player.
+static Luminumbra::Client::Debug::CommandResult
+PlaceHearthAhead(Luminumbra::world::GameSession& session,
+                 const Luminumbra::Systems::SHIELD_WorldSystem& world,
+                 const glm::vec3& feet,
+                 const Luminumbra::Rendering::Camera& camera,
+                 float sky_open) {
+    glm::vec3 ahead(camera.Front.x, 0.0f, camera.Front.z);
+    ahead = glm::length(ahead) > 0.01f ? glm::normalize(ahead) : glm::vec3(0.0f, 0.0f, -1.0f);
+    glm::vec3 at = feet + 2.0f * ahead;
+    const auto ground = world.LoadedSurfaceHeightAt(static_cast<int>(std::lround(at.x)),
+                                                    static_cast<int>(std::lround(at.z)));
+    // Under a roof the surface is overhead, so stay at the player's height there.
+    if (ground && std::abs(*ground - feet.y) < 1.5f)
+        at.y = *ground;
+    const auto result =
+        session.SubmitCommand(Luminumbra::Client::App::HearthPlaceCommand(at, sky_open),
+                              {Luminumbra::Commands::EntryPoint::Console,
+                               Luminumbra::Commands::Authority::Authoritative});
+    const bool accepted = result.status == Luminumbra::Commands::Status::Queued ||
+                          result.status == Luminumbra::Commands::Status::Ok;
+    return {accepted, result.message, result.status};
+}
+
 // Use the hearth in reach, and write the prompt for it. Returns whether one is in reach.
 static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
     using IA = Luminumbra::Client::InputAction;
@@ -2582,6 +2606,11 @@ int main(int argc, char* argv[]) {
     Luminumbra::world::ScriptPackages script_packages;
     Luminumbra::world::Hearths hearths;
     g_app.hud.game->hearths = &hearths;
+    if (!g_app.components.Register(
+            {.component = std::string(Luminumbra::world::Hearths::kComponent),
+             .state = &g_app.hearthLooks,
+             .lights = &Luminumbra::Client::App::HearthLooks::Lights}))
+        LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
@@ -4382,6 +4411,14 @@ int main(int argc, char* argv[]) {
             if (!g_localPlayer->Host().ToggleNoclip())
                 return Developer::CommandResult{
                     false, "There is no room to stand here. Move to open space and try again."};
+        } else if (name == "player hearth") {
+            const auto* world = gameSession ? gameSession->GetWorldSystem() : nullptr;
+            if (gameStateManager.GetCurrentState() != GameState::IN_GAME || !g_localPlayer ||
+                !world || !g_camera)
+                return Developer::CommandResult{false, "Requires a current player"};
+            const float sky_open = args.empty() ? 1.0f : std::get<float>(args[0]);
+            return PlaceHearthAhead(
+                *gameSession, *world, g_localPlayer->Host().GetPosition(), *g_camera, sky_open);
         } else if (name == "render wireframe")
             g_app.overlay.wireframe_mode = std::get<bool>(args[0]);
         else if (name == "render wireframe-toggle")
@@ -6268,13 +6305,17 @@ int main(int argc, char* argv[]) {
                          scenario_config,
                          g_localPlayer ? g_localPlayer->TakeSounds()
                                        : Luminumbra::Client::BodySoundUpdate{});
-        if (currentState == GameState::IN_GAME && gameSession)
+        if (currentState == GameState::IN_GAME && gameSession) {
+            g_app.hearthLooks.Update(hearths.All(),
+                                     gameSession->GetSimulationTickCount(),
+                                     g_camera->Position,
+                                     g_systemConfig.user().reduced_motion);
             g_app.components.Present(gameSession->RegisteredComponents(),
                                      std::as_const(*gameSession).GetRegistry(),
                                      renderPipeline.light_submissions(),
                                      audioManager.get(),
                                      !g_app.hud.paused && scenario_config.audio_playback_enabled());
-        else
+        } else
             g_app.components.Silence(audioManager.get());
 
         // The frame that leaves the world stops refreshing the ants, so stop drawing them.
@@ -7672,6 +7713,7 @@ int main(int argc, char* argv[]) {
                                              rb_scatter_ms,
                                              rb_foliage_ms);
                     }
+                    g_app.hearthLooks.OfferEffects(g_app.effectAnchors);
                     // Ambient atmosphere particles: a soft drift of pollen/dust motes
                     // around the player. Spawned once; its origin follows the camera
                     // each frame so the motes are always present as you explore.
@@ -7806,6 +7848,10 @@ int main(int argc, char* argv[]) {
                                                *audioManager,
                                                g_camera->Position,
                                                observedFrame);
+                        // Hearths share the cave's place in the frame, not its audio.
+                        const bool caveInFrame = cave != nullptr;
+                        g_app.hearthDraws.Frame(hearths.All(), g_camera->Position);
+                        cave = g_app.hearthDraws.AddTo(std::move(cave));
                         const bool shown = kitBrowser.Submit(
                             renderPipeline,
                             *g_camera,
@@ -7813,7 +7859,7 @@ int main(int argc, char* argv[]) {
                             AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
                                                              g_camera->Position),
                                             cave));
-                        caves.drawn = shown && cave;
+                        caves.drawn = shown && caveInFrame;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;

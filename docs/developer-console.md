@@ -104,6 +104,7 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `render lod-crossfade-all <bool>` | Extend temporal LOD fades to all mesh levels |
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
 | `player noclip` | Toggle free flight in the loaded world (no key or gamepad button toggles it) |
+| `player hearth [sky_open]` | Place a stand-in hearth with a woodpile two metres ahead; `0` shelters it from rain, `1` (default) leaves it open |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
 | `capture bundle [mode]` | Queue a local snapshot of the next ordinary play frame |

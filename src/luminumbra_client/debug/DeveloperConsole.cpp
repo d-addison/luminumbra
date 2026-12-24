@@ -562,6 +562,10 @@ void DeveloperConsole::RegisterCommands() {
                  true);
     host_command("render wireframe-toggle", "Toggle wireframe effect", {}, true);
     host_command("player noclip", "Toggle free flight (noclip)", {}, false);
+    host_command("player hearth",
+                 "Place a stand-in hearth ahead; the open share of its sky is 0 to 1",
+                 {{"sky_open", ArgumentType::Float, true, {}, 0.0f, 1.0f}},
+                 false);
     host_command(
         "time scale", "Set runtime time scale (0–16)", {{"value", ArgumentType::Float}}, false);
     for (const std::string op : {"slower", "faster", "reset"})

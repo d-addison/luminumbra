@@ -1,6 +1,8 @@
 #include "app/HearthUse.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -94,6 +96,18 @@ std::string HearthCommand(std::uint32_t id, HearthAction action) {
     else if (action == HearthAction::PutOut)
         name = "hearth.put_out ";
     return name + std::to_string(id);
+}
+
+std::string HearthPlaceCommand(const glm::vec3& at, float sky_open) {
+    std::string line = "hearth.place";
+    for (const float value : {at.x, at.y, at.z, sky_open}) {
+        std::array<char, 64> text{};
+        const auto end = std::to_chars(
+            text.data(), text.data() + text.size(), value, std::chars_format::fixed, 3);
+        line += ' ';
+        line.append(text.data(), end.ptr);
+    }
+    return line + ' ' + std::to_string(world::kWoodpileLogs);
 }
 
 std::optional<HearthAction>

@@ -37,6 +37,8 @@ struct HearthOffer {
 
 // The command line for the session, such as "hearth.light 3".
 [[nodiscard]] std::string HearthCommand(std::uint32_t id, world::HearthAction action);
+// Places a hearth with a full woodpile. `sky_open` is the open share of the sky, 0 to 1.
+[[nodiscard]] std::string HearthPlaceCommand(const glm::vec3& at, float sky_open);
 
 class HearthUse {
 public:
