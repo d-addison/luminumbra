@@ -39,16 +39,14 @@ bool Decode(const std::string& path, SoundClip& clip) {
 std::unique_ptr<SoundMixer> Mixer() {
     const auto bed = [](const char* name, const char* role, const char* clip) {
         return "\"" + std::string(name) + R"(": {"role": ")" + role +
-               R"(", "spatial": false, "fade_in_s": 0.5, "fade_out_s": 0.5, "layers": [{"clips": [")" +
+               R"(", "spatial": false, "fade_in_s": 0.5, "fade_out_s": 0.5, "max_instances": 5, "layers": [{"clips": [")" +
                clip +
                R"("], "loop": true, "loop_crossfade_s": 0, "intensity": {"gain_db": [[0, -12], [1, 0]]}}]})";
     };
     SoundMixerConfig config;
     config.library = SoundLibrary::Parse(R"({"schema": "luminumbra.sound_events.v1", "events": {)" +
                                          bed("rain_open", "rain", "200.wav") + "," +
-                                         bed("rain_sheltered", "rain", "240.wav") + "," +
-                                         bed("wind_open", "wind", "300.wav") + "," +
-                                         bed("wind_sheltered", "wind", "340.wav") + "}}");
+                                         bed("wind_open", "wind", "300.wav") + "}}");
     config.decoder = Decode;
     config.telemetry = true;
     auto mixer = std::make_unique<SoundMixer>(std::move(config));
@@ -147,7 +145,7 @@ TEST(WeatherTimeline, RainStormAndClearStartAndStopEachLoopOnce) {
         return Moment{.rain = Ramp(t, 1.0, 2.0) * leaving,
                       .wind_mps = 18.0f * Ramp(t, 3.0, 4.0) * leaving};
     });
-    ASSERT_EQ(run.starts.size(), 2u) << "only the two open loops may play under open sky";
+    ASSERT_EQ(run.starts.size(), 2u) << "rain and wind are one event each";
     ExpectOnce(run, "rain_open", 1.0, 6.0 + kGrace + kFade);
     ExpectOnce(run, "wind_open", 3.0, 6.0 + kGrace + kFade);
     ExpectNoClick(run.audio);
@@ -182,15 +180,14 @@ TEST(WeatherTimeline, AnAbruptJumpStillFades) {
     EXPECT_EQ(mixer->PlayingCount(), 0u);
 }
 
-TEST(WeatherTimeline, WalkingIntoACaveSwapsTheLoops) {
+TEST(WeatherTimeline, WalkingIntoACaveKeepsTheLoops) {
     auto mixer = Mixer();
     const auto run = Play(*mixer, 6.0, [](double t) {
         return Moment{.rain = t < 4.0 ? 0.8f : 0.0f, .openness = 1.0f - Ramp(t, 1.0, 2.0)};
     });
-    ASSERT_EQ(run.starts.size(), 2u);
-    EXPECT_EQ(run.starts.at("rain_open").size(), 1u);
-    EXPECT_NEAR(run.stops.at("rain_open")[0], 2.0 + kGrace + kFade, 0.15);
-    ExpectOnce(run, "rain_sheltered", 1.0, 4.0 + kGrace + kFade);
+    ASSERT_EQ(run.starts.size(), 1u) << "no second loop takes over";
+    ExpectOnce(run, "rain_open", 0.0, 4.0 + kGrace + kFade);
+    EXPECT_EQ(mixer->Counters().started, 5u) << "every place around the listener starts once";
     ExpectNoClick(run.audio);
     EXPECT_EQ(mixer->PlayingCount(), 0u);
 }
@@ -214,8 +211,8 @@ TEST(WeatherTimeline, ClosingAndReopeningStartsClean) {
         auto mixer = Mixer(); // Torn down while the loop still plays.
         EXPECT_EQ(mixer->PlayingCount(), 0u);
         *audio = Play(*mixer, 1.5, rain).audio;
-        EXPECT_EQ(mixer->PlayingCount(), 1u);
-        EXPECT_EQ(mixer->Counters().started, 1u);
+        EXPECT_EQ(mixer->PlayingCount(), 5u);
+        EXPECT_EQ(mixer->Counters().started, 5u);
     }
     EXPECT_EQ(first, second);
 }
@@ -225,7 +222,7 @@ TEST(WeatherTimeline, TheSameWeatherIsAskedForWithoutAudio) {
     SoundGaps gaps;
     const auto asked =
         SurroundingSounds({}, {.wind_mps = {9.0f, 0.0f}, .precipitation = 0.5f}, {}, {});
-    ASSERT_EQ(asked.size(), 2u);
+    ASSERT_EQ(asked.size(), 10u) << "wind and rain from five places each";
     for (const auto& sound : asked)
         EXPECT_FALSE(SendWorldSound(nullptr, nullptr, sound, gaps));
     EXPECT_TRUE(gaps.TakeNew().empty()) << "silence without a device is no gap";

@@ -51,18 +51,18 @@ footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
 | Flying animal | `creature_wingbeat` | Distance flown, for a species whose gait profile is `flight` |
 | Animal voice | `creature_<species>_call`, `creature_feed`, `creature_drink`, `creature_sleep` | The moment it starts to flee or hunt, eat, drink or sleep |
 | Ant nest | `creature_colony` | Food that reaches the nest |
-| Wind, rain | `wind_open`, `wind_sheltered`, `rain_open`, `rain_sheltered` | Weather, shared by how open the place is |
+| Wind, rain | `wind_open`, `rain_open`, from five places around the listener | Weather; `cover` says how much roof there is |
 | Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
 | Wildlife | `birds_dawn`, `insects_night`, `frogs_night` | Sun height, rain, wind; a tree or a bank nearby |
 | Cave | `cave_drip` | More than 2 m of ground overhead; each drop has its own place and rhythm |
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
-| Cave mouth, doorway | `wind_sheltered`, `rain_sheltered`, placed towards the opening | Direction in which the surroundings are most open |
+| Cave mouth, doorway | The same loops: `cover` lowers their highs and draws them towards the opening | Direction in which the surroundings are most open. `ShelterGlide` lets cover change by the metre walked, never at once |
 | Falling fast | `body_air_rush` | Air speed |
 | Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time, also when lightning is not drawn |
 | Digging | The ground's `impact` event | Each cut the player makes |
 | Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
 | Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
-| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder` | Heat, fuel, embers, moisture, rain |
+| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder`, `fire_crackle`, `fire_pop` | Heat, fuel, embers, moisture, rain |
 | Hearth | The fire events | `HearthFires` reads every hearth of the world each frame |
 | Other players | The player's own events | `HearOtherPlayers` collects their body states after each tick of a visited world |
 | Pick up, throw, equip, strike with other players | `item_pick_up`, `item_throw`, `item_equip`, `melee_swing_light`, `melee_hit` | The host's answer to the player's own request. Other players' actions are not heard |
@@ -120,14 +120,15 @@ the event and the field, and the rest of the game's sound keeps working.
 | `fade_in_s`, `fade_out_s` | Fades at the start and the end |
 | `start_above`, `stop_below` | Intensity limits for `Sustain` |
 | `max_instances`, `min_interval_s` | How many at once, and how soon again |
+| `surrounds` | `true` for a bed that stands around the listener: placed in space, but no terrain path is traced for it. Its layers say with `cover` what a roof does |
 | `duck_beds_db` | How far this event lowers the ambient beds and music |
 | `layers` | 1 to 4 layers that play together |
 | `no_recording` | `true` instead of `layers`: silent and reported until a fitting recording exists |
 
 A layer has either `clips` (up to 64 recordings) or `synth` (`noise`, `impact` or `drops`).
 It can also set `gain_db`, `gain_jitter_db`, `pitch_jitter` (semitones),
-`delay_s` (`[shortest, longest]`), `loop` and `loop_crossfade_s`. `intensity`, `wetness`
-and `wear` each hold optional curves for `gain_db`, `pitch` and `lowpass_hz`.
+`delay_s` (`[shortest, longest]`), `loop` and `loop_crossfade_s`. `intensity`, `wetness`,
+`wear` and `cover` each hold optional curves for `gain_db`, `pitch` and `lowpass_hz`.
 Recordings are picked at random without playing the same one twice in a row.
 
 Materials name their events in the physical material table. There is no second list of

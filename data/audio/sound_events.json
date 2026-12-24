@@ -8,7 +8,7 @@
       "fade_in_s": 1.0,
       "fade_out_s": 1.0,
       "min_distance_m": 12,
-      "max_instances": 1,
+      "max_instances": 3,
       "reverb_send": 0.0,
       "layers": [
         {
@@ -48,8 +48,9 @@
       "max_distance_m": 200,
       "fade_in_s": 4.0,
       "fade_out_s": 5.0,
-      "max_instances": 2,
+      "max_instances": 5,
       "reverb_send": 0.0,
+      "surrounds": true,
       "layers": [
         {
           "clips": [
@@ -61,6 +62,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
           }
         }
       ],
@@ -1034,32 +1039,21 @@
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
       "max_instances": 6,
+      "level_lufs": -23.5,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/hearth_01.mp3",
-            "game-assets/sounds/1.0.0/clips/fire/hearth_02.mp3"
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
           ],
           "gain_db": 0,
           "loop": true,
           "loop_crossfade_s": 2.0,
           "intensity": {
-            "gain_db": [[0, -10], [0.4, -3], [1, 2]]
-          }
-        },
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3"
-          ],
-          "gain_db": -16,
-          "loop": true,
-          "loop_crossfade_s": 2.0,
-          "intensity": {
-            "gain_db": [[0, -10], [0.4, -3], [1, 2]]
+            "gain_db": [[0, -8], [0.4, -3], [1, 2]]
           }
         }
-      ],
-      "level_lufs": -18.5
+      ]
     },
     "fire_catch": {
       "role": "fire",
@@ -1124,6 +1118,63 @@
         }
       ]
     },
+    "fire_crackle": {
+      "role": "fire",
+      "min_distance_m": 1.5,
+      "max_distance_m": 30,
+      "max_instances": 6,
+      "level_lufs": -24.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/crackle_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_07.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_08.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_09.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_10.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_11.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_12.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_13.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_14.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_15.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_16.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_17.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_18.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_19.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_20.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_21.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_22.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_23.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_24.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_25.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_26.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_27.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_28.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_29.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_30.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_31.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_32.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_33.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_34.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_35.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_36.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_37.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 5,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -10], [0.3, -5.0], [1, 0]],
+            "lowpass_hz": [[0, 5000], [1, 11000]]
+          }
+        }
+      ]
+    },
     "fire_douse": {
       "role": "fire",
       "max_distance_m": 60,
@@ -1153,15 +1204,52 @@
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
       "max_instances": 6,
-      "level_lufs": -26.5,
+      "level_lufs": -32.5,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3"
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
+          ],
+          "gain_db": -3,
+          "loop": true,
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "lowpass_hz": [[0, 600], [1, 900]]
+          }
+        }
+      ]
+    },
+    "fire_pop": {
+      "role": "fire",
+      "min_distance_m": 1.5,
+      "max_distance_m": 30,
+      "max_instances": 2,
+      "level_lufs": -22.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/pop_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_07.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_08.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_09.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_10.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_11.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_12.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_13.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_14.flac"
           ],
           "gain_db": 0,
-          "loop": true,
-          "loop_crossfade_s": 1
+          "gain_jitter_db": 4,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
+          }
         }
       ]
     },
@@ -1172,15 +1260,19 @@
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
       "max_instances": 6,
-      "level_lufs": -28.5,
+      "level_lufs": -34.5,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3"
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
           ],
-          "gain_db": -3,
+          "gain_db": -4,
           "loop": true,
-          "loop_crossfade_s": 1
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "lowpass_hz": [[0, 400], [1, 700]]
+          }
         }
       ]
     },
@@ -1841,6 +1933,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
           }
         }
       ]
@@ -2144,19 +2240,25 @@
       "max_distance_m": 200,
       "fade_in_s": 4.0,
       "fade_out_s": 5.0,
-      "max_instances": 2,
+      "max_instances": 5,
       "reverb_send": 0.0,
-      "level_lufs": -35,
+      "surrounds": true,
+      "level_lufs": -38,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/life/insects_01.mp3"
+            "game-assets/sounds/1.0.0/clips/life/insects_01.mp3",
+            "game-assets/sounds/1.0.0/clips/life/insects_02.mp3"
           ],
           "gain_db": 0,
           "loop": true,
-          "loop_crossfade_s": 1.5,
+          "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
           }
         }
       ]
@@ -2760,7 +2862,7 @@
       "radius_m": 4,
       "fade_in_s": 1.5,
       "fade_out_s": 2.0,
-      "max_instances": 1,
+      "max_instances": 2,
       "layers": [
         {
           "clips": [
@@ -3170,8 +3272,9 @@
       "fade_in_s": 2.0,
       "fade_out_s": 3.0,
       "min_distance_m": 12,
-      "max_instances": 4,
-      "reverb_send": 0.0,
+      "max_instances": 5,
+      "reverb_send": 0.6,
+      "surrounds": true,
       "layers": [
         {
           "clips": [
@@ -3183,6 +3286,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.15, -8], [0.5, 0], [0.8, -3], [1, -6]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -3]],
+            "lowpass_hz": [[0, 20000], [0.25, 9000], [0.5, 4500], [0.75, 2500], [1, 1400]]
           }
         },
         {
@@ -3195,44 +3302,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -90], [0.35, -30], [0.7, -3], [1, 3]]
-          }
-        }
-      ],
-      "level_lufs": -22.5
-    },
-    "rain_sheltered": {
-      "role": "rain",
-      "max_distance_m": 200,
-      "fade_in_s": 2.0,
-      "fade_out_s": 3.0,
-      "min_distance_m": 12,
-      "max_instances": 1,
-      "reverb_send": 0.0,
-      "layers": [
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/weather/rain_01.mp3",
-            "game-assets/sounds/1.0.0/clips/weather/rain_02.mp3"
-          ],
-          "gain_db": -3,
-          "loop": true,
-          "loop_crossfade_s": 3,
-          "intensity": {
-            "gain_db": [[0, -24], [0.15, -8], [0.5, 0], [0.8, -3], [1, -6]],
-            "lowpass_hz": [[0, 1400], [1, 2200]]
-          }
-        },
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/weather/heavy_01.mp3",
-            "game-assets/sounds/1.0.0/clips/weather/heavy_02.mp3"
-          ],
-          "gain_db": -3,
-          "loop": true,
-          "loop_crossfade_s": 3,
-          "intensity": {
-            "gain_db": [[0, -90], [0.35, -30], [0.7, -3], [1, 3]],
-            "lowpass_hz": [[0, 900], [1, 1500]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -3]],
+            "lowpass_hz": [[0, 20000], [0.25, 9000], [0.5, 4500], [0.75, 2500], [1, 1400]]
           }
         }
       ],
@@ -3391,7 +3464,7 @@
       "radius_m": 6,
       "fade_in_s": 1.5,
       "fade_out_s": 2.0,
-      "max_instances": 1,
+      "max_instances": 2,
       "level_lufs": -30.5,
       "layers": [
         {
@@ -4363,8 +4436,9 @@
       "fade_in_s": 2.0,
       "fade_out_s": 3.0,
       "min_distance_m": 12,
-      "max_instances": 3,
-      "reverb_send": 0.0,
+      "max_instances": 5,
+      "reverb_send": 0.6,
+      "surrounds": true,
       "layers": [
         {
           "clips": [
@@ -4377,6 +4451,10 @@
           "intensity": {
             "gain_db": [[0, -20], [0.15, -9], [0.5, -2], [1, 3]],
             "lowpass_hz": [[0, 2500], [0.5, 7000], [1, 14000]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -4]],
+            "lowpass_hz": [[0, 20000], [0.25, 7000], [0.5, 3000], [0.75, 1500], [1, 700]]
           }
         },
         {
@@ -4388,31 +4466,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -90], [0.25, -18], [0.6, -4], [1, 2]]
-          }
-        }
-      ],
-      "level_lufs": -27
-    },
-    "wind_sheltered": {
-      "role": "wind",
-      "max_distance_m": 200,
-      "fade_in_s": 2.0,
-      "fade_out_s": 3.0,
-      "min_distance_m": 12,
-      "max_instances": 1,
-      "reverb_send": 0.0,
-      "layers": [
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/weather/wind_01.mp3",
-            "game-assets/sounds/1.0.0/clips/weather/wind_02.mp3"
-          ],
-          "gain_db": -4,
-          "loop": true,
-          "loop_crossfade_s": 3,
-          "intensity": {
-            "gain_db": [[0, -20], [0.5, -3], [1, 2]],
-            "lowpass_hz": [[0, 500], [1, 900]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -4]],
+            "lowpass_hz": [[0, 20000], [0.25, 7000], [0.5, 3000], [0.75, 1500], [1, 700]]
           }
         }
       ],

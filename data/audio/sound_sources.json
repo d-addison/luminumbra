@@ -37,6 +37,13 @@
    "licence": "CC0-1.0",
    "sha256": "8165df94ad136873643b87817399487a9098c240255a6507b2f8ab7cf2648335"
   },
+  "204348": {
+   "author": "Sauron974",
+   "title": "Crackling Fire",
+   "url": "https://freesound.org/s/204348/",
+   "licence": "CC0-1.0",
+   "sha256": "78d4e6ce95a5b1f723215ea8aaa9c276c7c432d90ea84bcae99d4e40a1767d4a"
+  },
   "206030": {
    "author": "Yuval",
    "title": "footsteps grass.wav",
@@ -183,6 +190,13 @@
    "url": "https://freesound.org/s/370870/",
    "licence": "CC0-1.0",
    "sha256": "59908ab1f807cbac1365c5b008381c3bccbffe49433c9296be8c06f7a2b35989"
+  },
+  "370938": {
+   "author": "jmehlferber",
+   "title": "fire-crackling.wav",
+   "url": "https://freesound.org/s/370938/",
+   "licence": "CC0-1.0",
+   "sha256": "73a30a55976fe7ec2ac5bf9f12fdeeb7989b1d87dc83e5bcdcc01b698c7f1d92"
   },
   "377016": {
    "author": "Mrthenoronha",
@@ -408,6 +422,13 @@
    "licence": "CC0-1.0",
    "sha256": "8a5e1ea256f47f203db1be59a7d32fd86fcfaeb58c8e6c48091387e64def7bfe"
   },
+  "637523": {
+   "author": "kyles",
+   "title": "fire small campfire crackling short +air tone.flac",
+   "url": "https://freesound.org/s/637523/",
+   "licence": "CC0-1.0",
+   "sha256": "30af4e18ddbd46db63eb3c27917a1e7d10ba5e96361f100fe01e8e9b7a78aa61"
+  },
   "647220": {
    "author": "kentnelson64",
    "title": "Torch Swooshes.WAV",
@@ -505,13 +526,6 @@
    "url": "https://freesound.org/s/79391/",
    "licence": "CC0-1.0",
    "sha256": "6101fe2d608a860a2de544255a51b255f871fe48aa023df7a34fd526d6b47ae6"
-  },
-  "800660": {
-   "author": "Sadiquecat",
-   "title": "Inside fireplace (Crackling)",
-   "url": "https://freesound.org/s/800660/",
-   "licence": "CC0-1.0",
-   "sha256": "a39f13a9fbfdbba8c065e9562bc60adf6794df5b766f50ac0cc7ffba683bd397"
   },
   "832436": {
    "author": "felix.blume",
@@ -2587,6 +2601,487 @@
    "edit": "flame swept through air",
    "sha256": "a2de3354f00d1042fa153a054d29875dfe01e4d78639fd5935f79f4b0c2fb8a9"
   },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_01.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     0.234,
+     0.4
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "0e634143bfe8f1a759d19e57f9b51828b113cf891fdc8437f50319eb6217547d"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_02.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     1.709,
+     1.875
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "42db12419f0e6f83494ae49291d9841cb028e1cda44333c552ccb1c3d55bc9e1"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_03.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     3.499,
+     3.665
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "c67b491622355fc925abf39c00f11d35108d7285e87c93f0613848fb395b6967"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_04.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     5.324,
+     5.49
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "d6b551e9c7835f48d86c19eb8ecbf4fb302d9af759a3c5fc1e6e52e4d530e4bb"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_05.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     6.029,
+     6.195
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "26b704147b76c8e85e06a2b7a6fe567d062797e4791dd664a0a1481b65a5ec75"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_06.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     6.809,
+     6.975
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "9b2b70aa549aeb499ad41b6b02879abbc7df93b0c5de4975ab26f9be3459c5ad"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_07.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     8.784,
+     8.95
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "2318b955ed67238dd5d8955cee761c665a0e6500bc6c02e8d210f541c6749f9b"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_08.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     10.899,
+     11.065
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "03847413c66f640ae8b59f76237bcf67d133f0a50eb12c958a30794668516c60"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_09.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     11.629,
+     11.795
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "bbcc8719b4f7c84500106acbdda50ba0fa9bc5dcf54202ed12a1a188a569aef1"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_10.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     12.644,
+     12.81
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "2603b7d2b3a976086c8821d22fb3082d6501cbfeee0befe1464c81371803733c"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_11.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     13.554,
+     13.72
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "f727f43ecc8056baeacec75716697e7f572ff77c0c136a00e688fb0a9c005f40"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_12.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     14.644,
+     14.81
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "cf875850e660a3ccdf7d00bf8fae0703240d2169a6c6be79ec083f8f4ef706f3"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_13.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     15.294,
+     15.46
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "fc89e259d14ff1a4eea22829ec84f3fc568cc851dfc5fd9e1ed8b4c4b104e35a"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_14.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     17.209,
+     17.375
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "75928429b9db67987ce0a9293f5a5c91c6fdcc9112cf8e6aec4be55c87031efc"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_15.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     20.184,
+     20.35
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "6bcef7f02f046f33e32c177b9e4d3669462167332df898f55a08f2339b6925ae"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_16.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     21.844,
+     22.01
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "2c2da0952cab4d4ac95a27b81bb45ca3432d94fdb5c027f481c4356aad58f13a"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_17.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     23.384,
+     23.55
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "0e7583468c546970a092dea462b1d8360623fbe0fbdb053aab448d21ec9684bb"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_18.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     24.214,
+     24.38
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "4a16c6ae1ab478fbed91574787a5be3f1b09176daa25d96959a9e8e8df1c7cbf"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_19.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     0.214,
+     0.38
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "81e4e6ec1ec34313634b0661eb77cabcad0673214372912e54c082e085c187ed"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_20.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     1.809,
+     1.975
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "c384b4b56361ed4fa03a8130541666213370467eb63d64b323002dc02d4345e6"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_21.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     3.954,
+     4.12
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "a3d72f6ed1207f517ac06ed7a0620826b8e413ae66acca47e2d44242ac5e17c7"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_22.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     5.719,
+     5.885
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "68955609c37b47767d6f8cfb222186c34624cd305488bb7a06ec0f0906862659"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_23.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     9.074,
+     9.24
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "074343fdce3b74ad63c650f0e7295edc40fb26a6bc81f3b7bf41372a96c8a086"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_24.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     10.504,
+     10.67
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "77b34146c82a03c9c2c02f02ce9e0a99245ea9d1384b30b9ef4968d88d07a52e"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_25.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     12.794,
+     12.96
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "dd42e745864747b7d9654974c985bed36ddb22dc6498bb45b59dc85ff9995953"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_26.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     14.469,
+     14.635
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "38e765b225b2a28a7af20088231240caf0dc6f774425e238226ce0c775ef1dc0"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_27.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     17.484,
+     17.65
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "6ab2f1ab2095b9d37419e58098f503be87f8a91fb6b1e5effe17e9ab8148eeef"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_28.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     19.479,
+     19.645
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "55b878d2e8c1bf11fb8a169822b7ab75e71811db84cf23b5f334acca27f5196e"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_29.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     21.224,
+     21.39
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "56590de4e49fbb98f1b34bf21a30a3d5419f64587f998d5219a6989ede10cd35"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_30.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     23.054,
+     23.22
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "43f409653a47c8a5fb6d3792a497c59cfe84d2e97924cb124432bc21757e193a"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_31.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     24.584,
+     24.75
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "5342ad5e6b60a888d2bd164319955fb76af1e3dc4e56d8c02fb3a743be9e7aa5"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_32.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     26.074,
+     26.24
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "62d482b7ce4f13127a601a28b2758ec394b4f8810cb26192fcf197ed93ca6077"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_33.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     27.614,
+     27.78
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "228e164b1a5fe0b18b3002077c6203d7fe28028b582f7e663dd99069aef51505"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_34.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     28.854,
+     29.02
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "86a5b923e12cefa728ccf80bf4a2630c1c3f8fe63391757f4ffd68b388c6906d"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_35.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     30.704,
+     30.87
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "f3f0d4514a58d998b12e9c32561815eea86ae2a436a21b0dab87f684e0e47242"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_36.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     32.369,
+     32.535
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "3263c1e2762e57bafa5ed420319345faf507ba7c398a5e6475e4c57c2cfb3778"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/crackle_37.flac": {
+   "sources": [
+    "637523"
+   ],
+   "cuts": [
+    [
+     34.654,
+     34.82
+    ]
+   ],
+   "edit": "one crackle of a fire",
+   "sha256": "2742f467e035e157172f227af777527be96bc836bd483be6afa32dff038ab5ae"
+  },
   "game-assets/sounds/1.0.0/clips/fire/douse_01.flac": {
    "sources": [
     "435832"
@@ -2665,50 +3160,6 @@
    "edit": "water drops on a hot plate",
    "sha256": "01c72913bb16eb708277e63a5a533d57078a463af2b4ea3061076ae7a4827aa7"
   },
-  "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3": {
-   "sources": [
-    "508110"
-   ],
-   "cuts": [
-    [
-     "508110",
-     8.65,
-     15.47
-    ],
-    [
-     "508110",
-     16.45,
-     21.88
-    ],
-    [
-     "508110",
-     9.96,
-     14.59
-    ],
-    [
-     "508110",
-     6.41,
-     12.28
-    ],
-    [
-     "508110",
-     15.25,
-     23.13
-    ],
-    [
-     "508110",
-     7.46,
-     12.88
-    ],
-    [
-     "508110",
-     12.72,
-     19.89
-    ]
-   ],
-   "edit": "small ticks of a low fire",
-   "sha256": "caf60f73d60c7b3873c8c042290af3b7f8215ccfac471258f3d2ccb791ae93d7"
-  },
   "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3": {
    "sources": [
     "508110"
@@ -2748,88 +3199,253 @@
      "508110",
      18.19,
      24.71
+    ],
+    [
+     "508110",
+     10.47,
+     17.69
     ]
    ],
-   "edit": "low flame",
-   "sha256": "0b59620acb71d211a30dfa1e6af49cf8425a35cf402ce803873769cf1391da06"
+   "edit": "low body of a flame, highs and ticks removed",
+   "sha256": "70481512d7db48fc93274be82c3758d3c8d709867224d83eac768876995bd770",
+   "steady_highs_db": -33.6
   },
-  "game-assets/sounds/1.0.0/clips/fire/hearth_01.mp3": {
+  "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3": {
    "sources": [
-    "800660"
+    "508110"
    ],
    "cuts": [
     [
-     "800660",
-     128.13,
-     137.79
+     "508110",
+     18.69,
+     22.9
     ],
     [
-     "800660",
-     122.18,
-     129.13
+     "508110",
+     15.61,
+     23.03
     ],
     [
-     "800660",
-     31.95,
-     38.33
+     "508110",
+     13.52,
+     17.77
     ],
     [
-     "800660",
-     109.9,
-     120.44
+     "508110",
+     2.49,
+     7.12
     ],
     [
-     "800660",
-     121.76,
-     128.27
+     "508110",
+     18.85,
+     23.98
     ],
     [
-     "800660",
-     125.44,
-     132.48
+     "508110",
+     16.21,
+     22.13
+    ],
+    [
+     "508110",
+     11.82,
+     17.09
+    ],
+    [
+     "508110",
+     6.53,
+     10.98
+    ],
+    [
+     "508110",
+     14.6,
+     22.52
     ]
    ],
-   "edit": "fireplace crackling, pops softened",
-   "sha256": "eee0536dc4b49d79e7bda85d7bfe483d826722ba46b06c1866c9e09834cc6fd8"
+   "edit": "low body of a flame, highs and ticks removed",
+   "sha256": "901632cdc71e07521886173a881bff273de10cd46eb20553b3d170fc98790645",
+   "steady_highs_db": -33.8
   },
-  "game-assets/sounds/1.0.0/clips/fire/hearth_02.mp3": {
+  "game-assets/sounds/1.0.0/clips/fire/pop_01.flac": {
    "sources": [
-    "800660"
+    "204348"
    ],
    "cuts": [
     [
-     "800660",
-     67.09,
-     78.2
-    ],
-    [
-     "800660",
-     135.15,
-     141.9
-    ],
-    [
-     "800660",
-     57.04,
-     63.75
-    ],
-    [
-     "800660",
-     115.32,
-     125.39
-    ],
-    [
-     "800660",
-     90.03,
-     98.58
-    ],
-    [
-     "800660",
-     26.21,
-     35.96
+     0.79,
+     1.006
     ]
    ],
-   "edit": "fireplace crackling, pops softened",
-   "sha256": "9698e57ec528405577d8f1996c764a452afa2baf0093a3e92a16fce442db1f4d"
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "8f5994abd14d9f24f8a1819bd921437233aaa306ab835ae044e7c5c82a8861ed"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_02.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     12.605,
+     12.821
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "2013abd4dcd1627e152cd16a1ba2e682c53c289b4372ed9c3d47ac98f4ada8ad"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_03.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     23.865,
+     24.081
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "be060a9610ba55b060fb175d54a5eeffd712831a024d774feb008ad1d8e10151"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_04.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     39.265,
+     39.481
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "f2cec50cf750d04f25afbfa7a0c42d62a0df2430a53be0c8ca6afe3bb5a4c416"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_05.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     53.6,
+     53.816
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "fd6a8308e2a0311299e48a75f5653e110f965367f3cb44a4cf487c5fbd3b5547"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_06.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     67.92,
+     68.136
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "4afc24c6ae8c084879ee12d8fe1b4d66e59755c6ba451032db21fe61cbd41312"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_07.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     80.49,
+     80.706
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "c2cab975b414b732390afde0b687b95ee5c49d1e85a3a882b301bc0f793ab8af"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_08.flac": {
+   "sources": [
+    "204348"
+   ],
+   "cuts": [
+    [
+     92.78,
+     92.996
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "c987cc833d9327a5de0158960452b3e40fe098e1757304fc9ee54b427fc5074e"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_09.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     0.895,
+     1.111
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "bda76cfbcaf6844c1502586dcce197fb6fc61ccf41e5f0da390c3c5a18644d22"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_10.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     5.325,
+     5.541
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "a86d797ec5223e0f8b206f2dea36aafeb4d6d3d6fe67c1efc4351090cf94a7db"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_11.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     10.9,
+     11.116
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "89d5b99bab9699a5248287ec7fd1f34813f45ed0e079b2d0fdb079b8f8b3d952"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_12.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     13.7,
+     13.916
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "fcd1c0e1cfdda67b3168c24462ae53bc6473abeb99d4e6d8087b8d481ce1a22f"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_13.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     18.2,
+     18.416
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "fb2fa808643b99a98adccaaf9757239f207d3bc77b079b5b5ae89fa2a2c15964"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/pop_14.flac": {
+   "sources": [
+    "370938"
+   ],
+   "cuts": [
+    [
+     24.005,
+     24.221
+    ]
+   ],
+   "edit": "one crackle slowed to a heavier pop",
+   "sha256": "afc01d86208c2ca6a18e65c287c73f60e50237cd1e9a90aafc04dda7ea6334c9"
   },
   "game-assets/sounds/1.0.0/clips/hits/ceramic_01.flac": {
    "sources": [
@@ -4539,22 +5155,61 @@
   },
   "game-assets/sounds/1.0.0/clips/life/insects_01.mp3": {
    "sources": [
-    "384240"
+    "402826"
    ],
    "cuts": [
     [
-     "384240",
-     95.85,
-     110.73
+     "402826",
+     35.19,
+     50.07
     ],
     [
-     "384240",
-     104.8,
-     120.81
+     "402826",
+     61.72,
+     77.73
+    ],
+    [
+     "402826",
+     109.07,
+     118.47
+    ],
+    [
+     "402826",
+     48.34,
+     58.86
     ]
    ],
-   "edit": "grasshoppers and crickets",
-   "sha256": "6705fef34cc56c751dc1f1e069a440c5dddb2c61c9eb8807939018dceb366aba"
+   "edit": "soft insects at a pond, slightly lowered, hiss above and frogs below removed",
+   "sha256": "d3293a18c7a6b1726f10352816dad15eac87cacaaea1e3fe15c756bbc62fcf4e"
+  },
+  "game-assets/sounds/1.0.0/clips/life/insects_02.mp3": {
+   "sources": [
+    "402826"
+   ],
+   "cuts": [
+    [
+     "402826",
+     28.96,
+     39.66
+    ],
+    [
+     "402826",
+     155.58,
+     171.05
+    ],
+    [
+     "402826",
+     64.17,
+     74.94
+    ],
+    [
+     "402826",
+     68.01,
+     81.92
+    ]
+   ],
+   "edit": "soft insects at a pond, slightly lowered, hiss above and frogs below removed",
+   "sha256": "814913eba69b5e5e50d43d3e14ea4fecf15ff244d31bc09d99a7e4bb6b02a91b"
   },
   "game-assets/sounds/1.0.0/clips/scrapes/earth_01.mp3": {
    "sources": [

@@ -58,8 +58,12 @@ TEST(WildSounds, StormCavesWaterAndBareGroundAreSilent) {
     place.weather.wind_mps = {18.0f, 0.0f};
     EXPECT_TRUE(WildlifeSounds(place).empty());
     place = dawn;
-    place.underground = true;
+    place.openness = 0.0f;
     EXPECT_TRUE(WildlifeSounds(place).empty());
+    // On the way in they grow duller first, and none of them is gone at once.
+    place.openness = 0.4f;
+    ASSERT_FALSE(WildlifeSounds(place).empty());
+    EXPECT_NEAR(WildlifeSounds(place)[0].state.parameters[3], 0.5f, 0.01f);
     place = dawn;
     place.underwater = true;
     EXPECT_TRUE(WildlifeSounds(place).empty());
