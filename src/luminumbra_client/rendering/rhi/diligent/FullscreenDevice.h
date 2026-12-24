@@ -182,6 +182,9 @@ public:
 
     // Null if the handle was never tied.
     Diligent::ITexture* texture(TextureHandle handle) const;
+    // Null unless the mesh is known. Every kind of mesh has vertices, but not indices.
+    Diligent::IBuffer* vertex_buffer(GeometryHandle handle) const;
+    Diligent::IBuffer* index_buffer(GeometryHandle handle) const;
     ImageStore& images() {
         return images_;
     }
@@ -416,6 +419,12 @@ private:
     void unlink(ProgramHandle program) override;
     bool keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) override;
     void drop_mesh(GeometryHandle mesh) override;
+    bool keep_ground(GeometryHandle mesh, std::uint32_t vertices, std::uint32_t indices) override;
+    bool fill_ground(GeometryHandle mesh,
+                     std::uint32_t first_vertex,
+                     std::span<const VoxelVertex> vertices,
+                     std::uint32_t first_index,
+                     std::span<const std::uint32_t> indices) override;
     bool reserve_palette_history(std::size_t bytes) override;
     bool write_palette_history(std::size_t offset, std::span<const std::byte> data) override;
     // A program of this device that covers the target with one triangle.

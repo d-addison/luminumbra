@@ -108,6 +108,9 @@ public:
     // A small mesh that stays the same, on a device other than OpenGL. Release it by its handle.
     [[nodiscard]] Rhi::GeometryHandle
     create_mesh(Rhi::PassResources& device, Rhi::MeshShape shape, std::span<const float> corners);
+    // The same for a mesh of the ground or the water. Fill it through the device.
+    [[nodiscard]] Rhi::GeometryHandle
+    create_ground(Rhi::PassResources& device, u32 vertices, u32 indices);
     // Call before relinquishing the context. Imports remain the caller's
     // property. No token from the old context can address the next one.
     void reset();

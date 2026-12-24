@@ -2580,12 +2580,22 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("m_scene.upload_water_mesh(", body(self.pipeline, "void RenderPipeline::upload_water_mesh("))
         water = body(self.storage, "void SceneStorage::upload_water_mesh(")
         self.assertIn("WaterRenderData data;", water)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = std::move(data);"))
+        self.assertIn("it->second = std::move(data);", body(water, "const auto publish = "))
+        self.assertEqual(water.count("publish();"), 2)
+        self.assertLess(water.index("if (!vertex_uploaded"), water.rindex("publish();"))
+        # Another device stages the same way.
+        other = body(water, "if (device) {")
+        refused = body(other, "if (!data.geometry")
+        self.assertIn("!device->write(data.geometry,", other)
+        self.assertIn("delete_water_slot(data);", refused)
+        self.assertIn("return;", refused)
+        self.assertLess(other.index("if (!data.geometry"), other.index("publish();"))
         self.assertIn("!vertex_uploaded || !index_uploaded || !attributes_valid", water)
         failure = body(water, "if (!vertex_uploaded")
         self.assertIn("delete_water_slot(data);", failure)
         self.assertIn("return;", failure)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("water.try_emplace("))
+        self.assertEqual(water.count("water.try_emplace("), 1)
+        self.assertIn("water.try_emplace(", body(water, "const auto publish = "))
         recycle = body(self.storage, "void SceneStorage::recycle_water(")
         self.assertLess(recycle.index("Resources::renew_geometry(registry_, data.geometry)"),
                         recycle.index("free_water_.push_back("))
@@ -2785,7 +2795,7 @@ class UploadBudgetWiring(unittest.TestCase):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         allocation = body(pool, "u32 TerrainPool::allocate_with_reclaim(")
         self.assertLess(allocation.index("block_index == kInvalid)\n            return kInvalid"),
-                        allocation.index("std::memcpy("))
+                        allocation.index("m_storage->write("))
 
     def test_terrain_diagnostic_refusal_clears_before_batched_fallback(self):
         attributed = body(self.terrain, "void SubmitDiagnosticTerrainBucket(")
@@ -2850,15 +2860,20 @@ class UploadBudgetWiring(unittest.TestCase):
         for check in ("resident.index >= m_allocations.size()", "!alloc.live",
                       "resident.generation != alloc.geometry_generation",
                       "resident.geometry != m_blocks[alloc.block_index].geometry",
-                      "!m_storage->mappings.find(resident.geometry)"):
+                      "!m_storage->resident(resident.geometry)"):
             self.assertIn(check, resolve)
+        self.assertIn("return mappings.find(block) || PassResources::owner(block);",
+                      body(pool, "bool resident(GeometryHandle block)"))
         for name, mutation in (("update", "allocate_with_reclaim("), ("free", "alloc.live = false")):
             method = compact(body(pool, "TerrainPool::" + name + "("))
             self.assertLess(method.index("if (!resolve(resident))"), method.index(mutation))
         add = compact(body(pool, "u32 TerrainPool::add_block("))
         self.assertLess(add.index("!mapping->vertex_ptr || !mapping->index_ptr"),
                         add.index("m_storage->mappings.insert("))
-        self.assertLess(add.index("m_storage->mappings.insert("), add.index("m_blocks.push_back("))
+        self.assertLess(add.index("m_storage->mappings.insert("), add.rindex("return keep();"))
+        self.assertEqual(add.count("m_blocks.push_back("), 1)
+        self.assertIn("m_blocks.push_back(", body(add, "const auto keep = "))
+        self.assertIn("return block.geometry ? keep() : kInvalid;", add)
 
     def test_terrain_geometry_generation_covers_both_upload_paths_and_never_resets(self):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
@@ -2875,9 +2890,9 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("const u64 geometry_generation = next_geometry_generation();", upload)
             self.assertIn("if (geometry_generation == 0) { return kInvalid; }", upload)
             self.assertLess(upload.index("if (geometry_generation == 0)"),
-                            upload.index("std::memcpy("))
+                            upload.index("m_storage->write("))
             self.assertIn("alloc.geometry_generation = geometry_generation;", upload)
-            self.assertLess(upload.rindex("std::memcpy("),
+            self.assertLess(upload.rindex("m_storage->write("),
                             upload.index("alloc.geometry_generation = geometry_generation;"))
         for signature in ("void TerrainPool::free(", "void TerrainPool::clear()",
                           "void TerrainPool::destroy()"):
@@ -3090,16 +3105,23 @@ class UploadBudgetWiring(unittest.TestCase):
         for decision in ("fits(alloc.vertex_offset,", "fits(alloc.index_offset,",
                          "!complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted)"):
             self.assertIn(decision, reuse)
-            self.assertLess(reuse.index(decision), reuse.index("std::memcpy("))
+            self.assertLess(reuse.index(decision), reuse.index("m_storage->write("))
         self.assertIn("block.vertex_capacity) || !fits(alloc.index_offset,", reuse)
         self.assertIn("block.index_capacity) || !complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted)", reuse)
-        self.assertEqual(reuse.count("std::memcpy("), 2)
+        self.assertEqual(reuse.count("m_storage->write("), 1)
+        # The mapped stores have nothing fallible between them.
+        mapped = compact(body(body(pool, "bool write(GeometryHandle block,"),
+                              "if (const auto* mapping = mappings.find(block))"))
+        self.assertEqual(mapped.count("std::memcpy("), 2)
+        self.assertTrue(mapped.endswith("return true;"), mapped)
+        self.assertNotRegex(mapped, r"\bgl[A-Z]|\bif\b|return false")
         for mutation in ("alloc.vertex_slot =", "alloc.index_slot =", "alloc.vertex_count =",
                          "alloc.index_count =", "block.vertex_high_water +=",
                          "block.index_high_water +="):
-            self.assertLess(reuse.rindex("std::memcpy("), reuse.index(mutation))
-        # No fallible operation is allowed between the first write and publication.
-        commit = reuse[reuse.index("std::memcpy("):]
+            self.assertLess(reuse.index("m_storage->write("), reuse.index(mutation))
+        # A refused write changes no record. After it nothing may fail before publication.
+        written, commit = reuse[reuse.index("m_storage->write("):].split("return kInvalid;", 1)
+        self.assertNotIn(";", written)
         self.assertNotRegex(commit, r"\bgl[A-Z]|return kInvalid|allocate\(|push_back|emplace_back")
         self.assertIn("alloc.vertex_count = vertex_count;", commit)
         self.assertIn("alloc.index_count = index_count;", commit)

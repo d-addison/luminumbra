@@ -120,6 +120,8 @@ void SceneStorage::populate_fullscreen(RenderContext& ctx) const {
 void SceneStorage::delete_water_slot(WaterRenderData& data) {
     delete_geometry(registry_, data.geometry);
     for (const auto buffer : {data.vertices, data.indices}) {
+        if (!buffer)
+            continue; // Another device keeps both inside the geometry.
         registry_.forget_buffer_allocation(Gl::buffer_name(buffer));
         Gl::release_buffer(buffer);
     }
@@ -127,7 +129,7 @@ void SceneStorage::delete_water_slot(WaterRenderData& data) {
 }
 
 void SceneStorage::recycle_water(WaterRenderData data) {
-    if (free_water_.size() >= kMaxFreeWaterRenderSlots) {
+    if (!data.vertices || free_water_.size() >= kMaxFreeWaterRenderSlots) {
         delete_water_slot(data);
         return;
     }
@@ -150,12 +152,13 @@ void SceneStorage::upload_water_mesh(ChunkID id,
     if (!payload.has_mesh())
         return;
 
+    auto* const device = PassResources::current();
     FarVolumeGpuSizes checked_sizes;
     if (payload.vertices.size() > std::numeric_limits<u32>::max() ||
         payload.indices.size() > std::numeric_limits<u32>::max() ||
         !CheckFarVolumeGpuSizes(
             payload.vertices.size(), payload.indices.size(), checked_sizes, sizeof(VoxelVertex)) ||
-        glGetError() != GL_NO_ERROR) {
+        (!device && glGetError() != GL_NO_ERROR)) {
         ++stats.failures;
         return;
     }
@@ -178,6 +181,34 @@ void SceneStorage::upload_water_mesh(ChunkID id,
     const auto index_count = static_cast<u32>(payload.indices.size());
     const std::string label = "water.chunk." + std::to_string(id);
     WaterRenderData data;
+    const auto publish = [&] {
+        data.ladder_upload_version =
+            ladder ? std::optional<u32>(payload.mesh_version) : std::nullopt;
+        data.water_surface_cells = std::move(water_surface_cells);
+        data.water_mesh_summary = std::move(summary);
+        data.element_count = index_count;
+        data.mesh_version = payload.mesh_version;
+        auto [it, inserted] = water.try_emplace(id, std::move(data));
+        if (!inserted) {
+            auto previous = std::move(it->second);
+            it->second = std::move(data);
+            recycle_water(std::move(previous));
+        }
+    };
+    if (device) {
+        data.geometry = registry_.create_ground(*device, vertex_count, index_count);
+        if (!data.geometry ||
+            !device->write(data.geometry, 0, payload.vertices, 0, payload.indices)) {
+            delete_water_slot(data);
+            ++stats.failures;
+            return;
+        }
+        data.vertex_capacity = vertex_count;
+        data.index_capacity = index_count;
+        publish();
+        ++stats.created;
+        return;
+    }
     const bool created = free_water_.empty();
     if (created) {
         GLuint vao = 0, vbo = 0, ebo = 0;
@@ -244,17 +275,7 @@ void SceneStorage::upload_water_mesh(ChunkID id,
         data.vertex_capacity = vertex_count;
         data.index_capacity = index_count;
     }
-    data.ladder_upload_version = ladder ? std::optional<u32>(payload.mesh_version) : std::nullopt;
-    data.water_surface_cells = std::move(water_surface_cells);
-    data.water_mesh_summary = std::move(summary);
-    data.element_count = index_count;
-    data.mesh_version = payload.mesh_version;
-    auto [it, inserted] = water.try_emplace(id, std::move(data));
-    if (!inserted) {
-        auto previous = std::move(it->second);
-        it->second = std::move(data);
-        recycle_water(std::move(previous));
-    }
+    publish();
     if (created)
         ++stats.created;
     else if (grow)

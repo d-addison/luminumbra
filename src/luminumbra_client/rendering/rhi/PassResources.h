@@ -5,11 +5,15 @@
 #include "Program.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
+namespace Luminumbra {
+struct VoxelVertex;
+}
 namespace Luminumbra::Rendering {
 struct RenderbufferDesc;
 struct TextureDesc;
@@ -74,6 +78,15 @@ public:
     // Has no images of its own. A resolve names the ones it writes.
     virtual TargetHandle create_open_target() = 0;
     virtual GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) = 0;
+    // Room for ground or water that arrives piece by piece. The contents start undefined.
+    virtual GeometryHandle create_ground(std::uint32_t vertices, std::uint32_t indices) = 0;
+    // In the order of the draws: those that came before still see what they replace, so
+    // nobody waits before using a piece again.
+    virtual bool write(GeometryHandle ground,
+                       std::uint32_t first_vertex,
+                       std::span<const VoxelVertex> vertices,
+                       std::uint32_t first_index,
+                       std::span<const std::uint32_t> indices) = 0;
     // The whole first level of an image with 16-bit float channels. The texels have the
     // channels of the format that the pass asked for, even if the device stores more.
     virtual bool write(TextureHandle image, std::span<const float> texels) = 0;

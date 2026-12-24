@@ -173,6 +173,25 @@ GeometryHandle PassStorage::create_mesh(MeshShape shape, std::span<const float> 
     return {};
 }
 
+GeometryHandle PassStorage::create_ground(std::uint32_t vertices, std::uint32_t indices) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Geometry>(1);
+    if (raster_.keep_ground(handle, vertices, indices))
+        return handle;
+    handles_.retire(handle);
+    return {};
+}
+
+bool PassStorage::write(GeometryHandle ground,
+                        std::uint32_t first_vertex,
+                        std::span<const VoxelVertex> vertices,
+                        std::uint32_t first_index,
+                        std::span<const std::uint32_t> indices) {
+    return made(ground) && device_.loss().empty() &&
+           raster_.fill_ground(ground, first_vertex, vertices, first_index, indices);
+}
+
 bool PassStorage::write(TextureHandle image, std::span<const float> texels) {
     return made(image) && device_.loss().empty() && images_.upload_halves(image, texels);
 }

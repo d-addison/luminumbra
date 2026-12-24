@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../UploadBudget.h"
 #include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "../TerrainCulling.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -61,6 +62,8 @@ u64 next_geometry_generation() {
 // GL has a finite set of sticky error flags. Drain them before any mapped
 // write; no GL operation is permitted between the two copies and publication.
 bool pool_gl_error() {
+    if (PassResources::current())
+        return false; // Nothing of this went through OpenGL.
     bool failed = false;
     for (unsigned flag = 0; flag < 8; ++flag) {
         if (glGetError() == GL_NO_ERROR)
@@ -101,6 +104,32 @@ struct TerrainPool::Storage {
     // retirement fences guard individual slices across world changes.
     std::array<Reuse, kMaxBlocks> reuse{};
     std::deque<Retired> retired;
+
+    // Blocks live either in a mapping here or on another graphics device.
+    bool resident(GeometryHandle block) const {
+        return mappings.find(block) || PassResources::owner(block);
+    }
+    // Whether new meshes can go there. A mapping is of no use to another device.
+    bool writable(GeometryHandle block) const {
+        const auto* device = PassResources::current();
+        return device ? PassResources::owner(block) == device : mappings.find(block) != nullptr;
+    }
+    // All fallible OpenGL work comes before this. Its coherent mapped stores run on the
+    // context thread, so neither buffer can fail alone. Another device orders the copy
+    // after the draws before it, and refuses only when it is lost.
+    bool write(GeometryHandle block,
+               u32 first_vertex,
+               std::span<const VoxelVertex> vertices,
+               u32 first_index,
+               std::span<const u32> indices) {
+        if (const auto* mapping = mappings.find(block)) {
+            std::memcpy(mapping->vertex_ptr + first_vertex, vertices.data(), vertices.size_bytes());
+            std::memcpy(mapping->index_ptr + first_index, indices.data(), indices.size_bytes());
+            return true;
+        }
+        auto* device = PassResources::owner(block);
+        return device && device->write(block, first_vertex, vertices, first_index, indices);
+    }
 };
 
 Gl::MeshNames Gl::Resources::terrain_names(const TerrainPool& pool, GeometryHandle handle) {
@@ -135,7 +164,7 @@ const TerrainPool::Allocation* TerrainPool::resolve(AllocationHandle resident) c
     const auto& alloc = m_allocations[resident.index];
     if (!alloc.live || resident.generation != alloc.geometry_generation ||
         resident.geometry != m_blocks[alloc.block_index].geometry ||
-        !m_storage->mappings.find(resident.geometry))
+        !m_storage->resident(resident.geometry))
         return nullptr;
     return &alloc;
 }
@@ -196,6 +225,19 @@ u32 TerrainPool::add_block(u32 min_vertices,
             break;
         if (m_blocks[index].allocation_count == 0)
             release_block(index);
+    }
+
+    const auto keep = [&] {
+        if (block_index == m_blocks.size())
+            m_blocks.push_back(std::move(block));
+        else
+            m_blocks[block_index] = std::move(block);
+        m_storage_bytes += checked_bytes;
+        return block_index;
+    };
+    if (auto* device = PassResources::current()) {
+        block.geometry = device->create_ground(block.vertex_capacity, block.index_capacity);
+        return block.geometry ? keep() : kInvalid;
     }
 
     auto mapping = std::make_unique<Mapping>();
@@ -283,12 +325,7 @@ u32 TerrainPool::add_block(u32 min_vertices,
 
     const auto vao = mapping->vao;
     block.geometry = m_storage->mappings.insert(vao, std::move(mapping));
-    if (block_index == m_blocks.size())
-        m_blocks.push_back(std::move(block));
-    else
-        m_blocks[block_index] = std::move(block);
-    m_storage_bytes += checked_bytes;
-    return block_index;
+    return keep();
 }
 
 bool TerrainPool::reserve_in_block(Block& block,
@@ -420,16 +457,14 @@ u32 TerrainPool::allocate_with_reclaim(const VoxelVertex* vertices,
 
     u32 vertex_offset = 0, vertex_slot = 0, index_offset = 0, index_slot = 0;
     u32 block_index = kInvalid;
-    const Mapping* mapping = nullptr;
     for (u32 b = 0; b < static_cast<u32>(m_blocks.size()); ++b) {
-        mapping = m_storage->mappings.find(m_blocks[b].geometry);
-        if (mapping && reserve_in_block(m_blocks[b],
-                                        vertex_count,
-                                        index_count,
-                                        vertex_offset,
-                                        vertex_slot,
-                                        index_offset,
-                                        index_slot)) {
+        if (m_storage->writable(m_blocks[b].geometry) && reserve_in_block(m_blocks[b],
+                                                                          vertex_count,
+                                                                          index_count,
+                                                                          vertex_offset,
+                                                                          vertex_slot,
+                                                                          index_offset,
+                                                                          index_slot)) {
             block_index = b;
             break;
         }
@@ -438,26 +473,18 @@ u32 TerrainPool::allocate_with_reclaim(const VoxelVertex* vertices,
         block_index = add_block(vertex_count, index_count, label_seed, capacity_refused);
         if (block_index == kInvalid)
             return kInvalid;
-        mapping = m_storage->mappings.find(m_blocks[block_index].geometry);
-        if (!mapping || !reserve_in_block(m_blocks[block_index],
-                                          vertex_count,
-                                          index_count,
-                                          vertex_offset,
-                                          vertex_slot,
-                                          index_offset,
-                                          index_slot)) {
+        if (!reserve_in_block(m_blocks[block_index],
+                              vertex_count,
+                              index_count,
+                              vertex_offset,
+                              vertex_slot,
+                              index_offset,
+                              index_slot)) {
             return kInvalid; // a fresh block could not host it -> hard failure
         }
     }
 
     Block& block = m_blocks[block_index];
-    std::memcpy(mapping->vertex_ptr + vertex_offset,
-                vertices,
-                static_cast<std::size_t>(vertex_count) * sizeof(VoxelVertex));
-    std::memcpy(mapping->index_ptr + index_offset,
-                indices,
-                static_cast<std::size_t>(index_count) * sizeof(u32));
-
     const u32 handle = acquire_handle();
     Allocation& alloc = m_allocations[handle];
     alloc.block_index = block_index;
@@ -467,10 +494,18 @@ u32 TerrainPool::allocate_with_reclaim(const VoxelVertex* vertices,
     alloc.index_offset = index_offset;
     alloc.index_count = index_count;
     alloc.index_slot = index_slot;
+    ++block.allocation_count;
+    if (!m_storage->write(block.geometry,
+                          vertex_offset,
+                          {vertices, vertex_count},
+                          index_offset,
+                          {indices, index_count})) {
+        recycle(handle);
+        return kInvalid;
+    }
     alloc.geometry_generation = geometry_generation;
     enclose_vertices(alloc, vertices);
     alloc.live = true;
-    ++block.allocation_count;
     ++m_live_count;
     return handle;
 }
@@ -580,8 +615,7 @@ u32 TerrainPool::reuse_completed(u32 handle,
                (offset <= capacity && old_slot <= capacity - offset &&
                 offset + old_slot == frontier && new_slot <= capacity - offset);
     };
-    const auto* mapping = m_storage->mappings.find(block.geometry);
-    if (!mapping ||
+    if (!m_storage->writable(block.geometry) ||
         !fits(alloc.vertex_offset,
               alloc.vertex_slot,
               vertex_slot,
@@ -592,18 +626,14 @@ u32 TerrainPool::reuse_completed(u32 handle,
               index_slot,
               block.index_high_water,
               block.index_capacity) ||
-        !complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted))
+        !complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted) ||
+        !m_storage->write(block.geometry,
+                          alloc.vertex_offset,
+                          {vertices, vertex_count},
+                          alloc.index_offset,
+                          {indices, index_count}))
         return kInvalid;
 
-    // All fallible GL work is finished. These coherent mapped stores and the
-    // record update run on the context thread, with no intervening GL calls,
-    // allocation, callback or consumer. Thus neither buffer can fail alone.
-    std::memcpy(mapping->vertex_ptr + alloc.vertex_offset,
-                vertices,
-                static_cast<std::size_t>(vertex_count) * sizeof(VoxelVertex));
-    std::memcpy(mapping->index_ptr + alloc.index_offset,
-                indices,
-                static_cast<std::size_t>(index_count) * sizeof(u32));
     block.vertex_high_water += vertex_slot - alloc.vertex_slot;
     block.index_high_water += index_slot - alloc.index_slot;
     alloc.vertex_slot = vertex_slot;
@@ -634,6 +664,8 @@ void TerrainPool::free(AllocationHandle resident) {
 void TerrainPool::mark_submitted(u32 block_index) {
     if (block_index >= m_blocks.size() || !m_blocks[block_index].geometry)
         return;
+    if (!m_storage->mappings.find(m_blocks[block_index].geometry))
+        return; // Other devices order their own copies, so there is nothing to wait for.
     m_blocks[block_index].submitted = true;
     auto& block = m_storage->reuse[block_index];
     // Replay/shadow/MDI consumers arriving after a refused update invalidate
@@ -697,8 +729,12 @@ void TerrainPool::release_block(u32 index) {
     m_storage_bytes -= static_cast<std::size_t>(block.vertex_capacity) * sizeof(VoxelVertex) +
                        static_cast<std::size_t>(block.index_capacity) * sizeof(u32);
     reset_reuse(index);
-    glBindVertexArray(0);
-    m_storage->mappings.retire(block.geometry);
+    if (m_storage->mappings.find(block.geometry)) {
+        glBindVertexArray(0);
+        m_storage->mappings.retire(block.geometry);
+    } else if (auto* device = PassResources::owner(block.geometry)) {
+        device->release(block.geometry);
+    }
     block = Block{};
 }
 
@@ -726,10 +762,15 @@ void TerrainPool::destroy() {
     m_storage->retired.clear();
     // Delete objects without writing their mappings. GL retains backing stores
     // referenced by queued draws; world swaps never recycle those stores.
+    const bool mapped = std::ranges::any_of(m_blocks, [&](const Block& block) {
+        return m_storage->mappings.find(block.geometry) != nullptr;
+    });
     for (u32 index = 0; index < m_blocks.size(); ++index)
         release_block(index);
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (mapped) {
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
     m_blocks.clear();
     m_allocations.clear();
     m_free_handles.clear();
@@ -893,6 +934,7 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
 
     // Validate every slice before advancing the ring, polling a fence or
     // touching GL. Resolve each nonempty block generation exactly once.
+    const bool opengl = current_device().capabilities().backend == Backend::Gl;
     std::array<GLuint, TerrainPool::kMaxBlocks> arrays{};
     std::size_t end = 0;
     for (std::size_t b = 0; b < block_count; ++b) {
@@ -903,9 +945,9 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
             throw std::invalid_argument("Terrain bucket exceeds command range");
         const auto& block = pool.m_blocks[b];
         const auto* mapping = pool.m_storage->mappings.find(block.geometry);
-        if (!mapping)
+        if (opengl ? !mapping : !pool.m_storage->resident(block.geometry))
             throw std::invalid_argument("Missing terrain bucket");
-        arrays[b] = mapping->vao;
+        arrays[b] = mapping ? mapping->vao : 0;
         const auto first = end;
         end += count;
         for (auto i = first; i < end; ++i) {
@@ -932,7 +974,7 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
     }
     if (!running)
         return;
-    if (current_device().capabilities().backend != Backend::Gl) {
+    if (!opengl) {
         if (cull && cull->submit_visible(pool, submission, {}, 0))
             return;
         const auto buckets = terrain_buckets(pool, submission);

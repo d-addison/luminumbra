@@ -493,6 +493,14 @@ Rhi::GeometryHandle RenderResourceRegistry::create_mesh(Rhi::PassResources& devi
     return mesh;
 }
 
+Rhi::GeometryHandle
+RenderResourceRegistry::create_ground(Rhi::PassResources& device, u32 vertices, u32 indices) {
+    const auto mesh = device.create_ground(vertices, indices);
+    if (mesh)
+        m_device_meshes.push_back(mesh);
+    return mesh;
+}
+
 template<Rhi::ResourceKind K>
 bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
     if (m_table->find(handle) || m_imports->find(handle))
