@@ -1192,6 +1192,69 @@ EffectAnchor FixtureAnchor(EffectSource source, uint64_t parent, float x) {
 
 } // namespace
 
+TEST_F(ParticleLiveTest, EveryBiomeHasItsOwnShareOfTheAmbientQuota) {
+    const FloodContent flood;
+    std::vector<EffectAnchor> anchors;
+    for (uint64_t biome = 0; biome < 7; ++biome) {
+        anchors.push_back(FixtureAnchor(EffectSource::Biome, biome, 0.0f));
+        anchors.back().index = 0;
+        anchors.push_back(anchors.back()); // two places in the same biome
+        anchors.back().index = 1;
+    }
+    const auto& quota = pass.quota_telemetry();
+    const auto& ambient = quota.of(ParticleCategory::Ambient);
+
+    // A flooded biome stops at its share and the next one still gets its own.
+    pass.bind_effect_anchors(flood.particles, std::span(anchors).first(4));
+    pass.update(0.1f);
+    EXPECT_EQ(quota.ambient_live[0], 4096u);
+    EXPECT_EQ(quota.ambient_live[1], 4096u);
+    EXPECT_EQ(ambient.live, 8192u);
+    EXPECT_EQ(ambient.reason, EffectRefusalReason::EffectParticleQuotaExceeded);
+    EXPECT_TRUE(quota.consistent());
+
+    // Six full biomes use up the total; the seventh gets nothing.
+    pass.bind_effect_anchors(flood.particles, anchors);
+    pass.update(0.1f);
+    EXPECT_EQ(ambient.live, 24576u);
+    EXPECT_EQ(quota.ambient_live[5], 4096u);
+    EXPECT_EQ(quota.ambient_live[6], 0u);
+
+    // Retired places give their share back.
+    pass.bind_effect_anchors(flood.particles, {});
+    EXPECT_EQ(ambient.live, 0u);
+    EXPECT_EQ(std::ranges::count(quota.ambient_live, 0u), std::ssize(quota.ambient_live));
+
+    // A landmark can stand in any biome, so its particles count against each.
+    const std::array lit{FixtureAnchor(EffectSource::Landmark, 1u, 0.0f), anchors.front()};
+    pass.bind_effect_anchors(flood.particles, lit);
+    pass.update(0.1f);
+    EXPECT_EQ(ambient.live, 4096u);
+}
+
+TEST_F(ParticleLiveTest, BiomeMotesAreLitDustAndLandmarkMotesGlow) {
+    // A record rotation of -128 selects the lit dust path in the shader.
+    const auto dust_records = [&](EffectSource source, const char* file) {
+        EffectAnchor anchor = FixtureAnchor(source, 3u, 0.0f);
+        anchor.emitter = file;
+        for (int i = 0; i < 60; ++i) {
+            pass.bind_effect_anchors(particle_root, std::span(&anchor, 1));
+            pass.update(1.0f / 30.0f);
+        }
+        const auto count = static_cast<std::ptrdiff_t>(pass.frame_instance_count());
+        EXPECT_GT(count, 0) << file;
+        const auto* records = &Mapping().records[0];
+        const auto dust = std::count_if(
+            records, records + count, [](const auto& record) { return record.rotation == -128; });
+        return std::pair(dust, count);
+    };
+    for (const char* file : {"biome_dust.json", "biome_pollen.json", "biome_frost.json"}) {
+        const auto [dust, count] = dust_records(EffectSource::Biome, file);
+        EXPECT_EQ(dust, count) << file;
+    }
+    EXPECT_EQ(dust_records(EffectSource::Landmark, "landmark_motes.json").first, 0);
+}
+
 TEST_F(ParticleLiveTest, AnchorsEmitWhereTheirParentIsAndRetireWithIt) {
     std::array anchors{FixtureAnchor(EffectSource::CaveDressing, 1u, 0.0f),
                        FixtureAnchor(EffectSource::Wildlife, 2u, 100.0f)};

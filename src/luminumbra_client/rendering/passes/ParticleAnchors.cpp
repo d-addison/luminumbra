@@ -93,6 +93,9 @@ void ParticlePass::bind_effect_anchors(const std::filesystem::path& particle_dat
         if (fresh) {
             // The stream belongs to the place, not to the emitter it happens to get.
             emitter.category = ParticleCategory::Ambient;
+            emitter.ambient_scope = anchor.source == EffectSource::Biome
+                                        ? static_cast<AmbientScope>(anchor.parent % kEveryBiome)
+                                        : kEveryBiome;
             emitter.rng_seed = derive_emitter_seed(
                 m_world_seed,
                 anchor.parent,

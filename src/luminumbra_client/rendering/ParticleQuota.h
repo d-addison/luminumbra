@@ -7,6 +7,7 @@
 
 #include "EffectBudget.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@ enum class ParticleCategory : std::uint8_t {
     Authored = 0, // scenario and preview emitters; ring eviction, lowest priority
     Weather,      // rain and snow
     Contact,      // waterfall spray and the splashes of falling rain
-    Ambient,      // motes of the biome around the camera
+    Ambient,      // motes around the camera and at places in the world
     Effect,       // instances prepared by the effect host
     Count
 };
@@ -37,7 +38,6 @@ static_assert(kWeatherParticleReserve + kContactParticleReserve + kAmbientPartic
         case ParticleCategory::Contact:
             return kContactParticleReserve;
         case ParticleCategory::Ambient:
-            return kAmbientParticlesPerBiome;
         case ParticleCategory::Effect:
             return kAmbientParticlesTotal;
         case ParticleCategory::Authored:
@@ -46,6 +46,11 @@ static_assert(kWeatherParticleReserve + kContactParticleReserve + kAmbientPartic
     }
     return kHardMaxParticlesPerFrame;
 }
+
+// The biome that an ambient particle belongs to. Camera motes and other places
+// (landmarks, animals) can lie in any biome, so they count against every one.
+using AmbientScope = std::uint16_t;
+inline constexpr AmbientScope kEveryBiome = 256u;
 
 struct ParticleCategoryUsage {
     std::uint32_t live = 0;
@@ -58,6 +63,8 @@ struct ParticleCategoryUsage {
 
 struct ParticleQuotaTelemetry {
     std::array<ParticleCategoryUsage, static_cast<std::size_t>(ParticleCategory::Count)> usage{};
+    // Live ambient particles by scope; adds up to the ambient category's `live`.
+    std::array<std::uint32_t, kEveryBiome + 1u> ambient_live{};
     // Emitters turned away at the emitter cap since the last full clear.
     std::uint32_t refused_emitters = 0;
 
@@ -66,6 +73,14 @@ struct ParticleQuotaTelemetry {
     }
     [[nodiscard]] const ParticleCategoryUsage& of(ParticleCategory category) const noexcept {
         return usage[static_cast<std::size_t>(category)];
+    }
+
+    // One more particle would put a biome above its share.
+    [[nodiscard]] bool biome_full(AmbientScope scope) const noexcept {
+        const std::uint32_t biome =
+            scope == kEveryBiome ? *std::max_element(ambient_live.begin(), ambient_live.end() - 1)
+                                 : ambient_live[scope];
+        return ambient_live[kEveryBiome] + biome >= kAmbientParticlesPerBiome;
     }
 
     void begin_update() noexcept {
