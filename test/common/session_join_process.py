@@ -17,7 +17,7 @@ def main():
     def start(scratch, name, role):
         directory = Path(scratch) / name
         directory.mkdir()
-        (directory / "join.role").write_text(role)
+        (directory / "join.role").write_text(role, encoding="utf-8")
         process = subprocess.Popen(command, cwd=directory)
         running.append(process)
         return directory, process
@@ -27,7 +27,7 @@ def main():
             raise RuntimeError(f"A process failed with {process.returncode}")
 
     def trace(path):
-        return dict(line.split() for line in path.read_text().splitlines())
+        return dict(line.split() for line in path.read_text(encoding="utf-8").splitlines())
 
     with tempfile.TemporaryDirectory() as scratch:
         try:
@@ -37,7 +37,7 @@ def main():
                 if host.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("The host did not start")
                 time.sleep(0.05)
-            port = (home / "port.txt").read_text()
+            port = (home / "port.txt").read_text(encoding="utf-8")
             # This one dies in the middle of its join. The host must keep no trace of it.
             finish(start(scratch, "abort", f"abort {port}")[1])
             joined = [start(scratch, name, f"join {port}") for name in ("first", "second")]
@@ -52,7 +52,7 @@ def main():
                 if process.poll() is None:
                     process.kill()
                     process.wait()
-        if (home / "activations.txt").read_text() != "2":
+        if (home / "activations.txt").read_text(encoding="utf-8") != "2":
             raise RuntimeError("Expected exactly two activations")
         expected = trace(home / "host.txt")
         for directory, _ in joined:

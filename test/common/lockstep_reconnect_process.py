@@ -17,7 +17,7 @@ def main():
     def start(scratch, name, role):
         directory = Path(scratch) / name
         directory.mkdir()
-        (directory / "reconnect.role").write_text(role)
+        (directory / "reconnect.role").write_text(role, encoding="utf-8")
         process = subprocess.Popen(command, cwd=directory)
         running.append(process)
         return directory, process
@@ -30,7 +30,8 @@ def main():
                 if host.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("The host did not start")
                 time.sleep(0.05)
-            guest_home, guest = start(scratch, "guest", f"guest {(home / 'port.txt').read_text()}")
+            port = (home / "port.txt").read_text(encoding="utf-8")
+            guest_home, guest = start(scratch, "guest", f"guest {port}")
             for process in (guest, host):
                 if process.wait(timeout=90) != 0:
                     raise RuntimeError(f"A process failed with {process.returncode}")
@@ -39,8 +40,8 @@ def main():
                 if process.poll() is None:
                     process.kill()
                     process.wait()
-        trace = (home / "trace.txt").read_text()
-        if trace != (guest_home / "trace.txt").read_text():
+        trace = (home / "trace.txt").read_text(encoding="utf-8")
+        if trace != (guest_home / "trace.txt").read_text(encoding="utf-8"):
             raise RuntimeError("The two processes disagree")
         lines = trace.splitlines()
         if len(lines) != 21 or lines[-1] != "links 6":
