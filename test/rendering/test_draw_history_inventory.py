@@ -103,6 +103,8 @@ PRODUCERS = {
     # Shows the finished picture. Its history was settled by the draws before it.
     "rhi/diligent/Window.cpp": [("Draw", "Draw")],
     "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],
+    # Draws the fog of a frame again for a capture. Class other, like FogReadback on OpenGL.
+    "rhi/gl/CoverageCapture.cpp": [("draw_fullscreen", "Presentation")],
     "rhi/gl/DebugView.cpp": [("draw_fullscreen", "Presentation")],
     "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
