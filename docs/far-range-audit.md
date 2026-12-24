@@ -25,7 +25,7 @@ Line numbers refer to the tree this audit was written against.
 |---|---|---|---|
 | 1 | The tier table is exactly five tiers; the outer radius is its last entry and is asserted to be 16,384 m | `FarTierTable.h:39,86` | Decide the new tiers, then change the table and assertion |
 | 2 | Per-tier memory pools are constructed one by one, guarded by `static_assert(kFarTierCount == 5)`; admission has per-tier budgets and a horizon budget taken from the last tier | `FarVolumeTierMemory.cpp:25-31`, `FarWantedSet.h:156`, `FarWantedSet.cpp:405` | New pools and budgets, and a measured total |
-| 3 | The far plane is outer radius plus 1,024 m, asserted to be 17,408 m | `FarHorizon.h:18-26` | Follows item 1; frustum, capture and diagnostic expectations must follow too (`FarWorldDiagnostics.cpp:498`) |
+| 3 | The far plane is outer radius plus 1,024 m, asserted to be 17,408 m | `FarHorizon.h:18-26` | Follows limit 1; frustum, capture and diagnostic expectations must follow too (`FarWorldDiagnostics.cpp:498`) |
 | 4 | The fog shader hard-codes `16384.0` for the outer fade | `res/shaders/volumetric_lighting.frag:128-147` | Pass the radius from the tier table, then retune aerial perspective, which the contract ties to the outer radius |
 | 5 | The overlay store accepts only tiers 1 to 5, and file names encode the tier | `FarAuthorityOverlay.cpp:124,498`, `FarAuthorityOverlay.h:105-109` | A format decision: whether older builds must refuse or ignore new tier files |
 | 6 | Shadow cascades end at 250 m; far tiles neither cast nor receive them | `RenderPipeline.cpp:134-141`, [contract](distant-world.md) "Depth, fog, shadows, horizon" | A separate far shadow or occlusion method (for example a horizon map); longer cascades alone would spread the same texels over far more ground |
@@ -51,16 +51,16 @@ measurement, and it ignores terrain relief, caves, water and upload bandwidth.
    and frame cost. Without that baseline no extension can be judged.
 2. Decide the target radius, supported hardware tiers and whether distant caves
    are required beyond 16 km (owner decision, part of #72).
-3. Remove duplicated constants: feed item 4 from the tier table and make pool
+3. Remove duplicated constants: feed limit 4 from the tier table and make pool
    construction follow the tier count. No behaviour change.
-4. Camera-relative rendering (item 7) and the position-attachment audit (item 8).
+4. Camera-relative rendering (limit 7) and the position-attachment audit (limit 8).
 5. Add the next tier behind an off-by-default setting: table, budgets, far plane,
-   overlay format (items 1, 2, 3, 5). Capture mountaintop, cave and edited-world
+   overlay format (limits 1, 2, 3, 5). Capture mountaintop, cave and edited-world
    views.
-6. Fog, cloud and water continuity at the new horizon (items 4 and 9).
-7. Far shadows and occlusion (item 6).
-8. Overlay replication, after remote clients can join (item 10).
-9. Depth and capture parity on other backends, with #93 (item 11).
+6. Fog, cloud and water continuity at the new horizon (limits 4 and 9).
+7. Far shadows and occlusion (limit 6).
+8. Overlay replication, after remote clients can join (limit 10).
+9. Depth and capture parity on other backends, with #93 (limit 11).
 
 Acceptance for #95 also needs approved limits per tier, captures and resource
 measurements. None of those exist yet.

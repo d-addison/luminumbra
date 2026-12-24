@@ -109,7 +109,7 @@ route, validates the input, runs each step on a private copy and validates
 the resulting version and payload before continuing. Only the final bytes
 are released to the caller. Publication remains the save transaction's job.
 The fixed 1.0 examples and corruption corpus are in
-[`save_format_v1_freeze_test.cpp`](../test/persistence/save_format_v1_freeze_test.cpp).
+`test/persistence/save_format_v1_freeze_test.cpp`.
 
 ## Modding surfaces
 
