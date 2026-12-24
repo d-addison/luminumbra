@@ -19,6 +19,7 @@
 #include "app/HearthLook.h"
 #include "app/PlaceMotes.h"
 #include "app/VisitedAnimals.h"
+#include "app/WildfireLook.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "app/WorldKits.h"
@@ -457,6 +458,7 @@ struct ClientAppContext {
     Luminumbra::Rendering::EffectAnchorSet effectAnchors;
     PlaceMotes placeMotes;
     HearthLooks hearthLooks;
+    WildfireLooks wildfireLooks;
     HearthDraws hearthDraws;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;

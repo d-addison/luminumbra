@@ -7,6 +7,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/PlantProcgen.h"
+#include "luminumbra_common/world/LivingDanger.h"
 #include "rendering/Mesh.h"
 #include "rendering/TreeLod.h"
 
@@ -118,6 +119,7 @@ struct PlantSnapshot {
     std::uint8_t stage;
     BiomassBand band;
     bool useProfile;
+    world::PlantCondition condition;
     float scale;
     glm::vec3 tint;
     glm::vec3 sun;
@@ -135,6 +137,9 @@ struct PlantSnapshot {
             mix(authored->signature);
         mix(species);
         mix(useProfile);
+        // Living adds nothing, so a healthy plant keeps the key it had.
+        if (condition != world::PlantCondition::Living)
+            mix(static_cast<std::uint64_t>(condition));
         mix(stage);
         for (const auto value : {position, tint, sun}) {
             for (int i = 0; i < 3; ++i)
@@ -222,6 +227,7 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
                           stage,
                           band,
                           useProfile,
+                          world::PlantConditionOf(registry, entity),
                           scale,
                           profile.tint,
                           sun,
@@ -234,6 +240,23 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
     return result;
 }
 
+// Sickness yellows a plant, and the dead stand brown or charred.
+glm::vec3 Conditioned(const glm::vec3& color, world::PlantCondition condition) {
+    switch (condition) {
+        case world::PlantCondition::Sick:
+            return glm::mix(color, glm::vec3(0.40f, 0.34f, 0.10f), 0.55f);
+        case world::PlantCondition::Burning:
+            return glm::mix(color, glm::vec3(0.05f, 0.035f, 0.025f), 0.6f);
+        case world::PlantCondition::Withered:
+            return glm::mix(color, glm::vec3(0.20f, 0.14f, 0.08f), 0.85f);
+        case world::PlantCondition::Burnt:
+            return glm::mix(color, glm::vec3(0.03f, 0.028f, 0.026f), 0.92f);
+        case world::PlantCondition::Living:
+            break;
+    }
+    return color;
+}
+
 // Both decoration and simulation plants use the same albedo, UV packing
 // and silhouette. The live farm profile alone adds tint and a harvest cue.
 void AppendPlant(PlantVisuals::Mesh& mesh,
@@ -242,7 +265,8 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
                  const glm::vec3& sun,
                  float season,
                  const glm::vec3* profileTint = nullptr,
-                 const PlantVisuals::Mesh* authored = nullptr) {
+                 const PlantVisuals::Mesh* authored = nullptr,
+                 world::PlantCondition condition = world::PlantCondition::Living) {
     using G = C::PlantGene;
     constexpr auto fruiting = static_cast<float>(C::PlantStage::Fruiting);
     const float growth = std::clamp(stageF, 0.0f, fruiting);
@@ -264,7 +288,8 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
             mesh.indices.reserve(local.indices.size());
         }
         const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
-        const bool ready = profileTint && stage >= static_cast<std::uint8_t>(C::PlantStage::Mature);
+        const bool ready = condition == world::PlantCondition::Living && profileTint &&
+                           stage >= static_cast<std::uint8_t>(C::PlantStage::Mature);
         for (std::size_t i = 0; i < local.vertices.size(); ++i) {
             const auto& src = local.vertices[i];
             const bool isLeaf = i >= leafStart;
@@ -272,11 +297,11 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
             // plant_procgen.vert/frag, leaving zero for the emissive markers.
             const float u = (isLeaf ? 1.0f : -1.0f) * (1.0f + src.uv.x);
             const bool cue = ready && isLeaf && ((i - leafStart) / 4) % 5 == 4;
-            mesh.vertices.push_back(
-                {rot * (src.pos * scale) + plant.worldPos,
-                 glm::normalize(rot * src.normal),
-                 {u, src.uv.y},
-                 cue ? glm::vec3(0.93f, 0.55f, 0.09f) : (isLeaf ? leaf : bark)});
+            mesh.vertices.push_back({rot * (src.pos * scale) + plant.worldPos,
+                                     glm::normalize(rot * src.normal),
+                                     {u, src.uv.y},
+                                     cue ? glm::vec3(0.93f, 0.55f, 0.09f)
+                                         : Conditioned(isLeaf ? leaf : bark, condition)});
         }
         for (const auto index : local.indices)
             mesh.indices.push_back(base + index);
@@ -308,7 +333,8 @@ PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
                 plant.sun,
                 plant.season,
                 plant.useProfile ? &plant.tint : nullptr,
-                plant.authored);
+                plant.authored,
+                plant.condition);
     return result;
 }
 

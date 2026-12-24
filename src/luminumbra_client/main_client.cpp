@@ -137,6 +137,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
+#include "luminumbra_common/world/LivingDanger.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
@@ -2721,13 +2722,19 @@ int main(int argc, char* argv[]) {
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
     Luminumbra::world::Hearths hearths;
-    Luminumbra::world::BodyNeedsModule body_needs(hearths);
+    Luminumbra::world::LivingDanger living_danger;
+    Luminumbra::world::BodyNeedsModule body_needs(hearths, living_danger);
     g_app.hud.game->hearths = &hearths;
     if (!g_app.components.Register(
             {.component = std::string(Luminumbra::world::Hearths::kComponent),
              .state = &g_app.hearthLooks,
              .lights = &Luminumbra::Client::App::HearthLooks::Lights}))
         LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
+    if (!g_app.components.Register(
+            {.component = std::string(Luminumbra::world::LivingDanger::kComponent),
+             .state = &g_app.wildfireLooks,
+             .lights = &Luminumbra::Client::App::WildfireLooks::Lights}))
+        LUMINUMBRA_CORE_ERROR("Burning plants have no light: another adapter already draws them");
     Luminumbra::Client::ActiveSession gameSession;
     Luminumbra::Net::ServerBrowser serverBrowser;
     // Null unless LUMIN_PLAY_TOGETHER switches hosting and joining on.
@@ -2919,6 +2926,7 @@ int main(int argc, char* argv[]) {
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
             !hearths.Register(*gameSession, package_error) ||
+            !living_danger.Register(*gameSession, package_error) ||
             !body_needs.Register(*gameSession, package_error) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
@@ -6654,6 +6662,11 @@ int main(int argc, char* argv[]) {
                                      gameSession->GetSimulationTickCount(),
                                      g_camera->Position,
                                      g_systemConfig.user().reduced_motion);
+            g_app.wildfireLooks.Update(std::as_const(*gameSession).GetRegistry(),
+                                       gameSession->GetSimulationTickCount(),
+                                       g_camera->Position,
+                                       gameSession->GetWeatherSystem(),
+                                       g_systemConfig.user().reduced_motion);
             g_app.components.Present(gameSession->RegisteredComponents(),
                                      std::as_const(*gameSession).GetRegistry(),
                                      renderPipeline.light_submissions(),
@@ -8151,6 +8164,7 @@ int main(int argc, char* argv[]) {
                                              rb_foliage_ms);
                     }
                     g_app.hearthLooks.OfferEffects(g_app.effectAnchors);
+                    g_app.wildfireLooks.OfferEffects(g_app.effectAnchors);
                     // Ambient atmosphere particles: a soft drift of pollen/dust motes
                     // around the player. Spawned once; its origin follows the camera
                     // each frame so the motes are always present as you explore.
