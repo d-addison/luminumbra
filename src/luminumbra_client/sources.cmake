@@ -290,6 +290,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WildfireLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp

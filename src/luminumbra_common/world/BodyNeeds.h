@@ -26,6 +26,7 @@
 namespace Luminumbra::world {
 
 class Hearths;
+class LivingDanger;
 
 inline constexpr std::uint32_t kFullNeed = 1'000'000;
 
@@ -100,6 +101,8 @@ public:
 
     // The hearths must outlive this object and be registered before it.
     explicit BodyNeedsModule(const Hearths& hearths);
+    // Burning plants warm a body as a hearth does. The same rules hold for `danger`.
+    BodyNeedsModule(const Hearths& hearths, const LivingDanger& danger);
     BodyNeedsModule(const BodyNeedsModule&) = delete;
     BodyNeedsModule& operator=(const BodyNeedsModule&) = delete;
 
@@ -146,6 +149,7 @@ private:
     [[nodiscard]] std::uint32_t FireAt(const glm::vec3& feet, const Probe& probe) const;
 
     const Hearths& m_hearths;
+    const LivingDanger* m_danger = nullptr;
     std::vector<BodyNeedsRecord> m_people;
 };
 

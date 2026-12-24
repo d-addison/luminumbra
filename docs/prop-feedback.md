@@ -119,6 +119,23 @@ Commands run at the next tick in order, so the second player to reach for the
 last log is refused. Session commands do not name the player, so the simulation
 does not check who stands beside the hearth. Run `hearths_test`.
 
+### Fire and sickness among plants
+
+`world/LivingDanger.h` runs the fire and disease systems on the live plants. It
+registers between the hearths and the body needs, in the same three hosts.
+`danger.wildfire 1` lets lightning light plants and lets fire spread, and `0`
+stops both and puts every fire out. The rule belongs to the world, is saved with
+it and is off in a new one.
+
+Plants carry fuel only while a strike or a burning neighbour can reach them. Wet
+ground and lasting rain keep them from catching and put them out. At most 128
+plants carry fuel, and a fire stops spreading once 256 are burning or burnt. A
+burnt plant stands for a day and then resprouts. Sickness starts by itself in
+crowded or wet patches; plants always recover from it while the rule is off.
+
+Only simulated plants take part, not decorative ground cover. Run
+`living_danger_test`.
+
 ### Warmth, wetness and food
 
 `world/BodyNeeds.h` keeps three values for each avatar body. It is a session

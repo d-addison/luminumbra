@@ -911,6 +911,8 @@ public:
     // Read-only diagnostics of the live legacy foliage grids.
     [[nodiscard]] const luminumbra::foliage::SoilGrid* GetFoliageSoilGrid() const;
     [[nodiscard]] const luminumbra::foliage::IrrigationGrid* GetFoliageIrrigationGrid() const;
+    // Water in the ground at a place, 0..1000, with or without active regions.
+    [[nodiscard]] std::int32_t GetFoliageMoisture(const Vec3& position) const;
 
     // Observational candidate size during a tick; never persisted or hashed.
     [[nodiscard]] std::size_t GetRegionalFieldCandidatePageCount() const {

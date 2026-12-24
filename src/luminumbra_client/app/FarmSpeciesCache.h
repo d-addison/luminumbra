@@ -4,6 +4,7 @@
 #include "HearthLook.h"
 #include "HearthSounds.h"
 #include "HearthUse.h"
+#include "WildfireLook.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
@@ -87,6 +88,7 @@ struct HudGameState {
     // How the hearths of the shown world look.
     HearthLooks hearthLooks;
     HearthDraws hearthDraws;
+    WildfireLooks wildfireLooks; // its burning plants
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;

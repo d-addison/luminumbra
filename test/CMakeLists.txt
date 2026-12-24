@@ -4072,6 +4072,13 @@ target_compile_definitions(body_needs_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(body_needs_test)
 
+add_executable(living_danger_test common/LivingDanger_test.cpp)
+target_include_directories(living_danger_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(living_danger_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(living_danger_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(living_danger_test)
+
 add_executable(hearth_use_test
     client/hearth_use_test.cpp
     ../src/luminumbra_client/app/HearthUse.cpp)
@@ -4079,7 +4086,9 @@ target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_clie
 target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
 luminumbra_configure_first_party_target(hearth_use_test)
 
-add_executable(hearth_look_test client/hearth_look_test.cpp)
+add_executable(hearth_look_test
+    client/hearth_look_test.cpp
+    client/wildfire_look_test.cpp)
 target_include_directories(hearth_look_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)

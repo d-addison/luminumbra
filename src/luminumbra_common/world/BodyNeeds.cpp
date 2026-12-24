@@ -4,6 +4,7 @@
 #include "../systems/WeatherSystem.h"
 #include "GameSession.h"
 #include "Hearths.h"
+#include "LivingDanger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -307,17 +308,26 @@ BodyNeedsModule::Admit(const body::BodyKey& key, std::span<const Person> people,
     return &*m_people.insert(place, BodyNeedsRecord{.key = key, .needs = {}});
 }
 
+BodyNeedsModule::BodyNeedsModule(const Hearths& hearths, const LivingDanger& danger)
+    : BodyNeedsModule(hearths) {
+    m_danger = &danger;
+}
+
 std::uint32_t BodyNeedsModule::FireAt(const glm::vec3& feet, const Probe& probe) const {
     std::uint32_t warmth = 0;
-    for (const auto& hearth : m_hearths.All()) {
-        const glm::vec3 fire = hearth.Position();
-        const std::uint32_t reach = BodyNeedsRules::FireWarmth(
-            Hearths::Rules().Read(hearth.bed).heat_milli, DistanceSquaredMm(fire, feet));
+    const auto feel = [&](const glm::vec3& fire, std::uint32_t heat_milli) {
+        const std::uint32_t reach =
+            BodyNeedsRules::FireWarmth(heat_milli, DistanceSquaredMm(fire, feet));
         // The ray last: only a fire that would warm more than the ones before costs one.
         if (reach > warmth && !probe.blocked(fire + glm::vec3(0.0f, kFlameRise, 0.0f),
                                              feet + glm::vec3(0.0f, kChest, 0.0f)))
             warmth = reach;
-    }
+    };
+    for (const auto& hearth : m_hearths.All())
+        feel(hearth.Position(), Hearths::Rules().Read(hearth.bed).heat_milli);
+    if (m_danger)
+        for (const auto& fire : m_danger->Fires())
+            feel(fire.position, fire.heat_milli);
     return warmth;
 }
 

@@ -2733,6 +2733,8 @@ int main(int argc, char* argv[]) {
     Luminumbra::world::ScriptPackages script_packages;
     if (!g_app.components.Register(g_app.hud.game->hearthLooks.Presentation()))
         LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
+    if (!g_app.components.Register(g_app.hud.game->wildfireLooks.Presentation()))
+        LUMINUMBRA_CORE_ERROR("Burning plants have no light: another adapter already draws them");
     Luminumbra::Client::ActiveSession gameSession;
     Luminumbra::Net::ServerBrowser serverBrowser;
     // Null unless LUMIN_PLAY_TOGETHER switches hosting and joining on.
@@ -6670,6 +6672,11 @@ int main(int argc, char* argv[]) {
                                                gameSession->GetSimulationTickCount(),
                                                g_camera->Position,
                                                g_systemConfig.user().reduced_motion);
+            g_app.hud.game->wildfireLooks.Update(std::as_const(*gameSession).GetRegistry(),
+                                                 gameSession->GetSimulationTickCount(),
+                                                 g_camera->Position,
+                                                 gameSession->GetWeatherSystem(),
+                                                 g_systemConfig.user().reduced_motion);
             g_app.components.Present(gameSession->RegisteredComponents(),
                                      std::as_const(*gameSession).GetRegistry(),
                                      renderPipeline.light_submissions(),
@@ -8167,6 +8174,7 @@ int main(int argc, char* argv[]) {
                                              rb_foliage_ms);
                     }
                     g_app.hud.game->hearthLooks.OfferEffects(g_app.effectAnchors);
+                    g_app.hud.game->wildfireLooks.OfferEffects(g_app.effectAnchors);
                     // Ambient atmosphere particles: a soft drift of pollen/dust motes
                     // around the player. Spawned once; its origin follows the camera
                     // each frame so the motes are always present as you explore.

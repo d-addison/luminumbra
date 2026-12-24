@@ -12,6 +12,7 @@
 // binds it to WeatherSystem + SHIELD_WorldSystem; a test binds a pure function).
 
 #include "../ai/Evolution.h"
+#include "../components/CombustionComponents.h" // burnt plants stop growing
 #include "../components/CoreComponents.h"
 #include "../components/DiseaseComponents.h" // blight saps growth (opt-in PlantHealthComponent)
 #include "../components/PlantComponents.h"
@@ -42,6 +43,14 @@ inline std::uint64_t RequirePlantSimulationId(const entt::registry& registry, en
     if (!identity || !::Luminumbra::simulation::IsValidSimulationId(identity->id))
         throw std::runtime_error("Missing or invalid plant simulation identity");
     return identity->id;
+}
+
+// Burnt, or killed by disease. Such a plant stands, but does not grow, ripen or yield.
+inline bool PlantStandsDead(const entt::registry& registry, entt::entity plant) {
+    const auto* fuel = registry.try_get<const Comp::CombustibleComponent>(plant);
+    const auto* health = registry.try_get<const Comp::PlantHealthComponent>(plant);
+    return (fuel && fuel->state() == Comp::BurnState::Burnt) ||
+           (health && health->state == static_cast<std::uint8_t>(Comp::PlantDiseaseState::Dead));
 }
 
 // Eight fixed passes, O(participants), with caller-owned reusable scratch. Both vectors
@@ -225,6 +234,12 @@ RunPlantGrowthSystemOnTick(entt::registry& reg,
 
     for (auto e : ents) {
         auto& growth = view.get<Comp::PlantGrowthComponent>(e);
+        if (PlantStandsDead(reg, e)) {
+            growth.last_tick = current_tick;
+            if (auto* identity = reg.try_get<Comp::PlantRegionComponent>(e))
+                identity->region_stamp = current_tick;
+            continue;
+        }
         const auto& genome = view.get<const Comp::PlantGenomeComponent>(e);
         const auto& tf = view.get<const Comp::TransformComponent>(e);
 
