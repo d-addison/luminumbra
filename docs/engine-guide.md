@@ -504,7 +504,12 @@ changed. A client that joins late gets all of them. On the client, give
 `ReplicationClient::components()` the session's registry. After a new state arrives, pass
 its blocks to `ComponentRegistry::Restore` with `ComponentScope::Required`. If the two
 sides registered different components, the receiver reports an error and applies
-nothing; leave the session then. The composed client and server do not call these yet.
+nothing; leave the session then. A malformed or oversized packet has the same effect.
+
+`ServerWorldRunner` broadcasts after each tick. If a component cannot be encoded, the run
+stops with a fault. The network clients in the composed game show bodies only and keep no
+session, so they do not restore components. A player who joins a hosted session gets
+components in the checkpoint and simulates them from there.
 
 The session copies the codecs, but the module owns `state` and the functions. Keep both
 alive until `UnregisterModule` returns `Ok`. It returns `Busy` while a background save,

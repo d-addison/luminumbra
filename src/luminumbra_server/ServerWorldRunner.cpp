@@ -1601,6 +1601,18 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             m_continuationOptions.owner_continuation ? m_ownerStreamTick
             : m_session->ActiveRegionsEnabled()      ? m_session->GetSimulationTickCount()
                                                      : report.ticks_executed;
+        // Peers that simulate the world themselves get components from their checkpoint. These
+        // clients only see what the server sends.
+        std::string component_error;
+        m_replication.BroadcastComponents(simulation_tick,
+                                          m_session->RegisteredComponents(),
+                                          m_session->GetRegistry(),
+                                          component_error);
+        if (!component_error.empty()) {
+            report.region_fault = true;
+            report.region_fault_message = "Component replication failed: " + component_error;
+            break;
+        }
 
         // Supply the simulation tick to the activation queue so dispatched
         // batches receive deterministic due ticks.

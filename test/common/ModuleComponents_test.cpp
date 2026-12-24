@@ -15,6 +15,8 @@
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
@@ -640,6 +642,91 @@ TEST(ComponentReplicationTest, ARefusedValueKeepsTheLastGoodState) {
     warmth[1] = "bad";
     EXPECT_EQ(server.BroadcastComponents(3, server_registry, entities, error), 0u);
     EXPECT_FALSE(error.empty());
+}
+
+// One valid packet that is cut into frames of `limit` bytes.
+std::vector<std::vector<std::uint8_t>> ComponentFrames(Values& values, std::size_t limit) {
+    const auto registry = Registry({Codec(values, "camp.warmth")});
+    auto state = std::make_shared<N::ComponentState>();
+    state->schema = registry.Schema(ComponentScope::Required);
+    std::string error;
+    const entt::registry entities;
+    EXPECT_TRUE(registry.Encode(entities, ComponentScope::Required, state->bytes, error)) << error;
+    EXPECT_TRUE(Luminumbra::DecodeComponentBlocks(state->bytes, state->blocks, error)) << error;
+    N::ComponentSender sender;
+    sender.Update(1, state);
+    std::vector<std::vector<std::uint8_t>> frames;
+    for (auto frame = sender.Frame(limit); !frame.empty(); frame = sender.Frame(limit)) {
+        sender.FrameSent(frame.size());
+        frames.push_back(std::move(frame));
+    }
+    return frames;
+}
+
+TEST(ComponentReplicationTest, DamagedDataIsRefusedAndNeverApplied) {
+    Values sent{{1, "warm"}, {2, "hot"}};
+    Values own;
+    const auto registry = Registry({Codec(own, "camp.warmth")});
+    const auto whole = ComponentFrames(sent, 64 * 1024);
+    ASSERT_EQ(whole.size(), 1u);
+    const auto refused = [&](const std::vector<std::uint8_t>& frame) {
+        N::ComponentReceiver receiver;
+        receiver.SetRegistry(registry);
+        receiver.Receive(frame);
+        const bool latched = !receiver.error().empty();
+        receiver.Receive(whole.front());
+        return latched && receiver.blocks().empty() && receiver.sequence() == 0;
+    };
+    // Cut the frame itself, then a packet inside a well-formed frame.
+    const std::vector<std::uint8_t> packet(whole.front().begin() +
+                                               static_cast<std::ptrdiff_t>(N::kSliceHeaderBytes),
+                                           whole.front().end());
+    for (std::size_t size = 0; size < whole.front().size(); ++size) {
+        SCOPED_TRACE(size);
+        EXPECT_TRUE(refused(
+            {whole.front().begin(), whole.front().begin() + static_cast<std::ptrdiff_t>(size)}));
+    }
+    for (std::size_t size = 1; size < packet.size(); ++size) {
+        SCOPED_TRACE(size);
+        const std::vector<std::uint8_t> cut(packet.begin(),
+                                            packet.begin() + static_cast<std::ptrdiff_t>(size));
+        EXPECT_TRUE(refused(N::EncodeComponentFrame(cut, 0, 64 * 1024)));
+    }
+    auto longer = packet;
+    longer.push_back(0);
+    EXPECT_TRUE(refused(N::EncodeComponentFrame(longer, 0, 64 * 1024)));
+    // A length field that claims far more than arrived.
+    auto huge = packet;
+    std::fill_n(huge.begin() + 16, 4, std::uint8_t{0xff});
+    EXPECT_TRUE(refused(N::EncodeComponentFrame(huge, 0, 64 * 1024)));
+    // A last slice without a first one.
+    const auto parts = ComponentFrames(sent, N::kSliceHeaderBytes + 32);
+    ASSERT_GT(parts.size(), 1u);
+    EXPECT_TRUE(refused(parts.back()));
+
+    N::ComponentReceiver receiver;
+    receiver.SetRegistry(registry);
+    for (const auto& part : parts)
+        receiver.Receive(part);
+    EXPECT_TRUE(receiver.error().empty()) << receiver.error();
+    EXPECT_EQ(receiver.sequence(), 1u);
+}
+
+TEST(ComponentReplicationTest, AnEndlessPacketStopsAtTheLimit) {
+    constexpr std::size_t kPiece = 1024 * 1024;
+    // The first piece opens a packet. The second one, repeated, never closes it.
+    const std::vector<std::uint8_t> packet(3 * kPiece, 0);
+    const auto first = N::EncodeComponentFrame(packet, 0, N::kSliceHeaderBytes + kPiece);
+    const auto next = N::EncodeComponentFrame(packet, kPiece, N::kSliceHeaderBytes + kPiece);
+    N::ComponentReceiver receiver;
+    receiver.Receive(first);
+    std::size_t received = kPiece;
+    while (receiver.error().empty() && received <= 2 * N::kMaxComponentPacketBytes) {
+        receiver.Receive(next);
+        received += kPiece;
+    }
+    EXPECT_NE(receiver.error().find("oversized"), std::string::npos);
+    EXPECT_LE(received, N::kMaxComponentPacketBytes + kPiece);
 }
 
 } // namespace
