@@ -3469,8 +3469,9 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
-    // uniform, story state, baked wear path, and the brushed finish isotropic fallback at UV poles.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x4a22985ed1fadfaaull);
+    // uniform, story state, baked wear path, the brushed finish isotropic fallback at UV poles and
+    // settled snow.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x1608ebf7a2f07a6full);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

@@ -3960,6 +3960,7 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
         ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
     auto& frame = m_surfaceWeather;
     frame.Prepare(weather.surface, weather.wetness);
+    frame.snow_cover = m_snowCover;
     auto& local = frame.local;
     local.roof = glm::vec4(0);
     if (!weather.surface.tick && weather.wetness <= 0.0f && m_snowCover <= .001f)

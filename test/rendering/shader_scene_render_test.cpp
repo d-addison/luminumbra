@@ -1014,6 +1014,32 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     constexpr auto roof = std::to_array<float>({5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5});
     glUniformMatrix4fv(glGetUniformLocation(program, "u_surfaceHeights"), 1, GL_FALSE, roof.data());
     EXPECT_EQ(tile(1, 1, 1, 1), dry);
+    // #2750: snow settles on open, level props only, and hides bare metal and finish.
+    const auto readTarget = [&](GLenum buffer) {
+        glReadBuffer(buffer);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        return result;
+    };
+    const auto bareSide = tile(0, 1, 0, 0);
+    glUniform1f(Uniform("u_snowCover"), 1);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry) << "a roof keeps props bare";
+    glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), bareSide) << "walls stay bare";
+    const auto metal = readTarget(GL_COLOR_ATTACHMENT3)[0];
+    EXPECT_GT(metal, 0.0f);
+    const auto snowy = tile(1, 1, 0, 0);
+    EXPECT_NEAR(snowy[0], .88f, 1e-3f);
+    EXPECT_NEAR(snowy[2], .96f, 1e-3f);
+    EXPECT_NEAR(snowy[3], .95f, 1e-3f);
+    EXPECT_NEAR(readTarget(GL_COLOR_ATTACHMENT3)[0], 0.0f, 1e-3f);
+    glUniform1f(Uniform("u_snowCover"), .25f);
+    const auto dusting = tile(1, 1, 0, 0);
+    EXPECT_GT(dusting[0], dry[0]);
+    EXPECT_LT(dusting[0], snowy[0]);
+    glUniform1f(Uniform("u_snowCover"), 0);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();

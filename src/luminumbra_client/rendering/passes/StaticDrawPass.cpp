@@ -203,6 +203,7 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
         // The batch binds its program before this per-draw callback.
         if (first_draw) {
             UploadSurfaceWeather(shader, surface, "matte_dielectric");
+            shader.setFloat("u_snowCover", surface ? surface->snow_cover : 0.0f);
             first_draw = false;
         }
         if (surface)

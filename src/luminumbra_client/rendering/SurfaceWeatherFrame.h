@@ -20,6 +20,7 @@ struct SurfaceWeatherFrame {
     glm::vec3 grid{0};
     glm::mat4 film{0}, pores{0}, dust{0}, moss{0};
     LocalPrecipitation local;
+    float snow_cover = 0.0f; // settled snow on open, level surfaces, 0 to 1
 
     [[nodiscard]] glm::vec4 Profile(std::string_view id, bool metallic = false) const {
         const auto it = profiles.find(id);

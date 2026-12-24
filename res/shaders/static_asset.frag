@@ -25,6 +25,7 @@ uniform int u_matlibEntry; // One-based. Zero selects the original 2D samplers.
 uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform bool u_mipDebug = false;
+uniform float u_snowCover = 0.0; // the lighting pass snows only surfaces without authored data
 uniform float u_firstMip;
 uniform sampler2D u_metallicRoughness;
 uniform sampler2D u_normalMap;
@@ -193,6 +194,12 @@ void main() {
     applySurfaceWeather(gAlbedoRoughness, worldPosition,
                         normalize(worldNormal).y * (u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0),
                         ao, u_surfaceResponse, 1.0, false);
+    // Same colour, slope and roof rules as snow on the ground in lighting_pass.frag.
+    float snow = u_snowCover > 0.001 ? localSnowCover(u_snowCover, worldPosition, normal.y) : 0.0;
+    if (snow > 0.0) {
+        gAlbedoRoughness = mix(gAlbedoRoughness, vec4(0.88, 0.91, 0.96, 0.95), snow);
+        gMetallicAO.x *= 1.0 - snow;
+    }
     if (u_mipDebug) {
         float mip = sharedTile ? (u_matlibStrip.y < 1.0 ? 0.0
                                                          : textureQueryLod(u_matlibBase, rawUv).x)
@@ -205,7 +212,8 @@ void main() {
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.
-    if (u_finishKind != 0) writeFinish(normal);
+    // Under settled snow the coat, film or sheen is buried.
+    if (u_finishKind != 0 && snow < 0.5) writeFinish(normal);
     if (u_mask != 0 && base.a < u_alphaCutoff) discard;
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
