@@ -323,6 +323,7 @@ uint32_t ParticlePass::add_emitter(const std::filesystem::path& json_path,
         data.wind_response = doc.value("wind_response", 0.0f);
         data.streak_aspect = std::max(1.0f, doc.value("streak_aspect", 1.0f));
         data.impact_splash = doc.value("impact_splash", false);
+        data.lit_dust = doc.value("shading", std::string()) == "lit_dust";
         data.impact_plane_y = doc.value("impact_plane_y", 0.0f);
         data.loaded = true;
     } catch (const std::exception& e) {
@@ -397,12 +398,18 @@ void ParticlePass::release_slot(std::size_t slot) {
     particle.has_prev_pos = false;
     m_active_slots->erase(slot);
     --m_quota.of(particle.category).live;
+    if (particle.category == ParticleCategory::Ambient) {
+        --m_quota.ambient_live[particle.ambient_scope];
+    }
 }
 
-std::size_t ParticlePass::claim_slot(ParticleCategory category, uint32_t remaining) {
+std::size_t ParticlePass::claim_slot(ParticleCategory category,
+                                     uint32_t remaining,
+                                     AmbientScope ambient_scope) {
     auto& usage = m_quota.of(category);
     // Authored content has no reserve to exhaust: at capacity it recycles itself.
-    if (category != ParticleCategory::Authored && usage.live >= particle_category_cap(category)) {
+    if ((category != ParticleCategory::Authored && usage.live >= particle_category_cap(category)) ||
+        (category == ParticleCategory::Ambient && m_quota.biome_full(ambient_scope))) {
         m_quota.refuse(category, remaining, EffectRefusalReason::EffectParticleQuotaExceeded);
         return kMaxInstances;
     }
@@ -434,6 +441,10 @@ std::size_t ParticlePass::claim_slot(ParticleCategory category, uint32_t remaini
     particle.alive = true;
     particle.has_prev_pos = false;
     particle.category = category;
+    if (category == ParticleCategory::Ambient) {
+        particle.ambient_scope = ambient_scope;
+        ++m_quota.ambient_live[ambient_scope];
+    }
     m_active_slots->insert(slot);
     ++usage.live;
     ++usage.accepted;
@@ -590,7 +601,8 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
 
 void ParticlePass::follow_rain_ground(const glm::vec3& camera_position,
                                       const ImpactSurface::Sampler& sample) {
-    const auto rain = std::ranges::find(m_active_emitters, m_precip_emitters[0], &ActiveEmitter::id);
+    const auto rain =
+        std::ranges::find(m_active_emitters, m_precip_emitters[0], &ActiveEmitter::id);
     if (rain == m_active_emitters.end() || rain->spawn_scale <= 0.0f) {
         return;
     }
@@ -833,7 +845,8 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
     origin.y += emitter.landing_offset_y;
     m_quota.of(emitter.category).requested += static_cast<uint32_t>(to_spawn);
     for (int i = 0; i < to_spawn; ++i) {
-        const auto slot = claim_slot(emitter.category, static_cast<uint32_t>(to_spawn - i));
+        const auto slot = claim_slot(
+            emitter.category, static_cast<uint32_t>(to_spawn - i), emitter.ambient_scope);
         if (slot == kMaxInstances) {
             return;
         }
@@ -1022,7 +1035,7 @@ void ParticlePass::update(float dt) {
         const float angle_norm =
             std::clamp(rotation * (1.0f / 3.14159265358979323846f), -1.0f, 1.0f);
         // Dust has a radial mask, so its orientation does not affect scattering.
-        rec.rotation = p.emitter_index == m_ambient_emitter_index
+        rec.rotation = p.emitter_index == m_ambient_emitter_index || emitter.data.lit_dust
                            ? std::numeric_limits<int8_t>::min()
                            : static_cast<int8_t>(std::lround(angle_norm * 127.0f));
         // The authored shutter-length aspect follows projected fall velocity.
