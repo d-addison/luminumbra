@@ -26,6 +26,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -162,7 +163,12 @@ public:
         return waiting;
     }
 
+    const body::BodyState* Predicted() const override {
+        return predicted ? &*predicted : nullptr;
+    }
+
     bool active = true;
+    std::optional<body::BodyState> predicted;
     std::uint32_t next = 41;
     Look waiting;
     std::vector<body::PollInput> polls;
@@ -226,6 +232,41 @@ TEST(BodyHostCutover, RemoteBody) {
     world.player().reset();
     EXPECT_FALSE(guest->Follow());
     EXPECT_EQ(LocalBodySession::CreateRemote(world.session(), camera, remote, error), nullptr);
+}
+
+// Red: a joined player waits a round trip before the view moves, or a prediction changes the
+// commands. Green: the view shows the predicted body and still counts from the confirmed one.
+TEST(BodyHostCutover, RemoteBodyShowsItsPrediction) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    WatchedBody remote(world.session());
+    Camera camera(glm::vec3(0.0f));
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    guest->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+
+    world.Tick();
+    remote.predicted = world.state();
+    remote.predicted->position_mm[0] += 300;
+    remote.predicted->ledger.last_command_sequence += 4;
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_EQ(guest->State().position_mm[0], world.state().position_mm[0] + 300);
+    EXPECT_FALSE(remote.polls.empty()) << "a command leaves for every tick";
+    const auto sent = remote.polls.size();
+    guest->Present(0.0f);
+    const float before = camera.Position.x;
+    guest->Present(1.0f / 60.0f);
+    guest->Present(1.0f / 60.0f);
+    EXPECT_NEAR(camera.Position.x - before, 0.3f, 0.05f) << "over one tick, not at once";
+
+    // Without a prediction the view goes back to the body itself.
+    remote.predicted.reset();
+    world.Tick();
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_EQ(guest->State().position_mm, world.state().position_mm);
+    EXPECT_GT(remote.polls.size(), sent);
 }
 
 // The spawn reads the live ground. An anchor a little inside it is lifted, open

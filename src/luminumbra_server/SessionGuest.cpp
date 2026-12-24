@@ -173,6 +173,7 @@ body::IntentCapture* SessionGuest::Input() {
         m_wish.reset();
         m_look = {};
         m_looks.clear();
+        m_forecast.Reset();
         return nullptr;
     }
     const auto& state = entry->ledger.state();
@@ -190,6 +191,7 @@ body::IntentCapture* SessionGuest::Input() {
         m_sent.clear();
         m_look = {};
         m_looks.clear();
+        m_forecast.Reset();
     }
     return &*m_input;
 }
@@ -216,14 +218,33 @@ bool SessionGuest::Capture(body::IntentCapture& input, const body::PollInput& po
 }
 
 SessionGuest::Look SessionGuest::unapplied_look() const {
-    auto sum = m_look;
     const auto* entry = body();
+    return entry ? LookAfter(entry->ledger.state().ledger.last_command_sequence) : m_look;
+}
+
+SessionGuest::Look SessionGuest::forecast_look() const {
+    const auto* state = forecast();
+    return state ? LookAfter(state->ledger.last_command_sequence) : unapplied_look();
+}
+
+SessionGuest::Look SessionGuest::LookAfter(std::uint32_t sequence) const {
+    auto sum = m_look;
     for (const auto& sent : m_looks)
-        if (entry && sent.sequence > entry->ledger.state().ledger.last_command_sequence) {
+        if (sent.sequence > sequence) {
             sum.yaw += sent.look.yaw;
             sum.pitch += sent.look.pitch;
         }
     return sum;
+}
+
+const body::BodyState* SessionGuest::forecast() const {
+    const auto* entry = phase() == Net::SessionJoinPhase::Active ? body() : nullptr;
+    const auto* state = entry ? m_forecast.shown() : nullptr;
+    const auto* real = entry ? &entry->ledger.state() : nullptr;
+    return state && state->tick == real->tick && state->session_epoch == real->session_epoch &&
+                   state->control_epoch == real->control_epoch
+               ? state
+               : nullptr;
 }
 
 // One command per tick of the world, for the tick after it. The host is already further, and
@@ -278,6 +299,11 @@ void SessionGuest::SendInput() {
             : ServerWorldRunner::EncodeSessionInput(m_requests->actions.front(), m_sent));
     if (prediction)
         (void)prediction->RecordInput(m_sent.back());
+    const auto& state = ledger.state();
+    m_forecast.Update(
+        state, m_sent.back(), [this, &state](std::span<const body::BodyIntentV1> commands) {
+            return m_world->Session()->ForecastBody(state.key, commands);
+        });
 }
 
 bool SessionGuest::Do(world::SessionActionKind kind, const Vec3& aim, std::uint32_t subject) {

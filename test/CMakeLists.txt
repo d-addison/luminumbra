@@ -728,6 +728,7 @@ add_executable(runtime_join_test
     common/SessionRecord_test.cpp
     common/SessionWorldRunner_test.cpp
     common/SessionHost_test.cpp
+    ../src/luminumbra_server/GuestForecast.cpp
     ../src/luminumbra_server/SessionGuest.cpp
     ../src/luminumbra_server/SessionHost.cpp
 )

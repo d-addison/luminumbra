@@ -714,7 +714,11 @@ are not resolved.
 - Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
   the client returns with the credential that it saved. After a refused credential the page
   offers to join as a new player.
-- A visited world follows the host's ticks, and other players are plain figures. Digging,
+- A visited world follows the host's ticks, and other players are plain figures. The player's
+  own body is shown ahead of them: `SessionGuest::forecast` steps a copy of it through the
+  commands that the host has not applied yet, 30 at most. A difference from the host fades within
+  half a second, and one over 1 m moves the view at once. The forecast is never part of the
+  world, so it changes no hash. Sounds wait for the host. Digging,
   filling, planting and tending work as at home. The Grab, Throw, Reload and Melee bindings
   pick up, throw, choose a carried item and strike. When the host refuses an action, the player reads why.
 

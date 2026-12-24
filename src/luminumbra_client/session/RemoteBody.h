@@ -18,12 +18,17 @@ public:
     virtual ~RemoteBody() = default;
     // As of the newest tick. Null while the player has none.
     [[nodiscard]] virtual const luminumbra::body::BodyEntry* Body() const = 0;
+    // Body as it will be once the host has applied every command of Act, with the tick of Body.
+    // The view shows it so that moving does not wait for the host. Null when there is none.
+    [[nodiscard]] virtual const luminumbra::body::BodyState* Predicted() const {
+        return nullptr;
+    }
     // The host takes commands now.
     [[nodiscard]] virtual bool Active() const = 0;
     virtual void Act(const luminumbra::body::PollInput& poll) = 0;
     // The sequence that the next accepted edge of Act gets.
     [[nodiscard]] virtual std::uint32_t NextEdge() const = 0;
-    // What Act turned and Body does not show yet.
+    // What Act turned and Predicted, or else Body, does not show yet.
     [[nodiscard]] virtual Look Unapplied() const = 0;
 };
 

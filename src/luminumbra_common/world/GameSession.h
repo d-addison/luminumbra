@@ -1078,6 +1078,12 @@ public:
     [[nodiscard]] const std::shared_ptr<const body::ContinuationPlan>& BodyPlan() const {
         return m_continuationOptions.body_plan;
     }
+    // The states of a composed body after each of `commands`, as if it were alone and the world
+    // stood still. The first command is for the tick after the body's own, whatever tick it
+    // names. Changes no simulation state. Shorter than `commands`, or empty, where the ground
+    // ahead is not readable or a command is not valid.
+    [[nodiscard]] std::vector<body::BodyState>
+    ForecastBody(const body::BodyKey& key, std::span<const body::BodyIntentV1> commands);
     // Checks bodies from an exact save against the restored world. Call it once
     // before the first tick when the plan says `host_checks_scene`. It changes no
     // simulation state. False names the reason, and the caller must not step.

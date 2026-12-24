@@ -105,6 +105,8 @@ private:
     void AfterTick(std::uint64_t tick);
     // Previous and current state, sounds and cover after a tick.
     void Observe(const luminumbra::body::BodyState& state);
+    void Hear(const luminumbra::body::BodyState& state);
+    void ShowRemote(const luminumbra::body::BodyState& state);
     void GatherCover();
     [[nodiscard]] bool SendRemote(const luminumbra::body::BodyIntentV1& intent);
     [[nodiscard]] float TickShare(float seconds);

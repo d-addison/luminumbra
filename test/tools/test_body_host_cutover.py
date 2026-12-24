@@ -25,9 +25,10 @@ SERVER = "luminumbra_server/ServerWorldRunner.cpp"
 HOSTING = "luminumbra_server/ServerWorldSession.cpp"
 STEP = re.compile(r"\bStepBodies\s*\(\s*(?!BodyRegistry\s*&)")
 # One authority step, one prediction replay, transactions on scratch copies, and
-# the QA capture stage, which steps a private registry no session can see.
+# the QA capture stage, which steps a private registry no session can see. The
+# session's second call is ForecastBody, which steps a local registry for the view.
 STEPPERS = {
-    SESSION: 1,
+    SESSION: 2,
     "luminumbra_common/net/BodyPrediction.cpp": 1,
     "luminumbra_common/body/BodyCustody.cpp": 1,
     "luminumbra_common/body/ProfileEpoch.cpp": 1,

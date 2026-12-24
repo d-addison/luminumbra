@@ -148,8 +148,10 @@ bool LocalBodySession::Follow() {
             m_remoteEdges.clear();
         const auto dt = static_cast<float>(m_session.GetSimulationClock().fixed_dt());
         m_sinceTick = std::clamp(m_sinceTick - dt, 0.0f, dt);
-        Observe(state);
-        m_host->Resync(m_current);
+        Hear(state);
+        ShowRemote(state);
+        // Commands count from what the host has confirmed.
+        m_host->Resync(state);
         // The held controls stay in the capture until the host listens again.
         if (m_remote->Active())
             (void)m_host->Dispatch(m_current.tick + 1,
@@ -158,6 +160,21 @@ bool LocalBodySession::Follow() {
     const auto look = m_remote->Unapplied();
     m_host->SetUnapplied(look.yaw, look.pitch);
     return true;
+}
+
+void LocalBodySession::ShowRemote(const body::BodyState& state) {
+    // Farther than any body gets in the ticks of one frame.
+    constexpr std::int64_t kJumpMm = 2000;
+    const auto* predicted = m_remote->Predicted();
+    const auto& shown = predicted ? *predicted : state;
+    bool near = state.session_epoch == m_current.session_epoch;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto step = shown.position_mm[axis] - m_current.position_mm[axis];
+        near = near && step <= kJumpMm && step >= -kJumpMm;
+    }
+    m_previous = near ? m_current : shown;
+    m_current = shown;
+    GatherCover();
 }
 
 bool LocalBodySession::SendRemote(const body::BodyIntentV1& intent) {
@@ -296,10 +313,14 @@ void LocalBodySession::AfterTick(std::uint64_t) {
 void LocalBodySession::Observe(const body::BodyState& state) {
     m_previous = state.tick == m_current.tick + 1 ? m_current : state;
     m_current = state;
-    auto heard = m_timeline.Observe({&m_current, 1});
+    Hear(state);
+    GatherCover();
+}
+
+void LocalBodySession::Hear(const body::BodyState& state) {
+    auto heard = m_timeline.Observe({&state, 1});
     m_sounds.play.insert(m_sounds.play.end(), heard.play.begin(), heard.play.end());
     m_sounds.fade.insert(m_sounds.fade.end(), heard.fade.begin(), heard.fade.end());
-    GatherCover();
 }
 
 void LocalBodySession::GatherCover() {

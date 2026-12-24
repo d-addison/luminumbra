@@ -6698,6 +6698,76 @@ void GameSession::HoldUnsteppedBipeds(std::uint64_t tick) {
     }
 }
 
+std::vector<body::BodyState>
+GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIntentV1> commands) {
+    std::vector<body::BodyState> states;
+    const auto* participant = FindBodyParticipant(key);
+    const auto* real = m_bodyRoster.Find(key);
+    if (commands.empty() || !participant || !participant->biped || !real || !m_physicsSystem) {
+        return states;
+    }
+    // The view of the newest tick still shows the ground. After an edit it does not.
+    auto token = static_cast<body::OwnerToken>(std::ranges::find(m_bodyViewOwners, key) -
+                                               m_bodyViewOwners.begin());
+    const auto* view = BodyCollisionView();
+    if (!view || !view->frozen || !BodyMediumView() || token >= m_bodyViewOwners.size()) {
+        const auto& state = real->ledger.state();
+        const auto scene = std::make_unique<body::CandidateSet>();
+        body::WorkBudget work;
+        if (!SampleBodyScene(body::PathBoxOf(state, real->shapes, kBodyGatherMarginMm),
+                             MillimetresToMetres(state.position_mm),
+                             *scene,
+                             work) ||
+            !BodyMediumView()) {
+            return states;
+        }
+        token = 0;
+    }
+    const auto lease = m_bodyView->lease;
+    const auto gather =
+        [&](const body::PathBox& box, body::CandidateSet& set, body::WorkBudget& budget) {
+            body::GatherBox around;
+            around.min = MillimetresToMetres(box.min_mm);
+            around.max = MillimetresToMetres(box.max_mm);
+            return Systems::gather_sweep_candidates(*m_physicsSystem, lease, around, set, budget);
+        };
+    // The modules check that water was read for the tick they step.
+    auto medium = *BodyMediumView();
+    auto label = lease;
+
+    body::BodyRegistry alone;
+    body::BodyEntry copy(real->ledger.state(), real->shapes);
+    copy.ledger = body::IntentLedger(real->ledger.state(), real->ledger.verb_support());
+    copy.profile = real->profile;
+    copy.pending = real->pending;
+    if (!alone.Add(std::move(copy))) {
+        return states;
+    }
+    auto& entry = alone.entries().front();
+    luminumbra::game::BipedRoster bipeds;
+    states.reserve(commands.size());
+    for (auto command : commands) {
+        const auto tick = entry.ledger.next_tick();
+        command.tick = tick;
+        medium.tick = label.tick = tick;
+        medium.content_hash = body::HashMedium(medium);
+        if (entry.ledger.Admit(command).status != body::AdmitStatus::Accepted ||
+            !bipeds.Add(
+                entry, participant->biped, participant->load, medium, label, token, gather)) {
+            break;
+        }
+        body::StepHooks hooks;
+        bipeds.Bind(hooks);
+        const auto step = body::StepBodies(alone, tick, hooks);
+        bipeds.End();
+        if (step.status != body::StepStatus::Published) {
+            break;
+        }
+        states.push_back(entry.ledger.state());
+    }
+    return states;
+}
+
 void GameSession::StepBodyRoster(std::uint64_t tick,
                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     if (m_bodyRoster.empty()) {

@@ -4,6 +4,7 @@
 // follows the host's ticks, and keeps its world while it is disconnected so that a return
 // only needs the ticks it missed.
 
+#include "GuestForecast.h"
 #include "ServerWorldRunner.h"
 #include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/net/SessionJoin.h"
@@ -64,6 +65,12 @@ public:
     // The look of Act, in 1/256 degree, that body() has not turned by yet. A view adds it so
     // that turning does not wait for the host.
     [[nodiscard]] Look unapplied_look() const;
+    // body() as it will be once the host has applied everything sent so far, for a view that
+    // answers at once. It carries the tick of body() and takes corrections back smoothly.
+    // Nothing in the world reads it. Null while the player is not active.
+    [[nodiscard]] const luminumbra::body::BodyState* forecast() const;
+    // The look of Act that forecast() has not turned by yet.
+    [[nodiscard]] Look forecast_look() const;
     // Asks the host for something beyond moving the body. The answer comes with a later tick,
     // through TakeAnswer. False while the player is not active or enough requests wait.
     bool Do(Luminumbra::world::SessionActionKind kind, const Vec3& aim, std::uint32_t subject = 0);
@@ -151,6 +158,7 @@ private:
     [[nodiscard]] luminumbra::body::IntentCapture* Input();
     void SendInput();
     void SettleActions();
+    [[nodiscard]] Look LookAfter(std::uint32_t sequence) const;
     bool Capture(luminumbra::body::IntentCapture& input, const luminumbra::body::PollInput& poll);
 
     ServerWorldRunnerConfig m_config;
@@ -174,6 +182,7 @@ private:
         Look look;
     };
     std::vector<SentLook> m_looks;
+    GuestForecast m_forecast;
     // The first one goes with every input until the world has decided about it.
     struct Requests;
     std::unique_ptr<Requests> m_requests;

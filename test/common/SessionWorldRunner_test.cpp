@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -29,11 +30,13 @@
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
 namespace Commands = Luminumbra::Commands;
 using namespace Luminumbra::Net;
+using Luminumbra::Server::GuestForecast;
 using Luminumbra::Server::ServerWorldRunner;
 using Luminumbra::Server::ServerWorldRunnerConfig;
 using Luminumbra::Server::SessionGuest;
@@ -553,6 +556,161 @@ TEST_F(SessionWorldRunnerTest, AViewCanTurnBeforeTheHostDoes) {
     EXPECT_GT(waited, 0);
     EXPECT_TRUE(settled());
     EXPECT_EQ(guest->body()->ledger.state().pitch, before.pitch - 300);
+}
+
+// Red: walking starts a round trip after the key, or the forecast reaches the guest's world.
+// Green: the forecast moves at once, the body arrives at the same place, and the worlds agree.
+TEST_F(SessionWorldRunnerTest, TheOwnBodyMovesBeforeTheHostAnswers) {
+    ASSERT_NO_FATAL_FAILURE(Host(Config()));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    link->faults.latency = 4;
+    const auto step = [this] {
+        const auto report = host->RunFixedTicks(1);
+        ASSERT_FALSE(report.region_fault) << report.region_fault_message;
+        link->Advance();
+        guest->Poll();
+    };
+    luminumbra::body::PollInput still;
+    ASSERT_TRUE(guest->Act(still));
+    for (int i = 0; i < 90; ++i)
+        ASSERT_NO_FATAL_FAILURE(step());
+    const auto rest = guest->body()->ledger.state().position_mm;
+    ASSERT_NE(guest->forecast(), nullptr);
+    EXPECT_EQ(guest->forecast()->position_mm, rest) << "nothing to predict while standing";
+
+    const auto away = [&rest](const luminumbra::body::BodyState& state) {
+        return std::hypot(static_cast<double>(state.position_mm[0] - rest[0]),
+                          static_cast<double>(state.position_mm[2] - rest[2]));
+    };
+    ASSERT_TRUE(guest->Move(1.0f, 0.0f));
+    int shown_at = -1;
+    int real_at = -1;
+    double largest_step = 0.0;
+    double before = 0.0;
+    for (int i = 0; i < 45; ++i) {
+        ASSERT_NO_FATAL_FAILURE(step());
+        const auto* forecast = guest->forecast();
+        ASSERT_NE(forecast, nullptr);
+        EXPECT_EQ(forecast->tick, guest->body()->ledger.state().tick);
+        const double shown = away(*forecast);
+        largest_step = std::max(largest_step, std::abs(shown - before));
+        before = shown;
+        if (shown_at < 0 && shown > 0.0)
+            shown_at = i;
+        if (real_at < 0 && away(guest->body()->ledger.state()) > 0.0)
+            real_at = i;
+    }
+    ASSERT_GE(shown_at, 0);
+    ASSERT_GE(real_at, 0);
+    EXPECT_LT(shown_at, real_at);
+    EXPECT_LE(shown_at, 2) << "with the first command, not with its answer";
+    EXPECT_LT(largest_step, 300.0) << "no jump while it walks";
+    EXPECT_GT(away(guest->body()->ledger.state()), 1000.0);
+
+    // Both come to rest at the same place, and nothing of it is part of the world.
+    ASSERT_TRUE(guest->Act(still));
+    for (int i = 0; i < 90; ++i)
+        ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_NE(guest->forecast(), nullptr);
+    EXPECT_EQ(guest->forecast()->position_mm, guest->body()->ledger.state().position_mm);
+    ExpectSameTraces(5);
+
+    link->open[1] = false;
+    ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_NO_FATAL_FAILURE(step());
+    EXPECT_EQ(guest->forecast(), nullptr);
+}
+
+// A host of a body that moves 100 mm per command, for the arithmetic alone.
+class GuestForecastTest : public testing::Test {
+protected:
+    GuestForecast forecast;
+    luminumbra::body::BodyState confirmed;
+    std::size_t steps = 0;
+    std::uint32_t sent = 0;
+
+    GuestForecastTest() {
+        confirmed.key = SessionBodyKey(2);
+        confirmed.session_epoch = confirmed.control_epoch = 1;
+        confirmed.tick = 100;
+    }
+    static void Walk(luminumbra::body::BodyState& state, std::uint32_t sequence) {
+        ++state.tick;
+        state.position_mm[0] += 100;
+        state.ledger.last_command_sequence = sequence;
+    }
+    // The host has applied everything but the newest `waiting` commands.
+    void Tick(std::uint32_t waiting) {
+        luminumbra::body::BodyIntentV1 command;
+        command.key = confirmed.key;
+        command.command_sequence = ++sent;
+        const auto applied = sent > waiting ? sent - waiting : 0;
+        if (applied > confirmed.ledger.last_command_sequence)
+            Walk(confirmed, applied);
+        else
+            ++confirmed.tick;
+        forecast.Update(confirmed, command, [this](const auto& commands) {
+            steps = commands.size();
+            std::vector<luminumbra::body::BodyState> states;
+            auto state = confirmed;
+            for (const auto& each : commands) {
+                Walk(state, each.command_sequence);
+                states.push_back(state);
+            }
+            return states;
+        });
+    }
+    std::int64_t Shown() const {
+        return forecast.shown()->position_mm[0];
+    }
+};
+
+TEST_F(GuestForecastTest, AnUndisturbedBodyNeedsNoCorrection) {
+    for (int i = 0; i < 20; ++i) {
+        const auto before = forecast.shown() ? Shown() : 0;
+        Tick(5);
+        EXPECT_EQ(Shown(), before + 100);
+        EXPECT_EQ(forecast.shown()->tick, confirmed.tick);
+        EXPECT_EQ(forecast.correction()[0], 0);
+        EXPECT_LE(steps, 6u);
+    }
+}
+
+TEST_F(GuestForecastTest, ACorrectionIsSmoothAndEnds) {
+    for (int i = 0; i < 10; ++i)
+        Tick(4);
+    confirmed.position_mm[0] -= 500; // Something stopped it.
+    auto wrong = std::int64_t{500};
+    for (int i = 0; i < 40; ++i) {
+        const auto before = Shown();
+        Tick(4);
+        EXPECT_GE(Shown(), before - 100) << "never back in one leap";
+        EXPECT_LE(Shown(), before + 100);
+        EXPECT_LE(forecast.correction()[0], wrong);
+        wrong = forecast.correction()[0];
+    }
+    EXPECT_EQ(wrong, 0);
+}
+
+TEST_F(GuestForecastTest, ANewPlaceIsShownAtOnce) {
+    for (int i = 0; i < 10; ++i)
+        Tick(3);
+    confirmed.position_mm[0] += 50000;
+    Tick(3);
+    EXPECT_EQ(forecast.correction()[0], 0);
+    EXPECT_EQ(Shown(), confirmed.position_mm[0] + 300);
+    ++confirmed.session_epoch;
+    confirmed.position_mm[0] += 200;
+    Tick(3);
+    EXPECT_EQ(forecast.correction()[0], 0) << "another life of the body";
+}
+
+TEST_F(GuestForecastTest, AHostThatFallsBehindBoundsTheWork) {
+    for (std::size_t i = 0; i < 4 * GuestForecast::kSteps; ++i)
+        Tick(1000);
+    EXPECT_EQ(steps, GuestForecast::kSteps);
+    EXPECT_EQ(Shown(), 100 * static_cast<std::int64_t>(GuestForecast::kSteps));
 }
 
 TEST_F(SessionWorldRunnerTest, AHostNeedsNoPlayerOfItsOwn) {

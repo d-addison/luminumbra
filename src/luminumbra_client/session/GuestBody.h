@@ -17,6 +17,9 @@ public:
     [[nodiscard]] const luminumbra::body::BodyEntry* Body() const override {
         return m_guest.body();
     }
+    [[nodiscard]] const luminumbra::body::BodyState* Predicted() const override {
+        return m_guest.forecast();
+    }
     [[nodiscard]] bool Active() const override {
         const auto* entry = m_guest.body();
         return entry && m_guest.phase() == Net::SessionJoinPhase::Active &&
@@ -29,7 +32,7 @@ public:
         return m_guest.next_edge_sequence();
     }
     [[nodiscard]] Look Unapplied() const override {
-        const auto look = m_guest.unapplied_look();
+        const auto look = m_guest.forecast_look();
         return {look.yaw, look.pitch};
     }
 
