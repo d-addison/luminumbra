@@ -131,7 +131,8 @@ bool covers(const ITexture& texture, Extent extent) {
 FullscreenDevice::FullscreenDevice(DeviceVk& device)
     : device_(device)
     , images_(device)
-    , compute_(device, images_) {}
+    , compute_(device, images_)
+    , storage_(device, compute_, images_) {}
 
 Capabilities FullscreenDevice::capabilities() const {
     // Vulkan promises at least sixteen samplers per stage. Diligent hides the limit.

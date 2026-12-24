@@ -22,6 +22,7 @@ class RenderResourceRegistry;
 namespace Rhi {
 class UiBackend;
 class UniformReceiver;
+class PassResources;
 class TerrainStream;
 
 struct Capabilities {
@@ -368,6 +369,10 @@ public:
     }
     // Null means OpenGL here too.
     virtual UiBackend* ui() {
+        return nullptr;
+    }
+    // Makes what passes own while this device is in use. Null means OpenGL once more.
+    virtual PassResources* resources() {
         return nullptr;
     }
 };

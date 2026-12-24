@@ -2,6 +2,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../Shader.h"
 #include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "Compute.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
@@ -78,6 +79,11 @@ public:
         return owner;
     }
 
+    // Owns a program that another device made.
+    static Program foreign(ProgramHandle handle) {
+        return Program(handle);
+    }
+
     LinkedProgram* find(ProgramHandle handle) const {
         const auto* slot = m_table.find(handle);
         return slot ? m_entries[m_table.index(*slot)].get() : nullptr;
@@ -140,15 +146,19 @@ bool checkCompileErrors(GLuint shader,
 } // namespace
 
 void Program::reset() noexcept {
+    if (auto* other = PassResources::owner(m_handle))
+        other->release(m_handle);
     if (m_handle)
         registry().release(std::exchange(m_handle, {}));
 }
 
 Program::operator bool() const {
-    return registry().find(m_handle) != nullptr;
+    return registry().find(m_handle) || PassResources::owner(m_handle);
 }
 
 const ReflectedLayout& Program::reflected() const {
+    if (auto* other = PassResources::owner(m_handle))
+        return other->reflected(m_handle);
     auto* linked = registry().find(m_handle);
     if (!linked) {
         static const ReflectedLayout empty;
@@ -178,8 +188,9 @@ void bind_program(ProgramHandle program, bool preserve_for_replay) {
 }
 
 bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
+    auto* other = PassResources::owner(program);
     auto* linked = registry().find(program);
-    if (!linked || linked->graphics || linked->compute || layout.samples.size() > 2 ||
+    if ((!other && (!linked || linked->graphics || linked->compute)) || layout.samples.size() > 2 ||
         layout.images.size() > 2 || layout.buffers.size() > 8)
         return false;
     std::array<bool, 8> used{};
@@ -187,6 +198,19 @@ bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
         if (slot.binding >= used.size() || used[slot.binding] || !slot.min_bytes)
             return false;
         used[slot.binding] = true;
+    }
+    if (std::ranges::any_of(layout.constants, &std::string::empty, &ConstantSlot::name))
+        return false;
+    for (const auto& slot : layout.samples)
+        if (std::ranges::count(layout.samples, slot.name, &SampleSlot::name) != 1)
+            return false;
+    if (other) {
+        const auto name = layout.name;
+        std::string error;
+        if (other->prepare(program, std::move(layout), error))
+            return true;
+        LUMINUMBRA_CORE_ERROR("[shader-reflect] {} -- {}", name, error);
+        return false;
     }
     // An undeclared active binding could read or overwrite a previous pass's
     // resources. A compiler may strip unused blocks from a shared layout.
@@ -204,8 +228,7 @@ bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
         ExpectedLayout expected;
         expected.pass_name = layout.name;
         for (const auto& slot : layout.samples) {
-            if (!linked->reflection->find_sampler(slot.name) ||
-                std::ranges::count(layout.samples, slot.name, &SampleSlot::name) != 1)
+            if (!linked->reflection->find_sampler(slot.name))
                 return false;
             const auto type = slot.dimension == ViewDimension::Array2D ? SamplerType::Sampler2DArray
                               : slot.dimension == ViewDimension::Volume3D ? SamplerType::Sampler3D
@@ -228,11 +251,8 @@ bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
         bindings->level_locations.push_back(
             slot.level_parameter.empty() ? -1 : linked->getUniformLocation(slot.level_parameter));
     }
-    for (const auto& slot : layout.constants) {
-        if (slot.name.empty())
-            return false;
+    for (const auto& slot : layout.constants)
         bindings->constant_locations.push_back(linked->getUniformLocation(slot.name));
-    }
     bindings->layout = std::move(layout);
     linked->compute = std::move(bindings);
     return true;
@@ -557,6 +577,13 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     const Luminumbra::Client::Attribution::PhaseScope shader_phase(
         Luminumbra::Client::Attribution::Phase::ShaderLoad);
     ComputeProgramResult result;
+    if (auto* other = Rhi::PassResources::current()) {
+        const auto made = other->create_compute(compute_source, result.log);
+        if (!made)
+            result.failure = ComputeProgramFailure::Compile;
+        result.program = Rhi::ProgramRegistry::foreign(made);
+        return result;
+    }
     auto entry = std::make_unique<Rhi::LinkedProgram>();
     const auto cache = Rhi::Gl::PrepareBinaryCache(
         Rhi::Gl::BinaryCache::StageDomain::Compute, compute_source, {}, {});

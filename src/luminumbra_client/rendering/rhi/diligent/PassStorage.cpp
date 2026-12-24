@@ -1,0 +1,138 @@
+#include "PassStorage.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+
+ReflectedLayout reflect(const VulkanProgram& program) {
+    const auto type = [](const SamplerField& sampler) {
+        switch (sampler.dimension) {
+            case ViewDimension::Volume3D:
+                return sampler.integer ? SamplerType::USampler3D : SamplerType::Sampler3D;
+            case ViewDimension::Array2D:
+                return sampler.integer ? SamplerType::USampler2DArray : SamplerType::Sampler2DArray;
+            default:
+                return sampler.integer ? SamplerType::USampler2D : SamplerType::Sampler2D;
+        }
+    };
+    ReflectedLayout layout;
+    for (const auto& sampler : program.samplers)
+        layout.samplers.push_back({sampler.name, type(sampler), 0});
+    for (const auto& buffer : program.buffers)
+        (buffer.uniform ? layout.uniform_blocks : layout.storage_blocks)
+            .push_back({buffer.name, static_cast<int>(buffer.gl_binding)});
+    return layout;
+}
+
+PassStorage::PassStorage(DeviceVk& device, ComputeStore& compute, ImageStore& images)
+    : device_(device)
+    , compute_(compute)
+    , images_(images) {}
+
+ProgramHandle PassStorage::create_compute(std::string_view source, std::string& error) {
+    if (!device_.loss().empty()) {
+        error = "the device is lost: " + device_.loss();
+        return {};
+    }
+    auto kernel = compute_.compile(source, error);
+    if (!kernel)
+        return {};
+    // The table wants a name that is not zero. Nothing looks at it here.
+    const auto handle = handles_.insert<ResourceKind::Program>(1);
+    programs_.push_back({handle, reflect(kernel->source), std::move(*kernel)});
+    return handle;
+}
+
+bool PassStorage::prepare(ProgramHandle handle, ComputeLayout layout, std::string& error) {
+    auto* program = lookup(programs_, handle);
+    if (!program || program->prepared) {
+        error = "the program is unknown or has a layout already";
+        return false;
+    }
+    program->prepared = compute_.add_program(handle, program->kernel, std::move(layout), error);
+    if (program->prepared)
+        program->kernel = {};
+    return program->prepared;
+}
+
+const ReflectedLayout& PassStorage::reflected(ProgramHandle handle) {
+    static const ReflectedLayout empty;
+    const auto* program = lookup(programs_, handle);
+    return program ? program->reflection : empty;
+}
+
+TextureHandle PassStorage::create_image(const ImageDesc& desc, const char* label) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Texture>(1, desc.dimension);
+    if (images_.create(handle, desc, label))
+        return handle;
+    release(handle);
+    return {};
+}
+
+BufferHandle PassStorage::create_buffer(std::size_t bytes,
+                                        BufferUsage usage,
+                                        const char* label,
+                                        const void* data) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert_buffer(1, bytes);
+    const auto* first = static_cast<const std::byte*>(data);
+    if (compute_.create_buffer(handle, bytes, usage, label, {first, first ? bytes : 0}))
+        return handle;
+    release(handle);
+    return {};
+}
+
+bool PassStorage::write(BufferHandle buffer, std::size_t offset, std::span<const std::byte> data) {
+    // The stored buffer may be up to three bytes longer than the pass asked for.
+    const auto* slot = handles_.find(buffer);
+    if (!slot || !device_.loss().empty() || offset > slot->buffer_bytes ||
+        data.size() > slot->buffer_bytes - offset)
+        return false;
+    return data.empty() || compute_.update(buffer, offset, data);
+}
+
+void PassStorage::clear(BufferHandle buffer) {
+    if (const auto* slot = handles_.find(buffer); slot && device_.loss().empty())
+        compute_.update(buffer, 0, std::vector<std::byte>(slot->buffer_bytes));
+}
+
+bool PassStorage::read(BufferHandle buffer, std::span<std::byte> data) {
+    const auto* slot = handles_.find(buffer);
+    const auto* storage = compute_.find(buffer);
+    if (!slot || !storage || data.empty() || data.size() > slot->buffer_bytes ||
+        (storage->after | NextUse::CopySource) != storage->after)
+        return false;
+    const auto bytes = device_.read(*storage->buffer);
+    if (bytes.size() < data.size())
+        return false;
+    std::copy_n(bytes.begin(), data.size(), data.begin());
+    return true;
+}
+
+void PassStorage::release(ProgramHandle program) {
+    if (!made(program))
+        return;
+    handles_.retire(program);
+    std::erase_if(programs_, [&](const Program& known) { return known.handle == program; });
+    compute_.erase(program);
+}
+
+void PassStorage::release(TextureHandle image) {
+    if (!made(image))
+        return;
+    handles_.retire(image);
+    images_.erase(image);
+}
+
+void PassStorage::release(BufferHandle buffer) {
+    if (!made(buffer))
+        return;
+    handles_.retire(buffer);
+    compute_.erase(buffer);
+}
+
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

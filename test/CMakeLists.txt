@@ -2456,10 +2456,12 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_waterfall_test.cpp
         rendering/rhi_vulkan_window_test.cpp
         rendering/rhi_vulkan_loss_test.cpp
+        rendering/rhi_vulkan_storage_test.cpp
         rendering/rhi_vulkan_ui_test.cpp
         rendering/synthetic_mesh_fixture.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceLoss.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/PassStorage.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/NativeWindow.cpp

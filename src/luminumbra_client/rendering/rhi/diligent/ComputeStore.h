@@ -10,6 +10,7 @@
 #include "ShaderResourceBinding.h"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,7 +32,19 @@ public:
 
     ComputeStore(DeviceVk& device, ImageStore& images);
 
-    // The source has its includes expanded. The layout is the one the pass declares.
+    // A compiled program that has no layout yet.
+    struct Kernel {
+        VulkanProgram source;
+        Diligent::RefCntAutoPtr<Diligent::IShader> shader;
+    };
+    // The source has its includes expanded. Empty on failure.
+    std::optional<Kernel> compile(std::string_view source, std::string& error);
+
+    // The layout is the one the pass declares.
+    bool add_program(ProgramHandle program,
+                     const Kernel& kernel,
+                     ComputeLayout layout,
+                     std::string& error);
     bool add_program(ProgramHandle program,
                      std::string_view source,
                      ComputeLayout layout,

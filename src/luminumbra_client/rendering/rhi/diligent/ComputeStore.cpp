@@ -84,17 +84,38 @@ ComputeStore::ComputeStore(DeviceVk& device, ImageStore& images)
     : device_(device)
     , images_(images) {}
 
+std::optional<ComputeStore::Kernel> ComputeStore::compile(std::string_view text,
+                                                          std::string& error) {
+    auto source = to_vulkan_compute(text, error);
+    if (!source)
+        return {};
+    auto shader =
+        compile_glsl(device_.device(), SHADER_TYPE_COMPUTE, "Compute", source->compute, error);
+    if (!shader)
+        return {};
+    return Kernel{std::move(*source), std::move(shader)};
+}
+
 bool ComputeStore::add_program(ProgramHandle handle,
                                std::string_view text,
+                               ComputeLayout layout,
+                               std::string& error) {
+    const auto kernel = compile(text, error);
+    if (kernel)
+        return add_program(handle, *kernel, std::move(layout), error);
+    error = layout.name + ": " + error;
+    return false;
+}
+
+bool ComputeStore::add_program(ProgramHandle handle,
+                               const Kernel& kernel,
                                ComputeLayout layout,
                                std::string& error) {
     if (!handle) {
         error = "the program handle is empty";
         return false;
     }
-    auto source = to_vulkan_compute(text, error);
-    if (!source)
-        return false;
+    const auto* source = &kernel.source;
     // Something the layout leaves out would read or overwrite a stranger's data.
     if (source->samplers.size() != layout.samples.size()) {
         error = "the layout does not list every sampled image";
@@ -128,16 +149,12 @@ bool ComputeStore::add_program(ProgramHandle handle,
         }
     }
 
-    Program program{handle, std::move(*source), std::move(layout), {}, {}, {}};
+    Program program{handle, *source, std::move(layout), {}, {}, {}};
     auto& device = device_.device();
-    const auto shader = compile_glsl(
-        device, SHADER_TYPE_COMPUTE, program.layout.name.c_str(), program.source.compute, error);
-    if (!shader)
-        return false;
     ComputePipelineStateCreateInfo info;
     info.PSODesc.Name = program.layout.name.c_str();
     info.PSODesc.ResourceLayout.DefaultVariableType = SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE;
-    info.pCS = shader;
+    info.pCS = kernel.shader;
     device.CreateComputePipelineState(info, &program.pipeline);
     if (!program.pipeline) {
         error = "the compute pipeline could not be created";

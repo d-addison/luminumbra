@@ -7,6 +7,7 @@
 #include "../FoliageDraw.h"
 #include "../GBufferDraw.h"
 #include "../ParticleDraw.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -782,9 +783,11 @@ Device& current_device() {
 DeviceScope::DeviceScope(Device& device)
     : previous_(std::exchange(scoped_device, &device)) {
     exchange_uniform_receiver(device.uniforms());
+    PassResources::use(device.resources());
 }
 DeviceScope::~DeviceScope() {
     scoped_device = previous_;
     exchange_uniform_receiver(previous_ ? previous_->uniforms() : nullptr);
+    PassResources::use(previous_ ? previous_->resources() : nullptr);
 }
 } // namespace Luminumbra::Rendering::Rhi

@@ -7,6 +7,7 @@
 #include "ComputeStore.h"
 #include "DeviceVk.h"
 #include "ImageStore.h"
+#include "PassStorage.h"
 #include "VulkanGlsl.h"
 
 #include "BlendState.h"
@@ -200,6 +201,9 @@ public:
     }
     UiBackend* ui() override {
         return this;
+    }
+    PassResources* resources() override {
+        return &storage_;
     }
     const std::string& last_refusal() const {
         return refusal_;
@@ -579,6 +583,7 @@ private:
     DeviceVk& device_;
     ImageStore images_;
     ComputeStore compute_;
+    PassStorage storage_;
     std::vector<Program> programs_, foliage_feedback_;
     ResourceTable handles_; // Only this object knows them, so no other handle can collide.
     BufferHandle captured_vertices_;
