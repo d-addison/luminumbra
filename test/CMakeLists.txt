@@ -3875,7 +3875,9 @@ target_compile_definitions(bounded_script_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(bounded_script_test)
 
-add_executable(script_module_test scripting/ScriptModule_test.cpp)
+add_executable(script_module_test
+    scripting/ScriptModule_test.cpp
+    scripting/ScriptPackages_test.cpp)
 target_include_directories(script_module_test PRIVATE ../src)
 target_link_libraries(script_module_test PRIVATE gtest_main luminumbra_common)
 target_compile_definitions(script_module_test PRIVATE

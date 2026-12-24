@@ -402,6 +402,8 @@ bool ServerWorldRunner::Boot() {
         LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
         return false;
     }
+    if (!LoadPackages())
+        return false;
     m_session->SetParkedBytesLimit(static_cast<std::size_t>(m_config.parked_bytes_limit));
     m_session->SetFiniteHydrologyEnabled(m_config.finite_hydrology);
     if (m_config.regional_cadence_workload && !m_session->SimulationHostIntegrationEnabled()) {

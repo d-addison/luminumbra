@@ -110,6 +110,9 @@ struct SessionModule {
     // world opens: a save that holds a required component refuses to open without it, and a
     // world cannot be saved over such a save after its module has left.
     std::vector<ComponentCodec> components = {};
+    // Set this if every peer needs the same content, as for a package that players install.
+    // It covers that content, and joins compare it. Zero for a module that the build fixes.
+    std::uint64_t content_digest = 0;
 };
 
 enum class SessionModuleResult {

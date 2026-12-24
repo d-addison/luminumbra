@@ -330,6 +330,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     host_cfg.system_config_identity = m_impl->host_session->SystemConfigIdentity();
     host_cfg.preset_content_hash = m_impl->host_session->PresetContentHash();
     host_cfg.protocol.rock_kit = m_impl->host_session->RockKitDigest();
+    host_cfg.protocol.packages = m_impl->host_session->PackageIdentities();
     host_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
         Luminumbra::Replay::CaptureReplayHeader(
             *m_impl->host_session,
@@ -344,6 +345,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     client_cfg.system_config_identity = client_session->SystemConfigIdentity();
     client_cfg.preset_content_hash = client_session->PresetContentHash();
     client_cfg.protocol.rock_kit = client_session->RockKitDigest();
+    client_cfg.protocol.packages = client_session->PackageIdentities();
 
     client_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
         Luminumbra::Replay::CaptureReplayHeader(

@@ -2681,6 +2681,17 @@ class SimulationHostWiring(unittest.TestCase):
             source = (ROOT / "src" / name).read_text(encoding="utf-8")
             self.assertRegex(source, r"rock_kit =\s*[^;]*" + re.escape(value), name)
 
+    def test_every_hello_names_the_script_packages(self):
+        for name, value in (
+            ("luminumbra_server/modes/ModeHelpers.cpp", "identities()"),
+            ("luminumbra_server/modes/Lockstep.cpp", "PackageIdentities()"),
+            ("luminumbra_common/game/SessionWorld.cpp", "PackageIdentities()"),
+            ("luminumbra_server/SessionGuest.cpp", "PackageIdentities()"),
+            ("luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp", "PackageIdentities()"),
+        ):
+            source = (ROOT / "src" / name).read_text(encoding="utf-8")
+            self.assertRegex(source, r"\.packages =\s*[^;]*" + re.escape(value), name)
+
 
 if __name__ == "__main__":
     unittest.main()

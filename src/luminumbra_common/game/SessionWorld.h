@@ -8,6 +8,7 @@
 #include "../net/SessionJoin.h"
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
+#include "../world/ScriptPackages.h"
 #include "RuntimeCheckpoint.h"
 
 #include <cstddef>
@@ -26,6 +27,10 @@ namespace Luminumbra::world {
 // The host's own avatar i is player i + 1. The host's commands have a player id of their own,
 // which has no avatar. Players that join get ids after it, so none can send a command.
 inline constexpr std::uint64_t kSessionCommandPlayer = Net::kMaxSessionPlayers + 1;
+
+// Registers all packages in load order, or none. `error` names the package that was refused.
+[[nodiscard]] bool
+RegisterScriptPackages(GameSession& session, const ScriptPackages& packages, std::string& error);
 
 // Player input as the tick records carry it.
 [[nodiscard]] std::vector<std::uint8_t> EncodeSessionMove(float x, float z);

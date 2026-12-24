@@ -2226,6 +2226,7 @@ struct GameSession::SimulationSchedule {
         std::vector<SessionTask> tasks;
         std::optional<SessionModuleState> checkpoint;
         std::vector<std::string> components;
+        std::uint64_t content_digest = 0;
     };
     std::vector<RegisteredModule> session_modules;
     ComponentRegistry components;
@@ -2632,8 +2633,11 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
     std::vector<std::string> component_ids;
     for (const auto& codec : module.components)
         component_ids.push_back(codec.id);
-    candidate.push_back(
-        {std::string(owner), std::move(module.tasks), module.checkpoint, std::move(component_ids)});
+    candidate.push_back({std::string(owner),
+                         std::move(module.tasks),
+                         module.checkpoint,
+                         std::move(component_ids),
+                         module.content_digest});
     // Commands first: removing them cannot fail, so a refused graph is easy to undo.
     if (!module.commands.empty() &&
         !m_simulationCommands.RegisterForModule(owner, module.commands)) {
@@ -2723,6 +2727,15 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     // Both sides are strings here; "owner" is JSON elsewhere. json-string-view: exempt
     std::erase_if(schedule.module_hooks, [&](const auto& hooks) { return hooks->owner == owner; });
     return SessionModuleResult::Ok;
+}
+
+std::vector<luminumbra::mods::PackageIdentity> GameSession::PackageIdentities() const {
+    std::vector<luminumbra::mods::PackageIdentity> packages;
+    for (const auto& module : m_simulationSchedule->session_modules) {
+        if (module.content_digest != 0)
+            packages.push_back({module.owner, module.content_digest});
+    }
+    return packages;
 }
 
 const ComponentRegistry& GameSession::RegisteredComponents() const {

@@ -106,6 +106,10 @@ public:
     [[nodiscard]] const std::string& name() const noexcept {
         return m_name;
     }
+    // SHA-256 of the source, as lower-case hex.
+    [[nodiscard]] const std::string& source_digest() const noexcept {
+        return m_source_digest;
+    }
 
     // Every global a script can reach, as "name" or "table.name", in a fixed order.
     [[nodiscard]] static std::span<const std::string_view> Bindings() noexcept;
@@ -118,11 +122,13 @@ private:
                                             const BoundedScriptLimits& limits,
                                             BoundedScriptWorld* world) const;
 
-    BoundedScriptProgram(std::string name, std::string bytecode)
+    BoundedScriptProgram(std::string name, std::string source_digest, std::string bytecode)
         : m_name(std::move(name))
+        , m_source_digest(std::move(source_digest))
         , m_bytecode(std::move(bytecode)) {}
 
     std::string m_name;
+    std::string m_source_digest;
     std::string m_bytecode;
 };
 

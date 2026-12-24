@@ -56,7 +56,8 @@ return M
 ```
 
 `ScriptModule` runs a package's scripts in a session, as described in
-[Tasks and commands](#script-tasks). Nothing loads scripts from a package file yet.
+[Tasks and commands](#script-tasks). The server loads them from
+[package folders](#script-packages).
 
 ### Limits
 
@@ -183,3 +184,53 @@ succeeds. After an error or a reached limit, everything the call changed is drop
 
 Scripts cannot create or destroy entities. They can find only the entities that have one of
 their own components or that a command names. They keep no values outside components.
+
+### Package folders {#script-packages}
+
+`luminumbra_server_app --packages <folder>` loads every folder directly inside `<folder>` as
+one package, except names that start with `.`. Without the option, no package is loaded.
+The graphical client does not load packages yet. A package holds:
+
+- `mod.json`, the mod manifest. Its `tier` must be `sim_script`. Its `dependencies` and
+  `load_order` decide the load order.
+- `scripts.json`, which names the other files. Paths are relative, use `/`, and cannot lead out
+  of the package.
+
+```json
+{
+  "schema": "luminumbra.script_package.v1",
+  "components": ["components/ember.json"],
+  "scripts": [
+    {
+      "id": "cool",
+      "source": "scripts/cool.luau",
+      "task": {"phase": "Behaviour", "function": "tick", "after": ["test.breeze.blow"]},
+      "commands": [
+        {
+          "name": "test.ember",
+          "description": "Lights an ember.",
+          "function": "light",
+          "arguments": [{"name": "entity", "min": 1, "max": 1000000}]
+        }
+      ]
+    }
+  ],
+  "limits": {"steps": 50000}
+}
+```
+
+`task`, its `after` and `before`, `commands`, `arguments` and `limits` are optional. A file can
+have at most 256 KiB, and `mod.json` and component files at most 64 KiB. The server does not
+start if any package is refused, and the message names it. `test/fixtures/script_packages`
+holds two small packages.
+
+**Save size.** A save holds at most 8 MiB for all components together. The server adds up the
+most that every loaded package can need, from `max_entities` and the fields, and refuses the
+set if it could go over. The message names the first package in load order that goes over, and
+the total. Components that a host registers in C++ are not counted.
+
+**Playing together.** The host and every player need the same packages, in the same load order.
+Each side sends every package's id and a digest of its scripts, components, tasks, commands,
+limits and version. If they differ, the join is refused with the name of the first package that
+differs. The layout of the JSON files does not count, but every byte of a script does, also line
+endings.

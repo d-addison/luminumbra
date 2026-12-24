@@ -20,6 +20,20 @@ struct ServerWorldRunner::SessionParts {
     std::unique_ptr<world::WorldSessionHost> host;
 };
 
+bool ServerWorldRunner::LoadPackages() {
+    std::string error;
+    auto packages = world::ScriptPackages::Load(m_config.packages_path, error);
+    if (packages) {
+        // The session is new, so nothing uses an earlier set of packages.
+        m_packages = std::move(*packages);
+        if (world::RegisterScriptPackages(*m_session, m_packages, error))
+            return true;
+    }
+    m_bootError = "Script packages refused: " + error;
+    LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+    return false;
+}
+
 bool ServerWorldRunner::RefuseSessionConfig() {
     if (!m_config.session_host && !m_config.joins_session)
         return false;

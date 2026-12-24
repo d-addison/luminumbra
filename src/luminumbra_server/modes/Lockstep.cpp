@@ -200,6 +200,7 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         c.system_config_identity = host_runner->Session()->SystemConfigIdentity();
         c.preset_content_hash = host_runner->Session()->PresetContentHash();
         c.protocol.rock_kit = host_runner->Session()->RockKitDigest();
+        c.protocol.packages = host_runner->Session()->PackageIdentities();
         return c;
     }();
     host_cfg.reconnect = options.lockstep_drops > 0;

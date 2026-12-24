@@ -209,6 +209,10 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         } else if (std::strcmp(arg, "--root") == 0) {
             if (const char* v = next_value(i))
                 options.root = v;
+        } else if (std::strcmp(arg, "--packages") == 0) {
+            if (const char* v = next_value(i))
+                options.packages_path = v;
+            options.parse_error = options.parse_error || options.packages_path.empty();
         } else if (std::strcmp(arg, "--preset") == 0) {
             if (const char* v = next_value(i))
                 options.preset = v;
