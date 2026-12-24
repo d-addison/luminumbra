@@ -274,6 +274,13 @@ std::vector<std::uint8_t> EncodeHello(const HelloMsg& m) {
     PutU64(p, m.max_frame_bytes);
     PutU64(p, m.retained_byte_limit);
     PutU64(p, m.retained_message_limit);
+    // Version 5 appends this compatibility block. It is mandatory on every admission
+    // path, including the digest for an empty mod set.
+    PutU16(p, m.protocol.major);
+    PutU16(p, m.protocol.minor);
+    PutU16(p, m.protocol.patch);
+    PutU16(p, m.protocol.replication_protocol_version);
+    PutU64(p, m.protocol.mod_set_identity);
     return Frame(MessageType::Hello, p);
 }
 
@@ -308,8 +315,9 @@ bool PeekMessageType(const std::vector<std::uint8_t>& frame, MessageType& out_ty
     return true;
 }
 
-bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
-    Cursor c;
+namespace {
+// Leaves `c` just after the version, the last field shared by every Hello layout.
+bool OpenHello(const std::vector<std::uint8_t>& frame, Cursor& c, std::uint16_t& version) {
     if (!OpenFrame(frame, MessageType::Hello, c))
         return false;
     char magic[sizeof(kLockstepMagic)] = {0};
@@ -319,12 +327,26 @@ bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
             return false;
         ch = static_cast<char>(b);
     }
-    if (std::memcmp(magic, kLockstepMagic, sizeof(kLockstepMagic)) != 0)
-        return false;
-    if (!c.GetU16(out.protocol_version))
+    return std::memcmp(magic, kLockstepMagic, sizeof(kLockstepMagic)) == 0 && c.GetU16(version);
+}
+} // namespace
+
+std::string UnsupportedHelloVersion(const std::vector<std::uint8_t>& frame) {
+    Cursor c;
+    std::uint16_t version = 0;
+    if (!OpenHello(frame, c, version) || version == kLockstepProtocolVersion)
+        return {};
+    return "Unsupported lockstep protocol (local " + std::to_string(kLockstepProtocolVersion) +
+           ", peer " + std::to_string(version) + "). Both sides need the same game version.";
+}
+
+bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
+    Cursor c;
+    if (!OpenHello(frame, c, out.protocol_version))
         return false;
     // Older Hellos lack the complete identity/admission contract. In particular,
-    // v3 has preset identity but no negotiated horizon or retention settings.
+    // v3 has preset identity but no negotiated horizon or retention settings, and
+    // v4 has no engine version, replication version or mod-set identity.
     if (out.protocol_version != kLockstepProtocolVersion)
         return false;
     if (!c.GetU64(out.seed))
@@ -343,7 +365,10 @@ bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
     // frame separately, without changing this decoder's compatibility contract.
     return c.GetU32(out.horizon_start) && c.GetU32(out.horizon_min) && c.GetU32(out.horizon_max) &&
            c.GetU64(out.hash_cadence_ticks) && c.GetU64(out.max_frame_bytes) &&
-           c.GetU64(out.retained_byte_limit) && c.GetU64(out.retained_message_limit);
+           c.GetU64(out.retained_byte_limit) && c.GetU64(out.retained_message_limit) &&
+           c.GetU16(out.protocol.major) && c.GetU16(out.protocol.minor) &&
+           c.GetU16(out.protocol.patch) && c.GetU16(out.protocol.replication_protocol_version) &&
+           c.GetU64(out.protocol.mod_set_identity);
 }
 
 bool DecodeInput(const std::vector<std::uint8_t>& frame, InputMsg& out) {
@@ -1140,6 +1165,7 @@ std::uint32_t LockstepBodySource(const Replay::BodyReplayBoot& boot, bool first)
 HelloMsg MakeLockstepHello(const LockstepConfig& config, std::size_t transport_frame_limit) {
     HelloMsg mine;
     mine.protocol_version = kLockstepProtocolVersion;
+    mine.protocol = config.protocol;
     mine.system_config_identity = config.system_config_identity;
     if (const auto* bodies = config.replay_header ? config.replay_header->BodyBoot() : nullptr) {
         mine.system_config_identity += "|body.v1|" + std::to_string(bodies->roster_digest);
@@ -1269,9 +1295,11 @@ bool LockstepSession::Handshake() {
             return refuse();
         }
         if (!DecodeHello(frame, peer)) {
-            LUMINUMBRA_CORE_ERROR("lockstep[{}]: malformed or unsupported Hello version (requires "
-                                  "Hello v4 identity and admission limits)",
-                                  m_config.local_client_id);
+            m_status.handshake_error = UnsupportedHelloVersion(frame);
+            if (m_status.handshake_error.empty())
+                m_status.handshake_error = "malformed lockstep Hello";
+            LUMINUMBRA_CORE_ERROR(
+                "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
             return refuse();
         }
         got_peer = true;
@@ -1286,6 +1314,13 @@ bool LockstepSession::Handshake() {
                               m_config.local_client_id,
                               mine.protocol_version,
                               peer.protocol_version);
+        return refuse();
+    }
+    if (const auto result = NegotiateSessionProtocol(mine.protocol, peer.protocol);
+        !result.accepted) {
+        m_status.handshake_error = result.reason;
+        LUMINUMBRA_CORE_ERROR(
+            "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
         return refuse();
     }
     if (peer.seed != mine.seed) {
