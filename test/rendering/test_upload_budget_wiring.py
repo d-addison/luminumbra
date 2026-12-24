@@ -3766,8 +3766,10 @@ class SkyLutContinuity(unittest.TestCase):
         self.assertNotIn("Rhi::read_", draw)
         backend = read(RENDERING / "rhi/gl/ReadPixels.cpp")
         self.assertEqual(compact(body(backend, "void clear_capture_frame(")),
+                         "if (auto* client = ClientBackend::current()) return client->clear({}); "
                          "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);")
         self.assertEqual(compact(body(backend, "bool capture_error(")),
+                         "if (without_opengl()) return !current_device().loss().empty(); "
                          "return glGetError() != GL_NO_ERROR;")
         runner = compact(read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp"))
         self.assertIn("if (scenario_config.perf_lever_timing() && scenario_ready && "

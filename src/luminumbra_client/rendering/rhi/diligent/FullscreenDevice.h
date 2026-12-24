@@ -430,6 +430,9 @@ private:
                      std::uint32_t first_index,
                      std::span<const std::uint32_t> indices) override;
     bool reserve_palette_history(std::size_t bytes) override;
+    Diligent::ITexture* window_image() const override {
+        return window_.color;
+    }
     bool write_palette_history(std::size_t offset, std::span<const std::byte> data) override;
     // A program of this device that covers the target with one triangle.
     bool make_internal(Program& program, std::string_view fragment, const char* what);

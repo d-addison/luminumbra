@@ -8,6 +8,7 @@
 #include "rendering/rhi/PassResources.h"
 #include "rendering/rhi/PreviewImage.h"
 #include "rendering/rhi/RasterState.h"
+#include "rendering/rhi/ReadPixels.h"
 #include "rendering/rhi/RhiBackend.h"
 #include "rendering/rhi/WindowHost.h"
 #include "rendering/rhi/diligent/FullscreenDevice.h"
@@ -202,6 +203,68 @@ TEST_F(RhiVulkanClientDraw, KeepsTheMenuBackdrop) {
     EXPECT_NE(picture(), before);
     backdrop.copy_backdrop(false);
     EXPECT_EQ(picture(), before);
+}
+
+TEST_F(RhiVulkanClientDraw, CapturesTheWindow) {
+    draws->clear_window({1, 0, 0.2f, 1});
+    std::vector<unsigned char> rgb;
+    ASSERT_TRUE(Rhi::read_backbuffer_rgb8(wide, high, rgb));
+    ASSERT_EQ(rgb.size(), std::size_t{wide} * high * 3);
+    for (std::size_t i = 0; i < rgb.size(); i += 3)
+        ASSERT_EQ((std::array{rgb[i], rgb[i + 1], rgb[i + 2]}),
+                  (std::array<unsigned char, 3>{255, 0, 51}));
+    EXPECT_FALSE(Rhi::read_backbuffer_rgb8(wide, high / 2, rgb)) << "a window of another size";
+    EXPECT_FALSE(Rhi::capture_error());
+}
+
+TEST_F(RhiVulkanClientDraw, CapturesRegionsOfImages) {
+    RenderResourceRegistry images;
+    const auto make = [&](const char* name, Rhi::StorageFormat format) {
+        TextureDesc desc;
+        desc.width = 3;
+        desc.height = 2;
+        desc.format = format;
+        return images.create_texture(name, desc);
+    };
+    const auto bytes = make("bytes", Rhi::StorageFormat::RGBA8Unorm);
+    const auto floats = make("floats", Rhi::StorageFormat::RGBA16F);
+    std::array<unsigned char, 24> stored{};
+    for (std::size_t i = 0; i < stored.size(); ++i)
+        stored[i] = static_cast<unsigned char>(i * 5);
+    auto& device_images = *Rhi::PassResources::current();
+    ASSERT_TRUE(device_images.write(bytes, 0, 0, std::as_bytes(std::span(stored))));
+    std::array<float, 24> halves{};
+    for (std::size_t i = 0; i < halves.size(); ++i)
+        halves[i] = static_cast<float>(i) * 0.5f - 2;
+    ASSERT_TRUE(device_images.write(floats, halves));
+
+    // The right two columns of the upper row, then a row with a gap after it.
+    std::array<unsigned char, 6> right{};
+    const Rhi::TextureSlice source{images, bytes};
+    ASSERT_TRUE(Rhi::read_pixels(source, {1, 1, {2, 1}}, Rhi::PixelFormat::RGB8, right));
+    EXPECT_EQ(right, (std::array<unsigned char, 6>{80, 85, 90, 100, 105, 110}));
+    std::array<unsigned char, 20> spaced{};
+    ASSERT_TRUE(Rhi::read_pixels(source, {2, 0, {1, 2}, 4}, Rhi::PixelFormat::RGBA8, spaced));
+    EXPECT_EQ(spaced[0], 40);
+    EXPECT_EQ(spaced[4], 0) << "the gap belongs to the caller";
+    EXPECT_EQ(spaced[16], 100);
+    std::array<float, 3> color{};
+    ASSERT_TRUE(Rhi::read_pixels(Rhi::TextureSlice{images, floats},
+                                 {1, 0, {1, 1}},
+                                 Rhi::PixelFormat::RGB32F,
+                                 std::as_writable_bytes(std::span(color))));
+    EXPECT_EQ(color, (std::array{0.0f, 0.5f, 1.0f}));
+    std::vector<unsigned char> whole;
+    ASSERT_TRUE(Rhi::read_texture_rgba8(source, whole));
+    EXPECT_TRUE(std::ranges::equal(whole, stored));
+
+    EXPECT_FALSE(Rhi::read_pixels(source, {2, 0, {2, 1}}, Rhi::PixelFormat::RGB8, right));
+    EXPECT_FALSE(Rhi::read_pixels(source, {0, 0, {1, 1}}, Rhi::PixelFormat::Depth32F, right));
+    EXPECT_FALSE(Rhi::read_pixels(source, {0, 0, {1, 1}}, Rhi::PixelFormat::RGBA32UI, spaced));
+    EXPECT_FALSE(Rhi::read_pixels(
+        Rhi::TextureSlice{images, bytes, 1}, {0, 0, {1, 1}}, Rhi::PixelFormat::RGB8, right));
+    EXPECT_FALSE(Rhi::read_pixels(
+        Rhi::TextureSlice{images, {}}, {0, 0, {1, 1}}, Rhi::PixelFormat::RGB8, right));
 }
 
 // Nobody answers for OpenGL here, so callers get what the engine sets at startup.

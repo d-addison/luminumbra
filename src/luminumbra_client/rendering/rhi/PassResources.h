@@ -21,6 +21,8 @@ struct TextureDesc;
 
 namespace Luminumbra::Rendering::Rhi {
 
+struct PixelRead;
+
 // The images that a target draws to, in the order of the outputs.
 struct TargetImages {
     std::span<const TextureHandle> colors;
@@ -109,6 +111,11 @@ public:
     virtual bool fill_levels(TextureHandle image) = 0;
     // One level of all layers, in order. Waits for the device. Not for blocks.
     virtual bool read(TextureHandle image, std::uint32_t level, std::span<std::byte> texels) = 0;
+    // A capture of the window, a target or an image. Waits for the device.
+    virtual bool read(const PixelRead& read) = 0;
+    // Width and height of one level of a flat image, or zeros.
+    virtual std::pair<std::uint32_t, std::uint32_t> size(TextureHandle image,
+                                                         std::uint32_t level) const = 0;
     // The image that a scene draw finds at this unit when it names no other for it, until
     // the image is gone or another takes its place.
     virtual void place(std::uint32_t unit, TextureHandle image) = 0;

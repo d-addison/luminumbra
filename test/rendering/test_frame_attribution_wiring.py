@@ -5072,6 +5072,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("Rendering::Rhi::capture_error()", complete)
         adapter = read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp")
         self.assertEqual(compact(block(adapter, "bool capture_error(")),
+                         "if (without_opengl()) return !current_device().loss().empty(); "
                          "return glGetError() != GL_NO_ERROR;")
         self.assertIn("width != kCapturePinnedWidth", complete)
         self.assertIn("height != kCapturePinnedHeight", complete)

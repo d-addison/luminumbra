@@ -356,6 +356,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/NativeWindow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ParticleDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/PassStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/PixelRead.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Readback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/RegionDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneDraw.cpp

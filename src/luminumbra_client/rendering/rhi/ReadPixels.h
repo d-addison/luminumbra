@@ -47,6 +47,15 @@ struct TextureSlice {
 };
 using PixelSource = std::variant<WindowBackBuffer, ColorAttachment, TextureSlice>;
 
+// One read for a device other than OpenGL. The rows and the size are already checked, but not
+// that the region lies in the source.
+struct PixelRead {
+    PixelSource source;
+    PixelRegion region;
+    PixelFormat format;
+    std::span<std::byte> destination;
+};
+
 // Synchronous diagnostic reads only. Depth and unsigned integer reads select
 // a texture slice. A missing/retired resource can never select a window.
 [[nodiscard]] bool read_pixels(PixelSource source,

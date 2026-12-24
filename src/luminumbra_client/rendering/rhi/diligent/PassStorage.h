@@ -33,6 +33,8 @@ public:
                              std::span<const std::uint32_t> indices) = 0;
     virtual bool reserve_palette_history(std::size_t bytes) = 0;
     virtual bool write_palette_history(std::size_t offset, std::span<const std::byte> data) = 0;
+    // Null before a window is bound.
+    virtual Diligent::ITexture* window_image() const = 0;
 
 protected:
     ~RasterStorage() = default;
@@ -73,6 +75,9 @@ public:
                std::span<const std::byte> texels) override;
     bool fill_levels(TextureHandle image) override;
     bool read(TextureHandle image, std::uint32_t level, std::span<std::byte> texels) override;
+    bool read(const PixelRead& read) override;
+    std::pair<std::uint32_t, std::uint32_t> size(TextureHandle image,
+                                                 std::uint32_t level) const override;
     void place(std::uint32_t unit, TextureHandle image) override {
         images_.place(unit, image);
     }
