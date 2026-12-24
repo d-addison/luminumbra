@@ -5247,6 +5247,40 @@ TEST(RenderSmokeTest, FullMoonHorizonLimitsAbsoluteRowSlope) {
     glDeleteProgram(program);
 }
 
+// Issue #2640: moonlight started above the horizon, so a band about 60 display levels
+// darker than the sky over it lay along the skyline. The column is deepest at the horizon.
+TEST(RenderSmokeTest, MoonlitSkyHasNoDarkBandAtTheHorizon) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    SkyDomeProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), -.5f, .8660254f, 0);
+    glUniform1f(glGetUniformLocation(program, "u_moonSkyLight"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 0);
+    for (const float sun : {-60.f, -19.f, -14.f}) {
+        SCOPED_TRACE(sun);
+        SetSkyHorizonSun(program, sun);
+        // Rows 0 to 31 rise from the horizon to about 7 degrees, below the aurora's
+        // feather at y = .12.
+        const auto rows =
+            SkyHorizonRowMeans(program, probe, 0, .0038f, 0, glm::two_pi<float>(), 64);
+        float brightest = 0;
+        for (const glm::vec3& row : rows) {
+            brightest = std::max(brightest, 255 * SkyProbeLuma(row));
+        }
+        const float horizon = 255 * SkyProbeLuma(rows[0]);
+        RecordProperty("horizon_deficit", std::to_string(brightest - horizon));
+        EXPECT_LE(brightest - horizon, 2.f);
+        EXPECT_GT(horizon, 50.f);
+    }
+    glDeleteProgram(program);
+}
+
 // Sample the isolated curtain in equal azimuth columns. Perspective, clouds
 // and terrain cannot disguise vertical sides in this mask.
 TEST(RenderSmokeTest, AuroraCurtainsBendWithHeight) {

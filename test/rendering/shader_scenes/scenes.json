@@ -156,7 +156,7 @@
     "res/shaders/plant_procgen.vert": "72a98c154fa09f4877af475da847bd255dd4ee187a81f14af4573ea21d7dd559",
     "res/shaders/prop_variation.glsl": "8a0e5457612bf0fe5d7d735be4eefc40f3ba50288ce0ba6e9a5ec954f572c9a4",
     "res/shaders/season_ramp.glsl": "f8b1ef6e82b09c764bafad69453e3f9d2c72007aeebfcaa87e6ed250eee16344",
-    "res/shaders/skybox.frag": "4e1ffb6ed41cf1ac5c59e6b5bc7538ffa6e8e2f59747df275df1b4dd415a29c0",
+    "res/shaders/skybox.frag": "aa1e5d780f9d64bb1e1484850e4c78488450686dd184947c8bce9d89f30624f8",
     "res/shaders/specular_aa.glsl": "e0a998885fee0070540721a7709a348d6172b6ceddcef5f16416bfef3d278c4d",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
     "res/shaders/static_asset.frag": "33e45e4f470c96470c7fc5eca0e3ce784c378e447c1d02f3c8817e13b849a01a",
