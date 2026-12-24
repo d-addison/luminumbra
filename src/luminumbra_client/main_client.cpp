@@ -2976,7 +2976,8 @@ int main(int argc, char* argv[]) {
         Luminumbra::Rendering::SetTreeImpostorAtlasName(TreePackId(root_dir));
         renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
         // A damaged kit blocks world entry with its message, like a damaged required pack.
-        if (const auto refusal = g_app.kits.Load(root_dir); game_asset_startup_error.empty())
+        if (const auto refusal = g_app.kits.Load(root_dir, &InstalledKitPacks);
+            game_asset_startup_error.empty())
             game_asset_startup_error = refusal;
         if (auto& trees = g_app.kits.Content().trees)
             renderPipeline.set_canopy_variants(

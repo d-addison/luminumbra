@@ -287,9 +287,9 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
     return result;
 }
 
-std::string WorldKits::Load(const fs::path& root) {
+std::string WorldKits::Load(const fs::path& root, InstalledPackSource installed) {
     try {
-        const auto packs = InstalledKitPacks(root);
+        const auto packs = installed(root);
         Adopt(LoadWorldKits(packs, root / "data/common"));
         for (const auto& notice : content.notices)
             LUMINUMBRA_CORE_WARN("World kit: {}", notice);

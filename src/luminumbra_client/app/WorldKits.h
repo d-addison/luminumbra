@@ -1,6 +1,6 @@
 #pragma once
 
-#include "app/GameAssets.h"
+#include "app/InstalledPack.h"
 #include "app/WorldContentKit.h"
 #include "rendering/Canopy.h"
 #include "rendering/FoliageGroundWork.h"
@@ -45,8 +45,8 @@ struct WorldKitContent {
 // Kit placement for one client. Render state only: no entity, save or simulation access.
 class WorldKits {
 public:
-    // Loads the installed packs once at startup. Returns the refusal, or an empty string.
-    std::string Load(const std::filesystem::path& root);
+    // Loads the packs `installed` finds, once at startup. Returns the refusal, or an empty string.
+    std::string Load(const std::filesystem::path& root, InstalledPackSource installed);
     void Adopt(WorldKitContent next);
     WorldKitContent& Content() {
         return content;
