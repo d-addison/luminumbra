@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <luminumbra/rendering/StaticScene.h>
-#include <optional>
+#include <memory>
 #include <string_view>
 
 // The images that every scene draw reads, made by the same code on both devices.
@@ -71,8 +71,8 @@ protected:
                  (std::string("lumin_vulkan_textures_") + test->name());
         std::filesystem::create_directories(folder);
         opengl_device = &Rhi::current_device();
-        reference.emplace(registry);
-        textures.emplace(own);
+        reference = std::make_unique<Rhi::SceneTextures>(registry);
+        textures = std::make_unique<Rhi::SceneTextures>(own);
     }
     void TearDown() override {
         reference.reset();
@@ -242,13 +242,13 @@ void main() {
 
     std::filesystem::path folder;
     RenderResourceRegistry own; // For Vulkan. The fixture has the one for OpenGL.
-    std::optional<Rhi::SceneTextures> reference, textures;
+    std::unique_ptr<Rhi::SceneTextures> reference, textures;
     Rhi::TargetHandle shown;
     Rhi::Device* opengl_device = nullptr;
 };
 
 TEST_F(RhiVulkanSceneTexture, LoadsTerrainAndReplacesItAtHalfSize) {
-    for (std::size_t layer : {0, 1}) {
+    for (std::size_t layer : {0u, 1u}) {
         const auto& plates = kTerrainLayers[layer];
         const auto seed = static_cast<unsigned>(layer * 10);
         write_plate(folder / plates.albedo, 1024, 2, seed + 1);
