@@ -102,13 +102,14 @@ struct HudState {
     // binding.
     bool paused = false; //  in-game pause overlay active
     int rebindCaptureAction = -1;
+    std::string rebindStatus; // why the last rebind was refused; empty otherwise
     //  player farming state. The controller holds the seed/harvest inventory;
     // the species registry is loaded once for player seeding. Interactive-only
     // (never touched by gates).
     luminumbra::foliage::FarmingController farming;
     FarmSpeciesCache farmSpecies;
-    // Player-selected species to plant (index into farmSpecies.all; V cycles
-    // it). So FarmPlant isn't hard-coded to wheat — the player picks
+    // Player-selected species to plant (index into farmSpecies.all;
+    // FarmCycleSpecies cycles it). So FarmPlant isn't hard-coded to wheat — the player picks
     // oak/wheat/etc. from the data-driven registry.
     int farmSelectedSpecies = 0;
 };

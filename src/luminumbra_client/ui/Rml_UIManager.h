@@ -76,6 +76,8 @@ struct SettingsBridge {
     // Controls: current binding label for a logical action (e.g. "MoveForward" -> "W"), and a
     // request to capture the next key press as that action's new binding. Optional/skippable.
     std::function<std::string(const std::string&)> GetKeybind;
+    // Refused rebind or duplicate saved bindings; empty when there is nothing to report.
+    std::function<std::string()> GetKeybindStatus;
     std::function<void(const std::string&)> BeginRebind;
     // Developer preferences share the console registry authority.
     std::function<bool()> GetPerfHud;

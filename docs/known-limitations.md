@@ -13,20 +13,28 @@ and content formats may still change.
 
 > This world predates the v0.3.0 format and cannot be opened. Create a new world; migration is not supported.
 
-- **v0.3.0 breaks saved-world compatibility.** Create a new world. Current saves
-  use LMR1 v2, the `luminumbra.persistence.world_manifest.v1` schema declaring
-  container version 2, and FSD2 v3. New packaged presets use revision 8 with sampling revision 2; revision 6
-  and omitted revisions retain historical defaults. Saves without an embedded
-  packaged preset resolve to frozen revision-6 bytes, including `cave_dense`.
-  Shaping is unconditional and enabled caves use
-  the noise router; content, hydro and biome controls remain. Retired selectors
-  are rejected regardless of value. Future-format and corruption errors remain
-  distinct from this obsolete-world refusal. See the
+> This world predates the current terrain generation and cannot be opened. Create a new world; migration is not supported.
+
+- **Older saved worlds are not migrated.** Worlds from before v0.3.0, before
+  terrain generation revision 1 or before authority rules revision 25 are
+  refused; create a new world. Current saves use LMR1 v2, a
+  `luminumbra.persistence.world_manifest` v1 or v2 schema declaring container
+  version 2, and FSD2 v3. New packaged presets use schema revision 9 with
+  sampling revision 3 or 4; revision 6 and omitted revisions retain historical
+  defaults. Saves without an embedded packaged preset resolve to frozen
+  revision-6 bytes, including `cave_dense`. Shaping is unconditional and enabled
+  caves use the noise router; content, hydro and biome controls remain. Retired
+  selectors are rejected regardless of value. Future-format and corruption
+  errors remain distinct from the obsolete-world refusals. See the
   [format contract](engine-guide.md).
-- **Far-LOD terrain omits caves and edits.** Coarse distant tiers render
-  surface authority only; caves and player voxel edits are not carried at
-  distance. The [SHIELD SDF contract](shield/sdf-contract.md) defines the
-  exact tier semantics.
+- **Caves and edits at distance depend on the Ladder binding.** The default
+  [Ladder far world](distant-world.md) carries band-limited caves, and saving
+  publishes terrain edits into its tiers. An edit smaller than a tier's sample
+  spacing may not appear. The client falls back to Legacy distant terrain
+  whenever it cannot bind the Ladder, for example in a world with no save:
+  Legacy draws surface heightfields to about 3,000 m, and edits reach it only
+  through overlays captured from chunks that are still resident. Native
+  qualification of the distant terrain is pending.
 - **Water simulates at 1 m cells by default.** Chunks are 16 m across and the
   live water solver runs a 16×16 grid per chunk, so each cell is 1 m. Broad
   bodies, rain, and terraform coupling resolve well; channels narrower than a
@@ -226,9 +234,11 @@ rosters should not be confused with missing simulation wiring.
   an in-memory buffer or an X11 window. The standalone package ships no game
   renderer, world simulation, game modules or authored content. The full
   engine build adds [SessionHost](@ref sdk-session-host) and its default content.
-  Binary releases are dormant by policy — releases are source-only.
+  Tagged releases attach Linux x86_64 and Windows AMD64 runtime packages next to
+  the source archive. A local build generates them only with
+  `ENABLE_BINARY_RELEASES=ON` (default OFF).
 
 The shipped active-region setting selects [regional water continuation](regional-water-continuation.md)
 and idle eviction independent of streamed chunks. Saves predating
-[authority rules revision 24](@ref simulation-authority-compatibility) require
+[authority rules revision 25](@ref simulation-authority-compatibility) require
 a new world. Representative-world profiling is deferred to v0.8.0 (issue #610).

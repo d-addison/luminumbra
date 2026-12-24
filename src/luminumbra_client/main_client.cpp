@@ -130,6 +130,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
+#include "player/BindingRules.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/CaptureManifestLive.h"
@@ -1422,10 +1423,12 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                     LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
             }
         }
-        // V cycles the selected species to plant.
+        // FarmCycleSpecies (V) cycles the selected species to plant.
         {
-            const bool fv_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_V) &&
-                                glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS;
+            const int cycle_key =
+                g_playerController->key(Luminumbra::Client::InputAction::FarmCycleSpecies);
+            const bool fv_now = inputRouter.GameplayKeyAllowed(cycle_key) &&
+                                glfwGetKey(window, cycle_key) == GLFW_PRESS;
             const std::size_t n = g_app.hud.farmSpecies.all().size();
             if (fv_now && !g_app.interactions.farmCycleSpecies && n > 0) {
                 g_app.hud.farmSelectedSpecies =
@@ -1527,10 +1530,13 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     // unaffected (gates never press R/T).
     if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !g_app.hud.paused && gameSession && g_camera && gameSession->GetWorldSystem()) {
-        const bool dig_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_R) &&
-                             glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS;
-        const bool fill_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_T) &&
-                              glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS;
+        using IA = Luminumbra::Client::InputAction;
+        const int dig_key = g_playerController->key(IA::TerrainDig);
+        const int fill_key = g_playerController->key(IA::TerrainFill);
+        const bool dig_now =
+            inputRouter.GameplayKeyAllowed(dig_key) && glfwGetKey(window, dig_key) == GLFW_PRESS;
+        const bool fill_now =
+            inputRouter.GameplayKeyAllowed(fill_key) && glfwGetKey(window, fill_key) == GLFW_PRESS;
         const bool dig_fired = dig_now && !g_app.interactions.terraformDig;
         g_app.interactions.terraformDig = dig_now;
         const bool fill_fired = fill_now && !g_app.interactions.terraformFill;
@@ -4084,7 +4090,14 @@ int main(int argc, char* argv[]) {
             }
             return "";
         };
+        sb.GetKeybindStatus = [&]() -> std::string {
+            if (!g_app.hud.rebindStatus.empty())
+                return g_app.hud.rebindStatus;
+            return Luminumbra::Client::DescribeBindingConflicts(
+                [&](const auto& def) { return g_systemConfig.keybind(def.name, def.default_key); });
+        };
         sb.BeginRebind = [&](const std::string& action) {
+            g_app.hud.rebindStatus.clear();
             for (std::size_t i = 0; i < Luminumbra::Client::kInputActionDefs.size(); ++i) {
                 if (action == Luminumbra::Client::kInputActionDefs[i].name) {
                     g_app.hud.rebindCaptureAction = static_cast<int>(i);
@@ -4180,7 +4193,11 @@ int main(int argc, char* argv[]) {
                 Luminumbra::Rendering::DebugViewPass::None;
         } else if (name == "render debug-cycle")
             Luminumbra::Rendering::DebugViewPass::cycle_mode(g_app.overlay.debug_view_mode);
-        else if (name == "render wireframe")
+        else if (name == "player noclip") {
+            if (gameStateManager.GetCurrentState() != GameState::IN_GAME || !g_playerController)
+                return Developer::CommandResult{false, "Requires a current player"};
+            g_playerController->ToggleNoclip();
+        } else if (name == "render wireframe")
             g_app.overlay.wireframe_mode = std::get<bool>(args[0]);
         else if (name == "render wireframe-toggle")
             g_app.overlay.wireframe_mode = !g_app.overlay.wireframe_mode;
@@ -4484,9 +4501,6 @@ int main(int argc, char* argv[]) {
             if ((active & scopes) && chord.key == g_systemConfig.keybind(def.name, def.default_key))
                 return std::string("Conflicts with gameplay: ") + def.name;
         }
-        if ((scopes & (Developer::Gameplay | Developer::Photo)) &&
-            (chord.key == GLFW_KEY_R || chord.key == GLFW_KEY_T || chord.key == GLFW_KEY_V))
-            return std::string("Conflicts with world interaction");
         return std::string{};
     };
     developerBindings.conflict_reported = [](const std::string& message) {

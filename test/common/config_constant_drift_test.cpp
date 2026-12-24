@@ -116,9 +116,9 @@ std::map<std::string, float> BuildLiveConstants() {
 // trust one.
 std::set<std::string> ExemptParams() {
     return {
-        "MoonlightStrength",
-        "MoonlightColor",     // render.moonlight (excluded)
-        "CircadianAmplitude", // render.circadian (excluded)
+        "RetiredMoonlightStrength", // reserved SysParam id, never read
+        "MoonlightColor",           // render.moonlight (excluded)
+        "CircadianAmplitude",       // render.circadian (excluded)
         "SpawnHerdCount",
         "SpawnPredatorSpeed",
         "SpawnPreySpeed",

@@ -103,6 +103,7 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `render wireframe <bool>`, `render wireframe-toggle` | Set or toggle the rendering effect |
 | `render lod-crossfade-all <bool>` | Extend temporal LOD fades to all mesh levels |
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
+| `player noclip` | Toggle free flight in the loaded world (no key or gamepad button toggles it) |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
 
