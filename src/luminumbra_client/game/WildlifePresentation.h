@@ -7,6 +7,7 @@
 #include "../../../include/luminumbra/core/Types.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
+#include "audio/WorldSounds.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
@@ -115,6 +116,13 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                                        float dt,
                                        const Vec3& viewer = Vec3(0.0f),
                                        std::vector<WildlifeContact>* contacts = nullptr);
+
+// The living animals near enough to `listener` to hear, in their state of this frame. An
+// animal whose drawn model has feet steps through the contacts above and no other way.
+std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
+                                             const luminumbra::ai::CreatureSpeciesRegistry& species,
+                                             const WildlifeLibrary& library,
+                                             const Vec3& listener);
 
 struct AntPose {
     Vec2 position{0.0f}; // x/z

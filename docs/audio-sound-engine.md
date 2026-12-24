@@ -45,11 +45,14 @@ engine has an event, the older recording for it stays silent, so nothing plays t
 | Player slide | The surface's `scrape` event | Speed, while on the ground |
 | Climbing, ladder | `climb_move`, `ladder_move` | Speed |
 | Breath | `body_breath` | Stamina below half |
-| Animal step | The surface's `footstep` event, or `step_wade` | Each foot that lands |
+| Animal step | The surface's `footstep` event, or `step_wade` | Each drawn foot that lands. Without feet in the model: speed and hip height |
+| Flying animal | `creature_wingbeat` | Distance flown, for a species whose gait profile is `flight` |
+| Animal voice | `creature_<species>_call`, `creature_feed`, `creature_drink`, `creature_sleep` | The moment it starts to flee or hunt, eat, drink or sleep |
+| Ant nest | `creature_colony` | Food that reaches the nest |
 | Wind, rain | `wind_open`, `wind_sheltered`, `rain_open`, `rain_sheltered` | Weather, shared by how open the place is |
 | Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
-| Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time |
+| Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time, also when lightning is not drawn |
 | Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse` | Fuel, embers, rain |
 
 The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface

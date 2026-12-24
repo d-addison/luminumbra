@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -118,16 +117,10 @@ struct FrameAudioState {
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
     float envTimer = 0.0f;
-    float callTimer = 0.0f;
-    float sleepTimer = 0.0f;
-    float feedTimer = 0.0f;
-    float colonyTimer = 0.0f;
-    float thunderTimer = 0.0f;
     bool waterOn = false;
     glm::vec3 streamPosition{};
     std::shared_ptr<const Rendering::Liquid::Body> streamTile;
     int sunUp = -1; // -1 uninitialized, 0 below horizon, 1 above
-    std::unordered_map<std::uint32_t, std::pair<glm::vec2, float>> stride;
 
     AudioEventHandle rustleHandle{};
     std::uint64_t rustleSite = 0;
@@ -190,14 +183,6 @@ struct FrameAudioState {
         std::construct_at(this);
     }
 
-    void AdvanceTimers(float deltaTime) {
-        envTimer += deltaTime;
-        callTimer += deltaTime;
-        sleepTimer += deltaTime;
-        feedTimer += deltaTime;
-        colonyTimer += deltaTime;
-    }
-
     // The recording of the older sound bank, until the sound engine has the surface.
     // Null when nothing was recorded for it.
     static constexpr const char* FootstepEvent(MaterialType support, bool wet) {
@@ -221,31 +206,6 @@ struct FrameAudioState {
                 break;
         }
         return nullptr;
-    }
-
-    void BeginCreatureFrame() {
-        // Preserve the existing 512-entry clear threshold at the frame boundary.
-        // A frame can add at most one entry per audible creature before the next clear.
-        if (stride.size() > 512)
-            stride.clear();
-    }
-
-    bool CreatureFootfall(std::uint32_t key, const glm::vec2& position, float strideLength) {
-        auto it = stride.find(key);
-        if (it == stride.end()) {
-            stride.emplace(key, std::make_pair(position, 0.0f));
-            return false;
-        }
-        const float moved = glm::distance(position, it->second.first);
-        it->second.first = position;
-        if (moved > 5.0f)
-            return false;
-        it->second.second += moved;
-        if (it->second.second >= strideLength) {
-            it->second.second -= strideLength;
-            return true;
-        }
-        return false;
     }
 };
 

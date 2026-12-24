@@ -6,6 +6,7 @@
 #include "audio/IAudioManager.h"
 #include "audio/WorldSounds.h"
 #include "core/Log.h"
+#include "game/WildlifePresentation.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -25,9 +26,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
 namespace Luminumbra::Client::App {
@@ -171,21 +172,21 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
     }
 }
 
-// Read one local sample for the beds and the fallback thunder timer. An invalidated
+// Read one local sample for the beds. An invalidated
 // listener gets a fresh sample even between the regular environment ticks.
-float UpdateListenerWeather(EnvironmentalAudioSystem& environment,
-                            const Systems::SHIELD_WorldSystem* world,
-                            const Systems::WeatherSystem* weather,
-                            const glm::vec3& listener,
-                            bool poll,
-                            bool has_physics,
-                            Audio::WeatherHeard& heard) {
+void UpdateListenerWeather(EnvironmentalAudioSystem& environment,
+                           const Systems::SHIELD_WorldSystem* world,
+                           const Systems::WeatherSystem* weather,
+                           const glm::vec3& listener,
+                           bool poll,
+                           bool has_physics,
+                           Audio::WeatherHeard& heard) {
     if (!weather)
         heard = {};
     if (!weather && environment.CurrentAtmosphere().applied)
         environment.ResetAtmosphere();
     if (!poll && (!weather || environment.CurrentAtmosphere().applied))
-        return 0.f;
+        return;
     if (world) {
         const auto& base = world->BiomeReverbAt(listener.x, listener.z);
         if (base.override_estimate) {
@@ -202,7 +203,7 @@ float UpdateListenerWeather(EnvironmentalAudioSystem& environment,
             environment.ApplyBiomeReverb(base.preset, base.wet, base.dry, base.decay);
     }
     if (!weather)
-        return 0.f;
+        return;
     const auto biome =
         world ? world->BiomeAtmosphereAt(listener.x, listener.z) : World::BiomeAtmosphere{};
     const auto local = Rendering::WeatherBridge::LocalSample(weather->SampleAt(listener), biome);
@@ -211,7 +212,6 @@ float UpdateListenerWeather(EnvironmentalAudioSystem& environment,
              .snow = local.category == Systems::WeatherCategory::Snow};
     environment.UpdateAtmosphere(
         {local.wind.x, 0.f, local.wind.y}, local.precip_intensity, local.storm_intensity);
-    return local.precip_intensity;
 }
 
 // Objects near the listener that can burn, in their state of this frame.
@@ -246,8 +246,36 @@ std::vector<Audio::FireSource> FiresNear(const entt::registry& registry,
     return fires;
 }
 
-// Living-world ambience: rain/stream/waterfall/wind beds, creature
-// calls/sleep/feeding/colony/locomotion, and the dawn/dusk cues.
+// The forager nests near the listener and the food brought to each so far.
+std::vector<Audio::NestHeard> NestsNear(world::GameSession& session, const glm::vec3& listener) {
+    std::map<std::pair<std::int32_t, std::int32_t>, Audio::NestHeard> nests;
+    const auto view = session.GetRegistry().view<const Components::ForagerComponent>();
+    for (const auto entity : view) {
+        const auto& forager = view.get<const Components::ForagerComponent>(entity);
+        const float x = session.ScentCellToWorldX(forager.home_x);
+        const float z = session.ScentCellToWorldZ(forager.home_z);
+        if (glm::distance(glm::vec2(x, z), glm::vec2(listener.x, listener.z)) >
+            Audio::ColonySounds::kRangeM)
+            continue;
+        auto& nest = nests[{forager.home_x, forager.home_z}];
+        if (nest.foragers == 0) {
+            const auto* world = session.GetWorldSystem();
+            nest.key =
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(forager.home_x)) << 32) |
+                static_cast<std::uint32_t>(forager.home_z);
+            nest.position = {x, (world ? world->GetTerrainHeightAt(x, z) : 0.0f) + 0.3f, z};
+        }
+        ++nest.foragers;
+        nest.deliveries += forager.deliveries;
+    }
+    std::vector<Audio::NestHeard> out;
+    for (const auto& [cell, nest] : nests)
+        out.push_back(nest);
+    return out;
+}
+
+// Living-world ambience: rain/stream/waterfall/wind beds, animals and nests, and the
+// dawn/dusk cues.
 void UpdateLivingWorldAudio(ClientAppContext& app,
                             FrameAudioState& audio,
                             GameState currentState,
@@ -255,7 +283,6 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                             Luminumbra::Client::IAudioManager* audioManager,
                             Luminumbra::Client::EnvironmentalAudioSystem* envAudio,
                             Luminumbra::Rendering::Camera* camera,
-                            luminumbra::core::SystemConfig& systemConfig,
                             Luminumbra::world::GameSession* gameSession,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
@@ -266,22 +293,19 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         const auto* rain = gameSession->GetWeatherSystem();
         // Scripted weather drives the same loops. Keep incidental cues live-play only.
         const bool scripted = scenario_config.active();
-        if (scripted)
-            audio.envTimer += deltaTime;
-        else
-            audio.AdvanceTimers(deltaTime);
+        audio.envTimer += deltaTime;
         const bool poll = audio.envTimer >= 0.5f;
         const auto* sounds = audioManager->Sounds();
         const bool engineWind = Audio::HasEvents(sounds, {"wind_open", "wind_sheltered"});
         envAudio->SetEngineWeather(engineWind,
                                    Audio::HasEvents(sounds, {"rain_open", "rain_sheltered"}));
-        const float precip = UpdateListenerWeather(*envAudio,
-                                                   world,
-                                                   rain,
-                                                   pc,
-                                                   poll,
-                                                   gameSession->GetPhysicsSystem() != nullptr,
-                                                   audio.world.weather);
+        UpdateListenerWeather(*envAudio,
+                              world,
+                              rain,
+                              pc,
+                              poll,
+                              gameSession->GetPhysicsSystem() != nullptr,
+                              audio.world.weather);
         const float openness = envAudio->CurrentAcousticEstimate().openness;
         for (const auto& sound : Audio::SurroundingSounds(
                  {.position = pc,
@@ -366,22 +390,6 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                                tree.level,
                                tree.position,
                                treeWetness);
-            if (rain) {
-                // Live strikes are dispatched when the flash is presented. Keep the periodic
-                // ambience fallback for worlds without the live weather bridge.
-                if (!systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                    if (precip > 0.40f && !Audio::HasEvents(sounds, {"thunder_near"})) {
-                        audio.thunderTimer += 0.5f; // this branch runs once per 0.5 s tick above
-                        if (audio.thunderTimer >= 22.0f) {
-                            audio.thunderTimer = 0.0f;
-                            audioManager->PlayOneShot2D("thunder",
-                                                        Luminumbra::Client::BusId::Events);
-                        }
-                    } else {
-                        audio.thunderTimer = 0.0f;
-                    }
-                }
-            }
             // Follow the closest shoreline of the current wet volume.
             if (auto* ws2 = gameSession->GetWorldSystem()) {
                 auto bank = Rendering::Liquid::Listen(*ws2, pc, audio.streamTile);
@@ -400,154 +408,21 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 }
             }
         }
-        // Occasional call from the nearest LIVE creature (<50 m) so the world has voices.
-        if (audio.callTimer >= 11.0f) {
-            audio.callTimer = 0.0f;
-            const auto& reg = gameSession->GetRegistry();
-            auto cview = reg.view<const Luminumbra::Components::CreatureComponent,
-                                  const Luminumbra::Components::TransformComponent>();
-            entt::entity best = entt::null;
-            float bestD = 50.0f * 50.0f;
-            glm::vec3 bestPos(0.0f);
-            std::uint16_t bestSpecies = 0;
-            for (auto e : cview) {
-                const auto& cc = cview.get<const Luminumbra::Components::CreatureComponent>(e);
-                if (cc.eaten)
-                    continue;
-                const auto& tf = cview.get<const Luminumbra::Components::TransformComponent>(e);
-                const float dx = tf.position.x - pc.x, dz = tf.position.z - pc.z;
-                const float d2 = dx * dx + dz * dz;
-                if (d2 < bestD) {
-                    bestD = d2;
-                    best = e;
-                    bestSpecies = cc.species_id;
-                    bestPos = glm::vec3(tf.position.x, tf.position.y, tf.position.z);
-                }
-            }
-            if (best != entt::null) {
-                // Per-species voice: map the species id -> "creature_<id>_call". Every species
-                // has a call event in the bank; an unspecified/legacy id falls back to
-                // grovestrider.
-                std::string ev = "creature_grovestrider_call";
-                for (const auto& sp : app.hud.creatureSpecies.all()) {
-                    if (sp.species_id() == bestSpecies) {
-                        ev = "creature_" + sp.id + "_call";
-                        break;
-                    }
-                }
-                audioManager->PlayOneShot(ev, bestPos);
-            } else {
-                audio.callTimer = 8.0f; // nobody near -> check again soon
-            }
-        }
-        // a soft sleeping breath from the nearest SLEEPING creature (<18 m) every
-        // ~6 s, so a creature bedded down for the night reads as alive, not frozen. last_action
-        // == Sleep (CreatureAction::Sleep = 5). Render-only; one breath at a time stays subtle.
-        if (audio.sleepTimer >= 6.0f) {
-            audio.sleepTimer = 0.0f;
-            const auto& reg = gameSession->GetRegistry();
-            auto sview = reg.view<const Luminumbra::Components::CreatureComponent,
-                                  const Luminumbra::Components::TransformComponent>();
-            entt::entity best = entt::null;
-            float bestD = 18.0f * 18.0f;
-            glm::vec3 bestPos(0.0f);
-            for (auto e : sview) {
-                const auto& cc = sview.get<const Luminumbra::Components::CreatureComponent>(e);
-                if (cc.eaten || cc.last_action != 5 /* CreatureAction::Sleep */)
-                    continue;
-                const auto& tf = sview.get<const Luminumbra::Components::TransformComponent>(e);
-                const float dx = tf.position.x - pc.x, dz = tf.position.z - pc.z;
-                const float d2 = dx * dx + dz * dz;
-                if (d2 < bestD) {
-                    bestD = d2;
-                    best = e;
-                    bestPos = glm::vec3(tf.position.x, tf.position.y, tf.position.z);
-                }
-            }
-            if (best != entt::null)
-                audioManager->PlayOneShot("creature_sleep", bestPos);
-            else
-                audio.sleepTimer = 4.0f; // none asleep nearby -> re-check sooner
-        }
-        // per-action audio: the nearest GRAZING creature (<20 m) emits a
-        // soft feed/chew every ~5 s (a drink/sip instead if it is feeding right at the water's
-        // edge). last_action == Graze (CreatureAction::Graze = 1). Render-only.
-        if (audio.feedTimer >= 5.0f) {
-            audio.feedTimer = 0.0f;
-            const auto& reg = gameSession->GetRegistry();
-            auto* ws3 = gameSession->GetWorldSystem();
-            auto gview = reg.view<const Luminumbra::Components::CreatureComponent,
-                                  const Luminumbra::Components::TransformComponent>();
-            entt::entity best = entt::null;
-            float bestD = 20.0f * 20.0f;
-            glm::vec3 bestPos(0.0f);
-            for (auto e : gview) {
-                const auto& cc = gview.get<const Luminumbra::Components::CreatureComponent>(e);
-                if (cc.eaten || cc.last_action != 1 /* CreatureAction::Graze */)
-                    continue;
-                const auto& tf = gview.get<const Luminumbra::Components::TransformComponent>(e);
-                const float dx = tf.position.x - pc.x, dz = tf.position.z - pc.z;
-                const float d2 = dx * dx + dz * dz;
-                if (d2 < bestD) {
-                    bestD = d2;
-                    best = e;
-                    bestPos = glm::vec3(tf.position.x, tf.position.y, tf.position.z);
-                }
-            }
-            if (best != entt::null) {
-                // Drinking proxy: if the grazer is at the water's edge, it sips instead of
-                // chews.
-                const bool atWater =
-                    ws3 && ws3->WaterLevelAt(bestPos.x, bestPos.z) >
-                               ws3->GetTerrainHeightAt(bestPos.x, bestPos.z) + 0.2f;
-                audioManager->PlayOneShot(atWater ? "creature_drink" : "creature_feed", bestPos);
-            } else {
-                audio.feedTimer = 3.0f; // nobody grazing nearby -> re-check sooner
-            }
-        }
-        // colony bed: a faint chitter from the nearest forager NEST (<25 m)
-        // every ~5 s, so an active ant colony reads as alive. Keyed on the colony's shared home
-        // cell (every ForagerComponent carries it). Render-only.
-        if (audio.colonyTimer >= 5.0f) {
-            audio.colonyTimer = 0.0f;
-            const auto& reg = gameSession->GetRegistry();
-            auto* ws4 = gameSession->GetWorldSystem();
-            auto nview = reg.view<const Luminumbra::Components::ForagerComponent>();
-            bool haveNest = false;
-            glm::vec3 nestPos(0.0f);
-            float bestD = 25.0f * 25.0f;
-            for (auto e : nview) {
-                const auto& fg = nview.get<const Luminumbra::Components::ForagerComponent>(e);
-                const float wx = gameSession->ScentCellToWorldX(fg.home_x);
-                const float wz = gameSession->ScentCellToWorldZ(fg.home_z);
-                const float dx = wx - pc.x, dz = wz - pc.z;
-                const float d2 = dx * dx + dz * dz;
-                if (d2 < bestD) {
-                    bestD = d2;
-                    haveNest = true;
-                    const float wy = (ws4 ? ws4->GetTerrainHeightAt(wx, wz) : 0.0f) + 0.3f;
-                    nestPos = glm::vec3(wx, wy, wz);
-                }
-            }
-            if (haveNest)
-                audioManager->PlayOneShot("creature_colony", nestPos);
-            else
-                audio.colonyTimer = 3.0f;
-        }
-        // Animals step when a drawn foot lands in the walk clip. Those without feet in their
-        // model stay silent. Fliers (corvid/heron/finch/moth) have no contacts: their
-        // wingbeats follow the distance they travel. Render-only.
+        // Animals step when a drawn foot lands in the walk clip. Those without feet to
+        // follow step by speed and size, so each animal has one source of steps.
         {
-            static const std::unordered_set<std::uint16_t> fliers{
-                Luminumbra::Components::CreatureSpeciesId16("ashen_corvid"),
-                Luminumbra::Components::CreatureSpeciesId16("dusk_heron"),
-                Luminumbra::Components::CreatureSpeciesId16("glimmer_finch"),
-                Luminumbra::Components::CreatureSpeciesId16("lumen_moth")};
             auto& dressing = app.worldDressing;
             dressing.wildlifeFootfalls =
                 HeardFootfalls(std::exchange(dressing.wildlifeContacts, {}),
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
+            const auto animals = audio.world.animals.Frame(
+                AnimalsHeard(
+                    gameSession->GetRegistry(), app.hud.creatureSpecies, dressing.wildlife, pc),
+                pc,
+                deltaTime);
+            for (const auto& at : animals.steps)
+                dressing.wildlifeFootfalls.push_back({std::string(kSurfaceSound), at});
             for (const auto& footfall : dressing.wildlifeFootfalls) {
                 Audio::WorldSound sound;
                 std::string recorded = footfall.event;
@@ -566,27 +441,15 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 if (!Send(audio, *audioManager, sound) && !recorded.empty())
                     audioManager->PlayOneShot(recorded, footfall.position);
             }
-            audio.BeginCreatureFrame();
-            const auto& reg = gameSession->GetRegistry();
-            auto fview = reg.view<const Luminumbra::Components::CreatureComponent,
-                                  const Luminumbra::Components::TransformComponent>();
-            for (auto e : fview) {
-                const auto& cc = fview.get<const Luminumbra::Components::CreatureComponent>(e);
-                if (cc.eaten || !fliers.contains(cc.species_id))
-                    continue;
-                const auto& tf = fview.get<const Luminumbra::Components::TransformComponent>(e);
-                const float dx = tf.position.x - pc.x, dz = tf.position.z - pc.z;
-                if (dx * dx + dz * dz > 35.0f * 35.0f)
-                    continue; // only the audible ones
-                constexpr float kStride = 3.0f;
-                const glm::vec2 cur(tf.position.x, tf.position.z);
-                const auto key = static_cast<std::uint32_t>(entt::to_integral(e));
-                if (audio.CreatureFootfall(key, cur, kStride)) {
-                    audioManager->PlayOneShot(
-                        "creature_wingbeat",
-                        glm::vec3(tf.position.x, tf.position.y, tf.position.z));
-                }
-            }
+            const auto play = [&](const Audio::WorldSound& sound) {
+                if (!Send(audio, *audioManager, sound))
+                    audioManager->PlayOneShot(sound.event, sound.state.position);
+            };
+            for (const auto& sound : animals.sounds)
+                play(sound);
+            for (const auto& sound :
+                 audio.world.colonies.Frame(NestsNear(*gameSession, pc), deltaTime))
+                play(sound);
         }
         // Day/night: a soft cue as the sun crosses the horizon — brightening at dawn, settling
         // at dusk. Sun elevation = -sun_direction.y (the vector points away from the sun).
@@ -620,7 +483,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                       Luminumbra::Client::IAudioManager* audioManager,
                       Luminumbra::Client::EnvironmentalAudioSystem* envAudio,
                       Luminumbra::Rendering::Camera* camera,
-                      luminumbra::core::SystemConfig& systemConfig,
+                      luminumbra::core::SystemConfig&,
                       Luminumbra::world::GameSession* gameSession,
                       Luminumbra::Rendering::RenderPipeline& renderPipeline,
                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
@@ -654,7 +517,6 @@ void UpdateFrameAudio(ClientAppContext& app,
                            audioManager,
                            envAudio,
                            camera,
-                           systemConfig,
                            gameSession,
                            renderPipeline,
                            scenario_config);

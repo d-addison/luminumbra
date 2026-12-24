@@ -230,8 +230,10 @@ void ReadFeet(const Json& gait,
     const Json row = field(field(gait, "species"), species.c_str());
     if (!row.is_object())
         return fail("has no gait");
-    if (field(row, "profile") == Json("flight"))
-        return; // nothing touches the ground
+    if (field(row, "profile") == Json("flight")) {
+        look.flies = true;
+        return;
+    }
     const Json feet = field(row, "feet");
     if (!feet.is_object() || feet.empty())
         return fail("'feet' must name the joints that touch the ground");

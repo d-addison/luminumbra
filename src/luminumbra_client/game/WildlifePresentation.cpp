@@ -1,5 +1,6 @@
 #include "game/WildlifePresentation.h"
 
+#include "luminumbra_common/ai/CreatureBrain.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/ai/DecompositionSystem.h"
@@ -369,6 +370,62 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
         registry.remove<WildlifeMotion, C::SkinnedMeshComponent, anim::AnimationPlayerComponent>(
             entity);
     return posed;
+}
+
+std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
+                                             const luminumbra::ai::CreatureSpeciesRegistry& species,
+                                             const WildlifeLibrary& library,
+                                             const Vec3& listener) {
+    using Action = luminumbra::ai::CreatureAction;
+    using Doing = Audio::AnimalDoing;
+    using Movement = Audio::AnimalMovement;
+    // The hip of an animal without a model, at a transform scale of one. An estimate.
+    constexpr float kUnmodelledHipM = 0.5f;
+    std::vector<Audio::AnimalHeard> heard;
+    const auto view = registry.view<const C::CreatureComponent, const C::TransformComponent>();
+    for (const auto entity : view) {
+        const auto& creature = view.get<const C::CreatureComponent>(entity);
+        const auto& transform = view.get<const C::TransformComponent>(entity);
+        const auto* mortal = registry.try_get<C::MortalComponent>(entity);
+        if (creature.eaten || (mortal && mortal->dead != 0) ||
+            glm::distance(transform.position, listener) > Audio::AnimalSounds::kCallRangeM)
+            continue;
+        const auto* motion = registry.try_get<WildlifeMotion>(entity);
+        const auto* look = motion ? motion->look : library.Find(creature.species_id);
+        const auto* kind = species.Find(creature.species_id);
+        Audio::AnimalHeard animal{
+            .key = static_cast<std::uint64_t>(entt::to_integral(entity)) + 1,
+            .species = kind ? std::string_view(kind->id) : std::string_view(),
+            .position = transform.position,
+            // The middle of the standing body is close to its hips.
+            .hip_height_m =
+                transform.scale.y * (look ? look->centre_height * look->scale.y : kUnmodelledHipM)};
+        if (look && look->flies)
+            animal.movement = Movement::Wings;
+        else if (motion && look && !look->feet.empty())
+            animal.movement = Movement::DrawnFeet;
+        switch (static_cast<Action>(creature.last_action)) {
+            case Action::Graze:
+                animal.doing = Doing::Eating;
+                break;
+            case Action::Drink:
+                animal.doing = Doing::Drinking;
+                break;
+            case Action::Sleep:
+                animal.doing = Doing::Sleeping;
+                break;
+            case Action::Flee:
+                animal.doing = Doing::Fleeing;
+                break;
+            case Action::Hunt:
+                animal.doing = Doing::Hunting;
+                break;
+            default:
+                break;
+        }
+        heard.push_back(animal);
+    }
+    return heard;
 }
 
 AntPose AntPoseAt(double time, std::size_t index, std::size_t count, Vec2 nest, Vec2 food) {

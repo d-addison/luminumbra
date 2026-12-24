@@ -34,15 +34,29 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertIn("world.IsUnderwater(contact)", step)
         self.assertIn("FrameAudioState::FootstepEvent(support,", step)
 
-    def test_animals_step_only_where_a_foot_lands(self):
-        # One source per step. Distance travelled times wingbeats, never a walk.
+    def test_each_animal_has_one_source_of_steps(self):
+        # Contacts of the drawn feet, or steps derived for an animal without any.
+        # Both go through one loop, which names the ground.
         frame = body(read(APP / "FrameAudio.cpp"), "void UpdateLivingWorldAudio(")
         frame = " ".join(frame.split())
         self.assertEqual(frame.count("dressing.wildlifeFootfalls = HeardFootfalls("), 1)
         self.assertEqual(frame.count("for (const auto& footfall : dressing.wildlifeFootfalls)"), 1)
+        self.assertEqual(frame.count("audio.world.animals.Frame("), 1)
         self.assertNotRegex(frame, r'"(?:creature_\w*)?footstep\w*"')
-        self.assertIn("if (cc.eaten || !fliers.contains(cc.species_id))", frame)
-        self.assertEqual(frame.count("audio.CreatureFootfall("), 1)
+        heard = body(read(APP.parent / "game/WildlifePresentation.cpp"), "AnimalsHeard(")
+        self.assertIn("animal.movement = Movement::DrawnFeet;", heard)
+
+    def test_animals_and_thunder_follow_events_not_timers(self):
+        # A call on a clock plays while nothing happens. The poll of the beds is
+        # the only timer left.
+        for name in ("FrameAudio.cpp", "FrameAudioState.h"):
+            timers = set(re.findall(r"\b(\w+Timer)\b", read(APP / name)))
+            self.assertEqual(timers, {"envTimer"}, name)
+        self.assertNotIn('"thunder"', read(APP / "FrameAudio.cpp"))
+        # Lightning that is not drawn is heard from the same strikes.
+        client = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        self.assertEqual(client.count("ConsumeStrikeSchedule("), 2)
+        self.assertEqual(client.count("g_app.audio.DispatchThunder("), 2)
 
     def test_the_older_recording_plays_only_when_the_engine_has_none(self):
         source = read(APP / "FrameAudio.cpp")
@@ -92,12 +106,8 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertIn("FrameAudioState audio;", read(APP / "ClientAppContext.h"))
         for name in ("UpdateFrameAudio", "UpdatePlayerFootsteps", "UpdateLivingWorldAudio"):
             self.assertRegex(source, rf"void {name}\(ClientAppContext& app,\s*FrameAudioState& audio,")
-        for call in ("audio.AdvanceTimers(deltaTime)",
-                     "audio.BeginCreatureFrame()", "audio.CreatureFootfall(key, cur, kStride)"):
-            self.assertIn(call, source)
+        self.assertIn("audio.envTimer += deltaTime", source)
         self.assertNotIn("app.audio.", source)
-        for timer in ("env", "call", "sleep", "feed", "colony", "thunder"):
-            self.assertIn(f"audio.{timer}Timer", source)
         self.assertIn("audio.sunUp", source)
 
     def test_the_client_surveys_and_publishes_cave_dressing(self):

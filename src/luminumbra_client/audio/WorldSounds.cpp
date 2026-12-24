@@ -262,6 +262,133 @@ WorldSound AnimalStep(const GroundSurface& ground, bool wading, const glm::vec3&
                   : Surface(ground, SurfaceContact::Footstep, at, kIntensity);
 }
 
+float AnimalStepLength(float hip_height_m, float speed_mps) noexcept {
+    constexpr float kGravity = 9.81f;
+    const float hip = std::max(hip_height_m, 0.05f);
+    const float froude = speed_mps * speed_mps / (kGravity * hip);
+    return std::max(0.02f, 0.5f * 2.3f * hip * std::pow(froude, 0.3f));
+}
+
+AnimalFrame
+AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& listener, float dt) {
+    // The simulation moves an animal at 30 Hz, between frames of any length.
+    constexpr float kSpeedSmoothingS = 0.2f;
+    constexpr float kTeleportM = 5.0f;
+    constexpr float kWalkFromMps = 0.35f; // As the drawn walk starts and stops.
+    constexpr float kWalkUntilMps = 0.15f;
+    constexpr float kWingbeatM = 3.0f;
+    constexpr float kVoiceIntensity = 0.7f;
+    AnimalFrame frame;
+    std::map<std::uint64_t, Seen> seen;
+    struct Voice {
+        float distance;
+        std::uint64_t key;
+        WorldSound sound;
+    };
+    std::vector<Voice> voices;
+    for (const auto& animal : animals) {
+        const float distance = glm::distance(animal.position, listener);
+        if (distance > kCallRangeM)
+            continue;
+        const auto old = m_seen.find(animal.key);
+        if (old == m_seen.end()) {
+            seen.emplace(animal.key, Seen{.position = animal.position, .doing = animal.doing});
+            continue;
+        }
+        Seen now = old->second;
+        if (dt > 0.0f) {
+            now.rest_s = std::max(0.0f, now.rest_s - dt);
+            const float moved = glm::length(
+                glm::vec2(animal.position.x - now.position.x, animal.position.z - now.position.z));
+            now.position = animal.position;
+            if (moved > kTeleportM) {
+                now.speed_mps = 0.0f;
+                now.walking = false;
+            } else {
+                now.speed_mps +=
+                    (moved / dt - now.speed_mps) * (1.0f - std::exp(-dt / kSpeedSmoothingS));
+                now.walking = now.speed_mps > (now.walking ? kWalkUntilMps : kWalkFromMps);
+                if (now.walking && animal.movement != AnimalMovement::DrawnFeet) {
+                    const bool wings = animal.movement == AnimalMovement::Wings;
+                    now.phase +=
+                        moved /
+                        (wings ? kWingbeatM : AnimalStepLength(animal.hip_height_m, now.speed_mps));
+                    if (now.phase >= 1.0f) {
+                        now.phase -= std::floor(now.phase);
+                        if (distance <= kStepRangeM) {
+                            if (wings)
+                                frame.sounds.push_back(
+                                    Named("creature_wingbeat", animal.position, 0.5f));
+                            else
+                                frame.steps.push_back(animal.position);
+                        }
+                    }
+                }
+            }
+        }
+        if (animal.doing != now.doing) {
+            std::string event;
+            float range = kCallRangeM;
+            switch (animal.doing) {
+                case AnimalDoing::Fleeing:
+                case AnimalDoing::Hunting:
+                    event = "creature_" +
+                            std::string(animal.species.empty() ? "unknown" : animal.species) +
+                            "_call";
+                    break;
+                case AnimalDoing::Eating:
+                    event = "creature_feed";
+                    range = kEatRangeM;
+                    break;
+                case AnimalDoing::Drinking:
+                    event = "creature_drink";
+                    range = kEatRangeM;
+                    break;
+                case AnimalDoing::Sleeping:
+                    event = "creature_sleep";
+                    range = kSleepRangeM;
+                    break;
+                case AnimalDoing::Quiet:
+                    break;
+            }
+            now.doing = animal.doing;
+            if (!event.empty() && distance <= range && now.rest_s <= 0.0f) {
+                now.rest_s = kVoiceRestS;
+                voices.push_back(
+                    {distance, animal.key, Named(event, animal.position, kVoiceIntensity)});
+            }
+        }
+        seen.emplace(animal.key, now);
+    }
+    m_seen = std::move(seen);
+    std::sort(voices.begin(), voices.end(), [](const Voice& a, const Voice& b) {
+        return a.distance != b.distance ? a.distance < b.distance : a.key < b.key;
+    });
+    for (std::size_t i = 0; i < std::min(voices.size(), kMaxVoices); ++i)
+        frame.sounds.push_back(std::move(voices[i].sound));
+    return frame;
+}
+
+std::vector<WorldSound> ColonySounds::Frame(std::span<const NestHeard> nests, float dt) {
+    std::vector<WorldSound> out;
+    std::map<std::uint64_t, Seen> seen;
+    for (const auto& nest : nests) {
+        Seen now{.deliveries = nest.deliveries, .foragers = nest.foragers};
+        if (const auto old = m_seen.find(nest.key); old != m_seen.end()) {
+            now.rest_s = std::max(0.0f, old->second.rest_s - dt);
+            // A forager that joins or leaves changes the sum without a delivery.
+            if (nest.foragers == old->second.foragers && nest.deliveries > old->second.deliveries &&
+                now.rest_s <= 0.0f) {
+                out.push_back(Named("creature_colony", nest.position, 0.5f));
+                now.rest_s = kRestS;
+            }
+        }
+        seen.emplace(nest.key, now);
+    }
+    m_seen = std::move(seen);
+    return out;
+}
+
 std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
                                           const WeatherHeard& weather,
                                           const std::optional<TreeHeard>& tree,

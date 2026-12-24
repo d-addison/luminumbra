@@ -7183,6 +7183,32 @@ int main(int argc, char* argv[]) {
                                  .z = at.z},
                                 deltaTime));
                         }
+                        if (const auto* weather =
+                                g_systemConfig.enabled(
+                                    luminumbra::core::SysKey::RenderLiveWeather) ||
+                                        pin_clear_weather
+                                    ? nullptr
+                                    : gameSession->GetWeatherSystem()) {
+                            // Undrawn lightning still thunders, from the same strikes.
+                            const auto sample = Luminumbra::Rendering::WeatherBridge::LocalSample(
+                                weather->SampleAt(g_camera->Position), biome);
+                            const auto* world = gameSession->GetWorldSystem();
+                            g_app.weather.consumedStrikes.AdvanceTo(sim_tick);
+                            Luminumbra::Client::App::ConsumeStrikeSchedule(
+                                weather->StrikeSchedule(),
+                                g_app.weather.consumedStrikes,
+                                {.category = sample.category,
+                                 .precip_intensity = sample.precip_intensity,
+                                 .storm_intensity = sample.storm_intensity},
+                                g_camera->Position,
+                                [world](float x, float z) {
+                                    return world ? world->GetTerrainHeightAt(x, z) : 0.0f;
+                                },
+                                observedFrame,
+                                g_app.audio.pendingThunder);
+                            if (audioManager && !g_app.hud.paused && !scenario_config.active())
+                                g_app.audio.DispatchThunder(*audioManager, glfwGetTime());
+                        }
                         // Sample live simulation weather at the camera and drive
                         // the atmosphere, world-space precipitation and cloud layer
                         // through the pure WeatherRenderBridge mapping. The

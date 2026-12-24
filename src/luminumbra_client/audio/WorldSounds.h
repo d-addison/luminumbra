@@ -176,11 +176,101 @@ private:
     std::map<std::uint64_t, FirePhase> m_seen;
 };
 
+// --- Animals ----------------------------------------------------------------
+
+enum class AnimalDoing : std::uint8_t {
+    Quiet,
+    Eating,
+    Drinking,
+    Sleeping,
+    Fleeing,
+    Hunting,
+};
+
+// Where the sounds of an animal's movement come from. Exactly one source.
+enum class AnimalMovement : std::uint8_t {
+    DrawnFeet, // Contacts of its walk clip, reported elsewhere.
+    Derived,   // No feet to follow: steps from speed and body size.
+    Wings,     // A flier never steps.
+};
+
+struct AnimalHeard {
+    std::uint64_t key = 0;
+    std::string_view species{}; // Empty when the world does not know it.
+    glm::vec3 position{0.0f};
+    float hip_height_m = 0.5f;
+    AnimalMovement movement = AnimalMovement::Derived;
+    AnimalDoing doing = AnimalDoing::Quiet;
+};
+
+// The distance between two beats of a trot, in which diagonal feet land together, from
+// Alexander (1976): stride / hip height = 2.3 * (speed^2 / (g * hip height))^0.3.
+[[nodiscard]] float AnimalStepLength(float hip_height_m, float speed_mps) noexcept;
+
+struct AnimalFrame {
+    std::vector<glm::vec3> steps;   // Derived steps only; the ground names the sound.
+    std::vector<WorldSound> sounds; // Voices and wingbeats.
+};
+
+// A voice when an animal starts to flee, hunt, eat, drink or sleep. First sight of an
+// animal is not a change.
+class AnimalSounds {
+public:
+    static constexpr float kCallRangeM = 50.0f;
+    static constexpr float kStepRangeM = 35.0f;
+    static constexpr float kEatRangeM = 20.0f;
+    static constexpr float kSleepRangeM = 18.0f;
+    static constexpr std::size_t kMaxVoices = 3; // New voices of a frame: the nearest.
+    // An animal that wavers between two actions does not repeat itself.
+    static constexpr float kVoiceRestS = 4.0f;
+
+    // Every living animal within kCallRangeM.
+    [[nodiscard]] AnimalFrame
+    Frame(std::span<const AnimalHeard> animals, const glm::vec3& listener, float dt);
+
+private:
+    struct Seen {
+        glm::vec3 position{0.0f};
+        float speed_mps = 0.0f;
+        float phase = 0.0f; // Of the current step or wingbeat.
+        float rest_s = 0.0f;
+        AnimalDoing doing = AnimalDoing::Quiet;
+        bool walking = false;
+    };
+    std::map<std::uint64_t, Seen> m_seen;
+};
+
+// A colony is heard when food reaches the nest.
+struct NestHeard {
+    std::uint64_t key = 0;
+    glm::vec3 position{0.0f};
+    std::uint64_t deliveries = 0; // By every forager of the nest.
+    std::size_t foragers = 0;
+};
+
+class ColonySounds {
+public:
+    static constexpr float kRangeM = 25.0f;
+    static constexpr float kRestS = 1.0f; // Deliveries closer together are one sound.
+
+    [[nodiscard]] std::vector<WorldSound> Frame(std::span<const NestHeard> nests, float dt);
+
+private:
+    struct Seen {
+        std::uint64_t deliveries = 0;
+        std::size_t foragers = 0;
+        float rest_s = 0.0f;
+    };
+    std::map<std::uint64_t, Seen> m_seen;
+};
+
 // One world's history. Never saved or hashed.
 struct WorldSoundState {
     SoundGaps gaps;
     BodyMotionSounds motion;
     FireSounds fire;
+    AnimalSounds animals;
+    ColonySounds colonies;
     WeatherHeard weather;
     std::optional<TreeHeard> tree;
     std::optional<glm::vec3> shore;

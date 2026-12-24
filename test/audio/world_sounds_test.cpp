@@ -291,6 +291,124 @@ TEST(WorldSounds, AnimalsStepOnTheGroundOrSplash) {
     EXPECT_EQ(AnimalStep({"sand", 1.0f}, true, kAt).event, "step_wade");
 }
 
+namespace {
+// Walks one animal past the listener at `speed`, moved at 30 Hz and heard at `fps`.
+AnimalFrame Walk(AnimalHeard animal, float speed, float seconds, int fps = 60) {
+    AnimalSounds sounds;
+    AnimalFrame all;
+    const float dt = 1.0f / static_cast<float>(fps);
+    for (int i = 0; i < static_cast<int>(seconds * static_cast<float>(fps)); ++i) {
+        const float ticks = std::floor(static_cast<float>(i) * dt * 30.0f + 0.01f);
+        animal.position.x = speed * ticks / 30.0f - speed * seconds / 2.0f;
+        const auto frame = sounds.Frame(std::array{animal}, glm::vec3(0.0f), dt);
+        EXPECT_LE(frame.steps.size(), 1u);
+        all.steps.insert(all.steps.end(), frame.steps.begin(), frame.steps.end());
+        all.sounds.insert(all.sounds.end(), frame.sounds.begin(), frame.sounds.end());
+    }
+    return all;
+}
+} // namespace
+
+TEST(WorldSounds, AnAnimalWithoutFeetStepsBySpeedAndSize) {
+    constexpr float kSeconds = 10.0f;
+    for (const float hip : {0.2f, 0.5f, 1.2f})
+        for (const float speed : {1.0f, 3.0f}) {
+            const float expected = speed * kSeconds / AnimalStepLength(hip, speed);
+            for (const int fps : {30, 60, 144})
+                EXPECT_NEAR(
+                    static_cast<float>(
+                        Walk({.key = 1, .hip_height_m = hip}, speed, kSeconds, fps).steps.size()),
+                    expected,
+                    0.05f * expected + 2.0f)
+                    << hip << " m at " << speed << " m/s and " << fps << " fps";
+        }
+    EXPECT_GT(AnimalStepLength(1.2f, 2.0f), AnimalStepLength(0.2f, 2.0f));
+    EXPECT_GT(AnimalStepLength(0.5f, 3.0f), AnimalStepLength(0.5f, 1.0f));
+
+    EXPECT_TRUE(Walk({.key = 1}, 0.0f, kSeconds).steps.empty()) << "standing";
+    AnimalSounds sounds;
+    AnimalHeard animal{.key = 1};
+    (void)sounds.Frame(std::array{animal}, glm::vec3(0.0f), 0.1f);
+    animal.position.x = 20.0f;
+    EXPECT_TRUE(sounds.Frame(std::array{animal}, glm::vec3(0.0f), 0.1f).steps.empty())
+        << "a correction is not a walk";
+}
+
+TEST(WorldSounds, AnAnimalHasOneSourceOfMovement) {
+    const auto feet = Walk({.key = 1, .movement = AnimalMovement::DrawnFeet}, 2.0f, 10.0f);
+    EXPECT_TRUE(feet.steps.empty()) << "its contacts are reported by the walk clip";
+    EXPECT_TRUE(feet.sounds.empty());
+    const auto wings = Walk({.key = 1, .movement = AnimalMovement::Wings}, 3.0f, 10.0f);
+    EXPECT_TRUE(wings.steps.empty());
+    EXPECT_NEAR(static_cast<float>(wings.sounds.size()), 10.0f, 1.0f);
+    for (const auto& sound : wings.sounds)
+        EXPECT_EQ(sound.event, "creature_wingbeat");
+}
+
+TEST(WorldSounds, AnimalsAreHeardWhenTheyStartToDoSomething) {
+    AnimalSounds sounds;
+    AnimalHeard animal{.key = 1, .species = "mire_lurker", .position = {5.0f, 0.0f, 0.0f}};
+    const auto run = [&](AnimalDoing doing, float seconds) {
+        animal.doing = doing;
+        std::vector<std::string> events;
+        for (int i = 0; i < static_cast<int>(seconds * 60.0f); ++i)
+            for (const auto& sound :
+                 sounds.Frame(std::array{animal}, glm::vec3(0.0f), 1.0f / 60.0f).sounds)
+                events.push_back(sound.event);
+        return events;
+    };
+    using Events = std::vector<std::string>;
+    EXPECT_EQ(run(AnimalDoing::Sleeping, 60.0f), Events{}) << "first sight is not a change";
+    EXPECT_EQ(run(AnimalDoing::Quiet, 60.0f), Events{}) << "nothing plays on a clock";
+    EXPECT_EQ(run(AnimalDoing::Fleeing, 60.0f), Events{"creature_mire_lurker_call"});
+    EXPECT_EQ(run(AnimalDoing::Drinking, 10.0f), Events{"creature_drink"});
+    EXPECT_EQ(run(AnimalDoing::Eating, 1.0f), Events{"creature_feed"});
+    EXPECT_EQ(run(AnimalDoing::Hunting, 1.0f), Events{}) << "it wavers";
+    EXPECT_EQ(run(AnimalDoing::Quiet, 5.0f), Events{});
+    animal.species = {};
+    EXPECT_EQ(run(AnimalDoing::Hunting, 1.0f), Events{"creature_unknown_call"});
+    EXPECT_EQ(run(AnimalDoing::Quiet, 5.0f), Events{});
+    animal.position.x = AnimalSounds::kSleepRangeM + 1.0f;
+    EXPECT_EQ(run(AnimalDoing::Sleeping, 5.0f), Events{});
+}
+
+TEST(WorldSounds, AStartledHerdIsHeardThroughItsNearest) {
+    AnimalSounds sounds;
+    std::vector<AnimalHeard> herd;
+    for (std::uint64_t i = 0; i < 12; ++i)
+        herd.push_back({.key = i + 1,
+                        .species = "tide_grazer",
+                        .position = {40.0f - 3.0f * static_cast<float>(i), 0.0f, 0.0f}});
+    (void)sounds.Frame(herd, glm::vec3(0.0f), 0.1f);
+    for (auto& animal : herd)
+        animal.doing = AnimalDoing::Fleeing;
+    const auto frame = sounds.Frame(herd, glm::vec3(0.0f), 0.1f);
+    ASSERT_EQ(frame.sounds.size(), AnimalSounds::kMaxVoices);
+    EXPECT_FLOAT_EQ(frame.sounds.front().state.position.x, 7.0f);
+}
+
+TEST(WorldSounds, ANestIsHeardWhenFoodArrives) {
+    ColonySounds sounds;
+    NestHeard nest{.key = 4, .position = kAt, .deliveries = 10, .foragers = 6};
+    const auto frame = [&] {
+        return sounds.Frame(std::array{nest}, 0.6f);
+    };
+    EXPECT_TRUE(frame().empty());
+    EXPECT_TRUE(frame().empty());
+    ++nest.deliveries;
+    const auto heard = frame();
+    ASSERT_EQ(heard.size(), 1u);
+    EXPECT_EQ(heard[0].event, "creature_colony");
+    EXPECT_EQ(heard[0].state.position, kAt);
+    ++nest.deliveries;
+    EXPECT_TRUE(frame().empty()) << "deliveries close together are one sound";
+    nest.deliveries += 20;
+    ++nest.foragers;
+    EXPECT_TRUE(frame().empty()) << "a forager joined with its own count";
+    ++nest.deliveries;
+    EXPECT_EQ(frame().size(), 1u);
+}
+
 TEST(WorldSounds, CoverMovesWeatherFromOpenToSheltered) {
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f};
     const auto open = SurroundingSounds({.position = kAt}, storm, {}, {});
