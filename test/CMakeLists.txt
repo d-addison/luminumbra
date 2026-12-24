@@ -621,6 +621,7 @@ add_executable(common_tests
     physics/MeleeContact_test.cpp
     ../src/luminumbra_client/player/BodyFeedback.cpp
     ../src/luminumbra_client/player/BodySounds.cpp
+    ../src/luminumbra_client/player/RemoteBodySounds.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp
@@ -628,6 +629,7 @@ add_executable(common_tests
     physics/TraversalPath_test.cpp
     simulation/TraversalMediumTimeline_test.cpp
     simulation/BodySoundEvents_test.cpp
+    simulation/RemoteBodySounds_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -1701,7 +1703,10 @@ luminumbra_configure_first_party_target(sound_engine_test)
 # What the world asks the sound engine for, with generated signals.
 add_executable(world_sounds_test
     audio/world_sounds_test.cpp
-    ../src/luminumbra_client/audio/WorldSounds.cpp)
+    audio/body_action_sounds_test.cpp
+    audio/weather_timeline_test.cpp
+    ../src/luminumbra_client/audio/WorldSounds.cpp
+    ../src/luminumbra_client/audio/BodyActionSounds.cpp)
 target_compile_definitions(world_sounds_test PRIVATE
     LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(world_sounds_test PRIVATE

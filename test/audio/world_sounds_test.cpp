@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -103,6 +106,30 @@ float Wetness(const WorldSound& sound) {
 
 constexpr glm::vec3 kAt{3.0f, 2.0f, -5.0f};
 
+std::set<std::string> BodyCueNames() {
+    std::set<std::string> names;
+    for (int kind = 0; kind < static_cast<int>(body::BodySoundKind::Count); ++kind)
+        for (std::uint8_t gait = 0; gait < body::kBodySoundGaits; ++gait)
+            for (std::uint8_t medium = 0; medium < body::kBodySoundMediums; ++medium)
+                for (int action = 1; action < static_cast<int>(body::BodySoundAction::Unknown);
+                     ++action)
+                    for (std::uint8_t detail = 0; detail < body::kBodySoundPostures; ++detail)
+                        for (const std::uint32_t speed : {1'000u, 9'000u}) {
+                            auto event = Event(static_cast<body::BodySoundKind>(kind), speed);
+                            event.gait = gait;
+                            event.medium = medium;
+                            event.action = static_cast<body::BodySoundAction>(action);
+                            event.id.detail =
+                                event.id.kind == body::BodySoundKind::Medium ? medium : detail;
+                            const auto sounds = BodyEventSounds(event, {"stone"}, kAt);
+                            EXPECT_FALSE(sounds.empty()) << kind << ' ' << action;
+                            for (const auto& sound : sounds)
+                                if (sound.contact == SurfaceContact::None)
+                                    names.insert(sound.event);
+                        }
+    return names;
+}
+
 } // namespace
 
 TEST(WorldSounds, AStepAsksForItsMaterialPlaceStrengthAndGait) {
@@ -138,26 +165,7 @@ TEST(WorldSounds, AStepAsksForItsMaterialPlaceStrengthAndGait) {
 }
 
 TEST(WorldSounds, EveryBodyEventAsksForAValidEventName) {
-    std::set<std::string> names;
-    for (int kind = 0; kind < static_cast<int>(body::BodySoundKind::Count); ++kind)
-        for (std::uint8_t gait = 0; gait < body::kBodySoundGaits; ++gait)
-            for (std::uint8_t medium = 0; medium < body::kBodySoundMediums; ++medium)
-                for (int action = 1; action < static_cast<int>(body::BodySoundAction::Unknown);
-                     ++action)
-                    for (std::uint8_t detail = 0; detail < body::kBodySoundPostures; ++detail)
-                        for (const std::uint32_t speed : {1'000u, 9'000u}) {
-                            auto event = Event(static_cast<body::BodySoundKind>(kind), speed);
-                            event.gait = gait;
-                            event.medium = medium;
-                            event.action = static_cast<body::BodySoundAction>(action);
-                            event.id.detail =
-                                event.id.kind == body::BodySoundKind::Medium ? medium : detail;
-                            const auto sounds = BodyEventSounds(event, {"stone"}, kAt);
-                            ASSERT_FALSE(sounds.empty()) << kind << ' ' << action;
-                            for (const auto& sound : sounds)
-                                if (sound.contact == SurfaceContact::None)
-                                    names.insert(sound.event);
-                        }
+    const auto names = BodyCueNames();
     EXPECT_EQ(names.size(), 40u);            // The 39 cues of BodySoundEvents_test and land.hard.
     const auto library = Library({}, names); // Refuses an invalid name.
     for (const auto& name : names)
@@ -218,6 +226,28 @@ TEST(WorldSounds, AnEmptyLibraryPlaysNothingAndRemembersWhatWasAsked) {
     EXPECT_TRUE(gaps.TakeNew().empty());
 }
 
+TEST(WorldSounds, AnEventWithoutARecordingIsSilentAndReportedOnce) {
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(R"({"schema": "luminumbra.sound_events.v1", "events": {
+        "footstep_stone": {"role": "footstep", "no_recording": true},
+        "rain_open": {"role": "rain", "no_recording": true}}})");
+    SoundMixer mixer(std::move(config));
+    SoundGaps gaps;
+    const auto ask = [&](const WorldSound& sound) {
+        // True: the older recording of it must not play in its place.
+        EXPECT_TRUE(SendWorldSound(&mixer, &Materials(), sound, gaps));
+    };
+    for (int i = 0; i < 3; ++i) {
+        ask({.event = {}, .material = "stone", .contact = SurfaceContact::Footstep});
+        ask({.event = "rain_open", .material = {}, .sustain = 9});
+    }
+    EXPECT_EQ(mixer.PlayingCount(), 0u);
+    EXPECT_EQ(mixer.Counters().started, 0u);
+    EXPECT_EQ(gaps.AwaitedRecordings(), (std::set<std::string>{"footstep_stone", "rain_open"}));
+    EXPECT_EQ(gaps.TakeNew().size(), 2u);
+    EXPECT_TRUE(gaps.TakeNew().empty());
+}
+
 TEST(WorldSounds, AContactPlaysOnceAndARejectedOneFades) {
     auto mixer = Mixer({}, {"slide_start", "footstep_stone"});
     SoundGaps gaps;
@@ -271,6 +301,23 @@ TEST(WorldSounds, MotionLastsOnlyWhileTheBodyDoesIt) {
     EXPECT_NE(Find(motion.Frame(state, {}, kAt), "climb_move"), nullptr);
     state.modules[0].bytes[0] = static_cast<std::uint8_t>(body::Traversal::Ladder);
     EXPECT_NE(Find(motion.Frame(state, {}, kAt), "ladder_move"), nullptr);
+}
+
+TEST(WorldSounds, AirRushesPastAFallingBody) {
+    BodyMotionSounds motion;
+    auto state = Standing();
+    state.support.kind = body::SupportKind::None;
+    state.velocity_mm_s = {0, -4'000, 0};
+    EXPECT_EQ(Find(motion.Frame(state, {}, kAt), "body_air_rush"), nullptr) << "a jump is quiet";
+    state.velocity_mm_s = {0, -20'000, 0};
+    const auto falling = motion.Frame(state, {}, kAt);
+    ASSERT_NE(Find(falling, "body_air_rush"), nullptr);
+    state.velocity_mm_s = {0, -40'000, 0};
+    const auto faster = motion.Frame(state, {}, kAt);
+    EXPECT_GT(Intensity(*Find(faster, "body_air_rush")),
+              Intensity(*Find(falling, "body_air_rush")));
+    state.support.kind = body::SupportKind::Terrain;
+    EXPECT_EQ(Find(motion.Frame(state, {}, kAt), "body_air_rush"), nullptr);
 }
 
 TEST(WorldSounds, BreathFollowsStaminaAndNeedsIt) {
@@ -438,6 +485,18 @@ TEST(WorldSounds, CoverMovesWeatherFromOpenToSheltered) {
     EXPECT_TRUE(snow.empty());
 }
 
+TEST(WorldSounds, ShelteredWeatherComesThroughTheOpening) {
+    const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f};
+    const auto cave = SurroundingSounds(
+        {.position = kAt, .openness = 0.2f, .opening = {0.0f, 0.0f, 0.5f}}, storm, {}, {});
+    for (const char* event : {"wind_sheltered", "rain_sheltered"}) {
+        ASSERT_NE(Find(cave, event), nullptr);
+        EXPECT_GT(Find(cave, event)->state.position.z, kAt.z + 1.0f) << event;
+        EXPECT_FLOAT_EQ(Find(cave, event)->state.position.x, kAt.x) << event;
+    }
+    EXPECT_EQ(Find(cave, "rain_open")->state.position, kAt);
+}
+
 TEST(WorldSounds, LeavesAndShoreSoundFromWhereTheyAre) {
     const glm::vec3 tree(8.0f, 6.0f, 1.0f), shore(-4.0f, 0.0f, 9.0f);
     const WeatherHeard breeze{.wind_mps = {0.0f, 5.0f}};
@@ -530,6 +589,27 @@ TEST(WorldSounds, FireFollowsTheBurningObject) {
     EXPECT_EQ(Find(later.Frame({&log, 1}, glm::vec3(0.0f), 0.0f), "fire_catch"), nullptr);
 }
 
+TEST(WorldSounds, HeatShapesAFireAndSmouldersBeforeItCatches) {
+    FireSounds fire;
+    FireSource log{.key = 5, .position = kAt, .fuel = 1.0f, .heat = 0.3f};
+    const auto frame = [&] {
+        return fire.Frame({&log, 1}, glm::vec3(0.0f), 0.0f);
+    };
+    auto sounds = frame();
+    ASSERT_EQ(sounds.size(), 1u);
+    EXPECT_EQ(sounds[0].event, "fire_smoulder");
+    EXPECT_FLOAT_EQ(Intensity(sounds[0]), 0.3f);
+    log.phase = FirePhase::Burning;
+    log.heat = 0.8f;
+    sounds = frame();
+    ASSERT_NE(Find(sounds, "fire_burn"), nullptr);
+    EXPECT_FLOAT_EQ(Intensity(*Find(sounds, "fire_burn")), 0.8f);
+    log.phase = FirePhase::Unburnt;
+    log.heat = 0.0f;
+    (void)frame();
+    EXPECT_TRUE(frame().empty()) << "cold wood is silent";
+}
+
 TEST(WorldSounds, OnlyTheNearestFiresSound) {
     std::vector<FireSource> fires;
     for (std::uint64_t i = 0; i < 40; ++i)
@@ -554,4 +634,103 @@ TEST(WorldSounds, ListeningLeavesTheBodyUnchanged) {
     for (int i = 0; i < 10; ++i)
         EXPECT_FALSE(motion.Frame(state, {"soil"}, kAt).empty());
     EXPECT_EQ(state, before);
+}
+
+// Every name the game can ask for is in the shipped file, and the file names nothing else.
+// Red: a new event without an entry, or an entry nobody asks for.
+TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
+    std::set<std::string> asked = BodyCueNames();
+    const auto add = [&](const std::vector<WorldSound>& sounds) {
+        for (const auto& sound : sounds)
+            if (sound.contact == SurfaceContact::None)
+                asked.insert(sound.event);
+    };
+    for (const auto& material : Materials().Materials())
+        for (const auto* binding : {&material.footstep, &material.impact, &material.scrape})
+            asked.insert(binding->event);
+
+    BodyMotionSounds motion;
+    auto state = Standing();
+    add(motion.Frame(state, {"stone"}, kAt)); // A body that has stamina to lose.
+    state.stamina = 0;
+    add(motion.Frame(state, {"stone"}, kAt));
+    state.velocity_mm_s = {0, 1'000, 0};
+    state.modules.push_back(
+        {9, body::kTraversalSchema, std::vector<std::uint8_t>(body::kTraversalBytes)});
+    for (const auto move : {body::Traversal::Climb, body::Traversal::Ladder}) {
+        state.modules[0].bytes[0] = static_cast<std::uint8_t>(move);
+        add(motion.Frame(state, {"stone"}, kAt));
+    }
+    state.modules.clear();
+    state.support.kind = body::SupportKind::None;
+    state.velocity_mm_s = {0, -30'000, 0};
+    add(motion.Frame(state, {"stone"}, kAt));
+
+    const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 1.0f};
+    add(SurroundingSounds({.openness = 0.5f}, storm, TreeHeard{}, glm::vec3(1.0f)));
+    add(SurroundingSounds({.underwater = true}, storm, {}, {}));
+    add({ThunderSound({.distance_m = 100.0f}), ThunderSound({.distance_m = 9'000.0f})});
+
+    FireSounds fire;
+    FireSource log{.key = 1, .position = kAt, .fuel = 1.0f, .heat = 0.5f};
+    for (const auto phase : {FirePhase::Unburnt,
+                             FirePhase::Burning,
+                             FirePhase::Unburnt,
+                             FirePhase::Burning,
+                             FirePhase::Burnt}) {
+        log.phase = phase;
+        log.embers = phase == FirePhase::Burnt ? 0.5f : 0.0f;
+        add(fire.Frame({&log, 1}, kAt, 0.0f));
+    }
+
+    std::vector<std::string> species{""}; // One the world does not know.
+    for (const auto& entry : std::filesystem::directory_iterator(LUMINUMBRA_TEST_SOURCE_DIR
+                                                                 "/data/common/creatures/species"))
+        if (entry.path().extension() == ".json")
+            species.push_back(entry.path().stem().string());
+    for (const auto& name : species) {
+        for (const auto doing : {AnimalDoing::Fleeing,
+                                 AnimalDoing::Eating,
+                                 AnimalDoing::Drinking,
+                                 AnimalDoing::Sleeping}) {
+            AnimalSounds animals; // Its own, so no rest is due.
+            AnimalHeard animal{.key = 1, .species = name, .position = kAt};
+            add(animals.Frame(std::array{animal}, kAt, 0.1f).sounds);
+            animal.doing = doing;
+            add(animals.Frame(std::array{animal}, kAt, 0.1f).sounds);
+        }
+    }
+    AnimalSounds fliers;
+    AnimalHeard flier{.key = 1, .species = "x", .position = kAt, .movement = AnimalMovement::Wings};
+    for (int i = 0; i < 120; ++i) {
+        flier.position.x += 0.1f;
+        add(fliers.Frame(std::array{flier}, kAt, 1.0f / 60.0f).sounds);
+    }
+    ColonySounds colonies;
+    NestHeard nest{.key = 1, .position = kAt, .foragers = 1};
+    for (; nest.deliveries < 5; ++nest.deliveries)
+        add(colonies.Frame(std::array{nest}, 2.0f));
+
+    for (const char* verb : VerbEvent::kAll)
+        asked.insert(verb);
+    for (const char* event : {"item_pick_up", // body_action_sounds_test covers how these arise.
+                              "item_put_down",
+                              "item_throw",
+                              "item_equip",
+                              "item_unequip",
+                              "melee_swing_light",
+                              "melee_swing_heavy",
+                              "melee_hit",
+                              "melee_block",
+                              "melee_parry",
+                              "melee_parry_perfect",
+                              "melee_guard_break"})
+        asked.insert(event);
+
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const auto shipped = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));
+    std::set<std::string> named;
+    for (const auto& event : shipped.Events())
+        named.insert(event.name);
+    EXPECT_EQ(asked, named);
 }

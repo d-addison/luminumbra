@@ -8,6 +8,7 @@
 #include "audio/SoundMixer.h"
 #include "luminumbra/core/Types.h"
 
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -272,6 +273,17 @@ private:
     };
     std::map<std::uint64_t, Seen> m_seen;
 };
+
+// Events of the player's own work on the world. A dig is an impact on its ground instead.
+namespace VerbEvent {
+inline constexpr const char* kPlant = "farm_plant";
+inline constexpr const char* kWater = "farm_water";
+inline constexpr const char* kFertilize = "farm_fertilize";
+inline constexpr const char* kHarvest = "farm_harvest";
+inline constexpr const char* kPlaceTerrain = "terraform_place";
+inline constexpr const char* kPourWater = "water_rush";
+inline constexpr std::array kAll{kPlant, kWater, kFertilize, kHarvest, kPlaceTerrain, kPourWater};
+} // namespace VerbEvent
 
 // One world's history. Never saved or hashed.
 struct WorldSoundState {

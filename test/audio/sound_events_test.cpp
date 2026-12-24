@@ -116,6 +116,34 @@ TEST(SoundEvents, RefusalNamesTheEventAndField) {
     EXPECT_THROW((void)SoundLibrary::Parse("{"), std::invalid_argument);
 }
 
+TEST(SoundEvents, AnEventCanWaitForItsRecording) {
+    const auto library = SoundLibrary::Parse(
+        Document({{"thump", {{"role", "impact"}, {"no_recording", true}}}, {"step", Footstep()}})
+            .dump());
+    EXPECT_EQ(library.AwaitingRecordings(), std::vector<std::string>{"thump"});
+    const auto& thump = library.Events()[library.Find("thump").value()];
+    EXPECT_TRUE(thump.layers.empty());
+    EXPECT_FALSE(thump.Loops());
+
+    // It is one or the other, and an empty event must say so.
+    Json both = Footstep();
+    both["no_recording"] = true;
+    EXPECT_NE(Refusal(Document({{"step", both}})).find("no_recording must go"), std::string::npos);
+    EXPECT_NE(Refusal(Document({{"step", {{"role", "impact"}}}})).find("step.layers"),
+              std::string::npos);
+}
+
+TEST(SoundEvents, AWaitingMaterialEventIsNotReplacedByItsFallback) {
+    const auto library = SoundLibrary::Parse(
+        Document({{"footstep_wood", {{"role", "footstep"}, {"no_recording", true}}},
+                  {"footstep_stone", Footstep()}})
+            .dump());
+    const auto materials = ShippedMaterials();
+    const auto request = library.Resolve(materials.Find("wood_dry")->footstep);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(library.Events()[request->event].name, "footstep_wood");
+}
+
 TEST(SoundEvents, DuplicateEventIsRefused) {
     const std::string body = Footstep().dump();
     EXPECT_THROW(

@@ -1,5 +1,910 @@
 {
   "schema": "luminumbra.sound_events.v1",
-  "summary": "Sound events for the mixer. Empty until the owner approves the recordings; docs/audio-sound-engine.md describes the fields.",
-  "events": {}
+  "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported until the owner approves a recording for it; then layers replaces no_recording. docs/audio-sound-engine.md describes the fields.",
+  "events": {
+    "air_enclosed": {
+      "role": "room_air",
+      "no_recording": true,
+      "max_distance_m": 200,
+      "fade_in_s": 1.0,
+      "fade_out_s": 1.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0
+    },
+    "air_underwater": {
+      "role": "room_air",
+      "no_recording": true,
+      "max_distance_m": 200,
+      "fade_in_s": 1.0,
+      "fade_out_s": 1.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0
+    },
+    "body_air_rush": {
+      "role": "wind",
+      "no_recording": true,
+      "max_distance_m": 20,
+      "fade_in_s": 0.4,
+      "fade_out_s": 0.4,
+      "max_instances": 2,
+      "reverb_send": 0.0
+    },
+    "body_breath": {
+      "role": "voice",
+      "no_recording": true,
+      "max_distance_m": 15,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.0,
+      "max_instances": 3
+    },
+    "body_impact": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "climb_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "climb_move": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "fade_in_s": 0.1,
+      "fade_out_s": 0.2,
+      "max_instances": 4
+    },
+    "climb_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "creature_ashen_corvid_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_colony": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3
+    },
+    "creature_drink": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3
+    },
+    "creature_dusk_heron_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_ember_skink_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_feed": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3
+    },
+    "creature_glimmer_finch_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_gloomstalker_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_grovestrider_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_lumen_moth_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_mire_lurker_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_ridgeback_stalker_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_sleep": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3
+    },
+    "creature_tide_grazer_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_unknown_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_wingbeat": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 35,
+      "max_instances": 4,
+      "min_interval_s": 0.03
+    },
+    "dive_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "dive_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "dolphin_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "dolphin_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "downed_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "downed_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "farm_fertilize": {
+      "role": "debris",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "farm_harvest": {
+      "role": "foliage",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "farm_plant": {
+      "role": "foliage",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "farm_water": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "fire_burn": {
+      "role": "fire",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "radius_m": 0.3,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5,
+      "max_instances": 6
+    },
+    "fire_catch": {
+      "role": "fire",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 3,
+      "min_interval_s": 0.2
+    },
+    "fire_collapse": {
+      "role": "fire",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 3,
+      "min_interval_s": 0.2
+    },
+    "fire_douse": {
+      "role": "fire",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 3,
+      "min_interval_s": 0.2
+    },
+    "fire_embers": {
+      "role": "fire",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "radius_m": 0.3,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5,
+      "max_instances": 6
+    },
+    "fire_smoulder": {
+      "role": "fire",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "radius_m": 0.3,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5,
+      "max_instances": 6
+    },
+    "footstep_ceramic": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_crystal": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_glass": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_grass": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_hard_organic": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_metal": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_sand": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_soft_organic": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_soil": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_stone": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_wood": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "impact_ceramic": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_earth": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_glass": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_hard_organic": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_metal": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_soft_organic": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_stone": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "impact_wood": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06
+    },
+    "item_equip": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05
+    },
+    "item_pick_up": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05
+    },
+    "item_put_down": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05
+    },
+    "item_throw": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05
+    },
+    "item_unequip": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05
+    },
+    "jump_takeoff": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "jump_wade": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "ladder_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "ladder_move": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 25,
+      "fade_in_s": 0.1,
+      "fade_out_s": 0.2,
+      "max_instances": 4
+    },
+    "ladder_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "land_hard": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "land_soft": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "land_wade": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "leaves_wind": {
+      "role": "foliage",
+      "no_recording": true,
+      "min_distance_m": 4,
+      "max_distance_m": 80,
+      "radius_m": 4,
+      "fade_in_s": 1.5,
+      "fade_out_s": 2.0,
+      "max_instances": 1
+    },
+    "mantle_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "mantle_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "melee_block": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "melee_guard_break": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "melee_hit": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "melee_parry": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "melee_parry_perfect": {
+      "role": "impact",
+      "no_recording": true,
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "melee_swing_heavy": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "melee_swing_light": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "rain_open": {
+      "role": "rain",
+      "no_recording": true,
+      "max_distance_m": 200,
+      "fade_in_s": 2.0,
+      "fade_out_s": 3.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0
+    },
+    "rain_sheltered": {
+      "role": "rain",
+      "no_recording": true,
+      "max_distance_m": 200,
+      "fade_in_s": 2.0,
+      "fade_out_s": 3.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0
+    },
+    "scrape_ceramic": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_earth": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_glass": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_hard_organic": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_metal": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_soft_organic": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_stone": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_wood": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "shore_water": {
+      "role": "water",
+      "no_recording": true,
+      "min_distance_m": 3,
+      "max_distance_m": 70,
+      "radius_m": 6,
+      "fade_in_s": 1.5,
+      "fade_out_s": 2.0,
+      "max_instances": 1
+    },
+    "slide_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "slide_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "stance_crouch": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 15,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "stance_prone": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 15,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "stance_stand": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 15,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "step_crawl": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "step_crouch": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "step_limp": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "step_sprint": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "step_wade": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "step_wade_crawl": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "step_wade_fast": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "step_walk": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "stumble_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "stumble_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "terraform_place": {
+      "role": "debris",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "thunder_far": {
+      "role": "thunder",
+      "no_recording": true,
+      "min_distance_m": 600,
+      "max_distance_m": 20000,
+      "max_instances": 2,
+      "min_interval_s": 2.0
+    },
+    "thunder_near": {
+      "role": "thunder",
+      "no_recording": true,
+      "min_distance_m": 300,
+      "max_distance_m": 8000,
+      "max_instances": 2,
+      "min_interval_s": 1.0,
+      "duck_beds_db": -3
+    },
+    "vault_end": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "vault_start": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "water_exit": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "water_leave_surface": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "water_rush": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1
+    },
+    "water_stroke": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "water_swim_enter": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "water_wade_enter": {
+      "role": "water",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05
+    },
+    "wind_open": {
+      "role": "wind",
+      "no_recording": true,
+      "max_distance_m": 200,
+      "fade_in_s": 2.0,
+      "fade_out_s": 3.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0
+    },
+    "wind_sheltered": {
+      "role": "wind",
+      "no_recording": true,
+      "max_distance_m": 200,
+      "fade_in_s": 2.0,
+      "fade_out_s": 3.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0
+    }
+  }
 }

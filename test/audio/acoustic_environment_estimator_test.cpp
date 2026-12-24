@@ -291,6 +291,24 @@ TEST(AcousticEnvironmentEstimatorTest, SyntheticRoomsProduceExpectedReverbOrderi
     EXPECT_LT(small_reverb.diffusion, large_reverb.diffusion);
 }
 
+// Weather outside a cave is heard from its mouth.
+TEST(AcousticEnvironmentEstimatorTest, OpenDirectionPointsOutOfTheOpening) {
+    const auto registry = LoadShippedMaterials();
+    const glm::vec3 listener(0.0f, 1.7f, 0.0f);
+    const auto direction = [&](const Audio::AcousticProbeFn& probe) {
+        Audio::AcousticEnvironmentEstimator estimator({}, &registry);
+        (void)RunToSteadyState(estimator, listener, probe);
+        return estimator.SmoothedEstimate().open_direction;
+    };
+    const auto mouth = direction(
+        MakeCaveMouthProbe({-5.0f, 0.0f, -16.0f}, {5.0f, 6.0f, 1.5f}, 0.0f, "stone", "soil"));
+    EXPECT_GT(mouth.z, 0.3f);
+    EXPECT_GT(mouth.z, 2.0f * std::fabs(mouth.x));
+    const auto closed =
+        direction(MakeClosedBoxProbe({-5.0f, 0.0f, -16.0f}, {5.0f, 6.0f, 1.5f}, "stone"));
+    EXPECT_NEAR(glm::length(closed), 0.0f, 1e-3f);
+}
+
 TEST(AcousticEnvironmentEstimatorTest, OldFixedBiomePathCannotDistinguishRooms) {
     // Negative control: the legacy fixed per-biome reverb path emits identical
     // parameters for every room geometry within the same biome, failing the

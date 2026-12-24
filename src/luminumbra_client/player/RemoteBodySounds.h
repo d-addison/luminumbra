@@ -1,6 +1,6 @@
 #pragma once
 
-#include "player/BodySounds.h"
+#include "BodySounds.h"
 
 #include "luminumbra_common/body/BodyState.h"
 

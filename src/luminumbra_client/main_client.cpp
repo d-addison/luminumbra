@@ -1294,6 +1294,7 @@ ObserveWorldPresentation(const Luminumbra::Systems::SHIELD_WorldSystem& world,
 // The player's farming and terrain keys for one frame. Every verb is edge-triggered: one
 // action per key press. Scenario and gate runs never reach these, so their determinism is
 // unaffected.
+namespace VerbEvent = Luminumbra::Client::Audio::VerbEvent;
 struct PlayerVerbs {
     ClientAppContext& app;
     GLFWwindow* window;
@@ -1375,7 +1376,7 @@ static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
         static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
     if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
         return;
-    verbs.Play("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
+    verbs.Play(VerbEvent::kPlant, glm::vec3(aim.x, aim.y, aim.z));
     LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
@@ -1407,19 +1408,19 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_pr
             g_procgen, registry, aim, 3.0f, verbs.session.GetSimulationTickCount());
         if (e != entt::null) {
             promoted = true;
-            verbs.Play("farm_plant", aimSnd);
+            verbs.Play(VerbEvent::kPlant, aimSnd);
             LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
         }
         return e;
     };
     if (verbs.Pressed(IA::FarmWater, held.farmWater) && farming.Water(registry, pick()))
-        verbs.Play("farm_water", aimSnd);
+        verbs.Play(VerbEvent::kWater, aimSnd);
     if (verbs.Pressed(IA::FarmFertilize, held.farmFertilize) && farming.Fertilize(registry, pick()))
-        verbs.Play("farm_fertilize", aimSnd);
+        verbs.Play(VerbEvent::kFertilize, aimSnd);
     if (verbs.Pressed(IA::FarmHarvest, held.farmHarvest)) {
         const auto hr = farming.Harvest(registry, pick());
         if (hr.harvestable) {
-            verbs.Play("farm_harvest", aimSnd);
+            verbs.Play(VerbEvent::kHarvest, aimSnd);
             LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
                                  hr.yield,
                                  hr.seeds,
@@ -1467,7 +1468,7 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
     const float height = world->GetTerrainHeightAt(aim.x, aim.z);
     const auto ground = world->SurfaceVertexMaterial(aim.x, aim.z, height);
     if (fill)
-        verbs.Play("terraform_place", aim);
+        verbs.Play(VerbEvent::kPlaceTerrain, aim);
     else
         verbs.Strike(Luminumbra::Client::Audio::GroundMaterialId(ground), DigSound(ground), aim);
     // Water re-routes when the edit borders standing water (a dig DRAINS, a fill DAMS) ->
@@ -1477,7 +1478,7 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
         return world->WaterLevelAt(x, z) > world->GetTerrainHeightAt(x, z) + 0.4f;
     };
     if (std::ranges::any_of(held.waterProbeRing, wet))
-        verbs.Play("water_rush", aim);
+        verbs.Play(VerbEvent::kPourWater, aim);
     LUMINUMBRA_CORE_INFO("Terraform: {} {} chunk(s) at ({:.1f},{:.1f},{:.1f})",
                          fill ? "filled" : "dug",
                          n,
