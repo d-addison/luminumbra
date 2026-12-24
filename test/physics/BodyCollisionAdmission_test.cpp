@@ -24,6 +24,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <gtest/gtest.h>
 
@@ -35,6 +36,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -1130,6 +1132,80 @@ TEST(KitRocks, RocksBlockRaysAndBodiesInBothHosts) {
         };
         EXPECT_NEAR(at(along * (across * 0.8f)), top, 0.01f);
         EXPECT_NEAR(at(glm::vec2(-along.y, along.x) * (across * 0.8f)), ground, 0.05f);
+    }
+}
+
+// The same source that the client and the dedicated server give their sessions.
+TEST(KitRocks, WalkingIntoAScatteredRockIsBlockedInBothHosts) {
+    const auto shapes = TestRocks();
+    const auto source = Luminumbra::World::WorldRockFields(shapes);
+    ASSERT_TRUE(source);
+
+    // A rock with its approach inside one column.
+    std::optional<glm::vec3> rock;
+    glm::ivec2 home{0};
+    {
+        const auto world = FlatWorld(false);
+        const auto field = source(*world);
+        for (int z = -32; z < 32 && !rock; ++z) {
+            for (int x = -32; x < 32 && !rock; ++x) {
+                const auto column = field->column(x, z);
+                if (!column || column->poses.size() != 1)
+                    continue;
+                const auto& at = column->poses.front().origin;
+                if (at.x > 5 && at.x < 11 && at.z > 3 && at.z < 13) {
+                    rock = glm::vec3{at.x + static_cast<float>(x) * kChunk,
+                                     at.y,
+                                     at.z + static_cast<float>(z) * kChunk};
+                    home = {x, z};
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(rock);
+
+    // Walks 9 m along +X from 4 m before the rock and returns how far past its centre.
+    const auto walk = [&](bool durable, bool avatar, bool rocks) {
+        Rig rig(durable);
+        if (rocks)
+            rig.world->set_rock_field(source(*rig.world));
+        const auto ground = rig.world->GetTerrainHeightAt(rock->x, rock->z);
+        if (durable) {
+            const auto owners = OwnersAt({{home.x, home.y}});
+            const auto outcome = rig.physics.prepare_collision_view(owners, {}, 1);
+            if (!outcome.ok() ||
+                rig.physics.freeze_collision_view(outcome.lease) != body::Refusal::None)
+                throw std::runtime_error("collision preparation refused");
+        } else {
+            Chunk chunk(IVec3(home.x, static_cast<int>(std::floor(ground / kChunk)), home.y));
+            rig.world->GenerateChunkData(chunk, 1);
+            if (!rig.physics.add_chunk_collision(chunk))
+                throw std::runtime_error("no chunk collision");
+        }
+        const glm::vec3 start{rock->x - 4, ground + 0.05f, rock->z};
+        constexpr float kStep = 1.0f / 30.0f;
+        glm::vec3 end;
+        if (avatar) {
+            const auto index = rig.physics.create_avatar_character(start);
+            if (index == PhysicsSystem::kInvalidAvatar)
+                throw std::runtime_error("no avatar");
+            rig.physics.set_avatar_wish_velocity(index, {3, 0});
+            for (int i = 0; i < 70; ++i)
+                rig.physics.update_avatars(kStep);
+            end = rig.physics.get_avatar_position(index);
+        } else {
+            if (!rig.physics.create_player_controller(start))
+                throw std::runtime_error("no player");
+            for (int i = 0; i < 70; ++i)
+                rig.physics.update_player({3, 0, 0}, false, 0, kStep);
+            end = rig.physics.get_player_position();
+        }
+        return end.x - rock->x;
+    };
+    for (const auto& [durable, avatar] : {std::pair{false, false}, {false, true}, {true, true}}) {
+        SCOPED_TRACE(testing::Message() << "durable " << durable << ", avatar " << avatar);
+        EXPECT_GT(walk(durable, avatar, false), 1.0f);
+        EXPECT_LT(walk(durable, avatar, true), 0.0f);
     }
 }
 

@@ -2555,6 +2555,43 @@ class SimulationHostWiring(unittest.TestCase):
                       "EXPECT_GT(right->water_depth_mm[0], 1000)"):
             self.assertIn(token, transfer)
 
+    def test_client_and_server_give_their_session_the_kit_rocks_first(self):
+        def text(name):
+            source = (ROOT / "src" / name).read_text(encoding="utf-8")
+            return " ".join(_LITERALS_RE.sub(" ", source).split())
+
+        client = text("luminumbra_client/main_client.cpp")
+        source = client.index(
+            "SetRockFieldSource( Luminumbra::World::WorldRockFields(g_app.kits.CollisionShapes()))"
+        )
+        for opened in ("gameSession->CreateWorld(", "gameSession->LoadWorld("):
+            self.assertLess(source, client.index(opened), opened)
+        # The drawing gets the same shapes, and both take their points from RockSites.
+        self.assertRegex(client, r"MakeWorldScatter\([^;]*g_app\.kits\.CollisionShapes\(\)\)")
+        scatter = text("luminumbra_client/WorldScatter.cpp")
+        self.assertIn("World::RockSites(", function(scatter, "WorldScatter::rocks("))
+        shared = text("luminumbra_common/world/RockSites.cpp")
+        self.assertIn("RockSites(", function(shared, "WorldRockFields(RockShapes shapes)"))
+
+        boot = function(text("luminumbra_server/ServerWorldRunner.cpp"), "ServerWorldRunner::Boot(")
+        source = boot.index(
+            "SetRockFieldSource( World::WorldRockFields("
+            "World::InstalledRockShapes(m_config.root_path)))"
+        )
+        self.assertIn("SetRockKitRequired(true)", boot)
+        opens = [boot.index(call) for call in ("->CreateWorld", "->LoadWorld") if call in boot]
+        self.assertTrue(opens)
+        self.assertLess(source, min(opens))
+
+    def test_every_hello_names_the_rock_kit(self):
+        for name, value in (
+            ("luminumbra_server/modes/ModeHelpers.cpp", "RockShapesDigest("),
+            ("luminumbra_server/modes/Lockstep.cpp", "RockKitDigest()"),
+            ("luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp", "RockKitDigest()"),
+        ):
+            source = (ROOT / "src" / name).read_text(encoding="utf-8")
+            self.assertRegex(source, r"rock_kit =\s*[^;]*" + re.escape(value), name)
+
 
 if __name__ == "__main__":
     unittest.main()

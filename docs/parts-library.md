@@ -282,6 +282,13 @@ most 5 cm. Characters use boxes: a box stays as it is, a sphere or capsule becom
 equal ground area and height, and a hull becomes its bounding box. Build a slanted rock from
 several small boxes. Around each character the nearest 64 solids count, game solids first.
 
+Client and server compute the rocks from the world seed and the installed kits, so both need
+the same kits. When two peers connect, a difference in the rock proxies refuses the connection
+with "Rock content pack mismatch". A world saved with kit rocks records them in `rockKit` of
+`world_info.json`; a dedicated server without a rock kit refuses to open it. Without a rock kit
+on either side nothing changes. With one, no rock stands within 24 m of the terrain spawn.
+Changed proxies move the solid rocks of existing worlds, so treat them as a new kit version.
+
 **Structures.** Prop parts that enclose the stone of cairns and ruins. The world already
 stamps that stone and places the sites, so a part changes the look only. The stone stays
 solid and blocks bodies and rays; `prop.proxies` are not used here. The part origin is the

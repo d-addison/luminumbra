@@ -41,6 +41,8 @@
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/MarchingCubes.h"
+#include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "luminumbra_server/HeavyComparison.h"
@@ -795,6 +797,74 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
         }
     }
     EXPECT_EQ(DiskBytes(save), original);
+}
+
+TEST_F(WorldOpenRefusal, AWorldWithKitRocksNeedsAKitOnADedicatedServer) {
+    luminumbra::body::RockShape shape;
+    shape.solids.push_back({.center = {0, 1, 0}, .half_extents = {1, 1, 1}});
+    shape.height = 2;
+    const auto rocks =
+        std::make_shared<const std::vector<luminumbra::body::RockShape>>(std::vector{shape});
+    const auto digest = Luminumbra::World::RockShapesDigest(rocks);
+    ASSERT_NE(digest, 0u);
+    // A dedicated server requires the kit, a client does not.
+    const auto open = [&](GameSession& session, bool kit, bool required) {
+        session.SetRootPath(RootString());
+        session.SetJobSystem(&jobs);
+        if (kit)
+            session.SetRockFieldSource(Luminumbra::World::WorldRockFields(rocks));
+        session.SetRockKitRequired(required);
+    };
+
+    GameSession plain;
+    open(plain, false, true);
+    ASSERT_TRUE(plain.CreateWorld("Plain", "1337", "default"));
+    ASSERT_TRUE(plain.SaveWorldState());
+    EXPECT_EQ(plain.RockKitDigest(), 0u);
+    EXPECT_FALSE(nlohmann::json::parse(Read(plain.GetWorldSaveDir() / "world_info.json"))
+                     .contains("rockKit"));
+    {
+        GameSession again;
+        open(again, false, true);
+        EXPECT_TRUE(again.LoadWorld(plain.GetMetadata().worldId)) << again.GetWorldOpenError();
+    }
+
+    GameSession rocky;
+    open(rocky, true, true);
+    ASSERT_TRUE(rocky.CreateWorld("Rocky", "1337", "default"));
+    ASSERT_TRUE(rocky.SaveWorldState());
+    EXPECT_EQ(rocky.RockKitDigest(), digest);
+    const auto id = rocky.GetMetadata().worldId;
+    const auto info = rocky.GetWorldSaveDir() / "world_info.json";
+    {
+        GameSession without;
+        open(without, false, true);
+        EXPECT_FALSE(without.LoadWorld(id));
+        EXPECT_NE(without.GetWorldOpenError().find("no kit with rocks is installed"),
+                  std::string::npos)
+            << without.GetWorldOpenError();
+    }
+    {
+        GameSession client;
+        open(client, false, false);
+        ASSERT_TRUE(client.LoadWorld(id)) << client.GetWorldOpenError();
+        EXPECT_EQ(client.RockKitDigest(), 0u);
+        EXPECT_EQ(client.GetMetadata().rockKit, digest); // still recorded
+    }
+    {
+        GameSession with;
+        open(with, true, true);
+        ASSERT_TRUE(with.LoadWorld(id)) << with.GetWorldOpenError();
+        EXPECT_EQ(with.RockKitDigest(), digest);
+    }
+    auto metadata = nlohmann::json::parse(Read(info));
+    metadata["rockKit"] = "not a digest";
+    ASSERT_TRUE(WriteIndexedSingleton(rocky.GetWorldSaveDir(), "world_info.json", metadata.dump()));
+    GameSession corrupt;
+    open(corrupt, true, true);
+    EXPECT_FALSE(corrupt.LoadWorld(id));
+    EXPECT_NE(corrupt.GetWorldOpenError().find("invalid rock kit"), std::string::npos)
+        << corrupt.GetWorldOpenError();
 }
 
 TEST_F(WorldOpenRefusal, IndexedAuthorityRevisionCheckedBeforeSnapshotFingerprint) {

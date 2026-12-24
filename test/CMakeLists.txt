@@ -726,6 +726,7 @@ add_executable(game_assets_test
     tools/game_assets_test.cpp
     ../src/luminumbra_client/app/GameAssets.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
+    ../src/luminumbra_common/core/InstalledPacks.cpp
 )
 target_include_directories(game_assets_test PRIVATE ../src)
 target_link_libraries(game_assets_test PRIVATE gtest_main nlohmann_json)
