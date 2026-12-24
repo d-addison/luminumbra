@@ -223,7 +223,8 @@ TEST(NetSoak, OverTheWireThirtyTwoClientsWithinBudget) {
 
     // ONE listen socket on ONE OS-assigned ephemeral port (no fixed port -> no conflict/flake).
     TcpListener listener;
-    ASSERT_TRUE(listener.Listen(/*port=*/0, /*backlog=*/static_cast<int>(kSoakClients) + 8))
+    ASSERT_TRUE(
+        listener.Listen(/*port=*/0, /*backlog=*/static_cast<int>(kSoakClients) + 8, "127.0.0.1"))
         << "supported platforms must provide TCP loopback for the replication soak";
     const std::uint16_t port = listener.port();
 

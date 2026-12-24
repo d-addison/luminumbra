@@ -45,9 +45,10 @@ luminumbra_server_app --net-host --server-mode --host 127.0.0.1 --port 27015 \
 - The process exits after `--ticks`; the default of 90 is only about three
   seconds.
 - `--clients <n>` sets the number of player slots (player ids 1 to n).
-- **Listening address:** leaving `--host` at its default `127.0.0.1` listens on
-  **every interface** (`0.0.0.0`). Use your firewall to limit who can connect, or
-  give `--host` a specific address to bind only that one.
+- **Listening address:** the default `--host 127.0.0.1` accepts connections from
+  this computer only. To let other computers join, pass `--host 0.0.0.0` (every
+  interface) or one of the server's IPv4 addresses (that interface only), and use
+  your firewall to limit who can connect.
 - The world is named afresh, periodic autosave is off, and it is saved when a
   run ends normally. A killed process may save nothing.
 

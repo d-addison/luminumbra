@@ -508,7 +508,7 @@ TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
 
 TEST(RuntimeTcpEndpointTest, FirstFrameLimitRejectsOversizedPayloadBeforeDelivery) {
     Luminumbra::Net::TcpListener listener;
-    ASSERT_TRUE(listener.Listen(0));
+    ASSERT_TRUE(listener.Listen(0, /*backlog=*/1, "127.0.0.1"));
     TcpTransport peer;
     ASSERT_TRUE(peer.Connect("127.0.0.1", listener.port(), 1000));
     std::unique_ptr<TcpTransport> accepted;

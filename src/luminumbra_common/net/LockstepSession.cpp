@@ -579,51 +579,6 @@ TcpTransport::~TcpTransport() {
     ::WSACleanup();
 }
 
-bool TcpTransport::Listen(std::uint16_t port, int timeout_ms) {
-    m_listen_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (m_listen_socket < 0)
-        return false;
-    BOOL reuse = TRUE;
-    ::setsockopt(static_cast<SOCKET>(m_listen_socket),
-                 SOL_SOCKET,
-                 SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&reuse),
-                 sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = ::htons(port);
-    if (::bind(static_cast<SOCKET>(m_listen_socket),
-               reinterpret_cast<sockaddr*>(&addr),
-               sizeof(addr)) != 0) {
-        Close();
-        return false;
-    }
-    if (::listen(static_cast<SOCKET>(m_listen_socket), 1) != 0) {
-        Close();
-        return false;
-    }
-
-    // Accept ONE client, bounded by timeout_ms via select (no hang -- regression review hygiene).
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(static_cast<SOCKET>(m_listen_socket), &rfds);
-    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0) {
-        Close();
-        return false;
-    }
-    m_socket = static_cast<std::intptr_t>(
-        ::accept(static_cast<SOCKET>(m_listen_socket), nullptr, nullptr));
-    if (m_socket < 0) {
-        Close();
-        return false;
-    }
-    u_long nonblock = 1;
-    ::ioctlsocket(static_cast<SOCKET>(m_socket), FIONBIO, &nonblock);
-    return true;
-}
-
 bool TcpTransport::Connect(const std::string& host, std::uint16_t port, int timeout_ms) {
     m_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (m_socket < 0)
@@ -736,10 +691,6 @@ void TcpTransport::Close() {
         ::shutdown(static_cast<SOCKET>(m_socket), SD_BOTH);
         ::closesocket(static_cast<SOCKET>(m_socket));
         m_socket = -1;
-    }
-    if (m_listen_socket >= 0) {
-        ::closesocket(static_cast<SOCKET>(m_listen_socket));
-        m_listen_socket = -1;
     }
 }
 
@@ -911,40 +862,6 @@ bool TcpTransport::PumpRecv() {
     }
 }
 
-bool TcpTransport::Listen(std::uint16_t port, int timeout_ms) {
-    m_listen_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (m_listen_socket < 0)
-        return false;
-    int reuse = 1;
-    ::setsockopt(
-        static_cast<int>(m_listen_socket), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (::bind(static_cast<int>(m_listen_socket),
-               reinterpret_cast<sockaddr*>(&addr),
-               sizeof(addr)) != 0 ||
-        ::listen(static_cast<int>(m_listen_socket), 1) != 0) {
-        Close();
-        return false;
-    }
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(static_cast<int>(m_listen_socket), &rfds);
-    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (::select(static_cast<int>(m_listen_socket) + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
-        Close();
-        return false;
-    }
-    m_socket = ::accept(static_cast<int>(m_listen_socket), nullptr, nullptr);
-    if (m_socket < 0 || !SetNonBlocking(m_socket)) {
-        Close();
-        return false;
-    }
-    return true;
-}
-
 bool TcpTransport::Connect(const std::string& host, std::uint16_t port, int timeout_ms) {
     m_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_socket < 0 || !SetNonBlocking(m_socket)) {
@@ -1057,7 +974,6 @@ void TcpTransport::Close() {
     if (m_socket >= 0)
         ::shutdown(static_cast<int>(m_socket), SHUT_RDWR);
     CloseSocket(m_socket);
-    CloseSocket(m_listen_socket);
 }
 
 std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t socket,
