@@ -5,6 +5,7 @@
 #include "../SceneDraw.h"
 #include "FullscreenDevice.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 
@@ -15,6 +16,8 @@ using namespace Diligent;
 constexpr std::uint32_t blade_vertices = 12;
 constexpr std::size_t ramp_words = 3; // Red, green and blue keys, packed.
 constexpr const char* ramp_name = "u_seasonRamps";
+constexpr const char* cover_pages = "u_coverPage";
+constexpr std::array<const char*, 3> cover_images = {"u_coverColor", "u_coverNormal", "u_coverOrm"};
 
 // Diligent has no transform feedback, so the vertex stage stores the same eight numbers for
 // each vertex itself. It runs before the flip for Vulkan, so the position is that of OpenGL.
@@ -96,6 +99,7 @@ void set_blade_parameters(const FoliageDraw& draw, const Set& set) {
     const auto* surface = draw.surface_weather;
     set("u_surfaceHistory", surface ? surface->history : glm::vec4(0));
     set("u_surfaceGrid", surface ? surface->grid : glm::vec3(0));
+    set("u_snowCover", surface ? surface->snow_cover : 0.0f);
     if (!surface)
         return;
     set("u_surfaceResponse", surface->Profile("fibre"));
@@ -149,6 +153,34 @@ bool FullscreenDevice::set_ramps(Program& program, std::span<const u32> packed) 
         std::memcpy(program.values.data() + field->offset + i * field->stride,
                     packed.data() + i * ramp_words,
                     ramp_words * sizeof(u32));
+    return true;
+}
+
+// Every vector is written, so a draw without a surface clears what an earlier one left.
+bool FullscreenDevice::set_cover(Program& program, const CoverMaps& cover) {
+    const auto field = program.source.locate(cover_pages);
+    if (!field)
+        return true;
+    if (field->type != UniformType::Vec4 || cover.pages.size() > field->count ||
+        cover.pages.size() % CoverMaps::vectors_per_page != 0)
+        return refuse("the cover surface does not fit the program");
+    for (std::size_t i = 0; i < field->count; ++i) {
+        const Vec4 value = i < cover.pages.size() ? cover.pages[i] : Vec4(0);
+        std::memcpy(
+            program.values.data() + field->offset + i * field->stride, &value, sizeof(Vec4));
+    }
+    return true;
+}
+
+bool FullscreenDevice::give_cover(const Program& program, Views& views, const CoverMaps& cover) {
+    for (std::size_t map = 0; map < cover.maps.size(); ++map) {
+        if (!cover.maps[map])
+            continue;
+        const auto* image = images_.find(cover.maps[map]);
+        if (!image || image->texture->GetDesc().Type != RESOURCE_DIM_TEX_2D_ARRAY)
+            return refuse("the cover surface image is not registered");
+        give(program, views, cover_images[map], image->view);
+    }
     return true;
 }
 
@@ -252,8 +284,9 @@ bool FullscreenDevice::plan_foliage_feedback(const FoliageDraw& draw,
     });
     assign(*reporting, feedback_first, UniformWrite{static_cast<int>(sample.first)});
     Views plain, reported;
-    if (!set_ramps(*reporting, draw.packed_ramps) || !empty_views(*program, plain) ||
-        !empty_views(*reporting, reported))
+    if (!set_ramps(*reporting, draw.packed_ramps) || !set_cover(*reporting, draw.cover) ||
+        !empty_views(*program, plain) || !empty_views(*reporting, reported) ||
+        !give_cover(*program, plain, draw.cover) || !give_cover(*reporting, reported, draw.cover))
         return false;
     Steps planned;
     const auto add =
@@ -320,7 +353,8 @@ bool FullscreenDevice::plan_foliage(const FoliageDraw& draw,
         set_uniform(program.handle, name, UniformWrite{value});
     });
     Views views;
-    if (!set_ramps(program, draw.packed_ramps) || !empty_views(program, views))
+    if (!set_ramps(program, draw.packed_ramps) || !set_cover(program, draw.cover) ||
+        !empty_views(program, views) || !give_cover(program, views, draw.cover))
         return false;
     captures = plan_foliage_feedback(draw, step, steps);
     return captures || prepare(program, views, std::move(step), steps);

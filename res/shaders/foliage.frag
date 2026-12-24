@@ -78,7 +78,8 @@ uniform vec3  u_cloudSunDir;          // sun TRAVEL direction (== u_sunDirection
 // shared side. A page is three vec4 in u_coverPage, in this order:
 //   [0] transmitted tint rgb, transmitted_light     (same meaning as a tree leaf)
 //   [1] back tint rgb, alpha cut-off
-//   [2] x: 1 when thickness is in the ORM alpha, y: 1 when the back is drawn
+//   [2] x: 1 when thickness is in the ORM alpha, y: 1 when the back is drawn,
+//       z: 1 when the page is bound (a draw with no maps keeps the plain blade)
 // Page 0 (no surface) never reads any of this, so older kits draw as before.
 const int COVER_PAGES = 16;
 uniform vec4 u_coverPage[COVER_PAGES * 3];
@@ -198,6 +199,8 @@ float coverCoverage(float a, float cutoff) {
 uniform vec3 u_cameraPos;
 void main() {
     int page = fs_in.coverPage;
+    if (page > 0 && u_coverPage[(min(page, COVER_PAGES) - 1) * 3 + 2].z < 0.5)
+        page = 0;
     vec3 albedo = fs_in.color.rgb;
     vec3 N = normalize(fs_in.worldNormal);
     vec3 leafNormal = N;   // The card or leaf surface normal, facing the viewer.
