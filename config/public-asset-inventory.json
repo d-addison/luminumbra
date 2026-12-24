@@ -1226,6 +1226,62 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 220,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/components/ember.json",
+      "sha256": "8adf40c6095820dd0d077297008d8d56d2dbe2064bdbf5acf395e4041bf0dec9",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 178,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/mod.json",
+      "sha256": "3e8df8ec46ac7fd115fd779630a1e7b5929b35f031fb52e5ee60dd4150d469cd",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 601,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/scripts.json",
+      "sha256": "c929aabb5fd637d98b1bcf6e0e1b0a42542f454ad6fd4b8ba36dd06929b01b34",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 430,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/scripts/cool.luau",
+      "sha256": "bf62bbccfac79b72736d11f7214c6d4e9ae5463e1b8bb740afe464fd842b7b0f",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 223,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/components/breeze.json",
+      "sha256": "72d4a2a589ee42c3cb3b4b5fbaf5533286932f3af8ab255573c36d789319ea06",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 114,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/mod.json",
+      "sha256": "3ffa9e12374f6d5b2f2d333e86f41c176f860c41af28abe8217a8bc454c3bd17",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 237,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/scripts.json",
+      "sha256": "2a828cae01fc79ab23537a07b28b4f3109ee52e94a0ba720bc70782532c3bfc2",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 261,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/scripts/blow.luau",
+      "sha256": "6f73c4793f2a4d562bdf2095ca89771bbec5b1f8f953c687a3718a55820b697d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 338,
       "license": "MIT",
       "path": "test/fixtures/shaders/dual_compute.comp",
