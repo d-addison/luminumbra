@@ -80,6 +80,7 @@ const HeavySubsystem* FindRow(std::span<const HeavySubsystem> table, const std::
 void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_rows) {
     [[maybe_unused]] const auto& [world_hash,
                                   sub,
+                                  saved_entities,
                                   regional,
                                   ecology,
                                   plants,
@@ -100,11 +101,12 @@ void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_r
                                   aether,
                                   aether_state] = hashes.sub;
     [[maybe_unused]] const auto& [regions, creatures, items, pages] = hashes.regional;
-    constexpr std::size_t kTopLevelFields = 13;
+    constexpr std::size_t kTopLevelFields = 14;
     constexpr std::size_t kRegionalFields = 4;
     constexpr std::size_t kSubFields = 8;
-    // Both sub and regional are containers, with one table row per leaf.
-    EXPECT_EQ(table_rows, kTopLevelFields - 2 + kSubFields + kRegionalFields);
+    // Both sub and regional are containers, with one table row per leaf. saved_entities has no
+    // row: only SavedStateEqual reads it, and its own test covers it.
+    EXPECT_EQ(table_rows, kTopLevelFields - 3 + kSubFields + kRegionalFields);
 }
 
 TEST(HeavyComparison, TableCoversEveryHashField) {
