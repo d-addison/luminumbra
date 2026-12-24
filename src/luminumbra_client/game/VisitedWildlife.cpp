@@ -4,6 +4,7 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/MortalComponents.h"
+#include "luminumbra_common/components/ThirstComponents.h"
 
 namespace Luminumbra::Client {
 namespace {
@@ -43,6 +44,7 @@ void CopyAnimals(VisitedAnimals& shown, entt::registry& scene, const entt::regis
         Follow<C::CreatureCoarseComponent>(scene, copy, world, animal);
         Follow<C::MortalComponent>(scene, copy, world, animal);
         Follow<C::DecayComponent>(scene, copy, world, animal);
+        Follow<C::ThirstComponent>(scene, copy, world, animal);
     }
 }
 

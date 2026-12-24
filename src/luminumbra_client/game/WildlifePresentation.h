@@ -143,6 +143,7 @@ AntMesh BuildAntMesh(const entt::registry& registry,
 // Uploads this frame's ants to `pass`, which nothing else may fill. `cell_heights`
 // caches ground height per scent cell, keyed (x << 16) | z.
 void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
+                      const entt::registry& scene,
                       world::GameSession& session,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,

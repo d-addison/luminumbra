@@ -295,9 +295,10 @@ std::vector<Audio::FireSource> FiresNear(const entt::registry& registry,
 }
 
 // The forager nests near the listener and the food brought to each so far.
-std::vector<Audio::NestHeard> NestsNear(world::GameSession& session, const glm::vec3& listener) {
+std::vector<Audio::NestHeard>
+NestsNear(world::GameSession& session, const entt::registry& scene, const glm::vec3& listener) {
     std::map<std::pair<std::int32_t, std::int32_t>, Audio::NestHeard> nests;
-    const auto view = session.GetRegistry().view<const Components::ForagerComponent>();
+    const auto view = scene.view<const Components::ForagerComponent>();
     for (const auto entity : view) {
         const auto& forager = view.get<const Components::ForagerComponent>(entity);
         const float x = session.ScentCellToWorldX(forager.home_x);
@@ -332,11 +333,12 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                             Luminumbra::Client::EnvironmentalAudioSystem* envAudio,
                             Luminumbra::Rendering::Camera* camera,
                             Luminumbra::world::GameSession* gameSession,
+                            const entt::registry* scene,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
     auto reportedFires = std::exchange(audio.world.fires, {});
     if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
-        gameSession) {
+        gameSession && scene) {
         const glm::vec3 pc = camera->Position;
         const auto* world = gameSession->GetWorldSystem();
         const auto* rain = gameSession->GetWeatherSystem();
@@ -479,13 +481,10 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 HeardFootfalls(std::exchange(dressing.wildlifeContacts, {}),
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
-            const auto animals =
-                audio.world.animals.Frame(AnimalsHeard(gameSession->GetRegistry(),
-                                                       app.hud.game->creatureSpecies,
-                                                       dressing.wildlife,
-                                                       pc),
-                                          pc,
-                                          deltaTime);
+            auto heard = AnimalsHeard(*scene, app.hud.game->creatureSpecies, dressing.wildlife, pc);
+            if (const auto* sounds = audioManager->Sounds())
+                Audio::UseKnownVoices(&sounds->Library(), heard);
+            const auto animals = audio.world.animals.Frame(heard, pc, deltaTime);
             for (const auto& at : animals.steps)
                 dressing.wildlifeFootfalls.push_back({std::string(kSurfaceSound), at});
             for (const auto& footfall : dressing.wildlifeFootfalls) {
@@ -513,7 +512,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
             for (const auto& sound : animals.sounds)
                 play(sound);
             for (const auto& sound :
-                 audio.world.colonies.Frame(NestsNear(*gameSession, pc), deltaTime))
+                 audio.world.colonies.Frame(NestsNear(*gameSession, *scene, pc), deltaTime))
                 play(sound);
         }
         // Day/night: a soft cue as the sun crosses the horizon — brightening at dawn, settling
@@ -550,6 +549,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                       Luminumbra::Rendering::Camera* camera,
                       luminumbra::core::SystemConfig&,
                       Luminumbra::world::GameSession* gameSession,
+                      const entt::registry* scene,
                       Luminumbra::Rendering::RenderPipeline& renderPipeline,
                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
                       const BodySoundUpdate& player,
@@ -591,6 +591,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                            envAudio,
                            camera,
                            gameSession,
+                           scene,
                            renderPipeline,
                            scenario_config);
     for (const auto& gap : audio.world.gaps.TakeNew())

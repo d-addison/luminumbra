@@ -2,6 +2,7 @@
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
 #include "../support/UniqueTempPath.h"
+#include "game/ForagerNest.h"
 #include "game/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -10,6 +11,8 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
+#include "luminumbra_common/components/ThirstComponents.h"
+#include "luminumbra_common/world/GameSession.h"
 
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
@@ -607,6 +610,50 @@ TEST_F(WildlifePresentation, EachAnimalHasOneSourceOfSteps) {
     registry.get<C::CreatureComponent>(expected.begin()->first).eaten = true;
     EXPECT_EQ(AnimalsHeard(registry, species, partial, Vec3(0.0f)).size(), expected.size() - 1);
     EXPECT_TRUE(AnimalsHeard(registry, species, partial, Vec3(500.0f, 0.0f, 0.0f)).empty());
+}
+
+TEST_F(WildlifePresentation, AnAnimalSoundsLikeDrinkingOnlyAtTheWater) {
+    using Doing = Luminumbra::Client::Audio::AnimalDoing;
+    const TableRoot root(TableText());
+    WildlifeLibrary shown;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, shown, errors));
+    const auto entity = AddCreature();
+    registry.get<C::CreatureComponent>(entity).species_id =
+        species.FindByName("tide_grazer")->species_id();
+    registry.get<C::CreatureComponent>(entity).last_action =
+        static_cast<int>(luminumbra::ai::CreatureAction::Drink);
+    auto& thirst = registry.get_or_emplace<C::ThirstComponent>(entity);
+    thirst.drinking = 0;
+    const auto doing = [&] {
+        const auto heard = AnimalsHeard(registry, species, shown, Vec3(0.0f));
+        return heard.size() == 1 ? heard[0].doing : Doing::Sleeping;
+    };
+    EXPECT_EQ(doing(), Doing::Quiet) << "still walking to the water";
+    thirst.drinking = 1;
+    EXPECT_EQ(doing(), Doing::Drinking);
+}
+
+TEST(VisitedNest, ItsAntsBringFoodHomeWithoutTouchingTheVisitedWorld) {
+    Luminumbra::world::GameSession visited;
+    entt::registry scene;
+    VisitedNest nest;
+    const NestSize size{.ants = 12, .food = 1000};
+    const auto deliveries = [&] {
+        std::uint64_t sum = 0;
+        for (const auto entity : scene.view<C::ForagerComponent>())
+            sum += scene.get<C::ForagerComponent>(entity).deliveries;
+        return sum;
+    };
+    nest.Update(scene, visited, size, 0.0f);
+    ASSERT_EQ(scene.view<C::ForagerComponent>().size(), 12u);
+    ASSERT_EQ(scene.view<C::FoodSourceComponent>().size(), 2u);
+    EXPECT_EQ(deliveries(), 0u);
+    for (int i = 0; i < 60 * 60 && deliveries() == 0; ++i)
+        nest.Update(scene, visited, size, 1.0f / 60.0f);
+    EXPECT_GT(deliveries(), 0u);
+    EXPECT_EQ(scene.view<C::ForagerComponent>().size(), 12u) << "placed once";
+    EXPECT_TRUE(visited.GetRegistry().view<C::ForagerComponent>().empty());
 }
 
 TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {

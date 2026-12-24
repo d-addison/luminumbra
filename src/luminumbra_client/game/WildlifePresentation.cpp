@@ -8,6 +8,7 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
+#include "luminumbra_common/components/ThirstComponents.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/passes/PlantProcgenPass.h"
@@ -408,9 +409,13 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             case Action::Graze:
                 animal.doing = Doing::Eating;
                 break;
-            case Action::Drink:
-                animal.doing = Doing::Drinking;
+            case Action::Drink: {
+                // The action begins far from the water. Only the drinking itself is heard.
+                const auto* thirst = registry.try_get<C::ThirstComponent>(entity);
+                if (thirst && thirst->drinking != 0)
+                    animal.doing = Doing::Drinking;
                 break;
+            }
             case Action::Sleep:
                 animal.doing = Doing::Sleeping;
                 break;
@@ -508,6 +513,7 @@ AntMesh BuildAntMesh(const entt::registry& registry,
 }
 
 void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
+                      const entt::registry& scene,
                       world::GameSession& session,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,
@@ -544,7 +550,7 @@ void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                         fz);
     };
     const AntMesh mesh = BuildAntMesh(
-        session.GetRegistry(),
+        scene,
         time,
         eye,
         [&](int x, int z) {

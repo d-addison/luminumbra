@@ -25,6 +25,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
+#include "game/ForagerNest.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "player/FreeCamera.h"
@@ -345,6 +346,7 @@ struct WorldDressingState {
     // The world is a visited one: its animals are simulated there and drawn from copies.
     bool visitedWildlife = false;
     VisitedAnimals visited;
+    VisitedNest visitedNest;
     std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
     std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;

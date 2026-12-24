@@ -302,6 +302,17 @@ static std::string KeyDisplayLabel(int key) {
     }
     return "?";
 }
+Luminumbra::Client::NestSize ConfiguredNestSize(const luminumbra::core::SystemConfig& config) {
+    Luminumbra::Client::NestSize size;
+    if (config.enabled(luminumbra::core::SysKey::RenderForagingColony)) {
+        size.ants =
+            static_cast<int>(config.param(luminumbra::core::SysParam::ColonyAntCount, 24.0f));
+        size.food = static_cast<std::int32_t>(
+            config.param(luminumbra::core::SysParam::ColonyFoodAmount, 1000000.0f));
+    }
+    return size;
+}
+
 // Ambient wildlife is placed once per world, by one background job that reads the
 // world through raw pointers (see WorldDressing.h). The main thread polls the
 // handle and spawns the animals over a few frames. Capture and scenario runs do
@@ -515,67 +526,10 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                                          "creatures around spawn",
                                          pend.creatures_spawned);
                 }
-                // a forager COLONY -- a nest + ants that shuttle to food,
-                // laying pheromone trails. The wired-but-dormant ForagingSystem
-                // (slot 2c, Deneubourg double-bridge) ticks once ForagerComponents
-                // exist, so the colony self-organises onto the SHORTER nest->food
-                // path. Cells are integers on the scent field; a per-frame mirror
-                // gives each ant a world transform, and BuildAntMesh draws them
-                // walking the trail. Client-only: no re-pin.
-                {
-                    const auto& csp = gameSession->GetMetadata().spawnPoint;
-                    // Clamp every colony cell to the scent grid [0, cells): if the
-                    // spawn anchor maps near a grid edge, an unclamped nest/food
-                    // offset would land off-grid and the per-frame mirror would
-                    // sample terrain at a far-OOB world coordinate (crash). Keep a
-                    // margin so the nest and both food sources stay reachable
-                    // inside the field.
-                    const int cells = gameSession->ScentFieldCells();
-                    const auto clampCell = [cells](int c) {
-                        return c < 0 ? 0 : (c >= cells ? cells - 1 : c);
-                    };
-                    const int nestCx = clampCell(gameSession->ScentWorldToCellX(csp.x));
-                    const int nestCz = clampCell(gameSession->ScentWorldToCellZ(csp.z) + 6);
-                    // Full control: colony size + food from systems.json
-                    // render.foraging_colony.
-                    const bool colCfg =
-                        g_systemConfig.enabled(luminumbra::core::SysKey::RenderForagingColony);
-                    const int antCount =
-                        colCfg ? std::max(0,
-                                          static_cast<int>(g_systemConfig.param(
-                                              luminumbra::core::SysParam::ColonyAntCount, 24.0f)))
-                               : 24;
-                    const std::int32_t foodAmount =
-                        colCfg ? static_cast<std::int32_t>(g_systemConfig.param(
-                                     luminumbra::core::SysParam::ColonyFoodAmount, 1000000.0f))
-                               : 1000000;
-                    auto placeFood = [&](int cx, int cz) {
-                        const auto fe = reg.create();
-                        auto& fs = reg.emplace<Luminumbra::Components::FoodSourceComponent>(fe);
-                        fs.cell_x = clampCell(cx);
-                        fs.cell_z = clampCell(cz);
-                        fs.amount = foodAmount;
-                    };
-                    placeFood(nestCx + 14, nestCz);    // far food (long path)
-                    placeFood(nestCx - 9, nestCz + 4); // near food (short path)
-                    for (int ai = 0; ai < antCount; ++ai) {
-                        const auto ae = reg.create();
-                        auto& fg = reg.emplace<Luminumbra::Components::ForagerComponent>(ae);
-                        fg.cell_x = nestCx;
-                        fg.cell_z = nestCz;
-                        fg.home_x = nestCx;
-                        fg.home_z = nestCz;
-                        auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(ae);
-                        tf.position = Luminumbra::Vec3(gameSession->ScentCellToWorldX(nestCx),
-                                                       csp.y,
-                                                       gameSession->ScentCellToWorldZ(nestCz));
-                        tf.scale = Luminumbra::Vec3(0.18f, 0.18f, 0.18f);
-                    }
-                    LUMINUMBRA_CORE_INFO("Forager colony: nest cell ({},{}) + 2 food + {} ants",
-                                         nestCx,
-                                         nestCz,
-                                         antCount);
-                }
+                // Ants walk between this nest and its food; UpdateAntMarkers draws them.
+                const int ants = Luminumbra::Client::PlaceForagerNest(
+                    reg, *gameSession, ConfiguredNestSize(g_systemConfig));
+                LUMINUMBRA_CORE_INFO("Forager colony: a nest of {} ants with 2 food sources", ants);
             }
 
             g_procgen.sunDir = pend.sun_toward;
@@ -6644,6 +6598,7 @@ int main(int argc, char* argv[]) {
                          g_camera.get(),
                          g_systemConfig,
                          gameSession.get(),
+                         gameSession ? &gameSession.scene() : nullptr,
                          renderPipeline,
                          scenario_config,
                          g_localPlayer ? g_localPlayer->TakeSounds()
@@ -6919,6 +6874,17 @@ int main(int argc, char* argv[]) {
                                               deltaTime,
                                               g_camera->Position,
                                               &g_app.worldDressing.wildlifeContacts);
+                        g_app.worldDressing.visitedNest.Update(gameSession.scene(),
+                                                               *gameSession,
+                                                               ConfiguredNestSize(g_systemConfig),
+                                                               deltaTime);
+                        g_app.foragers.antTime += deltaTime;
+                        Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
+                                                             gameSession.scene(),
+                                                             *gameSession,
+                                                             g_app.foragers.cellHeight,
+                                                             g_app.foragers.antTime,
+                                                             g_camera->Position);
                     }
                     break;
                 }
@@ -8006,6 +7972,7 @@ int main(int argc, char* argv[]) {
                             &g_app.worldDressing.wildlifeContacts);
                         g_app.foragers.antTime += wdt;
                         Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
+                                                             gameSession.scene(),
                                                              *gameSession,
                                                              g_app.foragers.cellHeight,
                                                              g_app.foragers.antTime,

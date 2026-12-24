@@ -357,6 +357,14 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
     return frame;
 }
 
+void UseKnownVoices(const SoundLibrary* library, std::span<AnimalHeard> animals) {
+    if (!library || library->Events().empty())
+        return;
+    for (auto& animal : animals)
+        if (!library->Find("creature_" + std::string(animal.species) + "_call"))
+            animal.species = {};
+}
+
 std::vector<WorldSound> ColonySounds::Frame(std::span<const NestHeard> nests, float dt) {
     std::vector<WorldSound> out;
     std::map<std::uint64_t, Seen> seen;
