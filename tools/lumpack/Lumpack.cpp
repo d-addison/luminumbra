@@ -1,6 +1,7 @@
 #include "Lumpack.h"
 
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/mods/ModArchive.h"
 #include "luminumbra_common/mods/ModDependencySolver.h"
 #include "luminumbra_common/mods/ModSignature.h"
 #include "luminumbra_common/vfs/ContentVfs.h"
@@ -40,6 +41,43 @@ void AddDiagnostic(std::vector<Diagnostic>& diagnostics,
     diagnostics.push_back({path, std::string(code), std::string(message.substr(0, 1024))});
 }
 
+// The archive counterpart of the folder checks below.
+bool ReadArchive(const Mods::ModArchive& archive,
+                 const std::string& path,
+                 std::vector<Diagnostic>& diagnostics,
+                 mods::ModPackage& package) {
+    const auto files = archive.files();
+    if (std::find(files.paths.begin(), files.paths.end(), "mod.json") == files.paths.end()) {
+        AddDiagnostic(diagnostics, path, "manifest_missing", "mod.json is required");
+        return false;
+    }
+    std::vector<std::uint8_t> bytes;
+    try {
+        bytes = files.read("mod.json", mods::kMaxManifestBytes);
+    } catch (const std::exception&) {
+        AddDiagnostic(diagnostics, path, "manifest_size", "mod.json exceeds 65536 bytes");
+        return false;
+    }
+    std::string error;
+    if (!mods::ModManifest::Parse(
+            std::string(bytes.begin(), bytes.end()), package.manifest, error)) {
+        AddDiagnostic(diagnostics, path, "manifest", error);
+        return false;
+    }
+    // The reader already refused every other alias of "sim", such as a trailing dot.
+    const auto is_simulation = [](const std::string& file) {
+        return (file.size() == 3 || (file.size() > 3 && file[3] == '/')) && (file[0] | 32) == 's' &&
+               (file[1] | 32) == 'i' && (file[2] | 32) == 'm';
+    };
+    if (package.manifest.tier == mods::ModTier::ClientCosmetic &&
+        std::any_of(files.paths.begin(), files.paths.end(), is_simulation)) {
+        AddDiagnostic(
+            diagnostics, path, "content", "cosmetic content cannot provide simulation paths");
+        return false;
+    }
+    return true;
+}
+
 bool ReadPackage(const std::filesystem::path& root,
                  std::vector<Diagnostic>& diagnostics,
                  mods::ModPackage& package) {
@@ -51,6 +89,14 @@ bool ReadPackage(const std::filesystem::path& root,
             return false;
         }
         path = Filesystem::GenericUtf8PathString(root);
+        if (Mods::IsArchivePath(root)) {
+            try {
+                return ReadArchive(Mods::ModArchive::Open(root), path, diagnostics, package);
+            } catch (const std::exception& error) {
+                AddDiagnostic(diagnostics, path, stage, error.what());
+                return false;
+            }
+        }
         ContentVfs vfs;
         // Discover the manifest through the same guarded inventory as content.
         // Residency is checked after parsing, before accepting this package.
@@ -179,21 +225,44 @@ bool IsInside(const std::filesystem::path& file, const std::filesystem::path& ro
     }
 }
 
-void WriteSignature(const std::filesystem::path& root, std::string_view document) {
-    const auto target = root / Filesystem::PathFromUtf8(Mods::kSignatureFileName);
+// Readers see the old file or the complete new one.
+void WriteComplete(const std::filesystem::path& target, std::span<const std::uint8_t> bytes) {
     auto temporary = target;
     temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << document;
-    file.close();
     std::error_code error;
-    if (file) {
-        std::filesystem::rename(temporary, target, error);
-    }
-    if (!file || error) {
+    try {
+        Mods::WriteNewFile(temporary, bytes);
+        std::filesystem::rename(temporary, target);
+    } catch (const std::exception&) {
         std::filesystem::remove(temporary, error);
-        throw std::runtime_error("signature file cannot be written");
+        throw std::runtime_error("output file cannot be written");
     }
+}
+
+std::vector<std::uint8_t> ToBytes(std::string_view text) {
+    return {text.begin(), text.end()};
+}
+
+// Signs the bytes that were checked, then replaces the archive.
+void SignArchive(const std::filesystem::path& path, const Mods::SigningKey& key) {
+    const auto archive = Mods::ModArchive::Open(path);
+    auto files = archive.files();
+    const std::string name(Mods::kSignatureFileName);
+    const auto place =
+        std::lower_bound(files.paths.begin(), files.paths.end(), name, Vfs::Utf8ByteLess{});
+    if (place == files.paths.end() || *place != name) {
+        files.paths.insert(place, name);
+    }
+    files.read = [read = files.read, name, document = ToBytes(Mods::SignPackage(files, key))](
+                     const std::string& file, std::uint64_t limit) {
+        return file == name ? document : read(file, limit);
+    };
+    WriteComplete(path, Mods::ModArchive::Pack(files).bytes());
+}
+
+void SignFolder(const std::filesystem::path& root, const Mods::SigningKey& key) {
+    WriteComplete(root / Filesystem::PathFromUtf8(Mods::kSignatureFileName),
+                  ToBytes(Mods::SignPackage(root, key)));
 }
 
 int EmitSignature(const Mods::PackageSignature& signature, bool valid, std::ostream& output) {
@@ -231,15 +300,13 @@ int Sign(const std::filesystem::path& root,
         }
         auto key = ReadSigningKey(key_path);
         const auto public_key = Mods::PublicKeyFor(key);
-        std::string document;
         try {
-            document = Mods::SignPackage(root, key);
+            Mods::IsArchivePath(root) ? SignArchive(root, key) : SignFolder(root, key);
         } catch (...) {
             Mods::WipeKey(key);
             throw;
         }
         Mods::WipeKey(key);
-        WriteSignature(root, document);
         // Report what a reader of the package will see, not what was meant to be written.
         const std::array<Mods::SignerPublicKey, 1> trusted{public_key};
         const auto signature = Mods::VerifyPackage(root, trusted);
@@ -252,20 +319,94 @@ int Sign(const std::filesystem::path& root,
     return Emit(diagnostics, {}, 1, output);
 }
 
+bool ParseKeys(std::span<const std::filesystem::path> keys,
+               std::vector<Mods::SignerPublicKey>& trusted,
+               std::vector<Diagnostic>& diagnostics) {
+    for (const auto& text : keys) {
+        if (!Mods::ParseKeyHex(Filesystem::GenericUtf8PathString(text), trusted.emplace_back())) {
+            AddDiagnostic(diagnostics, {}, "usage", "a public key must be 64 hex digits");
+            return false;
+        }
+    }
+    return true;
+}
+
 // Only a trusted signature is valid here. Without keys, this shows who signed the package.
 int Verify(const std::filesystem::path& root,
            std::span<const std::filesystem::path> keys,
            std::ostream& output) {
     std::vector<Mods::SignerPublicKey> trusted;
-    for (const auto& text : keys) {
-        if (!Mods::ParseKeyHex(Filesystem::GenericUtf8PathString(text), trusted.emplace_back())) {
-            std::vector<Diagnostic> diagnostics;
-            AddDiagnostic(diagnostics, {}, "usage", "a public key must be 64 hex digits");
-            return Emit(diagnostics, {}, 2, output);
-        }
+    std::vector<Diagnostic> diagnostics;
+    if (!ParseKeys(keys, trusted, diagnostics)) {
+        return Emit(diagnostics, {}, 2, output);
     }
     const auto signature = Mods::VerifyPackage(root, trusted);
     return EmitSignature(signature, signature.state == Mods::SignatureState::Trusted, output);
+}
+
+int Pack(const std::filesystem::path& root,
+         const std::filesystem::path& target,
+         std::ostream& output) {
+    std::vector<Diagnostic> diagnostics;
+    mods::ModPackage package;
+    if (!ReadPackage(root, diagnostics, package)) {
+        return Emit(diagnostics, {}, 1, output);
+    }
+    try {
+        if (std::filesystem::exists(std::filesystem::symlink_status(target))) {
+            throw std::invalid_argument("the output file already exists");
+        }
+        const auto absolute = Filesystem::AbsolutePath(target);
+        if (IsInside(absolute.parent_path(), root) ||
+            std::filesystem::equivalent(absolute.parent_path(), root)) {
+            throw std::invalid_argument("the output file must be outside the package");
+        }
+        const auto archive = Mods::ModArchive::Pack(Mods::OpenPackageFolder(root));
+        // Check the result, not the folder: a file could change while it is packed.
+        const auto signature = Mods::VerifyPackage(archive.files(), {});
+        if (signature.state == Mods::SignatureState::Invalid) {
+            throw std::runtime_error("package changed after it was signed");
+        }
+        WriteComplete(target, archive.bytes());
+        return EmitSignature(signature, true, output);
+    } catch (const std::filesystem::filesystem_error&) {
+        AddDiagnostic(diagnostics, {}, "pack", "package or output path cannot be used");
+    } catch (const std::exception& error) {
+        AddDiagnostic(diagnostics, {}, "pack", error.what());
+    }
+    return Emit(diagnostics, {}, 1, output);
+}
+
+int Unpack(const std::filesystem::path& source,
+           const std::filesystem::path& target,
+           std::span<const std::filesystem::path> keys,
+           std::ostream& output) {
+    std::vector<Mods::SignerPublicKey> trusted;
+    std::vector<Diagnostic> diagnostics;
+    if (!ParseKeys(keys, trusted, diagnostics)) {
+        return Emit(diagnostics, {}, 2, output);
+    }
+    try {
+        // One owned archive: what is checked here is what is written.
+        const auto archive = Mods::ModArchive::Open(source);
+        mods::ModPackage package;
+        if (!ReadArchive(
+                archive, Filesystem::GenericUtf8PathString(source), diagnostics, package)) {
+            return Emit(diagnostics, {}, 1, output);
+        }
+        const auto signature = Mods::VerifyPackage(archive.files(), trusted);
+        if (signature.state == Mods::SignatureState::Invalid ||
+            (!trusted.empty() && signature.state != Mods::SignatureState::Trusted)) {
+            return EmitSignature(signature, false, output);
+        }
+        archive.Unpack(target);
+        return EmitSignature(signature, true, output);
+    } catch (const std::filesystem::filesystem_error&) {
+        AddDiagnostic(diagnostics, {}, "unpack", "archive or destination path cannot be used");
+    } catch (const std::exception& error) {
+        AddDiagnostic(diagnostics, {}, "unpack", error.what());
+    }
+    return Emit(diagnostics, {}, 1, output);
 }
 } // namespace
 
@@ -280,13 +421,22 @@ int Run(std::span<const std::filesystem::path> arguments, std::ostream& output) 
             arguments.front() == "verify") {
             return Verify(arguments[1], arguments.subspan(2), output);
         }
+        if (arguments.size() == 3 && arguments.front() == "pack") {
+            return Pack(arguments[1], arguments[2], output);
+        }
+        if (arguments.size() >= 3 && arguments.size() - 1 <= mods::kMaxModCount &&
+            arguments.front() == "unpack") {
+            return Unpack(arguments[1], arguments[2], arguments.subspan(3), output);
+        }
         if (arguments.size() < 2 || arguments.size() - 1 > mods::kMaxModCount ||
             arguments.front() != "validate") {
             AddDiagnostic(diagnostics,
                           {},
                           "usage",
-                          "lumpack validate <mod-dir> [<mod-dir> ...] (at most 1024 mods) | "
-                          "sign <mod-dir> <key-file> | verify <mod-dir> [<public-key> ...]");
+                          "lumpack validate <mod> [<mod> ...] (at most 1024 mods) | "
+                          "sign <mod> <key-file> | verify <mod> [<public-key> ...] | "
+                          "pack <mod-dir> <new-file> | "
+                          "unpack <file> <new-dir> [<public-key> ...]");
             return Emit(diagnostics, order, 2, output);
         }
         // A separate VFS per package keeps the solver's 1024-package bound

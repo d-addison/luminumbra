@@ -4,6 +4,7 @@
 set(LUMPACK_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/tools/Lumpack_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tools/LumpackSignature_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tools/LumpackArchive_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../tools/lumpack/Lumpack.cpp
 )
 

@@ -1,14 +1,13 @@
 #include "ModSignature.h"
 
+#include "ModArchive.h"
 #include "authoring/PrefabDigest.h"
-#include "vfs/ContentVfs.h"
 
 #include <monocypher-ed25519.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <exception>
-#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -59,53 +58,18 @@ std::string Hex(std::span<const std::uint8_t> bytes) {
     return text;
 }
 
-std::vector<std::uint8_t> ReadFile(Filesystem::VerifiedFileInput& input, std::uint64_t limit) {
-    if (input.size() > limit) {
-        throw std::runtime_error("mod package file is too large to sign");
-    }
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(static_cast<std::size_t>(input.size()));
-    const auto buffer = std::make_unique<std::array<char, 65536>>();
-    while (const auto count = input.read(*buffer)) {
-        if (count > input.size() - bytes.size()) {
-            throw std::runtime_error("mod package file grew while reading");
-        }
-        bytes.insert(bytes.end(), buffer->data(), buffer->data() + count);
-    }
-    if (bytes.size() != input.size()) {
-        throw std::runtime_error("mod package file changed while reading");
-    }
-    return bytes;
-}
-
-// ContentVfs refuses links and unsafe names, and bounds the inventory.
-std::vector<SignedFile> Inventory(const Vfs::ContentVfs& vfs) {
+std::vector<SignedFile> Inventory(const PackageFiles& package) {
     std::vector<SignedFile> files;
-    std::vector<std::string> directories{std::string()};
-    while (!directories.empty()) {
-        const auto directory = std::move(directories.back());
-        directories.pop_back();
-        const auto entries = directory.empty() ? vfs.ListDirectory() : vfs.ListDirectory(directory);
-        for (const auto& entry : entries) {
-            auto path = directory.empty() ? entry.name : directory + '/' + entry.name;
-            if (entry.directory) {
-                directories.push_back(std::move(path));
-                continue;
-            }
-            if (path == kSignatureFileName) {
-                continue;
-            }
-            const auto input = vfs.Open(path);
-            if (!input || path.find('\n') != path.npos) {
-                throw std::runtime_error("mod package file cannot be signed");
-            }
-            const auto bytes = ReadFile(*input, kMaxSignedFileBytes);
-            files.push_back({std::move(path), bytes.size(), Authoring::Detail::Sha256(bytes)});
+    for (const auto& path : package.paths) {
+        if (path == kSignatureFileName) {
+            continue;
         }
+        if (path.find('\n') != path.npos) {
+            throw std::runtime_error("mod package file cannot be signed");
+        }
+        const auto bytes = package.read(path, kMaxSignedFileBytes);
+        files.push_back({path, bytes.size(), Authoring::Detail::Sha256(bytes)});
     }
-    std::sort(files.begin(), files.end(), [](const auto& left, const auto& right) {
-        return Vfs::Utf8ByteLess{}(left.path, right.path);
-    });
     return files;
 }
 
@@ -142,22 +106,34 @@ bool ParseDocument(const std::vector<std::uint8_t>& bytes,
 
 PackageSignature VerifyPackage(const std::filesystem::path& root,
                                std::span<const SignerPublicKey> trusted_keys) {
+    try {
+        if (IsArchivePath(root)) {
+            const auto archive = ModArchive::Open(root);
+            return VerifyPackage(archive.files(), trusted_keys);
+        }
+        return VerifyPackage(OpenPackageFolder(root), trusted_keys);
+    } catch (const std::exception&) {
+        return {}; // Invalid: an unreadable package proves nothing.
+    }
+}
+
+PackageSignature VerifyPackage(const PackageFiles& package,
+                               std::span<const SignerPublicKey> trusted_keys) {
     PackageSignature result;
     try {
-        Vfs::ContentVfs vfs;
-        vfs.AddMount(root, Vfs::ContentResidency::SimData);
-        const auto input = vfs.Open(kSignatureFileName);
-        if (!input) {
+        const std::string signature_path(kSignatureFileName);
+        if (std::find(package.paths.begin(), package.paths.end(), signature_path) ==
+            package.paths.end()) {
             result.state = SignatureState::Unsigned;
             return result;
         }
         SignerPublicKey key{};
         SignatureBytes signature{};
-        if (!ParseDocument(ReadFile(*input, kMaxSignatureBytes), key, signature)) {
+        if (!ParseDocument(package.read(signature_path, kMaxSignatureBytes), key, signature)) {
             return result;
         }
         result.public_key = KeyHex(key);
-        auto files = Inventory(vfs);
+        auto files = Inventory(package);
         const auto message = SignedMessage(files);
         if (crypto_ed25519_check(signature.data(), key.data(), Bytes(message), message.size()) !=
             0) {
@@ -174,9 +150,15 @@ PackageSignature VerifyPackage(const std::filesystem::path& root,
 }
 
 std::string SignPackage(const std::filesystem::path& root, const SigningKey& key) {
-    Vfs::ContentVfs vfs;
-    vfs.AddMount(root, Vfs::ContentResidency::SimData);
-    const auto message = SignedMessage(Inventory(vfs));
+    if (IsArchivePath(root)) {
+        const auto archive = ModArchive::Open(root);
+        return SignPackage(archive.files(), key);
+    }
+    return SignPackage(OpenPackageFolder(root), key);
+}
+
+std::string SignPackage(const PackageFiles& package, const SigningKey& key) {
+    const auto message = SignedMessage(Inventory(package));
     SigningKey seed = key; // Monocypher wipes the seed that it is given.
     std::array<std::uint8_t, 64> secret{};
     SignerPublicKey public_key{};

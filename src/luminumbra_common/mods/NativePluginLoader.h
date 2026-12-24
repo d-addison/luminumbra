@@ -18,6 +18,8 @@ class Feature;
 
 namespace Luminumbra::Mods {
 
+class TemporaryFolder; // ModArchive.h
+
 enum class NativePluginResult {
     Loaded,
     Untrusted,
@@ -79,7 +81,8 @@ public:
                             const NativePluginPolicy& policy = {});
     // Loads `library` (a '/' separated path inside the package) only if the whole package
     // is intact and signed by a trusted key. The binary pin comes from the signed file
-    // list. A trusted signature does not replace the user's trust in this mod: both are
+    // list. An archive's library is loaded from a private temporary copy, which goes when
+    // this loader does. A trusted signature does not replace the user's trust in this mod: both are
     // needed. Anything else is SignatureRefused, or FileRefused for an unlisted library.
     NativePluginResult load_signed_package(const std::filesystem::path& package_root,
                                            std::string_view library,
@@ -98,6 +101,11 @@ public:
 
 private:
     struct State;
+    NativePluginResult load_image(const std::filesystem::path& path,
+                                  std::string_view expected_sha256,
+                                  std::unique_ptr<TemporaryFolder> copy,
+                                  const LumHostApi& host,
+                                  const NativePluginPolicy& policy);
     std::unique_ptr<State> m_state;
 };
 
