@@ -16,8 +16,9 @@ struct StaticTexture;
 struct RenderContext;
 class RenderResourceRegistry;
 namespace Rhi {
+struct LayeredImage;
 class PassResources;
-}
+} // namespace Rhi
 struct TerrainCullingTestPeer;
 struct TextureFileTestPeer;
 
@@ -195,10 +196,7 @@ private:
                TextureHandle& slot,
                const char* key,
                const char* label,
-               u32 side,
-               u32 layers,
-               u32 levels,
-               StorageFormat format);
+               const LayeredImage& image);
     void init_device_terrain(PassResources& device,
                              const std::filesystem::path& root,
                              unsigned first_mip);

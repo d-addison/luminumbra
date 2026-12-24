@@ -38,12 +38,13 @@ struct TargetImages {
     DepthHandle depth_only; // In place of the depth image, when nothing samples it.
 };
 
-// Square images of one size in layers, as shaders read materials. They repeat, blend between
-// levels and stay sharp at grazing angles. Even a single layer is an array.
+// Square images of one size in layers, as shaders read materials. They repeat and blend between
+// levels. Even a single layer is an array.
 struct LayeredImage {
     std::uint32_t side = 0, layers = 1, levels = 1;
     StorageFormat format = StorageFormat::Unknown;
     bool srgb_blocks = false; // The storage format has one entry for both kinds of BC7.
+    bool anisotropic = true;  // Keeps detail at grazing angles.
 };
 
 // Small meshes.

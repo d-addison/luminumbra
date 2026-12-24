@@ -129,14 +129,10 @@ bool SceneTextures::renew(PassResources& device,
                           TextureHandle& slot,
                           const char* key,
                           const char* label,
-                          u32 side,
-                          u32 layers,
-                          u32 levels,
-                          StorageFormat format) {
+                          const LayeredImage& image) {
     if (slot)
         (void)m_render_registry.release(slot);
-    slot = m_render_registry.create_layers(
-        device, key, {.side = side, .layers = layers, .levels = levels, .format = format}, label);
+    slot = m_render_registry.create_layers(device, key, image, label);
     return static_cast<bool>(slot);
 }
 
@@ -156,7 +152,11 @@ void SceneTextures::init_device_terrain(PassResources& device,
                           StorageFormat format,
                           const char* TerrainLayerAssets::*plate,
                           auto&& fallback) -> std::optional<std::size_t> {
-        if (!renew(device, slot, key, label, side, layers, levels, format))
+        if (!renew(device,
+                   slot,
+                   key,
+                   label,
+                   {.side = side, .layers = layers, .levels = levels, .format = format}))
             return std::nullopt;
         std::size_t missing = 0;
         bool kept = true;
@@ -373,10 +373,11 @@ void SceneTextures::init_skinned_texture_array(int set_count) {
                    m_device.skinned,
                    "skinned_array",
                    "skinned.texture_array",
-                   side,
-                   layers,
-                   static_cast<u32>(std::bit_width(side)),
-                   StorageFormat::RGBA8Srgb))
+                   {.side = side,
+                    .layers = layers,
+                    .levels = static_cast<u32>(std::bit_width(side)),
+                    .format = StorageFormat::RGBA8Srgb,
+                    .anisotropic = false}))
             return;
         for (u32 layer = 0; layer < layers; ++layer)
             fill_layer(*device, m_device.skinned, side, layer, layer % 2 ? kFlatNormal : skin);
@@ -518,10 +519,10 @@ void SceneTextures::init_static_model_texture_array() {
                        image,
                        keys[map],
                        labels[map],
-                       static_cast<u32>(res),
-                       static_cast<u32>(layers),
-                       kStaticModelTextureMips,
-                       map ? StorageFormat::RGBA8Unorm : StorageFormat::RGBA8Srgb))
+                       {.side = static_cast<u32>(res),
+                        .layers = static_cast<u32>(layers),
+                        .levels = kStaticModelTextureMips,
+                        .format = map ? StorageFormat::RGBA8Unorm : StorageFormat::RGBA8Srgb}))
                 continue;
             for (u32 layer = 0; layer < static_cast<u32>(layers); ++layer)
                 fill_layer(*device, image, static_cast<u32>(res), layer, fallbacks[map]);

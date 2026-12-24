@@ -161,21 +161,29 @@ protected:
         EXPECT_EQ(textures->model_page_bytes(), reference->model_page_bytes());
     }
 
-    // Draws one image across the target on both devices, at its own size and smaller.
-    void
-    expect_same_picture(Rhi::TextureHandle expected, Rhi::TextureHandle actual, bool flat = false) {
-        const auto path = folder / (flat ? "flat.frag" : "page.frag");
-        std::ofstream(path, std::ios::trunc) << R"(#version 450 core
+    // Draws one image across the target on both devices, at its own size and smaller. At a
+    // grazing angle a texel covers eight times as much of the image one way as the other.
+    void expect_same_picture(Rhi::TextureHandle expected,
+                             Rhi::TextureHandle actual,
+                             bool flat = false,
+                             bool grazing = false) {
+        const auto path = folder / (grazing ? "grazing.frag" : flat ? "flat.frag" : "page.frag");
+        std::ofstream(path, std::ios::trunc)
+            << R"(#version 450 core
 in vec2 TexCoords;
 layout(location = 0) out vec4 color;
-layout(binding = 0) uniform )" << (flat ? "sampler2D" : "sampler2DArray")
-                                             << R"( u_page;
+layout(binding = 0) uniform )"
+            << (flat ? "sampler2D" : "sampler2DArray") << R"( u_page;
 void main() {
     )" << (flat ? "vec2 at = vec2" : "vec3 at = vec3")
-                                             << R"((vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0));
-    color = gl_FragCoord.x < 8.0 ? texture(u_page, at) : textureLod(u_page, at, 1.5);
-}
-)";
+            << R"((vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0));
+    )"
+            << (grazing
+                    ? "at.xy = gl_FragCoord.xy * vec2(1, 8) / vec2(textureSize(u_page, 0).xy);\n"
+                      "    color = texture(u_page, at);"
+                    : "color = gl_FragCoord.x < 8.0 ? texture(u_page, at)"
+                      " : textureLod(u_page, at, 1.5);")
+            << "\n}\n";
         const std::string root = LUMINUMBRA_SOURCE_ROOT;
         Shader shader((root + "/res/shaders/ssao.vert").c_str(), path.string().c_str());
         ASSERT_TRUE(shader.IsValid());
@@ -293,6 +301,27 @@ TEST_F(RhiVulkanSceneTexture, LoadsSkinnedSetsAndKeepsWhatCannotBeReplaced) {
                                               {folder / "normal.ltex", folder / "color.ltex"}}));
     });
     ASSERT_NO_FATAL_FAILURE(same());
+}
+
+TEST_F(RhiVulkanSceneTexture, StaysAsSharpAtGrazingAngles) {
+    for (const auto* plate : {kTerrainLayers[0].albedo, kTerrainLayers[0].normal})
+        write_plate(folder / plate, 1024, 2, 3);
+    write_plate(folder / "skin.ltex", 256, 2, 5);
+    on_both([&](auto& images) {
+        int albedo = -1, normal = -1;
+        images.init_terrain_textures(folder, 0);
+        images.init_skinned_texture_array();
+        EXPECT_TRUE(images.load_skinned_texture_set(
+            folder / "skin.ltex", folder / "skin.ltex", albedo, normal));
+    });
+    const auto both = contexts();
+    for (const auto image : {&RenderContext::terrain_textures,
+                             &RenderContext::terrain_normals,
+                             &RenderContext::skinned_textures}) {
+        SCOPED_TRACE(image == &RenderContext::skinned_textures);
+        ASSERT_NO_FATAL_FAILURE(
+            expect_same_picture(both->gl.*image, both->vulkan.*image, false, true));
+    }
 }
 
 TEST_F(RhiVulkanSceneTexture, KeepsTheAuthoredLevelsOfModels) {

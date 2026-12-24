@@ -224,7 +224,7 @@ bool ImageStore::create(TextureHandle handle, const LayeredImage& source, const 
     filtering.AddressU = filtering.AddressV = filtering.AddressW = TEXTURE_ADDRESS_WRAP;
     filtering.MinFilter = filtering.MagFilter = filtering.MipFilter = FILTER_TYPE_LINEAR;
     const auto offered = device_.device().GetAdapterInfo().Sampler.MaxAnisotropy;
-    if (offered > 1) {
+    if (source.anisotropic && offered > 1) {
         filtering.MinFilter = filtering.MagFilter = FILTER_TYPE_ANISOTROPIC;
         filtering.MipFilter = FILTER_TYPE_ANISOTROPIC;
         filtering.MaxAnisotropy = std::min<Uint32>(offered, sharpest);
