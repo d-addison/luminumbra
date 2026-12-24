@@ -198,8 +198,14 @@ bool PoseHead(const BodyViewInput& in,
     const auto wanted =
         moved + RotateYaw(RotationOf(in.state.yaw), {in.motion.pose.lean_mm(), Bob(in), 0});
     Vec3i center;
-    if (!Sweep(anchor, wanted, 110, cover, budget, center))
-        return false;
+    auto from = anchor;
+    if (!Sweep(from, wanted, 110, cover, budget, center)) {
+        // The posed head reaches past the body's own collision shape, so a body
+        // touching a wall holds its head inside it. The body's axis is clear.
+        from = {in.state.position_mm[0], anchor.y, in.state.position_mm[2]};
+        if (!Sweep(from, wanted, 110, cover, budget, center))
+            return false;
+    }
     Translate(head, inverse, center - moved);
     anim::ComputeGlobalMatrices(in.skeleton, posed, globals);
     Vec3i eye;
@@ -218,7 +224,7 @@ bool PoseHead(const BodyViewInput& in,
         goal = eye + Vec3i{blend(delta.x), blend(delta.y), blend(delta.z)};
     }
     Vec3i safe;
-    if (!Sweep(anchor, goal, 100, cover, budget, safe))
+    if (!Sweep(from, goal, 100, cover, budget, safe))
         return false;
     frame.retracted = center != wanted || safe != goal;
     if (safe != eye) {

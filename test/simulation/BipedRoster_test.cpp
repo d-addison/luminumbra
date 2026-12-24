@@ -80,6 +80,8 @@ TEST(BipedRoster, BalancedProfileCompilesWithEveryShippedModule) {
                            "ground.jump",
                            "buoyancy"})
         EXPECT_NE(policy->profile->find(id), nullptr) << id;
+    // Without the view capability no body frame is built and the camera stays behind.
+    EXPECT_TRUE(policy->profile->capabilities & body::kCapView);
     // Without a stride the gait phase never advances and no foot ever lands.
     EXPECT_GT(policy->stances.stride_um, 0);
 }

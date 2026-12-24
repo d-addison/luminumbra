@@ -19,7 +19,7 @@ constexpr std::string_view kProfileHead =
 "rig":{"plan":"biped","authority":")";
 constexpr std::string_view kProfileTail = R"("},
 "physical":{"mass_g":80000,"media":["ground","water"],"materials":[1]},
-"capabilities":["biped_gait","swim"],
+"capabilities":["view","biped_gait","swim"],
 "features":[
 {"id":"motion.balanced","module":42,"api":{"major":1,"minor":0},
  "state":{"schema":1,"bytes":52},"phase":"motion","queries":8,
