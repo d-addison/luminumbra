@@ -25,4 +25,27 @@ std::span<const Hearth> GameSession::PlacedHearths() const {
                          : std::span<const Hearth>();
 }
 
+bool GameSession::PlaceLitHearth(const glm::vec3& position,
+                                 std::uint32_t sky_open_milli,
+                                 std::size_t logs,
+                                 std::string& error) {
+    if (!m_playModules || !m_worldSystem) {
+        error = "No world with hearths is open";
+        return false;
+    }
+    auto& hearths = m_playModules->hearths;
+    const auto placed = hearths.Place(position, sky_open_milli, logs);
+    if (!placed.ok()) {
+        error = "The hearth cannot be placed there";
+        return false;
+    }
+    // Ends when the bed is full or the pile is empty.
+    while (hearths.Add(placed.id).ok()) {}
+    if (hearths.Light(placed.id).ok())
+        return true;
+    error = "The hearth does not light";
+    (void)hearths.Remove(placed.id);
+    return false;
+}
+
 } // namespace Luminumbra::world

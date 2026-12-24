@@ -1546,6 +1546,26 @@ Use `--timelapse-fixed-clock` when two runs must show the same water, sky and cl
 With it, `--timelapse-falling rain` or `--timelapse-falling snow` draws falling
 particles in fixed steps. `--timelapse-rain` is something else: it floods the land.
 
+Use `--timelapse-hearth` to photograph a fire without a player. It lights one hearth
+with six logs, 3 m in front of the camera's ground point, once the view has settled.
+The run fails if the hearth cannot be placed. Without `--cam-pos` the camera stands
+at the spawn point and looks at the fire.
+
+- `--timelapse-hearth-distance 12` moves the hearth 1 to 30 m away, for a wide view.
+- `--timelapse-hearth-rain light` or `heavy` sets the weather of the simulation, so the
+  rain also weakens the fire or puts it out. Without it the sky is clear.
+  `--timelapse-rain` and `--timelapse-falling` do not rain on the fire.
+- `--timelapse-hearth-shelter` keeps the rain off the hearth. No roof is drawn.
+
+`--timelapse-ticks` sets how many simulation ticks pass between frames, at 30 per
+second. Heavy rain puts an open fire out in 60 to 90 seconds, so this covers it:
+
+```bash
+luminumbra_client_app --hidden-window --no-ui --timelapse-hearth \
+  --timelapse-hearth-rain heavy --timelapse-frames 24 --timelapse-ticks 150 \
+  --timelapse-tod 0.5 --timelapse-daystep 0 --timelapse-dir "$out/hearth-rain"
+```
+
 `tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
 with `render_settings.timelapse_camera` set to `moon` using the recorded camera
 and sun direction. The frame report includes `moon_disc_pixels`. An absent

@@ -9,6 +9,7 @@
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/SessionAction.h"
 #include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/SessionGuest.h"
@@ -194,6 +195,39 @@ protected:
         EXPECT_GE(compared, least);
     }
 };
+
+// Someone who visits sees the host's fires, also what happens to them later. The equal
+// traces cover the warmth, wetness and food of every player as well.
+TEST_F(SessionWorldRunnerTest, AGuestSeesTheHostsFiresAndTheirState) {
+    using Luminumbra::Components::FuelBedState;
+    using Luminumbra::world::Hearths;
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    const auto spawn = host->Session()->GetMetadata().spawnPoint;
+    std::string error;
+    ASSERT_TRUE(host->Session()->PlaceLitHearth({spawn.x + 1.0f, spawn.y, spawn.z}, 0, 6, error))
+        << error;
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    const auto expect_same = [&](FuelBedState state) {
+        const auto theirs = host->Session()->PlacedHearths();
+        const auto seen = guest->world()->Session()->PlacedHearths();
+        ASSERT_EQ(theirs.size(), 1u);
+        ASSERT_EQ(seen.size(), 1u);
+        EXPECT_EQ(seen[0].id, theirs[0].id);
+        EXPECT_EQ(seen[0].position_mm, theirs[0].position_mm);
+        EXPECT_EQ(Hearths::Rules().StateOf(theirs[0].bed), state);
+        EXPECT_EQ(Hearths::Rules().StateOf(seen[0].bed), state);
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_same(FuelBedState::Burning));
+    ASSERT_EQ(host->SubmitCommand("hearth.put_out 1", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ASSERT_NO_FATAL_FAILURE(expect_same(FuelBedState::Embers));
+    ExpectSameTraces(4);
+}
 
 TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns) {
     auto config = Config();

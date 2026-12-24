@@ -1209,6 +1209,12 @@ public:
     [[nodiscard]] bool RegisterPlayModules(std::string& error);
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
+    // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
+    // beside it. A refusal gives the reason and changes nothing.
+    [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
+                                      std::uint32_t sky_open_milli,
+                                      std::size_t logs,
+                                      std::string& error);
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
     [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;

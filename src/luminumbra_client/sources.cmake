@@ -286,6 +286,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/ComponentPresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthSounds.cpp

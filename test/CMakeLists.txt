@@ -4079,7 +4079,9 @@ target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_clie
 target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
 luminumbra_configure_first_party_target(hearth_use_test)
 
-add_executable(hearth_look_test client/hearth_look_test.cpp)
+add_executable(hearth_look_test
+    client/hearth_look_test.cpp
+    client/hearth_capture_test.cpp)
 target_include_directories(hearth_look_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
