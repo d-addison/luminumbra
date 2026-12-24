@@ -502,6 +502,7 @@ TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     // The host sees the lost link, a new player and a false claim in the same Poll.
     auto forged = owner.join->resume().value_or(SessionResume{});
     forged.credential[0] ^= 1;
+    forged.entered = false;
     Break(owner);
     auto& other = Join();
     auto& thief = Return(owner, forged);
@@ -510,6 +511,10 @@ TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(other) && Failed(thief); }));
     EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Full);
     EXPECT_EQ(thief.join->refusal(), SessionJoinRefusal::Credential);
+    // All that a false claim leaves is an ordinary join, and the session is full.
+    auto& retry = Return(thief);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(retry); }));
+    EXPECT_EQ(retry.join->refusal(), SessionJoinRefusal::Full);
     EXPECT_EQ(Count(SessionEventKind::Depart, 2), 0);
     EXPECT_EQ(world.avatars.size(), 2u);
 
@@ -517,6 +522,39 @@ TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
     EXPECT_EQ(back.player(), owner.player());
     ExpectOneAvatar(2, 1);
+}
+
+TEST_F(SessionJoinTest, AJoinLostBeforeItsAvatarStartsAgain) {
+    config.limits.players = 2;
+    Start();
+    using Phase = SessionJoinPhase;
+    for (const auto stage : {Phase::Transferring, Phase::CatchingUp}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        spawn_ready = false;
+        auto& client = Join({.latency = 1});
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->phase() == stage; }));
+        const auto lost = client.player();
+        ASSERT_NE(lost, 0u);
+        Break(client);
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        ExpectNoTrace();
+
+        // The host kept nothing, so the old credential is worth nothing.
+        auto& back = Return(client);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(back); }));
+        EXPECT_EQ(back.join->refusal(), SessionJoinRefusal::Credential);
+        spawn_ready = true;
+        auto& again = Return(back);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again) || Failed(again); }));
+        ASSERT_TRUE(Active(again)) << static_cast<int>(again.join->refusal());
+        EXPECT_NE(again.player(), lost);
+        EXPECT_EQ(world.avatars.size(), 2u);
+        ExpectSame(again);
+        again.join->Leave();
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        events.clear();
+        ExpectNoTrace();
+    }
 }
 
 TEST_F(SessionJoinTest, FailedAndTooSlowJoinsAreRefused) {
@@ -1024,6 +1062,8 @@ TEST_F(SessionJoinTest, InterruptedReturnsKeepTheAvatarUntilTheTimeIsOver) {
     auto& late = Return(client, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
     EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Credential);
+    // It had an avatar, so it does not quietly come back as somebody else.
+    EXPECT_TRUE(late.join->resume().has_value());
 }
 
 TEST_F(SessionJoinTest, OnlyALostPlayerIsKept) {

@@ -46,6 +46,10 @@ public:
     [[nodiscard]] Net::SessionJoinPhase phase() const {
         return m_join ? m_join->phase() : Net::SessionJoinPhase::Failed;
     }
+    // The next Connect joins as a new player.
+    [[nodiscard]] bool forgotten() const {
+        return m_join && m_join->forgotten();
+    }
     [[nodiscard]] Net::SessionJoinRefusal refusal() const {
         return m_join ? m_join->refusal() : Net::SessionJoinRefusal::Closed;
     }

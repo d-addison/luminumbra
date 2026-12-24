@@ -238,8 +238,8 @@ int RunSessionJoin(const ServerCliOptions& options) {
             if (leaving) {
                 finished = true;
             } else if (guest.refusal() == Net::SessionJoinRefusal::Closed ||
-                       guest.refusal() == Net::SessionJoinRefusal::Timeout) {
-                link.reset(); // lost: return with the same player
+                       guest.refusal() == Net::SessionJoinRefusal::Timeout || guest.forgotten()) {
+                link.reset(); // lost: return with the same player, or join anew when forgotten
             } else {
                 LUMINUMBRA_CORE_ERROR("session join refused: {} {}",
                                       Net::DescribeSessionJoinRefusal(guest.refusal()),

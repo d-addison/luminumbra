@@ -643,15 +643,16 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
         m_request.completed_tick = m_completed = config.resume->completed_tick;
         m_request.completed_hash = config.resume->completed_hash;
         m_hasWorld = m_completed != 0;
+        m_entered = config.resume->entered;
     }
     if (m_link->IsPublicPlaintext() && !config.allow_public_plaintext)
         Fail(SessionJoinRefusal::Unprotected);
 }
 
 std::optional<SessionResume> SessionJoinClient::resume() const {
-    if (m_request.player == 0 || m_left)
+    if (m_request.player == 0 || m_left || m_forgotten)
         return std::nullopt;
-    SessionResume result{m_request.player, m_credential, 0, 0};
+    SessionResume result{m_request.player, m_credential, 0, 0, m_entered};
     if (m_hasWorld) {
         result.completed_tick = m_completed;
         if (m_verified && m_verified->tick == m_completed)
@@ -759,7 +760,11 @@ void SessionJoinClient::Handle(const SessionFrame& frame) {
     const auto tag = PeekSessionJoinTag(frame);
     if (tag == SessionJoinTag::Refuse) {
         SessionJoinRefusal reason{};
-        return Fail(DecodeSessionJoinRefuse(frame, reason) ? reason : SessionJoinRefusal::Protocol);
+        if (!DecodeSessionJoinRefuse(frame, reason))
+            return Fail(SessionJoinRefusal::Protocol);
+        // The host drops a join that ends before its avatar, so nothing is left to return to.
+        m_forgotten = m_config.resume && !m_entered && reason == SessionJoinRefusal::Credential;
+        return Fail(reason);
     }
     if (tag == SessionJoinTag::Challenge) {
         SessionNonce nonce;
@@ -882,6 +887,7 @@ void SessionJoinClient::Apply() {
             const bool active =
                 event.kind == SessionEventKind::Activate || event.kind == SessionEventKind::Resume;
             m_phase = active ? SessionJoinPhase::Active : SessionJoinPhase::CatchingUp;
+            m_entered = m_entered || active;
             SetEpoch(active ? event.epoch : 0);
             m_sequence = 0;
         }

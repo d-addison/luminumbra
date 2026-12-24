@@ -252,6 +252,8 @@ struct SessionResume {
     std::uint64_t completed_tick = 0;
     // Authority hash after that tick. Zero when the host did not ask for one there.
     std::uint64_t completed_hash = 0;
+    // The player has had its avatar. Until then a host that forgot it cost it nothing.
+    bool entered = false;
 };
 
 struct SessionJoinClientConfig {
@@ -317,8 +319,12 @@ public:
     // cannot forget to. It stays suspended while the avatar is not active, and after a
     // reset until the next full correction.
     void BindPrediction(std::weak_ptr<BodyPrediction> prediction);
-    // Empty until the host has accepted the player, and after Leave.
+    // Empty until the host has accepted the player, after Leave, and when forgotten().
     [[nodiscard]] std::optional<SessionResume> resume() const;
+    // The host no longer knows a player that never had its avatar. It can join as a new one.
+    [[nodiscard]] bool forgotten() const {
+        return m_forgotten;
+    }
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
     }
@@ -354,6 +360,8 @@ private:
     // The caller has a world at m_completed.
     bool m_hasWorld = false;
     bool m_left = false;
+    bool m_entered = false;
+    bool m_forgotten = false;
     std::optional<SessionTickAck> m_verified;
     std::uint32_t m_epoch = 0;
     std::uint32_t m_sequence = 0;
