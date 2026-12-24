@@ -46,7 +46,9 @@ void GuestForecast::Update(const body::BodyState& confirmed,
             m_correction = {};
     }
 
-    auto shown = states.empty() ? confirmed : std::move(states.back());
+    auto shown = confirmed;
+    if (!states.empty())
+        shown = states.back();
     // Readers count in the ticks of the guest's world.
     const auto ahead = shown.tick - confirmed.tick;
     shown.tick = confirmed.tick;

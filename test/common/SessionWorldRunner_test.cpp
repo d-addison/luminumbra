@@ -2,6 +2,7 @@
 // both with streamed terrain. The app itself is covered by server_session_process.py.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/OptionalValue.h"
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/ai/DistantPolicy.h"
@@ -284,12 +285,12 @@ TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
     };
     const auto near = ahead(3.0f);
     ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, near));
-    EXPECT_EQ(answer->result, Result::Done);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::Done);
     EXPECT_LT(host->Session()->GetWorldSystem()->GetTerrainHeightAt(near.x, near.z), near.y - 0.5f);
     ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, ahead(40.0f)));
-    EXPECT_EQ(answer->result, Result::TooFar);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::TooFar);
     ASSERT_NO_FATAL_FAILURE(ask(Kind::PickUp, ahead(1.0f)));
-    EXPECT_EQ(answer->result, Result::NothingThere);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::NothingThere);
     ASSERT_NE(guest->hands(), nullptr);
     EXPECT_EQ(guest->hands()->last_sequence, 3u);
     const auto* hosted = host->SessionActionState(guest->player());

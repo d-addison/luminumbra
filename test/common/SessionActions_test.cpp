@@ -1,6 +1,7 @@
 // What players of a joinable session do to their world: every world decides alike, and
 // nothing that a player sends reaches further than its hands.
 
+#include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/components/PlantComponents.h"
@@ -88,8 +89,8 @@ protected:
         return {x, session->GetWorldSystem()->GetTerrainHeightAt(x, z), z};
     }
     std::uint64_t Drop(const Vec3& at) {
-        const auto mm = SessionActionAim(at);
-        return session->SpawnGroundObject(7, (*mm)[0], (*mm)[1], (*mm)[2], 0, 0);
+        const auto mm = Luminumbra::TestSupport::Value(SessionActionAim(at));
+        return session->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0);
     }
     std::size_t Plants() const {
         std::size_t count = 0;
@@ -137,7 +138,11 @@ TEST_F(SessionActionsTest, GroundWithinReachIsEditedOnceForEachRequest) {
     // Inputs repeat an action until its answer is seen.
     const auto decided = Hands(1);
     const auto repeated = JoinSessionInput(
-        SessionAction{sequences[1], Kind::Dig, *SessionActionAim(Ground(100.0f, 104.0f)), 0}, {});
+        SessionAction{sequences[1],
+                      Kind::Dig,
+                      Luminumbra::TestSupport::Value(SessionActionAim(Ground(100.0f, 104.0f))),
+                      0},
+        {});
     for (int i = 0; i < 20; ++i)
         ASSERT_TRUE(Tick({}, {{1, repeated}}));
     EXPECT_EQ(Hands(1), decided);
@@ -203,11 +208,12 @@ TEST_F(SessionActionsTest, ItemsHaveOneOwnerAtATime) {
     EXPECT_EQ(Do(1, Kind::Equip, at, 4), Result::Unsupported);
     ASSERT_EQ(Do(2, Kind::PickUp, at), Result::Done);
     ASSERT_TRUE(Hands(2).items[0]);
-    EXPECT_EQ(Hands(2).items[0]->id, ids[0]);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(Hands(2).items[0]).id, ids[0]);
     EXPECT_FALSE(lying(ids[0]));
     for (int i = 1; i < 5; ++i)
         ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done) << i;
-    EXPECT_EQ(Hands(1).items[0]->id, ids[1]) << "the lowest id comes first";
+    EXPECT_EQ(Luminumbra::TestSupport::Value(Hands(1).items[0]).id, ids[1])
+        << "the lowest id comes first";
     EXPECT_EQ(Do(1, Kind::PickUp, at), Result::HandsFull);
     EXPECT_EQ(Do(2, Kind::PickUp, at), Result::NothingThere);
 
@@ -215,7 +221,7 @@ TEST_F(SessionActionsTest, ItemsHaveOneOwnerAtATime) {
     EXPECT_EQ(Do(1, Kind::Throw, Ground(100.0f, 115.0f)), Result::TooFar);
     ASSERT_TRUE(Hands(1).items[2]) << "a refused throw keeps the item";
     const auto landing = Ground(100.0f, 106.0f);
-    const auto thrown = Hands(1).items[2]->id;
+    const auto thrown = Luminumbra::TestSupport::Value(Hands(1).items[2]).id;
     ASSERT_EQ(Do(1, Kind::Throw, landing), Result::Done);
     EXPECT_FALSE(Hands(1).items[2]);
     ASSERT_TRUE(lying(thrown));

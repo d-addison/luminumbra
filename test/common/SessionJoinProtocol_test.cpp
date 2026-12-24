@@ -35,7 +35,9 @@ void ExpectExact(const SessionFrame& frame, const Decode& decode) {
     ASSERT_FALSE(frame.empty());
     ASSERT_TRUE(decode(frame));
     for (std::size_t size = 0; size < frame.size(); ++size)
-        EXPECT_FALSE(decode(SessionFrame(frame.begin(), frame.begin() + size))) << size;
+        EXPECT_FALSE(
+            decode(SessionFrame(frame.begin(), frame.begin() + static_cast<std::ptrdiff_t>(size))))
+            << size;
     auto changed = frame;
     changed.push_back(0);
     EXPECT_FALSE(decode(changed));

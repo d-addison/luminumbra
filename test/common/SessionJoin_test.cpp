@@ -493,11 +493,11 @@ TEST_F(SessionJoinTest, AskingForTheWorldTakesNoPlace) {
     ASSERT_NO_FATAL_FAILURE(Steps(5));
     std::vector<std::uint8_t> frame;
     ASSERT_TRUE(peer.TryReceiveFrame(frame));
-    SessionWorldInfo world;
-    ASSERT_TRUE(DecodeSessionWorld(frame, world));
-    EXPECT_EQ(world.version, kSessionJoinVersion);
-    EXPECT_EQ(world.seed, 77u);
-    EXPECT_EQ(world.preset, "islands");
+    SessionWorldInfo answer;
+    ASSERT_TRUE(DecodeSessionWorld(frame, answer));
+    EXPECT_EQ(answer.version, kSessionJoinVersion);
+    EXPECT_EQ(answer.seed, 77u);
+    EXPECT_EQ(answer.preset, "islands");
     EXPECT_FALSE(peer.TryReceiveFrame(frame)) << "one answer per connection";
     EXPECT_EQ(host->status().connections, 0u);
     EXPECT_EQ(host->status().last_refusal, SessionJoinRefusal::None);

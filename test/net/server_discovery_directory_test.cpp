@@ -130,8 +130,8 @@ TEST(ServerDiscoveryDirectory, WorldPopulationAndAdmissionAreStrict) {
     const auto beacon = EncodeBeacon(server);
     const auto decoded = DecodeBeacon(beacon);
     ASSERT_TRUE(decoded);
-    EXPECT_EQ(*decoded, server);
-    EXPECT_EQ(decoded->Humans(), 1);
+    EXPECT_EQ(decoded, server);
+    EXPECT_EQ(decoded.value_or(ServerAdvertisement{}).Humans(), 1);
 
     const std::string fields = "\t3\t4\t2\tR\t";
     ASSERT_NE(beacon.find(fields), std::string::npos);

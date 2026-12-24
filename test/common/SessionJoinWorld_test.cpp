@@ -142,12 +142,12 @@ struct Joiner {
     int restores = 0;
 
     void Start(std::shared_ptr<ILockstepTransport> link,
-               std::function<std::unique_ptr<GameSession>()> fresh,
+               const std::function<std::unique_ptr<GameSession>()>& fresh,
                const std::filesystem::path& scratch,
                std::optional<SessionResume> resume = std::nullopt) {
         SessionJoinClientConfig config;
         config.fingerprint = kFingerprint;
-        config.resume = std::move(resume);
+        config.resume = resume;
         join = std::make_unique<SessionJoinClient>(
             std::move(link),
             config,
@@ -264,7 +264,7 @@ TEST_F(SessionJoinWorldTest, ReturningPlayerGetsItsAvatarBack) {
             std::make_shared<Support::LinkEnd>(link, 1),
             [this, players = joiner->players] { return Fresh(*players); },
             root.path(),
-            std::move(resume));
+            resume);
         ASSERT_TRUE(host.join->AddConnection(std::make_shared<Support::LinkEnd>(link, 0)));
     };
     const auto steps = [&](int count, const auto& done) {
@@ -308,7 +308,7 @@ TEST_F(SessionJoinWorldTest, ReturningPlayerGetsItsAvatarBack) {
         if (keeps_world) {
             next->world = std::move(joiner->world);
             next->players = joiner->players;
-        } else {
+        } else if (resume) {
             resume->completed_tick = resume->completed_hash = 0;
         }
         ASSERT_NO_FATAL_FAILURE(connect(std::move(next), resume));

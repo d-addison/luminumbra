@@ -2,6 +2,7 @@
 // SessionHost over local connections. No window and no graphics.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_client/session/PlayTogether.h"
@@ -549,8 +550,9 @@ TEST_F(PlayTogetherTest, AnAddressWithoutAHostSaysWhy) {
         EXPECT_TRUE(play.JoinAddress(address));
         EXPECT_TRUE(SessionVisitTest::Until([&] {
             if (std::shared_ptr<Net::ILockstepTransport> link = listener.AcceptOne()) {
-                if (!answer.empty())
+                if (!answer.empty()) {
                     EXPECT_TRUE(link->SendFrame(answer));
+                }
                 links.push_back(std::move(link));
             }
             play.Poll();
@@ -739,8 +741,8 @@ TEST(VisitActionAimTest, WhatThePlayerLooksAtIsWithinReach) {
     const auto& items = world->GetGroundObjects();
     const auto eye = Luminumbra::TestSupport::StandingEye(*world, 100.0f, 100.0f);
     const auto item = eye + Vec3(0.3f, -1.5f, 1.6f);
-    const auto mm = Luminumbra::world::SessionActionAim(item);
-    ASSERT_NE(world->SpawnGroundObject(7, (*mm)[0], (*mm)[1], (*mm)[2], 0, 0), 0u);
+    const auto mm = Luminumbra::TestSupport::Value(Luminumbra::world::SessionActionAim(item));
+    ASSERT_NE(world->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0), 0u);
     for (auto kind = static_cast<int>(Kind::Dig); kind <= static_cast<int>(Kind::Strike); ++kind) {
         if (kind == static_cast<int>(Kind::Equip))
             continue;
@@ -753,20 +755,22 @@ TEST(VisitActionAimTest, WhatThePlayerLooksAtIsWithinReach) {
                                             "wheat",
                                             nullptr);
         ASSERT_TRUE(request);
-        EXPECT_LE(glm::distance(eye, request->aim),
+        EXPECT_LE(glm::distance(eye, Luminumbra::TestSupport::Value(request).aim),
                   Luminumbra::world::SessionActionReach(static_cast<Kind>(kind)));
     }
     const auto found =
         AimVisitAction(Kind::PickUp, terrain, items, eye, glm::normalize(item - eye), "", nullptr);
     ASSERT_TRUE(found);
-    EXPECT_LT(glm::distance(found->aim, item), 0.01f);
+    EXPECT_LT(glm::distance(Luminumbra::TestSupport::Value(found).aim, item), 0.01f);
     // Equipping goes round the carried items and needs another one.
     Luminumbra::world::SessionHands hands;
     hands.items[0].emplace();
     EXPECT_FALSE(AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands));
     hands.items[3].emplace();
     ASSERT_TRUE(AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands));
-    EXPECT_EQ(AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands)->subject,
+    EXPECT_EQ(Luminumbra::TestSupport::Value(
+                  AimVisitAction(Kind::Equip, terrain, items, eye, Vec3(0, 0, 1), "", &hands))
+                  .subject,
               3u);
 }
 

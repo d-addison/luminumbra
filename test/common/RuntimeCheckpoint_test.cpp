@@ -419,7 +419,11 @@ struct TideModule {
             auto& self = *static_cast<TideModule*>(state);
             ++self.ticks;
             (void)context.session.GetEnergyFieldState()->QueueRegionalDeposit(
-                context.tick * 16 + 1, 201, -101, 1, static_cast<int>(self.ticks % 7 + 1) * 100);
+                context.tick * 16 + 1,
+                201,
+                -101,
+                1,
+                static_cast<std::uint32_t>(self.ticks % 7 + 1) * 100u);
         };
         Luminumbra::world::SessionModule module;
         module.tasks.push_back(std::move(task));
@@ -585,7 +589,9 @@ TEST_F(RuntimeCheckpointTest, ModuleCodecIsBoundedAndUncapturedStateIsReported) 
               codec.restore = nullptr;
           }}) {
         auto module = TideModule::Make(tide);
-        spoil(*module.checkpoint);
+        ASSERT_TRUE(module.checkpoint);
+        if (module.checkpoint)
+            spoil(*module.checkpoint);
         EXPECT_EQ(host->RegisterModule("tide", module), SessionModuleResult::InvalidModule);
     }
     ASSERT_EQ(host->RegisterModule("tide", TideModule::Make(tide)), SessionModuleResult::Ok);
