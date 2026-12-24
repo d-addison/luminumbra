@@ -53,6 +53,12 @@ jobs:
           fi
           version=$(python3 -I -B tools/release/release_cut.py candidate --branch main --head "$QUALIFIED_COMMIT" --version-file VERSION)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Owner decision, 2026-12-23: the full Windows run starts with 1.0.0. An earlier
+          # promotion never starts it; a manual dispatch still can.
+          if test "$GITHUB_EVENT_NAME" = push && test "${version%%.*}" -lt 1; then
+            echo "v$version is before 1.0.0, so no Windows release run is needed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           export RECORD_VERSION="$version"
           python3 -I -B - <<'PY'
           import os
