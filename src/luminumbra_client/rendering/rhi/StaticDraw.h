@@ -36,11 +36,16 @@ public:
     StaticResources(const StaticResources&) = delete;
     StaticResources& operator=(const StaticResources&) = delete;
 
+    // Another backend keeps its own objects and finds them by this.
+    auto identity() const {
+        return std::weak_ptr<const Storage>(storage_);
+    }
+
 private:
+    struct Storage;
     friend bool Gl::draw_static(const StaticBatch&);
     friend bool Gl::valid_static_glass(const StaticGlass&);
     friend void Gl::draw_static_glass(const StaticGlass&, ProgramHandle);
-    struct Storage;
     friend struct StaticGlass;
     std::shared_ptr<Storage> storage_;
 };

@@ -198,12 +198,12 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     auto& shader = *selected_shader;
     std::string mesh_key;
     const auto* surface = caller ? caller->surface_weather : nullptr;
-    bool first_draw = true;
+    const StaticDraw* first_draw = nullptr;
     const auto write_deferred = [&](const StaticDraw& draw) {
         // The batch binds its program before this per-draw callback.
-        if (first_draw) {
+        if (!first_draw || first_draw == &draw) {
             UploadSurfaceWeather(shader, surface, "matte_dielectric");
-            first_draw = false;
+            first_draw = &draw;
         }
         if (surface)
             shader.setVec4("u_surfaceResponse",

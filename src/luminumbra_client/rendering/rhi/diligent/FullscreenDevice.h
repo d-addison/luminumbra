@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@ struct IndexedRange;
 struct IndirectRange;
 struct ParticleInstance;
 struct ParticleMotionHistory;
+struct StaticGlass;
 } // namespace Luminumbra::Rendering::Rhi
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
@@ -58,10 +60,9 @@ struct VertexLayout {
 // one generation, so a reloaded program or recreated image must be tied again.
 //
 // Every fullscreen state is implemented except those that need a window. So are
-// compute, water, waterfalls, particles, plants, glass, except glass from a static scene,
-// the terrain, props, animated bodies and distant trees of the scene, shadows,
-// draws that a pass describes in full, such as ground decals, and the atlas of distant
-// trees.
+// compute, water, waterfalls, particles, plants, glass, the terrain, props, animated
+// bodies and distant trees of the scene, static scenes, shadows, draws that a pass
+// describes in full, such as ground decals, and the atlas of distant trees.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -291,6 +292,8 @@ private:
         Extent extent{};
         bool cull = false; // What the caller of the shadow draw had.
     };
+    // The meshes and images of one static scene, for the pass that owns the identity.
+    struct StaticSet;
     using Views = std::vector<Ref<Diligent::ITextureView>>;
     using Steps = std::vector<Step>;
     struct TerrainState {
@@ -407,6 +410,9 @@ private:
     bool select(const Geometry& geometry, const IndirectRange& range, Step& step);
     bool scene_target(const SceneDraw& draw, Step& step);
     bool plan_scene(const SceneDraw& draw, Program& program, Steps& steps);
+    bool plan_static(const StaticBatch& batch, Program& program, Steps& steps);
+    bool plan_static_glass(
+        const StaticGlass& glass, Program& program, const Views& views, Step& next, Steps& steps);
     bool atlas_steps(const AtlasBake& bake,
                      Diligent::ITexture* albedo,
                      Diligent::ITexture* normal,
@@ -448,6 +454,7 @@ private:
     std::vector<Commands> commands_;
     std::vector<Depth> depths_;
     std::vector<GlassImages> glass_;
+    std::vector<std::shared_ptr<StaticSet>> static_sets_;
     Ref<Diligent::IBuffer> default_attributes_, zeros_; // Built on first use.
     std::vector<std::byte> palette_history_;
     std::optional<ShadowLayerTarget> shadow_;

@@ -136,6 +136,9 @@ bool FullscreenDevice::plan_glass(const GlassAccum& draw, Program& program, Step
 
 bool FullscreenDevice::plan_glass_meshes(
     const GlassAccum& draw, Program& program, const Views& views, Step& next, Steps& steps) {
+    if (draw.meshes.authored &&
+        !plan_static_glass(draw.meshes.authored, program, views, next, steps))
+        return false;
     if (!draw.meshes.runtime.empty()) {
         set_uniform(program.handle, "u_mesh", 1);
         set_uniform(program.handle, "u_runtimeMesh", 1);
@@ -190,8 +193,6 @@ bool FullscreenDevice::plan_glass_meshes(
 bool FullscreenDevice::draw_glass(const GlassAccum& draw) {
     if (GBufferDiagnosticCapture::Current())
         return refuse("diagnostic captures are only available on OpenGL");
-    if (draw.meshes.authored)
-        return refuse("glass from a static scene is not implemented on Vulkan");
     if (!draw.meshes && draw.panes.empty())
         return refuse("there is no glass to draw");
     auto* program = lookup(programs_, draw.program);

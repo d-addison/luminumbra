@@ -2,7 +2,9 @@
 
 #include "rhi_vulkan_draw_mirror.h"
 
+#include "luminumbra_client/rendering/GBuffer.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
+#include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
 #include "luminumbra_client/rendering/rhi/Compute.h"
 #include "luminumbra_client/rendering/rhi/FoliageDraw.h"
@@ -18,9 +20,11 @@
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
 
 #include <bit>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <stdexcept>
 
 namespace VulkanTest {
 
@@ -91,6 +95,9 @@ protected:
     }
     std::size_t scene_draws() const {
         return scene_draws_;
+    }
+    std::size_t static_scenes() const {
+        return static_scenes_;
     }
     std::size_t terrain_draws() const {
         return terrain_draws_;
@@ -576,8 +583,61 @@ private:
         }
         return accepted;
     }
+    // The encoder throws for a scene it cannot draw, and the pass lets that through.
     bool draw_static(const Rhi::StaticBatch& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_static(command); });
+        begin_command();
+        const auto label = "static scene " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        for (const auto image : command.target.images)
+            mirror_image(image, "Lockstep scene image");
+        auto stats = command.stats;
+        const Rhi::StaticBatch again{command.resources,
+                                     command.program,
+                                     command.diagnostic,
+                                     command.view,
+                                     command.target,
+                                     command.caller,
+                                     command.snapshot,
+                                     command.write_identity,
+                                     stats};
+        bool accepted = false;
+        std::exception_ptr refusal;
+        try {
+            accepted = on_opengl([&](auto& encoder) { return encoder.draw_static(command); });
+        } catch (const std::invalid_argument&) {
+            refusal = std::current_exception();
+        }
+        bool same = false;
+        {
+            const Rhi::DeviceScope scope(*draws);
+            same = draws->graphics().draw_static(again);
+        }
+        ++compared_;
+        ++static_scenes_;
+        expect_outcome(same, accepted);
+        if (refusal)
+            std::rethrow_exception(refusal);
+        if (!accepted || !same)
+            return accepted;
+        const auto& expected = command.stats;
+        EXPECT_EQ(stats.draws, expected.draws);
+        EXPECT_EQ(stats.indices, expected.indices);
+        EXPECT_EQ(stats.uploaded_meshes, expected.uploaded_meshes);
+        EXPECT_EQ(stats.uploaded_textures, expected.uploaded_textures);
+        EXPECT_EQ(stats.residency.bytes, expected.residency.bytes);
+        EXPECT_EQ(stats.residency.textures, expected.residency.textures);
+        EXPECT_EQ(stats.residency.dropped, expected.residency.dropped);
+        EXPECT_EQ(stats.residency.bias, expected.residency.bias);
+        EXPECT_EQ(stats.residency.loading_stopped, expected.residency.loading_stopped);
+        EXPECT_EQ(stats.glass.draws, expected.glass.draws);
+        EXPECT_EQ(stats.glass.indices, expected.glass.indices);
+        for (std::size_t i = 0; i < command.target.images.size(); ++i)
+            if (command.target.images[i])
+                compare_image(command.target.images[i],
+                              image_tolerance,
+                              label + " scene image " + std::to_string(i));
+        return accepted;
     }
     Rhi::FoliageResult draw_foliage(const Rhi::FoliageDraw& command) override {
         begin_command();
@@ -789,7 +849,8 @@ private:
     std::size_t compared_ = 0;
     bool in_shadow_ = false;
     std::size_t casters_ = 0, shadow_casters_ = 0;
-    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0;
+    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0,
+                static_scenes_ = 0;
     std::optional<Rhi::GBufferProgram> terrain_program_; // Good while its pass runs.
 };
 } // namespace VulkanTest

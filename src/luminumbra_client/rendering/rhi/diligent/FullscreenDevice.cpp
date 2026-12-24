@@ -1082,7 +1082,4 @@ bool FullscreenDevice::dispatch(const ComputeDispatch& command) {
     ++draws_;
     return true;
 }
-bool FullscreenDevice::draw_static(const StaticBatch&) {
-    return refuse(unavailable);
-}
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend
