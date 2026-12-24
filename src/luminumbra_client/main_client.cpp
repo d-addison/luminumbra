@@ -132,10 +132,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
-#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
@@ -1424,9 +1422,8 @@ static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
     const int other_key = verbs.player.key(IA::InteractOther);
     const bool use = verbs.Down(use_key);
     const bool other = verbs.Down(other_key);
-    const auto* hearth = game.hearths
-                             ? App::HearthInReach(game.hearths->All(), verbs.player.GetPosition())
-                             : nullptr;
+    const auto* hearth =
+        App::HearthInReach(verbs.session.PlacedHearths(), verbs.player.GetPosition());
     if (!hearth) {
         game.hearthUse.Leave(use, other);
         return false;
@@ -2720,13 +2717,7 @@ int main(int argc, char* argv[]) {
     Luminumbra::JobSystem jobSystem;
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
-    Luminumbra::world::Hearths hearths;
-    Luminumbra::world::BodyNeedsModule body_needs(hearths);
-    g_app.hud.game->hearths = &hearths;
-    if (!g_app.components.Register(
-            {.component = std::string(Luminumbra::world::Hearths::kComponent),
-             .state = &g_app.hearthLooks,
-             .lights = &Luminumbra::Client::App::HearthLooks::Lights}))
+    if (!g_app.components.Register(g_app.hud.game->hearthLooks.Presentation()))
         LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
     Luminumbra::Client::ActiveSession gameSession;
     Luminumbra::Net::ServerBrowser serverBrowser;
@@ -2918,8 +2909,7 @@ int main(int argc, char* argv[]) {
         game_package.config.clear();
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
-            !hearths.Register(*gameSession, package_error) ||
-            !body_needs.Register(*gameSession, package_error) ||
+            !gameSession->RegisterPlayModules(package_error) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
@@ -6650,10 +6640,10 @@ int main(int argc, char* argv[]) {
                                        : Luminumbra::Client::BodySoundUpdate{},
                          g_localPlayer ? &g_localPlayer->State() : nullptr);
         if (currentState == GameState::IN_GAME && gameSession) {
-            g_app.hearthLooks.Update(hearths.All(),
-                                     gameSession->GetSimulationTickCount(),
-                                     g_camera->Position,
-                                     g_systemConfig.user().reduced_motion);
+            g_app.hud.game->hearthLooks.Update(gameSession->PlacedHearths(),
+                                               gameSession->GetSimulationTickCount(),
+                                               g_camera->Position,
+                                               g_systemConfig.user().reduced_motion);
             g_app.components.Present(gameSession->RegisteredComponents(),
                                      std::as_const(*gameSession).GetRegistry(),
                                      renderPipeline.light_submissions(),
@@ -8150,7 +8140,7 @@ int main(int argc, char* argv[]) {
                                              rb_scatter_ms,
                                              rb_foliage_ms);
                     }
-                    g_app.hearthLooks.OfferEffects(g_app.effectAnchors);
+                    g_app.hud.game->hearthLooks.OfferEffects(g_app.effectAnchors);
                     // Ambient atmosphere particles: a soft drift of pollen/dust motes
                     // around the player. Spawned once; its origin follows the camera
                     // each frame so the motes are always present as you explore.
@@ -8287,8 +8277,9 @@ int main(int argc, char* argv[]) {
                                                observedFrame);
                         // Hearths share the cave's place in the frame, not its audio.
                         const bool caveInFrame = cave != nullptr;
-                        g_app.hearthDraws.Frame(hearths.All(), g_camera->Position);
-                        cave = g_app.hearthDraws.AddTo(std::move(cave));
+                        g_app.hud.game->hearthDraws.Frame(gameSession->PlacedHearths(),
+                                                          g_camera->Position);
+                        cave = g_app.hud.game->hearthDraws.AddTo(std::move(cave));
                         const bool shown = kitBrowser.Submit(
                             renderPipeline,
                             *g_camera,

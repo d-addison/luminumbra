@@ -1,12 +1,15 @@
 // How a hearth's fire looks: what each state shows, how it fades, and its flicker.
+#include "luminumbra_client/app/ComponentPresentation.h"
 #include "luminumbra_client/app/HearthDraws.h"
 #include "luminumbra_client/app/HearthLook.h"
+#include "luminumbra_client/rendering/EffectAnchors.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <entt/entt.hpp>
 #include <fstream>
 #include <set>
 #include <string>
@@ -160,6 +163,17 @@ TEST(HearthLookTest, ALitHearthOffersItsPartsAndOneWarmLight) {
     looks.Update({}, 101, glm::vec3(0.0f), true);
     EXPECT_TRUE(EffectsOf(looks).empty());
     EXPECT_TRUE(LightsOf(looks).empty());
+}
+
+TEST(HearthLookTest, TheAdapterOffersTheLightsOfHearths) {
+    HearthLooks looks;
+    looks.Update(std::vector{Lit(4)}, 1, glm::vec3(0.0f), false);
+    const auto adapter = looks.Presentation();
+    EXPECT_EQ(adapter.component, Hearths::kComponent);
+    ASSERT_NE(adapter.lights, nullptr);
+    std::vector<LightAndEffectRequest> lights;
+    adapter.lights(adapter.state, {}, lights);
+    EXPECT_EQ(lights.size(), 1u);
 }
 
 TEST(HearthLookTest, RainingOutFadesAndLeavesACloudOfSteam) {
