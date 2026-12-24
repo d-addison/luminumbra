@@ -159,6 +159,7 @@ class PackageTests(unittest.TestCase):
                 ("'dusk_heron' has no entry", lambda t: t["species"].pop("dusk_heron")),
                 ("'dodo' is not a registered", lambda t: t["species"].update(dodo={})),
                 ("unknown model", lambda t: t["species"]["dusk_heron"].update(model="none")),
+                ("names no coat", lambda t: t["species"]["dusk_heron"].pop("coat")),
                 ("no usable 'walk_clip'", lambda t: t["models"][model].pop("walk_clip")),
                 ("no usable 'gait'", lambda t: t["models"][model].pop("gait")),
                 ("no usable 'mesh'", lambda t: t["models"][model].update(mesh="data/../out"))):

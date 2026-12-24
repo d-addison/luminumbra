@@ -96,7 +96,7 @@ WildlifeSpecies ReadSpecies(Reader& read,
     const std::string where = "species '" + id + "'";
     WildlifeSpecies species;
     species.id = id;
-    if (!read.Object(row, where, {"model", "scale", "tint", "gait_speed", "joints"}))
+    if (!read.Object(row, where, {"model", "scale", "tint", "gait_speed", "coat", "joints"}))
         return species;
     const auto name = row.find("model");
     const auto model = name != row.end() && name->is_string()
@@ -113,6 +113,14 @@ WildlifeSpecies ReadSpecies(Reader& read,
         read.Fail(where, "'gait_speed' must be at least 0.01");
     else
         species.gait_speed = speed->get<float>();
+    const auto coat = row.find("coat");
+    const auto named = coat != row.end() && coat->is_string()
+                           ? Rendering::SurfaceStateModel::CoatNamed(coat->get<std::string>())
+                           : std::nullopt;
+    if (named)
+        species.coat = *named;
+    else
+        read.Fail(where, "'coat' must be fur, feathers or none");
     const auto joints = row.find("joints");
     if (joints == row.end())
         return species;
@@ -318,6 +326,16 @@ bool ReadWildlifeTable(const std::filesystem::path& root,
     return ParseWildlifeTable(text, table, errors);
 }
 
+Rendering::SurfaceStateModel::CreatureCoat WildlifeCoat(const std::filesystem::path& root,
+                                                        std::string_view species) {
+    WildlifeTable table;
+    std::vector<std::string> errors;
+    if (!ReadWildlifeTable(root, table, errors))
+        return {};
+    const auto row = std::ranges::find(table.species, species, &WildlifeSpecies::id);
+    return row == table.species.end() ? Rendering::SurfaceStateModel::CreatureCoat{} : row->coat;
+}
+
 bool WildlifeLibrary::Load(const std::filesystem::path& root,
                            std::span<const WildlifeKind> kinds,
                            std::vector<std::string>& errors) {
@@ -370,6 +388,7 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         look.scale = source.scale;
         look.tint = source.tint;
         look.gait_speed = source.gait_speed;
+        look.coat = source.coat;
         Shape(source, meshes[source.model], look, errors);
         ReadFeet(gaits[source.model], table.models[source.model].gait, kind.name, look, errors);
         loaded.m_looks.emplace(kind.species_id, std::move(look));

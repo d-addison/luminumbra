@@ -2,14 +2,12 @@
 
 #include "SurfaceDetail.h"
 
-#include <array>
 #include <cmath>
-#include <cstddef>
 #include <glm/geometric.hpp>
 #include <glm/mat4x4.hpp>
 #include <glm/vec4.hpp>
+#include <optional>
 #include <string_view>
-#include <utility>
 
 namespace Luminumbra::Rendering::SurfaceStateModel {
 
@@ -23,38 +21,15 @@ struct CreatureCoat {
 inline constexpr CreatureCoat kFur{.7f, .6f};
 inline constexpr CreatureCoat kFeathers{.85f, .15f};
 
-// The words of a species id choose its coat. Anything unknown keeps bare skin.
-[[nodiscard]] inline CreatureCoat CoatFor(std::string_view species_id) {
-    constexpr auto words = std::to_array<std::pair<std::string_view, CreatureCoat>>({
-        {"finch", kFeathers},
-        {"heron", kFeathers},
-        {"corvid", kFeathers},
-        {"raven", kFeathers},
-        {"crow", kFeathers},
-        {"owl", kFeathers},
-        {"hawk", kFeathers},
-        {"bird", kFeathers},
-        {"stalker", kFur},
-        {"gloomstalker", kFur},
-        {"grovestrider", kFur},
-        {"grazer", kFur},
-        {"moth", kFur},
-        {"wolf", kFur},
-        {"fox", kFur},
-        {"bear", kFur},
-        {"deer", kFur},
-        {"hare", kFur},
-    });
-    while (!species_id.empty()) {
-        const auto end = species_id.find_first_of("_-. ");
-        for (const auto& [name, coat] : words)
-            if (species_id.substr(0, end) == name)
-                return coat;
-        if (end == std::string_view::npos)
-            break;
-        species_id.remove_prefix(end + 1);
-    }
-    return {};
+// The coat a species names in the wildlife table.
+[[nodiscard]] inline std::optional<CreatureCoat> CoatNamed(std::string_view name) {
+    if (name == "fur")
+        return kFur;
+    if (name == "feathers")
+        return kFeathers;
+    if (name == "none")
+        return CreatureCoat{};
+    return std::nullopt;
 }
 
 // World direction the coat lies along, and the strength left at this distance.
