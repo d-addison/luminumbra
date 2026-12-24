@@ -294,6 +294,31 @@ constexpr u32 kSurfaceBreakSalt = 0xA3CA7E5u;
 // Air this far under the generated surface marks a cave, sinkhole or cenote mouth.
 constexpr float kOpeningProbeDepth = 0.5f;
 
+// Half the diagonal of a one-metre cell: every cell that a rock touches then has a
+// corner within this distance of the rock.
+constexpr float kRockCellReach = 0.71f;
+
+// `x` and `z` are relative to the corner of the rocks' column.
+bool RockStandsNear(const ::luminumbra::body::ColumnRocks& rocks, float x, float z) {
+    return std::ranges::any_of(rocks.poses, [&](const ::luminumbra::body::RockPose& pose) {
+        const float dx = x - pose.origin.x;
+        const float dz = z - pose.origin.z;
+        const float c = std::cos(pose.yaw);
+        const float s = std::sin(pose.yaw);
+        const float part_x = c * dx - s * dz;
+        const float part_z = s * dx + c * dz;
+        return std::ranges::any_of((*rocks.shapes)[pose.shape].solids, [&](const auto& solid) {
+            const auto box = ::luminumbra::body::BoxOf(solid);
+            const auto gap = [&](float part, float center, float half_extent) {
+                return std::max(std::abs(part - center * pose.scale) - half_extent * pose.scale,
+                                0.0f);
+            };
+            return std::hypot(gap(part_x, box.center.x, box.half_extents.x),
+                              gap(part_z, box.center.z, box.half_extents.z)) <= kRockCellReach;
+        });
+    });
+}
+
 float smoothstep01(float value) {
     const float t = std::clamp(value, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
@@ -8845,6 +8870,16 @@ std::optional<float> SHIELD_WorldSystem::LoadedSurfaceHeightAt(i32 world_x, i32 
         GetTerrainHeightAt(static_cast<float>(world_x), static_cast<float>(world_z));
     if (!std::isfinite(generated))
         return std::nullopt;
+    // A rock can reach out of the column that it stands in.
+    for (i32 z = chunk_z - 1; z <= chunk_z + 1; ++z) {
+        for (i32 x = chunk_x - 1; x <= chunk_x + 1; ++x) {
+            const auto rocks = collision_rocks(x, z);
+            if (rocks && RockStandsNear(*rocks,
+                                        static_cast<float>(world_x - x * CHUNK_SIZE_X),
+                                        static_cast<float>(world_z - z * CHUNK_SIZE_Z)))
+                return std::nullopt;
+        }
+    }
     float height = generated;
     if (edited && !found->second.runs.empty()) {
         const auto& column = found->second;

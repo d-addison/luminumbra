@@ -27,6 +27,7 @@
 #include "systems/SHIELD_WorldSystem.h"
 #include "systems/WaterSystem.h"
 #include "world/Chunk.h"
+#include "world/RockField.h"
 #include "world/TerrainCollision.h"
 #include "world/WorldStreamingState.h"
 
@@ -504,6 +505,60 @@ TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves)
     EXPECT_EQ(reads, 0u);
     expect_collision_heights(*cold);
     EXPECT_EQ(reads, 1u);
+}
+
+TEST(LoadedSurfaceHeight, IsEmptyWhereAKitRockStands) {
+    SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 4242);
+    luminumbra::body::RockShape shape;
+    shape.solids.push_back({.center = {0.5f, 0.5f, 0.0f}, .half_extents = {2.0f, 0.5f, 0.3f}});
+    shape.height = 1.0f;
+    const auto shapes =
+        std::make_shared<const std::vector<luminumbra::body::RockShape>>(1, std::move(shape));
+    // One point in four carries a rock. It stands at the edge of column (0, 0).
+    glm::vec3 point{15.5f, 0.0f, 0.25f};
+    while (!Luminumbra::World::ChooseRock(point, *shapes))
+        point.z += 0.25f;
+    ASSERT_LT(point.z, 16.0f);
+    point.y = world.GetTerrainHeightAt(point.x, point.z);
+    const auto rock = *Luminumbra::World::ChooseRock(point, *shapes);
+
+    const auto check = [&](bool with_rock) {
+        int covered = 0;
+        for (int z = -8; z < 24; ++z) {
+            for (int x = 8; x < 24; ++x) {
+                // The nearest approach of the drawn rock to this corner.
+                float nearest = std::numeric_limits<float>::max();
+                for (int i = 0; i <= 80; ++i) {
+                    for (int j = 0; j <= 12; ++j) {
+                        const float px = -1.5f + 0.05f * static_cast<float>(i);
+                        const float pz = -0.3f + 0.05f * static_cast<float>(j);
+                        const auto c = static_cast<float>(std::cos(rock.yaw) * rock.scale);
+                        const auto s = static_cast<float>(std::sin(rock.yaw) * rock.scale);
+                        nearest =
+                            std::min(nearest,
+                                     std::hypot(point.x + c * px + s * pz - static_cast<float>(x),
+                                                point.z - s * px + c * pz - static_cast<float>(z)));
+                    }
+                }
+                const auto height = world.LoadedSurfaceHeightAt(x, z);
+                if (with_rock && nearest < 0.7f) {
+                    EXPECT_FALSE(height) << x << ' ' << z;
+                    ++covered;
+                } else if (!with_rock || nearest > 0.8f) {
+                    EXPECT_EQ(
+                        height,
+                        world.GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z)));
+                }
+            }
+        }
+        EXPECT_EQ(covered > 0, with_rock);
+    };
+    check(false);
+    world.set_rock_field(std::make_shared<const Luminumbra::World::RockField>(
+        shapes, [point](int, int) { return std::vector<glm::vec3>{point}; }));
+    check(true);
+    EXPECT_FALSE(world.LoadedSurfaceHeightAt(16, static_cast<int>(std::lround(point.z))))
+        << "the rock reaches into the next column";
 }
 
 TEST(LoadedSurfaceHeight, IsEmptyOverGeneratedOpeningsUntilTheyAreFilled) {
