@@ -261,12 +261,13 @@ TEST_F(SessionWorldRunnerTest, APredictionFollowsTheBodyOfItsPlayer) {
     ASSERT_NE(guest->body(), nullptr);
     luminumbra::body::BodyRegistry group;
     ASSERT_TRUE(group.Add(*guest->body()));
-    const auto& plan = *guest->world()->Session()->BodyPlan();
+    // A change of owners replaces the plan, so keep this one.
+    const auto plan = guest->world()->Session()->BodyPlan();
     const auto prediction = std::make_shared<BodyPrediction>(
         std::move(group),
         SessionBodyKey(guest->player()),
-        plan.policy_epoch,
-        [this, &plan](std::uint64_t tick) -> std::optional<BodyPredictionProxy> {
+        plan->policy_epoch,
+        [this, plan](std::uint64_t tick) -> std::optional<BodyPredictionProxy> {
             // The ground around the body, from the guest's own world.
             const auto& state = guest->body()->ledger.state();
             const auto scene = std::make_unique<luminumbra::body::CandidateSet>();
@@ -275,12 +276,12 @@ TEST_F(SessionWorldRunnerTest, APredictionFollowsTheBodyOfItsPlayer) {
                                         static_cast<float>(state.position_mm[1]) / 1000.0f,
                                         static_cast<float>(state.position_mm[2]) / 1000.0f};
             if (!guest->world()->Session()->GatherBodyScene(
-                    luminumbra::body::PathBoxOf(state, plan.standing, 750), *scene, work, feet))
+                    luminumbra::body::PathBoxOf(state, plan->standing, 750), *scene, work, feet))
                 return std::nullopt;
             const auto found = scene->view();
             return BodyPredictionProxy{{tick, tick, tick}, {found.begin(), found.end()}};
         },
-        plan.profile);
+        plan->profile);
     guest->BindPrediction(prediction);
     for (const std::uint32_t epoch : {1u, 2u}) {
         SCOPED_TRACE(epoch);

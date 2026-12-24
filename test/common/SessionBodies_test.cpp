@@ -185,6 +185,9 @@ TEST_F(SessionBodiesTest, BadInputIsRefusedAndNeverFailsATick) {
         EXPECT_GT(result.refused, 0u);
         EXPECT_EQ(Support::SessionState(*session, players), before);
     }
+    // Only gravity may move it now.
+    for (int i = 0; i < 30; ++i)
+        ASSERT_TRUE(Advance(Next()));
     const auto start = State(66).position_mm;
     for (const auto& bytes : refused)
         ASSERT_TRUE(Advance(Next({}, {{66, bytes}})));
