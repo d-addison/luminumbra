@@ -53,7 +53,8 @@ public:
                       StereoMix out) noexcept;
 
     // --- One worker thread. ---
-    void Trace(const AcousticGrid& grid, const AcousticSurfaces& surfaces, const glm::vec3& listener);
+    void
+    Trace(const AcousticGrid& grid, const AcousticSurfaces& surfaces, const glm::vec3& listener);
 
 private:
     struct State;

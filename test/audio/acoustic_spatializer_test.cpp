@@ -33,7 +33,8 @@ void CountAllocation() {
     if (g_probing)
         g_allocations.fetch_add(1);
 }
-template <typename Function> Function Next(const char* name) {
+template<typename Function>
+Function Next(const char* name) {
     return reinterpret_cast<Function>(dlsym(RTLD_NEXT, name));
 }
 } // namespace
@@ -138,7 +139,8 @@ AcousticSpatializerConfig Offline() {
 
 struct Rig {
     explicit Rig(BlockWorld* world = nullptr, AcousticSpatializerConfig config = Offline())
-        : spatializer(world ? std::make_unique<BlockWorldView>(*world) : nullptr, {}, std::move(config)) {
+        : spatializer(
+              world ? std::make_unique<BlockWorldView>(*world) : nullptr, {}, std::move(config)) {
         EXPECT_TRUE(spatializer.Prepare());
     }
 
@@ -150,7 +152,7 @@ struct Rig {
         } while (spatializer.stats().brick_fills > 0);
     }
 
-    template <typename Input>
+    template<typename Input>
     Stereo Render(const glm::vec3& source, std::size_t blocks, Input&& input, float send = 0.0f) {
         Stereo out;
         for (std::size_t b = 0; b < blocks; ++b) {
@@ -201,7 +203,10 @@ TEST(AcousticSpatializer, SpeakersPanAndKeepLoudness) {
     EXPECT_GT(LevelDifference(NoiseFrom(Around(60.0f), false)), 6.0f);
     EXPECT_LT(LevelDifference(NoiseFrom(Around(-60.0f), false)), -6.0f);
     for (int degrees = -180; degrees < 180; degrees += 15)
-        EXPECT_NEAR(Decibels(Energy(NoiseFrom(Around(static_cast<float>(degrees)), false)) / centre), 0.0f, 0.1f)
+        EXPECT_NEAR(
+            Decibels(Energy(NoiseFrom(Around(static_cast<float>(degrees)), false)) / centre),
+            0.0f,
+            0.1f)
             << degrees;
 }
 
@@ -221,8 +226,9 @@ TEST(AcousticSpatializer, OutputFollowsInputLevelSoDistanceStaysWithTheMixer) {
         // Below 1 kHz, where these distances of air take nothing away.
         Noise noise;
         float low = 0.0f;
-        const double level = Energy(rig.Render(
-            Around(30.0f, distance), 30, [&] { return (low += (noise() - low) * 0.1f) / distance; }));
+        const double level = Energy(rig.Render(Around(30.0f, distance), 30, [&] {
+            return (low += (noise() - low) * 0.1f) / distance;
+        }));
         EXPECT_LT(level, previous);
         if (std::isfinite(previous)) {
             EXPECT_NEAR(Decibels(previous / level), 6.02f, 0.3f) << distance;
@@ -237,7 +243,8 @@ TEST(AcousticSpatializer, AirMufflesFarSounds) {
         rig.Render(Around(0.0f, distance), 60, [] { return 0.0f; }); // Past the glide.
         int n = 0;
         return Decibels(Energy(rig.Render(Around(0.0f, distance), 30, [&] {
-            return 0.25f * std::sin(2.0f * std::numbers::pi_v<float> * hz * static_cast<float>(n++) / 48'000.0f);
+            return 0.25f * std::sin(2.0f * std::numbers::pi_v<float> * hz *
+                                    static_cast<float>(n++) / 48'000.0f);
         })));
     };
     EXPECT_NEAR(level(4'000.0f, 100.0f) - level(4'000.0f, 2.0f), -3.3f, 0.7f);
@@ -287,7 +294,8 @@ TEST(AcousticSpatializer, CavesRingAndOpenAirDoesNot) {
     plain.Set({{-60, -20, -60}, {60, 1, 60}, 2});
     const float in_cave = tail(cave);
     const float outside = tail(plain);
-    std::cout << "[ measured ] energy after 100 ms: cave " << in_cave << " dB, open " << outside << " dB\n";
+    std::cout << "[ measured ] energy after 100 ms: cave " << in_cave << " dB, open " << outside
+              << " dB\n";
     EXPECT_GT(in_cave, -12.0f);
     EXPECT_LT(outside, in_cave - 20.0f);
 }
@@ -361,7 +369,8 @@ TEST(AcousticSpatializer, MovingAndSwitchingOutputDoesNotClick) {
     };
     const float still = roughness(false);
     const float moving = roughness(true);
-    std::cout << "[ measured ] largest sample step: still " << still << ", moving " << moving << '\n';
+    std::cout << "[ measured ] largest sample step: still " << still << ", moving " << moving
+              << '\n';
     EXPECT_LT(moving, 3.0f * still);
 }
 
@@ -374,11 +383,18 @@ TEST(AcousticSpatializer, BadInputNeverReachesTheMix) {
     constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
     Noise noise;
     for (int b = 0; b < 40; ++b) {
-        rig.block.listener.forward = b == 5 ? glm::vec3(0.0f) : b == 6 ? glm::vec3(kNan) : glm::vec3(0, 0, -1);
-        const glm::vec3 source = b == 7 ? glm::vec3(kNan) : b == 8 ? rig.block.listener.position : glm::vec3(8.5f, 2.5f, 8.5f);
+        rig.block.listener.forward = b == 5   ? glm::vec3(0.0f)
+                                     : b == 6 ? glm::vec3(kNan)
+                                              : glm::vec3(0, 0, -1);
+        const glm::vec3 source = b == 7   ? glm::vec3(kNan)
+                                 : b == 8 ? rig.block.listener.position
+                                          : glm::vec3(8.5f, 2.5f, 8.5f);
         int n = 0;
         const Stereo out = rig.Render(
-            source, 1, [&] { return b < 5 && ++n % 7 == 0 ? (n % 2 ? kNan : HUGE_VALF) : noise(); }, b == 9 ? kNan : 1.0f);
+            source,
+            1,
+            [&] { return b < 5 && ++n % 7 == 0 ? (n % 2 ? kNan : HUGE_VALF) : noise(); },
+            b == 9 ? kNan : 1.0f);
         for (std::size_t i = 0; i < kFrames; ++i)
             ASSERT_TRUE(std::isfinite(out.left[i]) && std::isfinite(out.right[i])) << b;
         if (b > 30) {
@@ -438,8 +454,9 @@ TEST(AcousticSpatializer, WorkersDeliverWhileTheAudioThreadRenders) {
     const SpatialSceneSource scene[]{{1, source, 0.3f}};
     const ListenerPose listener = rig.block.listener;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    for (int i = 0; std::chrono::steady_clock::now() < deadline &&
-                    (i < 60 || rig.spatializer.stats().traces < 3 || rig.spatializer.stats().solves < 10);
+    for (int i = 0;
+         std::chrono::steady_clock::now() < deadline &&
+         (i < 60 || rig.spatializer.stats().traces < 3 || rig.spatializer.stats().solves < 10);
          ++i) {
         if (i % 10 == 0)
             world.Set({{8, 1, 9}, {10, 4, 11}, static_cast<std::uint8_t>(i / 10 % 2)});
@@ -488,26 +505,28 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
                 continue; // Stopped voices ring out.
             }
             const float angle = t + static_cast<float>(slot);
-            rig.spatializer.RenderVoice({slot + 1,
-                                         slot,
-                                         rig.block.listener.position +
-                                             glm::vec3(4.0f * std::sin(angle), 1.0f, 4.0f * std::cos(angle)),
-                                         0.3f,
-                                         1.0f},
-                                        in,
-                                        {left, right});
+            rig.spatializer.RenderVoice(
+                {slot + 1,
+                 slot,
+                 rig.block.listener.position +
+                     glm::vec3(4.0f * std::sin(angle), 1.0f, 4.0f * std::cos(angle)),
+                 0.3f,
+                 1.0f},
+                in,
+                {left, right});
         }
         rig.spatializer.EndBlock({left, right});
 #ifdef LUMINUMBRA_AUDIO_PROBE
         g_probing = false;
 #endif
-        const std::chrono::duration<double, std::micro> took = std::chrono::steady_clock::now() - start;
+        const std::chrono::duration<double, std::micro> took =
+            std::chrono::steady_clock::now() - start;
         spent.push_back(took.count());
         finite = finite && std::isfinite(Energy(left) + Energy(right));
     }
     std::ranges::sort(spent);
-    std::cout << "[ measured ] 64 voices and reverb per 480 frames: median " << spent[3'000] << " us, p99 "
-              << spent[5'940] << " us, max " << spent.back() << " us\n";
+    std::cout << "[ measured ] 64 voices and reverb per 480 frames: median " << spent[3'000]
+              << " us, p99 " << spent[5'940] << " us, max " << spent.back() << " us\n";
     EXPECT_TRUE(finite);
 #ifdef LUMINUMBRA_AUDIO_PROBE
     EXPECT_EQ(g_allocations.exchange(0), 0);
@@ -551,7 +570,8 @@ float TimeDifference(const Stereo& audio) {
     for (int lag = -48; lag <= 48; ++lag) {
         double sum = 0.0;
         for (int i = 48; i + 48 < static_cast<int>(left.size()); ++i)
-            sum += static_cast<double>(right[static_cast<std::size_t>(i)]) * left[static_cast<std::size_t>(i + lag)];
+            sum += static_cast<double>(right[static_cast<std::size_t>(i)]) *
+                   left[static_cast<std::size_t>(i + lag)];
         if (sum > score) {
             score = sum;
             best = lag;
@@ -571,8 +591,9 @@ TEST(AcousticSpatializerHead, EarsHearDirectionInTimeAndLevel) {
         float time_us; // Below 1.5 kHz around an 8.75 cm sphere: 3 r/c sin(angle).
         float level_db;
     };
-    for (const auto& [degrees, time_us, level_db] :
-         {Expected{30.0f, 383.0f, 3.0f}, Expected{60.0f, 663.0f, 6.0f}, Expected{90.0f, 765.0f, 6.0f}}) {
+    for (const auto& [degrees, time_us, level_db] : {Expected{30.0f, 383.0f, 3.0f},
+                                                     Expected{60.0f, 663.0f, 6.0f},
+                                                     Expected{90.0f, 765.0f, 6.0f}}) {
         const Stereo right = ImpulseFrom(Around(degrees));
         const Stereo left = ImpulseFrom(Around(-degrees));
         std::cout << "[ measured ] " << degrees << " degrees: " << TimeDifference(right) << " us, "
@@ -592,7 +613,8 @@ TEST(AcousticSpatializerHead, FrontBackAndHeightSoundDifferent) {
         const Stereo audio = ImpulseFrom(source);
         std::array<float, 24> bands{};
         for (std::size_t band = 0; band < bands.size(); ++band) {
-            const double w = 2.0 * std::numbers::pi * (2'000.0 + 500.0 * static_cast<double>(band)) / 48'000.0;
+            const double w =
+                2.0 * std::numbers::pi * (2'000.0 + 500.0 * static_cast<double>(band)) / 48'000.0;
             double re = 0.0;
             double im = 0.0;
             for (std::size_t i = 0; i < audio.left.size(); ++i) {
@@ -630,7 +652,8 @@ TEST(AcousticSpatializerHead, LoudnessMatchesSpeakersAheadAndUpClose) {
 TEST(AcousticSpatializerHead, FirstBlockKeepsItsAttack) {
     Rig& rig = OpenAir(true);
     bool first = true;
-    const Stereo cold = rig.Render(Around(20.0f), 2, [&] { return std::exchange(first, false) ? 1.0f : 0.0f; });
+    const Stereo cold =
+        rig.Render(Around(20.0f), 2, [&] { return std::exchange(first, false) ? 1.0f : 0.0f; });
     EXPECT_NEAR(Decibels(Energy(cold) / Energy(ImpulseFrom(Around(20.0f)))), 0.0f, 1.0f);
 }
 
@@ -691,8 +714,8 @@ TEST(AcousticSpatializerHead, RoomsDecayAsTheirSizeAndWallsSay) {
         const glm::vec3 s(size);
         const float walls = 2.0f * (s.x * s.y + s.y * s.z + s.x * s.z);
         const float eyring = 0.161f * s.x * s.y * s.z / (-walls * std::log(1.0f - absorption));
-        std::cout << "[ measured ] " << size.x << 'x' << size.y << 'x' << size.z << " absorption " << absorption
-                  << ": " << decay << " s, theory " << eyring << " s\n";
+        std::cout << "[ measured ] " << size.x << 'x' << size.y << 'x' << size.z << " absorption "
+                  << absorption << ": " << decay << " s, theory " << eyring << " s\n";
         EXPECT_NEAR(decay / eyring, 1.0f, 0.2f);
     }
 }

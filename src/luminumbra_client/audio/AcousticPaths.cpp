@@ -30,7 +30,8 @@ constexpr std::array<Step, 18> MakeSteps() {
             for (int y = -1; y <= 1; ++y)
                 for (int x = -1; x <= 1; ++x)
                     if (x * x + y * y + z * z == axes)
-                        steps[count++] = {{x, y, z}, static_cast<std::uint16_t>(axes == 1 ? 10 : 14)};
+                        steps[count++] = {{x, y, z},
+                                          static_cast<std::uint16_t>(axes == 1 ? 10 : 14)};
     return steps;
 }
 constexpr auto kSteps = MakeSteps();
@@ -38,7 +39,8 @@ constexpr auto kSteps = MakeSteps();
 glm::vec3 SpherePoint(int index, int count) {
     const float y = 1.0f - 2.0f * (static_cast<float>(index) + 0.5f) / static_cast<float>(count);
     const float ring = std::sqrt(std::max(0.0f, 1.0f - y * y));
-    const float angle = static_cast<float>(index) * std::numbers::pi_v<float> * (3.0f - std::sqrt(5.0f));
+    const float angle =
+        static_cast<float>(index) * std::numbers::pi_v<float> * (3.0f - std::sqrt(5.0f));
     return {ring * std::cos(angle), y, ring * std::sin(angle)};
 }
 
@@ -67,8 +69,9 @@ AcousticSurfaces MakeAcousticSurfaces(const AcousticMaterialTable& table) {
     };
     const auto convert = [&](const AcousticMaterial& material) {
         AcousticSurface surface;
-        surface.absorption = {
-            rough(material.absorption.low), rough(material.absorption.mid), rough(material.absorption.high)};
+        surface.absorption = {rough(material.absorption.low),
+                              rough(material.absorption.mid),
+                              rough(material.absorption.high)};
         surface.transmission = {
             material.transmission.low, material.transmission.mid, material.transmission.high};
         surface.scattering = rough(material.scattering.mid);
@@ -88,7 +91,9 @@ AcousticPathSolver::AcousticPathSolver()
     touched_.reserve(kMaxVisits);
 }
 
-bool AcousticPathSolver::Clear(const AcousticGrid& grid, const glm::vec3& from, const glm::vec3& to) {
+bool AcousticPathSolver::Clear(const AcousticGrid& grid,
+                               const glm::vec3& from,
+                               const glm::vec3& to) {
     ++work_.rays;
     const glm::vec3 offset = to - from;
     const float distance = glm::length(offset);
@@ -96,7 +101,9 @@ bool AcousticPathSolver::Clear(const AcousticGrid& grid, const glm::vec3& from, 
     return distance <= 1.0f || !grid.Raycast(from, offset / distance, distance - 0.9f);
 }
 
-void AcousticPathSolver::Search(const AcousticGrid& grid, const glm::ivec3& start, std::size_t wanted) {
+void AcousticPathSolver::Search(const AcousticGrid& grid,
+                                const glm::ivec3& start,
+                                std::size_t wanted) {
     for (const std::uint32_t cell : touched_)
         cost_[cell] = kUnvisited;
     touched_.clear();
@@ -179,7 +186,8 @@ std::size_t AcousticPathSolver::Solve(const AcousticGrid& grid,
         const float spread = std::max(source.radius_m, 0.6f);
         int seen = Clear(grid, listener, source.position) ? 1 : 0;
         for (int ray = 1; ray < kSightRays; ++ray)
-            seen += Clear(grid, listener, source.position + spread * SpherePoint(ray - 1, kSightRays - 1));
+            seen += Clear(
+                grid, listener, source.position + spread * SpherePoint(ray - 1, kSightRays - 1));
         path.visible = static_cast<float>(seen) / static_cast<float>(kSightRays);
         if (seen == kSightRays || !start)
             continue;
@@ -253,7 +261,8 @@ std::size_t AcousticPathSolver::Solve(const AcousticGrid& grid,
         // The room hears more of a hidden source than the ear does directly, but a
         // sealed one only leaks through the wall.
         const float open = path.path_m > 0.0f ? straight / path.path_m : 0.0f;
-        path.reverb_send = std::max(path.gain, std::sqrt(open) * (path.path_m > 0.0f ? 0.7f : 0.0f));
+        path.reverb_send =
+            std::max(path.gain, std::sqrt(open) * (path.path_m > 0.0f ? 0.7f : 0.0f));
         if (path.path_m > 0.0f && around_low > through[0])
             path.apparent = glm::mix(corner, position, path.visible);
     }
@@ -270,7 +279,8 @@ AcousticEnclosure MeasureEnclosure(const AcousticGrid& grid,
     float length = 0.0f;
     int hits = 0;
     for (int ray = 0; ray < kEnclosureRays; ++ray) {
-        const auto hit = grid.Raycast(listener, SpherePoint(ray, kEnclosureRays), AcousticGrid::kSide);
+        const auto hit =
+            grid.Raycast(listener, SpherePoint(ray, kEnclosureRays), AcousticGrid::kSide);
         if (!hit)
             continue;
         ++hits;
@@ -286,8 +296,10 @@ AcousticEnclosure MeasureEnclosure(const AcousticGrid& grid,
     // mean free path 4V/S. Openings absorb everything that reaches them.
     room.mean_free_path = length / static_cast<float>(hits) * 4.0f / 3.0f;
     for (std::size_t band = 0; band < 3; ++band) {
-        const float mean = std::clamp(
-            (absorbed[band] + static_cast<float>(kEnclosureRays - hits)) / kEnclosureRays, 0.005f, 0.99f);
+        const float mean = std::clamp((absorbed[band] + static_cast<float>(kEnclosureRays - hits)) /
+                                          kEnclosureRays,
+                                      0.005f,
+                                      0.99f);
         const float loss = -std::log(1.0f - mean);
         room.rt60[band] = 0.0403f * room.mean_free_path / loss;
     }

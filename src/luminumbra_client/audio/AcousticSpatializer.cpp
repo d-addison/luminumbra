@@ -33,7 +33,8 @@ float Approach(float seconds) {
 float LowPassCoefficient(float hz) {
     if (hz >= kOpenLowPassHz)
         return 1.0f; // Passes the input through untouched.
-    return 1.0f - std::exp(-2.0f * std::numbers::pi_v<float> * hz / static_cast<float>(kMixSampleRate));
+    return 1.0f -
+           std::exp(-2.0f * std::numbers::pi_v<float> * hz / static_cast<float>(kMixSampleRate));
 }
 
 // Lowers a path's cutoff for the air along it: 33 dB per km at 4 kHz, the ISO 9613-1
@@ -50,14 +51,16 @@ bool IsFinite(const glm::vec3& v) {
 }
 
 // One writer, one reader. Neither waits and the reader always sees a whole value.
-template <typename T> class LatestValue {
+template<typename T>
+class LatestValue {
 public:
     T& back() {
         return values_[back_];
     }
     void Publish() {
-        back_ = middle_.exchange(static_cast<std::uint8_t>(back_ | kFresh), std::memory_order_acq_rel) &
-                kIndex;
+        back_ =
+            middle_.exchange(static_cast<std::uint8_t>(back_ | kFresh), std::memory_order_acq_rel) &
+            kIndex;
     }
     const T& Read() noexcept {
         if (middle_.load(std::memory_order_relaxed) & kFresh)
@@ -76,9 +79,11 @@ private:
 };
 
 // Runs `work` on its own thread with the newest request; older unread ones are dropped.
-template <typename Request> class LatestWorker {
+template<typename Request>
+class LatestWorker {
 public:
-    template <typename Work> void Start(Work work) {
+    template<typename Work>
+    void Start(Work work) {
         thread_ = std::jthread([this, work = std::move(work)](const std::stop_token& stop) {
             while (true) {
                 Request request;
@@ -92,7 +97,8 @@ public:
                 const float pause = work(request);
                 if (pause > 0.0f) {
                     std::unique_lock lock(mutex_);
-                    wake_.wait_for(lock, stop, std::chrono::duration<float>(pause), [] { return false; });
+                    wake_.wait_for(
+                        lock, stop, std::chrono::duration<float>(pause), [] { return false; });
                 }
             }
         });
@@ -194,7 +200,8 @@ struct AcousticSpatializer::Impl {
 
     void SolvePaths(const PathRequest& request);
     void TraceSpace(const TraceRequest& request);
-    [[nodiscard]] const AcousticPath* Find(const SpatialVoice& voice, glm::vec3& detour) const noexcept;
+    [[nodiscard]] const AcousticPath* Find(const SpatialVoice& voice,
+                                           glm::vec3& detour) const noexcept;
     [[nodiscard]] Pan PanFor(const glm::vec3& offset, float reach) const noexcept;
     void Mix(StereoMix mix, float from, float to) const noexcept;
 };
@@ -204,8 +211,8 @@ void AcousticSpatializer::Impl::SolvePaths(const PathRequest& request) {
     const std::size_t wanted = std::min(request.sources.size(), sources.size());
     for (std::size_t i = 0; i < wanted; ++i)
         sources[i] = {request.sources[i].position, request.sources[i].radius_m};
-    const std::size_t count =
-        solver.Solve(*request.grid, surfaces, request.listener, std::span(sources).first(wanted), solved);
+    const std::size_t count = solver.Solve(
+        *request.grid, surfaces, request.listener, std::span(sources).first(wanted), solved);
     PathTable& out = table.back();
     out.count = count;
     for (std::size_t i = 0; i < count; ++i)
@@ -232,7 +239,8 @@ void AcousticSpatializer::Impl::TraceSpace(const TraceRequest& request) {
             const float loss = std::max(0.0403f * room.mean_free_path / params.rt60[1], 0.01f);
             const float surface = 7.07f * room.mean_free_path * room.mean_free_path;
             params.wet = std::min(
-                std::sqrt(16.0f * std::numbers::pi_v<float> * std::exp(-loss) / (surface * loss)), 1.0f);
+                std::sqrt(16.0f * std::numbers::pi_v<float> * std::exp(-loss) / (surface * loss)),
+                1.0f);
             params.size = std::clamp(room.mean_free_path / 20.0f, 0.0f, 1.0f);
         }
         simple->set_parameters(params);
@@ -292,7 +300,8 @@ bool AcousticSpatializer::Prepare() {
         impl.steam = SteamAudioBackend::Create(impl.config.steam);
     float tail_s = impl.config.steam.duration_s;
     if (!impl.steam) {
-        impl.simple = std::make_unique<DiffuseReverb>(kMixSampleRate, DiffuseReverbParams{.dry = 0.0f});
+        impl.simple =
+            std::make_unique<DiffuseReverb>(kMixSampleRate, DiffuseReverbParams{.dry = 0.0f});
         tail_s = 5.0f;
     }
     impl.tail_blocks = static_cast<std::size_t>(tail_s / kBlockSeconds) + 4;
@@ -357,7 +366,8 @@ void AcousticSpatializer::BeginBlock(const SpatialBlock& block) noexcept {
     const glm::vec3 right = glm::cross(block.listener.forward, block.listener.up);
     const float side = glm::length(right);
     const float ahead = glm::length(block.listener.forward);
-    if (IsFinite(block.listener.position) && std::isfinite(side) && side > 1e-4f && std::isfinite(ahead)) {
+    if (IsFinite(block.listener.position) && std::isfinite(side) && side > 1e-4f &&
+        std::isfinite(ahead)) {
         impl.listener.position = block.listener.position;
         impl.listener.forward = block.listener.forward / ahead;
         impl.right = right / side;
@@ -390,8 +400,9 @@ void AcousticSpatializer::RenderVoice(const SpatialVoice& voice,
     glm::vec3 detour;
     const AcousticPath* const path = impl.Find(voice, detour);
     const float gain = path ? path->gain : 1.0f;
-    const float send = (path ? path->reverb_send : 1.0f) *
-                       (std::isfinite(voice.reverb_send) ? std::max(voice.reverb_send, 0.0f) : 0.0f);
+    const float send =
+        (path ? path->reverb_send : 1.0f) *
+        (std::isfinite(voice.reverb_send) ? std::max(voice.reverb_send, 0.0f) : 0.0f);
     const float route =
         std::max(path ? path->path_m : 0.0f, glm::length(voice.position - impl.listener.position));
     const float low_pass =
@@ -434,15 +445,16 @@ void AcousticSpatializer::RenderVoice(const SpatialVoice& voice,
     const bool ears_before = impl.steam && impl.was_headphones;
     const bool switching = before.started && ears != ears_before;
     if (ears || switching) {
-        const glm::vec3 direction =
-            distance > 1e-4f ? glm::vec3(glm::dot(offset, impl.right),
-                                         glm::dot(offset, impl.listener.up),
-                                         -glm::dot(offset, impl.listener.forward)) /
-                                   distance
-                             : glm::vec3(0.0f, 0.0f, -1.0f);
+        const glm::vec3 direction = distance > 1e-4f
+                                        ? glm::vec3(glm::dot(offset, impl.right),
+                                                    glm::dot(offset, impl.listener.up),
+                                                    -glm::dot(offset, impl.listener.forward)) /
+                                              distance
+                                        : glm::vec3(0.0f, 0.0f, -1.0f);
         if (ears && switching)
             impl.steam->ResetVoice(voice.slot);
-        impl.steam->RenderVoice(voice.slot, direction, distance / reach, impl.dry, {impl.left, impl.right_ear});
+        impl.steam->RenderVoice(
+            voice.slot, direction, distance / reach, impl.dry, {impl.left, impl.right_ear});
         impl.Mix(mix, ears_before || !switching ? 1.0f : 0.0f, ears ? 1.0f : 0.0f);
     }
     if (!ears || switching) {

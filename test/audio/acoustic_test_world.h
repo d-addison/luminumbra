@@ -23,7 +23,9 @@ public:
 
     void Set(const Box& box) {
         boxes_.push_back(box);
-        const auto brick = [](int cell) { return cell >= 0 ? cell / 16 : -((15 - cell) / 16); };
+        const auto brick = [](int cell) {
+            return cell >= 0 ? cell / 16 : -((15 - cell) / 16);
+        };
         for (int z = brick(box.low.z); z <= brick(box.high.z - 1); ++z)
             for (int y = brick(box.low.y); y <= brick(box.high.y - 1); ++y)
                 for (int x = brick(box.low.x); x <= brick(box.high.x - 1); ++x)

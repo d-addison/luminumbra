@@ -51,7 +51,8 @@ void IPLCALL ClosestHit(const IPLRay* ray, float nearest, float farthest, IPLHit
         return;
     const glm::vec3 direction(ray->direction.x, ray->direction.y, ray->direction.z);
     const glm::vec3 origin(ray->origin.x, ray->origin.y, ray->origin.z);
-    const auto found = scene.grid->Raycast(origin + nearest * direction, direction, farthest - nearest);
+    const auto found =
+        scene.grid->Raycast(origin + nearest * direction, direction, farthest - nearest);
     if (!found)
         return;
     const auto material = std::min<std::size_t>(found->material, scene.materials.size() - 1);
@@ -61,7 +62,8 @@ void IPLCALL ClosestHit(const IPLRay* ray, float nearest, float farthest, IPLHit
     hit->material = &scene.materials[material];
 }
 
-void IPLCALL AnyHit(const IPLRay* ray, float nearest, float farthest, IPLuint8* occluded, void* user) {
+void IPLCALL
+AnyHit(const IPLRay* ray, float nearest, float farthest, IPLuint8* occluded, void* user) {
     if (!(farthest > nearest)) {
         *occluded = 1;
         return;
@@ -369,7 +371,8 @@ void SteamAudioBackend::Trace(const AcousticGrid& grid,
     State& state = *state_;
     // Trace from open air: a head pushed into a wall would hear nothing.
     glm::vec3 origin = listener;
-    if (const auto cell = grid.OpenCellNear(listener); cell && grid.At(grid.LocalCell(listener)) != 0)
+    if (const auto cell = grid.OpenCellNear(listener);
+        cell && grid.At(grid.LocalCell(listener)) != 0)
         origin = glm::vec3(grid.origin + *cell) + 0.5f;
 
     // A decay longer than the response would end with an audible cut. Where the
