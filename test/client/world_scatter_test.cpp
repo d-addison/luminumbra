@@ -599,7 +599,7 @@ TEST_F(WorldScatterStreaming, TakenRocksAreDrawnOnceAndGivenBackAtTheSamePoint) 
         for (const auto layer : kLayers) {
             for (const auto& cell : ScatterCellsInReach(layer, focus, ScatterRule(layer).reach_m)) {
                 for (const auto& p : content.cell(cell)) {
-                    const auto ground = p.position + glm::vec3(0, p.settle, 0);
+                    const auto& ground = p.surface;
                     if (layer == ScatterLayer::Rock && RockTaker::Takes(ground)) {
                         out.first.insert(RockTaker::Bits(ground));
                         continue;

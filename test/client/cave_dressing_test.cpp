@@ -295,7 +295,8 @@ TEST_F(AtlasCaveDressing, EngineSetDressesTheRouteRepeatablyWithDistanceLevels) 
     };
     const auto first = draw(anchor);
     const auto second = draw(anchor);
-    const auto far = draw(anchor + Vec3(200, 0, 0));
+    // Static props change to the third mesh at 320 m and to the fourth at 620 m.
+    const auto far = draw(anchor + Vec3(400, 0, 0));
     ASSERT_TRUE(first && second && far);
     ASSERT_EQ(first->draws.size(), second->draws.size());
     ASSERT_EQ(first->draws.size(), far->draws.size());
@@ -329,7 +330,7 @@ TEST_F(AtlasCaveDressing, LiveSurveyPublishesDropsAndRefitsDressing) {
     ASSERT_TRUE(published());
 
     // The client's order: the next frame ticks before it sees the stale opening.
-    ASSERT_GT(world->EditTerrainVoxel(anchor, 1.f, false, nullptr), 0);
+    ASSERT_GT(world->EditTerrainVoxel(anchor, 2.f, false, nullptr), 0);
     live.Tick(surveys.jobs, *world, anchor, shown, nullptr);
     EXPECT_FALSE(shown.Frame(world.get(), quiet, anchor, 0));
     ASSERT_FALSE(shown.fitted);
