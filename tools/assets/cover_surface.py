@@ -2,7 +2,7 @@
 """Validate the surface of a kit's ground cover (cover_kit_surface.v1) offline.
 
 Mirrors LoadCoverSurface in src/luminumbra_client/rendering/CoverSurface.cpp: the same closed
-field sets, limits and refusal wording. A kit without a cover surface is valid and keeps the
+field sets and limits. A kit without a cover surface is valid and keeps the
 engine's procedural blades, so nothing here applies to it.
 
 Each page belongs to one scatter part (a ground cover part of the kit) and carries three KTX2
@@ -35,7 +35,7 @@ THICKNESS = ("none", "orm_alpha")
 
 
 class SurfaceError(ValueError):
-    """Raised on the first violation, with the loader's wording."""
+    """Raised on the first violation."""
 
 
 def require(condition: bool, message: str) -> None:
@@ -127,8 +127,7 @@ def load_cover_surface(document: str, expected_sha256: str, read: Callable[[str]
         part = entry["part"]
         require(isinstance(part, str) and PART_RE.fullmatch(part) is not None, "invalid surface page part")
         name = f"cover surface page {part}"
-        require(part in parts, f"{name} names no part of the kit")
-        require(parts[part] == "scatter", f"{name} is not a scatter part")
+        require(parts.get(part) == "scatter", f"{name} is not a scatter part of the kit")
         require(part not in seen, f"two {name}s")
         seen.add(part)
         page: dict[str, Any] = {

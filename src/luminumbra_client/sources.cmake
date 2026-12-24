@@ -160,6 +160,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Canopy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CanopySurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CoverSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/Ktx2Pin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GeneratedTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp

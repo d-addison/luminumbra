@@ -120,7 +120,7 @@ class CoverSurfaceTest(unittest.TestCase):
         self.assertEqual(len(Folder(parts=sixteen).load({n: "scatter" for n in sixteen})["pages"]), 16)
 
     def test_parts_must_be_scatter_parts_of_the_kit_and_unique(self):
-        self.refused(Folder(parts=("ghost",)), "names no part of the kit")
+        self.refused(Folder(parts=("ghost",)), "is not a scatter part of the kit")
         self.refused(Folder(parts=("rock_a",)), "is not a scatter part")
         self.refused(Folder(parts=("rug",)), "is not a scatter part")
         folder = Folder(parts=("fern", "fern"))
