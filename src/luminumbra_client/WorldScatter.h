@@ -13,6 +13,7 @@
 // The results are client decoration. They never feed world_hash, saves or the
 // simulation. Where rocks stand comes from World::RockSites, which every peer shares.
 
+#include "luminumbra_common/world/PlantSites.h"
 #include "luminumbra_common/world/RockField.h"
 #include "luminumbra_common/world/RockSites.h"
 
@@ -118,7 +119,7 @@ struct ScatterParams {
 
 // Share of the full tree density that a biome carries: 1 in woodland, 0 where no
 // trees belong. A biome this table does not know follows its ground cover.
-float ScatterTreeCover(const std::string& biome, float vegetation);
+using World::ScatterTreeCover;
 
 // One tree part for each named canopy, or one for the shared tree keys when none is
 // named. The parts have equal weight and one height, so their number changes neither
@@ -139,13 +140,9 @@ public:
     std::size_t meshes_per_placement(ScatterLayer layer) const;
 
 private:
-    using Site = World::ScatterSite;
     std::vector<ScatterPlacement> rocks(ScatterCell cell) const;
-    bool place_tree(Site& site, ScatterPlacement& out) const;
-    bool place_bush(Site& site, ScatterPlacement& out) const;
     // Weighted choice among the layer's parts, or false when none grows here.
     bool choose_part(ScatterLayer layer, std::size_t biome, float roll, std::uint32_t& part) const;
-    std::size_t biome_at(float x, float z) const;
     bool landmark_allows(const ScatterPlacement& placement, std::uint64_t site) const;
 
     ScatterParams m_params;

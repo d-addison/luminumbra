@@ -248,6 +248,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlantSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
@@ -283,6 +284,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TraceWalkers.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/WildTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp
 )
