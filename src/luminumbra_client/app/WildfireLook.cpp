@@ -2,6 +2,7 @@
 
 #include "app/ComponentPresentation.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
+#include "rendering/EffectAnchors.h"
 
 #include <algorithm>
 
