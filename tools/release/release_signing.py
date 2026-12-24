@@ -250,36 +250,38 @@ def sign_release(directory: Path, version: str, config: Config, environment) -> 
     return True
 
 
-def release_label(version: str, fingerprint: str | None, windows_signed: bool) -> str:
-    if fingerprint is None:
+def release_label(version: str, config: Config) -> str:
+    """Text for the release page. The trust file alone decides it: a signature is present
+    exactly when it is required, because signing refuses a key that is not trusted."""
+    if signature_required(version, config.keys_for(version)):
+        lines = [f"`{signature_names(version)[1]}` signs the checksums of every download."]
+    else:
         lines = ["These downloads are **unsigned**. The `SHA256SUMS` files detect damaged "
                  "downloads, but they do not prove who made them."]
-    else:
-        lines = [f"`{signature_names(version)[1]}` signs the checksums of every download "
-                 f"(release key SHA-256 `{fingerprint}`)."]
-    lines.append("The Windows programs are signed." if windows_signed
+    lines.append("The Windows programs are signed."
+                 if signature_required(version, config.publishers_for(version))
                  else "The Windows programs are **unsigned**, so Windows may show a warning.")
     return "\n".join([LABEL_MARKER, "### Download signatures", "", *lines])
 
 
 def verify_release(directory: Path, version: str, config: Config) -> str:
-    """The publication gate. Return the label for the release page, or raise."""
+    """The publication gate. Return the label that the release page carries, or raise."""
     assets = release_assets(version)
     names = {path.name for path in directory.iterdir()}
     unexpected = sorted(names - set(assets) - set(signature_names(version)))
     require(not unexpected, f"unexpected release files: {', '.join(unexpected)}")
     check_assets(directory, assets)
-    fingerprint = verify_manifest(directory, version, assets, config)
+    verify_manifest(directory, version, assets, config)
     # The Windows build job already checked the certificate chain; only Windows can do that.
     publishers = config.publishers_for(version)
-    windows = authenticode.check_package(
+    authenticode.check_package(
         directory / gates.binary_package_names(version)["windows"], publishers,
         signature_required(version, publishers), windows=False)
-    return release_label(version, fingerprint, windows)
+    return release_label(version, config)
 
 
 def labelled_notes(notes: bytes, label: str) -> bytes:
-    """Replace an earlier label, so that a rerun gives the same page."""
+    """Replace an earlier label, so that labelling twice gives the same page."""
     body = notes.decode("utf-8").split(LABEL_MARKER, 1)[0].rstrip()
     result = f"{body}\n\n{label}\n".encode("utf-8")
     release_notes.validate_body(result)
@@ -288,22 +290,28 @@ def labelled_notes(notes: bytes, label: str) -> bytes:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("sign", "verify"))
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--dir", type=Path, required=True, help="directory with every release asset")
-    parser.add_argument("--config", type=Path, default=CONFIG)
-    parser.add_argument("--notes", type=Path, help="verify: release notes to label in place")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("sign", "verify", "label"):
+        command = commands.add_parser(name)
+        command.add_argument("--version", required=True)
+        command.add_argument("--config", type=Path, default=CONFIG)
+        if name == "label":
+            command.add_argument("--notes", type=Path, required=True, help="release notes to label")
+            command.add_argument("--output", type=Path, required=True)
+        else:
+            command.add_argument("--dir", type=Path, required=True,
+                                 help="directory with every release asset")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
         if args.command == "sign":
             signed = sign_release(args.dir, args.version, config, os.environ)
             print(f"release signing: {'signed' if signed else 'no key is configured; unsigned'}")
-            return 0
-        label = verify_release(args.dir, args.version, config)
-        if args.notes is not None:
-            args.notes.write_bytes(labelled_notes(args.notes.read_bytes(), label))
-        print(label)
+        elif args.command == "verify":
+            print(verify_release(args.dir, args.version, config))
+        else:
+            args.output.write_bytes(labelled_notes(
+                args.notes.read_bytes(), release_label(args.version, config)))
     except (OSError, ValueError) as exc:
         print(f"release signing: FAIL: {exc}", file=sys.stderr)
         return 1

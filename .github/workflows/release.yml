@@ -150,7 +150,11 @@ jobs:
               -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$notes"
           fi
           python3 -I -B tools/release/release_notes.py "$notes"
-          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
+          # The label follows from the committed trust file. The signing gate enforces it.
+          labelled="${RUNNER_TEMP}/labelled-release-notes.md"
+          python3 -I -B tools/release/release_signing.py label --version "${GITHUB_REF_NAME#v}" \
+            --notes "$notes" --output "$labelled"
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$labelled" --title "Luminumbra ${GITHUB_REF_NAME}"
 
   binary-linux:
     name: Dormant binary package / Linux
@@ -321,16 +325,9 @@ jobs:
         env:
           RELEASE_PACKAGE_SIGNING_KEY: ${{ secrets.RELEASE_PACKAGE_SIGNING_KEY }}
         run: python3 -I -B tools/release/release_signing.py sign --version "${GITHUB_REF_NAME#v}" --dir dist
-      - name: Verify release downloads and label their signatures
+      - name: Verify release downloads
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh release view "$GITHUB_REF_NAME" --json body --jq '.body' > "${RUNNER_TEMP}/release-notes.md"
-          python3 -I -B tools/release/release_signing.py verify --version "${GITHUB_REF_NAME#v}" --dir dist \
-            --notes "${RUNNER_TEMP}/release-notes.md"
+        run: python3 -I -B tools/release/release_signing.py verify --version "${GITHUB_REF_NAME#v}" --dir dist
       - name: Attach binary packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -344,4 +341,3 @@ jobs:
           is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')
           test "$is_draft" = true
           gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
-          gh release edit "$GITHUB_REF_NAME" --notes-file "${RUNNER_TEMP}/release-notes.md"

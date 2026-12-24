@@ -175,12 +175,14 @@ class ReleaseGateTests(Directory):
         notes = self.root / "notes.md"
         notes.write_text("Notes\n", encoding="utf-8")
         config = fixtures.write_config(self.root / "empty.json")
+        common = ["--version", EARLY, "--config", str(config)]
         for _ in range(2):
             with contextlib.redirect_stdout(io.StringIO()), \
                     mock.patch.dict(os.environ, {signing.KEY_ENVIRONMENT: ""}):
-                for extra in (["sign"], ["verify", "--notes", str(notes)]):
-                    self.assertEqual(signing.main([*extra, "--version", EARLY, "--dir", str(self.dist),
-                                                   "--config", str(config)]), 0)
+                for command in ("sign", "verify"):
+                    self.assertEqual(signing.main([command, *common, "--dir", str(self.dist)]), 0)
+                self.assertEqual(signing.main(
+                    ["label", *common, "--notes", str(notes), "--output", str(notes)]), 0)
         text = notes.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("Notes\n"))
         self.assertEqual(text.count(signing.LABEL_MARKER), 1)
@@ -278,11 +280,11 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
 
     def test_downloads_are_signed_and_verified_before_upload(self):
-        self.assertOrder("source", "name: release-source", "gh release create")
+        self.assertOrder("source", "name: release-source", "release_signing.py label",
+                         '--output "$labelled"', "gh release create", '--notes-file "$labelled"')
         self.assertOrder(
             "publish-binaries", "secrets.RELEASE_PACKAGE_SIGNING_KEY", "release_signing.py sign",
-            "release_signing.py verify", '--notes "${RUNNER_TEMP}/release-notes.md"', "gh release upload",
-            "gh release edit")
+            "release_signing.py verify", "gh release upload")
 
     def test_windows_programs_are_signed_before_packaging_and_verified_before_upload(self):
         self.assertOrder(
