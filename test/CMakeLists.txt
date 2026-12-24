@@ -2338,26 +2338,14 @@ target_link_libraries(rhi_backend_test PRIVATE gtest_main luminumbra_rhi_startup
 
 # Adapter rules and the GLSL rewrite of the Vulkan backend. Neither needs
 # Diligent or a GPU, so every configuration tests them.
-add_library(rhi_vulkan_rules STATIC
-    ../src/luminumbra_client/rendering/rhi/diligent/DeviceProbe.cpp
-    ../src/luminumbra_client/rendering/rhi/diligent/VulkanGlsl.cpp
-)
-target_include_directories(rhi_vulkan_rules PUBLIC
-    ../include
-    ../src
-    ../src/luminumbra_client
-    ../src/luminumbra_common
-)
-target_link_libraries(rhi_vulkan_rules PUBLIC entt glm)
 add_executable(rhi_vulkan_rewrite_test rendering/rhi_vulkan_rewrite_test.cpp)
 target_compile_definitions(rhi_vulkan_rewrite_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
 )
-target_link_libraries(rhi_vulkan_rewrite_test PRIVATE rhi_vulkan_rules gtest_main)
+target_link_libraries(rhi_vulkan_rewrite_test PRIVATE luminumbra_rhi_vulkan_rules gtest_main)
 
 # Device-creation coverage for RhiDeviceBringupGpu. This target and
-# rhi_pilot_flip_test link Diligent (GL + Vk static engines); shipping binaries
-# do not. GLFW backs a headless GL
+# rhi_pilot_flip_test link Diligent (GL + Vk static engines). GLFW backs a headless GL
 # context; Device.cpp + RhiBackend.cpp are compiled directly (Diligent stays out of
 # luminumbra_client). Guarded by LUMINUMBRA_ENABLE_DILIGENT so a Diligent-less
 # configure still builds the rest of the suite.
@@ -2433,8 +2421,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     endif()
 
     # The headless Vulkan device, and production passes compared between OpenGL
-    # and Vulkan. The backend sources stay out of luminumbra_client until the
-    # client can select them.
+    # and Vulkan. It links the same library as the client.
     add_executable(rhi_vulkan_pass_test
         rendering/rhi_vulkan_compute_test.cpp
         rendering/rhi_vulkan_device_test.cpp
@@ -2466,51 +2453,13 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_ground_test.cpp
         rendering/rhi_vulkan_ui_test.cpp
         rendering/synthetic_mesh_fixture.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/DeviceLoss.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/PassStorage.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/NativeWindow.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/Window.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/ImageStore.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/GBufferDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/SceneDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/ShadowDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/StaticDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/DecalBoxDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/FarDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/Readback.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/RegionDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/TerrainDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/TerrainOcclusion.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/Ground.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/GlassDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/ParticleDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/AtlasBake.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/FoliageDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/UiDraw.cpp
-        ../src/luminumbra_client/rendering/rhi/diligent/WaterfallDraw.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
         LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     )
-    target_include_directories(rhi_vulkan_pass_test PRIVATE
-        "${diligentcore_SOURCE_DIR}/Common/interface"
-        "${diligentcore_SOURCE_DIR}/Platforms/interface"
-        "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
-        "${diligentcore_SOURCE_DIR}/Graphics/GraphicsAccessories/interface"
-    )
     target_link_libraries(rhi_vulkan_pass_test PRIVATE
-        rhi_vulkan_rules
-        luminumbra_client
+        luminumbra_rhi_vulkan
         gtest_main
-        Diligent-GraphicsEngineVk-static
-        Vulkan::Headers
-        volk::volk_headers
     )
 endif()
 

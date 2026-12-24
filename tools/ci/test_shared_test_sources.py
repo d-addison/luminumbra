@@ -62,8 +62,8 @@ ALLOWLIST = {
     "src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/rhi/RhiBackend.cpp": (
         frozenset({"rhi_backend_test", "rhi_device_bringup_test"}),
-        "Device bringup is conditional on LUMINUMBRA_ENABLE_DILIGENT and inherits "
-        "Diligent backend definitions; the parser target has no backend dependency."),
+        "Both compile it without LUMINUMBRA_VULKAN_CLIENT, to test the refusal of a build "
+        "that has no Vulkan renderer. Device bringup also inherits Diligent definitions."),
     "src/luminumbra_common/core/FilesystemPath.cpp": (
         frozenset({"asset_import_test_support", "filesystem_path_test", "game_assets_test",
                    "shader_reflection_test", "created_world_artifacts_test"}),

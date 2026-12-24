@@ -22,6 +22,18 @@ include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_client/sources.cmake")
 
 add_library(luminumbra_rhi_startup STATIC ${CLIENT_RHI_STARTUP_SOURCES})
 luminumbra_configure_first_party_target(luminumbra_rhi_startup)
+if(LUMINUMBRA_ENABLE_DILIGENT)
+    target_compile_definitions(luminumbra_rhi_startup PRIVATE LUMINUMBRA_VULKAN_CLIENT)
+endif()
+
+add_library(luminumbra_rhi_vulkan_rules STATIC ${CLIENT_RHI_VULKAN_RULES_SOURCES})
+target_include_directories(luminumbra_rhi_vulkan_rules PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_client
+    ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_common
+)
+target_link_libraries(luminumbra_rhi_vulkan_rules PUBLIC entt glm)
 
 # The renderer, audio, input and UI. This target links the engine only; the boundary
 # check refuses a game include, source or link here.
@@ -99,6 +111,24 @@ target_link_libraries(luminumbra_client PUBLIC
     luminumbra_common
 )
 
+# The Vulkan backend of the client. OpenGL stays the default; LUMIN_RHI=vulkan selects this.
+if(LUMINUMBRA_ENABLE_DILIGENT)
+    add_library(luminumbra_rhi_vulkan STATIC ${CLIENT_RHI_VULKAN_SOURCES})
+    target_include_directories(luminumbra_rhi_vulkan SYSTEM PUBLIC
+        "${diligentcore_SOURCE_DIR}/Common/interface"
+        "${diligentcore_SOURCE_DIR}/Platforms/interface"
+        "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
+        "${diligentcore_SOURCE_DIR}/Graphics/GraphicsAccessories/interface"
+    )
+    target_link_libraries(luminumbra_rhi_vulkan PUBLIC
+        luminumbra_rhi_vulkan_rules
+        luminumbra_client
+        Diligent-GraphicsEngineVk-static
+        Vulkan::Headers
+        volk::volk_headers
+    )
+endif()
+
 # The renderer without a game. Linking the object libraries places every engine object in
 # this program, used or not, so a leaked game reference is an undefined symbol at link time.
 add_executable(luminumbra_engine_graphical
@@ -171,6 +201,10 @@ add_library(luminumbra_client_main OBJECT
     ${CLIENT_APP_SOURCES}
 )
 target_link_libraries(luminumbra_client_main PUBLIC luminumbra_client)
+if(LUMINUMBRA_ENABLE_DILIGENT)
+    target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_VULKAN_CLIENT)
+    target_link_libraries(luminumbra_client_main PUBLIC luminumbra_rhi_vulkan)
+endif()
 
 # Shipping links the unavailable factory; QA links the scenario harness factory.
 add_library(luminumbra_client_shipping STATIC

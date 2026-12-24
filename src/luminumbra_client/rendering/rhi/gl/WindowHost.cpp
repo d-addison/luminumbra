@@ -75,6 +75,8 @@ void WindowHost::make_current() const noexcept {
 }
 
 bool WindowHost::load_graphics() {
+    if (m_backend)
+        return m_loaded; // attach() did it.
     m_loaded = m_window && m_opengl && glfwGetCurrentContext() == m_window &&
                gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress));
     return m_loaded;

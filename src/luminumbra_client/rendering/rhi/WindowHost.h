@@ -32,7 +32,7 @@ public:
     [[nodiscard]] GLFWwindow* create(Options options);
     void make_current() const noexcept;
     [[nodiscard]] bool load_graphics();
-    // Takes the place of load_graphics() for a window without OpenGL.
+    // For a window without OpenGL, before load_graphics().
     bool attach(std::unique_ptr<ClientBackend> backend);
     void stop_submissions() noexcept;
     void destroy_window() noexcept;

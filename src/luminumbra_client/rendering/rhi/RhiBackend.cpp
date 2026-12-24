@@ -54,10 +54,14 @@ BackendRequest RequestedBackend(const char* environment, Backend saved) {
 }
 
 std::string BackendRefusal(Backend backend) {
-    if (backend == Backend::Gl)
+#ifdef LUMINUMBRA_VULKAN_CLIENT
+    constexpr bool has_vulkan = true;
+#else
+    constexpr bool has_vulkan = false;
+#endif
+    if (backend == Backend::Gl || has_vulkan)
         return {};
-    return "this build has no Vulkan renderer: its scene textures, buffers and window are "
-           "still created through OpenGL";
+    return "this build has no Vulkan renderer (LUMINUMBRA_ENABLE_DILIGENT is off)";
 }
 
 } // namespace Luminumbra::Rendering::Rhi

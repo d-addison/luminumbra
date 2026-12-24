@@ -260,6 +260,7 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/WaterfallDraw.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/UiDraw.cpp",
+    "src/luminumbra_client/rendering/rhi/diligent/VulkanClient.cpp",
     "test/core/profiler_enabled_compile.cpp",
     "test/rendering/dual_backend_diligent.cpp",
     "test/rendering/rhi_device_bringup_test.cpp",

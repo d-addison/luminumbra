@@ -39,7 +39,7 @@ struct BackendRequest {
 // LUMIN_RHI decides when it is set. Otherwise the saved graphics setting does.
 BackendRequest RequestedBackend(const char* environment, Backend saved);
 
-// Why this client cannot start a backend. Empty when it can.
+// Why this build cannot start a backend. Empty when it holds one, even if no device is found.
 std::string BackendRefusal(Backend backend);
 
 } // namespace Luminumbra::Rendering::Rhi

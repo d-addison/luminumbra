@@ -175,6 +175,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/passes/PassGlHelpers.h"
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
+#include "rendering/rhi/ClientBackend.h"
 #include "rendering/rhi/DebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/rhi/ImGuiBackend.h"
 #include "rendering/rhi/ProgramInspection.h"
@@ -2559,7 +2560,9 @@ int main(int argc, char* argv[]) {
     static double entry_cursor_y = 0.0;
 
     Rhi::Startup::Factory factory;
-    factory.select = [](Rhi::Backend adapter) {
+    auto selected_backend = Rhi::Backend::Gl;
+    factory.select = [&](Rhi::Backend adapter) {
+        selected_backend = adapter;
         return Rhi::BackendRefusal(adapter).empty();
     };
     factory.refusal = Rhi::BackendRefusal;
@@ -2577,10 +2580,23 @@ int main(int argc, char* argv[]) {
                                 .hidden = hidden_window,
                                 .pinned = capture_pinned,
                                 .unfocused = scenario_config.active(),
-                                .unscaled = !capture_size.empty() || capture_verdict != nullptr});
+                                .unscaled = !capture_size.empty() || capture_verdict != nullptr,
+                                .opengl = selected_backend == Rhi::Backend::Gl});
         return window != nullptr;
     };
     factory.load_graphics = [&] {
+#ifdef LUMINUMBRA_VULKAN_CLIENT
+        if (selected_backend == Rhi::Backend::Vulkan) {
+            std::string error;
+            auto vulkan = Rhi::open_vulkan_client(*window, error);
+            if (!vulkan) {
+                LUMINUMBRA_CORE_ERROR("Vulkan cannot start: {}", error);
+                return false;
+            }
+            if (!window_host.attach(std::move(vulkan)))
+                return false;
+        }
+#endif
         const int initial_swap_interval =
             luminumbra::core::ResolveFramePacing(
                 g_systemConfig.user().vsync, g_systemConfig.user().frame_cap, pacing_overrides)
