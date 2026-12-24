@@ -10,6 +10,7 @@ sound on, off or missing.
 | Mixer | `audio/SoundMixer.h` | Chooses, places, mixes and limits sounds |
 | Placement | `audio/Spatializer.h` | Turns one sound at a position into left and right |
 | Terrain | `audio/AcousticSpatializer.h` | Walls, reverb and head filters |
+| World | `audio/WorldSounds.h` | Turns the state of the world into requests for events |
 | Synthesis | `audio/SoundSynth.h` | Generated wind, impacts and drops |
 | Loudness | `audio/LoudnessMeter.h` | Measures loudness (BS.1770) and true peak |
 | Output | `audio/AudioOutput.h` | Opens the sound device and reopens it after a loss |
@@ -31,6 +32,30 @@ A sound with a position is announced to the spatializer one game update before i
 heard, so walls already muffle its first sample. It therefore starts one update late and
 loses nothing from its beginning. Interface and music sounds skip the spatializer and
 start at once.
+
+## What the world asks for
+
+`UpdateFrameAudio` reads the state each frame and asks for these events. `sound_events.json`
+is empty until the owner approves sounds; until then the older recordings play. Once the
+engine has an event, the older recording for it stays silent, so nothing plays twice.
+
+| Source | Events | Follows |
+|---|---|---|
+| Player step, landing, jump | The surface's `footstep` or `impact` event, plus `step_walk`, `land_hard` and similar | Contact tick, speed, gait, wetness |
+| Player slide | The surface's `scrape` event | Speed, while on the ground |
+| Climbing, ladder | `climb_move`, `ladder_move` | Speed |
+| Breath | `body_breath` | Stamina below half |
+| Animal step | The surface's `footstep` event, or `step_wade` | Each foot that lands |
+| Wind, rain | `wind_open`, `wind_sheltered`, `rain_open`, `rain_sheltered` | Weather, shared by how open the place is |
+| Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
+| Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
+| Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time |
+| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse` | Fuel, embers, rain |
+
+The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
+events come from `data/common/physical_materials.json`. A surface without a material there
+makes no engine sound and is logged once as `Sound left out`. Grass, deepslate and lumin
+crystal have none yet.
 
 ## Event file
 
