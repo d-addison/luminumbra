@@ -381,9 +381,12 @@ KitBrowser::Part(const std::string& key, const std::string& part, const std::str
     if (kit == kits.end() || kit->second.pin != pin)
         return std::nullopt;
     const auto entry = kit->second.manifest.parts.find(part);
-    if (entry == kit->second.manifest.parts.end() || !entry->second.prop)
+    if (entry == kit->second.manifest.parts.end())
         return std::nullopt;
-    const auto& prop = *entry->second.prop;
+    const auto& known = entry->second.prop;
+    if (!known)
+        return std::nullopt;
+    const auto& prop = *known;
     // The preview places with this seed too.
     return KitPlacement{
         key,

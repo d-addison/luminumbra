@@ -197,7 +197,8 @@ TEST_F(LiveCombatTest, ASwingHitsAndPushesTheOtherPlayerOnly) {
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
     EXPECT_NE(Melee(1).phase, body::MeleePhase::Ready);
     const auto hit = Hit();
-    ASSERT_TRUE(hit);
+    if (!hit)
+        FAIL() << "nobody was hit";
     EXPECT_EQ(hit->id.target, SessionBodyKey(2));
     EXPECT_EQ(hit->defense, body::Defense::Open);
     EXPECT_GT(hit->impulse_mm_s[2], 0);
@@ -231,7 +232,8 @@ TEST_F(LiveCombatTest, AnEarlyGuardBlocks) {
     ASSERT_NE(Melee(2).guard, 0u);
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
     const auto hit = Hit();
-    ASSERT_TRUE(hit);
+    if (!hit)
+        FAIL() << "nobody was hit";
     EXPECT_EQ(hit->defense, body::Defense::Block);
 }
 
