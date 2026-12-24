@@ -2698,6 +2698,10 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
         return SessionModuleResult::Ok;
     }
     const auto component_ids = found->components;
+    // A background save or world preparation can still validate with these codecs.
+    if (std::ranges::any_of(component_ids,
+                            [&](const auto& id) { return schedule.components.InUse(id); }))
+        return SessionModuleResult::Busy;
     candidate.erase(found);
     // Removing tasks can only break an edge that another module declared.
     if (schedule.Compile(candidate) != ScheduleResult::Ok) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <memory>
 #include <utility>
 
 namespace Luminumbra {
@@ -77,12 +78,23 @@ ComponentResult ComponentRegistry::Add(std::span<const ComponentCodec> codecs) {
     std::ranges::sort(candidate, {}, &ComponentCodec::id);
     if (std::ranges::adjacent_find(candidate, {}, &ComponentCodec::id) != candidate.end())
         return ComponentResult::Duplicate;
+    auto leases = m_leases;
+    for (const auto& codec : codecs)
+        leases.emplace(codec.id, std::make_shared<const int>(0));
     m_codecs = std::move(candidate);
+    m_leases = std::move(leases);
     return ComponentResult::Ok;
 }
 
 void ComponentRegistry::Remove(std::string_view id) {
     std::erase_if(m_codecs, [&](const ComponentCodec& codec) { return codec.id == id; });
+    if (const auto found = m_leases.find(id); found != m_leases.end())
+        m_leases.erase(found);
+}
+
+bool ComponentRegistry::InUse(std::string_view id) const noexcept {
+    const auto found = m_leases.find(id);
+    return found != m_leases.end() && found->second.use_count() > 1;
 }
 
 const ComponentCodec* ComponentRegistry::Find(std::string_view id) const noexcept {

@@ -289,6 +289,12 @@ TEST_F(ModuleComponentTest, SessionRefusesDuplicateAndInvalidComponents) {
               SessionModuleResult::InvalidComponent);
     EXPECT_EQ(session.RegisteredComponents().Schema(), "camp.warmth@1 required\n");
 
+    {
+        // A worker that prepares a world can still call the codec, so it must stay loaded.
+        const auto preparing = session.CaptureWorldPreparationOptions();
+        EXPECT_EQ(session.UnregisterModule("camp"), SessionModuleResult::Busy);
+        EXPECT_FALSE(session.RegisteredComponents().empty());
+    }
     ASSERT_EQ(session.UnregisterModule("camp"), SessionModuleResult::Ok);
     EXPECT_TRUE(session.RegisteredComponents().empty());
     EXPECT_EQ(session.RegisterModule("other", Module({Codec(values, "camp.warmth")})),

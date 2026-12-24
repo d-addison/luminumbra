@@ -100,7 +100,8 @@ struct SessionModule {
 
 enum class SessionModuleResult {
     Ok,
-    // A simulation tick or command callback is running.
+    // A simulation tick or command callback is running, or a background save or world
+    // preparation still uses the module's components. Try again later.
     Busy,
     InvalidModule,
     DuplicateModule,

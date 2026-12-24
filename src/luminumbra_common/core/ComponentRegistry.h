@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <entt/entity/fwd.hpp>
+#include <functional>
+#include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -81,6 +84,9 @@ public:
     // All or nothing: a refused codec leaves the registry as it was.
     [[nodiscard]] ComponentResult Add(std::span<const ComponentCodec> codecs);
     void Remove(std::string_view id);
+    // Whether a copy of this registry still holds the codec. A save or a world preparation
+    // can call it from a worker then, so its module must stay loaded.
+    [[nodiscard]] bool InUse(std::string_view id) const noexcept;
     bool operator==(const ComponentRegistry&) const = default;
     [[nodiscard]] bool empty() const noexcept {
         return m_codecs.empty();
@@ -110,6 +116,8 @@ public:
 private:
     [[nodiscard]] const ComponentCodec* Find(std::string_view id) const noexcept;
     std::vector<ComponentCodec> m_codecs;
+    // One per codec, shared by every copy that holds it.
+    std::map<std::string, std::shared_ptr<const int>, std::less<>> m_leases;
 };
 
 // Little-endian, no padding:
