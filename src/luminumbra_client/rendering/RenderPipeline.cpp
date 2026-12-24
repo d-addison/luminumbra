@@ -6033,6 +6033,11 @@ bool RenderPipeline::load_skinned_texture_sets(const std::vector<SkinnedTextureF
     return m_scene_textures.load_skinned_texture_sets(sets);
 }
 
+namespace {
+// The generated leaf sprays under a name that no mesh has, so a kit cannot replace them.
+constexpr const char* kLeafSprayKey = "procgen://leaf_spray";
+} // namespace
+
 void RenderPipeline::register_static_model_textures() {
     // Data-driven: data/models/trees/tree_textures.json maps each part mesh to its
     // albedo/normal/surface .ltex files, or to the name of an engine-generated texture
@@ -6086,12 +6091,23 @@ void RenderPipeline::register_static_model_textures() {
             tex.retentionMask = m.value("retention_mask", false);
             tex.seasonRamp = SeasonRamp::Parse(m);
             m_staticModelTextures[mesh] = tex;
+            if (m.value("generated", std::string{}) == "leaf_spray")
+                m_staticModelTextures[kLeafSprayKey] = tex;
         }
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",
                              m_staticModelTextures.size());
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN("tree_textures.json parse failed: {}", e.what());
     }
+}
+
+bool RenderPipeline::share_leaf_texture(const std::string& mesh_path) {
+    const auto* leaves = static_model_tex(kLeafSprayKey);
+    if (!leaves)
+        return false;
+    const StaticModelTex shared = *leaves; // Inserting may move the source.
+    m_staticModelTextures.insert_or_assign(mesh_path, shared);
+    return true;
 }
 
 void RenderPipeline::load_material_texture_lut() {
