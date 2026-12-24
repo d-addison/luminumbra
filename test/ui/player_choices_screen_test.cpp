@@ -131,8 +131,32 @@ TEST_F(PlayerChoicesScreenTest, OnlyWorldTypesWithAPresetAreOffered) {
     EXPECT_EQ(offered, files);
     EXPECT_FALSE(offered.contains("desert"));
     EXPECT_FALSE(offered.contains("frozen"));
-    // The gentle or survival choice goes here.
-    EXPECT_NE(page->GetElementById("world_rules_row"), nullptr);
+}
+
+TEST_F(PlayerChoicesScreenTest, ANewWorldHasWildfireOnlyWhenChosen) {
+    auto* page = Open("world_creation");
+    ASSERT_NE(page, nullptr);
+    auto* rules = page->GetElementById("world_rules_row");
+    ASSERT_NE(rules, nullptr);
+    auto* wildfire =
+        dynamic_cast<Rml::ElementFormControlSelect*>(page->GetElementById("world_wildfire"));
+    ASSERT_NE(wildfire, nullptr);
+    EXPECT_TRUE(rules->Contains(wildfire));
+    EXPECT_FALSE(ui_->GetWorldCreationPreviewState().wildfire) << "off unless chosen";
+    wildfire->SetValue("on");
+    bool allowed = false;
+    ui_->SetWorldCreationCallback([&](const std::string&,
+                                      const std::string&,
+                                      const std::string&,
+                                      const std::vector<Luminumbra::Client::WorldGenParam>&) {
+        allowed = ui_->GetWorldCreationPreviewState().wildfire;
+    });
+    auto* create = page->GetElementById("create_btn");
+    ASSERT_NE(create, nullptr);
+    create->Click();
+    EXPECT_TRUE(allowed) << "the page is still readable when the world is requested";
+    wildfire->SetValue("off");
+    EXPECT_FALSE(ui_->GetWorldCreationPreviewState().wildfire);
 }
 
 TEST_F(PlayerChoicesScreenTest, LanguageChangesTheOpenScreenAndBack) {

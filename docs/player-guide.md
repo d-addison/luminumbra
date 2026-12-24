@@ -18,7 +18,9 @@ than the source: check the release notes for the version you run.
 
 Choose **New World** in the main menu, name it and pick a world type (Hills,
 Lake, Mountains, Forest, Plains, Towering peaks, Caverns, Dense caverns or Smooth
-mountains, plus any presets you saved). Play is single-player:
+mountains, plus any presets you saved). **Wildfire** is off unless you turn it on
+here: with it on, lightning can set plants on fire, wind spreads the fire and rain
+puts it out. Play is single-player:
 the client has no way to host or join a game. **Planned:** multiplayer in the
 client.
 

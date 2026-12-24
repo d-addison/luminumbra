@@ -64,7 +64,7 @@ public:
     // Ground this wet, 0..1000, neither catches fire nor keeps burning.
     static constexpr std::uint32_t kSoakedMilli = 500;
     static constexpr std::uint32_t kScanTicks = 5;
-    // How long a dead plant stands before it sprouts again: one day.
+    // How long a dead plant stands before it sprouts again: 20 minutes at 30 Hz.
     static constexpr std::uint32_t kRegrowTicks = 36'000;
     static constexpr std::uint64_t kOutbreakTicks = 1'800;
 

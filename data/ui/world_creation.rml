@@ -56,9 +56,18 @@
                         </select>
                     </div>
 
-                    <!-- Rules of the new world (gentle or survival) go here, as one form-group
-                         like Landscape above. Empty, so it takes no space. -->
-                    <div id="world_rules_row"></div>
+                    <!-- Rules of the new world, one form-group each. A gentle or survival
+                         choice goes first, above Wildfire. -->
+                    <div id="world_rules_row">
+                        <div class="form-group">
+                            <label for="world_wildfire">Wildfire</label>
+                            <select id="world_wildfire" name="world_wildfire" class="form-control">
+                                <option value="off" selected>Off</option>
+                                <option value="on">On</option>
+                            </select>
+                            <p class="text-secondary">When on, lightning can set plants on fire, wind spreads it and sick plants can die. Rain puts fires out.</p>
+                        </div>
+                    </div>
 
                     <!-- Curated presets start with neutral knobs. The host applies
                          their response curves before advanced overrides. -->

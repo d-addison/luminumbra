@@ -184,6 +184,7 @@ public:
         std::string worldType = "default";
         std::string seed;
         std::vector<WorldGenParam> params;
+        bool wildfire = false; // the rule of the new world
         int pane_x = 0;
         int pane_y = 0;
         int pane_w = 0;

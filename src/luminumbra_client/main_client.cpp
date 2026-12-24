@@ -2763,6 +2763,7 @@ int main(int argc, char* argv[]) {
         std::string world_type;
         std::vector<Luminumbra::Client::WorldGenParam> params;
         std::string id;
+        bool wildfire = false; // the rule of a created world
     };
     Luminumbra::Client::WorldEntry<EntryRequest> world_entry;
     // GLFW callbacks cannot capture main's locals. These point to the entry
@@ -4001,12 +4002,14 @@ int main(int argc, char* argv[]) {
                 const std::vector<Luminumbra::Client::WorldGenParam>& params) {
                 const Luminumbra::Client::Attribution::PhaseScope callback_phase(
                     Luminumbra::Client::Attribution::Phase::WorldCreateCallback);
-                world_entry.request(EntryRequest{.create = true,
-                                                 .name = name,
-                                                 .seed = seed,
-                                                 .world_type = type,
-                                                 .params = params,
-                                                 .id = {}});
+                world_entry.request(
+                    EntryRequest{.create = true,
+                                 .name = name,
+                                 .seed = seed,
+                                 .world_type = type,
+                                 .params = params,
+                                 .id = {},
+                                 .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire});
             });
         g_uiManager->SetServerBrowser(
             [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
@@ -5854,6 +5857,19 @@ int main(int argc, char* argv[]) {
                     return WorldEntryResult::Pending;
                 }
                 activate_loaded_world();
+                // A created world starts without wildfire. The rule applies from its first tick.
+                if (request.create && request.wildfire) {
+                    const auto rule = gameSession->SubmitCommand(
+                        "danger.wildfire 1",
+                        {Luminumbra::Commands::EntryPoint::Console,
+                         Luminumbra::Commands::Authority::Authoritative});
+                    if (rule.status != Luminumbra::Commands::Status::Queued &&
+                        rule.status != Luminumbra::Commands::Status::Ok) {
+                        LUMINUMBRA_CORE_ERROR("Wildfire stays off: {}", rule.message);
+                        if (g_uiManager)
+                            g_uiManager->ShowMessage("Wildfire could not be turned on.");
+                    }
+                }
                 if (benchmark_v4 && request.create)
                     benchmark_created_world_id = gameSession->GetMetadata().worldId;
                 entry_artifacts.release();
