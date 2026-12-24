@@ -7,8 +7,10 @@
 #include <string>
 #include <utility>
 
+#include "core/EngineVersion.h"
 #include "systems/WeatherSystem.h"
 #include "world/GameSession.h"
+#include "world/SurfaceWorkBudget.h"
 
 namespace Luminumbra::Replay {
 
