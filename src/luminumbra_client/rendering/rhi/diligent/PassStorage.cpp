@@ -384,6 +384,7 @@ void PassStorage::release(TargetHandle target) {
         return;
     handles_.retire(target);
     images_.erase(target);
+    raster_.drop_target(target);
 }
 
 void PassStorage::release(GeometryHandle mesh) {

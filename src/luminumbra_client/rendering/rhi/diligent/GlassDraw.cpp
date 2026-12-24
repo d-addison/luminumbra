@@ -47,6 +47,11 @@ const FullscreenDevice::GlassImages* FullscreenDevice::glass_images(TargetHandle
     return lookup(glass_, handle);
 }
 
+// The images of glass belong to its target.
+void FullscreenDevice::drop_target(TargetHandle target) {
+    std::erase_if(glass_, [&](const auto& known) { return known.handle == target; });
+}
+
 bool FullscreenDevice::plan_glass(const GlassAccum& draw, Program& program, Steps& steps) {
     const auto* target = glass_images(draw.targets, draw.extent);
     const auto* depth = images_.find(draw.depth);

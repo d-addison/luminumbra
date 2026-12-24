@@ -31,6 +31,7 @@ public:
                              std::uint32_t vertex_count,
                              std::span<const std::uint32_t> indices) = 0;
     virtual void drop_mesh(GeometryHandle mesh) = 0;
+    virtual void drop_target(TargetHandle target) = 0;
     virtual bool
     bind_commands(BufferHandle handle, GeometryHandle mesh, std::span<const ArrayRange> ranges) = 0;
     virtual bool bind_commands(BufferHandle handle,

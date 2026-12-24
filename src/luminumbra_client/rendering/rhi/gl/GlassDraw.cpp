@@ -7,6 +7,7 @@
 #include "../../RenderInputs.h"
 #include "../../Shader.h"
 #include "../DrawResources.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "GlassRevealTarget.h"
 #include "LegacyLabels.h"
@@ -351,7 +352,9 @@ GlassTargets::~GlassTargets() {
 }
 
 void GlassTargets::reset() {
-    if (handle_)
+    if (auto* device = PassResources::owner(handle_))
+        device->release(std::exchange(handle_, {}));
+    else if (handle_)
         glass_targets().retire(std::exchange(handle_, {}));
     offer_ = {};
     incomplete_.reset();
@@ -363,6 +366,13 @@ bool GlassTargets::borrowed() const {
 }
 
 bool GlassTargets::create(RenderResourceRegistry& resources, const LitScene& scene, Extent extent) {
+    if (auto* device = PassResources::current()) {
+        // The device adds images of its own at the first draw, which also checks the scene.
+        if (attempted() || !extent.width || !extent.height || !scene.depth || !scene.opaque)
+            return false;
+        handle_ = device->create_open_target();
+        return static_cast<bool>(handle_);
+    }
     constexpr auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
     const auto depth = Resources::name(resources, scene.depth);
     const auto opaque = Resources::sampled_name(resources, scene.opaque, ViewDimension::Image2D);

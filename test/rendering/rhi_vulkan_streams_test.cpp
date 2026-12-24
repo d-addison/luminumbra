@@ -2,12 +2,14 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/rendering/passes/DecalBoxPass.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
+#include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "rendering/rhi/FoliageDraw.h"
 #include "rendering/rhi/ParticleDraw.h"
+#include "rendering/rhi/SceneStorage.h"
 #include "rendering/rhi/WaterDraw.h"
 #include "rendering/rhi/WaterfallDraw.h"
 #include "synthetic_mesh_fixture.h"
@@ -374,5 +376,46 @@ TEST_F(RhiVulkanStreams, StampsDecalsFromItsOwnAtlas) {
     decals.execute(context, scene, glm::mat4(1));
     EXPECT_EQ(decals.stats().drawn, 0u) << "its images are gone";
     decals.reset_shader();
+}
+
+TEST_F(RhiVulkanStreams, DrawsGlassAgainAfterItsImagesWereMadeAnew) {
+    using Rhi::StorageFormat;
+    auto& device_images = *Rhi::PassResources::current();
+    Rhi::SceneStorage quads(*registry);
+    ASSERT_TRUE(quads.init_screen_quad());
+    const auto depth =
+        Rhi::create_depth(*registry, "lighting_depth", {wide, high}, "lighting.depth");
+    ASSERT_TRUE(depth);
+    lit = image<Half>("lit", StorageFormat::RGBA16F, {{}}, wide, high);
+    target = device_images.create_target({{&lit, 1}, {}, depth});
+    ASSERT_TRUE(target);
+    // An empty scene, as the lighting pass gets it.
+    draw_scene();
+    ASSERT_TRUE(Rhi::current_device().graphics().copy_depth(
+        {*registry, pass.gbuffer().target, target, {wide, high}, {wide, high}}, false));
+    const auto opaque = image<Half>("opaque", StorageFormat::RGBA16F, {{}}, wide, high);
+    context.fullscreen = {{target, lit, opaque, depth}, {}, quads.screen()};
+    context.prev_view_proj = context.view = context.projection = glm::mat4(1);
+
+    GlassOitPass glass;
+    ASSERT_TRUE(glass.prewarm(context, LUMINUMBRA_SOURCE_ROOT));
+    for (const float x : {-.5f, .5f}) {
+        SCOPED_TRACE(x);
+        GlassPaneItem pane;
+        pane.model = glm::scale(glm::translate(glm::mat4(1), {x, -.5f, .5f}), glm::vec3(.5f, 1, 1));
+        const std::vector panes{pane};
+        const GlassOitPassInput drawn{&panes, quads.glass(), LUMINUMBRA_SOURCE_ROOT, {}};
+        ASSERT_TRUE(device_images.clear(lit, 0));
+        glass.execute_accum(context, drawn);
+        glass.execute_resolve(context, drawn);
+        const auto [left, right] = covered<Half>(lit);
+        EXPECT_GT(x < 0 ? left : right, 20u) << draws->last_refusal();
+        EXPECT_EQ(x < 0 ? right : left, 0u);
+        // As after a new window size.
+        glass.destroy_targets();
+        EXPECT_FALSE(glass.has_targets());
+    }
+    glass.destroy();
+    quads.destroy();
 }
 } // namespace

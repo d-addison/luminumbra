@@ -447,6 +447,7 @@ private:
                      std::uint32_t vertex_count,
                      std::span<const std::uint32_t> indices) override;
     void drop_mesh(GeometryHandle mesh) override;
+    void drop_target(TargetHandle target) override;
     void drop_commands(BufferHandle handle) override;
     bool keep_ground(GeometryHandle mesh, std::uint32_t vertices, std::uint32_t indices) override;
     bool fill_ground(GeometryHandle mesh,
