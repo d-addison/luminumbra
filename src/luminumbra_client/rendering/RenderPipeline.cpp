@@ -1,5 +1,6 @@
 #include "RenderPipeline.h"
 #include "Canopy.h"
+#include "CanopySurface.h"
 #include "CelestialBodyModel.h" //  Tier 1: the celestial-body seam
 #include "DiagnosticDrawTable.h"
 #include "DiagnosticReadback.h"
@@ -72,6 +73,8 @@
 #include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
+#include "rendering/kit/KitTexture.h"
+#include "rendering/rhi/gl/KitTexture.h"
 #include "rendering/rhi/gl/LegacyResources.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi/DrawResources.h"
@@ -323,6 +326,7 @@ void RenderPipeline::set_canopy(Canopy tree) {
     Canopy::CheckForest(forest);
     m_canopies = forest;
     m_canopiesFromKit = false;
+    m_canopyPages.clear();
 }
 
 void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit,
@@ -348,6 +352,7 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
     m_replacedCanopies = std::move(m_canopies);
     m_canopies = std::move(ordered);
     m_canopiesFromKit = true;
+    m_canopyPages.clear();
 }
 
 void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
@@ -364,6 +369,53 @@ void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
     Canopy::CheckForest(ordered);
     m_canopies = std::move(ordered);
     m_canopiesFromKit = false;
+    m_canopyPages.clear();
+}
+
+void RenderPipeline::set_canopy_pages(std::vector<CanopyPage> pages) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    m_canopyPages = std::move(pages);
+}
+
+std::vector<std::pair<std::string, StaticModelTex>> RenderPipeline::install_canopy_pages() {
+    std::vector<std::pair<std::string, StaticModelTex>> replaced;
+    if (m_canopyPages.empty())
+        return replaced;
+    // Colour keeps its cutout alpha and all three share one block format, so BC7 or nothing.
+    auto support = Rhi::Gl::KitTextureSupport();
+    support.bc1 = support.bc5 = false;
+    constexpr auto kinds =
+        std::to_array({Kit::MapKind::Color, Kit::MapKind::Normal, Kit::MapKind::Orm});
+    std::vector<std::pair<std::string, StaticModelTex>> next;
+    for (const auto& page : m_canopyPages) {
+        std::array<StaticTexture, 3> maps;
+        for (std::size_t map = 0; map < maps.size(); ++map) {
+            maps[map] = Kit::Transcode(page.maps[map], kinds[map], support);
+            if (maps[map].mips.empty() || maps[map].mips.front().width > CanopyPage::kMaxSide)
+                throw std::runtime_error("surface page " + page.material + " has a bad image");
+        }
+        const auto key = Canopy::Key(page.role);
+        const auto uploaded = m_scene_textures.upload_model_page(maps);
+        StaticModelTex tex;
+        if (const auto* engine = static_model_tex(key))
+            tex = *engine;
+        tex.albedoLayer = tex.normalLayer = tex.surfaceLayer = 0;
+        tex.alphaTest = page.alphaTest;
+        tex.doubleSided = page.doubleSided;
+        tex.metallicFactor = 1.0f;
+        tex.retentionMask = false;
+        tex.maps = uploaded.maps;
+        tex.mapNames = uploaded.names;
+        tex.meanRoughness = uploaded.roughness;
+        tex.leafLight = glm::vec4(page.transmittedTint, page.transmittedLight);
+        next.emplace_back(key, tex);
+    }
+    for (auto& [key, tex] : next) {
+        replaced.emplace_back(key, m_staticModelTextures[key]);
+        m_staticModelTextures[key] = tex;
+    }
+    return replaced;
 }
 
 std::vector<std::string> RenderPipeline::canopy_parts() const {
@@ -546,6 +598,13 @@ bool RenderPipeline::startup(u32 screen_width,
         if (m_staticModelContentEnabled) {
             // Qualify every authored mesh chain against its pinned cameras,
             // even when only one representative will be resident.
+            std::vector<std::pair<std::string, StaticModelTex>> engine;
+            std::string refused;
+            try {
+                engine = install_canopy_pages();
+            } catch (const std::exception& e) {
+                refused = std::string("tree surface refused: ") + e.what();
+            }
             const auto refusal = [&]() -> std::string {
                 for (const auto& tree : m_canopies) {
                     auto ia = BakeCanopyAtlas(*tree, TreeMaterials(*this));
@@ -556,11 +615,16 @@ bool RenderPipeline::startup(u32 screen_width,
                 }
                 return {};
             };
-            auto refused = refusal();
+            if (refused.empty())
+                refused = refusal();
             // A kit tree cannot stop the client: keep the engine's trees and report it.
             if (!refused.empty() && m_canopiesFromKit) {
                 m_canopyRefusal = std::exchange(refused, {});
                 m_canopies = std::move(m_replacedCanopies);
+                m_scene_textures.release_model_pages();
+                m_canopyPages.clear();
+                for (auto& [key, tex] : engine)
+                    m_staticModelTextures[key] = std::move(tex);
                 refused = refusal();
             }
             m_replacedCanopies.clear();
@@ -4967,10 +5031,12 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     pool.small_gpu = m_texture_pool.small_gpu;
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
-    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0);
+    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0) +
+                      m_scene_textures.model_page_bytes();
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
-        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first);
+        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first) +
+                      m_scene_textures.model_page_bytes();
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
         } catch (const std::exception& e) {

@@ -2893,9 +2893,11 @@ int main(int argc, char* argv[]) {
         if (const auto refusal = g_app.kits.Load(root_dir, &InstalledKitPacks);
             game_asset_startup_error.empty())
             game_asset_startup_error = refusal;
-        if (auto& trees = g_app.kits.Content().trees)
+        if (auto& trees = g_app.kits.Content().trees) {
             renderPipeline.set_canopy_variants(
                 trees->kit, trees->anchor, std::move(trees->variants));
+            renderPipeline.set_canopy_pages(std::move(trees->pages));
+        }
         renderPipeline.set_world_static_draws(g_app.kits.HasDraws());
         // Before any world opens: the drawn kit rocks also block.
         gameSession->SetRockFieldSource(

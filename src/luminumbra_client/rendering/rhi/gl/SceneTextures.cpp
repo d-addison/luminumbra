@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <glad/glad.h>
 #include <istream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 
@@ -363,6 +364,97 @@ void SceneTextures::init_static_model_texture_array() {
         res);
 }
 
+SceneTextures::ModelPage
+SceneTextures::upload_model_page(const std::array<StaticTexture, 3>& maps) {
+    constexpr auto kinds = std::to_array<const char*>({"albedo", "normal", "surface"});
+    const Gl::TextureUnpack unpack;
+    float anisotropy = 1.0f;
+    if (GLAD_GL_VERSION_4_6 ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE)
+        anisotropy = Gl::query_max_texture_anisotropy(8.0f);
+    ModelPage page;
+    const auto index = m_modelPages.size() / maps.size();
+    for (std::size_t map = 0; map < maps.size(); ++map) {
+        const auto& texture = maps[map];
+        const bool blocks = texture.storage == StaticStorage::Bc7;
+        const bool srgb = texture.encoding == StaticEncoding::Srgb;
+        if (texture.mips.empty() || (!blocks && texture.storage != StaticStorage::Rgba8) ||
+            srgb != (map == 0))
+            throw std::invalid_argument("unsupported model page storage");
+        auto& owned = m_modelPages.emplace_back();
+        glGenTextures(1, &owned.name);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, owned.name);
+        const auto key = "static_model_page" + std::to_string(index) + "_" + kinds[map];
+        Gl::label_gl_object(GL_TEXTURE, owned.name, key.c_str());
+        for (std::size_t i = 0; i < texture.mips.size(); ++i) {
+            const auto& mip = texture.mips[i];
+            const auto level = static_cast<GLint>(i);
+            const auto w = static_cast<GLsizei>(mip.width);
+            const auto h = static_cast<GLsizei>(mip.height);
+            if (blocks)
+                glCompressedTexImage3D(GL_TEXTURE_2D_ARRAY,
+                                       level,
+                                       srgb ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM
+                                            : GL_COMPRESSED_RGBA_BPTC_UNORM,
+                                       w,
+                                       h,
+                                       1,
+                                       0,
+                                       static_cast<GLsizei>(mip.rgba8.size()),
+                                       mip.rgba8.data());
+            else
+                glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                             level,
+                             srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+                             w,
+                             h,
+                             1,
+                             0,
+                             GL_RGBA,
+                             GL_UNSIGNED_BYTE,
+                             mip.rgba8.data());
+            owned.bytes += mip.rgba8.size();
+        }
+        const auto last = static_cast<GLint>(texture.mips.size()) - 1;
+        repeat_with_mips();
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, last);
+        Gl::set_bound_texture_array_anisotropy(anisotropy);
+        if (map == 2) {
+            std::array<unsigned char, 4> mean{};
+            glGetTexImage(GL_TEXTURE_2D_ARRAY, last, GL_RGBA, GL_UNSIGNED_BYTE, mean.data());
+            page.roughness = static_cast<float>(mean[1]) / 255.0f;
+        }
+        // Block formats have no separate sRGB entry. Both take one byte per texel.
+        const auto format = blocks ? StorageFormat::BC7Unorm
+                            : srgb ? StorageFormat::RGBA8Srgb
+                                   : StorageFormat::RGBA8Unorm;
+        m_render_registry.track_texture_allocation(
+            key,
+            owned.name,
+            array_description(texture.mips.front().width, 1, format),
+            static_cast<u32>(texture.mips.size()));
+        page.names[map] = owned.name;
+        page.maps[map] = Gl::Resources::import_texture(
+            m_render_registry, key, owned.name, ViewDimension::Array2D);
+    }
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    return page;
+}
+
+void SceneTextures::release_model_pages() {
+    for (auto& map : m_modelPages)
+        Gl::Resources::destroy_tracked_texture(m_render_registry, map.name);
+    m_modelPages.clear();
+}
+
+std::size_t SceneTextures::model_page_bytes() const {
+    std::size_t bytes = 0;
+    for (const auto& map : m_modelPages)
+        bytes += map.bytes;
+    return bytes;
+}
+
 bool SceneTextures::load_static_model_texture_set(const std::filesystem::path& albedo_path,
                                                   const std::filesystem::path& normal_path,
                                                   const std::filesystem::path& surface_path,
@@ -572,7 +664,7 @@ std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip)
 }
 
 std::size_t SceneTextures::static_model_texture_bytes() const {
-    std::size_t bytes = 0;
+    std::size_t bytes = model_page_bytes();
     const auto model_array = array_description(
         kStaticModelTextureResolution, kStaticModelTextureLayers, StorageFormat::RGBA8Unorm);
     for (const GLuint texture :
@@ -594,7 +686,7 @@ std::size_t SceneTextures::texture_count() const {
                                        m_staticModelNormalArray,
                                        m_staticModelSurfaceArray});
     return static_cast<std::size_t>(std::ranges::count_if(arrays, [](u32 id) { return id != 0; })) +
-           (m_field ? 1u : 0u);
+           m_modelPages.size() + (m_field ? 1u : 0u);
 }
 
 TextureHandle SceneTextures::model_albedo() const {
@@ -718,6 +810,7 @@ void Gl::Resources::destroy_tracked_texture(RenderResourceRegistry& registry, u3
 }
 
 void SceneTextures::destroy() {
+    release_model_pages();
     for (auto* texture : {&m_terrainTextureArray,
                           &m_terrainNormalArray,
                           &m_terrainRoughnessArray,

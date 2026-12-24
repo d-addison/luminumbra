@@ -4,6 +4,7 @@
 #include "app/WorldContentKit.h"
 #include "luminumbra_common/world/RockField.h"
 #include "rendering/Canopy.h"
+#include "rendering/CanopySurface.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/WorldKitDraws.h"
 
@@ -33,6 +34,8 @@ struct WorldKitContent {
         WorldContentKit kit;
         std::string anchor;
         std::vector<Rendering::Canopy> variants; // One, or three to five.
+        // One for each mesh role, or empty for the engine's bark and leaves.
+        std::vector<Rendering::CanopyPage> pages;
     };
 
     std::optional<WorldContentKit> cover;

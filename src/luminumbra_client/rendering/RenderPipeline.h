@@ -91,6 +91,7 @@ namespace Luminumbra::Rendering {
 enum class BodyPass;
 struct BodyViewFrame;
 struct Canopy;
+struct CanopyPage;
 struct CanopySource;
 struct TreeAtlasBake;
 struct StaticDrawSnapshot;
@@ -1924,6 +1925,9 @@ public:
                              std::vector<Canopy> trees);
     // The same replacement for trees that no kit describes, such as GenerateTrees().
     void set_canopy_variants(std::vector<Canopy> trees);
+    // The surfaces of the trees set last, one for each of their roles. Empty keeps the engine's.
+    // Every set_canopy call drops them.
+    void set_canopy_pages(std::vector<CanopyPage> pages);
     // The tree that a single-atlas diagnostic shows; null before any tree is set.
     const Canopy* canopy() const {
         return m_canopies.empty() ? nullptr : m_canopies.front().get();
@@ -1962,6 +1966,9 @@ private:
     std::vector<std::shared_ptr<const Canopy>> m_replacedCanopies;
     bool m_canopiesFromKit = false;
     std::string m_canopyRefusal;
+    std::vector<CanopyPage> m_canopyPages;
+    // Uploads the pages over the engine's tree materials, which it returns for a fallback.
+    std::vector<std::pair<std::string, StaticModelTex>> install_canopy_pages();
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
     std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
     TreeAtlasPlan m_treeAtlasPlan;

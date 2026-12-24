@@ -32,7 +32,7 @@ out VS_OUT {
     flat vec4 PropMarks;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway
-    vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
+    vec3 FarRelativeWorldPos; // ladder terrain; x is the leaf share here
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
     flat uint FarRecord;
 } vs_out;
@@ -105,7 +105,8 @@ void main()
     vs_out.Tint = aTint;
     if (u_leafRamp[0].w > 0.0)
         vs_out.Tint *= seasonTint(u_leafRamp, aInstanceMatrix[3].xz);
-    vs_out.FarRelativeWorldPos = vec3(0.0);
+    // Static draws use this lane for the leaf share that the importer keeps in the length.
+    vs_out.FarRelativeWorldPos = vec3(clamp(length(aNormal) - 1.0, 0.0, 1.0), 0.0, 0.0);
     vs_out.FarTileLocalPos = vec3(0.0);
     vs_out.FarRecord = 0u;
 
