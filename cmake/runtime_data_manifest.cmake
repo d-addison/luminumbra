@@ -14,6 +14,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/atlas_biomes.json"
     "common/atlas_content.json"
     "common/biomes.json"
+    "common/creatures/presentation.json"
     "common/creatures/species/ashen_corvid.json"
     "common/creatures/species/dusk_heron.json"
     "common/creatures/species/ember_skink.json"

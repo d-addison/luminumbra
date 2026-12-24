@@ -3158,6 +3158,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
 
     int lastMask = LodFade::steps;
     auto& reduced = m_reducedPalette;
+    std::int32_t texture_set = 0; // each set holds an albedo and a normal layer
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::SkinnedMeshComponent>(entity);
@@ -3239,6 +3240,14 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             const auto morph = DrawMorphWeights(*mesh, &player);
             const auto skeleton = reinterpret_cast<std::uintptr_t>(player.skeleton);
             shader->setVec4("u_morphWeights", morph);
+            if (stage.samples.skin && mesh_info.textureSet != texture_set) {
+                texture_set = mesh_info.textureSet;
+                const auto layer = [&](int first) { // a negative layer means none is loaded
+                    return first < 0 ? first : first + 2 * texture_set;
+                };
+                shader->setInt("u_skinnedAlbedoLayer", layer(ctx.skinned_albedo_layer));
+                shader->setInt("u_skinnedNormalLayer", layer(ctx.skinned_normal_layer));
+            }
             if (!encoder.draw_skinned({pipeline,
                                        mesh->geometry(),
                                        m_palette.handle(),

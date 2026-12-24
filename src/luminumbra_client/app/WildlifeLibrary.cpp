@@ -1,0 +1,318 @@
+#include "app/WildlifeLibrary.h"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
+#include <limits>
+#include <utility>
+
+#include <glm/gtc/type_ptr.hpp>
+#include <nlohmann/json.hpp>
+
+namespace Luminumbra::Client {
+namespace {
+namespace anim = luminumbra::animation;
+using Json = nlohmann::json;
+
+constexpr const char* kSchema = "luminumbra.creature.presentation.v1";
+
+// Collects problems with the place they were found.
+class Reader {
+public:
+    explicit Reader(std::vector<std::string>& errors)
+        : m_errors(errors) {}
+
+    void Fail(const std::string& where, const std::string& what) {
+        m_errors.push_back(std::string(kWildlifeTablePath) + ": " + where + ": " + what);
+    }
+
+    bool Object(const Json& value,
+                const std::string& where,
+                std::initializer_list<std::string_view> allowed) {
+        if (!value.is_object()) {
+            Fail(where, "must be an object");
+            return false;
+        }
+        for (const auto& [key, unused] : value.items())
+            if (std::ranges::find(allowed, key) == allowed.end())
+                Fail(where, "unknown field '" + key + "'");
+        return true;
+    }
+
+    std::string Path(const Json& row, const std::string& where, const char* key) {
+        const auto found = row.find(key);
+        if (found == row.end() || !found->is_string() || found->get<std::string>().empty()) {
+            Fail(where, std::string("missing file path '") + key + "'");
+            return {};
+        }
+        auto path = found->get<std::string>();
+        if (!path.starts_with("data/") || path.find("..") != std::string::npos ||
+            path.find('\\') != std::string::npos)
+            Fail(where, std::string("'") + key + "' must be a path below data/");
+        return path;
+    }
+
+    Vec3 Vector(const Json& row, const std::string& where, const char* key, float low, float high) {
+        const auto found = row.find(key);
+        Vec3 result(1.0f);
+        bool valid = found != row.end() && found->is_array() && found->size() == 3;
+        for (int i = 0; valid && i < 3; ++i) {
+            const auto& number = (*found)[static_cast<std::size_t>(i)];
+            valid = number.is_number();
+            if (valid)
+                result[i] = number.get<float>();
+            valid = valid && result[i] >= low && result[i] <= high;
+        }
+        if (!valid)
+            Fail(where,
+                 std::string("'") + key + "' must be three numbers from " + std::to_string(low) +
+                     " to " + std::to_string(high));
+        return result;
+    }
+
+private:
+    std::vector<std::string>& m_errors;
+};
+
+WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
+    const std::string where = "model '" + id + "'";
+    if (!read.Object(row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal"}))
+        return {};
+    return {id,
+            read.Path(row, where, "mesh"),
+            read.Path(row, where, "idle_clip"),
+            read.Path(row, where, "walk_clip"),
+            read.Path(row, where, "albedo"),
+            read.Path(row, where, "normal")};
+}
+
+WildlifeSpecies ReadSpecies(Reader& read,
+                            const std::string& id,
+                            const Json& row,
+                            const std::vector<WildlifeModel>& models) {
+    const std::string where = "species '" + id + "'";
+    WildlifeSpecies species;
+    species.id = id;
+    if (!read.Object(row, where, {"model", "scale", "tint", "gait_speed", "joints"}))
+        return species;
+    const auto name = row.find("model");
+    const auto model = name != row.end() && name->is_string()
+                           ? std::ranges::find(models, name->get<std::string>(), &WildlifeModel::id)
+                           : models.end();
+    if (model == models.end())
+        read.Fail(where, "'model' must name an entry of 'models'");
+    else
+        species.model = static_cast<std::size_t>(model - models.begin());
+    species.scale = read.Vector(row, where, "scale", 0.05f, 10.0f);
+    species.tint = read.Vector(row, where, "tint", 0.0f, 1.0f);
+    const auto speed = row.find("gait_speed");
+    if (speed == row.end() || !speed->is_number() || !(speed->get<float>() >= 0.01f))
+        read.Fail(where, "'gait_speed' must be at least 0.01");
+    else
+        species.gait_speed = speed->get<float>();
+    const auto joints = row.find("joints");
+    if (joints == row.end())
+        return species;
+    if (!joints->is_object()) {
+        read.Fail(where, "'joints' must be an object");
+        return species;
+    }
+    for (const auto& [joint, value] : joints->items()) {
+        const std::string at = where + " joint '" + joint + "'";
+        if (!read.Object(value, at, {"scale", "offset"}))
+            continue;
+        JointProportion part{joint};
+        if (value.contains("scale"))
+            part.scale = read.Vector(value, at, "scale", 0.05f, 10.0f);
+        if (value.contains("offset"))
+            part.offset = read.Vector(value, at, "offset", -10.0f, 10.0f);
+        species.joints.push_back(std::move(part));
+    }
+    return species;
+}
+
+struct Bounds {
+    Vec3 low{std::numeric_limits<float>::max()};
+    Vec3 high{std::numeric_limits<float>::lowest()};
+};
+
+Bounds PoseBounds(const anim::SkinnedMeshAsset& mesh,
+                  const anim::Skeleton& skeleton,
+                  const anim::Pose& pose) {
+    std::vector<float> palette;
+    anim::ComputeJointPalette(skeleton, pose, palette);
+    Bounds bounds;
+    for (const auto& vertex : mesh.vertices) {
+        glm::vec4 point(0.0f);
+        for (int i = 0; i < 4; ++i) {
+            const auto joint = static_cast<std::size_t>(vertex.joints[i]) * 16;
+            if (vertex.weights[i] && joint + 16 <= palette.size())
+                point += glm::make_mat4(&palette[joint]) *
+                         glm::vec4(glm::make_vec3(vertex.pos), 1.0f) *
+                         (static_cast<float>(vertex.weights[i]) / 255.0f);
+        }
+        bounds.low = glm::min(bounds.low, Vec3(point));
+        bounds.high = glm::max(bounds.high, Vec3(point));
+    }
+    return bounds;
+}
+
+// Fills the proportions and the bounds. Names each joint the rig does not have.
+void Shape(const WildlifeSpecies& row,
+           const anim::SkinnedMeshAsset& mesh,
+           WildlifeLook& look,
+           std::vector<std::string>& errors) {
+    const auto& skeleton = look.rig->skeleton;
+    auto pose = anim::MakeBindPose(skeleton);
+    Bounds bounds = PoseBounds(mesh, skeleton, pose);
+    if (!row.joints.empty()) {
+        look.proportions.resize(skeleton.joints.size());
+        for (const auto& part : row.joints) {
+            const auto joint = std::ranges::find(
+                skeleton.joints, anim::HashJointName(part.joint), &anim::SkeletonJoint::nameHash);
+            if (joint == skeleton.joints.end()) {
+                errors.push_back(std::string(kWildlifeTablePath) + ": species '" + row.id +
+                                 "': " + look.mesh + " has no joint '" + part.joint + "'");
+                continue;
+            }
+            auto& target =
+                look.proportions[static_cast<std::size_t>(joint - skeleton.joints.begin())];
+            for (int i = 0; i < 3; ++i) {
+                target.scale[i] = part.scale[i];
+                target.translation[i] = part.offset[i];
+            }
+        }
+        // Longer or shorter legs must not lift the feet or bury them.
+        const float ground = bounds.low.y;
+        auto shaped = pose;
+        ApplyProportions(look, shaped);
+        const float lift = ground - PoseBounds(mesh, skeleton, shaped).low.y;
+        for (std::size_t i = 0; i < skeleton.joints.size(); ++i)
+            if (skeleton.joints[i].parentIndex < 0)
+                look.proportions[i].translation[1] += lift;
+        ApplyProportions(look, pose);
+        bounds = PoseBounds(mesh, skeleton, pose);
+    }
+    look.centre_height = 0.5f * (bounds.low.y + bounds.high.y);
+    look.half_width = std::max(-bounds.low.x, bounds.high.x);
+}
+} // namespace
+
+void ApplyProportions(const WildlifeLook& look, anim::Pose& pose) {
+    const std::size_t count = std::min(look.proportions.size(), pose.joints.size());
+    for (std::size_t i = 0; i < count; ++i)
+        for (int axis = 0; axis < 3; ++axis) {
+            pose.joints[i].scale[axis] *= look.proportions[i].scale[axis];
+            pose.joints[i].translation[axis] += look.proportions[i].translation[axis];
+        }
+}
+
+bool ParseWildlifeTable(std::string_view text,
+                        WildlifeTable& table,
+                        std::vector<std::string>& errors) {
+    table = {};
+    const std::size_t before = errors.size();
+    Reader read(errors);
+    const auto document = Json::parse(text, nullptr, false);
+    if (document.is_discarded()) {
+        read.Fail("file", "is not valid JSON");
+        return false;
+    }
+    if (!read.Object(document, "file", {"schema", "models", "species"}))
+        return false;
+    if (document.value("schema", Json()) != Json(kSchema))
+        read.Fail("file", std::string("'schema' must be ") + kSchema);
+    const auto section = [&](const char* key) -> const Json& {
+        static const Json none = Json::object();
+        const auto found = document.find(key);
+        if (found != document.end() && found->is_object() && !found->empty())
+            return *found;
+        read.Fail("file", std::string("'") + key + "' must be an object with entries");
+        return none;
+    };
+    for (const auto& [id, row] : section("models").items())
+        table.models.push_back(ReadModel(read, id, row));
+    for (const auto& [id, row] : section("species").items())
+        table.species.push_back(ReadSpecies(read, id, row, table.models));
+    if (errors.size() == before)
+        return true;
+    table = {};
+    return false;
+}
+
+bool ReadWildlifeTable(const std::filesystem::path& root,
+                       WildlifeTable& table,
+                       std::vector<std::string>& errors) {
+    std::ifstream input(root / kWildlifeTablePath, std::ios::binary);
+    if (!input) {
+        errors.push_back("cannot open " + (root / kWildlifeTablePath).string());
+        return false;
+    }
+    const std::string text{std::istreambuf_iterator<char>(input), {}};
+    return ParseWildlifeTable(text, table, errors);
+}
+
+bool WildlifeLibrary::Load(const std::filesystem::path& root,
+                           std::span<const WildlifeKind> kinds,
+                           std::vector<std::string>& errors) {
+    *this = WildlifeLibrary{};
+    WildlifeTable table;
+    if (!ReadWildlifeTable(root, table, errors))
+        return false;
+
+    WildlifeLibrary loaded;
+    std::vector<anim::SkinnedMeshAsset> meshes(table.models.size());
+    loaded.m_rigs.resize(table.models.size());
+    // Try every file, so one report names everything that is missing.
+    bool usable = true;
+    for (std::size_t i = 0; i < table.models.size(); ++i) {
+        const auto& model = table.models[i];
+        anim::AnimClipAsset idle;
+        anim::AnimClipAsset walk;
+        const auto check = [&](bool ok, const std::string& file) {
+            if (!ok)
+                errors.push_back("cannot load " + (root / file).string());
+            usable = usable && ok;
+        };
+        check(anim::LoadSkinnedMeshAsset((root / model.mesh).string(), meshes[i]), model.mesh);
+        check(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
+        check(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
+        if (usable)
+            loaded.m_rigs[i] = {
+                anim::BuildSkeleton(meshes[i]), anim::BuildClip(idle), anim::BuildClip(walk)};
+    }
+    if (!usable)
+        return false;
+
+    for (const auto& kind : kinds) {
+        auto row = std::ranges::find(table.species, kind.name, &WildlifeSpecies::id);
+        WildlifeSpecies plain;
+        if (row == table.species.end()) {
+            errors.push_back(std::string(kWildlifeTablePath) + ": species '" + kind.name +
+                             "' has no entry; drawing it as '" + table.models.front().id + "'");
+            plain.id = kind.name;
+            plain.tint = kind.base_color;
+        }
+        const auto& source = row == table.species.end() ? plain : *row;
+        WildlifeLook look;
+        look.rig = &loaded.m_rigs[source.model];
+        look.mesh = table.models[source.model].mesh;
+        look.texture_set = static_cast<std::int32_t>(source.model);
+        look.scale = source.scale;
+        look.tint = source.tint;
+        look.gait_speed = source.gait_speed;
+        Shape(source, meshes[source.model], look, errors);
+        loaded.m_looks.emplace(kind.species_id, std::move(look));
+    }
+    *this = std::move(loaded);
+    return !empty();
+}
+
+const WildlifeLook* WildlifeLibrary::Find(std::uint16_t species_id) const {
+    const auto found = m_looks.find(species_id);
+    return found == m_looks.end() ? nullptr : &found->second;
+}
+
+} // namespace Luminumbra::Client

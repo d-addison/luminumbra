@@ -14,8 +14,8 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
-#include "app/GaitRig.h"
 #include "app/PhotoEnvironment.h"
+#include "app/WildlifeLibrary.h"
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
@@ -328,10 +328,10 @@ struct ProfileFlyState {
     std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 
-// One-time live-world dressing state. Skeleton and clip addresses remain
+// One-time live-world dressing state. Skeleton, clip and look addresses remain
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
-    GaitRig wildlife; // empty until the ambient animals of normal play are loaded
+    WildlifeLibrary wildlife; // empty until the ambient animals of normal play are loaded
     bool dispatched = false;
 };
 

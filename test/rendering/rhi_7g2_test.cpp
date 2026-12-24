@@ -271,6 +271,21 @@ TEST(GBufferDraw, SkinLodSwitchesGeometryAndUploadsOnlyRetainedMatrices) {
     }
 }
 
+TEST(CreatureTextures, EachModelSamplesItsOwnPair) {
+    luminumbra_shieldrt::HiddenGlContext context("creature-textures");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output);
+    // frame() expects this colour. Only the second pair has it now.
+    constexpr Color expected{88, 172, 224, 255};
+    glTextureSubImage3D(
+        scene.skin, 0, 0, 0, 2, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, expected.data());
+    scene.ctx.skinned_albedo_layer = 0;
+    scene.entities.get<Components::SkinnedMeshComponent>(scene.visible).textureSet = 1;
+    scene.frame("second_pair", false, false, false, -1);
+}
+
 TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
     luminumbra_shieldrt::HiddenGlContext context("creature-shadow");
     ASSERT_TRUE(context.ready()) << context.error();

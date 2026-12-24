@@ -3171,12 +3171,15 @@ int main(int argc, char* argv[]) {
             skinned_albedo_layer,
             skinned_normal_layer);
     } else if (!scenario_config.active()) {
-        const auto& wildlife = Luminumbra::Client::kWildlifeModels.front();
-        int albedo_layer = -1;
-        int normal_layer = -1;
-        if (!renderPipeline.load_skinned_texture_set(
-                root_dir / wildlife.albedo, root_dir / wildlife.normal, albedo_layer, normal_layer))
-            LUMINUMBRA_CORE_ERROR("Animals will be untextured: cannot load {}", wildlife.albedo);
+        // Table problems are reported when the library loads the same file.
+        Luminumbra::Client::WildlifeTable table;
+        std::vector<std::string> errors;
+        Luminumbra::Client::ReadWildlifeTable(root_dir, table, errors);
+        std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
+        for (const auto& model : table.models)
+            sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+        if (!renderPipeline.load_skinned_texture_sets(sets))
+            LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
     }
     // The GLFW callbacks (app/InputCallbacks.cpp) reach their state through
     // the window user pointer: the app context plus the core singletons that
@@ -6848,10 +6851,17 @@ int main(int argc, char* argv[]) {
                         // One-time skinned rig load (file IO — never the slow part). The
                         // wildlife placements are only computed when the rig is usable.
                         if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
-                            pending->wildlife_ok = Luminumbra::Client::LoadWildlifeRig(
-                                root_dir,
-                                Luminumbra::Client::kWildlifeModels.front(),
-                                g_app.worldDressing.wildlife);
+                            // Living animals point into the library: load it only once.
+                            auto& library = g_app.worldDressing.wildlife;
+                            std::vector<std::string> errors;
+                            pending->wildlife_ok =
+                                !library.empty() ||
+                                Luminumbra::Client::LoadWildlife(
+                                    root_dir, g_app.hud.creatureSpecies, library, errors);
+                            for (const auto& error : errors)
+                                LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
+                            if (!pending->wildlife_ok)
+                                LUMINUMBRA_CORE_ERROR("No animals will appear");
                         }
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
@@ -7269,8 +7279,7 @@ int main(int argc, char* argv[]) {
                     //  re-bake the creature markers from the live (just-ticked) positions
                     // so the ecology timelapse shows them actually moving each frame.
                     // Animals of normal play; empty in scenarios, which own their creatures.
-                    const bool ambient_wildlife =
-                        !g_app.worldDressing.wildlife.skeleton.joints.empty();
+                    const bool ambient_wildlife = !g_app.worldDressing.wildlife.empty();
                     if (g_app.capture.timelapse_creatures || ambient_wildlife) {
                         // Newborn offspring start bodyless; give them avatar bodies so they
                         // collide with the terrain (no more walking through mountains).

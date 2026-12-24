@@ -5,14 +5,14 @@
 // position, a save or a world hash.
 
 #include "../../../include/luminumbra/core/Types.h"
-#include "app/GaitRig.h"
-#include "app/WildlifeAssets.h"
+#include "app/WildlifeLibrary.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -33,8 +33,11 @@ class GameSession;
 
 namespace Luminumbra::Client {
 
-// False, with an error naming each file that did not load, when the rig is unusable.
-bool LoadWildlifeRig(const std::filesystem::path& root, const WildlifeModel& model, GaitRig& rig);
+// Loads the models of every registered species. See WildlifeLibrary::Load.
+bool LoadWildlife(const std::filesystem::path& root,
+                  const luminumbra::ai::CreatureSpeciesRegistry& species,
+                  WildlifeLibrary& library,
+                  std::vector<std::string>& errors);
 
 // Speeds in metres per second. The gap between the first two stops an animal
 // that hovers around one speed from flickering between clips.
@@ -44,7 +47,7 @@ inline constexpr float kClipBlendSeconds = 0.25f;
 
 // Client-only drawing state of one animal.
 struct WildlifeMotion {
-    const GaitRig* rig = nullptr;
+    const WildlifeLook* look = nullptr;
     Vec3 last_position{0.0f}; // simulated position seen last frame
     Vec3 drawn_position{0.0f};
     Vec2 velocity{0.0f}; // smoothed x/z velocity
@@ -57,18 +60,18 @@ struct WildlifeMotion {
     bool placed = false;
 };
 
-// Gives an animal its mesh, species tint and clips. `phase` in [0, 1) staggers
+// Gives an animal its species' mesh, tint, build and clips. `phase` in [0, 1) staggers
 // the clips so a herd does not move in step.
 void AttachWildlifeModel(entt::registry& registry,
                          entt::entity entity,
                          const luminumbra::ai::CreatureSpecies& species,
-                         const GaitRig& rig,
+                         const WildlifeLibrary& library,
                          float phase);
 
 // Attaches a model to each living newborn that has none. Returns how many.
 std::size_t DressNewbornWildlife(entt::registry& registry,
                                  const luminumbra::ai::CreatureSpeciesRegistry& species,
-                                 const GaitRig& rig);
+                                 const WildlifeLibrary& library);
 
 // Call once per frame after the simulation. Picks idle or walk from the speed the
 // animal really moves at, turns it to face its path, and lays the dead down.

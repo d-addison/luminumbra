@@ -1,6 +1,7 @@
 // How animals and ants look in normal play: clip choice, facing, newborns, the
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
+#include "../support/UniqueTempPath.h"
 #include "app/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -9,11 +10,15 @@
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
 
+#include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -34,23 +39,31 @@ const std::filesystem::path& SourceRoot() {
 class WildlifePresentation : public ::testing::Test {
 protected:
     void SetUp() override {
-        ASSERT_TRUE(LoadWildlifeRig(SourceRoot(), kWildlifeModels.front(), rig));
         std::vector<std::string> errors;
         species.LoadFromDirectory(SourceRoot() / "data/common/creatures/species", errors);
         ASSERT_GT(species.size(), 0u);
+        ASSERT_TRUE(LoadWildlife(SourceRoot(), species, library, errors));
+        ASSERT_TRUE(errors.empty()) << errors.front();
+    }
+
+    // The species drawn at the model's own size.
+    const luminumbra::ai::CreatureSpecies& Plain() const {
+        return *species.FindByName("grovestrider");
+    }
+    const WildlifeLook& Look(const char* id) const {
+        return *library.Find(species.FindByName(id)->species_id());
     }
 
     entt::entity AddCreature() {
         const auto entity = registry.create();
-        registry.emplace<C::CreatureComponent>(entity).species_id =
-            species.all().front().species_id();
+        registry.emplace<C::CreatureComponent>(entity).species_id = Plain().species_id();
         registry.emplace<C::TransformComponent>(entity).position = Vec3(4.0f, 2.0f, 6.0f);
         return entity;
     }
 
     entt::entity AddDressed() {
         const auto entity = AddCreature();
-        AttachWildlifeModel(registry, entity, species.all().front(), rig, 0.25f);
+        AttachWildlifeModel(registry, entity, Plain(), library, 0.25f);
         return entity;
     }
 
@@ -71,7 +84,7 @@ protected:
         Walk(entity, velocity, frames, [] {});
     }
 
-    GaitRig rig;
+    WildlifeLibrary library;
     luminumbra::ai::CreatureSpeciesRegistry species;
     entt::registry registry;
 };
@@ -85,13 +98,159 @@ Vec3 DrawnPoint(const entt::registry& registry, entt::entity entity, Vec3 local)
 }
 } // namespace
 
-TEST(WildlifeRigLoad, ReportsAnUnusableRigInsteadOfReturningAPartialOne) {
-    GaitRig rig;
-    WildlifeModel model = kWildlifeModels.front();
-    EXPECT_FALSE(LoadWildlifeRig(SourceRoot() / "no-such-root", model, rig));
-    model.walk_clip = "data/models/creatures/grovestrider/missing.lanim";
-    EXPECT_FALSE(LoadWildlifeRig(SourceRoot(), model, rig));
-    EXPECT_TRUE(rig.skeleton.joints.empty());
+namespace {
+std::string TableText() {
+    std::ifstream input(SourceRoot() / kWildlifeTablePath);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
+std::string Joined(const std::vector<std::string>& errors) {
+    std::string all;
+    for (const auto& error : errors)
+        all += error + "\n";
+    return all;
+}
+
+// A runtime root whose table is `text`, with the real models behind it.
+class TableRoot {
+public:
+    explicit TableRoot(const std::string& text)
+        : m_dir("wildlife-", ".root") {
+        namespace fs = std::filesystem;
+        const auto table = m_dir.Path() / kWildlifeTablePath;
+        fs::create_directories(table.parent_path());
+        fs::create_directories(m_dir.Path() / "data/models");
+        fs::copy(SourceRoot() / "data/models/creatures",
+                 m_dir.Path() / "data/models/creatures",
+                 fs::copy_options::recursive);
+        std::ofstream(table) << text;
+    }
+    const std::filesystem::path& Path() const {
+        return m_dir.Path();
+    }
+
+private:
+    Luminumbra::TestSupport::ScopedTempFile m_dir;
+};
+} // namespace
+
+TEST(WildlifeTableText, NamesEveryProblem) {
+    const auto valid = nlohmann::json::parse(TableText());
+    WildlifeTable table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ParseWildlifeTable(valid.dump(), table, errors)) << Joined(errors);
+    EXPECT_EQ(table.species.size(), valid["species"].size());
+
+    const auto refuses = [&](auto change, const std::string& where, const std::string& what) {
+        auto broken = valid;
+        change(broken);
+        errors.clear();
+        EXPECT_FALSE(ParseWildlifeTable(broken.dump(), table, errors)) << what;
+        EXPECT_TRUE(table.models.empty());
+        EXPECT_NE(Joined(errors).find(where), std::string::npos) << Joined(errors);
+        EXPECT_NE(Joined(errors).find(what), std::string::npos) << Joined(errors);
+    };
+    const std::string heron = "species 'dusk_heron'";
+    refuses([](auto& t) { t["schema"] = "v0"; }, "file", "'schema'");
+    refuses([](auto& t) { t.erase("models"); }, "file", "'models'");
+    refuses([](auto& t) { t["models"]["grovestrider"].erase("walk_clip"); },
+            "model 'grovestrider'",
+            "'walk_clip'");
+    refuses([](auto& t) { t["models"]["grovestrider"]["mesh"] = "data/../x"; },
+            "model 'grovestrider'",
+            "'mesh'");
+    refuses([](auto& t) { t["species"]["dusk_heron"]["model"] = "none"; }, heron, "'model'");
+    refuses([](auto& t) { t["species"]["dusk_heron"]["scale"] = {1, 0, 1}; }, heron, "'scale'");
+    refuses([](auto& t) { t["species"]["dusk_heron"].erase("tint"); }, heron, "'tint'");
+    refuses([](auto& t) { t["species"]["dusk_heron"]["gait_speed"] = 0; }, heron, "'gait_speed'");
+    refuses([](auto& t) { t["species"]["dusk_heron"]["colour"] = 1; }, heron, "'colour'");
+    errors.clear();
+    EXPECT_FALSE(ParseWildlifeTable("{", table, errors));
+    EXPECT_NE(Joined(errors).find("not valid JSON"), std::string::npos);
+}
+
+TEST_F(WildlifePresentation, AMissingEntryIsNamedAndStillDrawn) {
+    auto text = nlohmann::json::parse(TableText());
+    text["species"].erase("tide_grazer");
+    text["species"]["dusk_heron"]["joints"]["wing"] = {{"scale", {1, 1, 1}}};
+    const TableRoot root(text.dump());
+    WildlifeLibrary partial;
+    std::vector<std::string> errors;
+    EXPECT_TRUE(LoadWildlife(root.Path(), species, partial, errors));
+    EXPECT_NE(Joined(errors).find("species 'tide_grazer' has no entry"), std::string::npos);
+    EXPECT_NE(Joined(errors).find("no joint 'wing'"), std::string::npos);
+    EXPECT_EQ(errors.size(), 2u);
+    const auto& kind = *species.FindByName("tide_grazer");
+    const auto* look = partial.Find(kind.species_id());
+    ASSERT_NE(look, nullptr);
+    EXPECT_FLOAT_EQ(look->tint.b, kind.base_color[2]);
+}
+
+TEST_F(WildlifePresentation, AMissingModelFileLeavesTheLibraryEmpty) {
+    auto text = nlohmann::json::parse(TableText());
+    text["models"]["grovestrider"]["walk_clip"] = "data/models/creatures/missing.lanim";
+    const TableRoot root(text.dump());
+    std::vector<std::string> errors;
+    EXPECT_FALSE(LoadWildlife(root.Path(), species, library, errors));
+    EXPECT_TRUE(library.empty());
+    EXPECT_NE(Joined(errors).find("missing.lanim"), std::string::npos);
+    errors.clear();
+    EXPECT_FALSE(LoadWildlife(SourceRoot() / "no-such-root", species, library, errors));
+    EXPECT_NE(Joined(errors).find(kWildlifeTablePath), std::string::npos);
+}
+
+TEST_F(WildlifePresentation, EverySpeciesStandsOnTheGroundWithItsOwnBuild) {
+    WildlifeTable table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ReadWildlifeTable(SourceRoot(), table, errors));
+    for (const auto& model : table.models) {
+        luminumbra::animation::SkinnedMeshAsset mesh;
+        ASSERT_TRUE(luminumbra::animation::LoadSkinnedMeshAsset(
+            (SourceRoot() / model.mesh).string(), mesh));
+        EXPECT_LE(mesh.indices.size() / 3, kWildlifeTriangleBudget) << model.id;
+    }
+
+    // Height, length and leg share of the drawn animal, from a joint-tracked corner.
+    struct Build {
+        std::string id;
+        Vec3 size;
+        Vec3 tint;
+    };
+    std::vector<Build> builds;
+    for (const auto& kind : species.all()) {
+        SCOPED_TRACE(kind.id);
+        const auto entity = registry.create();
+        registry.emplace<C::TransformComponent>(entity);
+        AttachWildlifeModel(registry, entity, kind, library, 0.0f);
+        UpdateWildlifePresentation(registry, kFrame);
+        const auto& look = Look(kind.id.c_str());
+        luminumbra::animation::SkinnedMeshAsset mesh;
+        ASSERT_TRUE(
+            luminumbra::animation::LoadSkinnedMeshAsset((SourceRoot() / look.mesh).string(), mesh));
+        const auto& palette = registry.get<AnimationPlayerComponent>(entity).palette;
+        Vec3 low(1e9f);
+        Vec3 high(-1e9f);
+        for (const auto& vertex : mesh.vertices) {
+            const auto joint = static_cast<std::size_t>(vertex.joints[0]) * 16; // rigid boxes
+            const Vec3 at = DrawnPoint(registry,
+                                       entity,
+                                       Vec3(glm::make_mat4(&palette[joint]) *
+                                            glm::vec4(glm::make_vec3(vertex.pos), 1.0f)));
+            low = glm::min(low, at);
+            high = glm::max(high, at);
+        }
+        EXPECT_NEAR(low.y, 0.0f, 0.05f);
+        builds.push_back({kind.id, high - low, look.tint});
+        EXPECT_EQ(registry.get<C::SkinnedMeshComponent>(entity).textureSet, look.texture_set);
+    }
+    for (std::size_t a = 0; a < builds.size(); ++a)
+        for (std::size_t b = a + 1; b < builds.size(); ++b) {
+            const Vec3 ratio = glm::abs(glm::log(builds[a].size / builds[b].size));
+            EXPECT_GT(std::max({ratio.x, ratio.y, ratio.z}), 0.15f)
+                << builds[a].id << " and " << builds[b].id << " have the same build";
+            EXPECT_GT(glm::distance(builds[a].tint, builds[b].tint), 0.08f)
+                << builds[a].id << " and " << builds[b].id << " have the same colour";
+        }
 }
 
 TEST_F(WildlifePresentation, PicksTheClipFromSpeedAndBlendsBetweenThem) {
@@ -137,7 +296,7 @@ TEST_F(WildlifePresentation, WalkingAnimatesTheLegsAndFacesThePath) {
     const auto entity = AddDressed();
     Walk(entity, Vec2(1.0f, 0.0f), 90);
     const auto before = registry.get<AnimationPlayerComponent>(entity).palette;
-    ASSERT_EQ(before.size(), rig.skeleton.joints.size() * 16);
+    ASSERT_EQ(before.size(), Look("grovestrider").rig->skeleton.joints.size() * 16);
     Walk(entity, Vec2(1.0f, 0.0f), 12);
     const auto& after = registry.get<AnimationPlayerComponent>(entity).palette;
     float moved = 0.0f;
@@ -199,13 +358,12 @@ TEST_F(WildlifePresentation, DressesOnlyLivingNewborns) {
     registry.emplace<luminumbra::ai::ReproductionBorn>(dead);
     registry.emplace<C::MortalComponent>(dead).dead = 1;
     const auto other = AddCreature(); // a creature some other system owns
-    EXPECT_EQ(DressNewbornWildlife(registry, species, rig), 1u);
+    EXPECT_EQ(DressNewbornWildlife(registry, species, library), 1u);
     ASSERT_TRUE((registry.all_of<C::SkinnedMeshComponent, WildlifeMotion>(newborn)));
-    EXPECT_EQ(registry.get<C::SkinnedMeshComponent>(newborn).meshPath,
-              kWildlifeModels.front().mesh);
+    EXPECT_EQ(registry.get<C::SkinnedMeshComponent>(newborn).meshPath, Look("grovestrider").mesh);
     EXPECT_FALSE(registry.all_of<C::SkinnedMeshComponent>(dead));
     EXPECT_FALSE(registry.all_of<C::SkinnedMeshComponent>(other));
-    EXPECT_EQ(DressNewbornWildlife(registry, species, rig), 0u);
+    EXPECT_EQ(DressNewbornWildlife(registry, species, library), 0u);
     UpdateWildlifePresentation(registry, kFrame);
     EXPECT_FALSE(registry.get<AnimationPlayerComponent>(newborn).palette.empty());
 }

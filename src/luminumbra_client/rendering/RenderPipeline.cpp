@@ -6860,18 +6860,20 @@ void RenderPipeline::init_terrain_textures() {
                          m_terrainRoughnessValid);
 }
 
-void RenderPipeline::init_skinned_texture_array() {
+void RenderPipeline::init_skinned_texture_array(int set_count) {
     // UV-mapped skinned-mesh texture array. Two
-    // layers (0 = albedo, 1 = tangent-space normal). The engine allocates the
+    // layers per set (even = albedo, odd = tangent-space normal). The engine allocates the
     // array with a flat fallback so a skinned mesh is always drawable; the
     // actual texture set is supplied later by the caller via
     // load_skinned_texture_set, which reads paths from GAME data (the
     // scenario harness pulls them from the creature archetype JSON). No
     // creature/asset path is named in engine source.
     const int res = kSkinnedTextureResolution;
-    constexpr int layer_count = 2;
+    const int layer_count = 2 * std::max(set_count, 1);
 
-    glGenTextures(1, &m_skinnedTextureArray);
+    // Growing respecifies the same name, so handles held elsewhere stay valid.
+    if (m_skinnedTextureArray == 0)
+        glGenTextures(1, &m_skinnedTextureArray);
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
     label_gl_object(GL_TEXTURE, m_skinnedTextureArray, "skinned.texture_array");
@@ -6886,9 +6888,9 @@ void RenderPipeline::init_skinned_texture_array() {
                  GL_UNSIGNED_BYTE,
                  nullptr);
 
-    // Flat fallback: layer 0 mid-grey albedo, layer 1 up-normal.
+    // Flat fallback: mid-grey albedo, up-normal.
     for (int i = 0; i < layer_count; ++i) {
-        const bool is_normal = (i == 1);
+        const bool is_normal = (i % 2 == 1);
         std::vector<unsigned char> fill(static_cast<size_t>(res) * res * 4u);
         for (size_t p = 0; p < static_cast<size_t>(res) * res; ++p) {
             if (is_normal) {
@@ -6936,37 +6938,9 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
     }
     const int res = kSkinnedTextureResolution;
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
-
-    struct SetLayer {
-        const std::filesystem::path& path;
-        int layer;
-    };
-    const std::array<SetLayer, 2> set = {{{albedo_path, 0}, {normal_path, 1}}};
-    bool albedo_ok = false;
-    for (const auto& s : set) {
-        if (s.path.empty())
-            continue;
-        LtexCpuImage img;
-        if (load_ltex_cpu_image(s.path, img) && img.width == static_cast<uint32_t>(res) &&
-            img.height == static_cast<uint32_t>(res) && img.channels == 4u) {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            s.layer,
-                            static_cast<GLsizei>(img.width),
-                            static_cast<GLsizei>(img.height),
-                            1,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            img.bytes.data());
-            if (s.layer == 0)
-                albedo_ok = true;
-        } else {
-            LUMINUMBRA_CORE_WARN("Skinned texture set: failed to load '{}', keeping flat fallback.",
-                                 s.path.string());
-        }
-    }
+    const bool albedo_ok = !albedo_path.empty() && upload_skinned_texture(albedo_path, 0);
+    if (!normal_path.empty())
+        upload_skinned_texture(normal_path, 1);
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
@@ -6979,6 +6953,46 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
                          res,
                          res);
     return albedo_ok;
+}
+
+bool RenderPipeline::load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets) {
+    if (sets.empty())
+        return false;
+    init_skinned_texture_array(static_cast<int>(sets.size()));
+    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    bool loaded = true;
+    int layer = 0;
+    for (const auto& set : sets) {
+        loaded &= upload_skinned_texture(set.albedo, layer++);
+        loaded &= upload_skinned_texture(set.normal, layer++);
+    }
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    return loaded;
+}
+
+// The array must be bound; the caller rebuilds the mips once for all layers.
+bool RenderPipeline::upload_skinned_texture(const std::filesystem::path& path, int layer) {
+    constexpr auto res = static_cast<uint32_t>(kSkinnedTextureResolution);
+    LtexCpuImage img;
+    if (!load_ltex_cpu_image(path, img) || img.width != res || img.height != res ||
+        img.channels != 4u) {
+        LUMINUMBRA_CORE_WARN("Skinned texture set: failed to load '{}', keeping flat fallback.",
+                             path.string());
+        return false;
+    }
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
+                    0,
+                    0,
+                    0,
+                    layer,
+                    static_cast<GLsizei>(img.width),
+                    static_cast<GLsizei>(img.height),
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    img.bytes.data());
+    return true;
 }
 
 void RenderPipeline::init_static_model_texture_array() {

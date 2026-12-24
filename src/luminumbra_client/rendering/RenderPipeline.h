@@ -2039,7 +2039,8 @@ private:
     // Allocates the skinned texture array with flat fallback layers (mid-grey
     // albedo / up-normal) so the skinned mesh is always drawable even before a
     // texture set is loaded.
-    void init_skinned_texture_array();
+    void init_skinned_texture_array(int set_count = 1);
+    bool upload_skinned_texture(const std::filesystem::path& path, int layer);
     // Accessor for GBufferPass (friend) skinned-pass binding.
 public:
     u32 skinned_texture_array() const {
@@ -2061,6 +2062,14 @@ public:
                                   const std::filesystem::path& normal_path,
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
+    struct SkinnedTextureFiles {
+        std::filesystem::path albedo;
+        std::filesystem::path normal;
+    };
+    // Loads one pair per model: set i fills layers 2i and 2i + 1, which
+    // SkinnedMeshComponent::textureSet selects. Returns false if any file did not
+    // load; its layer keeps the flat fallback.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     // ---  static-model UV texture lane ---
     // A dedicated GL_TEXTURE_2D_ARRAY (separate from the 256x256 skinned/creature

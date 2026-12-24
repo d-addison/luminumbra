@@ -64,6 +64,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 4541,
+      "license": "MIT",
+      "path": "data/common/creatures/presentation.json",
+      "sha256": "73e3b05a1a9d02600beecaacc7d353202aa0a3e51a01ec4c3493225ca42a004b",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 225,
       "license": "MIT",
       "path": "data/common/creatures/species/ashen_corvid.json",

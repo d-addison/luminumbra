@@ -1,6 +1,5 @@
 #include "app/WildlifePresentation.h"
 
-#include "core/Log.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/ai/DecompositionSystem.h"
@@ -34,13 +33,7 @@ constexpr float kPositionSmoothing = 0.05f;
 // Farther than any animal walks in one frame: a respawn or a restored save.
 constexpr float kTeleportDistance = 3.0f;
 constexpr float kTurnRate = 6.0f; // radians per second
-// Ground speed at which the walk clip's feet do not slide: a 0.6 m leg swings
-// 50 degrees in 0.4 s (tools/generate_grovestrider_gltf.py).
-constexpr float kWalkClipSpeed = 1.3f;
 constexpr float kFallSeconds = 0.6f;
-// Body centre height and half width of the placeholder, for lying on its side.
-constexpr float kBodyHeight = 0.85f;
-constexpr float kBodyHalfWidth = 0.35f;
 
 float YawOf(const Quat& rotation) {
     const Vec3 forward = rotation * Vec3(0.0f, 0.0f, 1.0f);
@@ -85,13 +78,14 @@ void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
             std::atan2(motion.velocity.x, motion.velocity.y) - motion.yaw, glm::two_pi<float>());
         motion.yaw += std::clamp(turn, -kTurnRate * dt, kTurnRate * dt);
     }
-    const float rate = std::clamp(speed / (kWalkClipSpeed * std::max(scale, 0.1f)), 0.6f, 2.5f);
-    motion.idle_time = Wrapped(motion.idle_time + dt, motion.rig->idle.duration);
-    motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.rig->walk.duration);
+    const float rate =
+        std::clamp(speed / (motion.look->gait_speed * std::max(scale, 0.1f)), 0.6f, 2.5f);
+    motion.idle_time = Wrapped(motion.idle_time + dt, motion.look->rig->idle.duration);
+    motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.look->rig->walk.duration);
 }
 
 void SampleGait(const WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
-    const auto& rig = *motion.rig;
+    const auto& rig = *motion.look->rig;
     const auto sample = [&](const anim::AnimationClip& clip, double time) {
         return anim::SamplePose(rig.skeleton, clip, static_cast<float>(time));
     };
@@ -103,22 +97,25 @@ void SampleGait(const WildlifeMotion& motion, anim::AnimationPlayerComponent& pl
         player.pose = anim::BlendPoses(sample(rig.idle, motion.idle_time),
                                        sample(rig.walk, motion.walk_time),
                                        motion.walk_weight);
+    ApplyProportions(*motion.look, player.pose);
     anim::ComputeJointPalette(rig.skeleton, player.pose, player.palette);
 }
 
 // The renderer draws translate(position) * rotation * drawOffset * scale. Undo the
 // simulated rotation so the drawn pose replaces it without writing it.
 Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& transform, float sink) {
+    const WildlifeLook& look = *motion.look;
+    const Vec3 scale = transform.scale * look.scale;
     const float roll = motion.fallen * glm::half_pi<float>();
     const float tipped = std::sin(roll);
     Mat4 drawn = glm::translate(Mat4(1.0f), motion.drawn_position - transform.position);
     drawn = glm::rotate(drawn, motion.yaw, Vec3(0.0f, 1.0f, 0.0f));
     drawn = glm::translate(drawn,
-                           Vec3(kBodyHeight * transform.scale.y * tipped,
-                                kBodyHalfWidth * transform.scale.x * (tipped - 2.0f * sink),
+                           Vec3(look.centre_height * scale.y * tipped,
+                                look.half_width * scale.x * (tipped - 2.0f * sink),
                                 0.0f));
     drawn = glm::rotate(drawn, roll, Vec3(0.0f, 0.0f, 1.0f));
-    return glm::mat4_cast(glm::inverse(transform.rotation)) * drawn;
+    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale);
 }
 
 // --- Ants ---
@@ -150,51 +147,48 @@ void AppendOctahedron(AntMesh& mesh,
 }
 } // namespace
 
-bool LoadWildlifeRig(const std::filesystem::path& root, const WildlifeModel& model, GaitRig& rig) {
-    anim::SkinnedMeshAsset mesh;
-    anim::AnimClipAsset idle;
-    anim::AnimClipAsset walk;
-    // Try every file, so one report names everything that is missing.
-    bool loaded = true;
-    const auto report = [&](bool ok, const char* file) {
-        if (!ok)
-            LUMINUMBRA_CORE_ERROR("No animals will appear: cannot load {}", (root / file).string());
-        loaded = loaded && ok;
-    };
-    report(anim::LoadSkinnedMeshAsset((root / model.mesh).string(), mesh), model.mesh);
-    report(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
-    report(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
-    if (loaded)
-        rig = {anim::BuildSkeleton(mesh), anim::BuildClip(idle), anim::BuildClip(walk)};
-    return loaded;
+bool LoadWildlife(const std::filesystem::path& root,
+                  const luminumbra::ai::CreatureSpeciesRegistry& species,
+                  WildlifeLibrary& library,
+                  std::vector<std::string>& errors) {
+    std::vector<WildlifeKind> kinds;
+    for (const auto& kind : species.all())
+        kinds.push_back({kind.species_id(),
+                         kind.id,
+                         Vec3(kind.base_color[0], kind.base_color[1], kind.base_color[2])});
+    return library.Load(root, kinds, errors);
 }
 
 void AttachWildlifeModel(entt::registry& registry,
                          entt::entity entity,
                          const luminumbra::ai::CreatureSpecies& species,
-                         const GaitRig& rig,
+                         const WildlifeLibrary& library,
                          float phase) {
+    const WildlifeLook* look = library.Find(species.species_id());
+    if (!look)
+        return; // the library holds every registered species
     C::SkinnedMeshComponent mesh;
-    mesh.meshPath = WildlifeModelFor(species.species_id()).mesh;
+    mesh.meshPath = look->mesh;
     mesh.materialId = 3u;
-    mesh.tintR = species.base_color[0];
-    mesh.tintG = species.base_color[1];
-    mesh.tintB = species.base_color[2];
+    mesh.tintR = look->tint.r;
+    mesh.tintG = look->tint.g;
+    mesh.tintB = look->tint.b;
+    mesh.textureSet = look->texture_set;
     registry.emplace<C::SkinnedMeshComponent>(entity, std::move(mesh));
 
     // No clip on the player: the simulation tick must not advance or resample it.
     // UpdateWildlifePresentation writes the pose.
-    registry.emplace<anim::AnimationPlayerComponent>(entity).skeleton = &rig.skeleton;
+    registry.emplace<anim::AnimationPlayerComponent>(entity).skeleton = &look->rig->skeleton;
 
     auto& motion = registry.emplace<WildlifeMotion>(entity);
-    motion.rig = &rig;
-    motion.idle_time = static_cast<double>(phase * rig.idle.duration);
-    motion.walk_time = static_cast<double>(phase * rig.walk.duration);
+    motion.look = look;
+    motion.idle_time = static_cast<double>(phase * look->rig->idle.duration);
+    motion.walk_time = static_cast<double>(phase * look->rig->walk.duration);
 }
 
 std::size_t DressNewbornWildlife(entt::registry& registry,
                                  const luminumbra::ai::CreatureSpeciesRegistry& species,
-                                 const GaitRig& rig) {
+                                 const WildlifeLibrary& library) {
     std::vector<entt::entity> newborns;
     for (const auto entity :
          registry
@@ -209,7 +203,7 @@ std::size_t DressNewbornWildlife(entt::registry& registry,
         if (!kind)
             continue;
         const float phase = static_cast<float>(entt::to_entity(entity) % 16u) / 16.0f;
-        AttachWildlifeModel(registry, entity, *kind, rig, phase);
+        AttachWildlifeModel(registry, entity, *kind, library, phase);
         ++dressed;
     }
     return dressed;
