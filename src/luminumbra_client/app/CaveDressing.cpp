@@ -211,10 +211,11 @@ Cluster Bind(const World::CaveRoute& route,
     result.anchor = mount.point;
     std::vector<std::shared_ptr<const Rendering::StaticMaterial>> materials;
     for (const auto& glb : item->second.lodGlbs) {
-        const auto found = assets.models.find(glb);
-        Require(found != assets.models.end() && found->second && !found->second->draws.empty(),
+        const auto geometry = assets.models.find(glb);
+        Require(geometry != assets.models.end() && geometry->second &&
+                    !geometry->second->draws.empty(),
                 "missing cave geometry");
-        const auto& source = *found->second;
+        const auto& source = *geometry->second;
         materials.push_back(source.draws.front().material);
         for (const auto& draw : source.draws) {
             Require(draw.material && draw.mesh && box.contains(draw),

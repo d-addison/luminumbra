@@ -358,7 +358,7 @@ struct HookedModule {
     std::string name;
     std::vector<std::string>* log = nullptr;
     bool succeeds = true;
-    Weights weights;
+    Weights weights{};
     GameSession* session = nullptr;
     SessionModuleResult nested = SessionModuleResult::Ok;
     int seen = 0;
@@ -428,9 +428,9 @@ TEST(SessionModules, ServicesVersionsAndHooksFollowTheDeclaredDependencies) {
         // The core schedule does not see modules without tasks.
         EXPECT_EQ(session.GetSimulationScheduleTraceHash(), TraceHash(CoreTick(), 1));
     }
-    EXPECT_EQ(log,
-              (std::vector<std::string>{
-                  "start rules", "start scoring", "stop scoring", "stop rules"}))
+    EXPECT_EQ(
+        log,
+        (std::vector<std::string>{"start rules", "start scoring", "stop scoring", "stop rules"}))
         << "destroying the session stops each module once, users first";
 }
 
@@ -450,8 +450,7 @@ TEST(SessionModules, AFailedStartLeavesNoTaskCommandOrServiceBehind) {
     ASSERT_NO_FATAL_FAILURE(Tick(session));
     EXPECT_TRUE(state.task_ticks.empty());
     EXPECT_EQ(session.GetSimulationScheduleTraceHash(), TraceHash(CoreTick(), 1));
-    EXPECT_NE(session.SubmitCommand("game.add 1", kAuthoritative).status,
-              Commands::Status::Queued);
+    EXPECT_NE(session.SubmitCommand("game.add 1", kAuthoritative).status, Commands::Status::Queued);
 
     rules.succeeds = true;
     ASSERT_EQ(session.RegisterModule("rules", module()), SessionModuleResult::Ok);

@@ -278,7 +278,7 @@ Look View(const MeshPayload& mesh,
         const auto hi = glm::min(glm::ceil(glm::max(a, glm::max(b, c))), glm::vec2(kLookSide - 1));
         for (int y = static_cast<int>(lo.y); y <= static_cast<int>(hi.y); ++y)
             for (int x = static_cast<int>(lo.x); x <= static_cast<int>(hi.x); ++x) {
-                const glm::vec2 p(x + .5f, y + .5f);
+                const glm::vec2 p(static_cast<float>(x) + .5f, static_cast<float>(y) + .5f);
                 const float wb = ((p.x - a.x) * (c.y - a.y) - (p.y - a.y) * (c.x - a.x)) / twice;
                 const float wc = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / twice;
                 const float wa = 1 - wb - wc;
@@ -427,7 +427,8 @@ TEST(GeneratedBushes, FarMeshesKeepTheSizeAndLightOfTheNearOne) {
             std::array<double, kBushMeshLevels> area{}, light{};
             for (std::size_t level = 0; level < kBushMeshLevels; ++level)
                 for (int step = 0; step < 8; ++step) {
-                    const auto look = View(Bushes()[p][level], leaves, sun, step * .785f);
+                    const auto look =
+                        View(Bushes()[p][level], leaves, sun, static_cast<float>(step) * .785f);
                     area[level] += look.area;
                     light[level] += look.light * look.area;
                 }

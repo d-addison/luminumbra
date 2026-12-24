@@ -771,8 +771,8 @@ bool ServerWorldRunner::Boot() {
         m_session->SetReplicatedSimulationAnchors(std::move(simulation_anchors));
         m_session->ConfigureOwnerContinuation(
             m_avatars,
-            static_cast<std::uint32_t>(m_config.session_host ? m_avatars.size()
-                                                             : m_config.avatar_count),
+            m_config.session_host ? static_cast<std::uint32_t>(m_avatars.size())
+                                  : static_cast<std::uint32_t>(m_config.avatar_count),
             m_config.moving_anchor,
             m_config.water_smoke);
         if (!m_avatars.empty()) {

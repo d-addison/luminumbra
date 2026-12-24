@@ -1025,8 +1025,10 @@ using Luminumbra::World::RockShapes;
 RockShapes TestRocks() {
     body::RockShape shape;
     shape.part = "slab";
-    shape.solids.push_back(
-        {.kind = body::RockSolid::Kind::Box, .center = {0, 1, 0}, .half_extents = {1, 1, 0.5f}});
+    shape.solids.push_back({.kind = body::RockSolid::Kind::Box,
+                            .center = {0, 1, 0},
+                            .half_extents = {1, 1, 0.5f},
+                            .points = {}});
     shape.bottom = 0;
     shape.height = 2;
     return std::make_shared<const std::vector<body::RockShape>>(std::vector{shape});
@@ -1298,8 +1300,12 @@ TEST(KitRocks, GameSolidsComeFirstAndKeysStaySorted) {
 TEST(KitRocks, EveryProxyShapeBecomesASolid) {
     using Kind = body::RockSolid::Kind;
     const std::vector<body::RockSolid> solids{
-        {.kind = Kind::Sphere, .center = {0, 1, 0}, .radius = 1},
-        {.kind = Kind::Capsule, .center = {0, 1.5f, 0}, .radius = 0.5f, .half_height = 1},
+        {.kind = Kind::Sphere, .center = {0, 1, 0}, .radius = 1, .points = {}},
+        {.kind = Kind::Capsule,
+         .center = {0, 1.5f, 0},
+         .radius = 0.5f,
+         .half_height = 1,
+         .points = {}},
         {.kind = Kind::Hull, .points = {{-1, 0, -1}, {1, 0, -1}, {0, 0, 1}, {0, 2, 0}}},
         // Flat: Jolt refuses the hull, so its bounding box stands in.
         {.kind = Kind::Hull, .points = {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}}}};

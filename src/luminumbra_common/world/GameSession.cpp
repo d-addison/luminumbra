@@ -8669,6 +8669,7 @@ RuntimeCheckpoint::Modules(const GameSession& session, std::vector<std::string>&
             not_captured.push_back("module " + module.owner);
             continue;
         }
+        const auto& codec = *checkpoint;
         // Order matters to the simulation, so it is part of what must match. Lengths
         // keep adjacent names apart.
         std::string schedule;
@@ -8685,7 +8686,7 @@ RuntimeCheckpoint::Modules(const GameSession& session, std::vector<std::string>&
                     text(edge);
             }
         }
-        slots.push_back({module.owner, *checkpoint, Persistence::StableChecksum(schedule)});
+        slots.push_back({module.owner, codec, Persistence::StableChecksum(schedule)});
     }
     std::ranges::sort(slots, {}, &ModuleSlot::owner);
     if (session.m_scriptState)

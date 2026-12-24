@@ -603,7 +603,7 @@ struct Clock {
 
 struct Provider {
     ModuleRegistry* registry = nullptr;
-    Clock clock;
+    Clock clock{};
     bool succeeds = true;
     bool published = false;
 };
@@ -643,9 +643,9 @@ TEST(ModuleLifecycleTest, VersionsMustMatchTheMajorAndReachTheMinimum) {
         EXPECT_EQ(registry.register_module(
                       {"a.user", {}, {}, StartHook, StopHook, &user, {}, {{"z.base", needed}}}),
                   ModuleResult::Ok);
-        EXPECT_EQ(registry.register_module(
-                      {"z.base", {}, {}, StartHook, StopHook, &base, installed}),
-                  ModuleResult::Ok);
+        EXPECT_EQ(
+            registry.register_module({"z.base", {}, {}, StartHook, StopHook, &base, installed}),
+            ModuleResult::Ok);
         return registry.startup();
     };
     EXPECT_EQ(start({3, 0, 0}), ModuleResult::IncompatibleVersion);
@@ -668,24 +668,23 @@ TEST(ModuleLifecycleTest, ServicesAreTypedAndLiveOnlyWhileTheirProviderRuns) {
     ModuleRegistry registry;
     Provider provider{&registry};
     Consumer consumer{&registry};
-    ASSERT_EQ(registry.register_module(
-                  {"a.consumer",
-                   {},
-                   {"clock"},
-                   [](void* data) noexcept {
-                       auto& self = *static_cast<Consumer*>(data);
-                       self.at_start = ReadClock(*self.registry);
-                       return true;
-                   },
-                   [](void* data) noexcept {
-                       auto& self = *static_cast<Consumer*>(data);
-                       self.at_stop = ReadClock(*self.registry);
-                   },
-                   &consumer}),
+    ASSERT_EQ(registry.register_module({"a.consumer",
+                                        {},
+                                        {"clock"},
+                                        [](void* data) noexcept {
+                                            auto& self = *static_cast<Consumer*>(data);
+                                            self.at_start = ReadClock(*self.registry);
+                                            return true;
+                                        },
+                                        [](void* data) noexcept {
+                                            auto& self = *static_cast<Consumer*>(data);
+                                            self.at_stop = ReadClock(*self.registry);
+                                        },
+                                        &consumer}),
               ModuleResult::Ok);
-    ASSERT_EQ(registry.register_module(
-                  {"z.provider", {"clock"}, {}, PublishClock, nullptr, &provider}),
-              ModuleResult::Ok);
+    ASSERT_EQ(
+        registry.register_module({"z.provider", {"clock"}, {}, PublishClock, nullptr, &provider}),
+        ModuleResult::Ok);
     EXPECT_FALSE(registry.publish("clock", provider.clock)) << "the provider does not run yet";
 
     ASSERT_EQ(registry.startup(), ModuleResult::Ok);
