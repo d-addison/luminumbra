@@ -1,0 +1,209 @@
+// The session side of ServerWorldRunner: hosting players, and following a host.
+
+#include "ServerWorldRunner.h"
+
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/game/SessionWorld.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+
+#include <chrono>
+#include <exception>
+#include <thread>
+#include <utility>
+
+namespace Luminumbra::Server {
+
+struct ServerWorldRunner::SessionParts {
+    world::SessionPlayers players;
+    std::unique_ptr<world::RestoredCheckpointWorld> restored;
+    std::unique_ptr<world::WorldSessionHost> host;
+};
+
+bool ServerWorldRunner::RefuseSessionConfig() {
+    if (!m_config.session_host && !m_config.joins_session)
+        return false;
+    // Everything here is input that a joining process could not reproduce.
+    if ((m_config.session_host && m_config.joins_session) || m_config.body_plan ||
+        m_config.preset_json_override || m_config.moving_anchor || m_config.water_smoke ||
+        m_config.regional_cadence_workload || m_config.heavy_snapshot ||
+        m_config.simulation_smoke) {
+        m_bootError = "A joinable session cannot run a test workload or body plan";
+        return true;
+    }
+    if (m_config.joins_session && (m_config.avatar_count != 0 || !m_config.world_id.empty())) {
+        m_bootError = "A joining world takes its avatars and content from the host";
+        return true;
+    }
+    if (m_config.session_host &&
+        (m_config.avatar_count < 0 ||
+         static_cast<std::size_t>(m_config.avatar_count) > Net::kMaxSessionPlayers)) {
+        m_bootError = "Session avatar count exceeds its bound";
+        return true;
+    }
+    return false;
+}
+
+bool ServerWorldRunner::PrepareSession() {
+    if (m_config.register_modules && !m_config.register_modules(*m_session)) {
+        m_bootError = "Session modules refused";
+        return false;
+    }
+    if (!m_config.session_host && !m_config.joins_session)
+        return true;
+    m_parts = std::make_shared<SessionParts>();
+    if (!m_parts->players.Register(*m_session)) {
+        m_bootError = "Session player state refused";
+        return false;
+    }
+    if (m_config.joins_session)
+        m_sessionFingerprint = world::RuntimeCheckpoint::Fingerprint(*m_session);
+    return true;
+}
+
+bool ServerWorldRunner::OpenHostSession() {
+    const auto own = static_cast<std::size_t>(m_config.avatar_count);
+    const auto saved = m_avatars.size();
+    if (!m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
+        m_bootError = "The world does not hold the avatars of the session host";
+        return false;
+    }
+    m_spawnedAvatarCount = own;
+    if (saved != own)
+        LUMINUMBRA_CORE_INFO("ServerWorldRunner: removed {} avatar(s) of an earlier session.",
+                             saved - own);
+    try {
+        m_parts->host = std::make_unique<world::WorldSessionHost>(
+            *m_session, m_avatars, m_parts->players, *m_config.session_host);
+    } catch (const std::exception& error) {
+        m_bootError = error.what();
+        return false;
+    }
+    m_parts->host->on_hash = [this](std::uint64_t tick, std::uint64_t hash) {
+        if (on_session_hash)
+            on_session_hash(tick, hash);
+    };
+    m_sessionFingerprint = m_parts->host->fingerprint();
+    return true;
+}
+
+void ServerWorldRunner::StopHostSession() {
+    if (m_parts)
+        m_parts->host.reset();
+}
+
+bool ServerWorldRunner::HostsSession() const {
+    return m_parts && m_parts->host;
+}
+
+void ServerWorldRunner::MoveSessionPlayer(std::uint32_t player_id, float move_x, float move_z) {
+    m_parts->host->Move(player_id, move_x, move_z);
+}
+
+Commands::Result ServerWorldRunner::SubmitSessionCommand(std::string_view line,
+                                                         Commands::Permission permission,
+                                                         Commands::EntryPoint entry) {
+    return m_parts->host->Submit(line, permission, entry);
+}
+
+bool ServerWorldRunner::AddPlayer(std::shared_ptr<Net::ILockstepTransport> link) {
+    return HostsSession() && m_parts->host->AddPlayer(std::move(link));
+}
+
+Net::SessionJoinStatus ServerWorldRunner::SessionStatus() const {
+    return HostsSession() ? m_parts->host->status() : Net::SessionJoinStatus{};
+}
+
+ServerWorldRunner::SessionCheckpointTrace ServerWorldRunner::SessionCheckpointReport() const {
+    if (!HostsSession())
+        return {};
+    const auto& report = m_parts->host->checkpoint_report();
+    return {report.tick,
+            report.chunks,
+            report.captured_bytes,
+            report.transfer_bytes,
+            report.elapsed,
+            report.error};
+}
+
+std::vector<std::uint8_t> ServerWorldRunner::EncodeSessionMove(float x, float z) {
+    return world::EncodeSessionMove(x, z);
+}
+
+bool ServerWorldRunner::OpenSessionTick() {
+    if (HostsSession())
+        return m_parts->host->Open();
+    if (!m_config.joins_session)
+        return true;
+    // A joined world advances only through ApplySessionTick.
+    if (!m_sessionRecord)
+        return false;
+    if (m_sessionRecordApplied)
+        return true;
+    m_sessionRecordApplied = m_parts->players.Apply(*m_session, m_avatars, *m_sessionRecord);
+    return m_sessionRecordApplied;
+}
+
+void ServerWorldRunner::CloseSessionTick() {
+    if (HostsSession())
+        m_parts->host->Close();
+}
+
+bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
+                                       const std::filesystem::path& scratch_parent,
+                                       const std::stop_token& stop) {
+    if (!m_config.joins_session || m_booted || !m_session)
+        return false;
+    world::RuntimeCheckpointReport report;
+    m_parts->restored = world::RuntimeCheckpoint::Restore(
+        checkpoint, std::move(m_session), scratch_parent, report, stop);
+    if (!m_parts->restored) {
+        m_bootError = report.error;
+        m_jobSystem.shutdown();
+        return false;
+    }
+    m_avatars = std::move(m_parts->restored->avatars());
+    m_session = m_parts->restored->ReleaseSession();
+    m_session->ConfigureOwnerContinuation(
+        m_avatars, static_cast<std::uint32_t>(m_avatars.size()), false, false);
+    m_streamingAnchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
+    const auto* continuation = m_session->RestoredOwnerContinuation();
+    m_booted = true;
+    if (!continuation) {
+        m_bootError = "The checkpoint has no owner state";
+        return false;
+    }
+    m_ownerOrigin = continuation->origin;
+    m_ownerAnchor = continuation->anchor;
+    m_ownerStreamTick = continuation->stream_tick;
+    m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
+    m_session->GetWorldSystem()->debug_set_streaming_radius_cap(m_config.test_streaming_radius_cap);
+    return true;
+}
+
+bool ServerWorldRunner::ApplySessionTick(const Net::SessionTickRecord& record,
+                                         bool verify,
+                                         std::optional<std::uint64_t>& hash) {
+    hash.reset();
+    if (!m_config.joins_session || !m_booted || !m_session)
+        return false;
+    // Collision preparation can ask for another try. Each call waits between its own tries.
+    constexpr int kTries = 60;
+    m_sessionRecord = &record;
+    m_sessionRecordApplied = false;
+    bool stepped = false;
+    for (int i = 0; i < kTries && !stepped; ++i) {
+        const auto report = RunFixedTicks(1);
+        if (report.region_fault)
+            break;
+        stepped = report.ticks_executed == 1;
+    }
+    m_sessionRecord = nullptr;
+    if (!stepped || TickCount() != record.tick)
+        return false;
+    if (verify)
+        hash = m_parts->players.Hash(*m_session);
+    return !verify || hash.has_value();
+}
+
+} // namespace Luminumbra::Server

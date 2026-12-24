@@ -421,6 +421,15 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
     return config.finish();
 }
 
+std::uint64_t RuntimeCheckpoint::Fingerprint(const GameSession& session) {
+    std::vector<std::string> ignored;
+    std::string text = Configuration(session);
+    for (const auto& slot : Modules(session, ignored))
+        text +=
+            slot.owner + '\n' + std::to_string(slot.codec.version) + '\n' + slot.schedule + '\n';
+    return CheckpointDigest(text);
+}
+
 std::unique_ptr<RuntimeCheckpoint>
 RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, Limits limits) {
     report = {};

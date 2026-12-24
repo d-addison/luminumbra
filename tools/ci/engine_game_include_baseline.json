@@ -1383,6 +1383,11 @@
     ],
     [
       "luminumbra_common",
+      "src/luminumbra_common/game/SessionWorld.cpp",
+      "src/luminumbra_common/game/SessionWorld.h"
+    ],
+    [
+      "luminumbra_common",
       "src/luminumbra_common/persistence/WorldSaveService.cpp",
       "src/luminumbra_common/ai/CreaturePersistence.h"
     ],
@@ -1860,6 +1865,11 @@
       "luminumbra_server_app",
       "src/luminumbra_server/ServerWorldRunner.h",
       "src/luminumbra_common/world/PlayerAvatar.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/ServerWorldSession.cpp",
+      "src/luminumbra_common/game/SessionWorld.h"
     ],
     [
       "luminumbra_server_app",

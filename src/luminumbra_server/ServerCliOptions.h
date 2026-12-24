@@ -130,6 +130,37 @@ struct ServerCliOptions {
     // Dedicated server runtime mode: --net-host --server-mode starts ticking
     // immediately, accepts late TCP clients, and keeps running after clients leave.
     bool server_mode = false;
+    // --session: --net-host runs a world that players join and leave at any time, and
+    // --net-join simulates that world itself from the host's checkpoint and tick records.
+    bool session = false;
+    // --session-drops N: a joining process closes its link N times and returns.
+    int session_drops = 0;
+    // --session-until-empty: the host stops when --clients players have been in the world at
+    // once and all have left. --ticks still ends it earlier.
+    bool session_until_empty = false;
+    // --allow-public-plaintext: without it a session refuses TCP peers outside the local
+    // network, because TCP shows the world and a new player's credential to everybody between.
+    bool allow_public_plaintext = false;
+    [[nodiscard]] const char* SessionRefusal() const {
+        if (!session)
+            return session_drops != 0 || session_until_empty || allow_public_plaintext
+                       ? "--session-drops, --session-until-empty and --allow-public-plaintext "
+                         "require --session"
+                       : "";
+        if (net_host == net_join)
+            return "--session requires either --net-host or --net-join";
+        if (server_mode || udp || steam)
+            return "--session runs over TCP only and has no --server-mode";
+        if (!preset_json_path.empty())
+            return "--session cannot use --preset-json";
+        if (net_join && !world_id.empty())
+            return "--session --net-join takes its world from the host";
+        if (session_drops != 0 && !net_join)
+            return "--session-drops requires --net-join";
+        if (session_until_empty && !net_host)
+            return "--session-until-empty requires --net-host";
+        return "";
+    }
     //   (-C1): MULTIPROCESS soak harness over real TCP.
     //   --net-soak          authoritative server: accepts up to --clients TCP peers
     //                       (one shared port), ticks at 30 Hz for --ticks, RE-ARMS the
@@ -193,6 +224,8 @@ struct ServerCliOptions {
     //                             oracle must HALT and dump the LREC1 at exactly T.
     bool lockstep_loopback = false;
     std::uint64_t lockstep_delay_input = 0;
+    // --lockstep-drops N: both peers lose the link N times and resume the same session.
+    std::uint64_t lockstep_drops = 0;
     std::uint64_t lockstep_corrupt_tick = 0;
     std::string lockstep_dump_path;
     // --crash-dir: where the crash report is written. Empty uses nonempty

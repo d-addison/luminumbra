@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::world {
@@ -55,6 +56,11 @@ public:
     std::vector<World::PlayerAvatar>& avatars() {
         return m_avatars;
     }
+    // For an owner that steps the world itself. This object still holds the scratch
+    // directory, so destroy it after the session. The avatars must be bound again.
+    std::unique_ptr<GameSession> ReleaseSession() {
+        return std::move(m_session);
+    }
 
 private:
     friend class RuntimeCheckpoint;
@@ -87,6 +93,10 @@ public:
             const std::filesystem::path& scratch_parent,
             RuntimeCheckpointReport& report,
             const std::stop_token& stop = {});
+
+    // Equal for two sessions that can exchange checkpoints: the same build, content,
+    // configuration and modules. Register every module first. Throws like Capture's checks.
+    [[nodiscard]] static std::uint64_t Fingerprint(const GameSession& session);
 
     ~RuntimeCheckpoint();
     RuntimeCheckpoint(const RuntimeCheckpoint&) = delete;

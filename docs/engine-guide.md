@@ -504,19 +504,47 @@ neutral input. To return, the client starts with `SessionResume` from `resume()`
 - When the host still has the missed tick records, the player continues its own world.
   Otherwise, or when its hash differs, it gets a new checkpoint.
 - After a matching hash, one tick record resumes the same avatar with a new epoch. The host
-  drops input from an older epoch. Discard local predictions when `epoch()` changes.
+  drops input from an older epoch. A `BodyPrediction` given to `BindPrediction` discards its
+  local predictions whenever the epoch changes.
 
 `Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
 
-The credential is a bearer secret. Keep it out of logs. A transport without encryption, such
-as `TcpTransport`, sends it in the clear. The host keeps memberships in memory only, so a
-player cannot return after the host restarts. A player lost before its activation joins again
-as a new player.
+The host sends the credential once, when it accepts a new player. To return, the player
+answers the host's random challenge with an HMAC-SHA-256 proof, and the host proves itself
+the same way, so a return never sends the credential. Keep it out of logs. `TcpTransport`
+has no encryption. Someone who can read the link sees the world and the first delivery of the
+credential, and someone who can change the traffic can take over an admitted connection.
+Therefore both ends refuse a TCP peer outside the local network unless
+`allow_public_plaintext` is set.
 
-`LockstepSession` between two established peers is unchanged and does not use this protocol.
+The host keeps memberships in memory only. After it restarts, an old credential is refused,
+guests' avatars in its saved world are removed, and the players join again as new players. The
+same holds for a player lost before its activation.
 
-The caller supplies the `spawn` hook and must check streamed terrain there. The dedicated
-server and the client application do not use these classes yet.
+`Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
+`Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
+has collision. Without those settings, no join class is constructed. In `luminumbra_server_app`:
+
+- `--net-host --session --clients <n>` hosts a world over TCP.
+- `--net-join --session --host <address>` joins it as a headless client.
+- `--allow-public-plaintext` lifts the restriction to the local network.
+- `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
+
+The graphical client cannot host or join a session yet.
+
+#### Reconnecting lockstep peers {#lockstep-reconnect}
+
+`LockstepSession` connects two established peers and does not use the join protocol. With
+`LockstepConfig::reconnect` set on both sides, a lost link suspends the session: `PumpTick`
+returns `Suspended` and no tick runs. Call `Reconnect` on both sides with a new link. Each side
+proves the key made from two tickets that were exchanged after Hello, then sends the inputs and
+hashes that the other side missed.
+
+Both worlds must still be in memory. The session ends as disconnected when the peer said
+goodbye or when the kept input history no longer covers the gap. A suspended session has no
+time limit of its own: call `Disconnect` to give up. The tickets cross the link once, so this
+option has no effect on an unencrypted link outside the local network. Replication and replay
+do not use it. `--lockstep-loopback --lockstep-drops <n>` exercises it.
 
 ### World generation and streaming
 

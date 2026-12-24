@@ -26,6 +26,9 @@ int RunNetSoak(const ServerCliOptions& options);
 int RunNetSoakClient(const ServerCliOptions& options);
 int RunNetHost(const ServerCliOptions& options);
 int RunNetJoin(const ServerCliOptions& options);
+// A world that players join and leave while it runs. Every process simulates it.
+int RunSessionHost(const ServerCliOptions& options);
+int RunSessionJoin(const ServerCliOptions& options);
 
 #ifdef LUMINUMBRA_ENABLE_STEAM
 int RunSteamHost(const ServerCliOptions& options);
