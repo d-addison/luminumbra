@@ -320,6 +320,15 @@ target_link_libraries(client_services_test PRIVATE capture_launch_test_support g
     luminumbra_common nlohmann_json glm)
 luminumbra_configure_first_party_target(client_services_test)
 
+# The PIX branch of Profiler.h against a recording pix3.h, so it runs without the package.
+add_executable(pix_profiler_test
+    core/PixProfiler_test.cpp
+    ../src/luminumbra_common/core/PixProfiler.cpp)
+target_include_directories(pix_profiler_test PRIVATE ../src/luminumbra_common support/fake_pix)
+target_compile_definitions(pix_profiler_test PRIVATE LUMINUMBRA_ENABLE_PIX_MARKERS)
+target_link_libraries(pix_profiler_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(pix_profiler_test)
+
 # Table-driven volume generation has no client, GL or world-service dependency.
 add_executable(far_volume_tile_test
     common/FarVolumeTile_test.cpp)
@@ -5580,14 +5589,6 @@ if(LUMINUMBRA_ENABLE_TRACY)
     target_link_libraries(profiler_enabled_compile PRIVATE luminumbra_profiler)
     luminumbra_configure_first_party_target(profiler_enabled_compile)
 endif()
-# The PIX branch of Profiler.h against a recording pix3.h, so it runs without the package.
-add_executable(pix_profiler_test
-    core/PixProfiler_test.cpp
-    ../src/luminumbra_common/core/PixProfiler.cpp)
-target_include_directories(pix_profiler_test PRIVATE ../src/luminumbra_common support/fake_pix)
-target_compile_definitions(pix_profiler_test PRIVATE LUMINUMBRA_ENABLE_PIX_MARKERS)
-target_link_libraries(pix_profiler_test PRIVATE gtest_main)
-luminumbra_configure_first_party_target(pix_profiler_test)
 add_test(NAME ProfilerSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/check_profiler_contract.py)
 
