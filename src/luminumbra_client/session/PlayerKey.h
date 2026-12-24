@@ -2,8 +2,8 @@
 
 // Lets hosts recognise this copy of the game, at any address. The key is random and made here: it
 // says nothing about the player or the computer. It never leaves the computer and must not reach
-// a log. Each world sees another identity, so two hosts cannot find out that they had the same
-// visitor.
+// a log. Each world, by its seed and preset, sees another identity. Two hosts can find out that they
+// had the same visitor only when their worlds have the same seed and preset.
 
 #include "luminumbra_common/net/SessionJoinProtocol.h"
 

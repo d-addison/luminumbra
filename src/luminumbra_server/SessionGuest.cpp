@@ -65,12 +65,14 @@ bool SessionGuest::Prepare() {
 
 bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
                            Net::SessionJoinClientConfig config) {
+    // The join keeps its own copies.
+    const Net::SecretWiper wiper(config.identity);
     CancelRestore();
     m_requests->actions.clear();
-    if (m_join)
-        config.resume = m_join->resume();
     if (!Prepare())
         return false;
+    if (m_join)
+        config.resume = m_join->resume();
     auto& runner = m_world ? *m_world : *m_candidate;
     config.fingerprint = runner.SessionFingerprint();
     config.rock_kit = runner.Session()->RockKitDigest();
@@ -102,11 +104,8 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
         m_error = error.what();
         joined = false;
     }
-    // The join keeps its own copies.
     if (config.resume)
         Net::WipeSecret(config.resume->credential);
-    if (config.identity)
-        Net::WipeSecret(*config.identity);
     return joined;
 }
 

@@ -3,6 +3,7 @@
 #include "../ai/BodyWish.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
+#include "../net/SessionProof.h"
 #include "../persistence/WorldPersistenceRoundtrip.h"
 #include "../persistence/WorldSaveService.h"
 #include "../systems/PhysicsSystem.h"
@@ -376,7 +377,9 @@ WorldSessionHost::WorldSessionHost(GameSession& session,
                       m_taken.push_back(spawn.anchor);
                       bytes = World::EncodeSessionSpawn(spawn);
                       return true;
-                  }}) {}
+                  }}) {
+    const Net::SecretWiper wiper(secret);
+}
 
 void WorldSessionHost::Move(std::size_t avatar, float x, float z) {
     if (!m_players.roster().Find(avatar + 1))

@@ -1824,6 +1824,39 @@ struct NoRandomBytes {
 };
 
 // Red: the exception left Poll and ended the host with everybody in it.
+TEST_F(SessionJoinTest, ARefusalBeforeEncryptionCostsNoPlace) {
+    spawn_ready = false;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->resume().has_value(); }));
+    ASSERT_FALSE(ResumeOf(client).entered);
+
+    SessionJoinClientConfig settings;
+    settings.fingerprint = kFingerprint;
+    settings.rock_kit = kRockKit;
+    settings.resume = ResumeOf(client);
+    settings.world = config.world;
+    const auto run = [&](bool encrypted) {
+        auto state = std::make_shared<LinkState>();
+        SessionJoinClient join(std::make_shared<LinkEnd>(state, 1), settings, client.Hooks());
+        SessionLink peer(std::make_shared<LinkEnd>(state, 0), SessionProofSide::Host);
+        SessionFrame frame;
+        join.Poll();
+        if (encrypted) {
+            EXPECT_FALSE(peer.TryReceiveFrame(frame));
+            join.Poll();
+            EXPECT_TRUE(peer.TryReceiveFrame(frame));
+        }
+        (void)peer.SendFrame(EncodeSessionJoinRefuse(SessionJoinRefusal::Credential, {}));
+        join.Poll();
+        EXPECT_EQ(join.refusal(), SessionJoinRefusal::Credential);
+        EXPECT_EQ(join.forgotten(), encrypted);
+        EXPECT_EQ(join.resume().has_value(), !encrypted);
+    };
+    run(false);
+    run(true);
+}
+
 TEST_F(SessionJoinTest, AHostWithoutRandomBytesGoesOn) {
     Start();
     auto& playing = Join();

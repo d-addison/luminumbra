@@ -60,5 +60,25 @@ void SetSessionRandomForTests(RandomSource source);
 } // namespace Detail
 // Overwrites a secret that is no longer needed, also where the compiler sees no later use.
 void WipeSecret(std::span<std::uint8_t> secret);
+// Does so on every way out of a scope.
+class SecretWiper {
+public:
+    explicit SecretWiper(SessionCredential& secret)
+        : m_secret(&secret) {}
+    explicit SecretWiper(std::optional<SessionCredential>& secret)
+        : m_optional(&secret) {}
+    ~SecretWiper() {
+        if (m_optional && *m_optional)
+            WipeSecret(**m_optional);
+        if (m_secret)
+            WipeSecret(*m_secret);
+    }
+    SecretWiper(const SecretWiper&) = delete;
+    SecretWiper& operator=(const SecretWiper&) = delete;
+
+private:
+    SessionCredential* m_secret = nullptr;
+    std::optional<SessionCredential>* m_optional = nullptr;
+};
 
 } // namespace Luminumbra::Net

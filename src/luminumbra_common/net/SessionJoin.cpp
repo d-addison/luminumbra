@@ -65,6 +65,12 @@ SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoi
     m_credentials = m_config.secret ? *m_config.secret : MakeSessionSecret();
 }
 
+SessionJoinHost::SessionJoinHost(SessionJoinHostConfig&& config, SessionJoinHostHooks hooks)
+    : SessionJoinHost(static_cast<const SessionJoinHostConfig&>(config), std::move(hooks)) {
+    if (config.secret)
+        WipeSecret(*config.secret);
+}
+
 SessionJoinHost::~SessionJoinHost() {
     WipeSecret(m_credentials);
     if (m_config.secret)
@@ -1099,7 +1105,9 @@ void SessionJoinClient::Handle(const SessionFrame& frame) {
             return Fail(SessionJoinRefusal::Protocol);
         m_refusalDetail = std::move(detail);
         // The host drops a join that ends before its avatar, so nothing is left to return to.
-        m_forgotten = m_config.resume && !m_entered && reason == SessionJoinRefusal::Credential;
+        // Anybody on the way can refuse before the link is encrypted. That costs no place.
+        m_forgotten = m_config.resume && !m_entered && m_link->sealed() &&
+                      reason == SessionJoinRefusal::Credential;
         return Fail(reason);
     }
     if (tag == SessionJoinTag::Challenge) {

@@ -6,6 +6,7 @@
 
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/SessionWorld.h"
+#include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -98,6 +99,7 @@ bool ServerWorldRunner::OpenHostSession() {
     const auto own = static_cast<std::size_t>(m_config.avatar_count);
     const auto saved = m_avatars.size();
     std::optional<Net::SessionCredential> secret;
+    const Net::SecretWiper wiper(secret);
     world::SessionRecord record;
     bool returning = false;
     if (!OpenSessionRecord(secret, record, returning))
@@ -134,14 +136,21 @@ bool ServerWorldRunner::OpenHostSession() {
             on_session_hash(tick, hash);
     };
     m_sessionFingerprint = m_parts->host->fingerprint();
-    if (secret)
-        m_session->SetSessionRecord([this, own, secret = *secret] {
+    if (secret) {
+        // One copy, which goes when the host stops.
+        const std::shared_ptr<Net::SessionCredential> kept(new Net::SessionCredential(*secret),
+                                                           [](Net::SessionCredential* key) {
+                                                               Net::WipeSecret(*key);
+                                                               delete key;
+                                                           });
+        m_session->SetSessionRecord([this, own, kept] {
             world::SessionRecord now;
             now.own = static_cast<std::uint32_t>(own);
             now.members = m_parts->host->SaveMembers();
             m_parts->players.Save(now);
-            return world::EncodeSessionRecord(now, secret);
+            return world::EncodeSessionRecord(now, *kept);
         });
+    }
     return true;
 }
 
@@ -154,6 +163,7 @@ bool ServerWorldRunner::OpenSessionRecord(std::optional<Net::SessionCredential>&
     if (m_session->GetMetadata().worldId.empty() || directory.empty())
         return true;
     Net::SessionCredential own{};
+    const Net::SecretWiper wiper(own);
     if (!OpenHostSecret(m_session->GetSaveRootPath() / "session_host.key", own, m_bootError))
         return false;
     secret = own;

@@ -167,6 +167,8 @@ class SessionJoinHost {
 public:
     // Throws std::invalid_argument for limits outside the protocol's own.
     SessionJoinHost(const SessionJoinHostConfig& config, SessionJoinHostHooks hooks);
+    // Leaves no secret in the config.
+    SessionJoinHost(SessionJoinHostConfig&& config, SessionJoinHostHooks hooks);
     ~SessionJoinHost();
     SessionJoinHost(const SessionJoinHost&) = delete;
     SessionJoinHost& operator=(const SessionJoinHost&) = delete;

@@ -70,6 +70,8 @@ bool SessionVisit::Begin(VisitTarget target) {
     m_retry_delay = {};
     m_next_poll = {};
     m_returning = false;
+    if (m_identity)
+        Net::WipeSecret(*m_identity);
     m_identity = m_key ? m_key->For(m_target.world.seed, m_target.world.preset) : std::nullopt;
     m_scratch = std::make_unique<Server::SessionScratch>();
     if (m_scratch->path.empty()) {
@@ -141,6 +143,7 @@ void SessionVisit::TakeOpened(Clock::time_point now) {
     config.stall_polls = kStallPolls;
     config.ticks_per_poll = 4;
     config.identity = m_identity;
+    const Net::SecretWiper wiper(config.identity);
     if (!m_guest->Connect(m_link, std::move(config)))
         return Fail(VisitFailure::Local, m_guest->error());
     if (m_state == VisitState::Preparing)
