@@ -451,6 +451,8 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
     if (sets.empty())
         return false;
     init_skinned_texture_array(static_cast<int>(sets.size()));
+    if (!m_skinnedTextureArray && !m_device.skinned)
+        return false;
     std::optional<Gl::TextureUnpack> unpack;
     if (!m_device.skinned) {
         unpack.emplace();
@@ -474,6 +476,10 @@ bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo
     if (m_skinnedTextureArray == 0 && !m_device.skinned) {
         init_skinned_texture_array();
     }
+    albedo_layer_out = skinned_albedo_layer();
+    normal_layer_out = skinned_normal_layer();
+    if (albedo_layer_out < 0)
+        return false; // Another device could not make the array.
     const int res = kSkinnedTextureResolution;
     std::optional<Gl::TextureUnpack> unpack;
     if (!m_device.skinned) {
@@ -486,8 +492,6 @@ bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo
         upload_skinned_texture(normal_path, 1);
     finish_skinned_textures();
 
-    albedo_layer_out = skinned_albedo_layer();
-    normal_layer_out = skinned_normal_layer();
     LUMINUMBRA_CORE_INFO("Skinned texture set loaded (albedo {}, {}x{}).",
                          albedo_ok ? "textured" : "fallback",
                          res,
@@ -773,6 +777,9 @@ int SceneTextures::upload_static_model_layer(const std::array<const unsigned cha
         ++m_staticModelNextLayer;
         return layer;
     }
+    // Another device could not make the arrays.
+    if (!m_staticModelTextureArray)
+        return -1;
     const Gl::TextureUnpack unpack;
     const auto textures = std::to_array(
         {m_staticModelTextureArray, m_staticModelNormalArray, m_staticModelSurfaceArray});
@@ -1030,37 +1037,33 @@ void SceneTextures::populate_gbuffer(RenderContext& ctx) const {
     ctx.terrain_roughness_valid = m_terrainRoughnessValid;
     ctx.skinned_albedo_layer = skinned_albedo_layer();
     ctx.skinned_normal_layer = skinned_normal_layer();
-    if (m_device.terrain) {
-        ctx.material_lut = m_device.materials;
-        ctx.terrain_textures = m_device.terrain;
-        ctx.terrain_normals = m_device.normals;
-        ctx.terrain_roughness = m_device.roughness;
-        ctx.skinned_textures = m_device.skinned;
-        return;
-    }
-    ctx.material_lut =
-        Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
-    ctx.terrain_textures = Gl::Resources::import_texture(
-        m_render_registry, "terrain_textures", m_terrainTextureArray, ViewDimension::Array2D);
-    ctx.terrain_normals = Gl::Resources::import_texture(
-        m_render_registry, "terrain_normals", m_terrainNormalArray, ViewDimension::Array2D);
-    ctx.terrain_roughness = Gl::Resources::import_texture(
-        m_render_registry, "terrain_roughness", m_terrainRoughnessArray, ViewDimension::Array2D);
-    ctx.skinned_textures = Gl::Resources::import_texture(
-        m_render_registry, "skinned_textures", m_skinnedTextureArray, ViewDimension::Array2D);
+    // Each image stands alone: a scene may have models without ground.
+    const auto pick = [&](TextureHandle image, const char* key, const u32& name) {
+        return image ? image
+                     : Gl::Resources::import_texture(
+                           m_render_registry, key, name, ViewDimension::Array2D);
+    };
+    ctx.material_lut = material_lut();
+    ctx.terrain_textures = pick(m_device.terrain, "terrain_textures", m_terrainTextureArray);
+    ctx.terrain_normals = pick(m_device.normals, "terrain_normals", m_terrainNormalArray);
+    ctx.terrain_roughness = pick(m_device.roughness, "terrain_roughness", m_terrainRoughnessArray);
+    ctx.skinned_textures = pick(m_device.skinned, "skinned_textures", m_skinnedTextureArray);
+}
+
+TextureHandle SceneTextures::material_lut() const {
+    if (m_device.materials)
+        return m_device.materials;
+    return Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
 }
 
 void SceneTextures::populate_lighting(RenderContext& ctx) const {
     ctx.registry = &m_render_registry;
-    if (m_device.terrain) {
-        ctx.terrain_textures = m_device.terrain;
-        ctx.material_lut = m_device.materials;
-    } else {
-        ctx.terrain_textures = Gl::Resources::import_texture(
-            m_render_registry, "terrain_textures", m_terrainTextureArray, ViewDimension::Array2D);
-        ctx.material_lut =
-            Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
-    }
+    ctx.terrain_textures = m_device.terrain ? m_device.terrain
+                                            : Gl::Resources::import_texture(m_render_registry,
+                                                                            "terrain_textures",
+                                                                            m_terrainTextureArray,
+                                                                            ViewDimension::Array2D);
+    ctx.material_lut = material_lut();
     ctx.emissive_lut_scale = kEmissiveLutScale;
     ctx.aether_field = m_field;
     ctx.aether_active = m_field_active;
