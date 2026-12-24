@@ -97,9 +97,6 @@ Canvas::Token next_token() {
 }
 
 // The canvas tells its objects apart by their OpenGL names. Without OpenGL it counts them.
-bool without_opengl() {
-    return PassResources::current() != nullptr;
-}
 GLuint counted_name() {
     static GLuint last = 0;
     if (++last == 0)

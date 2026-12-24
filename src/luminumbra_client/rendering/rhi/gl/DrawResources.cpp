@@ -127,10 +127,10 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>& diagnostic_attac
 }
 
 bool depth_test_enabled() {
-    return glIsEnabled(GL_DEPTH_TEST) == GL_TRUE;
+    return without_opengl() || glIsEnabled(GL_DEPTH_TEST) == GL_TRUE;
 }
 bool culling_enabled() {
-    return glIsEnabled(GL_CULL_FACE) == GL_TRUE;
+    return without_opengl() || glIsEnabled(GL_CULL_FACE) == GL_TRUE;
 }
 
 TextureHandle create_color(RenderResourceRegistry& registry,

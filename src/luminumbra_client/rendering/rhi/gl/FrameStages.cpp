@@ -3,7 +3,9 @@
 #include "../../GBuffer.h"
 #include "../../RenderContext.h"
 #include "../DrawResources.h"
+#include "../PassResources.h"
 #include "Resources.h"
+#include "core/Log.h"
 
 #include <array>
 #include <glad/glad.h>
@@ -35,15 +37,23 @@ bool bind_surface(const RenderResourceRegistry& registry, const GBuffer& buffer)
     PreserveReplayObject(ReplayObjectKind::Framebuffer, target);
     return true;
 }
+// Each draw of a device without OpenGL brings its whole state, so a stage only checks its target.
+bool holds(const RenderResourceRegistry& registry, const GBuffer& buffer) {
+    return buffer.target && buffer.target == registry.fbo("gbuffer_fbo");
+}
 } // namespace
 
 void startup() {
+    if (without_opengl())
+        return;
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glClearDepth(0.0);
     glDepthFunc(GL_GREATER);
 }
 
 void begin_frame() {
+    if (without_opengl())
+        return;
     glBindVertexArray(0);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
@@ -54,10 +64,14 @@ void begin_frame() {
 }
 
 void finish_shadow(Extent scene) {
+    if (without_opengl())
+        return;
     viewport(scene);
 }
 
 bool begin_plants(const RenderResourceRegistry& registry, const GBuffer& buffer, Extent scene) {
+    if (without_opengl())
+        return holds(registry, buffer);
     if (!bind_surface(registry, buffer))
         return false;
     // Leave motion untouched. Occlude authored emission when that plane exists.
@@ -71,11 +85,15 @@ bool begin_plants(const RenderResourceRegistry& registry, const GBuffer& buffer,
 }
 
 void finish_gbuffer() {
+    if (without_opengl())
+        return;
     glBindVertexArray(0);
     glDisable(GL_CULL_FACE);
 }
 
 bool begin_decals(const RenderResourceRegistry& registry, const GBuffer& buffer, Extent scene) {
+    if (without_opengl())
+        return holds(registry, buffer);
     if (!bind_surface(registry, buffer))
         return false;
     glDrawBuffer(GL_COLOR_ATTACHMENT2);
@@ -88,6 +106,8 @@ bool begin_decals(const RenderResourceRegistry& registry, const GBuffer& buffer,
 }
 
 void decal_blend(bool traces) {
+    if (without_opengl())
+        return;
     glBlendFuncSeparate(GL_SRC_ALPHA,
                         traces ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE,
                         traces ? GL_ZERO : GL_SRC_ALPHA,
@@ -95,6 +115,8 @@ void decal_blend(bool traces) {
 }
 
 void finish_decals() {
+    if (without_opengl())
+        return;
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
@@ -103,10 +125,14 @@ void finish_decals() {
 }
 
 void begin_lighting() {
+    if (without_opengl())
+        return;
     glEnable(GL_CULL_FACE);
 }
 
 bool begin_water(const RenderResourceRegistry& registry, TargetHandle lighting) {
+    if (without_opengl())
+        return registry.valid(lighting);
     const auto target = Gl::Resources::name(registry, lighting);
     if (!target)
         return false;
@@ -115,6 +141,12 @@ bool begin_water(const RenderResourceRegistry& registry, TargetHandle lighting) 
 }
 
 void clear_occlusion(const RenderResourceRegistry& registry, TargetHandle occlusion) {
+    const auto image = registry.texture("ssao_blur");
+    if (auto* other = PassResources::owner(image)) {
+        if (!registry.valid(occlusion) || !other->clear(image, 1.0f))
+            LUMINUMBRA_CORE_ERROR("The occlusion image could not be cleared");
+        return;
+    }
     const auto target = Gl::Resources::name(registry, occlusion);
     if (!target)
         return;
@@ -124,10 +156,14 @@ void clear_occlusion(const RenderResourceRegistry& registry, TargetHandle occlus
 }
 
 void finish_geometry() {
+    if (without_opengl())
+        return;
     glBindVertexArray(0);
 }
 
 void release_target() {
+    if (without_opengl())
+        return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -169,16 +205,23 @@ bool prepare_output(RenderContext& ctx, const OffscreenTarget* redirect) {
     ctx.offscreen_active = redirect != nullptr;
     ctx.preview_source = redirect ? redirect->preview : TargetHandle{};
     ctx.preview_owner = redirect ? redirect->owner : std::weak_ptr<const RenderResourceRegistry>{};
-    const auto framebuffer = redirect ? redirect->framebuffer() : 0;
     ctx.offscreen_w = redirect ? redirect->extent.width : 0;
     ctx.offscreen_h = redirect ? redirect->extent.height : 0;
-    ctx.presentation = presentation_target(*ctx.registry, framebuffer);
+    if (without_opengl())
+        // The device knows the target of a preview by its handle. A name from outside is
+        // OpenGL's, so it leaves the handle empty and the check below refuses it.
+        ctx.presentation = ctx.preview_source;
+    else
+        ctx.presentation =
+            presentation_target(*ctx.registry, redirect ? redirect->framebuffer() : 0);
     return !redirect || (ctx.presentation && ctx.offscreen_w && ctx.offscreen_h);
 }
 
 bool begin_debug_view(const RenderContext& ctx) {
     if (!ctx.presentation_valid())
         return false;
+    if (without_opengl())
+        return true;
     const auto target = Gl::Resources::name(*ctx.registry, ctx.presentation);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
     viewport({ctx.dest_width(), ctx.dest_height()});
@@ -186,10 +229,14 @@ bool begin_debug_view(const RenderContext& ctx) {
 }
 
 void clear_output(RenderResourceRegistry& registry) {
+    if (without_opengl())
+        return;
     (void)presentation_target(registry, 0);
 }
 
 std::size_t drain_errors() {
+    if (without_opengl())
+        return 0;
     std::size_t count = 0;
     while (count < kErrorLimit && glGetError() != GL_NO_ERROR)
         ++count;

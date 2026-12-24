@@ -164,4 +164,9 @@ private:
     PassResources* next_;
 };
 
+// The process has no OpenGL to ask or to set: the device in use keeps its own objects.
+inline bool without_opengl() {
+    return PassResources::current() != nullptr;
+}
+
 } // namespace Luminumbra::Rendering::Rhi

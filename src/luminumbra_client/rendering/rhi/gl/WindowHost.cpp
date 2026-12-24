@@ -70,7 +70,9 @@ GLFWwindow* WindowHost::create(Options options) {
 }
 
 void WindowHost::make_current() const noexcept {
-    if (m_window && m_opengl)
+    if (!m_opengl)
+        return;
+    if (m_window)
         glfwMakeContextCurrent(m_window);
 }
 
@@ -114,12 +116,16 @@ void WindowHost::shutdown() noexcept {
 }
 
 void WindowHost::apply_swap_interval(int interval) {
-    if (m_opengl) // Otherwise each present says whether it waits.
-        glfwSwapInterval(interval);
+    glfwSwapInterval(interval);
 }
 
 void WindowHost::set_swap_interval(int interval) {
-    if (!m_window || m_preview || interval == m_interval || (m_opengl && !usable()))
+    if (!m_opengl) { // Each present says whether it waits.
+        if (!m_preview)
+            m_interval = interval;
+        return;
+    }
+    if (!m_window || m_preview || interval == m_interval || glfwGetCurrentContext() != m_window)
         return;
     apply_swap_interval(interval);
     m_interval = interval;
