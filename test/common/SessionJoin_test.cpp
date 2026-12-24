@@ -1274,6 +1274,16 @@ TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
 }
 
+TEST(SessionJoinPauseTest, OnlyALateHostWithAJoiningPlayerWaits) {
+    using namespace std::chrono_literals;
+    EXPECT_EQ(SessionJoinPause(0, 5ms, 40ms), 0ns);
+    EXPECT_EQ(SessionJoinPause(1, 0ms, 40ms), 0ns);
+    EXPECT_EQ(SessionJoinPause(1, -5ms, 40ms), 0ns);
+    EXPECT_EQ(SessionJoinPause(1, 5ms, 40ms), 40ms);
+    // One slow tick, such as a save, does not stop the world for as long again.
+    EXPECT_EQ(SessionJoinPause(1, 5ms, 3s), 100ms);
+}
+
 TEST_F(SessionJoinTest, RefusesLimitsOutsideTheProtocol) {
     const auto good = config;
     for (const auto& spoil : {+[](SessionJoinHostConfig& c) { c.limits.players = 65; },

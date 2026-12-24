@@ -16,6 +16,8 @@
 #include "LockstepSession.h"
 #include "SessionJoinProtocol.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -112,6 +114,18 @@ struct SessionJoinStatus {
     std::uint64_t ignored_inputs = 0;
     SessionJoinRefusal last_refusal = SessionJoinRefusal::None;
 };
+
+// How long a host waits after a tick that ended `late` past the start of the next one. A
+// joining player needs about the host's own time per tick, so it never reaches a host that
+// runs without a pause. Waiting one tick's cost lets it gain a tick for each one it follows.
+[[nodiscard]] constexpr std::chrono::nanoseconds SessionJoinPause(std::size_t joining,
+                                                                  std::chrono::nanoseconds late,
+                                                                  std::chrono::nanoseconds cost) {
+    constexpr std::chrono::nanoseconds kLongest = std::chrono::milliseconds(100);
+    if (joining == 0 || late <= std::chrono::nanoseconds::zero())
+        return std::chrono::nanoseconds::zero();
+    return std::clamp(cost, std::chrono::nanoseconds::zero(), kLongest);
+}
 
 // Per fixed tick: Poll, BeginTick, apply the record and step the world, EndTick.
 class SessionJoinHost {

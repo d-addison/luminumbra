@@ -151,8 +151,11 @@ int RunSessionHost(const ServerCliOptions& options) {
                  {"error", checkpoint.error}});
         }
         // A late host does not hurry to catch up.
-        due = std::max(due + kTick, Clock::now() - kTick);
+        const auto ended = Clock::now();
+        due = std::max(due + kTick, ended - kTick);
         std::this_thread::sleep_until(due);
+        std::this_thread::sleep_for(
+            Net::SessionJoinPause(runner.SessionStatus().joining, ended - due, ended - began));
     }
     runner.DrainAutosave(last);
     const auto status = runner.SessionStatus();
