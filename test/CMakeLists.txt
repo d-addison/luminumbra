@@ -2259,12 +2259,14 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_pass_test.cpp
         rendering/rhi_vulkan_profiling_test.cpp
         rendering/rhi_vulkan_scene_test.cpp
+        rendering/rhi_vulkan_water_test.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ImageStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
         LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"

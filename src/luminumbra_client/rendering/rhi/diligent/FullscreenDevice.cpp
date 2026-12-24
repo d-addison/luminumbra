@@ -3,7 +3,6 @@
 #include "../../RenderResourceRegistry.h"
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
-#include "../WaterDraw.h"
 #include "GlslShader.h"
 #include "GpuTimestamps.h"
 
@@ -21,6 +20,16 @@ using namespace Diligent;
 
 constexpr float opaque_black[] = {0, 0, 0, 1};
 constexpr float no_color[] = {0, 0, 0, 0};
+
+const VertexLayout& quad_layout() {
+    static const VertexLayout layout{
+        {{0, 0, 3}, {1, 0, 2, VT_FLOAT32, false, 12}}, {{5 * sizeof(float)}}, true};
+    return layout;
+}
+const VertexLayout& dome_layout() {
+    static const VertexLayout layout{{{0, 0, 3}}, {{3 * sizeof(float)}}};
+    return layout;
+}
 
 // The corners come from the vertex number, so a scaled copy needs no buffer.
 constexpr char scaled_vertex[] =
@@ -210,27 +219,56 @@ ITexture* FullscreenDevice::texture(TextureHandle handle) const {
     return image ? image->texture.RawPtr() : nullptr;
 }
 
-bool FullscreenDevice::bind_vertices(GeometryHandle handle,
-                                     std::span<const float> vertices,
-                                     std::uint32_t count) {
-    BufferDesc desc;
-    desc.Name = "Fullscreen geometry";
-    desc.Size = vertices.size_bytes();
-    desc.BindFlags = BIND_VERTEX_BUFFER;
-    desc.Usage = USAGE_IMMUTABLE;
-    const BufferData data(vertices.data(), desc.Size);
-    Geometry geometry{handle, {}, count};
-    device_.device().CreateBuffer(desc, &data, &geometry.vertices);
-    if (!handle || !geometry.vertices)
+bool FullscreenDevice::bind_mesh(GeometryHandle handle,
+                                 VertexLayout layout,
+                                 std::span<const std::span<const std::byte>> buffers,
+                                 std::span<const std::uint32_t> indices) {
+    if (!handle || buffers.empty() || buffers.size() != layout.slots.size() ||
+        !layout.slots[0].stride)
         return false;
+    const auto create = [&](std::span<const std::byte> bytes, BIND_FLAGS use) {
+        Ref<IBuffer> buffer;
+        if (bytes.empty())
+            return buffer;
+        BufferDesc desc;
+        desc.Name = "Mesh";
+        desc.Size = bytes.size();
+        desc.BindFlags = use;
+        desc.Usage = USAGE_IMMUTABLE;
+        const BufferData data(bytes.data(), desc.Size);
+        device_.device().CreateBuffer(desc, &data, &buffer);
+        return buffer;
+    };
+    const auto vertices = buffers[0].size() / layout.slots[0].stride;
+    Geometry geometry{handle, std::move(layout), {}, {}, 0};
+    for (const auto& bytes : buffers) {
+        geometry.vertices.push_back(create(bytes, BIND_VERTEX_BUFFER));
+        if (!geometry.vertices.back())
+            return false;
+    }
+    if (!indices.empty()) {
+        geometry.indices = create(std::as_bytes(indices), BIND_INDEX_BUFFER);
+        if (!geometry.indices)
+            return false;
+    }
+    geometry.count = static_cast<std::uint32_t>(indices.empty() ? vertices : indices.size());
     store(geometry_, std::move(geometry));
     return true;
 }
 bool FullscreenDevice::bind_quad(GeometryHandle handle, std::span<const float, 20> vertices) {
-    return bind_vertices(handle, vertices, quad_vertices);
+    const std::span<const std::byte> buffers[] = {std::as_bytes(vertices)};
+    return bind_mesh(handle, quad_layout(), buffers);
 }
 bool FullscreenDevice::bind_dome(GeometryHandle handle, std::span<const float, 108> vertices) {
-    return bind_vertices(handle, vertices, dome_vertices);
+    const std::span<const std::byte> buffers[] = {std::as_bytes(vertices)};
+    return bind_mesh(handle, dome_layout(), buffers);
+}
+
+void FullscreenDevice::use(const Geometry& geometry, Step& step) {
+    step.state.layout = geometry.layout;
+    step.vertices.assign(geometry.vertices.begin(), geometry.vertices.end());
+    step.indices = geometry.indices;
+    step.count = geometry.count;
 }
 
 bool FullscreenDevice::refuse(std::string reason) {
@@ -266,44 +304,51 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     info.PSODesc.Name = "Fullscreen pass";
     info.PSODesc.ResourceLayout.DefaultVariableType = SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE;
     auto& graphics = info.GraphicsPipeline;
-    graphics.PrimitiveTopology = key.vertices == quad_vertices ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
-                                                               : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    graphics.PrimitiveTopology =
+        key.layout.strip ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     graphics.RasterizerDesc.CullMode = CULL_MODE_NONE;
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
     graphics.DepthStencilDesc.DepthWriteEnable = False;
-    graphics.DepthStencilDesc.DepthFunc =
-        key.depth_test == DepthTest::Less ? COMPARISON_FUNC_LESS : COMPARISON_FUNC_GREATER_EQUAL;
+    graphics.DepthStencilDesc.DepthFunc = key.depth_test == DepthTest::Less ? COMPARISON_FUNC_LESS
+                                          : key.depth_test == DepthTest::Greater
+                                              ? COMPARISON_FUNC_GREATER
+                                              : COMPARISON_FUNC_GREATER_EQUAL;
     graphics.DSVFormat = key.depth_format;
     for (const auto format : key.formats)
         if (format != TEX_FORMAT_UNKNOWN)
             graphics.RTVFormats[graphics.NumRenderTargets++] = format;
     graphics.BlendDesc.IndependentBlendEnable = graphics.NumRenderTargets > 1;
-    auto& color = graphics.BlendDesc.RenderTargets[0];
-    color.RenderTargetWriteMask = static_cast<COLOR_MASK>(key.color_mask);
-    if (key.blending != Blending::Replace) {
-        // Light over the scene leaves the stored alpha alone.
-        const bool add = key.blending == Blending::Additive;
-        color.BlendEnable = True;
-        color.SrcBlend = add ? BLEND_FACTOR_ONE : BLEND_FACTOR_SRC_ALPHA;
-        color.DestBlend = add ? BLEND_FACTOR_ONE : BLEND_FACTOR_INV_SRC_ALPHA;
-        color.SrcBlendAlpha = BLEND_FACTOR_ZERO;
-        color.DestBlendAlpha = BLEND_FACTOR_ONE;
+    for (std::size_t i = 0; i < graphics.NumRenderTargets; ++i) {
+        const auto& blending = key.blending[i];
+        auto& output = graphics.BlendDesc.RenderTargets[i];
+        output.RenderTargetWriteMask = static_cast<COLOR_MASK>(blending.mask);
+        if (!blending.enabled)
+            continue;
+        output.BlendEnable = True;
+        output.SrcBlend = blending.source;
+        output.DestBlend = blending.destination;
+        output.SrcBlendAlpha = blending.source_alpha;
+        output.DestBlendAlpha = blending.destination_alpha;
     }
-    // The reactive and composition masks gather coverage instead.
-    for (Uint8 i = 1; key.masks && i < graphics.NumRenderTargets; ++i) {
-        auto& mask = graphics.BlendDesc.RenderTargets[i];
-        mask.BlendEnable = True;
-        mask.SrcBlend = mask.SrcBlendAlpha = BLEND_FACTOR_ONE;
-        mask.DestBlend = BLEND_FACTOR_INV_SRC_COLOR;
-        mask.DestBlendAlpha = BLEND_FACTOR_INV_SRC_ALPHA;
+    // A mesh may carry more than this program reads.
+    std::vector<LayoutElement> elements;
+    for (const auto& attribute : key.layout.attributes) {
+        if (std::ranges::find(program.source.inputs, attribute.location, &VertexInput::location) ==
+            program.source.inputs.end())
+            continue;
+        const auto& slot = key.layout.slots[attribute.slot];
+        elements.emplace_back(attribute.location,
+                              attribute.slot,
+                              attribute.components,
+                              attribute.type,
+                              attribute.normalized,
+                              attribute.offset,
+                              slot.stride,
+                              slot.per_instance ? INPUT_ELEMENT_FREQUENCY_PER_INSTANCE
+                                                : INPUT_ELEMENT_FREQUENCY_PER_VERTEX);
     }
-    // The dome has positions only.
-    const LayoutElement elements[] = {LayoutElement{0, 0, 3, VT_FLOAT32, False},
-                                      LayoutElement{1, 0, 2, VT_FLOAT32, False}};
-    graphics.InputLayout.LayoutElements = elements;
-    graphics.InputLayout.NumElements = key.vertices == quad_vertices   ? 2
-                                       : key.vertices == dome_vertices ? 1
-                                                                       : 0;
+    graphics.InputLayout.LayoutElements = elements.data();
+    graphics.InputLayout.NumElements = static_cast<Uint32>(elements.size());
     info.pVS = program.vertex;
     info.pPS = program.fragment;
     Pipeline created{key, {}};
@@ -367,7 +412,12 @@ bool FullscreenDevice::resolve_masks(const Draw& draw, bool writes, Step& step) 
     if (writes) {
         step.outputs[1] = reactive;
         step.outputs[2] = composition;
-        step.state.masks = true;
+        // They gather coverage.
+        step.state.blending[1] = step.state.blending[2] = {true,
+                                                           BLEND_FACTOR_ONE,
+                                                           BLEND_FACTOR_INV_SRC_COLOR,
+                                                           BLEND_FACTOR_ONE,
+                                                           BLEND_FACTOR_INV_SRC_ALPHA};
     }
     return true;
 }
@@ -393,6 +443,11 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
             return refuse("the depth image does not match the target");
         step.state.depth_format = step.depth->GetDesc().Format;
     }
+    for (const auto& input : program.source.inputs)
+        if (std::ranges::find(
+                step.state.layout.attributes, input.location, &VertexLayout::Attribute::location) ==
+            step.state.layout.attributes.end())
+            return refuse("the geometry has no '" + input.name + "'");
     step.pipeline = pipeline(program, step.state);
     if (!step.pipeline)
         return refuse("the pipeline could not be created");
@@ -469,7 +524,7 @@ bool FullscreenDevice::copy_image(ITexture* from,
         return refuse("the source of the copy cannot be read");
     views[0]->SetSampler(images_.sampler(filter, Wrap::Clamp));
     Step step;
-    step.state.vertices = 3;
+    step.count = 3;
     step.outputs[0] = to;
     step.clears[0] = clear;
     step.extent = to_extent;
@@ -504,8 +559,7 @@ bool FullscreenDevice::plan(const Draw& draw,
     if (!geometry || geometry->count != (dome ? dome_vertices : quad_vertices))
         return refuse("the geometry is not registered");
     Step step;
-    step.state.vertices = geometry->count;
-    step.vertices = geometry->vertices;
+    use(*geometry, step);
     step.extent = {draw.width, draw.height};
     if (const auto* resolve = std::get_if<Resolve>(&draw.state))
         return resolve_masks(draw, false, step) &&
@@ -519,8 +573,13 @@ bool FullscreenDevice::plan(const Draw& draw,
     if (!resolve_masks(draw, blend || overlay, step))
         return false;
     if (blend) {
-        step.state.blending =
-            *blend == Blend::Additive ? Blending::Additive : Blending::SourceAlpha;
+        // Light over the scene leaves the stored alpha alone.
+        const bool add = *blend == Blend::Additive;
+        step.state.blending[0] = {true,
+                                  add ? BLEND_FACTOR_ONE : BLEND_FACTOR_SRC_ALPHA,
+                                  add ? BLEND_FACTOR_ONE : BLEND_FACTOR_INV_SRC_ALPHA,
+                                  BLEND_FACTOR_ZERO,
+                                  BLEND_FACTOR_ONE};
     } else if (std::holds_alternative<ClearColor>(draw.state)) {
         step.clears[0] = opaque_black;
     } else if (const auto* presentation = std::get_if<Presentation>(&draw.state)) {
@@ -529,7 +588,7 @@ bool FullscreenDevice::plan(const Draw& draw,
         step.clears[0] = opaque_black;
     } else if (overlay) {
         // Weather and lightning replace the color and keep the stored alpha.
-        step.state.color_mask = COLOR_MASK_RGB;
+        step.state.blending[0].mask = COLOR_MASK_RGB;
         if (overlay->snapshot) {
             auto* snapshot = texture(overlay->snapshot);
             if (!snapshot || draw.textures.empty() ||
@@ -629,11 +688,18 @@ bool FullscreenDevice::plan_resolve(const Draw& draw,
     // carry the depth and composition sign into the next frame.
     step = base;
     step.outputs[0] = output;
-    step.state.color_mask = COLOR_MASK_ALPHA;
+    step.state.blending[0].mask = COLOR_MASK_ALPHA;
     set_mode(2);
     const bool ready = prepare(program, views, std::move(step), steps);
     set_mode(0);
     return ready;
+}
+
+bool FullscreenDevice::set_parameters(Program& program, const ParameterWriter& write) {
+    parameter_error_.clear();
+    const DeviceScope scope(*this);
+    write(program.handle);
+    return parameter_error_.empty() || refuse(parameter_error_);
 }
 
 bool FullscreenDevice::draw(const Draw& draw) {
@@ -652,17 +718,15 @@ bool FullscreenDevice::draw(const Draw& draw) {
         return refuse("the program is not registered");
 
     const auto kept = program->values;
-    parameter_error_.clear();
-    for (const auto& parameter : draw.parameters)
-        std::visit([&](const auto& value) { set_uniform(program->handle, parameter.name, value); },
-                   parameter.value);
-    if (draw.write) {
-        const DeviceScope scope(*this);
-        draw.write(program->handle);
-    }
+    const auto write_all = [&](ProgramHandle handle) {
+        for (const auto& parameter : draw.parameters)
+            std::visit([&](const auto& value) { set_uniform(handle, parameter.name, value); },
+                       parameter.value);
+        draw.write(handle);
+    };
     Steps steps;
-    if (!parameter_error_.empty() ? !refuse(parameter_error_)
-                                  : !plan(draw, *program, *target, steps)) {
+    if (!set_parameters(*program, ParameterWriter(write_all)) ||
+        !plan(draw, *program, *target, steps)) {
         program->values = kept;
         return false;
     }
@@ -713,13 +777,19 @@ void FullscreenDevice::record(const Steps& steps) {
                                 step.furthest_depth);
         const auto& size = step.outputs[0]->GetDesc();
         context.SetViewports(1, &viewport, size.Width, size.Height);
-        if (step.vertices) {
-            IBuffer* buffers[] = {step.vertices};
-            const Uint64 offsets[] = {0};
-            context.SetVertexBuffers(
-                0, 1, buffers, offsets, transition, SET_VERTEX_BUFFERS_FLAG_RESET);
+        if (!step.vertices.empty())
+            context.SetVertexBuffers(0,
+                                     static_cast<Uint32>(step.vertices.size()),
+                                     step.vertices.data(),
+                                     nullptr,
+                                     transition,
+                                     SET_VERTEX_BUFFERS_FLAG_RESET);
+        if (step.indices) {
+            context.SetIndexBuffer(step.indices, 0, transition);
+            context.DrawIndexed(DrawIndexedAttribs{step.count, VT_UINT32, DRAW_FLAG_VERIFY_ALL});
+        } else {
+            context.Draw(DrawAttribs{step.count, DRAW_FLAG_VERIFY_ALL});
         }
-        context.Draw(DrawAttribs{step.state.vertices, DRAW_FLAG_VERIFY_ALL});
     }
     // Leave no attachment bound: the next pass may sample this target.
     context.SetRenderTargets(0, nullptr, nullptr, keep);
@@ -810,10 +880,6 @@ bool FullscreenDevice::draw_particles(const ParticleDraw&) {
 }
 bool FullscreenDevice::draw_waterfalls(const WaterfallDraw&) {
     return refuse(unavailable);
-}
-WaterResult FullscreenDevice::draw_water(const WaterDraw&) {
-    refuse(unavailable);
-    return {};
 }
 BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {
     refuse(unavailable);

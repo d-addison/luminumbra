@@ -64,6 +64,13 @@ struct ImageField {
     std::uint32_t binding = 0;
 };
 
+// A vertex attribute the program declares.
+struct VertexInput {
+    std::string name;
+    std::string type;
+    std::uint32_t location = 0;
+};
+
 struct VulkanProgram {
     // Name of the std140 block that holds what OpenGL sets as loose uniforms. A
     // stage that uses none does not declare it.
@@ -77,6 +84,7 @@ struct VulkanProgram {
     std::vector<SamplerField> samplers;
     std::vector<BufferField> buffers;
     std::vector<ImageField> images;
+    std::vector<VertexInput> inputs;
     std::string compute; // Only for a compute program, which has no other stage.
     // Vulkan counts instances from the first instance of the draw, OpenGL from
     // zero. The two agree only while the first instance is zero.

@@ -89,7 +89,7 @@ PRODUCERS = {
     "passes/TaauPass.cpp": [("draw_fullscreen", "Resolve")],
     "passes/WaterPass.cpp": [("draw_water", "WaterDraw")],
     "passes/WaterfallPass.cpp": [("draw_waterfalls", "WaterfallDraw")],
-    "rhi/diligent/FullscreenDevice.cpp": [("Draw", "Draw")],
+    "rhi/diligent/FullscreenDevice.cpp": [("DrawIndexed", "WaterDraw"), ("Draw", "Draw")],
     "rhi/diligent/InstanceDraw.h": [("DrawIndexedIndirect", "InstanceDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
 }

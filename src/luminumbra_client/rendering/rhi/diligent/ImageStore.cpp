@@ -258,6 +258,16 @@ void ImageStore::bind(TextureHandle handle, ITexture& texture, Filter filter, Wr
     store(images_, std::move(image));
 }
 
+bool ImageStore::share(TextureHandle handle, TextureHandle known) {
+    const auto* image = find(known);
+    if (!handle || !image)
+        return false;
+    auto copy = *image;
+    copy.handle = handle;
+    store(images_, std::move(copy));
+    return true;
+}
+
 void ImageStore::bind(TargetHandle handle, ITexture* color, ITexture* depth) {
     store(targets_, Target{handle, Ref<ITexture>(color), Ref<ITexture>(depth)});
 }

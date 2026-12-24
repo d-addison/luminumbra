@@ -7,7 +7,9 @@
 #include "ImageStore.h"
 #include "VulkanGlsl.h"
 
+#include "BlendState.h"
 #include "Buffer.h"
+#include "InputLayout.h"
 #include "PipelineState.h"
 
 #include <array>
@@ -16,16 +18,40 @@
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra::Rendering::Rhi {
+struct CausticsDraw;
+}
+
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+
+// How the vertex buffers of a mesh feed the numbered inputs of a program.
+struct VertexLayout {
+    struct Attribute {
+        std::uint32_t location = 0, slot = 0, components = 0;
+        Diligent::VALUE_TYPE type = Diligent::VT_FLOAT32;
+        bool normalized = false;
+        std::uint32_t offset = 0;
+        bool operator==(const Attribute&) const = default;
+    };
+    struct Slot {
+        std::uint32_t stride = 0;
+        bool per_instance = false;
+        bool operator==(const Slot&) const = default;
+    };
+    std::vector<Attribute> attributes;
+    std::vector<Slot> slots; // One for each buffer.
+    bool strip = false;
+    bool operator==(const VertexLayout&) const = default;
+};
 
 // Runs whole fullscreen passes, unchanged, on a Vulkan device. It takes the same
 // Draw the OpenGL encoder takes. The handles still come from the caller's registry,
 // so each one is first tied to the Vulkan object that stands for it. A handle names
 // one generation, so a reloaded program or recreated image must be tied again.
 //
-// Every fullscreen state is implemented except those that need a window, and so is
-// compute. Draws with an index buffer are not. Anything
-// else is refused before a command is recorded, and last_refusal() says why.
+// Every fullscreen state is implemented except those that need a window. So are
+// compute and water. Anything else is refused before a command is recorded, and
+// last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
     explicit FullscreenDevice(DeviceVk& device);
@@ -52,6 +78,11 @@ public:
     bool bind_quad(GeometryHandle handle, std::span<const float, 20> vertices);
     // Twelve triangles around the camera, position only.
     bool bind_dome(GeometryHandle handle, std::span<const float, 108> vertices);
+    // One buffer for each slot of the layout. Without indices the vertices are drawn in order.
+    bool bind_mesh(GeometryHandle handle,
+                   VertexLayout layout,
+                   std::span<const std::span<const std::byte>> buffers,
+                   std::span<const std::uint32_t> indices = {});
 
     // Null if the handle was never tied.
     Diligent::ITexture* texture(TextureHandle handle) const;
@@ -80,13 +111,16 @@ private:
     template<class T>
     using Ref = Diligent::RefCntAutoPtr<T>;
 
-    enum class Blending {
-        Replace,
-        Additive,
-        SourceAlpha
+    // How one output joins what is already there.
+    struct Blending {
+        bool enabled = false;
+        Diligent::BLEND_FACTOR source{}, destination{}, source_alpha{}, destination_alpha{};
+        std::uint8_t mask = 0xf;
+        bool operator==(const Blending&) const = default;
     };
     enum class DepthTest {
         None,
+        Greater,
         GreaterEqual,
         Less
     };
@@ -94,11 +128,9 @@ private:
     struct State {
         std::array<Diligent::TEXTURE_FORMAT, 3> formats{};
         Diligent::TEXTURE_FORMAT depth_format{};
-        Blending blending = Blending::Replace;
+        std::array<Blending, 3> blending{};
         DepthTest depth_test = DepthTest::None;
-        std::uint8_t color_mask = 0xf; // Of the first output.
-        bool masks = false;            // Outputs two and three gather coverage.
-        std::uint32_t vertices = 4;    // 4 quad, 36 dome, 3 no vertex buffer.
+        VertexLayout layout; // Without slots the program makes its own vertices.
 
         bool operator==(const State&) const = default;
     };
@@ -117,8 +149,10 @@ private:
     };
     struct Geometry {
         GeometryHandle handle;
-        Ref<Diligent::IBuffer> vertices;
-        std::uint32_t count = 0;
+        VertexLayout layout;
+        std::vector<Ref<Diligent::IBuffer>> vertices;
+        Ref<Diligent::IBuffer> indices;
+        std::uint32_t count = 0; // Indices if there are any, else vertices.
     };
     // One draw or copy with nothing left to decide. Recording it cannot fail.
     struct Step {
@@ -129,7 +163,9 @@ private:
         bool clear_depth = false;
         float furthest_depth = 1;
         Extent extent{};
-        Diligent::IBuffer* vertices = nullptr;
+        std::vector<Diligent::IBuffer*> vertices;
+        Diligent::IBuffer* indices = nullptr;
+        std::uint32_t count = 0;
         // Filled in by prepare().
         Diligent::IPipelineState* pipeline = nullptr;
         Ref<Diligent::IShaderResourceBinding> resources;
@@ -146,13 +182,16 @@ private:
     static constexpr std::uint32_t dome_vertices = 36;
 
     bool refuse(std::string reason);
-    bool bind_vertices(GeometryHandle handle, std::span<const float> vertices, std::uint32_t count);
+    // Draws the whole of a mesh, which the caller may then shorten.
+    static void use(const Geometry& geometry, Step& step);
     bool link(Program& program, std::string& error);
     void
     set_uniform(ProgramHandle program, std::string_view name, const UniformWrite& value) override;
     Diligent::IPipelineState* pipeline(Program& program, const State& key);
     bool
     resolve_inputs(const Program& program, std::span<const SampledTexture> textures, Views& views);
+    // False if the pass gave a parameter of the wrong type.
+    bool set_parameters(Program& program, const ParameterWriter& write);
     bool resolve_masks(const Draw& draw, bool writes, Step& step);
     // Checks the attachments, then makes the pipeline and bindings.
     bool prepare(Program& program, const Views& views, Step step, Steps& steps);
@@ -173,6 +212,14 @@ private:
                       Views views,
                       const Step& base,
                       Steps& steps);
+    bool plan_caustics(const CausticsDraw& draw, Steps& steps);
+    bool plan_water(const WaterDraw& draw, Diligent::ITexture* visibility, Steps& steps);
+    bool plan_water_motion(const WaterDraw& draw, const Step& base, Steps& steps);
+    bool plan_water_items(const WaterDraw& draw,
+                          Program& program,
+                          const Views& views,
+                          const Step& base,
+                          Steps& steps);
     void record(const Steps& steps);
 
     bool draw(const Draw& draw) override;

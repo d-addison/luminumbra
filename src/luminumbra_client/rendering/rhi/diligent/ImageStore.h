@@ -79,6 +79,8 @@ public:
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
+    // Two handles may name one OpenGL image. Gives the second the image of the first.
+    bool share(TextureHandle handle, TextureHandle known);
 
     const Image* find(TextureHandle handle) const {
         return lookup(images_, handle);

@@ -965,6 +965,8 @@ to_vulkan(std::string_view vertex, std::string_view fragment, std::string& error
         program.counts_instances = first.counts_instances;
         program.defaults.resize((program.defaults.size() + 15) / 16 * 16);
         link_varyings(first, second);
+        for (const auto& input : first.inputs)
+            program.inputs.push_back({input.name, input.type, *input.location});
         program.vertex = emit(program, members, first);
         program.fragment = emit(program, members, second);
         error.clear();

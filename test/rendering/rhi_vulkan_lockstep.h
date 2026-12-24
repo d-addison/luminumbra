@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi_vulkan_mirror.h"
+#include "rhi_vulkan_draw_mirror.h"
 
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
@@ -21,13 +21,13 @@ namespace VulkanTest {
 // Vulkan with the same inputs, and what the command wrote is compared at once. The
 // pass needs no accessor for its private images, buffers or programs, and a
 // difference is reported at the first command that causes it.
-class VulkanLockstep : public VulkanParity,
+class VulkanLockstep : public VulkanDrawMirror,
                        public Rhi::Device,
                        private Rhi::CommandEncoder,
                        private Rhi::UniformReceiver {
 protected:
     void SetUp() override {
-        VulkanParity::SetUp();
+        VulkanDrawMirror::SetUp();
         opengl_ = &Rhi::current_device();
     }
 
@@ -79,8 +79,12 @@ private:
     void set_uniform(Rhi::ProgramHandle program,
                      std::string_view name,
                      const Rhi::UniformWrite& value) override {
-        const Rhi::DeviceScope scope(*opengl_);
-        std::visit([&](const auto& given) { Rhi::set_uniform(program, name, given); }, value);
+        {
+            const Rhi::DeviceScope scope(*opengl_);
+            std::visit([&](const auto& given) { Rhi::set_uniform(program, name, given); }, value);
+        }
+        if (mirror_program(program))
+            static_cast<Rhi::Device&>(*draws).uniforms()->set_uniform(program, name, value);
     }
 
     static std::string label_of(Rhi::ProgramHandle program) {
@@ -250,10 +254,107 @@ private:
         return run(opengl_->graphics());
     }
 
-    // Not compared here. They still run, so a pass that mixes commands works.
-    bool draw(const Rhi::Draw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw(command); });
+    template<class Run>
+    auto on_both(const Run& run) {
+        auto expected = on_opengl(run);
+        const Rhi::DeviceScope scope(*draws);
+        auto actual = run(draws->graphics());
+        ++compared_;
+        return std::pair{std::move(expected), std::move(actual)};
     }
+    void expect_outcome(bool vulkan_accepted, bool opengl_accepted) {
+        EXPECT_EQ(vulkan_accepted, opengl_accepted) << draws->last_refusal();
+        EXPECT_EQ(opengl_accepted, expect_accepted);
+    }
+
+    // The resolve and the window have tests of their own.
+    bool draw(const Rhi::Draw& command) override {
+        const auto* shown = std::get_if<Rhi::Presentation>(&command.state);
+        const auto run = [&](auto& encoder) {
+            return encoder.draw(command);
+        };
+        if (std::holds_alternative<Rhi::Resolve>(command.state) || (shown && shown->window))
+            return on_opengl(run);
+        begin_command();
+        const auto label = "draw " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        const auto* deferred = std::get_if<Rhi::Deferred>(&command.state);
+        const auto* overlay = std::get_if<Rhi::Overlay>(&command.state);
+        std::vector<Rhi::TextureHandle> written;
+        EXPECT_TRUE(mirror_program(command.program));
+        mirror_images(command.textures);
+        mirror_mesh(command.geometry, !std::holds_alternative<Rhi::Dome>(command.state));
+        written.push_back(mirror_target(command.target));
+        for (const auto mask : {command.transparency.reactive,
+                                command.transparency.composition,
+                                command.transparency.disocclusion}) {
+            mirror_image(mask, "Lockstep mask");
+            written.push_back(mask);
+        }
+        if (deferred) {
+            if (deferred->second_output_program) {
+                EXPECT_TRUE(mirror_program(deferred->second_output_program));
+            }
+            if (deferred->copy_depth_from)
+                mirror_target(deferred->copy_depth_from);
+            mirror_image(deferred->second_color, "Lockstep second color");
+            mirror_image(deferred->retained_array, "Lockstep array");
+            written.push_back(deferred->second_color);
+        }
+        if (overlay) {
+            mirror_image(overlay->snapshot, "Lockstep snapshot");
+            mirror_image(overlay->retained_position, "Lockstep position");
+            written.push_back(overlay->snapshot);
+        }
+        const auto [accepted, same] = on_both(run);
+        expect_outcome(same, accepted);
+        if (accepted && same)
+            for (std::size_t i = 0; i < written.size(); ++i)
+                if (written[i])
+                    compare_image(
+                        written[i], image_tolerance, label + " output " + std::to_string(i));
+        return accepted;
+    }
+
+    Rhi::WaterResult draw_water(const Rhi::WaterDraw& command) override {
+        begin_command();
+        const auto label = "water " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        mirror_images(command.textures);
+        for (const auto& item : command.items)
+            mirror_mesh(item.geometry);
+        const auto color = mirror_target(command.target);
+        Rhi::TextureHandle pattern_image;
+        if (command.caustics.target) {
+            EXPECT_TRUE(mirror_program(command.caustics.program));
+            mirror_mesh(command.caustics.quad, true);
+            pattern_image = mirror_target(command.caustics.target);
+        }
+        const auto motion = command.motion.motion_vectors;
+        if (motion) {
+            EXPECT_TRUE(mirror_program(command.motion.program));
+            mirror_images(command.motion.textures);
+            mirror_image(motion, "Lockstep motion");
+        }
+        auto [expected, actual] =
+            on_both([&](auto& encoder) { return encoder.draw_water(command); });
+        EXPECT_EQ(actual.stats.water_draws, expected.stats.water_draws) << draws->last_refusal();
+        EXPECT_EQ(actual.stats.water_indices, expected.stats.water_indices);
+        EXPECT_EQ(actual.generated, expected.generated);
+        EXPECT_EQ(actual.motion_written, expected.motion_written);
+        EXPECT_EQ(actual.visibility.width, expected.visibility.width);
+        EXPECT_EQ(actual.visibility.height, expected.visibility.height);
+        EXPECT_EQ(actual.visibility.pixels, expected.visibility.pixels);
+        compare_image(color, image_tolerance, label + " color");
+        if (pattern_image)
+            compare_image(pattern_image, 1.5f / 255, label + " caustics");
+        if (motion)
+            compare_image(motion, image_tolerance, label + " motion");
+        return std::move(expected);
+    }
+
+    // Not compared here. They still run, so a pass that mixes commands works.
     bool draw_ui(const Rhi::UiDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_ui(command); });
     }
@@ -287,9 +388,6 @@ private:
     }
     bool draw_waterfalls(const Rhi::WaterfallDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_waterfalls(command); });
-    }
-    Rhi::WaterResult draw_water(const Rhi::WaterDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_water(command); });
     }
     Rhi::BakedAtlas bake_atlas(const Rhi::AtlasBake& command, std::string& error) override {
         return on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });
