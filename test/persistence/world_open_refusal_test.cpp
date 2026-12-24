@@ -813,7 +813,7 @@ TEST_F(WorldOpenRefusal, NobodySpawnsInsideAKitRock) {
             session.SetRockFieldSource(Luminumbra::World::WorldRockFields(rocks));
     };
     constexpr float kEye = 1.8f * 0.95f;
-    const auto blocked = [](const GameSession& session, const Luminumbra::Vec3& eye) {
+    const auto blocked = [](GameSession& session, const Luminumbra::Vec3& eye) {
         return Luminumbra::World::RockBlocks(
             *session.GetWorldSystem(), eye - Luminumbra::Vec3(0, kEye, 0), 0.3f);
     };
