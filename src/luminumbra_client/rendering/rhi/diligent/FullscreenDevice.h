@@ -59,8 +59,9 @@ struct VertexLayout {
 //
 // Every fullscreen state is implemented except those that need a window. So are
 // compute, water, waterfalls, particles, plants, glass, except glass from a static scene,
-// the terrain, props, animated bodies and distant trees of the scene, shadows, and
-// draws that a pass describes in full, such as ground decals.
+// the terrain, props, animated bodies and distant trees of the scene, shadows,
+// draws that a pass describes in full, such as ground decals, and the atlas of distant
+// trees.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -220,6 +221,7 @@ private:
         float furthest_depth = 1;
         int layer = -1; // Of array images. Otherwise the whole image is attached.
         Extent extent{};
+        std::uint32_t left = 0, bottom = 0; // Where the extent starts.
         std::vector<Diligent::IBuffer*> vertices;
         Diligent::IBuffer* indices = nullptr;
         std::uint32_t count = 0, first = 0, instances = 1;
@@ -325,6 +327,8 @@ private:
     bool link(Program& program, std::string& error);
     void
     set_uniform(ProgramHandle program, std::string_view name, const UniformWrite& value) override;
+    // For the programs of this device, which no pass has a handle for.
+    static void assign(Program& program, std::string_view name, const UniformWrite& value);
     Diligent::IPipelineState* pipeline(Program& program, const State& key);
     bool
     resolve_inputs(const Program& program, std::span<const SampledTexture> textures, Views& views);
@@ -403,6 +407,10 @@ private:
     bool select(const Geometry& geometry, const IndirectRange& range, Step& step);
     bool scene_target(const SceneDraw& draw, Step& step);
     bool plan_scene(const SceneDraw& draw, Program& program, Steps& steps);
+    bool atlas_steps(const AtlasBake& bake,
+                     Diligent::ITexture* albedo,
+                     Diligent::ITexture* normal,
+                     Steps& steps);
     void record(const Steps& steps);
 
     bool draw(const Draw& draw) override;
@@ -444,7 +452,7 @@ private:
     std::vector<std::byte> palette_history_;
     std::optional<ShadowLayerTarget> shadow_;
     std::optional<TerrainState> terrain_; // Set while a pass may draw terrain.
-    Program scaled_copy_;                 // Built on first use.
+    Program scaled_copy_, atlas_;         // Built on first use.
     std::string parameter_error_;
     std::string refusal_;
     std::uint64_t draws_ = 0;

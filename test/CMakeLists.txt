@@ -2260,6 +2260,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_profiling_test.cpp
         rendering/rhi_vulkan_scene_test.cpp
         rendering/rhi_vulkan_particle_test.cpp
+        rendering/rhi_vulkan_atlas_test.cpp
         rendering/rhi_vulkan_foliage_test.cpp
         rendering/rhi_vulkan_water_test.cpp
         rendering/rhi_vulkan_gbuffer_test.cpp
@@ -2279,6 +2280,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         ../src/luminumbra_client/rendering/rhi/diligent/TerrainDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GlassDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ParticleDraw.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/AtlasBake.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FoliageDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/WaterfallDraw.cpp

@@ -617,7 +617,34 @@ private:
             written, label, [&](auto& encoder) { return encoder.draw_scene(command); });
     }
     Rhi::BakedAtlas bake_atlas(const Rhi::AtlasBake& command, std::string& error) override {
-        return on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });
+        begin_command();
+        SCOPED_TRACE("atlas " + std::to_string(compared_));
+        for (const auto image :
+             {command.inputs.albedo, command.inputs.normal, command.inputs.surface})
+            mirror_image(image, "Lockstep tree material");
+        auto expected =
+            on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });
+        const std::vector<unsigned char> color(command.rgba.begin(), command.rgba.end());
+        std::string reason;
+        const auto actual = draws->graphics().bake_atlas(command, reason);
+        ++compared_;
+        expect_outcome(static_cast<bool>(actual), static_cast<bool>(expected));
+        EXPECT_EQ(reason.empty(), error.empty()) << reason << " / " << error;
+        if (!expected || !actual)
+            return expected;
+        std::vector<unsigned char> normal(color.size()), other(color.size());
+        EXPECT_TRUE(expected.read_normal_rgb(normal, true));
+        EXPECT_TRUE(actual.read_normal_rgb(other, true));
+        const auto floats = [](std::span<const unsigned char> bytes) {
+            std::vector<float> values(bytes.begin(), bytes.end());
+            for (auto& value : values)
+                value /= 255.f;
+            return values;
+        };
+        expect_same(floats(command.rgba), floats(color), image_tolerance, "atlas color");
+        expect_same(floats(other), floats(normal), image_tolerance, "atlas normal");
+        std::ranges::copy(color, command.rgba.begin());
+        return expected;
     }
     // The images of the scene, in the order the shaders write them.
     std::vector<Rhi::TextureHandle> mirror_scene_images(const RenderResourceRegistry& resources) {

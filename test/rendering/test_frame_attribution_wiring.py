@@ -6033,7 +6033,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         bake = compact(block(adapter, "BakedAtlas Gl::bake_atlas("))
         self.assertLess(bake.index("resolve(command, materials)"), bake.index("const BakeGlState gl_state;"))
         self.assertIn("static_cast<GLsizei>(command.rgba.size()), command.rgba.data()", bake)
-        normal = compact(block(adapter, "bool BakedAtlas::read_normal_rgb("))
+        normal = compact(block(block(adapter, "struct Colors final"), "bool read_normal_rgb("))
         self.assertIn("const BakeGlState gl_state;", normal)
         self.assertIn("static_cast<GLsizei>(pixels.size()), pixels.data()", normal)
 

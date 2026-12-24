@@ -336,6 +336,11 @@ void FullscreenDevice::set_uniform(ProgramHandle handle,
         parameter_error_ = "parameter '" + std::string(name) + "' has the wrong type";
 }
 
+void FullscreenDevice::assign(Program& program, std::string_view name, const UniformWrite& value) {
+    if (const auto field = program.source.locate(name); field && accepts(*field, value))
+        write(program.values, *field, value);
+}
+
 IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     for (auto& known : program.pipelines)
         if (known.key == key)
@@ -599,7 +604,7 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
             return refuse("the outputs of the draw differ in size");
         step.state.formats[count++] = desc.Format;
     }
-    if (!any || !covers(*any, step.extent))
+    if (!any || !covers(*any, {step.left + step.extent.width, step.bottom + step.extent.height}))
         return refuse("the draw extent does not fit the target");
     if (step.depth) {
         if (!(step.depth->GetDesc().BindFlags & BIND_DEPTH_STENCIL) ||
@@ -687,14 +692,10 @@ bool FullscreenDevice::copy_image(ITexture* from,
         if (!source || !link(scaled_copy_, error))
             return refuse("the scaled copy: " + error);
     }
-    const auto set = [&](std::string_view name, const UniformWrite& value) {
-        if (const auto field = scaled_copy_.source.locate(name))
-            write(scaled_copy_.values, *field, value);
-    };
     const glm::vec2 source_size(from_extent.width, from_extent.height);
-    set("u_scale", source_size / glm::vec2(to_extent.width, to_extent.height));
-    set("u_extent", source_size);
-    set("u_linear", filter == Filter::Linear ? 1 : 0);
+    assign(scaled_copy_, "u_scale", source_size / glm::vec2(to_extent.width, to_extent.height));
+    assign(scaled_copy_, "u_extent", source_size);
+    assign(scaled_copy_, "u_linear", filter == Filter::Linear ? 1 : 0);
     TextureViewDesc desc;
     desc.Name = "Scaled copy source";
     desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
@@ -956,8 +957,8 @@ void FullscreenDevice::record(const Steps& steps) {
             continue;
         context.SetPipelineState(step.pipeline);
         context.CommitShaderResources(step.resources, transition);
-        const Viewport viewport(0.0f,
-                                0.0f,
+        const Viewport viewport(static_cast<float>(step.left),
+                                static_cast<float>(step.bottom),
                                 static_cast<float>(step.extent.width),
                                 static_cast<float>(step.extent.height),
                                 0.0f,
@@ -1083,10 +1084,5 @@ bool FullscreenDevice::dispatch(const ComputeDispatch& command) {
 }
 bool FullscreenDevice::draw_static(const StaticBatch&) {
     return refuse(unavailable);
-}
-BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {
-    refuse(unavailable);
-    error = unavailable;
-    return {};
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend
