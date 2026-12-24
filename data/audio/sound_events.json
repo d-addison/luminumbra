@@ -1105,7 +1105,7 @@
           "gain_db": -4,
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0,
-          "delay_s": 0.05
+          "delay_s": [0.03, 0.08]
         }
       ]
     },
@@ -4037,7 +4037,7 @@
           "gain_db": -5,
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0,
-          "delay_s": 0.6
+          "delay_s": [0.4, 0.8]
         }
       ]
     },
