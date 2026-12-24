@@ -7,6 +7,7 @@
 // asserted here are exactly what the ParticleEmitterDeterminism gate relies on.
 
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/passes/ParticlePass.h"
 
 #include <glad/glad.h>
@@ -886,4 +887,180 @@ TEST_F(ParticleLiveTest, PrecipitationSwitchRetiresDisabledTypeAtNextUpdate) {
     pass.set_precipitation(particle_root, camera, 0.0f, 1.0f);
     pass.update(0.0f);
     EXPECT_EQ(count_type(2u), snow) << "retire once per switch";
+}
+
+namespace {
+
+using Luminumbra::Rendering::EffectRefusalReason;
+using Luminumbra::Rendering::ParticleCategory;
+namespace Falls = Luminumbra::Rendering::Falls;
+
+// Emitters that ask for far more than any reserve in one update and never die.
+struct FloodContent {
+    const Luminumbra::TestSupport::ScopedTempFile temp{"particle-flood-", ""};
+    fs::path root = temp.Path();
+    fs::path particles = root / "data/common/particles";
+
+    FloodContent() {
+        fs::create_directories(particles);
+        ParticlePass::EmitterData data;
+        data.spawn_rate = 1.0e6f;
+        data.lifetime = 1.0e4f;
+        for (const char* file : {"precip_rain.json",
+                                 "waterfall_spray.json",
+                                 "ambient_motes.json",
+                                 "fixture_sparkle.json"}) {
+            WriteEmitter(particles / file, data);
+        }
+    }
+};
+
+ParticlePass::EffectInstance TestEffectInstance(float x) {
+    ParticlePass::EffectInstance instance;
+    instance.record.pos[0] = x;
+    instance.record.size = 0.5f;
+    instance.record.color[3] = 255u;
+    return instance;
+}
+
+} // namespace
+
+TEST_F(ParticleLiveTest, FloodedCategoriesStopAtTheirReserveWithAReason) {
+    const FloodContent flood;
+    pass.set_precipitation(flood.particles, glm::vec3(0.0f), 1.0f, 0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(flood.particles / "waterfall_spray.json", {}, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    pass.update_ambient_motes(flood.root, glm::vec3(0.0f));
+    for (int frame = 0; frame < 2; ++frame) {
+        SCOPED_TRACE(frame);
+        pass.update(0.1f);
+        const auto& quota = pass.quota_telemetry();
+        EXPECT_TRUE(quota.consistent());
+        EXPECT_EQ(quota.of(ParticleCategory::Weather).live, 32768u);
+        EXPECT_EQ(quota.of(ParticleCategory::Contact).live, 8192u);
+        EXPECT_EQ(quota.of(ParticleCategory::Ambient).live, 4096u);
+        for (const auto category :
+             {ParticleCategory::Weather, ParticleCategory::Contact, ParticleCategory::Ambient}) {
+            EXPECT_GT(quota.of(category).refused, 0u);
+            EXPECT_EQ(quota.of(category).reason, EffectRefusalReason::EffectParticleQuotaExceeded);
+        }
+        EXPECT_EQ(pass.live_particle_count(), 32768u + 8192u + 4096u);
+        EXPECT_EQ(pass.frame_instance_count(), pass.live_particle_count());
+    }
+}
+
+TEST_F(ParticleLiveTest, AuthoredFloodNeverTakesAReservedSlot) {
+    const FloodContent flood;
+    ASSERT_NE(pass.add_emitter(flood.particles / "fixture_sparkle.json", glm::vec3(0.0f)),
+              ParticlePass::kInvalidEmitter);
+    pass.update(0.1f);
+    ASSERT_EQ(pass.live_particle_count(), ParticlePass::kMaxInstances);
+    // The reserves are honoured even when authored particles already fill the pool.
+    pass.set_precipitation(flood.particles, glm::vec3(0.0f), 1.0f, 0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(flood.particles / "waterfall_spray.json", {}, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    for (int frame = 0; frame < 3; ++frame) {
+        SCOPED_TRACE(frame);
+        pass.update(0.1f);
+        const auto& quota = pass.quota_telemetry();
+        EXPECT_TRUE(quota.consistent());
+        EXPECT_EQ(quota.of(ParticleCategory::Weather).live, 32768u);
+        EXPECT_EQ(quota.of(ParticleCategory::Contact).live, 8192u);
+        EXPECT_EQ(quota.of(ParticleCategory::Authored).live, 65536u - 32768u - 8192u);
+        EXPECT_EQ(pass.live_particle_count(), ParticlePass::kMaxInstances);
+    }
+}
+
+TEST_F(ParticleLiveTest, EmitterCapRefusalIsCounted) {
+    for (std::size_t i = 0; i < ParticlePass::kMaxEmitters; ++i) {
+        ASSERT_NE(pass.add_emitter(FixtureEmitter(), glm::vec3(0.0f)),
+                  ParticlePass::kInvalidEmitter);
+    }
+    EXPECT_EQ(pass.quota_telemetry().refused_emitters, 0u);
+    EXPECT_EQ(pass.add_emitter(FixtureEmitter(), glm::vec3(0.0f)), ParticlePass::kInvalidEmitter);
+    EXPECT_EQ(pass.quota_telemetry().refused_emitters, 1u);
+}
+
+TEST_F(ParticleLiveTest, EffectInstancesAreDrawnOnceAndClampedToTheirQuota) {
+    // No emitter is needed, and nothing outlives the update that drew it.
+    const std::array few{TestEffectInstance(1.0f), TestEffectInstance(2.0f)};
+    pass.set_effect_instances(few);
+    pass.update(0.1f);
+    ASSERT_EQ(pass.frame_instance_count(), 2u);
+    EXPECT_EQ(Mapping().records[0].pos[0], 1.0f);
+    EXPECT_EQ(Mapping().records[1].pos[0], 2.0f);
+    pass.update(0.1f);
+    EXPECT_EQ(pass.frame_instance_count(), 0u);
+
+    const FloodContent flood;
+    pass.update_ambient_motes(flood.root, glm::vec3(0.0f));
+    const std::vector many(30000u, TestEffectInstance(3.0f));
+    pass.set_effect_instances(many);
+    pass.update(0.1f);
+    const auto& quota = pass.quota_telemetry();
+    EXPECT_TRUE(quota.consistent());
+    EXPECT_EQ(quota.of(ParticleCategory::Effect).accepted, 24576u - 4096u);
+    EXPECT_EQ(quota.of(ParticleCategory::Effect).refused, 30000u - (24576u - 4096u));
+    EXPECT_EQ(quota.of(ParticleCategory::Effect).reason,
+              EffectRefusalReason::EffectParticleQuotaExceeded);
+    EXPECT_EQ(pass.frame_instance_count(), 24576u);
+}
+
+// Two fixed-step runs of the shipped content agree frame by frame; another world
+// seed changes a populated frame, and a deselected fall leaves no stale spray.
+TEST_F(ParticleLiveTest, FixedStepFramesRepeatForAWorldSeed) {
+    struct Frame {
+        uint64_t descriptors = 0;
+        uint64_t instances = 0;
+        std::size_t count = 0;
+        bool operator==(const Frame&) const = default;
+    };
+    constexpr int kFrames = 120;
+    constexpr int kFallRemovedAt = 60;
+    const auto run = [&](uint64_t world_seed) {
+        ParticlePass live;
+        live.init_buffers();
+        live.set_world_seed(world_seed);
+        EXPECT_NE(live.add_waterfall_spray(spray_file, glm::vec3(20.0f), 8.0f, 4.0f, 0),
+                  ParticlePass::kInvalidEmitter);
+        const std::array falls{Falls::Spray{
+            .index = 0, .foot = glm::vec3(20.0f), .width = 4.0f, .drop = 8.0f, .live = 1.0f}};
+        std::vector<Frame> frames;
+        for (int i = 0; i < kFrames; ++i) {
+            const glm::vec3 camera(static_cast<float>(i) * 0.1f, 10.0f, 0.0f);
+            live.set_world_seed(world_seed); // The host repeats this every frame.
+            live.update_ambient_motes(SourceRoot(), camera);
+            live.set_precipitation(particle_root, camera, 0.5f, 0.0f);
+            live.bind_waterfall_frame(i < kFallRemovedAt ? std::span<const Falls::Spray>(falls)
+                                                         : std::span<const Falls::Spray>());
+            live.rebuild_emitter_descriptors(world_seed, static_cast<uint64_t>(i));
+            live.update(1.0f / 60.0f);
+            const auto spray = live.quota_telemetry().of(ParticleCategory::Contact).live;
+            if (i == kFallRemovedAt - 1) {
+                EXPECT_GT(spray, 0u);
+            } else if (i >= kFallRemovedAt) {
+                EXPECT_EQ(spray, 0u) << "stale spray in frame " << i;
+            }
+            const auto count = live.frame_instance_count();
+            frames.push_back({.descriptors = live.emitter_descriptor_hash(),
+                              .instances = Luminumbra::Core::Fnv1a64(
+                                  Mapping().records.data(),
+                                  count * sizeof(ParticlePass::InstanceRecord),
+                                  Luminumbra::Core::kFnv1a64HistoricalBasis),
+                              .count = count});
+        }
+        live.destroy_buffers();
+        return frames;
+    };
+    const auto first = run(1234u);
+    const auto second = run(1234u);
+    const auto other = run(1235u);
+    ASSERT_EQ(first.size(), static_cast<std::size_t>(kFrames));
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        ASSERT_EQ(first[i], second[i]) << "frame " << i;
+    }
+    ASSERT_GT(first.back().count, 0u);
+    EXPECT_EQ(first.back().count, other.back().count);
+    EXPECT_NE(first.back().instances, other.back().instances);
+    EXPECT_NE(first.back().descriptors, other.back().descriptors);
 }

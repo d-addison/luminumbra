@@ -357,7 +357,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("emitter.waterfall_site = spray.index;", rebind)
         self.assertIn("emitter.spawn_scale = spray.live * intensity / emitter.baked_intensity;", rebind)
         self.assertIn("particle.alive && retire[particle.emitter_index]", rebind)
-        self.assertIn("m_active_slots->erase(slot);", rebind)
+        self.assertIn("release_slot(slot);", rebind)
         self.assertNotIn("spawn_rate =", rebind)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
@@ -2318,7 +2318,10 @@ class UploadBudgetWiring(unittest.TestCase):
         clear = compact(body(source, "void ParticlePass::clear_waterfall_spray()"))
         self.assertIn("std::array<uint32_t, kMaxEmitters> remap{};", clear)
         self.assertIn("m_active_emitters[index].waterfall_spray ? kInvalidEmitter : retained++", clear)
-        self.assertIn("particle.alive = false;", clear)
+        self.assertIn("release_slot(slot);", clear)
+        release = compact(body(source, "void ParticlePass::release_slot("))
+        self.assertIn("particle.alive = false;", release)
+        self.assertIn("m_active_slots->erase(slot);", release)
         self.assertIn("m_live_count = 0;", clear)
         self.assertIn("++m_live_count;", clear)
         self.assertIn("particle.emitter_index = replacement;", clear)
