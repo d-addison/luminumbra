@@ -1,0 +1,188 @@
+// Birds, insects, frogs and cave drips, and the hits and drags of loose props.
+//
+// Red: birds sing in a storm or a cave, a drip follows the listener or ticks like a
+// clock, or a prop that only rests is heard.
+
+#include "audio/PropIslandSounds.h"
+#include "audio/WildSounds.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace Luminumbra::Client::Audio;
+namespace Systems = Luminumbra::Systems;
+
+namespace {
+
+constexpr glm::vec3 kTree{4.0f, 0.0f, 3.0f};
+
+float Strength(const WildPlace& place, std::string_view event) {
+    float strongest = 0.0f;
+    for (const auto& sound : WildlifeSounds(place))
+        if (sound.event == event)
+            strongest = std::max(
+                strongest,
+                sound.state.parameters[static_cast<std::size_t>(SoundParameter::Intensity)]);
+    return strongest;
+}
+
+} // namespace
+
+TEST(WildSounds, BirdsFollowTheSunAndInsectsTheDark) {
+    const WildPlace dawn{.sun_height = 0.08f, .tree = kTree, .shore = kTree};
+    auto noon = dawn;
+    noon.sun_height = 0.9f;
+    auto night = dawn;
+    night.sun_height = -0.5f;
+    EXPECT_FLOAT_EQ(Strength(dawn, "birds_dawn"), 1.0f);
+    EXPECT_LT(Strength(noon, "birds_dawn"), 0.5f);
+    EXPECT_GT(Strength(noon, "birds_dawn"), 0.0f);
+    EXPECT_EQ(Strength(night, "birds_dawn"), 0.0f);
+    EXPECT_EQ(Strength(noon, "insects_night"), 0.0f);
+    EXPECT_FLOAT_EQ(Strength(night, "insects_night"), 1.0f);
+    EXPECT_EQ(Strength(noon, "frogs_night"), 0.0f);
+    EXPECT_FLOAT_EQ(Strength(night, "frogs_night"), 1.0f);
+}
+
+TEST(WildSounds, StormCavesWaterAndBareGroundAreSilent) {
+    const WildPlace dawn{.sun_height = 0.08f, .tree = kTree};
+    auto place = dawn;
+    place.weather.precipitation = 0.8f;
+    EXPECT_TRUE(WildlifeSounds(place).empty());
+    place = dawn;
+    place.weather.wind_mps = {18.0f, 0.0f};
+    EXPECT_TRUE(WildlifeSounds(place).empty());
+    place = dawn;
+    place.underground = true;
+    EXPECT_TRUE(WildlifeSounds(place).empty());
+    place = dawn;
+    place.underwater = true;
+    EXPECT_TRUE(WildlifeSounds(place).empty());
+    place = dawn;
+    place.tree.reset();
+    EXPECT_TRUE(WildlifeSounds(place).empty());
+}
+
+TEST(WildSounds, DripsFallAtFixedPlacesUnevenly) {
+    CaveDrips drips;
+    WildPlace cave{.listener = {1.0f, -20.0f, 1.0f}, .openness = 0.05f, .underground = true};
+    std::map<std::pair<float, float>, std::vector<double>> falls;
+    std::set<std::uint64_t> ids;
+    for (int i = 0; i < 12'000; ++i) {
+        // Walking about does not move a place that drips.
+        cave.listener.x = 1.0f + 0.5f * static_cast<float>(i % 3);
+        for (const auto& drop : drips.Frame(cave, 0.01f)) {
+            falls[{drop.state.position.x, drop.state.position.z}].push_back(i * 0.01);
+            EXPECT_TRUE(ids.insert(drop.event_id).second);
+        }
+    }
+    EXPECT_GE(falls.size(), 5u);
+    EXPECT_LE(falls.size(), 30u);
+    for (const auto& [at, times] : falls) {
+        std::set<long> gaps;
+        for (std::size_t i = 1; i < times.size(); ++i) {
+            EXPECT_GT(times[i] - times[i - 1], 1.0);
+            gaps.insert(std::lround((times[i] - times[i - 1]) * 100.0));
+        }
+        EXPECT_GT(gaps.size(), 3u);
+    }
+    cave.openness = 0.9f;
+    EXPECT_TRUE(drips.Frame(cave, 30.0f).empty());
+    cave.openness = 0.0f;
+    cave.underground = false; // A house is enclosed too.
+    EXPECT_TRUE(drips.Frame(cave, 30.0f).empty());
+}
+
+namespace {
+
+Systems::PropScene Yard() {
+    Systems::PropScene scene;
+    scene.floor_material_id = "stone";
+    Systems::PropBody crate;
+    crate.id = 7;
+    crate.mass_g = 10'000;
+    crate.solids.emplace_back().material_id = "wood";
+    Systems::PropBody bucket = crate;
+    bucket.id = 9;
+    bucket.mass_g = 1'000;
+    bucket.solids[0].material_id = "metal";
+    scene.bodies = {crate, bucket};
+    return scene;
+}
+
+Systems::PropStep Touch(std::uint64_t first, std::uint64_t second, bool onset) {
+    Systems::PropStep step;
+    step.tick = 30;
+    Systems::PropContact contact{.first = first, .second = second, .onset = onset};
+    contact.point_mm = {1'000, 0, 2'000};
+    contact.normal_y_milli = 1'000;
+    step.contacts = {contact, contact}; // Two points of one touch.
+    return step;
+}
+
+PropSpeeds All(glm::vec3 speed) {
+    return [speed](std::uint64_t) {
+        return speed;
+    };
+}
+
+} // namespace
+
+TEST(PropIslandSounds, AFallingCrateStrikesTheFloorOnce) {
+    PropIslandSounds props;
+    const auto sounds = props.Step(Yard(),
+                                   Touch(0, 7, true),
+                                   {10.0f, 5.0f, 0.0f},
+                                   All({0.0f, -4.0f, 0.0f}),
+                                   All(glm::vec3(0.0f)));
+    ASSERT_EQ(sounds.size(), 2u);
+    std::set<std::string> materials;
+    std::set<std::uint64_t> ids;
+    for (const auto& sound : sounds) {
+        materials.insert(std::string(sound.material));
+        ids.insert(sound.event_id);
+        EXPECT_EQ(sound.contact, SurfaceContact::Impact);
+        EXPECT_EQ(sound.state.position, glm::vec3(11.0f, 5.0f, 2.0f));
+    }
+    EXPECT_EQ(materials, (std::set<std::string>{"stone", "wood"}));
+    EXPECT_EQ(ids.size(), 2u);
+    EXPECT_TRUE(props.Drags().empty());
+}
+
+TEST(PropIslandSounds, RestingIsSilentAndDraggingLasts) {
+    PropIslandSounds props;
+    const auto still = All(glm::vec3(0.0f));
+    EXPECT_TRUE(props.Step(Yard(), Touch(0, 7, false), {}, still, still).empty());
+    EXPECT_TRUE(props.Drags().empty());
+    // Settling back by a hair is no hit.
+    EXPECT_TRUE(
+        props.Step(Yard(), Touch(0, 7, true), {}, All({0.0f, -0.05f, 0.0f}), still).empty());
+
+    const auto pulled = All({1.0f, 0.0f, 0.0f});
+    EXPECT_TRUE(props.Step(Yard(), Touch(0, 7, false), {}, pulled, pulled).empty());
+    ASSERT_EQ(props.Drags().size(), 1u);
+    EXPECT_EQ(props.Drags()[0].material, "wood");
+    EXPECT_EQ(props.Drags()[0].contact, SurfaceContact::Scrape);
+    const auto key = props.Drags()[0].sustain;
+    EXPECT_NE(key, 0u);
+    static_cast<void>(props.Step(Yard(), Touch(0, 7, false), {}, pulled, pulled));
+    EXPECT_EQ(props.Drags()[0].sustain, key);
+    static_cast<void>(props.Step(Yard(), Touch(0, 7, false), {}, still, still));
+    EXPECT_TRUE(props.Drags().empty());
+}
+
+TEST(PropIslandSounds, AHeavierPropHitsHarder) {
+    PropIslandSounds props;
+    const auto force = [&](std::uint64_t id) {
+        const auto sounds = props.Step(
+            Yard(), Touch(0, id, true), {}, All({0.0f, -3.0f, 0.0f}), All(glm::vec3(0.0f)));
+        return sounds.at(0).state.parameters[static_cast<std::size_t>(SoundParameter::Intensity)];
+    };
+    EXPECT_GT(force(7), force(9));
+    EXPECT_GT(force(9), 0.0f);
+}

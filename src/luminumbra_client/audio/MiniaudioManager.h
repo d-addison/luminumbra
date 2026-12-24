@@ -4,9 +4,12 @@
 #include "audio/AcousticMaterialTable.h"
 #include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
+#include "audio/AudioOutput.h"
 #include "audio/DiffuseReverb.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
+#include "audio/SoundMixer.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -23,7 +26,8 @@ class AudioSpatialCluster;
 }
 namespace Luminumbra::Systems {
 class PhysicsSystem;
-}
+class SHIELD_WorldSystem;
+} // namespace Luminumbra::Systems
 
 namespace Luminumbra::Client {
 
@@ -117,7 +121,31 @@ public:
     // --- IAudioManager Interface ---
     bool Init() override;
     using EngineInitializer = ma_result (*)(const ma_engine_config*, ma_engine*);
+    // The engine owns its device as `initialize_engine` sets it up: no recovery.
     bool Init(EngineInitializer initialize_engine);
+    // As Init(), playing through `device`. Its render function must be RenderOutput
+    // with this manager as user data.
+    bool Init(std::unique_ptr<Audio::IAudioOutputDevice> device);
+    static void RenderOutput(void* manager, float* output, ma_uint32 frames);
+
+    using SpatializerFactory = std::function<std::unique_ptr<Audio::ISpatializer>()>;
+    using WorldFollower =
+        std::function<void(const std::weak_ptr<const ::Luminumbra::Systems::SHIELD_WorldSystem>&)>;
+    // Call before Init. Each opened engine gets a new one; without it, sounds are panned.
+    // `follow_world` hears which world the player is in, and an empty one when it ends.
+    void UseSpatializer(SpatializerFactory factory, WorldFollower follow_world = {}) {
+        m_makeSpatializer = std::move(factory);
+        m_followWorld = std::move(follow_world);
+    }
+    [[nodiscard]] bool FollowsWorld() const {
+        return static_cast<bool>(m_followWorld);
+    }
+    // Every in-game frame, like SetPhysicsSystem. DetachPhysicsSystem ends it.
+    void
+    SetAcousticWorld(const std::weak_ptr<const ::Luminumbra::Systems::SHIELD_WorldSystem>& world) {
+        if (m_followWorld)
+            m_followWorld(world);
+    }
     void Update() override;
     void Shutdown() override;
     void PlayPropVoices(std::span<const PropVoice> voices) override;
@@ -125,14 +153,32 @@ public:
     bool IsPlaybackEnabled() const override {
         return m_engine != nullptr;
     }
+    std::string OutputUnavailableReason() const override;
+    const Materials::PhysicalMaterialRegistry* PhysicalMaterials() const override {
+        return m_physicalMaterials ? &*m_physicalMaterials : nullptr;
+    }
+    Audio::SoundMixer* Sounds() override {
+        return m_sounds.get();
+    }
+    bool SetSoundPreset(const std::string& name) override;
+    void SetHeadphones(bool headphones) override;
+    bool SetListening(const std::string& choice) override;
+    bool HasHeadphoneMode() const override {
+        return m_sounds && m_sounds->HasHeadphoneMode();
+    }
+    // Device state and applied levels; inactive with a reason before Init.
+    [[nodiscard]] Audio::EffectiveAudioState OutputState() const {
+        return m_output ? m_output->State() : Audio::EffectiveAudioState{};
+    }
 
     // Const diagnostic reads the live engine/device and routing nodes, not launch flags.
     AudioBackendState AcceptanceState() const {
         auto* device = m_engine ? ma_engine_get_device(m_engine.get()) : nullptr;
         return {.mode = "device",
-                .playback_enabled = IsPlaybackEnabled(),
+                .playback_enabled = OutputUnavailableReason().empty(),
                 .engine_initialized = m_engine != nullptr,
-                .device_started = device && ma_device_is_started(device) == MA_TRUE,
+                .device_started = m_output ? m_output->State().output_active
+                                           : device && ma_device_is_started(device) == MA_TRUE,
                 .sfx_routed = m_sfxGroup != nullptr,
                 .ambient_routed = m_ambientGroup != nullptr,
                 .events_routed = m_eventsGroup != nullptr,
@@ -249,7 +295,12 @@ public:
     // World-replacement boundary: unbind so Update() cannot touch a freed PhysicsSystem.
     void DetachPhysicsSystem() override {
         SetPhysicsSystem(nullptr);
+        SetAcousticWorld({});
         ClearThunder();
+        if (m_sounds) {
+            m_sounds->ResetWorld();
+            m_sounds->ForgetEventIds();
+        }
     }
     // Number of times the spatial-cluster physics binding actually changed (the
     // per-frame re-issue is not a change). Diagnostic; used by the regression test.
@@ -329,7 +380,17 @@ public:
 
 private:
     friend class HeadlessAudioHarness;
-    bool InitEngine(EngineInitializer initialize_engine, ma_engine_config capture_config);
+    // Bypass leaves out the sound mixer and its master limiter, whose look-ahead
+    // delays everything: for measuring one bus of the graph sample by sample.
+    enum class MasterStage {
+        On,
+        Bypass
+    };
+    bool InitEngine(EngineInitializer initialize_engine,
+                    ma_engine_config capture_config,
+                    MasterStage master = MasterStage::On);
+    std::unique_ptr<Audio::SoundMixer> MakeSoundMixer();
+    void ApplySoundLevels();
     void UpdateGraph(std::optional<float> block_seconds);
 
     ma_result LoadSoundResource(const std::string& path, ma_sound* sound, uint32_t flags);
@@ -350,7 +411,18 @@ private:
     std::string m_rootPath;
     // Configured only for capture; callbacks outlive all engine decoder jobs.
     ma_vfs_callbacks m_captureVfs{};
+    // Mixes on top of the engine's graph and limits the sum, on the audio thread.
+    // Lives from before the engine opens until after it has closed.
+    std::unique_ptr<Audio::SoundMixer> m_sounds;
     std::unique_ptr<ma_engine> m_engine;
+    // Pulls the engine. Null when the engine owns its device or has none.
+    std::unique_ptr<Audio::AudioOutput> m_output;
+    SpatializerFactory m_makeSpatializer;
+    WorldFollower m_followWorld;
+    void FollowOutputDevice();
+    Audio::SoundPreset m_soundPreset = Audio::SoundPreset::Natural;
+    bool m_headphones = false;
+    bool m_headphonesFollowDevice = false;
     std::unordered_map<AudioEventID, AudioEventDefinition> m_eventDefinitions;
 
     // For controllable, active sounds
@@ -449,6 +521,7 @@ private:
     // Spatial audio clustering system
     std::unique_ptr<AudioSpatialCluster> m_spatial_cluster;
     std::unique_ptr<Audio::AcousticOcclusionMaterialTable> m_acousticMaterials;
+    std::optional<Materials::PhysicalMaterialRegistry> m_physicalMaterials;
     std::unique_ptr<Audio::AcousticOcclusionSolver> m_occlusionSolver;
     Audio::AcousticRaycastFn m_acousticRaycastOverride;
     bool m_spatial_clustering_enabled = true;

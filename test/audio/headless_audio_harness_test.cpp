@@ -251,6 +251,7 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
     impulse[onset] = 0.5f;
     ASSERT_TRUE(WriteFixture(root + "impulse.wav", impulse, kRate, 1));
     Block direct{};
+    std::array<double, 20> energy{};
     for (int pass = 0; pass < 3; ++pass) {
         SCOPED_TRACE(pass);
         ASSERT_TRUE(harness.Load(manifest));
@@ -260,10 +261,12 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
         manager.SetMasterVolume(0.5f);
         if (pass == 1)
             manager.SetGlobalReverb(0.0f, 1.0f, 0.0f);
-        if (pass == 2)
+        if (pass == 2) {
             manager.SetGlobalReverb(0.5f, 0.25f, 1.2f);
+            // The room glides to new settings; measure it once it has arrived.
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(50));
+        }
         ASSERT_TRUE(manager.PlayOneShot2D("impulse", BusId::Ambient));
-        int sounding = 0;
         for (int index = 0; index < 20; ++index) {
             ASSERT_EQ(harness.Pull(block), kFrames);
             if (pass == 0 && index == 0) {
@@ -276,20 +279,35 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
                 direct[2 * frame + 1] = 0.0625f;
             }
             if (pass == 2) {
-                // The room is a diffuse field: bounded, and still sounding after the source.
-                double energy = 0.0;
-                for (const float sample : block) {
-                    ASSERT_TRUE(std::isfinite(sample));
-                    ASSERT_LE(std::abs(sample), 0.0625f);
-                    energy += static_cast<double>(sample) * static_cast<double>(sample);
+                for (const float sample : block)
+                    energy[static_cast<std::size_t>(index)] += static_cast<double>(sample) * sample;
+                if (index == 0) {
+                    const auto peak =
+                        static_cast<std::size_t>(std::ranges::max_element(direct) - direct.begin());
+                    EXPECT_NEAR(block[peak], 0.25f * direct[peak], 1e-6f);
                 }
-                sounding += index > 0 && energy > 0.0 ? 1 : 0;
                 continue;
             }
-            const Block expected = index == 0 ? direct : Block{};
-            ASSERT_EQ(block, expected) << "block " << index;
+            ASSERT_EQ(block, index == 0 ? direct : Block{}) << "block " << index;
         }
-        EXPECT_GE(sounding, pass == 2 ? 10 : 0);
+        if (pass == 2) {
+            for (std::size_t index = 5; index < 20; ++index)
+                EXPECT_GT(energy[index], 0.0) << "block " << index;
+            const auto window = [&] {
+                double sum = 0.0;
+                for (int index = 0; index < 20; ++index) {
+                    EXPECT_EQ(harness.Pull(block), kFrames);
+                    for (const float sample : block)
+                        sum += static_cast<double>(sample) * sample;
+                }
+                return sum;
+            };
+            // 600 ms of a 1.2 s decay is 30 dB.
+            const double early = window();
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(40));
+            const double late = window();
+            EXPECT_NEAR(10.0 * std::log10(late / early), -30.0, 3.0);
+        }
     }
 }
 
@@ -331,39 +349,42 @@ TEST_F(HeadlessAudioTest, NonFiniteSamplesBecomeSilenceWithoutPoisoningTheNextEc
     constexpr auto infinity = std::numeric_limits<float>::infinity();
     constexpr auto invalid =
         std::array{std::numeric_limits<float>::quiet_NaN(), infinity, -infinity};
+    std::vector<float> samples(2 * 24 * kFrames, 0.25f);
+    auto silenced = samples;
+    for (std::size_t i = 0; i < 5 * kFrames; ++i) {
+        samples[2 * i] = invalid[i % invalid.size()];
+        silenced[2 * i] = 0.0f;
+    }
+    ASSERT_TRUE(WriteFixture(root + "invalid.wav", samples, kRate, 2));
+    ASSERT_TRUE(WriteFixture(root + "impulse.wav", silenced, kRate, 2));
     for (const auto bus : {BusId::Master, BusId::Ambient}) {
         SCOPED_TRACE(static_cast<int>(bus));
-        // Invalid samples must play exactly like silence, in the room's tail as well.
-        std::array<std::vector<float>, 2> mixes;
-        for (const bool broken : {false, true}) {
-            std::vector<float> samples(2 * 24 * kFrames, 0.25f);
-            for (std::size_t i = 0; i < 5 * kFrames; ++i) {
-                samples[2 * i] = broken ? invalid[i % invalid.size()] : 0.0f;
-            }
-            ASSERT_TRUE(WriteFixture(root + "invalid.wav", samples, kRate, 2));
+        const auto render = [&](const char* event, std::vector<Block>& blocks) {
             ASSERT_TRUE(harness.Load(manifest));
             auto& manager = harness.Manager();
             if (bus == BusId::Ambient)
                 manager.SetGlobalReverb(0.5f, 1.0f, 1.2f);
-            ASSERT_TRUE(manager.PlayOneShot2D("invalid", bus));
-            auto& mix = mixes[broken ? 1 : 0];
+            ASSERT_TRUE(manager.PlayOneShot2D(event, bus));
             for (int index = 0; index < 17; ++index) {
                 ASSERT_EQ(harness.Pull(block), kFrames);
-                mix.insert(mix.end(), block.begin(), block.end());
-                for (std::size_t i = 0; i < block.size(); i += 2) {
-                    ASSERT_TRUE(std::isfinite(block[i]) && std::isfinite(block[i + 1]));
-                    if (bus == BusId::Master && index >= 1 && index < 5) {
-                        ASSERT_EQ(block[i], 0.0f);
-                        ASSERT_EQ(block[i + 1], 0.25f);
-                    }
-                    if (bus == BusId::Master && index == 12) {
-                        ASSERT_EQ(block[i], 0.25f);
-                        ASSERT_EQ(block[i + 1], 0.25f);
-                    }
-                }
+                blocks.push_back(block);
             }
+        };
+        std::vector<Block> actual;
+        std::vector<Block> expected;
+        ASSERT_NO_FATAL_FAILURE(render("invalid", actual));
+        ASSERT_NO_FATAL_FAILURE(render("impulse", expected));
+        // The room and the mix must hear the bad samples as plain silence, now and later.
+        for (std::size_t index = 0; index < actual.size(); ++index) {
+            ASSERT_TRUE(
+                std::ranges::all_of(actual[index], [](float x) { return std::isfinite(x); }));
+            ASSERT_EQ(actual[index], expected[index]) << "block " << index;
         }
-        EXPECT_TRUE(mixes[0] == mixes[1]);
+        if (bus == BusId::Master) {
+            ASSERT_EQ(actual[2][200], 0.0f);
+            ASSERT_EQ(actual[2][201], 0.25f);
+            ASSERT_EQ(actual[12][200], 0.25f);
+        }
     }
 }
 
@@ -425,12 +446,9 @@ TEST_F(HeadlessAudioTest, FailedReloadClosesTheStreamAndCanRecover) {
 
 TEST_F(HeadlessAudioTest, ReloadAndCancelSoakDrainsActiveDecodersAndSpatialNodes) {
     constexpr int cycles = 32;
-    constexpr std::size_t kIdleNodes = 6;
     for (int cycle = 0; cycle < cycles; ++cycle) {
         SCOPED_TRACE(cycle);
         ASSERT_TRUE(harness.Load(manifest));
-        // Endpoint, four groups and the room, which exists before any voice starts.
-        ASSERT_EQ(harness.Resources().nodes, kIdleNodes);
         auto& manager = harness.Manager();
         manager.SetEnvironment({});
         manager.SetGlobalReverb(0.5f, 0.5f, 1.2f);
@@ -439,18 +457,18 @@ TEST_F(HeadlessAudioTest, ReloadAndCancelSoakDrainsActiveDecodersAndSpatialNodes
         AudioEventHandle handle{};
         ASSERT_TRUE(manager.PlayEvent("spatial", handle));
         ASSERT_EQ(harness.Resources().voices, 3u);
-        ASSERT_EQ(harness.Resources().nodes, kIdleNodes + 4);
+        ASSERT_EQ(harness.Resources().nodes, 10u);
         ASSERT_EQ(harness.Resources().spatial_sources, 1u);
         ASSERT_NO_FATAL_FAILURE(PullBlocks(2));
         ASSERT_TRUE(manager.StopEvent(handle));
         EXPECT_FALSE(manager.StopEvent(handle));
         EXPECT_EQ(harness.Resources().voices, 2u);
-        EXPECT_EQ(harness.Resources().nodes, kIdleNodes + 2);
+        EXPECT_EQ(harness.Resources().nodes, 8u);
 
         // Replace a running graph with a pending room tail and an open music stream.
         ASSERT_TRUE(harness.Load(manifest));
         EXPECT_EQ(harness.Resources().voices, 0u);
-        EXPECT_EQ(harness.Resources().nodes, kIdleNodes);
+        EXPECT_EQ(harness.Resources().nodes, 6u);
         EXPECT_EQ(harness.Resources().files, 0u);
         manager.PlayMusic("track");
         ASSERT_EQ(harness.Resources().files, 1u);

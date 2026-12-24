@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <utility>
 
 namespace Luminumbra::Client::Audio {
@@ -50,6 +51,21 @@ void ValidateActiveLevels(const BackendActiveSnapshot& backend,
 }
 
 } // namespace
+
+bool LooksLikeHeadphones(std::string_view device_name) {
+    std::string name(device_name);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    });
+    const auto has = [&](const char* word) {
+        return name.find(word) != std::string::npos;
+    };
+    // Windows calls many headsets "Speakers (... Headset)".
+    if (has("headset") || has("earbud") || has("earphone") || has("airpods"))
+        return true;
+    // One jack for both, "Speakers/Headphones", does not say which is plugged in.
+    return has("headphone") && !has("speaker");
+}
 
 const char* SpatialOutputModeName(SpatialOutputMode mode) noexcept {
     switch (mode) {

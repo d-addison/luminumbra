@@ -88,7 +88,8 @@ struct WildlifeLook {
     float centre_height = 0.0f;
     float half_width = 0.0f;
     std::vector<luminumbra::animation::JointPose> proportions; // one per joint, or empty
-    std::vector<WildlifeFoot> feet;                            // empty for a flyer
+    std::vector<WildlifeFoot> feet; // empty for a flyer or without a gait
+    bool flies = false;             // its gait says nothing touches the ground
 };
 
 // Reshapes a sampled pose to the species' build.

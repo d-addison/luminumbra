@@ -69,6 +69,14 @@ HeadlessAudioHarness::HeadlessAudioHarness(const std::string& root_path)
     : m_manager(root_path) {}
 
 bool HeadlessAudioHarness::Load(const std::string& bank) {
+    return Open(bank, false);
+}
+
+bool HeadlessAudioHarness::LoadWithMaster(const std::string& bank) {
+    return Open(bank, true);
+}
+
+bool HeadlessAudioHarness::Open(const std::string& bank, bool master) {
     if (!Shutdown() || Filesystem::capture_content_paths().active() || !m_files.Init())
         return false;
 
@@ -76,7 +84,10 @@ bool HeadlessAudioHarness::Load(const std::string& bank) {
     config.noDevice = MA_TRUE;
     config.pResourceManagerVFS = &m_files;
     config.allocationCallbacks = {&m_allocations, AllocateAudio, ResizeAudio, FreeAudio};
-    if (!m_manager.InitEngine(ma_engine_init, config))
+    if (!m_manager.InitEngine(ma_engine_init,
+                              config,
+                              master ? MiniaudioManager::MasterStage::On
+                                     : MiniaudioManager::MasterStage::Bypass))
         return false;
     const auto state = m_manager.AcceptanceState();
     if (ma_engine_get_device(m_manager.m_engine.get()) || !state.sfx_routed ||

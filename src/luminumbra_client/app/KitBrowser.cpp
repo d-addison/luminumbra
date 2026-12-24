@@ -483,12 +483,15 @@ bool KitBrowser::Place() {
     placement[13] = offset.y;
     placement[14] = offset.z;
     auto draws = Rendering::PlaceStaticDraws(*local, "placed", placement, revision, appearance);
+    const auto& prop = kit.manifest.parts.at(selectedPart).prop;
+    const auto material = prop ? prop->materialId : std::string{};
     if (!place({selectedKit,
                 kit.manifest.kitId,
                 selectedPart,
                 kit.pin,
                 current.pivot,
-                std::move(draws)}))
+                std::move(draws),
+                material}))
         return false;
     Clear();
     return true;

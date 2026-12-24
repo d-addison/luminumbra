@@ -1303,6 +1303,7 @@ ObserveWorldPresentation(const Luminumbra::Systems::SHIELD_WorldSystem& world,
 // The player's farming and terrain keys for one frame. Every verb is edge-triggered: one
 // action per key press. Scenario and gate runs never reach these, so their determinism is
 // unaffected.
+namespace VerbEvent = Luminumbra::Client::Audio::VerbEvent;
 struct PlayerVerbs {
     ClientAppContext& app;
     GLFWwindow* window;
@@ -1321,9 +1322,22 @@ struct PlayerVerbs {
         previous = now;
         return fired;
     }
+    // False when the sound engine has nothing for it, so the older recording plays instead.
+    bool Send(Luminumbra::Client::Audio::WorldSound sound, const glm::vec3& at) const {
+        sound.state.position = at;
+        return Luminumbra::Client::Audio::SendWorldSound(
+            audio->Sounds(), audio->PhysicalMaterials(), sound, app.audio.world.gaps);
+    }
     void Play(const char* event, const glm::vec3& at) const {
-        if (audio)
+        if (audio && !Send({.event = event, .material = {}}, at))
             audio->PlayOneShot(event, at);
+    }
+    void Strike(std::string_view material, const char* recording, const glm::vec3& at) const {
+        if (audio && !Send({.event = {},
+                            .material = std::string(material),
+                            .contact = Luminumbra::Client::Audio::SurfaceContact::Impact},
+                           at))
+            audio->PlayOneShot(recording, at);
     }
 };
 
@@ -1373,7 +1387,7 @@ static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
         static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
     if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
         return;
-    verbs.Play("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
+    verbs.Play(VerbEvent::kPlant, glm::vec3(aim.x, aim.y, aim.z));
     LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
@@ -1464,19 +1478,19 @@ HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool 
             g_procgen, registry, aim, 3.0f, verbs.session.GetSimulationTickCount());
         if (e != entt::null) {
             promoted = true;
-            verbs.Play("farm_plant", aimSnd);
+            verbs.Play(VerbEvent::kPlant, aimSnd);
             LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
         }
         return e;
     };
     if (verbs.Pressed(IA::FarmWater, held.farmWater) && farming.Water(registry, pick()))
-        verbs.Play("farm_water", aimSnd);
+        verbs.Play(VerbEvent::kWater, aimSnd);
     if (verbs.Pressed(IA::FarmFertilize, held.farmFertilize) && farming.Fertilize(registry, pick()))
-        verbs.Play("farm_fertilize", aimSnd);
+        verbs.Play(VerbEvent::kFertilize, aimSnd);
     if (verbs.Pressed(IA::FarmHarvest, held.farmHarvest)) {
         const auto hr = farming.Harvest(registry, pick());
         if (hr.harvestable) {
-            verbs.Play("farm_harvest", aimSnd);
+            verbs.Play(VerbEvent::kHarvest, aimSnd);
             LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
                                  hr.yield,
                                  hr.seeds,
@@ -1522,9 +1536,11 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
     const int n = world->EditTerrainVoxel(
         Luminumbra::Vec3(aim.x, aim.y, aim.z), kRadius, fill, verbs.session.GetPhysicsSystem());
     const float height = world->GetTerrainHeightAt(aim.x, aim.z);
-    verbs.Play(fill ? "terraform_place"
-                    : DigSound(world->SurfaceVertexMaterial(aim.x, aim.z, height)),
-               aim);
+    const auto ground = world->SurfaceVertexMaterial(aim.x, aim.z, height);
+    if (fill)
+        verbs.Play(VerbEvent::kPlaceTerrain, aim);
+    else
+        verbs.Strike(Luminumbra::Client::Audio::GroundMaterialId(ground), DigSound(ground), aim);
     // Water re-routes when the edit borders standing water (a dig DRAINS, a fill DAMS) ->
     // a one-shot rush so the coupling is heard, not just seen.
     const auto wet = [&](const auto& offset) {
@@ -1532,7 +1548,7 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
         return world->WaterLevelAt(x, z) > world->GetTerrainHeightAt(x, z) + 0.4f;
     };
     if (std::ranges::any_of(held.waterProbeRing, wet))
-        verbs.Play("water_rush", aim);
+        verbs.Play(VerbEvent::kPourWater, aim);
     LUMINUMBRA_CORE_INFO("Terraform: {} {} chunk(s) at ({:.1f},{:.1f},{:.1f})",
                          fill ? "filled" : "dug",
                          n,
@@ -2966,6 +2982,8 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().audio_music); // apply persisted music-bus volume
         audioManager->SetSfxVolume(
             g_systemConfig.user().audio_sfx); // apply persisted sfx-bus volume
+        audioManager->SetListening(g_systemConfig.user().audio_listening);
+        audioManager->SetSoundPreset(g_systemConfig.user().audio_preset);
         audioManager->LoadBank("data/audio/sfx_main.bank.json");
         audioManager->LoadBank("data/audio/music.bank.json");
         // Environmental audio (day/night beds and biome/weather reverb).
@@ -4423,6 +4441,34 @@ int main(int argc, char* argv[]) {
             if (audioManager)
                 audioManager->SetMusicVolume(v); // applied live to the music bus
         };
+        sb.fields["setting_audio_output"] = {
+            .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
+                return g_systemConfig.user().audio_listening;
+            },
+            .write =
+                [&](const std::string&, const Luminumbra::Client::UI::Value& next) {
+                    const auto& listening = std::get<std::string>(next);
+                    g_systemConfig.user().audio_listening = listening;
+                    if (audioManager)
+                        audioManager->SetListening(listening);
+                },
+            .unavailable = [&](const std::string&) -> std::string {
+                return audioManager && !audioManager->HasHeadphoneMode()
+                           ? "Headphone sound is not available"
+                           : "";
+            }};
+        sb.fields["setting_audio_preset"] = {
+            .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
+                return g_systemConfig.user().audio_preset;
+            },
+            .write =
+                [&](const std::string&, const Luminumbra::Client::UI::Value& next) {
+                    const auto& preset = std::get<std::string>(next);
+                    g_systemConfig.user().audio_preset = preset;
+                    if (audioManager)
+                        audioManager->SetSoundPreset(preset);
+                },
+            .unavailable = {}};
         // Controls: resolve the current binding label, and begin capturing the next key press
         // as a rebind (the existing key_callback applies it into user.keybinds[action]).
         sb.GetKeybind = [&](const std::string& action) -> std::string {
@@ -6577,6 +6623,16 @@ int main(int argc, char* argv[]) {
         if (currentState == GameState::MAIN_MENU)
             renderPipeline.set_authored_static_draws({});
 
+        for (auto& landing : kitGround.TakeLandings()) {
+            // A part that names no material has no impact sound to pick.
+            if (!landing.material.empty())
+                g_app.audio.world.handed.push_back(
+                    {.event = {},
+                     .material = std::move(landing.material),
+                     .contact = Luminumbra::Client::Audio::SurfaceContact::Impact,
+                     .state = {.position = glm::vec3(landing.position)}});
+        }
+
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
         UpdateFrameAudio(g_app,
@@ -6591,7 +6647,8 @@ int main(int argc, char* argv[]) {
                          renderPipeline,
                          scenario_config,
                          g_localPlayer ? g_localPlayer->TakeSounds()
-                                       : Luminumbra::Client::BodySoundUpdate{});
+                                       : Luminumbra::Client::BodySoundUpdate{},
+                         g_localPlayer ? &g_localPlayer->State() : nullptr);
         if (currentState == GameState::IN_GAME && gameSession) {
             g_app.hearthLooks.Update(hearths.All(),
                                      gameSession->GetSimulationTickCount(),
@@ -7598,6 +7655,32 @@ int main(int argc, char* argv[]) {
                                  .x = at.x,
                                  .z = at.z},
                                 deltaTime));
+                        }
+                        if (const auto* weather =
+                                g_systemConfig.enabled(
+                                    luminumbra::core::SysKey::RenderLiveWeather) ||
+                                        pin_clear_weather
+                                    ? nullptr
+                                    : gameSession->GetWeatherSystem()) {
+                            // Undrawn lightning still thunders, from the same strikes.
+                            const auto sample = Luminumbra::Rendering::WeatherBridge::LocalSample(
+                                weather->SampleAt(g_camera->Position), biome);
+                            const auto* world = gameSession->GetWorldSystem();
+                            g_app.weather.consumedStrikes.AdvanceTo(sim_tick);
+                            Luminumbra::Client::App::ConsumeStrikeSchedule(
+                                weather->StrikeSchedule(),
+                                g_app.weather.consumedStrikes,
+                                {.category = sample.category,
+                                 .precip_intensity = sample.precip_intensity,
+                                 .storm_intensity = sample.storm_intensity},
+                                g_camera->Position,
+                                [world](float x, float z) {
+                                    return world ? world->GetTerrainHeightAt(x, z) : 0.0f;
+                                },
+                                observedFrame,
+                                g_app.audio.pendingThunder);
+                            if (audioManager && !g_app.hud.paused && !scenario_config.active())
+                                g_app.audio.DispatchThunder(*audioManager, glfwGetTime());
                         }
                         // Sample live simulation weather at the camera and drive
                         // the atmosphere, world-space precipitation and cloud layer

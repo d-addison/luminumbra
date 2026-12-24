@@ -274,6 +274,12 @@ private:
     // changed widget's value back through the bridge live.
     void PopulateSettingsForm(Rml::ElementDocument* document);
     void PopulateGraphicsForm(Rml::ElementDocument* document);
+    void PopulateSettingsField(Rml::ElementDocument* document,
+                               const UI::Parameter& field,
+                               const UI::ParameterAccess& access);
+    void PopulateAudioStatus(Rml::ElementDocument* document);
+    void RefreshAudioSettings();
+    [[nodiscard]] std::string AudioUnavailableReason() const;
     void ApplyBackdropClass(Rml::ElementDocument* document);
     void ApplySettingFromElement(Rml::Element* element);
     void BindSettingsListeners(Rml::ElementDocument* document);
@@ -314,6 +320,7 @@ private:
     Rml::Context* m_context = nullptr;
     GLFWwindow* m_window = nullptr;
     IAudioManager* m_audioManager = nullptr;
+    std::string m_audioReason; // As the settings screen shows it.
 
     std::unique_ptr<Persistence::AsyncSavedWorldCatalog> m_savedWorldScan;
     bool m_worldScanPending = false;

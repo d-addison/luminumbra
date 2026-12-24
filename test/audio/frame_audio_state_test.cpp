@@ -181,33 +181,34 @@ void ExpectFresh(const FrameAudioState& audio) {
     EXPECT_EQ(audio.soundscape.attempt, 0u);
     EXPECT_DOUBLE_EQ(audio.soundscape.seconds, 0.);
     EXPECT_TRUE(audio.pendingThunder.empty());
-    EXPECT_TRUE(audio.stride.empty());
     EXPECT_FLOAT_EQ(audio.envTimer, 0.0f);
-    EXPECT_FLOAT_EQ(audio.callTimer, 0.0f);
-    EXPECT_FLOAT_EQ(audio.sleepTimer, 0.0f);
-    EXPECT_FLOAT_EQ(audio.feedTimer, 0.0f);
-    EXPECT_FLOAT_EQ(audio.colonyTimer, 0.0f);
-    EXPECT_FLOAT_EQ(audio.thunderTimer, 0.0f);
     EXPECT_FALSE(audio.waterOn);
     EXPECT_FALSE(audio.waterfallRoarOn);
     EXPECT_EQ(audio.waterfallRoarPosition, glm::vec3(0.0f));
     EXPECT_EQ(audio.sunUp, -1);
 }
 
-TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) {
+namespace {
+// A step of an undrawn animal, `metres` from the origin.
+std::size_t StepsAt(FrameAudioState& audio, std::uint32_t entity, float metres) {
+    const std::array animals{Luminumbra::Client::Audio::AnimalHeard{
+        .key = entity + 1ull, .position = {metres, 0.0f, 0.0f}}};
+    return audio.world.animals.Frame(animals, glm::vec3(0.0f), 1.0f).steps.size();
+}
+} // namespace
+
+TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityHistory) {
     FrameAudioState audio;
     std::uint32_t oldKey = 0;
     {
         entt::registry worldA;
         oldKey = entt::to_integral(worldA.create());
-        audio.BeginCreatureFrame();
-        EXPECT_FALSE(audio.CreatureFootfall(oldKey, {0.0f, 0.0f}, 1.7f));
-        EXPECT_FALSE(audio.CreatureFootfall(oldKey, {1.5f, 0.0f}, 1.7f));
-        audio.AdvanceTimers(0.49f);
+        EXPECT_EQ(StepsAt(audio, oldKey, 0.0f), 0u);
+        EXPECT_EQ(StepsAt(audio, oldKey, 2.0f), 1u);
+        audio.envTimer = 0.49f;
         audio.soundscape.seconds = 2.5;
         audio.soundscape.attempt = 4;
         audio.soundscape.recent["forest"] = {"owl"};
-        audio.thunderTimer = 21.5f;
         audio.sunUp = 1;
         audio.pendingThunder.push_back(
             {.event = {.strike_tick = 1, .magnitude = 1.0f}, .distance_m = 343.0f});
@@ -217,16 +218,9 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
     entt::registry worldB;
     const auto newKey = entt::to_integral(worldB.create());
     ASSERT_EQ(newKey, oldKey);
-    // Old history would play a footfall immediately (1.5 + 0.5 >= 1.7).
-    EXPECT_FALSE(audio.CreatureFootfall(newKey, {2.0f, 0.0f}, 1.7f));
-    audio.AdvanceTimers(0.02f);
-    EXPECT_FLOAT_EQ(audio.envTimer, 0.02f);
-    EXPECT_FLOAT_EQ(audio.callTimer, 0.02f);
-    EXPECT_FLOAT_EQ(audio.sleepTimer, 0.02f);
-    EXPECT_FLOAT_EQ(audio.feedTimer, 0.02f);
-    EXPECT_FLOAT_EQ(audio.colonyTimer, 0.02f);
-    EXPECT_FALSE(audio.CreatureFootfall(newKey, {3.5f, 0.0f}, 1.7f));
-    EXPECT_TRUE(audio.CreatureFootfall(newKey, {4.0f, 0.0f}, 1.7f));
+    // With the old history this would be a move of two metres, and a step.
+    EXPECT_EQ(StepsAt(audio, newKey, 4.0f), 0u);
+    EXPECT_EQ(StepsAt(audio, newKey, 6.0f), 1u);
 }
 
 TEST(FrameAudioState, ResetStopsOnlyOwnedLoopsAndIsIdempotentWithOrWithoutBackend) {
@@ -258,35 +252,18 @@ TEST(FrameAudioState, FootstepNamesTheSurfaceAndWaterWins) {
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Stone, false), "footstep_stone");
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Sand, false), "footstep_sand");
     EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Stone, true), "footstep_water");
-}
-
-TEST(FrameAudioState, CreatureGaitsRetainRemainderTeleportAndClearThreshold) {
-    for (const float length : std::array{1.0f, 1.7f, 3.0f}) {
-        FrameAudioState audio;
-        EXPECT_FALSE(audio.CreatureFootfall(7, {0.0f, 0.0f}, length));
-        EXPECT_FALSE(audio.CreatureFootfall(7, {0.5f, 0.0f}, length));
-        EXPECT_FALSE(audio.CreatureFootfall(7, {10.0f, 0.0f}, length));
-        EXPECT_FLOAT_EQ(audio.stride.at(7).second, 0.5f);
-        EXPECT_TRUE(audio.CreatureFootfall(7, {10.0f + length, 0.0f}, length));
-        EXPECT_NEAR(audio.stride.at(7).second, 0.5f, 0.00001f);
-    }
-    FrameAudioState audio;
-    for (std::uint32_t key = 0; key < 512; ++key)
-        EXPECT_FALSE(audio.CreatureFootfall(key, {0.0f, 0.0f}, 1.7f));
-    audio.BeginCreatureFrame();
-    EXPECT_EQ(audio.stride.size(), 512u);
-    EXPECT_FALSE(audio.CreatureFootfall(512, {0.0f, 0.0f}, 1.7f));
-    audio.BeginCreatureFrame();
-    EXPECT_TRUE(audio.stride.empty());
+    EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Grass, false), "footstep_grass");
+    // No surface, no sound: not grass.
+    EXPECT_EQ(FrameAudioState::FootstepEvent(MaterialType::Air, false), nullptr);
 }
 
 TEST(FrameAudioState, IndependentOwnersNeverShareHistory) {
     FrameAudioState first;
-    first.AdvanceTimers(10.0f);
-    EXPECT_FALSE(first.CreatureFootfall(1, {0.0f, 0.0f}, 1.7f));
+    first.envTimer = 10.0f;
+    EXPECT_EQ(StepsAt(first, 1, 0.0f), 0u);
     FrameAudioState second;
     ExpectFresh(second);
-    EXPECT_FLOAT_EQ(first.callTimer, 10.0f);
-    EXPECT_EQ(first.stride.size(), 1u);
+    EXPECT_EQ(StepsAt(second, 1, 2.0f), 0u);
+    EXPECT_EQ(StepsAt(first, 1, 2.0f), 1u);
 }
 } // namespace

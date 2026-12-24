@@ -23,8 +23,9 @@ public:
 
 private:
     struct Heard {
-        luminumbra::body::BodySoundId id;
-        bool absent = false; // heard once, but no longer in the current states
+        luminumbra::body::BodySoundId id;     // the contact in the current states
+        luminumbra::body::BodySoundId played; // the id its sound started with
+        bool absent = false;                  // heard once, but no longer in the current states
         bool faded = false;
     };
     [[nodiscard]] BodySoundUpdate Reconcile(std::uint64_t first);

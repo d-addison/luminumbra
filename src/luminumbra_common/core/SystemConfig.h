@@ -91,6 +91,9 @@ struct UserSettings {
     float audio_master = 1.0f;
     float audio_sfx = 1.0f;
     float audio_music = 1.0f;
+    // automatic (from the output device), speakers or headphones
+    std::string audio_listening = "automatic";
+    std::string audio_preset = "natural"; // natural, clear or night
     // controls: logical InputAction name -> GLFW key code. Ordered for deterministic save.
     std::map<std::string, int> keybinds;
     GraphicsSettings graphics;

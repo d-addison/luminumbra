@@ -296,6 +296,26 @@ TEST(BodySoundTimeline, ARejectedActionFadesOnceAndDoesNotReturn) {
     EXPECT_TRUE(update.fade.empty());
 }
 
+TEST(BodySoundTimeline, AMovedActionFadesUnderTheIdItStartedWith) {
+    auto states = std::vector<BodyState>{Ground()};
+    while (states.size() < 8)
+        states.push_back(Next(states.back(), 0));
+    const auto slide_from = [&](std::size_t first) {
+        auto sliding = states;
+        for (std::size_t i = first; i < sliding.size(); ++i)
+            Set(sliding[i], GroundAction::Slide, sliding[first].tick);
+        return sliding;
+    };
+    BodySoundTimeline sounds;
+    (void)sounds.Observe({states.data(), 1});
+    const auto played = sounds.Observe(slide_from(3)).play;
+    ASSERT_EQ(played.size(), 1u);
+    EXPECT_TRUE(sounds.Observe(slide_from(5)).play.empty()); // The same slide, two ticks later.
+    const auto update = sounds.Observe(states);
+    ASSERT_EQ(update.fade.size(), 1u);
+    EXPECT_EQ(update.fade[0], played[0].id); // The mixer knows no other id.
+}
+
 TEST(BodySoundTimeline, ANewSessionOrGapStartsSilent) {
     const auto states = Walk(12);
     BodySoundTimeline sounds;

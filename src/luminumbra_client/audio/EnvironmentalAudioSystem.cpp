@@ -302,15 +302,26 @@ void EnvironmentalAudioSystem::UpdateAmbientZones(const glm::vec3& listenerPosit
     }
 }
 
+void EnvironmentalAudioSystem::SetEngineWeather(bool wind, bool rain) {
+    if (m_engineWind == wind && m_engineRain == rain)
+        return;
+    m_engineWind = wind;
+    m_engineRain = rain;
+    if (m_atmosphere.applied)
+        ApplyAtmosphere();
+}
+
 void EnvironmentalAudioSystem::ApplyAtmosphere() {
     if (!m_audioManager)
         return;
     m_playbackRevision = m_audioManager->PlaybackRevision();
     m_audioManager->SetWindParameters(m_weatherState.windDirection, m_atmosphere.wind.volume);
     PublishReverb();
-    m_audioManager->SetAmbientBedTarget(m_windSoundEvent, m_atmosphere.wind.volume);
-    m_audioManager->SetAmbientBedTarget(m_rainSoundEvent,
-                                        m_atmosphere.rain.present ? m_atmosphere.rain.volume : 0.f);
+    m_audioManager->SetAmbientBedTarget(m_windSoundEvent,
+                                        m_engineWind ? 0.f : m_atmosphere.wind.volume);
+    m_audioManager->SetAmbientBedTarget(
+        m_rainSoundEvent,
+        m_atmosphere.rain.present && !m_engineRain ? m_atmosphere.rain.volume : 0.f);
 }
 
 void EnvironmentalAudioSystem::ResetAtmosphere() {

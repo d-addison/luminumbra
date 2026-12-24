@@ -3,8 +3,10 @@
 #include "AudioSpatialCluster.h"
 #include "app/WorldContentKit.h"
 #include "audio/DiffuseReverb.h"
+#include "audio/MiniaudioOutputDevice.h"
 #include "audio/PropAudio.h"
 #include "audio/SampleRamp.h"
+#include "audio/SoundFileDecoder.h"
 #include "audio/ThunderPropagation.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
@@ -530,7 +532,125 @@ MiniaudioManager::~MiniaudioManager() {
 }
 
 bool MiniaudioManager::Init() {
-    return Init(ma_engine_init);
+    return Init(std::make_unique<Audio::MiniaudioOutputDevice>(RenderOutput, this));
+}
+
+bool MiniaudioManager::Init(std::unique_ptr<Audio::IAudioOutputDevice> device) {
+    auto config = ma_engine_config_init();
+    config.noDevice = MA_TRUE;
+    if (!InitEngine(ma_engine_init, config))
+        return false;
+    m_output = std::make_unique<Audio::AudioOutput>(
+        std::move(device),
+        [this](float* output, std::uint32_t frames) { RenderOutput(this, output, frames); },
+        Audio::SavedAudioSettings{});
+    ApplySoundLevels();
+    // Opening is usually fast. A slow device keeps opening in the background.
+    m_output->WaitForFirstAttempt(std::chrono::seconds(3));
+    if (const auto reason = OutputUnavailableReason(); !reason.empty())
+        LUMINUMBRA_CORE_WARN("No audio output yet: {}. Waiting for a device.", reason);
+    return true;
+}
+
+void MiniaudioManager::RenderOutput(void* manager, float* output, ma_uint32 frames) {
+    ma_engine_read_pcm_frames(
+        static_cast<MiniaudioManager*>(manager)->m_engine.get(), output, frames, nullptr);
+}
+
+std::string MiniaudioManager::OutputUnavailableReason() const {
+    if (!m_output)
+        return IAudioManager::OutputUnavailableReason();
+    return m_output->State().refusal_reason;
+}
+
+bool MiniaudioManager::SetSoundPreset(const std::string& name) {
+    const auto preset = Audio::FindSoundPreset(name);
+    if (!preset)
+        return false;
+    m_soundPreset = *preset;
+    ApplySoundLevels();
+    return true;
+}
+
+void MiniaudioManager::SetHeadphones(bool headphones) {
+    m_headphonesFollowDevice = false;
+    m_headphones = headphones;
+    ApplySoundLevels();
+}
+
+bool MiniaudioManager::SetListening(const std::string& choice) {
+    if (choice != "automatic") {
+        if (choice != "speakers" && choice != "headphones")
+            return false;
+        SetHeadphones(choice == "headphones");
+        return true;
+    }
+    m_headphonesFollowDevice = true;
+    FollowOutputDevice();
+    return true;
+}
+
+void MiniaudioManager::FollowOutputDevice() {
+    if (!m_headphonesFollowDevice || !m_output)
+        return;
+    const auto state = m_output->State();
+    // Between two devices the last answer stands.
+    if (!state.output_active || state.active_device_id.empty())
+        return;
+    const bool headphones = Audio::LooksLikeHeadphones(state.active_device_id);
+    if (headphones == m_headphones)
+        return;
+    m_headphones = headphones;
+    ApplySoundLevels();
+}
+
+// Without a usable file the mixer still runs: it is also the master limiter.
+std::unique_ptr<Audio::SoundMixer> MiniaudioManager::MakeSoundMixer() {
+    Audio::SoundMixerConfig config;
+    const std::string path = m_rootPath + "data/audio/sound_events.json";
+    if (Filesystem::ContentInput file(path); file.is_open()) {
+        const std::string text((std::istreambuf_iterator<char>(file)), {});
+        try {
+            config.library = Audio::SoundLibrary::Parse(text);
+            const auto& clips = config.library.ClipPaths();
+            if (!clips.empty() && !Filesystem::ContentInput(m_rootPath + clips.front()).is_open())
+                LUMINUMBRA_CORE_WARN("The sound pack is missing, so the world is silent. Run "
+                                     "tools/assets/acquire.py.");
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("{}: {}", path, error.what());
+        }
+    } else {
+        LUMINUMBRA_CORE_WARN("No sound events: {} is missing.", path);
+    }
+    config.decoder = Audio::MakeSoundFileDecoder(
+        m_rootPath, Filesystem::capture_content_paths().active() ? &m_captureVfs : nullptr);
+    if (m_makeSpatializer)
+        config.spatializer = m_makeSpatializer();
+    config.seed = m_rng();
+    return std::make_unique<Audio::SoundMixer>(std::move(config));
+}
+
+// The older graph applies its own levels; this repeats them for the mixer's sounds.
+void MiniaudioManager::ApplySoundLevels() {
+    if (m_sounds) {
+        m_sounds->SetPreset(m_soundPreset);
+        m_sounds->SetHeadphones(m_headphones);
+        m_sounds->SetMasterGain(m_masterVolume);
+        m_sounds->SetBusGain(Audio::MixBus::Music, m_musicVolume);
+        m_sounds->SetBusGain(Audio::MixBus::Ambient, m_sfxVolume * m_ambientVolume);
+        m_sounds->SetBusGain(Audio::MixBus::Sfx, m_sfxVolume);
+        m_sounds->SetBusGain(Audio::MixBus::Events, m_sfxVolume * m_eventsVolume);
+        m_sounds->SetBusGain(Audio::MixBus::Ui, m_sfxVolume * m_uiVolume);
+        m_sounds->SetBusGain(Audio::MixBus::Dialogue, m_sfxVolume);
+    }
+    if (m_output)
+        m_output->ApplySettings({.master = m_masterVolume,
+                                 .music = m_musicVolume,
+                                 .sfx = m_sfxVolume,
+                                 .ambient = m_ambientVolume,
+                                 .spatial_mode = m_headphones && HasHeadphoneMode()
+                                                     ? Audio::SpatialOutputMode::HeadphonesHrtf
+                                                     : Audio::SpatialOutputMode::Speakers});
 }
 
 bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
@@ -538,12 +658,15 @@ bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
 }
 
 bool MiniaudioManager::InitEngine(EngineInitializer initialize_engine,
-                                  ma_engine_config capture_config) {
+                                  ma_engine_config capture_config,
+                                  MasterStage master) {
     m_engine = std::make_unique<ma_engine>();
     capture_config.channels = 2;
-    capture_config.pProcessUserData = m_engine.get();
+    capture_config.pProcessUserData = this;
     capture_config.onProcess = [](void* data, float* samples, ma_uint64 frames) {
-        SilenceNonFinite(samples, frames * ma_engine_get_channels(static_cast<ma_engine*>(data)));
+        SilenceNonFinite(samples, frames * 2);
+        if (auto* sounds = static_cast<MiniaudioManager*>(data)->m_sounds.get())
+            sounds->MixInto({samples, static_cast<std::size_t>(frames) * 2});
     };
     capture_config.sampleRate = kSampleRate;
     capture_config.periodSizeInFrames = kPeriodFrames;
@@ -552,10 +675,13 @@ bool MiniaudioManager::InitEngine(EngineInitializer initialize_engine,
         m_captureVfs = CaptureAudioCallbacks();
         capture_config.pResourceManagerVFS = &m_captureVfs;
     }
+    if (master == MasterStage::On)
+        m_sounds = MakeSoundMixer();
     ma_result result = initialize_engine(&capture_config, m_engine.get());
     if (result != MA_SUCCESS) {
         LUMINUMBRA_CORE_ERROR("Failed to initialize miniaudio engine.");
         m_engine = nullptr;
+        m_sounds.reset();
         return false;
     }
 
@@ -602,6 +728,7 @@ bool MiniaudioManager::InitEngine(EngineInitializer initialize_engine,
     SetMasterVolume(m_masterVolume);
     SetSfxVolume(m_sfxVolume);
     ApplyAmbientBusGain();
+    ApplySoundLevels();
     ++m_playbackRevision;
     LUMINUMBRA_CORE_INFO("Miniaudio Manager Initialized.");
     return true;
@@ -643,6 +770,7 @@ void MiniaudioManager::UpdateGraph(std::optional<float> block_seconds) {
     if (!m_engine)
         return;
 
+    FollowOutputDevice();
     ReapAmbientBeds();
 
     // Update spatial audio clustering system
@@ -749,6 +877,9 @@ void MiniaudioManager::UpdateGraph(std::optional<float> block_seconds) {
 
     // Update wind effects on active sounds
     UpdateWindEffect();
+
+    if (m_sounds)
+        m_sounds->Update(dt);
 }
 
 MiniaudioManager::PropSound::~PropSound() {
@@ -824,6 +955,7 @@ void MiniaudioManager::PlayPropVoices(std::span<const PropVoice> voices) {
 }
 
 void MiniaudioManager::Shutdown() {
+    m_output.reset(); // After this nothing pulls the engine.
     ClearThunder();
     ClearPropVoices();
     if (m_occlusionSolver) {
@@ -866,6 +998,7 @@ void MiniaudioManager::Shutdown() {
         m_ducker.Reset();
         ma_engine_uninit(m_engine.get());
         m_engine = nullptr;
+        m_sounds.reset();
         LUMINUMBRA_CORE_ERROR("Miniaudio Manager Shutdown.");
     }
 }
@@ -946,6 +1079,8 @@ void MiniaudioManager::SetListenerTransform(const glm::vec3& position,
     ma_engine_listener_set_position(m_engine.get(), 0, position.x, position.y, position.z);
     ma_engine_listener_set_direction(m_engine.get(), 0, forward.x, forward.y, forward.z);
     ma_engine_listener_set_world_up(m_engine.get(), 0, up.x, up.y, up.z);
+    if (m_sounds)
+        m_sounds->SetListener({position, forward, up});
     SelectSpatialVoices();
 }
 
@@ -1281,10 +1416,12 @@ void MiniaudioManager::SetMasterVolume(float volume) {
     if (m_engine) {
         ma_engine_set_volume(m_engine.get(), volume);
     }
+    ApplySoundLevels();
 }
 
 void MiniaudioManager::SetMusicVolume(float volume) {
     m_musicVolume = volume < 0.0f ? 0.0f : volume;
+    ApplySoundLevels();
     // Re-scale the track that's already playing so the slider is felt immediately.
     if (m_currentMusic) {
         const AudioEventDefinition* def = nullptr;
@@ -1306,6 +1443,7 @@ void MiniaudioManager::SetSfxVolume(float volume) {
     if (m_sfxGroup) {
         ma_sound_group_set_volume(m_sfxGroup.get(), m_sfxVolume);
     }
+    ApplySoundLevels();
 }
 
 void MiniaudioManager::SetBusVolume(BusId bus, float volume) {
@@ -1340,6 +1478,7 @@ void MiniaudioManager::SetBusVolume(BusId bus, float volume) {
                 ma_sound_group_set_volume(m_uiGroup.get(), volume);
             break;
     }
+    ApplySoundLevels();
 }
 
 bool MiniaudioManager::SetEventVolume(AudioEventHandle handle, float volume) {
@@ -1606,8 +1745,9 @@ void MiniaudioManager::TryLoadAcousticMaterialsFromDisk() {
         if (bytes.empty() || bytes.size() > Materials::kMaxPhysicalMaterialBytes) {
             return;
         }
-        const auto registry = Materials::PhysicalMaterialRegistry::Parse(bytes);
-        *m_acousticMaterials = Audio::AcousticOcclusionMaterialTable::FromRegistry(registry);
+        m_physicalMaterials = Materials::PhysicalMaterialRegistry::Parse(bytes);
+        *m_acousticMaterials =
+            Audio::AcousticOcclusionMaterialTable::FromRegistry(*m_physicalMaterials);
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_WARN("Falling back to default acoustic material table: {}", error.what());
     }

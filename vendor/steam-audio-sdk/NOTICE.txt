@@ -1,0 +1,14 @@
+Steam Audio 4.8.1
+Copyright 2017-2023 Valve Corporation.
+Licensed under the Apache License, Version 2.0 (vendor/steam-audio/LICENSE.md).
+Unmodified release binary. Its bundled components are listed in THIRDPARTY.md.
+https://github.com/ValveSoftware/steam-audio
+
+SADIE II Database, subject D1 (Neumann KU100), 48 kHz 256-tap SOFA
+Copyright 2018 University of York.
+Licensed under the Apache License, Version 2.0 (SADIE_II_LICENSE.txt).
+Unmodified measurement file.
+C. Armstrong, L. Thresh, D. Murphy, G. Kearney, "A Perceptual Evaluation of
+Individual and Non-Individual HRTFs: A Case Study of the SADIE II Database",
+Applied Sciences 8(11):2029, 2018. https://doi.org/10.3390/app8112029
+https://zenodo.org/records/12092466

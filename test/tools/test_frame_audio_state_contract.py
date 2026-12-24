@@ -26,25 +26,64 @@ def body(source, signature):
 
 class FrameAudioOwnershipContract(unittest.TestCase):
     def test_footstep_uses_live_wetness_at_the_support_and_one_voice(self):
-        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
-        self.assertIn("StepOn(*gameSession->GetWorldSystem(), fp)", frame)
-        self.assertEqual(frame.count("audioManager->PlayOneShot("), 1)
+        frame = body(read(APP / "FrameAudio.cpp"), "bool PlayBodies(")
+        self.assertIn("StepOn(world, fp)", frame)
+        self.assertEqual(frame.count("audioManager.PlayOneShot("), 1)
+        caller = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertNotIn("PlayOneShot(", caller)
         step = body(read(APP / "FrameAudio.cpp"), "SurfaceStep StepOn(")
         self.assertIn("world.SurfaceVertexMaterial(at.x, at.z, height)", step)
         self.assertIn("world.IsUnderwater(contact)", step)
         self.assertIn("FrameAudioState::FootstepEvent(support,", step)
 
-    def test_creature_feet_become_events_that_are_not_played_yet(self):
-        # Their sounds wait for approval; the distance-timed steps still play.
+    def test_each_animal_has_one_source_of_steps(self):
+        # Contacts of the drawn feet, or steps derived for an animal without any.
+        # Both go through one loop, which names the ground.
         frame = body(read(APP / "FrameAudio.cpp"), "void UpdateLivingWorldAudio(")
+        frame = " ".join(frame.split())
         self.assertEqual(frame.count("dressing.wildlifeFootfalls = HeardFootfalls("), 1)
-        self.assertEqual(frame.count("wildlifeFootfalls"), 1)
+        self.assertEqual(frame.count("for (const auto& footfall : dressing.wildlifeFootfalls)"), 1)
+        self.assertEqual(frame.count("audio.world.animals.Frame("), 1)
+        self.assertNotRegex(frame, r'"(?:creature_\w*)?footstep\w*"')
+        heard = body(read(APP.parent / "game/WildlifePresentation.cpp"), "AnimalsHeard(")
+        self.assertIn("animal.movement = Movement::DrawnFeet;", heard)
+
+    def test_animals_and_thunder_follow_events_not_timers(self):
+        # A call on a clock plays while nothing happens. The poll of the beds is
+        # the only timer left.
+        for name in ("FrameAudio.cpp", "FrameAudioState.h"):
+            timers = set(re.findall(r"\b(\w+Timer)\b", read(APP / name)))
+            self.assertEqual(timers, {"envTimer"}, name)
+        self.assertNotIn('"thunder"', read(APP / "FrameAudio.cpp"))
+        # Lightning that is not drawn is heard from the same strikes.
+        client = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        self.assertEqual(client.count("ConsumeStrikeSchedule("), 2)
+        self.assertEqual(client.count("g_app.audio.DispatchThunder("), 2)
+
+    def test_the_older_recording_plays_only_when_the_engine_has_none(self):
+        source = read(APP / "FrameAudio.cpp")
+        self.assertIn("if (!heard && step.event)",
+                      body(source, "bool PlayBodies("))
+        self.assertIn("if (!Send(audio, *audioManager, sound) && !recorded.empty())",
+                      body(source, "void UpdateLivingWorldAudio("))
+        client = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        verbs = body(client, "struct PlayerVerbs {")
+        self.assertEqual(verbs.count("PlayOneShot("), 2)
+        self.assertEqual(verbs.count("if (audio && !Send("), 2)
+        self.assertIn("audio.world.handed", body(source, "void UpdateFrameAudio("))
+        # An unknown surface has no stand-in.
+        surface = body(read(APP / "FrameAudioState.h"), "const char* FootstepEvent(")
+        self.assertNotIn("default:", surface)
+        self.assertIn("return nullptr;", surface)
+        self.assertIn("gaps.TakeNew()", body(source, "void UpdateFrameAudio("))
 
     def test_only_body_contacts_start_a_player_footstep(self):
         # A distance trigger in presentation steps in the air, on slides and
         # twice at one contact. The body's contact events are the only source.
-        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
-        self.assertIn("for (const auto& event : player.play)", frame)
+        caller = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertRegex(caller, r"PlayBodies\([^;]*\bplayer\.play,")
+        frame = body(read(APP / "FrameAudio.cpp"), "bool PlayBodies(")
+        self.assertIn("for (const auto& event : events)", frame)
         self.assertIn("if (!StrikesSurface(event))", frame)
         self.assertNotRegex(frame, r"deltaTime|camera")
         self.assertNotRegex(read(APP / "FrameAudioState.h"), r"PlayerFootstep|footDist|1\.9f")
@@ -76,12 +115,8 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertIn("FrameAudioState audio;", read(APP / "ClientAppContext.h"))
         for name in ("UpdateFrameAudio", "UpdatePlayerFootsteps", "UpdateLivingWorldAudio"):
             self.assertRegex(source, rf"void {name}\(ClientAppContext& app,\s*FrameAudioState& audio,")
-        for call in ("audio.AdvanceTimers(deltaTime)",
-                     "audio.BeginCreatureFrame()", "audio.CreatureFootfall(key, cur, kStride)"):
-            self.assertIn(call, source)
+        self.assertIn("audio.envTimer += deltaTime", source)
         self.assertNotIn("app.audio.", source)
-        for timer in ("env", "call", "sleep", "feed", "colony", "thunder"):
-            self.assertIn(f"audio.{timer}Timer", source)
         self.assertIn("audio.sunUp", source)
 
     def test_the_client_surveys_and_publishes_cave_dressing(self):

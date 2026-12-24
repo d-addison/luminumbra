@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -547,6 +548,65 @@ TEST_F(WildlifePresentation, EverySpeciesHasFeetAndABrokenGaitOnlySilencesIt) {
         EXPECT_NE(Joined(errors).find(problem), std::string::npos) << problem;
     EXPECT_TRUE(partial.Find(species.FindByName("dusk_heron")->species_id())->feet.empty());
     EXPECT_EQ(partial.Find(Plain().species_id())->feet.size(), 3u);
+}
+
+TEST_F(WildlifePresentation, EachAnimalHasOneSourceOfSteps) {
+    using Luminumbra::Client::Audio::AnimalMovement;
+    // A model without a gait, one that flies, one with feet, and an undrawn animal.
+    const TableRoot root(TableText());
+    const auto file = root.Path() / "data/models/creatures/grovestrider/grovestrider.gait.json";
+    std::ifstream input(file);
+    auto gait = nlohmann::json::parse(input);
+    input.close();
+    gait["species"].erase("gloomstalker");
+    gait["species"]["dusk_heron"] = {{"profile", "flight"}};
+    std::ofstream(file) << gait.dump();
+    WildlifeLibrary partial;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, partial, errors));
+
+    const auto add = [&](const char* id, bool drawn) {
+        const auto& kind = *species.FindByName(id);
+        const auto entity = AddCreature();
+        registry.get<C::CreatureComponent>(entity).species_id = kind.species_id();
+        if (drawn)
+            AttachWildlifeModel(registry, entity, kind, partial, 0.0f);
+        return entity;
+    };
+    const std::map<entt::entity, AnimalMovement> expected{
+        {add("gloomstalker", true), AnimalMovement::Derived},
+        {add("dusk_heron", true), AnimalMovement::Wings},
+        {add("grovestrider", true), AnimalMovement::DrawnFeet},
+        {add("grovestrider", false), AnimalMovement::Derived}};
+
+    std::map<entt::entity, int> contacts;
+    std::map<entt::entity, std::size_t> derived;
+    std::map<entt::entity, Luminumbra::Client::Audio::AnimalSounds> sounds;
+    std::vector<WildlifeContact> landed;
+    for (int frame = 0; frame < 300; ++frame) {
+        for (const auto& [entity, movement] : expected)
+            registry.get<C::TransformComponent>(entity).position.x += 1.5f * kFrame;
+        UpdateWildlifePresentation(registry, kFrame, Vec3(0.0f), &landed);
+        for (const auto& contact : landed)
+            ++contacts[contact.animal];
+        const auto heard = AnimalsHeard(registry, species, partial, Vec3(0.0f));
+        ASSERT_EQ(heard.size(), expected.size());
+        for (const auto& animal : heard) {
+            const auto entity = static_cast<entt::entity>(animal.key - 1);
+            EXPECT_EQ(animal.movement, expected.at(entity));
+            EXPECT_GT(animal.hip_height_m, 0.0f);
+            // One history each, to tell whose step it was.
+            derived[entity] += sounds[entity].Frame({&animal, 1}, Vec3(0.0f), kFrame).steps.size();
+        }
+    }
+    for (const auto& [entity, movement] : expected) {
+        EXPECT_EQ(contacts[entity] > 0, movement == AnimalMovement::DrawnFeet);
+        EXPECT_EQ(derived[entity] > 0u, movement == AnimalMovement::Derived);
+    }
+
+    registry.get<C::CreatureComponent>(expected.begin()->first).eaten = true;
+    EXPECT_EQ(AnimalsHeard(registry, species, partial, Vec3(0.0f)).size(), expected.size() - 1);
+    EXPECT_TRUE(AnimalsHeard(registry, species, partial, Vec3(500.0f, 0.0f, 0.0f)).empty());
 }
 
 TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {

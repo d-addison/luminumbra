@@ -31,9 +31,9 @@ struct SavedAudioSettings {
 
 struct BackendOperationResult {
     bool ok = false;
-    std::string device_id;
+    std::string device_id{};
     std::uint32_t sample_rate = 0;
-    std::string refusal_reason;
+    std::string refusal_reason{};
 };
 
 struct BackendActiveSnapshot {
@@ -76,6 +76,10 @@ struct EffectiveAudioState {
     std::uint32_t recovery_count = 0;
     std::uint32_t reconfig_count = 0;
 };
+
+// Judged by the device's name. An unknown name counts as speakers: headphone sound played
+// on loudspeakers is worse than the reverse.
+[[nodiscard]] bool LooksLikeHeadphones(std::string_view device_name);
 
 struct AudioTruthfulnessReport {
     bool truthful = true;

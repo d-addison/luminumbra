@@ -3064,6 +3064,103 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     audio.Shutdown();
 }
 
+TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    struct Audio final : Luminumbra::Client::NullAudioManager {
+        std::string reason;
+        bool headphones = false;
+        std::string OutputUnavailableReason() const override {
+            return reason;
+        }
+        bool HasHeadphoneMode() const override {
+            return headphones;
+        }
+    } audio;
+    ASSERT_TRUE(audio.Init());
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), &audio);
+    ASSERT_NE(ui.GetContext(), nullptr);
+
+    using Luminumbra::Client::UI::Value;
+    float master = 0.5f;
+    std::string preset = "natural";
+    Luminumbra::Client::SettingsBridge bridge;
+    bridge.GetAudioMaster = [&] {
+        return master;
+    };
+    bridge.SetAudioMaster = [&](float value) {
+        master = value;
+    };
+    bridge.fields["setting_audio_preset"] = {
+        .read = [&](const std::string&) -> Value { return preset; },
+        .write = [&](const std::string&,
+                     const Value& next) { preset = std::get<std::string>(next); },
+        .unavailable = {}};
+    bridge.fields["setting_audio_output"] = {
+        .read = [](const std::string&) -> Value { return std::string("speakers"); },
+        .write = [](const std::string&, const Value&) {},
+        .unavailable = [&](const std::string&) -> std::string {
+            return audio.HasHeadphoneMode() ? "" : "No headphone sound";
+        }};
+    ui.SetSettingsBridge(std::move(bridge));
+    auto* menu = LoadDocumentAndFind(ui, "main_menu.rml", "main_menu");
+    ASSERT_NE(menu, nullptr);
+    ClickAndUpdate(ui, menu->GetElementById("settings_btn"));
+    auto* settings = FindDocumentByElementId(ui.GetContext(), "settings");
+    ASSERT_NE(settings, nullptr);
+    const auto disabled = [&](const char* id) {
+        return settings->GetElementById(id)->HasAttribute("disabled");
+    };
+    const auto text = [&](const char* id) {
+        return std::string(settings->GetElementById(id)->GetInnerRML());
+    };
+    const auto choose = [&](const char* id, const char* value) {
+        auto* control = dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById(id));
+        ASSERT_NE(control, nullptr);
+        control->SetValue(value);
+        Rml::Dictionary parameters;
+        control->DispatchEvent(Rml::EventId::Change, parameters);
+        ui.Update();
+    };
+    EXPECT_FALSE(disabled("setting_audio_master"));
+    EXPECT_TRUE(disabled("setting_audio_output"));
+    EXPECT_EQ(text("setting_audio_output_value"), "No headphone sound");
+    choose("setting_audio_preset", "night");
+    EXPECT_EQ(preset, "night");
+
+    // The device goes away while the screen is open: say why, and take no edits.
+    audio.reason = "The audio device was disconnected";
+    ui.Update();
+    EXPECT_EQ(text("setting_audio_status"), "The audio device was disconnected.");
+    EXPECT_EQ(text("setting_audio_master_value"), "The audio device was disconnected");
+    EXPECT_TRUE(disabled("setting_audio_master"));
+    EXPECT_TRUE(disabled("setting_audio_preset"));
+    EXPECT_EQ(ui.AudioControlsState().disabled, 3u);
+    choose("setting_audio_preset", "clear");
+    choose("setting_audio_master", "0.1");
+    EXPECT_EQ(preset, "night");
+    EXPECT_FLOAT_EQ(master, 0.5f);
+
+    // It comes back: the controls work again and show what is in effect.
+    audio.reason.clear();
+    audio.headphones = true;
+    ui.Update();
+    EXPECT_EQ(text("setting_audio_status"), "Audio playback enabled.");
+    EXPECT_FALSE(disabled("setting_audio_master"));
+    EXPECT_FALSE(disabled("setting_audio_output"));
+    EXPECT_EQ(text("setting_audio_preset_value"), "");
+    auto* shown =
+        dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById("setting_audio_preset"));
+    ASSERT_NE(shown, nullptr);
+    EXPECT_EQ(shown->GetValue(), "night");
+    ui.Shutdown();
+    audio.Shutdown();
+}
+
 // The cinematic redesign's custom widgets are FUNCTIONAL (not just decorative): the vsync
 // toggle and window-mode stepper drive the bridge, keybind rows seed from / begin a rebind,
 // the create-world preset chips drive the hidden world_type, the customize section expands,

@@ -10,7 +10,13 @@ on:
       - '.github/workflows/audio-qualification.yml'
       - 'vendor/steam-audio/**'
       - 'vendor/audio-dependencies.json'
+      - 'vendor/steam-audio-sdk/**'
+      - 'cmake/steam-audio.cmake'
+      - 'src/luminumbra_client/audio/Acoustic*'
       - 'src/luminumbra_client/audio/DiffuseReverb.*'
+      - 'src/luminumbra_client/audio/Spatializer.h'
+      - 'src/luminumbra_client/audio/SteamAudioBackend.*'
+      - 'test/audio/acoustic_*'
       - 'test/audio/diffuse_reverb*'
       - 'tools/audio/**'
 
@@ -66,13 +72,20 @@ jobs:
       - name: Verify dependency record, hashes and licences
         run: |
           python -I -B tools/audio/test_check_audio_dependencies.py
+          python -I -B tools/audio/test_stage_steam_audio.py
           python -I -B tools/audio/check_audio_dependencies.py
+      # Not cached: only the workflows on the cache cleanup list may save one.
+      - name: Stage the verified Steam Audio files
+        run: |
+          python -I -B tools/audio/stage_steam_audio.py --fetch --archives build/steam-audio-archives \
+            --output build/steam-audio-sdk \
+            --platform ${{ startsWith(matrix.toolchain, 'windows') && 'windows-x64' || 'linux-x64' }}
       # BUILD_TESTING=OFF states that this configure needs none of the engine
-      # suite's Python packages. The standalone project registers its two tests
+      # suite's Python packages. The standalone project registers its tests
       # regardless.
       - name: Build the subset and its probes
         run: |
-          cmake -S tools/audio/qualification -B build/audio-qualification -DBUILD_TESTING=OFF ${{ matrix.configure }}
+          cmake -S tools/audio/qualification -B build/audio-qualification -DBUILD_TESTING=OFF -DLUMINUMBRA_STEAM_AUDIO_ROOT="$PWD/build/steam-audio-sdk" ${{ matrix.configure }}
           cmake --build build/audio-qualification --config Release --parallel 2
-      - name: Run the smoke test and the allocation and lock probe
+      - name: Run the audio tests and the allocation and lock probes
         run: ctest --test-dir build/audio-qualification -C Release --output-on-failure

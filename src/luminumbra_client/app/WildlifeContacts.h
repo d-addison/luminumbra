@@ -4,6 +4,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "app/WildlifeLibrary.h"
+#include "audio/WorldSounds.h"
 
 #include <functional>
 #include <span>
@@ -11,6 +12,10 @@
 #include <vector>
 
 #include <entt/entt.hpp>
+
+namespace luminumbra::ai {
+class CreatureSpeciesRegistry;
+}
 
 namespace Luminumbra::Client {
 
@@ -35,5 +40,12 @@ std::vector<WildlifeFootfall>
 HeardFootfalls(std::span<const WildlifeContact> contacts,
                const Vec3& listener,
                const std::function<std::string(const Vec3&)>& surface_event);
+
+// The living animals near enough to `listener` to hear, in their state of this frame. An
+// animal whose drawn model has feet steps through its contacts and no other way.
+std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
+                                             const luminumbra::ai::CreatureSpeciesRegistry& species,
+                                             const WildlifeLibrary& library,
+                                             const Vec3& listener);
 
 } // namespace Luminumbra::Client
