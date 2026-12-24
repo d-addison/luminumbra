@@ -4,7 +4,7 @@
 // playing, returning after a lost link, and leaving. It draws nothing. Everything except the
 // slow preparation happens inside Poll on the caller's thread, so world() may be read there.
 
-#include "SessionCredentials.h"
+#include "PlayerKey.h"
 
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_server/SessionGuest.h"
@@ -51,33 +51,30 @@ struct VisitTarget {
     Server::ServerWorldRunnerConfig world;
     std::string address;
     std::uint16_t port = 0;
-    // Keep the credential for a later start of the game.
-    bool remember = true;
-    // The name to keep it under. Empty takes the address and the world.
-    std::string remember_as = {};
 };
 
 class SessionVisit {
 public:
     using Clock = std::chrono::steady_clock;
 
-    // Null credentials remember nothing beyond this visit.
-    explicit SessionVisit(const SessionCredentials* credentials = nullptr);
+    // Without a key the host cannot recognise the player at a later start of the game.
+    explicit SessionVisit(const PlayerKey* key = nullptr);
     ~SessionVisit();
     SessionVisit(const SessionVisit&) = delete;
     SessionVisit& operator=(const SessionVisit&) = delete;
 
-    // Starts a visit, as the player that this computer was there before if it still knows
-    // one. False while another visit runs.
+    // Starts a visit, as the player that this copy of the game was there before if the host still
+    // keeps one. False while another visit runs.
     bool Begin(VisitTarget target);
-    // After a refusal of the stored credential: the same place as somebody new.
+    // After a host has given the player's place away during the visit: the same world as somebody
+    // new.
     bool BeginAsNewPlayer();
     // Call once per frame, also while the world loads.
     void Poll(Clock::time_point now = Clock::now());
-    // Gives up the player's place in the world and forgets the credential. Poll until Idle.
+    // Gives up the player's place in the world, for good. Poll until Idle.
     void Leave();
-    // Stops without telling anybody who may still want to return: the host keeps the place of
-    // a player who was there before. A player who never entered leaves for good.
+    // Stops, and the host keeps the place of a player who was in the world. A player who never was
+    // leaves nothing behind.
     void Cancel();
     // Drops the world of a visit that is over. Release everything that reads world() first.
     void Clear();
@@ -94,7 +91,7 @@ public:
     [[nodiscard]] const std::string& detail() const {
         return m_detail;
     }
-    // The player came back with a credential from an earlier start of the game.
+    // The host gave the player the place of an earlier visit back. Known once Active.
     [[nodiscard]] bool returning() const {
         return m_returning;
     }
@@ -123,12 +120,11 @@ private:
     void LinkLost(Clock::time_point now);
     void Fail(VisitFailure failure, std::string detail = {});
     void Finish();
-    [[nodiscard]] std::string ServerName() const;
 
-    const SessionCredentials* m_credentials;
+    const PlayerKey* m_key;
     std::unique_ptr<Server::SessionScratch> m_scratch;
     VisitTarget m_target;
-    std::optional<Net::SessionResume> m_resume;
+    std::optional<Net::SessionCredential> m_identity;
     // Null while the worker prepares it. A later connection leaves it here.
     std::unique_ptr<Server::SessionGuest> m_guest;
     std::shared_ptr<Net::TcpTransport> m_link;

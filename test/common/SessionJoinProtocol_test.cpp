@@ -111,6 +111,27 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     ExpectExact(frame, With(&DecodeSessionProof));
     EXPECT_FALSE(DecodeSessionChallenge(frame, nonce));
 
+    SessionSignature signature{};
+    signature.fill(0x33);
+    signature[63] = 0x44;
+    frame = EncodeSessionSignature(signature);
+    ExpectExact(frame, With(&DecodeSessionSignature));
+    SessionSignature signature_out{};
+    ASSERT_TRUE(DecodeSessionSignature(frame, signature_out));
+    EXPECT_EQ(signature_out, signature);
+    EXPECT_FALSE(DecodeSessionProof(frame, nonce));
+
+    auto named = request;
+    named.player = 0;
+    named.identity = Credential();
+    frame = EncodeSessionJoinRequest(named);
+    ExpectExact(frame, With(&DecodeSessionJoinRequest));
+    ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
+    EXPECT_EQ(request_out.identity, Credential());
+    named.player = 12;
+    EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(named), request_out))
+        << "a player returns with its credential or with its identity";
+
     ExpectExact(EncodeSessionJoinRefuse(SessionJoinRefusal::Full), With(&DecodeSessionJoinRefuse));
     ExpectExact(EncodeSessionPieceAck({7, 8}), With(&DecodeSessionPieceAck));
     ExpectExact(EncodeSessionTickAck({7, 8, std::nullopt}), With(&DecodeSessionTickAck));
@@ -139,6 +160,38 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     EXPECT_EQ(input.epoch, 3u);
     EXPECT_EQ(input.sequence, 4u);
     EXPECT_EQ(input.bytes, payload);
+}
+
+TEST(SessionJoinProtocolTest, ASignatureCoversTheWholeRequestAndTheConnection) {
+    SessionCredential key = Credential();
+    SessionJoinRequest request{.fingerprint = 11, .rock_kit = 15};
+    request.nonce = Credential();
+    request.identity = PublicIdentity(key);
+    SessionNonce nonce{};
+    nonce.fill(6);
+    const auto signature = SignSession(key, request, nonce);
+    EXPECT_TRUE(CheckSessionSignature(signature, request, nonce));
+    EXPECT_EQ(PublicIdentity(key), request.identity);
+    EXPECT_NE(request.identity, key);
+    const auto refused = [&](const auto& change) {
+        auto changed = request;
+        change(changed);
+        return !CheckSessionSignature(signature, changed, nonce);
+    };
+    EXPECT_TRUE(refused([](auto& r) { ++r.version; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.fingerprint; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.rock_kit; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.nonce[31]; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.completed_tick; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.completed_hash; }));
+    EXPECT_TRUE(refused([&](auto& r) { r.identity = PublicIdentity(nonce); }));
+    EXPECT_TRUE(refused([](auto& r) { r.identity = {}; }));
+    EXPECT_FALSE(CheckSessionSignature(signature, request, {}));
+    for (const std::size_t at : {0u, 31u, 32u, 63u}) {
+        auto changed = signature;
+        changed[at] ^= 1;
+        EXPECT_FALSE(CheckSessionSignature(changed, request, nonce)) << at;
+    }
 }
 
 TEST(SessionJoinProtocolTest, AnotherVersionKeepsOnlyItsNumber) {

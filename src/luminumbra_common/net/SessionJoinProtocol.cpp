@@ -82,8 +82,9 @@ public:
         return {source.begin(), source.end()};
     }
 
-    // Credentials, nonces and proofs.
-    void secret(std::array<std::uint8_t, 32>& out) {
+    // Credentials, nonces, proofs, identities and signatures.
+    template<std::size_t Size>
+    void secret(std::array<std::uint8_t, Size>& out) {
         const auto source = take(out.size());
         std::copy(source.begin(), source.end(), out.begin());
     }
@@ -180,7 +181,7 @@ const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
 
 std::optional<SessionJoinTag> PeekSessionJoinTag(Bytes frame) {
     if (frame.empty() || frame[0] < static_cast<std::uint8_t>(SessionJoinTag::Request) ||
-        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::World))
+        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::Signature))
         return std::nullopt;
     return static_cast<SessionJoinTag>(frame[0]);
 }
@@ -200,6 +201,7 @@ SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message) {
     out.bytes(message.nonce);
     out.put(message.completed_tick);
     out.put(message.completed_hash);
+    out.bytes(message.identity);
     return out.finish();
 }
 
@@ -224,6 +226,8 @@ bool DecodeSessionJoinRequest(Bytes frame, SessionJoinRequest& out) {
     in.secret(out.nonce);
     out.completed_tick = in.get<std::uint64_t>();
     out.completed_hash = in.get<std::uint64_t>();
+    in.secret(out.identity);
+    in.require(out.player == 0 || out.identity == SessionIdentity{});
     return in.end();
 }
 
@@ -435,6 +439,18 @@ SessionFrame EncodeSessionProof(const SessionProof& proof) {
 
 bool DecodeSessionProof(Bytes frame, SessionProof& out) {
     Reader in(frame, SessionJoinTag::Proof);
+    in.secret(out);
+    return in.end();
+}
+
+SessionFrame EncodeSessionSignature(const SessionSignature& signature) {
+    Writer out(SessionJoinTag::Signature);
+    out.bytes(signature);
+    return out.finish();
+}
+
+bool DecodeSessionSignature(Bytes frame, SessionSignature& out) {
+    Reader in(frame, SessionJoinTag::Signature);
     in.secret(out);
     return in.end();
 }

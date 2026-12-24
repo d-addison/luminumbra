@@ -15,7 +15,8 @@
 namespace Luminumbra::world {
 namespace {
 constexpr std::uint32_t kVersion = 1;
-constexpr std::size_t kMemberBytes = 8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential>;
+constexpr std::size_t kMemberBytes =
+    8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential> + std::tuple_size_v<Net::SessionIdentity>;
 constexpr std::size_t kMaxBytes = 4 + 8 + 4 + 8 + 4 + Net::kMaxSessionPlayers * kMemberBytes + 4 +
                                   World::SessionRoster::kMaxStateBytes + 4 +
                                   SessionActions::kMaxStateBytes + 8;
@@ -111,13 +112,17 @@ bool ReadMembers(Reader& in, Net::SessionSavedMembers& members) {
         Net::SessionSavedMember member;
         std::uint8_t flags = 0;
         std::string_view salt;
+        std::string_view identity;
         if (!in.Get(member.player) || !in.Get(member.epoch) || !in.Get(flags) ||
-            flags > (kSuspended | kDeparting) || !in.Take(member.salt.size(), salt))
+            flags > (kSuspended | kDeparting) || !in.Take(member.salt.size(), salt) ||
+            !in.Take(member.identity.size(), identity))
             return false;
         member.suspended = (flags & kSuspended) != 0;
         member.departing = (flags & kDeparting) != 0;
         for (std::size_t at = 0; at < salt.size(); ++at)
             member.salt[at] = static_cast<std::uint8_t>(salt[at]);
+        for (std::size_t at = 0; at < identity.size(); ++at)
+            member.identity[at] = static_cast<std::uint8_t>(identity[at]);
         members.members.push_back(member);
     }
     return true;
@@ -143,6 +148,8 @@ std::string EncodeSessionRecord(const SessionRecord& record, const Net::SessionC
             static_cast<std::uint8_t>((member.suspended ? kSuspended : 0) |
                                       (member.departing ? kDeparting : 0)));
         for (const auto byte : member.salt)
+            Put(bytes, byte);
+        for (const auto byte : member.identity)
             Put(bytes, byte);
     }
     for (const auto* part : {&record.roster, &record.actions}) {

@@ -276,7 +276,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionSweep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionSweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp

@@ -55,6 +55,7 @@ enum class SessionJoinTag : std::uint8_t {
     Proof = 0x2A,
     Ask = 0x2B,
     World = 0x2C,
+    Signature = 0x2D,
 };
 
 enum class SessionJoinRefusal : std::uint8_t {
@@ -87,6 +88,10 @@ using SessionCredential = std::array<std::uint8_t, 32>;
 // Random bytes that are new for every connection.
 using SessionNonce = std::array<std::uint8_t, 32>;
 using SessionProof = std::array<std::uint8_t, 32>;
+// The public half of a key pair that a player keeps for one world, all zero for none. It is random
+// and says nothing about the player. The signature shows that its sender has the other half.
+using SessionIdentity = std::array<std::uint8_t, 32>;
+using SessionSignature = std::array<std::uint8_t, 64>;
 
 struct SessionJoinRequest {
     std::uint16_t version = kSessionJoinVersion;
@@ -104,6 +109,9 @@ struct SessionJoinRequest {
     // Last tick the player's own world completed, and its hash. Zero if there is none.
     std::uint64_t completed_tick = 0;
     std::uint64_t completed_hash = 0;
+    // Lets a host recognise somebody who was there before, only in a first join. The host answers
+    // it with a Challenge too, and the player that with a Signature.
+    SessionIdentity identity{};
 };
 
 // The answer to Ask, for a player that has only an address. A player needs it to prepare the same
@@ -215,6 +223,7 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] SessionFrame EncodeSessionLeave();
 [[nodiscard]] SessionFrame EncodeSessionChallenge(const SessionNonce& nonce);
 [[nodiscard]] SessionFrame EncodeSessionProof(const SessionProof& proof);
+[[nodiscard]] SessionFrame EncodeSessionSignature(const SessionSignature& signature);
 [[nodiscard]] SessionFrame EncodeSessionAsk();
 // Empty when the preset breaks its limit.
 [[nodiscard]] SessionFrame EncodeSessionWorld(const SessionWorldInfo& world);
@@ -238,6 +247,8 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] bool DecodeSessionLeave(std::span<const std::uint8_t> frame);
 [[nodiscard]] bool DecodeSessionChallenge(std::span<const std::uint8_t> frame, SessionNonce& out);
 [[nodiscard]] bool DecodeSessionProof(std::span<const std::uint8_t> frame, SessionProof& out);
+[[nodiscard]] bool DecodeSessionSignature(std::span<const std::uint8_t> frame,
+                                          SessionSignature& out);
 [[nodiscard]] bool DecodeSessionAsk(std::span<const std::uint8_t> frame);
 [[nodiscard]] bool DecodeSessionWorld(std::span<const std::uint8_t> frame, SessionWorldInfo& out);
 

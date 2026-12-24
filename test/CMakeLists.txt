@@ -757,10 +757,10 @@ target_link_libraries(runtime_join_test PRIVATE
 # The client's own part of a hosted world, without a window.
 add_executable(session_visit_test
     client/session_visit_test.cpp
-    ../src/luminumbra_client/session/SessionCredentials.cpp
+    ../src/luminumbra_client/session/PlayerKey.cpp
     ../src/luminumbra_client/session/SessionVisit.cpp
     ../src/luminumbra_client/session/PlayTogether.cpp
-    ../src/luminumbra_client/session/WorldCopy.cpp
+    ../src/luminumbra_client/session/HostedSave.cpp
     ../src/luminumbra_client/session/VisitActions.cpp
     ../src/luminumbra_client/session/VisitScreen.cpp
 )

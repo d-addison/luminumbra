@@ -1,6 +1,7 @@
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/net/SessionJoin.h"
+#include "luminumbra_common/net/SessionProof.h"
 
 #include <gtest/gtest.h>
 
@@ -164,6 +165,8 @@ protected:
     bool spawn_ready = true;
     std::uint64_t verify_every = 3;
     std::uint64_t player_rock_kit = kRockKit;
+    // The secret of the installation that the next players come from.
+    std::optional<SessionCredential> player_identity;
     std::vector<luminumbra::mods::PackageIdentity> player_packages;
     std::optional<std::pair<int, JoinCheckpoint>> encoding;
     // Every event the host published, to look for duplicates.
@@ -243,6 +246,7 @@ protected:
         settings.rock_kit = player_rock_kit;
         settings.packages = player_packages;
         settings.resume = resume;
+        settings.identity = player_identity;
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
         EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(client.link, 0)));
@@ -1305,6 +1309,158 @@ TEST_F(SessionJoinTest, PlayersReturnToARestartedHost) {
     ASSERT_NO_FATAL_FAILURE(Steps(450));
     EXPECT_FALSE(world.avatars.contains(4));
     EXPECT_TRUE(world.avatars.contains(player));
+}
+
+SessionCredential Installation(std::uint8_t number) {
+    SessionCredential secret{};
+    secret.fill(number);
+    return secret;
+}
+
+// Red: a player who starts the game again, or whose host moved, is a stranger to its own world.
+TEST_F(SessionJoinTest, AnInstallationIsRecognisedWithoutItsCredential) {
+    Start();
+    const auto key = Installation(1);
+    player_identity = key;
+    auto& first = Join({.latency = 2});
+    first.input = 5;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_EQ(first.player(), 2u);
+    const auto credential = ResumeOf(first).credential;
+    for (const auto& side : first.link->sent)
+        for (const auto& frame : side)
+            EXPECT_TRUE(std::ranges::search(frame, key).empty()) << "the key is sent";
+    Break(first);
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_TRUE(world.avatars.at(2).suspended);
+    const auto place = world.avatars.at(2).place;
+
+    auto& back = Join({.latency = 2});
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+    EXPECT_EQ(back.join->epoch(), 2u);
+    EXPECT_EQ(back.world.avatars.at(2).place, place);
+    EXPECT_EQ(ResumeOf(back).credential, credential) << "a lost connection can still resume";
+    ExpectOneAvatar(2, 1);
+    ExpectSame(back);
+
+    // The recognised player goes on like any other.
+    Break(back);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& resumed = Return(back);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(resumed); }));
+    ExpectOneAvatar(2, 2);
+
+    player_identity = Installation(2);
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(other); }));
+    EXPECT_EQ(other.player(), 3u);
+    resumed.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    player_identity = Installation(1);
+    auto& anew = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(anew); }));
+    EXPECT_EQ(anew.player(), 4u) << "leaving gives the place up";
+}
+
+TEST_F(SessionJoinTest, ASecondCopyOfTheGamePlaysAsSomebodyElse) {
+    Start();
+    player_identity = Installation(1);
+    auto& first = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
+    EXPECT_TRUE(Active(first)) << "it must not lose its place to its own second copy";
+    EXPECT_EQ(second.player(), 3u);
+
+    // The place belongs to the first copy, however the two end.
+    Break(second);
+    Break(first);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+}
+
+TEST_F(SessionJoinTest, AnIdentityWithoutItsKeyIsRefused) {
+    Start();
+    player_identity = Installation(1);
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+
+    // Everybody who saw a request knows the identity. Only the key signs for it.
+    const auto attempt = [&](const auto& answer) {
+        const auto state = std::make_shared<LinkState>();
+        LinkEnd thief(state, 1);
+        EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
+        SessionJoinRequest request{.fingerprint = kFingerprint, .rock_kit = kRockKit};
+        request.identity = PublicIdentity(Installation(1));
+        request.nonce.fill(4);
+        EXPECT_TRUE(thief.SendFrame(EncodeSessionJoinRequest(request)));
+        for (int i = 0; i < 3; ++i) {
+            Step();
+            state->Advance();
+        }
+        std::vector<std::uint8_t> frame;
+        SessionNonce nonce{};
+        EXPECT_TRUE(thief.TryReceiveFrame(frame));
+        EXPECT_TRUE(DecodeSessionChallenge(frame, nonce));
+        EXPECT_TRUE(thief.SendFrame(answer(request, nonce)));
+        for (int i = 0; i < 3; ++i) {
+            Step();
+            state->Advance();
+        }
+        SessionJoinRefusal refusal{};
+        EXPECT_TRUE(thief.TryReceiveFrame(frame));
+        EXPECT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+        return refusal;
+    };
+    EXPECT_EQ(attempt([](const auto& request, const auto& nonce) {
+                  return EncodeSessionSignature(SignSession(Installation(2), request, nonce));
+              }),
+              SessionJoinRefusal::Credential);
+    EXPECT_EQ(attempt([](const auto& request, const auto&) {
+                  return EncodeSessionSignature(SignSession(Installation(1), request, {}));
+              }),
+              SessionJoinRefusal::Credential)
+        << "a signature for another connection";
+    EXPECT_EQ(attempt([](const auto&, const auto&) { return EncodeSessionSignature({}); }),
+              SessionJoinRefusal::Credential);
+    ExpectOneAvatar(2, 0);
+    EXPECT_EQ(host->status().joining, 0u);
+}
+
+TEST_F(SessionJoinTest, ARestartedHostRecognisesAnInstallation) {
+    config.secret.emplace().fill(9);
+    Start();
+    player_identity = Installation(1);
+    auto& client = Join();
+    client.input = 4;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    const auto place = world.avatars.at(2).place;
+    config.saved = host->Save();
+    ASSERT_EQ(config.saved.members.size(), 1u);
+    EXPECT_EQ(config.saved.members[0].identity, PublicIdentity(Installation(1)));
+    config.completed_tick = world.tick;
+    clients.clear();
+    events.clear();
+    Start();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+    EXPECT_EQ(world.avatars.at(2).place, place);
+    EXPECT_EQ(Count(SessionEventKind::Activate, 2), 0);
+    ExpectSame(back);
+
+    auto twice = config.saved.members[0];
+    twice.player = config.saved.next_player++;
+    config.saved.members.push_back(twice);
+    EXPECT_THROW(Start(), std::invalid_argument) << "two places for one installation";
 }
 
 TEST_F(SessionJoinTest, SavedPlayersThatCannotBeRightAreRefused) {

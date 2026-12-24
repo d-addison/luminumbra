@@ -1,4 +1,4 @@
-#include "GameSession.h"
+#include "../world/GameSession.h"
 
 #include "../body/BodyStep.h"
 #include "../body/BodySweep.h"

@@ -301,10 +301,10 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/session/SessionCredentials.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogether.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/session/WorldCopy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/HostedSave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogetherMenu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/VisitActions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/VisitClient.cpp

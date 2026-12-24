@@ -1,7 +1,5 @@
 #include "SessionVisit.h"
 
-#include "luminumbra_common/core/Log.h"
-
 #include <algorithm>
 #include <exception>
 #include <utility>
@@ -25,20 +23,13 @@ constexpr auto kFirstRetry = 500ms;
 constexpr auto kLongestRetry = 8000ms;
 } // namespace
 
-SessionVisit::SessionVisit(const SessionCredentials* credentials)
-    : m_credentials(credentials) {}
+SessionVisit::SessionVisit(const PlayerKey* key)
+    : m_key(key) {}
 
 SessionVisit::~SessionVisit() {
     // The worker uses the scratch directory.
     if (m_opening.valid())
         m_opening.wait();
-}
-
-std::string SessionVisit::ServerName() const {
-    if (!m_target.remember_as.empty())
-        return m_target.remember_as;
-    return m_target.address + ":" + std::to_string(m_target.port) + "/" + m_target.world.preset +
-           "/" + m_target.world.seed;
 }
 
 Phase SessionVisit::phase() const {
@@ -74,9 +65,8 @@ bool SessionVisit::Begin(VisitTarget target) {
     m_lost_since.reset();
     m_retry_delay = {};
     m_next_poll = {};
-    m_resume =
-        m_credentials && m_target.remember ? m_credentials->Load(ServerName()) : std::nullopt;
-    m_returning = m_resume.has_value();
+    m_returning = false;
+    m_identity = m_key ? m_key->For(m_target.world.seed, m_target.world.preset) : std::nullopt;
     m_scratch = std::make_unique<Server::SessionScratch>();
     if (m_scratch->path.empty()) {
         Fail(VisitFailure::Local, "There is no room for temporary files.");
@@ -90,8 +80,6 @@ bool SessionVisit::Begin(VisitTarget target) {
 bool SessionVisit::BeginAsNewPlayer() {
     if (m_state != VisitState::Failed || m_opening.valid())
         return false;
-    if (m_credentials && m_target.remember)
-        m_credentials->Forget(ServerName());
     return Begin(VisitTarget(m_target));
 }
 
@@ -148,7 +136,7 @@ void SessionVisit::TakeOpened(Clock::time_point now) {
     Net::SessionJoinClientConfig config;
     config.stall_polls = kStallPolls;
     config.ticks_per_poll = 4;
-    config.resume = m_resume;
+    config.identity = m_identity;
     if (!m_guest->Connect(m_link, std::move(config)))
         return Fail(VisitFailure::Local, m_guest->error());
     if (m_state == VisitState::Preparing)
@@ -186,12 +174,9 @@ void SessionVisit::PollGuest(Clock::time_point now) {
         m_state = VisitState::Active;
         m_lost_since.reset();
         m_retry_delay = {};
-        if (!m_entered && m_credentials && m_target.remember) {
-            const auto resume = m_guest->resume();
-            if (resume && !m_credentials->Save(ServerName(), *resume))
-                LUMINUMBRA_CORE_WARN("Session visit: this player cannot return after a restart.");
-        }
-        m_entered = true;
+        // The host counts every time that it gives an avatar to its player.
+        if (!std::exchange(m_entered, true))
+            m_returning = m_guest->epoch() > 1;
         return;
     }
     if (phase != Phase::Failed)
@@ -211,8 +196,7 @@ void SessionVisit::LinkLost(Clock::time_point now) {
     m_link.reset();
     if (!m_lost_since)
         m_lost_since = now;
-    const bool has_place = m_entered || m_returning;
-    if (now - *m_lost_since >= (has_place ? std::chrono::seconds(kReturnPatience) : kJoinPatience))
+    if (now - *m_lost_since >= (m_entered ? std::chrono::seconds(kReturnPatience) : kJoinPatience))
         return Fail(VisitFailure::Lost);
     if (m_entered)
         m_state = VisitState::Reconnecting;
@@ -225,8 +209,6 @@ void SessionVisit::LinkLost(Clock::time_point now) {
 void SessionVisit::Leave() {
     if (m_state == VisitState::Idle || m_state == VisitState::Leaving)
         return;
-    if (m_credentials && m_target.remember)
-        m_credentials->Forget(ServerName());
     if (m_link && m_state != VisitState::Failed) {
         m_state = VisitState::Leaving;
         m_leave_until = Clock::now() + kLeavePatience;
@@ -243,7 +225,8 @@ void SessionVisit::Leave() {
 void SessionVisit::Cancel() {
     if (m_state == VisitState::Idle || m_state == VisitState::Leaving)
         return;
-    if (!m_entered && !m_returning)
+    // With an identity the host may hold a place from before, which leaving would give up.
+    if (!m_entered && !m_identity)
         return Leave();
     if (m_opening.valid()) {
         m_state = VisitState::Leaving;

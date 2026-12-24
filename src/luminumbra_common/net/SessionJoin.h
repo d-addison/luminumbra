@@ -97,6 +97,8 @@ struct SessionSavedMember {
     bool suspended = false;
     bool departing = false;
     SessionCredential salt{};
+    // See SessionJoinRequest. No two members have the same one, except none.
+    SessionIdentity identity{};
 };
 struct SessionSavedMembers {
     // Ids are never given twice, so a stale credential cannot name another player.
@@ -179,7 +181,7 @@ private:
     struct Connection {
         std::shared_ptr<ILockstepTransport> link;
         std::uint64_t since = 0;
-        // Set for a return, until the player has answered the challenge.
+        // Set until the player has answered the challenge.
         std::optional<SessionJoinRequest> request;
         SessionNonce nonce{};
     };
@@ -192,6 +194,7 @@ private:
         std::shared_ptr<ILockstepTransport> link;
         SessionCredential credential{};
         SessionCredential salt{};
+        SessionIdentity identity{};
         // How long the place is kept after `lost`.
         std::uint64_t reserve = 0;
         // The answer to the latest return.
@@ -242,7 +245,10 @@ private:
     // The credential of a player, made from the host secret when there is one.
     [[nodiscard]] SessionCredential MakeCredential(std::uint64_t player,
                                                    const SessionCredential& salt) const;
-    void Admit(Connection& connection);
+    void Admit(Connection& connection, SessionIdentity identity);
+    // Gives a player that it knows its place again. True once the connection is dealt with.
+    // Clears the identity when it is in use by another connection.
+    [[nodiscard]] bool Recognise(Connection& connection, SessionIdentity& identity);
     // False once the connection belongs to a member or is refused.
     [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
     void
@@ -322,6 +328,10 @@ struct SessionJoinClientConfig {
     // Set for a return. apply then continues the player's own world when the host still has
     // the records it missed. Otherwise restore replaces that world.
     std::optional<SessionResume> resume;
+    // The secret of a key pair that the player keeps for this world. A host that knows its public
+    // half gives the player its avatar back, also to another process. It never crosses the link,
+    // and a return above does not use it.
+    std::optional<SessionCredential> identity = std::nullopt;
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     // Records applied per Poll. More than one lets a joiner catch up.
     std::size_t ticks_per_poll = 8;
