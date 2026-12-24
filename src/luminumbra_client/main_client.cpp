@@ -1593,20 +1593,20 @@ struct OtherPresses {
 };
 
 // Take, set down, throw and hit the loose prop in front of the player, and write the prompt
-// for it. `body` is the player's own body. `send` asks the simulation, which checks it all.
+// for it. `body` is the player's own body. `hands` are the presses of the grab, throw and melee
+// keys, or empty where those keys are not for props. `send` asks the simulation, which checks
+// it all.
 static OtherPresses HandlePropVerbs(
     const PlayerVerbs& verbs,
     const Luminumbra::world::LooseProps* props,
     std::uint64_t body,
     bool at_hearth,
+    const std::optional<OtherPresses>& hands,
     const std::function<void(Luminumbra::Client::App::PropVerb, const glm::dvec3&)>& send) {
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
-    auto& keys = verbs.app.interactions;
-    const bool use = verbs.Pressed(IA::Interact, keys.propUse) && !at_hearth;
-    OtherPresses left{.grab = verbs.Pressed(IA::Grab, keys.visitPickUp),
-                      .toss = verbs.Pressed(IA::Throw, keys.visitThrow),
-                      .strike = verbs.Pressed(IA::Melee, keys.visitStrike)};
+    const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.propUse) && !at_hearth;
+    OtherPresses left = hands.value_or(OtherPresses{});
     const auto* world = verbs.session.GetWorldSystem();
     if (!props || !world || body == 0)
         return left;
@@ -1618,14 +1618,14 @@ static OtherPresses HandlePropVerbs(
     const auto held = props->HeldBy(body);
     const auto sight =
         App::PropInSight(*props, eye, front, App::kPropSightMetres, held ? held->id : 0);
-    if (!at_hearth)
-        verbs.app.hud.game->usePrompt =
-            App::PropPrompt(*props,
-                            held,
-                            sight,
-                            {.take = KeyDisplayLabel(verbs.player.key(IA::Interact)),
-                             .toss = KeyDisplayLabel(verbs.player.key(IA::Throw)),
-                             .strike = KeyDisplayLabel(verbs.player.key(IA::Melee))});
+    if (!at_hearth) {
+        App::PropKeys labels{.take = KeyDisplayLabel(verbs.player.key(IA::Interact))};
+        if (hands) {
+            labels.toss = KeyDisplayLabel(verbs.player.key(IA::Throw));
+            labels.strike = KeyDisplayLabel(verbs.player.key(IA::Melee));
+        }
+        verbs.app.hud.game->usePrompt = App::PropPrompt(*props, held, sight, labels);
+    }
     if (held) {
         if (left.toss)
             send(App::PropVerb::Release, App::PropThrowAim(ground, eye, front));
@@ -1678,13 +1678,20 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     ask(IA::TerrainFill, held.terraformFill, Kind::Fill);
     ask(IA::Reload, held.visitEquip, Kind::Equip);
     using Luminumbra::Client::App::PropVerb;
-    const auto left = HandlePropVerbs(
-        verbs, visit.props(), visit.body_id(), false, [&](PropVerb verb, const glm::dvec3& aim) {
-            const auto kind = verb == PropVerb::PickUp    ? Kind::PickUp
-                              : verb == PropVerb::Release ? Kind::Throw
-                                                          : Kind::Strike;
-            (void)visit.ActAt(kind, Luminumbra::Vec3(aim));
-        });
+    const auto left =
+        HandlePropVerbs(verbs,
+                        visit.props(),
+                        visit.body_id(),
+                        false,
+                        OtherPresses{.grab = verbs.Pressed(IA::Grab, held.visitPickUp),
+                                     .toss = verbs.Pressed(IA::Throw, held.visitThrow),
+                                     .strike = verbs.Pressed(IA::Melee, held.visitStrike)},
+                        [&](PropVerb verb, const glm::dvec3& aim) {
+                            const auto kind = verb == PropVerb::PickUp    ? Kind::PickUp
+                                              : verb == PropVerb::Release ? Kind::Throw
+                                                                          : Kind::Strike;
+                            (void)visit.ActAt(kind, Luminumbra::Vec3(aim));
+                        });
     const auto ask_ahead = [&](bool pressed, Kind kind) {
         if (pressed)
             (void)visit.Act(kind, verbs.camera.Position, verbs.camera.Front);
@@ -1738,6 +1745,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                         g_app.hud.game->props,
                         Luminumbra::Client::App::LoneAvatar(*gameSession),
                         at_hearth,
+                        std::nullopt,
                         [&](PropVerb verb, const glm::dvec3& aim) {
                             const auto result = gameSession->SubmitCommand(
                                 Luminumbra::Client::App::PropCommand(verb, aim),

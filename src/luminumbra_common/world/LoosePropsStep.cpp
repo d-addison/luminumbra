@@ -221,7 +221,7 @@ void LooseProps::OpenIslands(const PropWorld& world) {
     }
 }
 
-bool LooseProps::OpenIsland(std::uint64_t lead, const PropWorld& world) {
+std::vector<std::uint64_t> LooseProps::Companions(std::uint64_t lead) {
     std::vector<std::uint64_t> members{lead};
     const auto start = Record(lead)->position;
     for (std::size_t next = 0; next < members.size(); ++next) {
@@ -246,7 +246,12 @@ bool LooseProps::OpenIsland(std::uint64_t lead, const PropWorld& world) {
         }
     }
     std::ranges::sort(members);
+    return members;
+}
 
+bool LooseProps::OpenIsland(std::uint64_t lead, const PropWorld& world) {
+    const auto members = Companions(lead);
+    const auto start = Record(lead)->position;
     auto island = std::make_unique<Island>();
     island->serial = m_next_island;
     island->lead = lead;
@@ -308,21 +313,114 @@ bool LooseProps::OpenIsland(std::uint64_t lead, const PropWorld& world) {
     return true;
 }
 
+LooseProps::Course LooseProps::TakeMotion(const Island& island,
+                                          std::uint64_t id,
+                                          const PropWorld& world,
+                                          glm::vec3& after) {
+    const auto found = island.solver->Motion(id);
+    if (!found)
+        return Course::Still;
+    const auto& motion = *found;
+    after = PropVec(motion.velocity);
+    auto& prop = *Touch(id);
+    if (!motion.active) {
+        if (prop.state == LoosePropState::Loose) {
+            // Settled, and so exactly where the solver left it.
+            prop.state = LoosePropState::Resting;
+            prop.velocity = prop.spin = glm::vec3(0.0f);
+            const auto hit = world.ground({prop.position.x, CenterOf(prop).y, prop.position.z});
+            if (hit.status == PropGroundHit::Status::Found)
+                prop.ground = hit.y;
+        }
+        return Course::Still;
+    }
+    prop.state = LoosePropState::Loose;
+    prop.position = island.origin + glm::dvec3(PropVec(motion.position));
+    prop.rotation = glm::normalize(
+        glm::quat(motion.rotation[3], motion.rotation[0], motion.rotation[1], motion.rotation[2]));
+    prop.velocity = after;
+    prop.spin = PropVec(motion.spin);
+    const double speed = Length(prop.velocity);
+
+    bool leaves = false;
+    // Another floor when this one is no longer the ground below.
+    if ((speed > 0.3 && island.age >= 6) || (id == island.lead && island.age >= 30))
+        leaves = LeavesFloor(island, prop, speed, world);
+    // Another member when it comes near a prop that this solver does not know.
+    if (speed >= 0.1 && island.kinds.size() < kMaxIslandBodies)
+        leaves = MeetsStranger(island, prop, speed) || leaves;
+    return leaves ? Course::Leaving : Course::Moving;
+}
+
+bool LooseProps::LeavesFloor(const Island& island,
+                             LooseProp& prop,
+                             double speed,
+                             const PropWorld& world) const {
+    const auto hit = world.ground({prop.position.x, prop.position.y + 1.0, prop.position.z});
+    const double floor = island.FloorAt(prop.position.x, prop.position.z);
+    if (hit.status == PropGroundHit::Status::Found) {
+        prop.ground = hit.y;
+        return std::abs(hit.y - floor) > (speed > 0.3 ? 0.08 : 0.12);
+    }
+    return hit.status == PropGroundHit::Status::None && prop.position.y - floor < 1.0 &&
+           prop.ground - floor > 0.12;
+}
+
+bool LooseProps::MeetsStranger(const Island& island, const LooseProp& prop, double speed) {
+    const auto center = CenterOf(prop);
+    const double reach = ShapeOf(prop)->reach;
+    return std::ranges::any_of(
+        Near(center, LinkDistance(reach, 4.0, speed)), [&](const LooseProp& other) {
+            return other.state != LoosePropState::Held && !island.kinds.contains(other.id) &&
+                   !IslandOf(other.id) &&
+                   Length(CenterOf(other) - center) <=
+                       LinkDistance(reach, ShapeOf(other)->reach, speed) - 0.05;
+        });
+}
+
+void LooseProps::CollectHits(const Systems::PropStep& step,
+                             const Velocities& before,
+                             const Velocities& after,
+                             const Velocities& pushed,
+                             std::vector<Hit>& hits) const {
+    std::set<std::uint64_t> struck;
+    for (const auto& contact : step.contacts)
+        if (contact.onset)
+            for (const auto id : {contact.first, contact.second})
+                if (id != 0)
+                    struck.insert(id);
+    const auto of = [](const Velocities& velocities, std::uint64_t id) {
+        const auto found = velocities.find(id);
+        return found != velocities.end() ? glm::dvec3(found->second) : glm::dvec3(0.0);
+    };
+    for (const auto id : struck) {
+        const auto& prop = *Record(id);
+        const double mass = ShapeOf(prop)->Kilograms();
+        const auto change = of(after, id) - of(before, id) - of(pushed, id) / mass +
+                            glm::dvec3(0, kGravity * kDt, 0);
+        hits.push_back({id, 0.5 * mass * glm::dot(change, change)});
+    }
+}
+
+void LooseProps::RestIsland(const Island& island, const PropWorld& world) {
+    for (const auto& [id, kind] : island.kinds)
+        if (auto* prop = Touch(id); prop && prop->state == LoosePropState::Loose)
+            RestOnGround(*prop, world);
+}
+
 void LooseProps::StepIslands(const PropWorld& world, std::vector<Hit>& hits) {
     std::vector<std::uint64_t> closing; // one body of each island to close
     for (const auto& held : m_islands) {
         auto& island = *held;
         const auto first = island.scene.bodies.front().id;
-        std::map<std::uint64_t, glm::vec3> before, after, pushed;
+        Velocities before, after, pushed;
         for (const auto& [id, kind] : island.kinds)
             before[id] = PropVec(island.solver->Motion(id)->velocity);
         for (const auto& input : island.inputs)
             pushed[input.body] += PropVec(input.impulse);
         Systems::PropStep step;
         if (!island.solver->Step(island.age + 1, island.inputs, {}, step)) {
-            for (const auto& [id, kind] : island.kinds)
-                if (auto* prop = Touch(id); prop && prop->state == LoosePropState::Loose)
-                    RestOnGround(*prop, world);
+            RestIsland(island, world);
             closing.push_back(first);
             continue;
         }
@@ -330,76 +428,26 @@ void LooseProps::StepIslands(const PropWorld& world, std::vector<Hit>& hits) {
 
         bool active = false, reopen = false;
         for (const auto& [id, kind] : island.kinds) {
-            const auto motion = *island.solver->Motion(id);
-            after[id] = PropVec(motion.velocity);
-            auto& prop = *Touch(id);
-            if (!motion.active) {
-                if (prop.state == LoosePropState::Loose) {
-                    // Settled, and so exactly where the solver left it.
-                    prop.state = LoosePropState::Resting;
-                    prop.velocity = prop.spin = glm::vec3(0.0f);
-                    const auto hit =
-                        world.ground({prop.position.x, CenterOf(prop).y, prop.position.z});
-                    if (hit.status == PropGroundHit::Status::Found)
-                        prop.ground = hit.y;
-                }
-                continue;
-            }
-            active = true;
-            prop.state = LoosePropState::Loose;
-            prop.position = island.origin + glm::dvec3(PropVec(motion.position));
-            prop.rotation = glm::normalize(glm::quat(
-                motion.rotation[3], motion.rotation[0], motion.rotation[1], motion.rotation[2]));
-            prop.velocity = after[id];
-            prop.spin = PropVec(motion.spin);
-            const double speed = Length(prop.velocity);
-
-            // Another floor when this one is no longer the ground below.
-            if ((speed > 0.3 && island.age >= 6) || (id == island.lead && island.age >= 30)) {
-                const auto hit =
-                    world.ground({prop.position.x, prop.position.y + 1.0, prop.position.z});
-                const double floor = island.FloorAt(prop.position.x, prop.position.z);
-                if (hit.status == PropGroundHit::Status::Found) {
-                    prop.ground = hit.y;
-                    reopen |= std::abs(hit.y - floor) > (speed > 0.3 ? 0.08 : 0.12);
-                } else if (hit.status == PropGroundHit::Status::None) {
-                    reopen |= prop.position.y - floor < 1.0 && prop.ground - floor > 0.12;
-                }
-            }
-            // Another member when it comes near a prop that this solver does not know.
-            if (speed >= 0.1 && island.kinds.size() < kMaxIslandBodies) {
-                const auto center = CenterOf(prop);
-                const double reach = ShapeOf(prop)->reach;
-                for (const auto& other : Near(center, LinkDistance(reach, 4.0, speed)))
-                    reopen |= other.state != LoosePropState::Held &&
-                              !island.kinds.contains(other.id) && !IslandOf(other.id) &&
-                              Length(CenterOf(other) - center) <=
-                                  LinkDistance(reach, ShapeOf(other)->reach, speed) - 0.05;
+            switch (TakeMotion(island, id, world, after[id])) {
+                case Course::Still:
+                    break;
+                case Course::Leaving:
+                    reopen = true;
+                    [[fallthrough]];
+                case Course::Moving:
+                    active = true;
+                    break;
             }
         }
 
-        std::set<std::uint64_t> struck;
-        for (const auto& contact : step.contacts)
-            if (contact.onset)
-                for (const auto id : {contact.first, contact.second})
-                    if (id != 0)
-                        struck.insert(id);
-        for (const auto id : struck) {
-            const auto& prop = *Record(id);
-            const double mass = ShapeOf(prop)->Kilograms();
-            const auto change = glm::dvec3(after[id]) - glm::dvec3(before[id]) -
-                                glm::dvec3(pushed[id]) / mass + glm::dvec3(0, kGravity * kDt, 0);
-            hits.push_back({id, 0.5 * mass * glm::dot(change, change)});
-        }
+        CollectHits(step, before, after, pushed, hits);
         if (m_listener)
             m_listener->OnPropStep(
                 {island.serial, island.origin, island.scene, step, before, after});
         if (!active || reopen) {
             closing.push_back(first);
         } else if (island.age >= kMaxIslandAge) {
-            for (const auto& [id, kind] : island.kinds)
-                if (auto* prop = Touch(id); prop && prop->state == LoosePropState::Loose)
-                    RestOnGround(*prop, world);
+            RestIsland(island, world);
             closing.push_back(first);
         }
     }

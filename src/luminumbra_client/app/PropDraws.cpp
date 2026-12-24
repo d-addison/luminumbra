@@ -234,6 +234,37 @@ const StaticDrawSnapshot* PropDraws::Source(const world::LooseProps& props,
     return &made->second;
 }
 
+bool PropDraws::Follow(const world::LooseProps& props, const glm::vec3& eye, std::uint64_t tick) {
+    bool changed = false;
+    std::map<std::uint64_t, Shown> next;
+    for (const auto& prop : props.Near(glm::dvec3(eye), kReachMetres)) {
+        const Pose to{prop.position, prop.rotation};
+        Shown shown{prop.kind, 0, to, to, to};
+        if (const auto old = m_shown.find(prop.id); old != m_shown.end()) {
+            shown.now = old->second.now;
+            // A jump, as when a prop is set down, is not a flight.
+            shown.from = glm::distance(shown.now.position, to.position) < 2.0 ? shown.now : to;
+            shown.level = old->second.level;
+        } else {
+            changed = true;
+        }
+        const double away = glm::distance(prop.position, glm::dvec3(eye));
+        const auto level = static_cast<std::size_t>(
+            std::ranges::count_if(kLevelMetres, [&](double metres) { return away > metres; }));
+        changed = changed || level != shown.level;
+        shown.level = level;
+        next.emplace(prop.id, shown);
+    }
+    changed = changed || next.size() != m_shown.size();
+    m_shown = std::move(next);
+    if (tick != m_tick)
+        m_share = 0.0;
+    m_known = true;
+    m_tick = tick;
+    m_eye = glm::dvec3(eye);
+    return changed;
+}
+
 PropSnapshot PropDraws::Frame(const world::LooseProps& props,
                               const Models& models,
                               const glm::vec3& eye,
@@ -249,34 +280,8 @@ PropSnapshot PropDraws::Frame(const world::LooseProps& props,
     m_share = std::min(1.0,
                        m_share + std::max(0.0, seconds) *
                                      ::luminumbra::core::SimulationClock::kCanonicalTickRateHz);
-    if (!m_known || tick != m_tick || glm::distance(m_eye, glm::dvec3(eye)) > 2.0) {
-        std::map<std::uint64_t, Shown> next;
-        for (const auto& prop : props.Near(glm::dvec3(eye), kReachMetres)) {
-            const Pose to{prop.position, prop.rotation};
-            Shown shown{prop.kind, 0, to, to, to};
-            if (const auto old = m_shown.find(prop.id); old != m_shown.end()) {
-                shown.now = old->second.now;
-                // A jump, as when a prop is set down, is not a flight.
-                shown.from = glm::distance(shown.now.position, to.position) < 2.0 ? shown.now : to;
-                shown.level = old->second.level;
-            } else {
-                changed = true;
-            }
-            const double away = glm::distance(prop.position, glm::dvec3(eye));
-            const auto level = static_cast<std::size_t>(
-                std::ranges::count_if(kLevelMetres, [&](double metres) { return away > metres; }));
-            changed = changed || level != shown.level;
-            shown.level = level;
-            next.emplace(prop.id, shown);
-        }
-        changed = changed || next.size() != m_shown.size();
-        m_shown = std::move(next);
-        if (tick != m_tick)
-            m_share = 0.0;
-        m_known = true;
-        m_tick = tick;
-        m_eye = glm::dvec3(eye);
-    }
+    if (!m_known || tick != m_tick || glm::distance(m_eye, glm::dvec3(eye)) > 2.0)
+        changed = Follow(props, eye, tick) || changed;
     for (auto& [id, shown] : m_shown) {
         Pose now = shown.to;
         if (m_share < 1.0 && !(shown.from == shown.to))

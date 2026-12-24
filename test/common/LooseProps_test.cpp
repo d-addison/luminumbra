@@ -370,8 +370,8 @@ TEST_F(LoosePropSessionTest, EveryPlayerOfASessionSeesTheSameProps) {
     EXPECT_EQ(guest->props.Find(site.id), site) << "the places follow from the seed";
     const auto at = host->props.CenterOf(site);
     const auto x = static_cast<float>(at.x), z = static_cast<float>(at.z);
-    const auto both = [&](std::vector<Luminumbra::Net::SessionEvent> events,
-                          std::vector<Luminumbra::Net::SessionInput> inputs) {
+    const auto both = [&](const std::vector<Luminumbra::Net::SessionEvent>& events,
+                          const std::vector<Luminumbra::Net::SessionInput>& inputs) {
         ASSERT_TRUE(Tick(*host, events, inputs));
         ASSERT_TRUE(Tick(*guest, events, inputs));
         ASSERT_EQ(Encoded(guest->props), Encoded(host->props));

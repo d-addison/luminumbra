@@ -49,6 +49,8 @@ private:
         std::size_t level = 0;
         Pose from, to, now;
     };
+    // Takes over where the props are now. True when others are drawn, or at other levels.
+    bool Follow(const world::LooseProps& props, const glm::vec3& eye, std::uint64_t tick);
     [[nodiscard]] const Rendering::StaticDrawSnapshot*
     Source(const world::LooseProps& props, const Models& models, std::uint64_t id, const Shown& at);
 

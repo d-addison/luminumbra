@@ -206,6 +206,12 @@ private:
     };
     struct Island;
     struct Hit;
+    using Velocities = std::map<std::uint64_t, glm::vec3>; // by prop
+    enum class Course : std::uint8_t {
+        Still,
+        Moving,
+        Leaving, // for ground or props that its island does not know
+    };
 
     [[nodiscard]] ComponentCodec Codec();
     [[nodiscard]] Adoption Decide() const;
@@ -228,9 +234,22 @@ private:
     void PushFromWalkers(const PropWorld& world);
     void Push(std::uint64_t id, const glm::dvec3& impulse);
     void OpenIslands(const PropWorld& world);
+    // The props that a solver must step together with this one, itself included.
+    [[nodiscard]] std::vector<std::uint64_t> Companions(std::uint64_t lead);
     [[nodiscard]] bool OpenIsland(std::uint64_t lead, const PropWorld& world);
     [[nodiscard]] bool SceneOf(Island& island) const; // solids and masses by kind
     void StepIslands(const PropWorld& world, std::vector<Hit>& hits);
+    Course
+    TakeMotion(const Island& island, std::uint64_t id, const PropWorld& world, glm::vec3& after);
+    [[nodiscard]] bool
+    LeavesFloor(const Island& island, LooseProp& prop, double speed, const PropWorld& world) const;
+    [[nodiscard]] bool MeetsStranger(const Island& island, const LooseProp& prop, double speed);
+    void CollectHits(const Systems::PropStep& step,
+                     const Velocities& before,
+                     const Velocities& after,
+                     const Velocities& pushed,
+                     std::vector<Hit>& hits) const;
+    void RestIsland(const Island& island, const PropWorld& world);
     void SettleFar(const PropWorld& world);
     void RestOnGround(LooseProp& prop, const PropWorld& world) const;
     void Damage(std::uint64_t id, double energy_j);

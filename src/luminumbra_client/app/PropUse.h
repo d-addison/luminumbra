@@ -60,8 +60,11 @@ PropThrowAim(const PropGroundHeight& ground, const glm::dvec3& eye, const glm::d
 // The avatar body of a player who is alone in a world. 0 when nobody or somebody else is.
 [[nodiscard]] std::uint64_t LoneAvatar(const world::GameSession& session);
 
+// The labels of the keys. An empty one is not offered.
 struct PropKeys {
-    std::string take, toss, strike; // labels
+    std::string take{};
+    std::string toss{};
+    std::string strike{};
 };
 // Inner RML of the prompt. Empty when there is nothing to do.
 [[nodiscard]] std::string PropPrompt(const world::LooseProps& props,

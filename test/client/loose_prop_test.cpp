@@ -1,5 +1,7 @@
 // Loose props for the player: which one is in sight, where a held one goes, what the keys
 // offer, how props are drawn and what they sound like.
+#include "../support/OptionalValue.h"
+
 #include "luminumbra_client/app/PropDraws.h"
 #include "luminumbra_client/app/PropSounds.h"
 #include "luminumbra_client/app/PropUse.h"
@@ -28,6 +30,7 @@ using namespace Luminumbra::Client::App;
 using namespace Luminumbra::world;
 using Luminumbra::Client::Audio::SurfaceContact;
 using Luminumbra::Client::Audio::WorldSound;
+using Luminumbra::TestSupport::Value;
 using Luminumbra::World::PropKindKey;
 using Luminumbra::World::PropKinds;
 using Luminumbra::World::PropSite;
@@ -105,16 +108,14 @@ TEST(PropUseTest, TheFirstPropInSightCounts) {
     const auto far = yard.Put("engine_crate", 0, 2.4);
     yard.Tick();
     const auto front = yard.Center(near) - kEye;
-    const auto sight = PropInSight(yard.props, kEye, front);
-    ASSERT_TRUE(sight);
-    EXPECT_EQ(sight->id, near);
-    EXPECT_EQ(sight->aim, yard.Center(near));
-    EXPECT_GT(sight->distance, 1.0);
-    EXPECT_LT(sight->distance, glm::length(front));
+    const auto sight = Value(PropInSight(yard.props, kEye, front));
+    EXPECT_EQ(sight.id, near);
+    EXPECT_EQ(sight.aim, yard.Center(near));
+    EXPECT_GT(sight.distance, 1.0);
+    EXPECT_LT(sight.distance, glm::length(front));
 
-    const auto behind = PropInSight(yard.props, kEye, yard.Center(far) - kEye, 3.4, near);
-    ASSERT_TRUE(behind);
-    EXPECT_EQ(behind->id, far);
+    const auto behind = Value(PropInSight(yard.props, kEye, yard.Center(far) - kEye, 3.4, near));
+    EXPECT_EQ(behind.id, far);
     EXPECT_FALSE(PropInSight(yard.props, kEye, {0, 0, -1}));
     EXPECT_FALSE(PropInSight(yard.props, kEye, front, 0.8)) << "out of reach";
 }
@@ -175,6 +176,9 @@ TEST(PropUseTest, ThePromptOffersWhatTheHandsCanDo) {
     const auto held = PropPrompt(yard.props, yard.props.HeldBy(1), std::nullopt, kKeys);
     EXPECT_TRUE(has(held, "set down the crate"));
     EXPECT_TRUE(has(held, "<strong>3</strong> throw"));
+    EXPECT_FALSE(
+        has(PropPrompt(yard.props, yard.props.HeldBy(1), std::nullopt, {.take = "F"}), "throw"))
+        << "a key that does nothing here";
 }
 
 // --- Drawing ---
@@ -202,6 +206,7 @@ TEST(PropDrawsTest, PropsNearTheEyeAreDrawnAndOnlyMovementMakesNewDraws) {
 
     ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
     yard.Tick(10);
+    EXPECT_EQ(frame(glm::vec3(kEye)), first) << "the way to the new tick begins at the old one";
     const auto moved = frame(glm::vec3(kEye));
     ASSERT_TRUE(moved);
     EXPECT_NE(moved, first);

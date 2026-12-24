@@ -109,7 +109,7 @@ glm::dvec3 PropSetDownAim(const world::LooseProps& props,
     if (const auto sight = PropInSight(props, eye, front, kPropSightMetres, held)) {
         const auto below = props.Find(sight->id);
         const auto* shape = below ? props.ShapeOf(*below) : nullptr;
-        if (shape && Level(sight->aim - eye) <= kSetDownMetres)
+        if (below && shape && Level(sight->aim - eye) <= kSetDownMetres)
             return {sight->aim.x, TopOf(*below, *shape), sight->aim.z};
         free = sight->distance;
     }
@@ -163,7 +163,8 @@ std::string PropPrompt(const world::LooseProps& props,
                        const PropKeys& keys) {
     std::string out;
     const auto line = [&](const std::string& key, const std::string& text) {
-        out += "<div><strong>" + Escaped(key) + "</strong> " + text + "</div>";
+        if (!key.empty())
+            out += "<div><strong>" + Escaped(key) + "</strong> " + text + "</div>";
     };
     if (held) {
         if (held->state != world::LoosePropState::Held) {
@@ -174,9 +175,13 @@ std::string PropPrompt(const world::LooseProps& props,
         line(keys.toss, "throw");
         return out;
     }
-    const auto prop = sight ? props.Find(sight->id) : std::nullopt;
-    const auto* shape = prop ? props.ShapeOf(*prop) : nullptr;
-    if (!shape || prop->holder != 0)
+    if (!sight)
+        return out;
+    const auto prop = props.Find(sight->id);
+    if (!prop || prop->holder != 0)
+        return out;
+    const auto* shape = props.ShapeOf(*prop);
+    if (!shape)
         return out;
     if (shape->Kilograms() <= world::LooseProps::kCarryKg)
         line(keys.take, "pick up " + Name(props, *prop));
