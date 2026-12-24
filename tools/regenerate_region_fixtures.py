@@ -160,6 +160,7 @@ def validate_index(document: dict, members: dict) -> None:
                "chunks/region/plant-identities.json", "chunks/region/ground-objects.json",
                "chunks/region/field-pages.fpg", "chunks/region/active-regions.arl",
                "chunks/region/explored-areas.exa",
+               "chunks/region/discovered-places.dpl",
                "chunks/region/components.cmp"}
     previous, present = "", set()
     for record in records:

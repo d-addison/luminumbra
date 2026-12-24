@@ -157,8 +157,11 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/DiscoveredPlacesPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ComponentMember.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DiscoveredPlaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceDiscovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp

@@ -35,6 +35,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlaceNotice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -257,6 +258,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenOverride.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenPreview.cpp
     # ambient-wildlife placement, and the streamed tree/rock/bush scatter
+    ${CMAKE_CURRENT_LIST_DIR}/GroundDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterStreamer.cpp

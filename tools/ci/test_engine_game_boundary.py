@@ -64,13 +64,14 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/GameSessionPlay.*",
     "src/luminumbra_common/world/Hearths.*",
+    "src/luminumbra_common/world/LivingDanger.*",
     "src/luminumbra_common/world/PlayerAvatar.*",
     "src/luminumbra_common/world/SessionSpecies.*",
     "src/luminumbra_client/WorldDressing.*",
     "src/luminumbra_client/app/LocalBodySession.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
-        "GameAssets", "Hearth", "MenuScreens", "ProcgenPalettes")),
+        "GameAssets", "Hearth", "MenuScreens", "ProcgenPalettes", "WildfireLook")),
     # They show and play this game's farming and creatures; the engine must not compile them.
     "src/luminumbra_client/app/DebugOverlays.cpp",
     "src/luminumbra_client/app/FrameAudio.cpp",

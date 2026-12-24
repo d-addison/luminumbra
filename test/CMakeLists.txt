@@ -1796,6 +1796,8 @@ luminumbra_configure_first_party_target(soundscape_render)
 # Client-side world placement without GL: the ambient wildlife, the scatter cells
 # and their streamer.
 add_library(world_dressing_test_support STATIC
+    ../src/luminumbra_client/GroundDressing.cpp
+    ../src/luminumbra_client/app/PlaceNotice.cpp
     ../src/luminumbra_client/WorldDressing.cpp
     ../src/luminumbra_client/WorldScatter.cpp
     ../src/luminumbra_client/WorldScatterStreamer.cpp)
@@ -1818,6 +1820,14 @@ target_link_libraries(world_dressing_test PRIVATE
     gtest_main
     world_dressing_test_support
 )
+
+# Habitat ground cover, arranged scenes and place notices in a real generated world.
+add_executable(places_in_world_test client/places_in_world_test.cpp)
+target_include_directories(places_in_world_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(places_in_world_test PRIVATE gtest_main world_dressing_test_support)
+target_compile_definitions(places_in_world_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(places_in_world_test)
 
 add_executable(world_anomaly_sweep_test
     common/WorldAnomalySweep_test.cpp
@@ -4053,6 +4063,13 @@ target_compile_definitions(explored_area_record_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(explored_area_record_test)
 
+add_executable(discovered_places_test common/DiscoveredPlaces_test.cpp)
+target_include_directories(discovered_places_test PRIVATE ../src)
+target_link_libraries(discovered_places_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(discovered_places_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(discovered_places_test)
+
 add_executable(module_components_test common/ModuleComponents_test.cpp)
 target_include_directories(module_components_test PRIVATE ../src)
 target_link_libraries(module_components_test PRIVATE gtest_main luminumbra_common)
@@ -4476,6 +4493,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     game_session_container_persistence_test
     simulated_trace_field_test
     explored_area_record_test
+    discovered_places_test
     module_components_test
     hearths_test
     body_needs_test
@@ -4576,6 +4594,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
+    places_in_world_test
     world_dressing_test
     world_anomaly_sweep_test
     foliage_cache_prune_test

@@ -40,8 +40,9 @@ enum class ScatterLayer : std::uint8_t {
     Tree,
     Rock,
     Bush,
+    Dressing, // stones, low shrubs and small scenes by habitat (GroundDressing)
 };
-inline constexpr std::size_t kScatterLayerCount = 3;
+inline constexpr std::size_t kScatterLayerCount = 4;
 
 using World::kScatterCellSize;
 using World::ScatterBiomeNames;
@@ -114,6 +115,8 @@ struct ScatterParams {
     World::RockShapes solid_rocks{};
     // Must equal the rules of the world's rock field (World::WorldRockRules).
     World::RockSiteRules rock_rules{};
+    // The placements of a dressing cell. Pure and thread-safe. Empty means none.
+    std::function<std::vector<ScatterPlacement>(ScatterCell, const ScatterQueries&)> dressing{};
 };
 
 // Share of the full tree density that a biome carries: 1 in woodland, 0 where no
@@ -141,6 +144,7 @@ public:
 private:
     using Site = World::ScatterSite;
     std::vector<ScatterPlacement> rocks(ScatterCell cell) const;
+    std::vector<ScatterPlacement> dressing(ScatterCell cell) const;
     bool place_tree(Site& site, ScatterPlacement& out) const;
     bool place_bush(Site& site, ScatterPlacement& out) const;
     // Weighted choice among the layer's parts, or false when none grows here.

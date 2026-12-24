@@ -13,6 +13,7 @@
 //
 // The implementation is game/LivingDanger.cpp.
 
+#include "PlantCondition.h"
 #include "SessionModule.h"
 
 #include <cstddef>
@@ -34,16 +35,6 @@ struct WildFire {
     std::uint32_t heat_milli = 0; // 0..1000, by the size of the plant
 };
 
-// What a plant shows of the dangers.
-enum class PlantCondition : std::uint8_t {
-    Living = 0,
-    Sick,
-    Burning,
-    Withered, // killed by sickness
-    Burnt,
-};
-
-[[nodiscard]] PlantCondition PlantConditionOf(const entt::registry& registry, entt::entity plant);
 // Every burning plant, ascending by id. Works on any registry, such as a visited world's.
 void CollectWildFires(const entt::registry& registry, std::vector<WildFire>& fires);
 

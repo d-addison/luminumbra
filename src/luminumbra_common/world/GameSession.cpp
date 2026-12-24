@@ -81,6 +81,7 @@
 #include "../fields/EnergyFieldState.h"
 #include "../persistence/ComponentMember.h"
 #include "../persistence/CreatedWorldArtifacts.h"
+#include "../persistence/DiscoveredPlacesPersistence.h"
 #include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SaveTransaction.h"
@@ -645,6 +646,7 @@ struct GameSession::LoadedWorldState {
     Containers::ContainerSnapshot containers;
     SimulatedTraceField trace_field;
     ExploredAreaRecord explored_areas;
+    DiscoveredPlaces discovered_places;
     std::vector<ComponentBlock> components;
     Persistence::DestructionRoster destructibles;
     Destruction::FractureLibrary fractures;
@@ -2959,6 +2961,8 @@ void GameSession::ResetWorldSystems() {
     m_fieldPages.clear();
     m_traceField.clear();
     m_exploredAreas.clear();
+    m_discoveredPlaces.clear();
+    m_placeSearch.clear();
     ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionalFieldView = nullptr;
@@ -6040,6 +6044,8 @@ void GameSession::SetRegionSchedulerConfig(RegionSchedulerConfig config) {
     m_fieldPages.clear();
     m_traceField.clear();
     m_exploredAreas.clear();
+    m_discoveredPlaces.clear();
+    m_placeSearch.clear();
     ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionSchedulerOverride = config;
@@ -6087,6 +6093,16 @@ void GameSession::LatchRegionFault(std::uint64_t tick, const std::string& messag
 void GameSession::RecordExploredAreas(std::span<const Vec3> players) {
     for (const Vec3& player : players)
         m_exploredAreas.visit(player, Persistence::WorldSaveService::kTerrainGenerationRevision);
+    if (!m_worldSystem)
+        return;
+    for (const Vec3& player : players) {
+        if (!m_placeSearch.enter(player))
+            continue;
+        for (DiscoveredPlace& place : PlacesReached(*m_worldSystem, player)) {
+            place.tick = GetSimulationTickCount();
+            m_discoveredPlaces.add(std::move(place));
+        }
+    }
 }
 void GameSession::SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking) {
     // Flying players and worlds without regions explore land too.
@@ -8485,16 +8501,18 @@ struct SavePayloadRemovals {
     bool containers;
     bool trace_fields;
     bool explored_areas;
+    bool discovered_places;
     bool components;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Eight optional payloads; no world or directory traversal is added here.
+    // Nine optional payloads; no world or directory traversal is added here.
     const auto members = std::to_array<std::pair<bool, fs::path>>({
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
         {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
         {removals.explored_areas, directory / Persistence::kExploredAreaPath},
+        {removals.discovered_places, directory / Persistence::kDiscoveredPlacesPath},
         {removals.components, directory / Persistence::kComponentStatePath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
@@ -8664,6 +8682,27 @@ bool PublishExploredAreaMember(const fs::path& save_dir,
             save_dir, Persistence::kExploredAreaPath, errors);
     return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
                                 save_dir, Persistence::kExploredAreaPath, bytes, errors);
+}
+
+bool ProtectDiscoveredPlacesMember(const fs::path& save_dir,
+                                   bool remove,
+                                   const std::string& bytes,
+                                   std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Persistence::kDiscoveredPlacesPath}, errors);
+}
+
+bool PublishDiscoveredPlacesMember(const fs::path& save_dir,
+                                   bool remove,
+                                   const std::string& bytes,
+                                   std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Persistence::kDiscoveredPlacesPath, errors);
+    return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
+                                save_dir, Persistence::kDiscoveredPlacesPath, bytes, errors);
 }
 
 bool ProtectComponentMember(const fs::path& save_dir,
@@ -9070,6 +9109,7 @@ struct GameSession::SaveSnapshot : SaveMetadata {
     std::string container_bytes;
     std::string trace_bytes;
     std::string explored_bytes;
+    std::string discovered_bytes;
     std::string component_bytes;
     ComponentRegistry components;
     std::string pending_bytes;
@@ -9116,6 +9156,7 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         !snapshot.Capture(*this, snapshot.owner ? &*snapshot.owner : nullptr))
         return false;
     snapshot.explored_bytes = Persistence::SerializeExploredAreas(m_exploredAreas);
+    snapshot.discovered_bytes = Persistence::SerializeDiscoveredPlaces(m_discoveredPlaces);
     snapshot.components = RegisteredComponents();
     if (std::string error; !snapshot.components.Encode(
             m_registry, ComponentScope::All, snapshot.component_bytes, error)) {
@@ -9234,6 +9275,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     const bool remove_containers = stale(Containers::kContainerStatePath, container_bytes);
     const bool remove_traces = stale(Persistence::kTraceFieldStatePath, trace_bytes);
     const bool remove_explored = stale(Persistence::kExploredAreaPath, explored_bytes);
+    const bool remove_discovered = stale(Persistence::kDiscoveredPlacesPath, discovered_bytes);
     const bool remove_components = stale(Persistence::kComponentStatePath, component_bytes);
     const bool remove_pending = m_activeRegionsEnabled &&
                                 stale(Persistence::SimulationPendingState::kMember, pending_bytes);
@@ -9300,6 +9342,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         .containers = remove_containers,
         .trace_fields = remove_traces,
         .explored_areas = remove_explored,
+        .discovered_places = remove_discovered,
         .components = remove_components,
     };
     if (!AdmitSavePayloadRemovals(save_dir, removals)) {
@@ -9338,6 +9381,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                               pending_bytes,
                               &errors) ||
         !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) ||
+        !ProtectDiscoveredPlacesMember(save_dir, remove_discovered, discovered_bytes, &errors) ||
         !ProtectComponentMember(save_dir, remove_components, component_bytes, &errors))
         return false;
     bool ok = true;
@@ -9356,16 +9400,18 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     if (ok)
         ok = prepared_plants.publish(save_dir, &errors);
     if (ok)
-        ok = PublishEntityMembers(save_dir,
-                                  remove_creatures,
-                                  creature_bytes,
-                                  remove_containers,
-                                  container_bytes,
-                                  remove_traces,
-                                  trace_bytes,
-                                  &errors) &&
-             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) &&
-             PublishComponentMember(save_dir, remove_components, component_bytes, &errors);
+        ok =
+            PublishEntityMembers(save_dir,
+                                 remove_creatures,
+                                 creature_bytes,
+                                 remove_containers,
+                                 container_bytes,
+                                 remove_traces,
+                                 trace_bytes,
+                                 &errors) &&
+            PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) &&
+            PublishDiscoveredPlacesMember(save_dir, remove_discovered, discovered_bytes, &errors) &&
+            PublishComponentMember(save_dir, remove_components, component_bytes, &errors);
     if (ok && write_fields)
         ok = prepared_fields.publish(save_dir, &errors);
     if (ok && prepared_energy.state.has_value()) {
@@ -10125,6 +10171,8 @@ bool GameSession::ReadPreparedWorldState(
             error.find("Corrupt container authority:") == 0 ||
             error.find("Corrupt trace field:") == 0 || error.find("Corrupt explored areas:") == 0 ||
             error.find(Persistence::kExploredAreaPath) != std::string::npos ||
+            error.starts_with("Corrupt discovered places:") ||
+            error.find(Persistence::kDiscoveredPlacesPath) != std::string::npos ||
             error.starts_with("Corrupt component state:") ||
             error.find(Persistence::kComponentStatePath) != std::string::npos ||
             error.find(Persistence::kTraceFieldStatePath) != std::string::npos ||
@@ -10327,6 +10375,10 @@ bool GameSession::ReadPreparedWorldState(
             Persistence::WorldSaveService::kTerrainGenerationRevision,
             state.explored_areas,
             error)) {
+        state.input_refused = !stop.stop_requested();
+        return false;
+    }
+    if (!Persistence::ReadDiscoveredPlacesMember(save_dir, stop, state.discovered_places, error)) {
         state.input_refused = !stop.stop_requested();
         return false;
     }
@@ -10633,6 +10685,8 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     m_fieldPages = std::move(saved.field_pages);
     m_traceField = std::move(saved.trace_field);
     m_exploredAreas = std::move(saved.explored_areas);
+    m_discoveredPlaces = std::move(saved.discovered_places);
+    m_placeSearch.clear();
     ClearTraceObserverState();
     m_renderCalendar = saved.render_calendar;
     const bool replace_weather = m_weatherSchedule || saved.weather_schedule;

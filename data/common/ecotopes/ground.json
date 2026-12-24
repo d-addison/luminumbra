@@ -1,0 +1,476 @@
+{
+  "schema": "luminumbra.ecotope.v1",
+  "kit_id": "atlas",
+  "id": "ground",
+  "tier": "client_cosmetic",
+  "ecotopes": [
+    {
+      "id": "alpine_scenes",
+      "biome": "alpine",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.03,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "alpine_stones",
+      "biome": "alpine",
+      "channel": 2,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 4,
+          "density": 0.8,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "alpine_shrubs",
+      "biome": "alpine",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 1,
+          "density": 0.5,
+          "requires": [{"pool": "small_stones", "radius_m": 10}],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "desert_scenes",
+      "biome": "desert",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.03,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "desert_stones",
+      "biome": "desert",
+      "channel": 2,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 3,
+          "density": 0.7,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "desert_shrubs",
+      "biome": "desert",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 1,
+          "density": 0.6,
+          "requires": [{"pool": "small_stones", "radius_m": 10}],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "wetland_scenes",
+      "biome": "wetland",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.05,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "wetland_stones",
+      "biome": "wetland",
+      "channel": 1,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 2,
+          "density": 0.7,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "wetland_shrubs",
+      "biome": "wetland",
+      "channel": 1,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 7,
+          "density": 0.85,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "tundra_scenes",
+      "biome": "tundra",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.03,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "tundra_stones",
+      "biome": "tundra",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 3,
+          "density": 0.35,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "tundra_shrubs",
+      "biome": "tundra",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 2,
+          "density": 0.6,
+          "requires": [{"pool": "small_stones", "radius_m": 10}],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "badlands_scenes",
+      "biome": "badlands",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.03,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "badlands_stones",
+      "biome": "badlands",
+      "channel": 2,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 3,
+          "density": 0.9,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "highlands_scenes",
+      "biome": "highlands",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.05,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "highlands_stones",
+      "biome": "highlands",
+      "channel": 2,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 4,
+          "density": 0.8,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "highlands_shrubs",
+      "biome": "highlands",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 3,
+          "density": 0.8,
+          "requires": [{"pool": "small_stones", "radius_m": 10}],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "woodland_scenes",
+      "biome": "woodland",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.07,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "woodland_stones",
+      "biome": "woodland",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 3,
+          "density": 0.45,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "woodland_shrubs",
+      "biome": "woodland",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 8,
+          "density": 0.7,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "strand_scenes",
+      "biome": "strand",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.03,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "strand_stones",
+      "biome": "strand",
+      "channel": 1,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 3,
+          "density": 0.6,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "strand_shrubs",
+      "biome": "strand",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 2,
+          "density": 0.6,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "plains_scenes",
+      "biome": "plains",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 3,
+          "pool": "wild_scenes",
+          "attempts": 1,
+          "density": 0.04,
+          "requires": [],
+          "excludes": [],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "plains_stones",
+      "biome": "plains",
+      "channel": 0,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 4,
+          "pool": "small_stones",
+          "attempts": 2,
+          "density": 0.3,
+          "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "plains_shrubs",
+      "biome": "plains",
+      "channel": 3,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 4,
+          "density": 0.55,
+          "requires": [{"pool": "small_stones", "radius_m": 10}],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    }
+  ]
+}
