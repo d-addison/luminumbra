@@ -155,6 +155,7 @@ struct CaptureModes {
     int timelapse_rain_mm = 18; // rain rate (mm/tick) for the rain demo
     TimelapseDrainState drain_state;
     float timelapse_tod = 0.0f; // starting time-of-day (0 = noon/brightest; drifts by daystep)
+    bool timelapse_tod_explicit = false; // --timelapse-tod was given; hold it with a zero daystep
     std::filesystem::path timelapse_dir;
     bool timelapse_grow = false; // grow the procgen plants sapling->tree over the capture
     bool timelapse_simgrow =
