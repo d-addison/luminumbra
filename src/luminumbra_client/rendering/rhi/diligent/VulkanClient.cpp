@@ -9,6 +9,7 @@
 
 #include <GLFW/glfw3.h>
 
+#include <cstdlib>
 #include <optional>
 
 namespace Luminumbra::Rendering::Rhi {
@@ -19,6 +20,12 @@ bool wants_validation() {
     // The same switch that asks the OpenGL driver to report mistakes.
     const auto flag = Core::ReadEnvironment("LUMIN_GL_DEBUG");
     return flag && !flag->empty() && *flag != "0";
+}
+
+// To test what the client does then. Zero never loses it.
+int frames_until_loss() {
+    const auto frames = Core::ReadEnvironment("LUMIN_RHI_LOSE_AFTER");
+    return frames ? std::atoi(frames->c_str()) : 0;
 }
 
 class VulkanClient final : public ClientBackend {
@@ -102,6 +109,8 @@ public:
 
     bool present(bool wait_for_display) override {
         const bool shown = window_->present(wait_for_display);
+        if (lose_after_ > 0 && --lose_after_ == 0)
+            device_->lose("LUMIN_RHI_LOSE_AFTER asked for it");
         report();
         if (!device_->loss().empty() && !reported_loss_) {
             reported_loss_ = true;
@@ -129,6 +138,7 @@ private:
     std::optional<DeviceScope> scope_;
     std::size_t reported_ = 0;
     bool reported_loss_ = false;
+    int lose_after_ = frames_until_loss();
 };
 } // namespace
 

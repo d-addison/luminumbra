@@ -14,6 +14,7 @@
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 #include "pass_resource_probe.h"
 #include "synthetic_mesh_fixture.h"
 

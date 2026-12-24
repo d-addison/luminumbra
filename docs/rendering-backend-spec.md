@@ -640,7 +640,8 @@ the only backend the client can run:
   the window and waits while it is minimized. The client reads
   the backend request, and `Startup` already retries once with OpenGL and restores the
   UI and input. A lost device stops submissions, hands out no pending sample and never
-  starts a wait; the client does not yet restart from one, because it cannot run Vulkan.
+  starts a wait. The client then saves, leaves and starts itself again on OpenGL, once,
+  because OpenGL reports no loss. Captures and hidden runs end with an error instead.
   `PassResources` gives compute and graphics programs, storage images and buffers, and
   the textures, depth buffers and targets of the resource registry to the Vulkan device
   when it is the one in use. It also takes float uploads, clears the transparency masks and

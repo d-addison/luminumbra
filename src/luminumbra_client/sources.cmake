@@ -25,6 +25,7 @@ endif()
 set(CLIENT_ENGINE_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BackendRestart.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveLive.cpp

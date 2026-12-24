@@ -29,6 +29,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GameAssets.h"
 #include "app/GameScreens.h"
 #include "app/GraphicsSessionOverrides.h"
+#include "app/BackendRestart.h"
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
@@ -1499,6 +1500,7 @@ int main(int argc, char* argv[]) {
             argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
         return 0;
     }
+    Luminumbra::Client::BackendRestart backend_restart(argc, argv);
     // Engine previews and scenarios read foliage through the verified game pack.
     Luminumbra::Client::SetFoliageDirectoryResolver(&Luminumbra::Client::App::FoliageDirectory);
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
@@ -5685,6 +5687,15 @@ int main(int argc, char* argv[]) {
         authoringPreview.Restore(renderPipeline);
         if (!startup.accepts(boot.generation))
             break;
+        if (!Rhi::current_device().loss().empty()) {
+            // Leaves as usual, so the world is saved. A measured run must not go on with
+            // another renderer than the one it was started for.
+            exit_code = 1;
+            if (!hidden_window && !scenario_config.active() && !g_app.capture.automated() &&
+                !runtime_boot_recorder.enabled())
+                backend_restart.request();
+            break;
+        }
         if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
             LUMINUMBRA_CORE_ERROR("Benchmark content reference escapes inventoried trees");
             exit_code = 2;

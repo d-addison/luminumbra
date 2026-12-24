@@ -1,7 +1,9 @@
 // What the client needs on Vulkan around its passes: the window host, the loading screen,
 // Dear ImGui, preview images, and state that OpenGL would have been asked for.
+#include "luminumbra_client/app/BackendRestart.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
+#include "luminumbra_common/core/Environment.h"
 #include "rendering/rhi/ClientBackend.h"
 #include "rendering/rhi/ImGuiOverlay.h"
 #include "rendering/rhi/LoadingDraw.h"
@@ -325,6 +327,43 @@ TEST_F(RhiVulkanClientWindow, OpensDrawsAndCloses) {
         EXPECT_TRUE(host.present());
     }
     EXPECT_TRUE(client->loss().empty());
+}
+
+TEST_F(RhiVulkanClientWindow, LosesTheDeviceOnRequest) {
+    setenv("LUMIN_RHI_LOSE_AFTER", "2", 1);
+    std::string error;
+    auto backend = Rhi::open_vulkan_client(*window, error);
+    unsetenv("LUMIN_RHI_LOSE_AFTER");
+    ASSERT_TRUE(backend) << error;
+    ASSERT_TRUE(host.attach(std::move(backend)));
+    host.set_swap_interval(0);
+    EXPECT_TRUE(host.present());
+    EXPECT_TRUE(Rhi::current_device().loss().empty());
+    static_cast<void>(host.present());
+    EXPECT_FALSE(Rhi::current_device().loss().empty());
+    EXPECT_FALSE(host.present());
+}
+
+// Run only as the new process of the test below.
+TEST(BackendRestart, DISABLED_IsTheNewProcess) {
+    std::_Exit(Luminumbra::Core::ReadEnvironment("LUMIN_RHI") == "gl" ? 7 : 8);
+}
+
+TEST(BackendRestart, StartsTheSameProgramOnOpenGl) {
+    const auto leave = [](bool lost) {
+        std::string name = "test", which = "--gtest_filter=BackendRestart.DISABLED_*",
+                    all = "--gtest_also_run_disabled_tests";
+        char* const arguments[]{name.data(), which.data(), all.data()};
+        setenv("LUMIN_RHI", "vulkan", 1);
+        {
+            Luminumbra::Client::BackendRestart restart(3, arguments);
+            if (lost)
+                restart.request();
+        }
+        std::_Exit(9);
+    };
+    EXPECT_EXIT(leave(true), testing::ExitedWithCode(7), "");
+    EXPECT_EXIT(leave(false), testing::ExitedWithCode(9), "");
 }
 
 TEST_F(RhiVulkanClientWindow, NamesCallsThatStillGoToOpenGl) {
