@@ -1441,6 +1441,21 @@ target_link_libraries(diffuse_reverb_test PRIVATE gtest_main luminumbra_reverb)
 luminumbra_configure_first_party_target(diffuse_reverb_test)
 luminumbra_pin_fp_determinism(diffuse_reverb_test)
 
+# Allocation and lock probe around the reverb's audio-thread calls (#2433).
+add_executable(diffuse_reverb_hygiene_test
+    audio/diffuse_reverb_hygiene_test.cpp
+    support/AllocationScope.cpp)
+target_include_directories(diffuse_reverb_hygiene_test PRIVATE ../src)
+target_link_libraries(diffuse_reverb_hygiene_test PRIVATE gtest_main luminumbra_reverb)
+luminumbra_configure_first_party_target(diffuse_reverb_hygiene_test)
+luminumbra_pin_fp_determinism(diffuse_reverb_hygiene_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(diffuse_reverb_hygiene_test PRIVATE LUMINUMBRA_WRAP_AUDIO_CALLS)
+    foreach(wrapped malloc calloc realloc pthread_mutex_lock pthread_mutex_trylock)
+        target_link_options(diffuse_reverb_hygiene_test PRIVATE "LINKER:--wrap=${wrapped}")
+    endforeach()
+endif()
+
 # Offline loudness and per-band spectral regression on rendered stereo audio.
 # Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
 add_executable(audio_loudness_spectral_regression_test
@@ -4052,6 +4067,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     diffuse_reverb_test
+    diffuse_reverb_hygiene_test
     creature_pose_parity_test
     soundscape_test
     audio_loudness_spectral_regression_test
