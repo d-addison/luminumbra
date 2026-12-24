@@ -102,6 +102,7 @@ private:
                        bool forward);
     bool attached(bool ok);
     void detach_target();
+    void detach_device();
     void sample_forward_presence() noexcept;
     void forward_presence_unavailable() noexcept;
     std::unique_ptr<State> state_;

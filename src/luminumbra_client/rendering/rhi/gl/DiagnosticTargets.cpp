@@ -620,22 +620,26 @@ bool GBufferDiagnosticCapture::attach_target(std::uint32_t framebuffer,
     return true;
 }
 
+void GBufferDiagnosticCapture::detach_device() {
+    const bool retired = !Rhi::PassResources::owner(state_->target);
+    state_->framebuffer = 0;
+    state_->target = {};
+    if (retired) {
+        state_->failed = true;
+        state_->failure = "gbuffer_retired_during_capture";
+        state_->snapshot_failed = true;
+        forward_presence_unavailable();
+    }
+    state_->attachment_lease.reset();
+}
+
 void GBufferDiagnosticCapture::detach_target() {
     if (!state_->framebuffer) {
         return;
     }
     sample_forward_presence();
     if (state_->target) {
-        const bool retired = !Rhi::PassResources::owner(state_->target);
-        state_->framebuffer = 0;
-        state_->target = {};
-        if (retired) {
-            state_->failed = true;
-            state_->failure = "gbuffer_retired_during_capture";
-            state_->snapshot_failed = true;
-            forward_presence_unavailable();
-        }
-        state_->attachment_lease.reset();
+        detach_device();
         return;
     }
     GLint saved_framebuffer = 0;

@@ -360,6 +360,9 @@ TEST(BackendRestart, StartsTheSameProgramOnOpenGl) {
                     all = "--gtest_also_run_disabled_tests";
         char* const arguments[]{name.data(), which.data(), all.data()};
         setenv("LUMIN_RHI", "vulkan", 1);
+        // A sharded run would leave the new process without its only test.
+        unsetenv("GTEST_TOTAL_SHARDS");
+        unsetenv("GTEST_SHARD_INDEX");
         {
             Luminumbra::Client::BackendRestart restart(3, arguments);
             if (lost)

@@ -3904,7 +3904,10 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         ctx.fullscreen.scene.target = RenderProbe::Target(ctx, cleanup.target.fbo);
         const auto history = pass.history_state();
         const std::array<float, 4> seed{.25f, .5f, .75f, 1};
-        for (GLuint texture : history.textures) {
+        const std::array names{Rhi::Gl::Resources::texture_name(resources, "taau_history_0"),
+                               Rhi::Gl::Resources::texture_name(resources, "taau_history_1")};
+        EXPECT_NE(history.textures[0], history.textures[1]);
+        for (const GLuint texture : names) {
             glClearTexImage(texture, 0, GL_RGBA, GL_FLOAT, seed.data());
         }
         for (bool valid : {false, true}) {
@@ -3915,7 +3918,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
             const auto expected_lighting = ReadTarget(cleanup.target);
             std::vector<std::uint16_t> expected(output_width * 8 * 4);
             const auto write_index = static_cast<std::size_t>(frozen.write_index);
-            glBindTexture(GL_TEXTURE_2D, frozen.textures[write_index]);
+            glBindTexture(GL_TEXTURE_2D, names[write_index]);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_HALF_FLOAT, expected.data());
             if (!valid) {
                 ASSERT_FALSE(resources.texture("taau_replay_output"));
@@ -3925,8 +3928,8 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
                 pass, resources, cleanup.inputs[2], cleanup.buffer));
             const auto scratch = Rhi::Gl::Resources::texture_name(resources, "taau_replay_output");
             ASSERT_NE(scratch, 0u);
-            EXPECT_NE(scratch, frozen.textures[0]);
-            EXPECT_NE(scratch, frozen.textures[1]);
+            EXPECT_NE(scratch, names[0]);
+            EXPECT_NE(scratch, names[1]);
             ASSERT_TRUE(pass.prepare_replay(resources));
             EXPECT_EQ(Rhi::Gl::Resources::texture_name(resources, "taau_replay_output"), scratch);
             const auto* desc = resources.owned_texture_desc("taau_replay_output");
@@ -3943,7 +3946,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_HALF_FLOAT, actual.data());
             EXPECT_EQ(actual, expected);
             EXPECT_TRUE(std::any_of(actual.begin(), actual.end(), [](auto v) { return v != 0; }));
-            glBindTexture(GL_TEXTURE_2D, frozen.textures[write_index]);
+            glBindTexture(GL_TEXTURE_2D, names[write_index]);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_HALF_FLOAT, actual.data());
             EXPECT_EQ(actual, expected);
             glBindTexture(GL_TEXTURE_2D, 0);
