@@ -1593,7 +1593,7 @@
       "bytes": 10649,
       "license": "MIT",
       "path": "test/fixtures/extraction/presets.json",
-      "sha256": "93aeaa5355f74f4355776124deae297d0f7d5909073422f1111f6e59e3148e65",
+      "sha256": "f4dadd5ac9e4685680e2257ea352a44bac344544f83f12422f82062ec9129d29",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1614,7 +1614,7 @@
       "bytes": 3970,
       "license": "MIT",
       "path": "test/fixtures/far_volume/cave-dense.json",
-      "sha256": "0be0b3590916e15f7932cd1ec3151ccb0479338d12cbe22d72adb662fc8cc2df",
+      "sha256": "6e964db86fe7da4fe85f48823167b17ac43e8d756931b8122a27044c04a0ebd8",
       "source": "Luminumbra test fixtures"
     },
     {
