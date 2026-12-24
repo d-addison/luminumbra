@@ -106,7 +106,8 @@ void CompileEmission(const Json& material,
         Check(!key.key().starts_with("luminumbra_") || key.key() == "luminumbra_emission" ||
                   key.key() == "luminumbra_material_class" || key.key() == Authoring::kGrainKey,
               "material.extras_unknown");
-    Check(!extras.contains(Authoring::kGrainKey) || Authoring::GrainIndex(extras.at(Authoring::kGrainKey)),
+    Check(!extras.contains(Authoring::kGrainKey) ||
+              Authoring::GrainIndex(extras.at(Authoring::kGrainKey)),
           "material.grain");
     const auto key = layer.at("extension").get<std::string>();
     const auto& range = layer.at("strength");

@@ -272,7 +272,8 @@ void ShadowPass::clear_to_lit(const std::vector<glm::mat4>& light_space_matrices
         layer.depth = true;
         layer.tint = true;
     }
-    const auto nothing = [](int) {};
+    const auto nothing = [](int) {
+    };
     const Rhi::ShadowDraw draw{.resources = *m_registry,
                                .targets = m_shadow_map.targets,
                                .resolution = m_shadow_map.resolution,

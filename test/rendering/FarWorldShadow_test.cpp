@@ -428,12 +428,8 @@ TEST_F(FarWorldShadowGl, UploadedLadderAllocationsNeverEnterProductionCascades) 
 
 TEST_F(FarWorldShadowGl, OcclusionTurnedOffLeavesAWhiteImage) {
     RenderResourceRegistry registry;
-    const auto image = Rhi::create_color(registry,
-                                         "ao_off",
-                                         {4, 3},
-                                         Rhi::ColorFormat::R16,
-                                         Rhi::Sampling::Nearest,
-                                         "ao_off.color");
+    const auto image = Rhi::create_color(
+        registry, "ao_off", {4, 3}, Rhi::ColorFormat::R16, Rhi::Sampling::Nearest, "ao_off.color");
     const auto target = Rhi::create_color_target(registry, "ao_off_fbo", "ao_off", "ao_off.fbo");
     RenderContext context;
     context.registry = &registry;
