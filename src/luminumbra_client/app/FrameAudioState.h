@@ -145,7 +145,9 @@ struct FrameAudioState {
             // reload, so unbind here, at the world-replacement boundary.
             audioManager->DetachPhysicsSystem();
         }
-        *this = FrameAudioState{};
+        // Rebuilt in place: GCC 13 reports a moved-from temporary here as uninitialised.
+        std::destroy_at(this);
+        std::construct_at(this);
     }
 
     void AdvanceTimers(float deltaTime) {

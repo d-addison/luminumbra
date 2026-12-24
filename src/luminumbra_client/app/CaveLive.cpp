@@ -110,8 +110,6 @@ CaveLive::CaveLive(Windows source)
 CaveLive::CaveLive()
     : CaveLive(CaveMouthWindows) {}
 CaveLive::~CaveLive() = default;
-CaveLive::CaveLive(CaveLive&&) noexcept = default;
-CaveLive& CaveLive::operator=(CaveLive&&) noexcept = default;
 
 void CaveLive::Reset() {
     work.reset(); // Running jobs own their payloads.

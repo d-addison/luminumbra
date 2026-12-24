@@ -36,8 +36,6 @@ public:
     CaveLive();
     explicit CaveLive(Windows windows);
     ~CaveLive();
-    CaveLive(CaveLive&&) noexcept;
-    CaveLive& operator=(CaveLive&&) noexcept;
     CaveLive(const CaveLive&) = delete;
     CaveLive& operator=(const CaveLive&) = delete;
 
