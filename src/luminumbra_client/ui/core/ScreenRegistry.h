@@ -44,7 +44,8 @@ public:
         return m_mounts.try_emplace(std::move(name), std::move(root)).second;
     }
 
-    bool RegisterScreen(Debug::WidgetDef screen, const std::string& mount, const std::string& document) {
+    bool
+    RegisterScreen(Debug::WidgetDef screen, const std::string& mount, const std::string& document) {
         if (!m_mounts.contains(mount) || !ValidPath(document) || !document.ends_with(".rml"))
             return false;
         screen.presentation = Debug::Presentation::Screen;
