@@ -818,6 +818,9 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
             g_app.capture.timelapse_settle < g_app.capture.timelapse_settle_frames) {
             ++g_app.capture.timelapse_settle;
             presentation_ready = false;
+            if (g_app.capture.timelapse_fixed_clock)
+                Luminumbra::Client::presentation_clock().set_capture_tick(
+                    static_cast<std::uint64_t>(g_app.capture.timelapse_settle), 60);
         }
         if (!presentation_ready) {
             renderPipeline.set_time_of_day(
@@ -1616,7 +1619,9 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("{}", error.what());
         return 2;
     }
-    if (scenario_config.temporal_audit) {
+    // --timelapse-fixed-clock: water, sky and clouds show the same moment in every run.
+    if (scenario_config.temporal_audit ||
+        HasCommandLineFlag(argc, argv, "--timelapse-fixed-clock")) {
         Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     }
     std::string override_error;
@@ -2240,6 +2245,7 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_fire = HasCommandLineFlag(argc, argv, "--timelapse-fire");
     g_app.capture.timelapse_dig = HasCommandLineFlag(argc, argv, "--timelapse-dig");
     g_app.capture.timelapse_vista = HasCommandLineFlag(argc, argv, "--timelapse-vista");
+    g_app.capture.timelapse_fixed_clock = HasCommandLineFlag(argc, argv, "--timelapse-fixed-clock");
     g_app.capture.timelapse_moon = HasCommandLineFlag(argc, argv, "--timelapse-moon");
     if (g_app.capture.timelapse_moon)
         g_app.capture.timelapse_tod = 0.5f; // midnight unless --timelapse-tod overrides it

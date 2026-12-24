@@ -69,10 +69,11 @@ window may open. The row then lists the restart as not run.
 | Part | What it shows |
 | --- | --- |
 | `first-light`, `noon`, `night`, `rain`, `snow` | The composed frame with distant land (Ladder) |
+| `noon-hud` | The interface drawn over the world |
 | `noon-low`, `noon-ultra` | The lowest and the highest quality |
 | `noon-large` | 1920 by 1080 instead of 1280 by 720 |
 | `noon-legacy` | The older distant land |
-| `screens` | Menus, settings and the HUD |
+| `screens` | Menus, settings and the empty HUD |
 | Lost device | A hidden client stops with an error |
 | No driver | The client says why Vulkan failed and draws with OpenGL |
 | `--visible-restart` | After a lost device a second client starts on OpenGL |

@@ -35,7 +35,8 @@ BLOCK = 16
 # In 8-bit steps. A block is BLOCK pixels square, so an object that one backend leaves out
 # shows there even when the whole image hardly changes.
 PROPOSED_LIMITS = {"mean": 1.5, "worst_block": 24.0}
-SCREENS = ("main_menu", "settings", "window", "world_creation", "world_selection", "hud", "pause")
+# Not window.rml, the empty frame that the others share. hud.rml has no player here: noon-hud does.
+SCREENS = ("main_menu", "settings", "world_creation", "world_selection", "hud", "pause")
 NOON = ("--timelapse-tod", "0", "--timelapse-daystep", "0")
 LOSS = "The Vulkan device is lost: LUMIN_RHI_LOSE_AFTER asked for it"
 RESIZE_TESTS = ("RhiVulkanWindow.FollowsTheSizeOfTheWindow", "RhiVulkanWindow.WaitsWhileMinimized",
@@ -45,14 +46,16 @@ TRANSLATED = ("dozen", "moltenvk")
 
 
 class Scene:
-    def __init__(self, name, extra=(), preset=None, scale=1.0, legacy=False, screens=()):
+    def __init__(self, name, extra=(), preset=None, scale=1.0, legacy=False, screens=(),
+                 interface=False):
         self.name, self.extra, self.preset, self.scale = name, tuple(extra), preset, scale
-        self.legacy, self.screens = legacy, screens
+        self.legacy, self.screens, self.interface = legacy, screens, interface
 
 
 SCENES = (
     Scene("first-light"),
     Scene("noon", NOON),
+    Scene("noon-hud", NOON, interface=True),
     Scene("night", ("--timelapse-moon", "--timelapse-daystep", "0")),
     Scene("rain", ("--timelapse-rain", *NOON)),
     Scene("snow", ("--timelapse-snow", *NOON)),
@@ -245,13 +248,16 @@ class Session:
     def world(self, directory):
         return ["--auto-create-world", "--auto-enter-world", "--world-preset", "default",
                 "--timelapse-frames", "1", "--timelapse-settle", "60", "--timelapse-ticks", "1",
-                "--timelapse-dir", str(directory / "frames")]
+                "--timelapse-dir", str(directory / "frames"),
+                # Moving water and sky must show the same moment in every run.
+                "--timelapse-fixed-clock"]
 
     def start(self, directory, argv, environment):
         for name in ("save", "artifacts", "frames"):
             (directory / name).mkdir(exist_ok=True)
         code = launch(argv, environment, directory / "log.txt", self.args.timeout, str(ROOT))
-        return code, (directory / "log.txt").read_text(encoding="utf-8", errors="replace")
+        log = (directory / "log.txt").read_text(encoding="utf-8", errors="replace")
+        return code, re.sub(r"\x1b\[[0-9;]*m", "", log)
 
     def capture(self, scene, name, backend):
         """The images of one scene by file name. Problems go to the list of failures."""
@@ -268,6 +274,8 @@ class Session:
                      "--ui-screenshot-dir", str(directory / "frames")]
         else:
             argv += self.world(directory)
+            if not scene.interface:
+                argv.append("--no-ui")
         argv += scene.extra
         code, log = self.start(directory, argv,
                                self.environment(directory, backend, scene.preset))
@@ -343,7 +351,7 @@ class Session:
         directory = self.out / name
         directory.mkdir()
         argv = [*self.common(directory, self.args.resolution), "--hidden-window",
-                *self.world(directory), *NOON, "--systems-config", str(self.legacy)]
+                *self.world(directory), "--no-ui", *NOON, "--systems-config", str(self.legacy)]
         code, log = self.start(directory, argv, self.environment(directory, "vulkan", extra=extra))
         return directory, code, log
 
@@ -500,7 +508,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--client", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
+    parser.add_argument("--out", type=Path, required=True, 
+                        help="new directory outside the checkout")
     parser.add_argument("--vendor", type=lambda text: int(text, 16),
                         help="PCI vendor id that the Vulkan adapter must have, such as 0x10DE")
     parser.add_argument("--passes", type=Path, help="rhi_vulkan_pass_test, to run it as well")
