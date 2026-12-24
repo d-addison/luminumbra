@@ -25,6 +25,13 @@ void FullscreenDevice::keep_terrain(ProgramHandle program, Step step, Views view
     terrain_ = std::move(state);
 }
 
+bool FullscreenDevice::takes_commands(std::size_t count) {
+    const auto& limits = device_.device().GetAdapterInfo().DrawCommand;
+    constexpr auto needed =
+        DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT | DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT_FIRST_INSTANCE;
+    return (limits.CapFlags & needed) == needed && count <= limits.MaxDrawIndirectCount;
+}
+
 bool FullscreenDevice::plan_terrain(const TerrainDraw& draw, Program& program, Steps& steps) {
     if (draw.origins.empty() || draw.buckets.empty())
         return refuse("there is no terrain to draw");
@@ -58,10 +65,7 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw, Program& program, S
             own(step, std::as_bytes(bucket.commands), BIND_INDIRECT_DRAW_ARGS, "Terrain commands");
         if (!step.indirect.commands)
             return refuse("the terrain commands could not be uploaded");
-        const auto& limits = device_.device().GetAdapterInfo().DrawCommand;
-        if (!(limits.CapFlags & DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT) ||
-            !(limits.CapFlags & DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT_FIRST_INSTANCE) ||
-            bucket.commands.size() > limits.MaxDrawIndirectCount)
+        if (!takes_commands(bucket.commands.size()))
             return refuse("the graphics card cannot take this many indirect draws");
         step.indirect.capacity = static_cast<std::uint32_t>(bucket.commands.size());
         if (!prepare(program, terrain_->views, std::move(step), steps))

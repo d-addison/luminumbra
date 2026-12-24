@@ -211,8 +211,14 @@ protected:
             for (auto* values : {&actual, &expected})
                 for (std::size_t i = 3; i < values->size(); i += 4)
                     (*values)[i] = 0;
+        // Distances of hundreds of meters have coarse steps at half precision.
+        if (relative_tolerance > 0)
+            for (std::size_t i = 0; i < std::min(actual.size(), expected.size()); ++i)
+                if (std::abs(actual[i] - expected[i]) <= relative_tolerance * std::abs(expected[i]))
+                    actual[i] = expected[i];
         expect_same(actual, expected, tolerance, what.c_str());
     }
+    float relative_tolerance = 0;
 
     static std::vector<std::byte> buffer_bytes(GLuint name, GLint64 offset) {
         GLint64 size = 0;

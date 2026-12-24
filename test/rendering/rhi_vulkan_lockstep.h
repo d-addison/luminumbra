@@ -164,6 +164,27 @@ protected:
         EXPECT_EQ(draws->last_refusal(), "");
     }
 
+    // For the distant land callback of a pass. The driver under it draws on both devices.
+    template<class Submit>
+    auto submit_far_land(const Submit& submit) {
+        begin_command();
+        const auto label = "distant land " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        std::vector<Rhi::TextureHandle> written;
+        EXPECT_TRUE(terrain_program_) << "no pass is drawing terrain";
+        if (terrain_program_) {
+            written = mirror_gbuffer(*terrain_program_);
+            const Rhi::DeviceScope scope(*draws);
+            EXPECT_TRUE(draws->graphics().bind_gbuffer(*terrain_program_));
+        }
+        const auto result = submit();
+        ++compared_;
+        EXPECT_EQ(draws->last_refusal(), "");
+        for (std::size_t i = 0; i < written.size(); ++i)
+            compare_image(written[i], image_tolerance, label + " scene image " + std::to_string(i));
+        return result;
+    }
+
 private:
     Rhi::Capabilities capabilities() const override {
         return opengl_->capabilities();

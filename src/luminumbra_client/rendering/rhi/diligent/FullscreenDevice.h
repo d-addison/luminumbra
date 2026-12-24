@@ -66,6 +66,23 @@ struct VertexLayout {
 // shadows, draws that a pass describes in full, such as ground decals, box decals, and the atlas of
 // distant trees. Anything else is refused before a command is recorded, and last_refusal() says
 // why.
+// What one draw of the distant land reads. All of it belongs to the caller.
+struct FarTiles {
+    using View = Diligent::RefCntAutoPtr<Diligent::IBufferView>;
+    // Packed vertices, their positions as floats, and the numbers 0, 1, 2, ... for instances.
+    Diligent::IBuffer *vertices = nullptr, *positions = nullptr, *record_numbers = nullptr;
+    Diligent::IBuffer* indices = nullptr;
+    std::uint32_t count = 0, first = 0, record = 0;
+    std::int32_t base_vertex = 0;
+    // Given these, the four numbers above are ignored.
+    Diligent::IBuffer* commands = nullptr;
+    std::uint32_t command_count = 0;
+    // By OpenGL binding: whole buffers, then parts of buffers.
+    std::vector<std::pair<std::uint32_t, Diligent::IBuffer*>> storage;
+    std::vector<std::pair<std::uint32_t, View>> ranges;
+    bool owned = false; // Sets its own depth test instead of what the pass has.
+};
+
 class FullscreenDevice final : public Device,
                                private CommandEncoder,
                                private UniformReceiver,
@@ -128,6 +145,9 @@ public:
                          std::span<const ParticleMotionHistory> history);
     // The plants that the CPU placed. A compute pass can place them instead.
     bool write_foliage(GeometryHandle handle, std::span<const FoliageInstance> blades);
+
+    // Draws distant land with the program and target of the open terrain pass.
+    bool draw_far_tiles(const FarTiles& tiles);
 
     // Null if the handle was never tied.
     Diligent::ITexture* texture(TextureHandle handle) const;
@@ -422,6 +442,9 @@ private:
     bool plan_shadow_tint(const ShadowDraw& draw, Program* program, Steps& steps);
     void keep_terrain(ProgramHandle program, Step step, Views views);
     bool plan_terrain(const TerrainDraw& draw, Program& program, Steps& steps);
+    bool plan_far_tiles(const FarTiles& tiles, Program& program, Steps& steps);
+    // Whether the device takes so many indexed draws from one buffer.
+    bool takes_commands(std::size_t count);
     // A step that draws depth alone into the current layer of the shadow.
     bool caster_step(const Geometry* mesh, std::uint32_t indices, Step& step);
     bool plan_casters(const CasterDraw& draw, Program& program, Steps& steps);
