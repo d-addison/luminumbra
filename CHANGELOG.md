@@ -9,7 +9,8 @@
 - Stream plain-JSON terrain snapshot samples into native arrays while preserving fallback decoding and complete-load validation.
 - Add opt-in LAN server discovery (`--lan-announce`, `--lan-discover`), registration with
   a separate directory service on Linux and Windows, and a server browser API for client
-  screens. Discovery stays on the local network (issue #83).
+  screens. Rows show the world name (`--world-name`), human and bot counts, and whether new
+  players are accepted. Discovery stays on the local network (issue #83).
 - Make terminal Hello refusals stop input admission and simulation while allowing pending connected handshakes to retry.
 
 ## v0.3.1 — in preparation

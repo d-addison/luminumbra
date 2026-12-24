@@ -364,6 +364,35 @@ TEST_F(RuntimeTcpHostTest, DirectAndDiscoveredClientsJoinLateLeaveAndReconnectOn
     EXPECT_EQ(stopped, (std::vector<std::uint32_t>{2, 1, 2, 1}));
 }
 
+// Discovery publishes this, so it has to agree with what admission does.
+TEST_F(RuntimeTcpHostTest, PopulationFollowsAdmission) {
+    const auto expect = [&](std::uint32_t players) {
+        const auto population = host.Population();
+        EXPECT_EQ(population.players, players);
+        EXPECT_EQ(population.max_players, 2u);
+        EXPECT_EQ(population.bots, 0u);
+        EXPECT_EQ(population.admission, Luminumbra::Net::ServerAdmission::AcceptingNew);
+    };
+    expect(0);
+    // The second peer takes the place that the first one left. It has no link to the first,
+    // so the host does accept a new player there.
+    for (unsigned round = 0; round < 2; ++round) {
+        TcpTransport peer;
+        ASSERT_TRUE(Join(peer, 1));
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 1;
+        }));
+        expect(1);
+        peer.Close();
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 0;
+        }));
+        expect(0);
+    }
+}
+
 TEST_F(RuntimeTcpHostTest, StalledAndIncompatiblePeersCannotDelayAdmissionOrSnapshots) {
     TcpTransport stalled;
     ASSERT_TRUE(stalled.Connect(address, port, 1000));

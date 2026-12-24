@@ -51,7 +51,8 @@ enum class DirectoryStatus {
 };
 
 struct BrowserServer {
-    // Name, counts and identity are empty until the server has been heard.
+    // Names, counts, admission and identity have no meaning while max_players is zero: the
+    // server has not been heard yet.
     ServerAdvertisement server;
     bool on_lan = false;
     bool in_directory = false;
@@ -65,7 +66,8 @@ struct BrowserServer {
 
 // Finds servers on the local network for a game browser screen. Nothing is sent or received
 // before Start or after Stop. Poll never blocks, so call it once per frame. Rows are
-// untrusted public claims: show names as plain text and let the live Hello decide admission.
+// untrusted public claims: show server and world names as plain text and let the live Hello decide
+// admission.
 class ServerBrowser {
 public:
     // False when no socket could be opened or the configuration is unusable.

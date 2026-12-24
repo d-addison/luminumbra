@@ -115,6 +115,17 @@ std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::H
     return joined;
 }
 
+Luminumbra::Net::ServerPopulation RuntimeTcpHost::Population() const {
+    const auto players = std::ranges::count_if(
+        m_slots, [](const RuntimeTcpClientSlot& slot) { return slot.transport != nullptr; });
+    // Only Poll fills a slot, and only for a remote connection, so none holds a bot. It gives a
+    // vacant slot to any matching Hello and reserves none for a returning player.
+    return {.players = static_cast<std::uint32_t>(players),
+            .max_players = static_cast<std::uint32_t>(m_slots.size()),
+            .bots = 0,
+            .admission = Luminumbra::Net::ServerAdmission::AcceptingNew};
+}
+
 std::uint32_t RuntimeTcpHost::Prune(Luminumbra::Net::ReplicationServer& server,
                                     std::uint64_t tick,
                                     const std::function<void(std::uint32_t)>& stop) {

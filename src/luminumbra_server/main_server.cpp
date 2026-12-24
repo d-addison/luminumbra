@@ -469,7 +469,8 @@ int main(int argc, char* argv[]) {
             "[--collision-radius <chunks>] [--autosave-ticks <n>] [--parked-bytes-limit <bytes>] "
             "[--clients <n>] "
             "[--player-id <id>] [--server-mode] [--lan-announce] [--lan-discover] "
-            "[--server-name <name>] [--discovery-interface <ipv4>] [--discovery-port <port>] "
+            "[--server-name <name>] [--world-name <name>] [--discovery-interface <ipv4>] "
+            "[--discovery-port <port>] "
             "[--directory <ipv4:port> --directory-token-file <path> [--directory-plaintext]] "
             "[--crash-dir <path>] [--artifact <path>] "
             "(parked chunks also capped at {})",

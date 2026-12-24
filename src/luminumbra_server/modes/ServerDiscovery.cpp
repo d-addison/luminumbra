@@ -3,7 +3,6 @@
 #include "luminumbra_common/net/DiscoverySocket.h"
 #include "luminumbra_common/net/ServerBrowser.h"
 
-#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -61,6 +60,8 @@ bool DiscoveryOptions::Parse(std::string_view flag,
     }
     if (flag == "--server-name")
         return text(server_name);
+    if (flag == "--world-name")
+        return text(world_name);
     if (flag == "--discovery-interface")
         return text(interface_address);
     if (flag == "--directory")
@@ -86,12 +87,19 @@ std::string DiscoveryOptions::Refusal(const ServerCliOptions& options) const {
         return "--lan-announce and --directory require --net-host --server-mode";
     if (find_lan_server && !options.net_join)
         return "--lan-discover requires --net-join";
+    if (!world_name.empty()) {
+        if (!(options.net_host && options.server_mode))
+            return "--world-name requires --net-host --server-mode";
+        if (!Luminumbra::Net::ValidDiscoveryText(world_name, Luminumbra::Net::kMaxWorldNameBytes))
+            return "--world-name must be 1 to 40 bytes of printable UTF-8";
+    }
     if (directory.empty() != directory_token_file.empty())
         return "--directory and --directory-token-file are used together";
     return {};
 }
 
 bool StartServerDiscovery(const ServerCliOptions& options,
+                          const std::string& world_name,
                           std::uint16_t listen_port,
                           Luminumbra::Net::DiscoveryHost& discovery) {
     using namespace Luminumbra::Net;
@@ -104,6 +112,7 @@ bool StartServerDiscovery(const ServerCliOptions& options,
     };
     DiscoveryHostConfig config;
     config.name = flags.server_name;
+    config.world = world_name;
     config.listener.port = listen_port;
     config.announce_lan = flags.announce_lan;
     config.lan_port = flags.lan_port;
@@ -138,16 +147,12 @@ bool StartServerDiscovery(const ServerCliOptions& options,
 }
 
 void PollServerDiscovery(Luminumbra::Net::DiscoveryHost& discovery,
-                         const std::vector<RuntimeTcpClientSlot>& slots,
+                         const Luminumbra::Net::ServerPopulation& population,
                          const Luminumbra::Net::HelloMsg& hello) {
     if (!discovery.Active())
         return;
-    const auto players = std::ranges::count_if(
-        slots, [](const RuntimeTcpClientSlot& slot) { return slot.transport != nullptr; });
-    discovery.Poll(static_cast<std::uint32_t>(players),
-                   static_cast<std::uint32_t>(slots.size()),
-                   Luminumbra::Net::PublicIdentity(hello),
-                   Luminumbra::Net::DiscoveryNowMs());
+    discovery.Poll(
+        population, Luminumbra::Net::PublicIdentity(hello), Luminumbra::Net::DiscoveryNowMs());
 }
 
 bool FindLanServer(ServerCliOptions& options) {
@@ -166,7 +171,9 @@ bool FindLanServer(ServerCliOptions& options) {
         browser.Poll(now);
         for (const auto& row : browser.Servers()) {
             // A reply proves the endpoint answers, not only that something names it.
-            if (!row.compatible || row.full || !row.ping_ms)
+            // This program keeps no credential, so it always joins as a new player.
+            if (!row.compatible || row.full || !row.ping_ms ||
+                row.server.admission != ServerAdmission::AcceptingNew)
                 continue;
             const auto endpoint = ParseIpv4Endpoint(row.server.endpoint);
             if (!endpoint)
@@ -181,9 +188,10 @@ bool FindLanServer(ServerCliOptions& options) {
     std::string seen;
     for (const auto& row : browser.Servers())
         seen += ' ' + row.server.endpoint +
-                (!row.compatible ? "=incompatible"
-                 : row.full      ? "=full"
-                                 : "=no-reply");
+                (!row.compatible                                          ? "=incompatible"
+                 : row.full                                               ? "=full"
+                 : row.server.admission == ServerAdmission::ReturningOnly ? "=returning-only"
+                                                                          : "=no-reply");
     LUMINUMBRA_CORE_ERROR("net-join discovery: no compatible server with room on the local "
                           "network; seen:{}",
                           seen.empty() ? " none" : seen);

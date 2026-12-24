@@ -6,9 +6,8 @@
 #include <utility>
 
 namespace Luminumbra::Net {
-namespace {
-bool ValidName(std::string_view name) {
-    if (name.empty() || name.size() > 64 || name.front() == ' ' || name.back() == ' ')
+bool ValidDiscoveryText(std::string_view name, std::size_t limit) {
+    if (name.empty() || name.size() > limit || name.front() == ' ' || name.back() == ' ')
         return false;
     while (!name.empty()) {
         const auto lead = static_cast<unsigned char>(name.front());
@@ -39,6 +38,7 @@ bool ValidName(std::string_view name) {
     return true;
 }
 
+namespace {
 bool ValidLabel(std::string_view text, std::size_t limit) {
     constexpr std::string_view allowed =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:";
@@ -98,30 +98,44 @@ bool ValidDiscoveryEndpoint(std::string_view endpoint) {
 }
 
 bool ValidAdvertisement(const ServerAdvertisement& server) {
-    return ValidDiscoveryEndpoint(server.endpoint) && ValidName(server.name) &&
-           server.max_players != 0 && server.players <= server.max_players &&
+    return ValidDiscoveryEndpoint(server.endpoint) &&
+           ValidDiscoveryText(server.name, kMaxServerNameBytes) &&
+           ValidDiscoveryText(server.world, kMaxWorldNameBytes) && server.max_players != 0 &&
+           server.players <= server.max_players && server.bots <= server.players &&
+           (server.admission == ServerAdmission::AcceptingNew ||
+            server.admission == ServerAdmission::ReturningOnly) &&
            DiscoveryWire::ValidIdentity(server.identity);
 }
 
 std::string EncodeBeacon(const ServerAdvertisement& server) {
     if (!ValidAdvertisement(server))
         return {};
-    return "LUM1\t" + server.endpoint + '\t' + server.name + '\t' + std::to_string(server.players) +
-           '\t' + std::to_string(server.max_players) + '\t' +
+    return "LUM2\t" + server.endpoint + '\t' + server.name + '\t' + server.world + '\t' +
+           std::to_string(server.players) + '\t' + std::to_string(server.max_players) + '\t' +
+           std::to_string(server.bots) + '\t' +
+           (server.admission == ServerAdmission::AcceptingNew ? 'N' : 'R') + '\t' +
            DiscoveryWire::WriteIdentity(server.identity) + '\n';
 }
 
 std::optional<ServerAdvertisement> DecodeBeacon(std::string_view datagram) {
     using namespace DiscoveryWire;
     if (datagram.empty() || datagram.size() > kMaxBeaconBytes || datagram.back() != '\n' ||
-        Take(datagram) != "LUM1")
+        Take(datagram) != "LUM2")
         return std::nullopt;
     datagram.remove_suffix(1);
     ServerAdvertisement server;
     server.endpoint = Take(datagram);
     server.name = Take(datagram);
+    server.world = Take(datagram);
     if (!Number(Take(datagram), server.players) || !Number(Take(datagram), server.max_players) ||
-        !ReadIdentity(datagram, server.identity) || !ValidAdvertisement(server))
+        !Number(Take(datagram), server.bots))
+        return std::nullopt;
+    const auto admission = Take(datagram);
+    if (admission != "N" && admission != "R")
+        return std::nullopt;
+    server.admission =
+        admission == "N" ? ServerAdmission::AcceptingNew : ServerAdmission::ReturningOnly;
+    if (!ReadIdentity(datagram, server.identity) || !ValidAdvertisement(server))
         return std::nullopt;
     return server;
 }

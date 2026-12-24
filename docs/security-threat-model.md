@@ -141,7 +141,8 @@ release until fixed and locked down with a deterministic regression test.
     total bound the work of beacons, probes and directory requests. Probe replies are never
     larger than the challenge.
   - Directory writes need a per-endpoint random token that is unrelated to reconnect
-    credentials and is never logged or listed. The protocol is plaintext, so a server refuses to
+    credentials and is never logged or listed. Tests compare every discovery message with
+    one built from its public fields, so no other session data can enter one. The protocol is plaintext, so a server refuses to
     send its token to another machine without `--directory-plaintext`.
   - Beacons, listings and probe replies are unauthenticated. Someone on the same network
     can forge them, and Hello admission still decides every join.

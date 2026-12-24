@@ -20,12 +20,38 @@ class ServerDiscoveryWiring(unittest.TestCase):
     def test_host_starts_discovery_and_polls_it_every_tick(self):
         host = read("luminumbra_server/modes/NetRuntime.cpp")
         body = host[host.index("int RunNetHostServerMode("):]
-        start = body.index("StartServerDiscovery(options, host.port(), discovery)")
+        start = body.index("StartServerDiscovery(")
         loop = body.index("while (executed < options.ticks)")
-        poll = body.index("PollServerDiscovery(discovery, slots, expected_hello)")
+        poll = body.index("PollServerDiscovery(discovery, host.Population(), expected_hello)")
+        # The world's own metadata supplies its name.
+        self.assertRegex(body, r"StartServerDiscovery\(\s*options, "
+                               r"runner\.Session\(\)->GetMetadata\(\)\.name, "
+                               r"host\.port\(\), discovery\)")
         self.assertLess(start, loop)
         self.assertLess(loop, poll)
         self.assertLess(poll, body.index("runner.RunFixedTicks(1)"))
+
+    def test_reconnect_credentials_stay_out_of_discovery(self):
+        library = [f"luminumbra_common/net/{name}{suffix}" for suffix in (".h", ".cpp")
+                   for name in ("ServerDiscovery", "DirectoryService", "DirectoryExchange",
+                                "DiscoveryHost", "DiscoverySocket", "ServerBrowser")]
+        library.append("luminumbra_common/net/DirectoryMain.cpp")
+        server = "luminumbra_server/modes/ServerDiscovery.cpp"
+        for path in (*library, server, "luminumbra_server/modes/ServerDiscovery.h",
+                     "luminumbra_server/DiscoveryOptions.h"):
+            with self.subTest(path):
+                # The session join types hold the credential, its proof and the resume record.
+                self.assertNotRegex(read(path), r"Session(Join|Credential|Resume|Proof|Nonce)")
+        for path in library:
+            with self.subTest(path):
+                self.assertNotRegex(read(path), r"LUMINUMBRA_CORE_|\bprintf\(")
+        # Everything the server logs about discovery. Add a value only if it is public.
+        logged = re.findall(r"LUMINUMBRA_CORE_\w+\((.*?)\);", read(server), re.S)
+        values = {re.sub(r"\s+", " ", value).strip() for call in logged
+                  for value in re.sub(r'"(?:[^"\\]|\\.)*"', "", call).split(",")} - {""}
+        self.assertEqual(values, {
+            "reason", "flags.announce_lan ? :", "flags.directory.empty() ? : flags.directory",
+            "options.discovery.lan_port", "row.server.endpoint", "seen.empty() ? : seen"})
 
     def test_joiner_looks_for_a_server_only_when_asked(self):
         server = read("luminumbra_server/main_server.cpp")

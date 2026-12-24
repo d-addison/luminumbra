@@ -54,10 +54,13 @@ std::string DiscoveryHost::Start(DiscoveryHostConfig config, std::uint64_t now_m
         return "discovery serves only private, link-local and loopback addresses";
     if (listener != kIpv4Any && limited != kIpv4Any && listener != limited)
         return "the discovery interface is not the listening address";
-    // Reuse the wire rules for the name and catch an unusable token before the first tick.
-    ServerAdvertisement sample{"127.0.0.1:1", m_config.name, 0, 1, {1, 0, 1, "p", "c", "h"}};
-    if (!ValidAdvertisement(sample))
+    // Reuse the wire rules for the names and catch an unusable token before the first tick.
+    if (!ValidDiscoveryText(m_config.name, kMaxServerNameBytes))
         return "the public server name must be 1 to 64 bytes of printable UTF-8";
+    if (!ValidDiscoveryText(m_config.world, kMaxWorldNameBytes))
+        return "the public world name must be 1 to 40 bytes of printable UTF-8";
+    const ServerAdvertisement sample{
+        "127.0.0.1:1", m_config.name, 0, 1, {1, 0, 1, "p", "c", "h"}, m_config.world};
     if (m_config.directory) {
         if (listener == kIpv4Any && limited == kIpv4Any)
             return "a directory registration needs one explicit local address";
@@ -167,8 +170,7 @@ void DiscoveryHost::PollDirectory(ServerAdvertisement& server, std::uint64_t now
         finish(false);
 }
 
-void DiscoveryHost::Poll(std::uint32_t players,
-                         std::uint32_t max_players,
+void DiscoveryHost::Poll(const ServerPopulation& population,
                          const DiscoveryIdentity& identity,
                          std::uint64_t now_ms) {
     if (!m_active)
@@ -176,9 +178,13 @@ void DiscoveryHost::Poll(std::uint32_t players,
     RefreshStations(now_ms);
     ServerAdvertisement server;
     server.name = m_config.name;
-    server.max_players = static_cast<std::uint16_t>(std::min(max_players, 65535u));
-    server.players = static_cast<std::uint16_t>(
-        std::min(players, static_cast<std::uint32_t>(server.max_players)));
+    server.world = m_config.world;
+    const auto capacity = std::min<std::uint32_t>(population.max_players, 65535);
+    const auto players = std::min(population.players, capacity);
+    server.max_players = static_cast<std::uint16_t>(capacity);
+    server.players = static_cast<std::uint16_t>(players);
+    server.bots = static_cast<std::uint16_t>(std::min(population.bots, players));
+    server.admission = population.admission;
     server.identity = identity;
     AnswerProbes(server, now_ms);
     SendBeacons(server, now_ms);

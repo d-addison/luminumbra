@@ -35,7 +35,11 @@ DiscoveryIdentity Identity() {
 }
 
 ServerAdvertisement Server(std::uint16_t port, std::string name = "Harbour") {
-    return {"127.0.0.1:" + std::to_string(port), std::move(name), 1, 4, Identity()};
+    return {"127.0.0.1:" + std::to_string(port), std::move(name), 1, 4, Identity(), "Cove"};
+}
+
+ServerPopulation Players(std::uint32_t players) {
+    return {.players = players, .max_players = 4};
 }
 
 std::string Token() {
@@ -69,6 +73,7 @@ const BrowserServer* Find(const ServerBrowser& browser, std::string_view endpoin
 DiscoveryHostConfig LoopbackHost(std::uint16_t port, std::uint16_t lan_port) {
     DiscoveryHostConfig config;
     config.name = "Harbour";
+    config.world = "Cove";
     config.listener = {kIpv4Loopback, port};
     config.announce_lan = true;
     config.lan_port = lan_port;
@@ -80,6 +85,8 @@ struct TestDirectory {
     DiscoverySocket listener = DiscoverySocket::Listen({kIpv4Loopback, 0}, 8);
     DirectoryService service;
     std::vector<std::string> publications;
+    // Every request and reply, in order.
+    std::vector<std::string> exchanges;
     std::function<std::string(std::string_view)> answer;
 
     Ipv4Endpoint Endpoint() const {
@@ -105,6 +112,8 @@ struct TestDirectory {
                 publications.push_back(client.request);
             const auto reply =
                 answer ? answer(client.request) : service.HandleRequest(client.request, now_ms);
+            exchanges.push_back(client.request);
+            exchanges.push_back(reply);
             // Loopback buffers hold the largest reply used here.
             EXPECT_EQ(client.socket.Send(reply).size, reply.size());
             return true;
@@ -117,6 +126,43 @@ struct TestDirectory {
     };
     std::vector<Client> clients;
 };
+
+// The reconnect credential of the session join protocol: 32 random bytes per player.
+using ReconnectCredential = std::array<std::uint8_t, 32>;
+
+ReconnectCredential Credential() {
+    ReconnectCredential credential{};
+    for (std::size_t i = 0; i < credential.size(); ++i)
+        credential[i] = static_cast<std::uint8_t>(0x83 + 37 * i);
+    return credential;
+}
+
+std::uint64_t Word(const ReconnectCredential& credential, std::size_t index) {
+    std::uint64_t word = 0;
+    for (std::size_t i = 0; i < 8; ++i)
+        word = word << 8u | credential[index * 8 + i];
+    return word;
+}
+
+// Finds any eight-byte part of the credential as raw bytes, hex or decimal.
+bool Reveals(std::string_view text, const ReconnectCredential& credential) {
+    std::string lower(text);
+    for (auto& c : lower)
+        c = c >= 'A' && c <= 'F' ? static_cast<char>(c - 'A' + 'a') : c;
+    for (std::size_t part = 0; part < 4; ++part) {
+        std::string raw;
+        std::string hex;
+        for (std::size_t i = part * 8; i < part * 8 + 8; ++i) {
+            raw += static_cast<char>(credential[i]);
+            hex += "0123456789abcdef"[credential[i] >> 4u];
+            hex += "0123456789abcdef"[credential[i] & 15u];
+        }
+        if (text.find(raw) != std::string_view::npos || lower.find(hex) != std::string::npos ||
+            text.find(std::to_string(Word(credential, part))) != std::string_view::npos)
+            return true;
+    }
+    return false;
+}
 
 TEST(DiscoverySockets, OnlyLocalNetworkPeersAreAccepted) {
     for (const auto* local : {"10.0.0.1:1",
@@ -204,7 +250,7 @@ TEST(DiscoverySockets, BeaconsCannotCrossARouter) {
 
     DiscoveryHost host;
     ASSERT_EQ(host.Start(LoopbackHost(FreeUdpPort(), ntohs(address.sin_port)), kStart), "");
-    host.Poll(1, 4, Identity(), kStart);
+    host.Poll(Players(1), Identity(), kStart);
 
     std::array<char, 512> data{};
     alignas(cmsghdr) std::array<char, 64> control{};
@@ -246,7 +292,7 @@ TEST(DiscoveryHost, StaysSilentUntilEnabled) {
     EXPECT_FALSE(host.Active());
     ASSERT_EQ(host.Start(config, kStart), "");
     EXPECT_FALSE(host.Active());
-    host.Poll(1, 4, Identity(), kStart);
+    host.Poll(Players(1), Identity(), kStart);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     std::array<char, 512> buffer{};
     EXPECT_EQ(lan.ReceiveFrom(buffer).status, SocketStatus::Empty);
@@ -256,10 +302,10 @@ TEST(DiscoveryHost, StaysSilentUntilEnabled) {
 
     config.announce_lan = true;
     ASSERT_EQ(host.Start(config, kStart), "");
-    host.Poll(1, 4, Identity(), kStart);
-    host.Poll(1, 4, Identity(), kStart + kBeaconIntervalMs - 1);
+    host.Poll(Players(1), Identity(), kStart);
+    host.Poll(Players(1), Identity(), kStart + kBeaconIntervalMs - 1);
     EXPECT_EQ(host.Stats().beacons_sent, 1u);
-    host.Poll(1, 4, Identity(), kStart + kBeaconIntervalMs);
+    host.Poll(Players(1), Identity(), kStart + kBeaconIntervalMs);
     EXPECT_EQ(host.Stats().beacons_sent, 2u);
     host.Stop();
     EXPECT_FALSE(host.Active());
@@ -295,6 +341,11 @@ TEST(DiscoveryHost, RefusesUnsafeConfigurationsWithoutEchoingTheToken) {
     config = valid;
     config.name = "bad\nname";
     EXPECT_TRUE(refused(config));
+    for (const auto& world : {std::string(), std::string("a\tb"), std::string(41, 'w')}) {
+        config = valid;
+        config.world = world;
+        EXPECT_TRUE(refused(config)) << world;
+    }
     EXPECT_EQ(host.Start(valid, kStart), "");
     EXPECT_TRUE(host.Active());
 }
@@ -315,15 +366,15 @@ TEST(DiscoveryHost, ProbeRepliesAreBoundedAndIgnoreMalformedChallenges) {
                             std::string(1400, 'x')})
         ASSERT_TRUE(client.SendTo(bad, target));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    host.Poll(1, 4, Identity(), kStart);
+    host.Poll(Players(1), Identity(), kStart);
     EXPECT_EQ(host.Stats().probes_answered, 0u);
 
     // The next second starts a fresh allowance of eight answers for this source.
     for (unsigned i = 0; i < 12; ++i)
         ASSERT_TRUE(client.SendTo(challenge, target));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    host.Poll(1, 4, Identity(), kStart + 1000);
-    host.Poll(1, 4, Identity(), kStart + 1001);
+    host.Poll(Players(1), Identity(), kStart + 1000);
+    host.Poll(Players(1), Identity(), kStart + 1001);
     EXPECT_EQ(host.Stats().probes_answered, 8u);
     std::array<char, kDiscoveryProbeBytes + 1> buffer{};
     const auto read = client.ReceiveFrom(buffer);
@@ -355,7 +406,7 @@ TEST(ServerBrowser, LanRowsAppearChangeStateAndDisappear) {
     auto now = kStart;
     const auto step = [&](std::uint32_t players, const DiscoveryIdentity& identity) {
         now += 100;
-        host.Poll(players, 4, identity, now);
+        host.Poll(Players(players), identity, now);
         browser.Poll(now);
     };
     const BrowserServer* row = nullptr;
@@ -538,7 +589,7 @@ TEST(DirectoryRegistration, HeartbeatsAndSurvivesDirectoryLoss) {
 
     auto now = kStart;
     const auto pump = [&] {
-        host.Poll(2, 4, Identity(), now);
+        host.Poll(Players(2), Identity(), now);
         browser.Poll(now);
         if (directory)
             directory->Serve(now);
@@ -570,7 +621,7 @@ TEST(DirectoryRegistration, HeartbeatsAndSurvivesDirectoryLoss) {
     const auto began = std::chrono::steady_clock::now();
     for (unsigned i = 0; i < 250; ++i) {
         now += 100;
-        host.Poll(2, 4, Identity(), now);
+        host.Poll(Players(2), Identity(), now);
         browser.Poll(now);
     }
     const auto spent = std::chrono::steady_clock::now() - began;
@@ -581,11 +632,106 @@ TEST(DirectoryRegistration, HeartbeatsAndSurvivesDirectoryLoss) {
     EXPECT_EQ(browser.Directory(), DirectoryStatus::Unavailable);
     ASSERT_TRUE(Eventually([&] {
         now += 100;
-        host.Poll(2, 4, Identity(), now);
+        host.Poll(Players(2), Identity(), now);
         browser.Poll(now);
         const auto* row = Find(browser, endpoint);
         return row != nullptr && row->on_lan && row->presence == ServerPresence::Online;
     }));
+}
+
+// Each message is compared with one built from the public fields alone, so any field added to
+// a packet fails here, whatever it holds. The session's private Hello fields are filled with
+// parts of a reconnect credential to show that they stop at PublicIdentity.
+TEST(DiscoveryHost, NoMessageCarriesAReconnectCredential) {
+    const auto credential = Credential();
+    // The search itself has to work for the checks below to mean anything.
+    ASSERT_TRUE(Reveals("x" + std::string(credential.begin(), credential.end()), credential));
+    ASSERT_TRUE(Reveals("seed " + std::to_string(Word(credential, 3)), credential));
+    ASSERT_FALSE(Reveals(EncodeBeacon(Server(4000)), credential));
+
+    HelloMsg hello;
+    hello.seed = 42;
+    hello.preset = "island";
+    hello.system_config_identity = "config";
+    hello.preset_content_hash = "content";
+    hello.hash_cadence_ticks = Word(credential, 0);
+    hello.max_frame_bytes = Word(credential, 1);
+    hello.retained_byte_limit = Word(credential, 2);
+    hello.retained_message_limit = Word(credential, 3);
+
+    TestDirectory directory;
+    const auto port = FreeUdpPort();
+    const auto endpoint = "127.0.0.1:" + std::to_string(port);
+    ASSERT_TRUE(directory.service.Provision(endpoint, Token()));
+    const auto lan = DiscoverySocket::Udp({kIpv4Loopback, 0});
+    const auto client = DiscoverySocket::Udp({kIpv4Loopback, 0});
+    ASSERT_TRUE(lan && client);
+    auto config = LoopbackHost(port, lan.LocalEndpoint()->port);
+    config.directory = directory.Endpoint();
+    config.directory_token = Token();
+    DiscoveryHost host;
+    ASSERT_EQ(host.Start(config, kStart), "");
+    ServerBrowser browser;
+    ASSERT_TRUE(browser.Start(
+        {.local = PublicIdentity(hello), .lan = false, .directory = config.directory}));
+
+    const ServerPopulation population{
+        .players = 3, .max_players = 4, .bots = 2, .admission = ServerAdmission::ReturningOnly};
+    auto expected = Server(port);
+    expected.players = 3;
+    expected.bots = 2;
+    expected.admission = ServerAdmission::ReturningOnly;
+    const auto beacon = EncodeBeacon(expected);
+    ASSERT_FALSE(beacon.empty());
+
+    const std::string nonce(32, 'a');
+    ASSERT_TRUE(client.SendTo(EncodeDiscoveryProbe(nonce), {kIpv4Loopback, port}));
+    auto now = kStart;
+    ASSERT_TRUE(Eventually([&] {
+        now += 10;
+        host.Poll(population, PublicIdentity(hello), now);
+        browser.Poll(now);
+        directory.Serve(now);
+        const auto* row = Find(browser, endpoint);
+        return host.Stats().probes_answered != 0 && directory.publications.size() >= 2 &&
+               row != nullptr && row->in_directory;
+    }));
+    // The screen gets the same values from the directory page.
+    const auto* row = Find(browser, endpoint);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->server, expected);
+    EXPECT_EQ(row->server.Humans(), 1);
+    EXPECT_FALSE(row->full);
+
+    std::array<char, kDiscoveryProbeBytes + 1> buffer{};
+    auto read = lan.ReceiveFrom(buffer);
+    ASSERT_EQ(read.status, SocketStatus::Ready);
+    EXPECT_EQ(std::string_view(buffer.data(), read.size), beacon);
+    // The browser probes from its own socket, so this reply answers the challenge above.
+    read = client.ReceiveFrom(buffer);
+    ASSERT_EQ(read.status, SocketStatus::Ready);
+    EXPECT_EQ(std::string_view(buffer.data(), read.size), "LUR1\t" + nonce + "\t" + beacon);
+
+    const auto query = EncodeDirectoryQuery({.local = Identity(), .after = {}});
+    ASSERT_FALSE(query.empty());
+    bool listed = false;
+    for (std::size_t i = 0; i < directory.exchanges.size(); i += 2) {
+        const auto& request = directory.exchanges[i];
+        const auto& reply = directory.exchanges[i + 1];
+        EXPECT_FALSE(Reveals(request, credential) || Reveals(reply, credential));
+        if (request.starts_with("LIST")) {
+            EXPECT_EQ(request, query);
+            if (reply == "OK\t-\n")
+                continue;
+            listed = true;
+            EXPECT_EQ(reply, "OK\t-\nunknown\tcompatible\topen\t" + beacon);
+        } else {
+            const auto* action = request.starts_with("REGISTER") ? "REGISTER\t" : "HEARTBEAT\t";
+            EXPECT_EQ(request, action + Token() + "\t" + beacon);
+            EXPECT_EQ(reply, "OK\n");
+        }
+    }
+    EXPECT_TRUE(listed);
 }
 
 TEST(ServerBrowser, FollowsDirectoryPagesAndDropsForeignRows) {

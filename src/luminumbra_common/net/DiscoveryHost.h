@@ -15,6 +15,8 @@ namespace Luminumbra::Net {
 
 struct DiscoveryHostConfig {
     std::string name;
+    // The name in the hosted world's metadata.
+    std::string world;
     // The game listener. An address of kIpv4Any means every local interface.
     Ipv4Endpoint listener;
     // Limits discovery to one of the machine's addresses.
@@ -45,8 +47,7 @@ public:
     [[nodiscard]] bool Active() const {
         return m_active;
     }
-    void Poll(std::uint32_t players,
-              std::uint32_t max_players,
+    void Poll(const ServerPopulation& population,
               const DiscoveryIdentity& identity,
               std::uint64_t now_ms);
     [[nodiscard]] const DiscoveryHostStats& Stats() const {

@@ -11,6 +11,8 @@ struct ServerCliOptions;
 struct DiscoveryOptions {
     bool announce_lan = false;
     std::string server_name = "Luminumbra server";
+    // Stored in the hosted world's metadata. Empty keeps the mode's own name.
+    std::string world_name;
     std::string interface_address;
     std::uint16_t lan_port = 27841;
     std::string directory;

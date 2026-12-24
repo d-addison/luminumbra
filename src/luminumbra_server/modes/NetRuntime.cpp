@@ -21,7 +21,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
 
     Luminumbra::Server::ServerWorldRunnerConfig config = RunnerConfigFrom(options);
     config.world_id.clear();
-    config.world_name = "Net Host Server Mode";
+    config.world_name = options.discovery.world_name.empty() ? "Net Host Server Mode"
+                                                             : options.discovery.world_name;
     config.autosave_interval_ticks = 0;
     const int required_avatars = static_cast<int>(expected_clients) + 1;
     if (config.avatar_count < required_avatars) {
@@ -53,7 +54,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
 
     Luminumbra::Net::DiscoveryHost discovery;
-    if (!StartServerDiscovery(options, host.port(), discovery))
+    if (!StartServerDiscovery(
+            options, runner.Session()->GetMetadata().name, host.port(), discovery))
         return 1;
 
     std::uint64_t executed = 0;
@@ -80,7 +82,7 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
                                  host.port(),
                                  executed);
         }
-        PollServerDiscovery(discovery, slots, expected_hello);
+        PollServerDiscovery(discovery, host.Population(), expected_hello);
         for (const auto& slot : slots) {
             if (slot.transport && !runner.SetAvatarMove(slot.client_id))
                 return 1;

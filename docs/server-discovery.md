@@ -16,6 +16,7 @@ Discovery works with the TCP host: `--net-host --server-mode`.
 | --- | --- |
 | `--lan-announce` | Broadcast a beacon every two seconds. |
 | `--server-name <name>` | Public name, 1–64 bytes. |
+| `--world-name <name>` | Name stored in the hosted world's metadata and shown in the list, 1–40 bytes. |
 | `--discovery-interface <ipv4>` | Use one local address. Without it, beacons use every local interface. |
 | `--discovery-port <port>` | Beacon port, 27841 by default. |
 | `--directory <ipv4:port>` | Register with a directory. Requires one explicit local address, from `--host` or `--discovery-interface`. |
@@ -28,8 +29,8 @@ through the firewall. It answers any local address, up to 8 probes a second from
 in total. A reply is never larger than the 512-byte probe. A probe reply does not prove
 that TCP admission will succeed.
 
-`--net-join --lan-discover` joins the first compatible LAN server with room. It exits with
-an error after 15 seconds and lists the servers it refused.
+`--net-join --lan-discover` joins the first compatible LAN server with room that accepts
+new players. It exits with an error after 15 seconds and lists the servers it refused.
 
 ## Client API
 
@@ -43,10 +44,17 @@ The client owns one and polls it every frame. A screen gets it through
    addresses. The screen stores favourites and recent servers.
 4. Call `Stop` when the screen closes. This closes the sockets and drops pending work.
 
-A row reports how it was found, player count, capacity, ping, and whether it is online,
-stale or unreachable. `mismatch` gives the first difference that admission would refuse.
+A row reports how it was found, server and world names, player count, capacity, human and
+bot counts, ping, and whether it is online, stale or unreachable. `server.admission` is
+`AcceptingNew` or `ReturningOnly`; `full` is separate, because a server can keep free places
+for returning players. `mismatch` gives the first difference that admission would refuse.
 `World` means that the player can join after loading the advertised seed and preset.
 Rows are unauthenticated claims, so show names as plain text.
+
+The TCP host counts occupied slots. It runs no bots and gives a vacant slot to any matching
+player, so it reports zero bots and `AcceptingNew`. A human is any remote connection: the
+server cannot tell whether a person controls it. `RuntimeTcpHost::Population` holds these
+facts and must follow any change to admission.
 
 ## LAN and public data
 
@@ -58,13 +66,14 @@ Fields below use one TAB separator and a single final LF per message. A beacon i
 most 448 bytes. The identity occupies the final six fields.
 
 ```text
-LUM1  IPv4:port  name  players  maximum  identity
+LUM2  IPv4:port  name  world  players  maximum  bots  admission  identity
 identity = protocol  seed  tickHz  preset  configuration  content
 ```
 
 Use canonical unsigned decimal with no leading zeros. The seed is 64 bits. Protocol,
 port, tick rate and maximum are positive 16-bit values. Players range from zero
-through maximum. Names take 1–64 UTF-8 bytes without control characters, leading or
+through maximum and include bots. Admission is `N` for accepting new players or `R` for
+returning players only. A server name takes 1–64 UTF-8 bytes and a world name 1–40, without control characters, leading or
 trailing ASCII spaces, line separators or bidi overrides. Preset and configuration
 take 1–64 bytes each and content takes 1–128. These labels allow ASCII letters,
 digits and `_.-:`. All fields are public, including the seed. Keep credentials,

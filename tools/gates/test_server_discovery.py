@@ -31,6 +31,16 @@ def free_port():
                     continue
 
 
+def advertisement(beacon):
+    """Split one beacon into its public fields. An unexpected field count is an error."""
+    _, endpoint, name, world, players, capacity, bots, admission, *identity = (
+        beacon.removesuffix("\n").split("\t"))
+    assert len(identity) == 6, beacon
+    return {"endpoint": endpoint, "name": name, "world": world, "players": int(players),
+            "capacity": int(capacity), "bots": int(bots), "admission": admission,
+            "identity": identity}
+
+
 def ping(port, timeout=1.0):
     """Return the advertisement that the server's tick thread answers with, or None."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -40,12 +50,8 @@ def ping(port, timeout=1.0):
             reply = udp.recv(2048)
         except OSError:
             return None
-    marker, _, _, endpoint, name, players, capacity, *identity = (
-        reply.decode("utf-8").rstrip("\n").split("\t"))
-    if marker != "LUR1":
-        return None
-    return {"endpoint": endpoint, "name": name, "players": int(players),
-            "capacity": int(capacity), "identity": identity}
+    marker, _, beacon = reply.decode("utf-8").split("\t", 2)
+    return advertisement(beacon) if marker == "LUR1" else None
 
 
 class ServerDiscovery(unittest.TestCase):
@@ -100,7 +106,8 @@ class ServerDiscovery(unittest.TestCase):
 
     def announce(self):
         return ("--lan-announce", "--discovery-interface", LOOPBACK,
-                "--discovery-port", str(self.lan_port), "--server-name", "Harbour")
+                "--discovery-port", str(self.lan_port), "--server-name", "Harbour",
+                "--world-name", "Quiet Cove")
 
     def wait_until_up(self, host, port):
         def ready():
@@ -146,7 +153,10 @@ class ServerDiscovery(unittest.TestCase):
     def test_join_finds_an_announced_server_and_reports_refused_ones(self):
         port = free_port()
         host = self.host(port, *self.announce())
-        self.assertEqual(self.wait_until_up(host, port)["name"], "Harbour")
+        seen = self.wait_until_up(host, port)
+        self.assertEqual((seen["name"], seen["world"]), ("Harbour", "Quiet Cove"))
+        self.assertEqual((seen["players"], seen["capacity"], seen["bots"], seen["admission"]),
+                         (0, 1, 0, "N"))
         other = self.join(seed=7, ticks=1)
         self.assertNotEqual(other.wait(timeout=60), 0)
         self.assertIn(f"{LOOPBACK}:{port}=incompatible", self.text(other))
@@ -198,7 +208,8 @@ class ServerDiscovery(unittest.TestCase):
                          ("reachable", "incompatible", "open"))
 
         # A provisioned server that registers but never answers is listed as unreachable.
-        beacon = "\t".join(["LUM1", quiet, "Silent", "2", "2", *identity]) + "\n"
+        beacon = "\t".join(["LUM2", quiet, "Silent", "Cove", "2", "2", "0", "N",
+                            *identity]) + "\n"
         self.assertEqual(self.ask(directory_port, f"REGISTER\t{'0' * 64}\t{beacon}"),
                          "UNAUTHORIZED\n")
         self.assertEqual(self.ask(directory_port, f"REGISTER\t{tokens[silent]}\t{beacon}"), "OK\n")
@@ -253,6 +264,68 @@ class ServerDiscovery(unittest.TestCase):
         self.wait_for_join(host)
         self.assertIsNone(host.poll(), self.text(host))
 
+    def test_no_packet_or_log_line_carries_a_credential(self):
+        """Every byte sent for discovery with a joined player is accounted for by a public field."""
+        port, token = free_port(), "b" * 64
+        with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lan,
+              socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener):
+            lan.bind((LOOPBACK, self.lan_port))
+            lan.settimeout(10)
+            listener.bind((LOOPBACK, 0))
+            listener.listen(8)
+            listener.settimeout(20)
+            host = self.host(port, *self.announce(),
+                             *self.registration(listener.getsockname()[1], token))
+            self.wait_until_up(host, port)
+            player = self.server("--net-join", "--host", LOOPBACK, "--port", str(port), "--seed",
+                                 "424242", "--ticks", "1000000")
+            self.wait_for_join(host)
+
+            def occupied():
+                reply = ping(port)
+                return reply if reply and reply["players"] == 1 else None
+
+            shown = self.wait_for("the player count", occupied)
+            expected = "\t".join(["LUM2", f"{LOOPBACK}:{port}", "Harbour", "Quiet Cove", "1", "1",
+                                  "0", "N", *shown["identity"]]) + "\n"
+
+            def is_current(packet):
+                # Packets from before the join differ only in the player count.
+                before = expected.replace("Quiet Cove\t1\t", "Quiet Cove\t0\t")
+                self.assertIn(packet, (expected, before))
+                return packet == expected
+
+            self.wait_for("a beacon with the player",
+                          lambda: is_current(lan.recv(2048).decode("utf-8")), 30)
+
+            def publication():
+                request = b""
+                try:
+                    client, _ = listener.accept()
+                    with client:
+                        client.settimeout(5)
+                        while not request.endswith(b"\n"):
+                            chunk = client.recv(4096)
+                            if not chunk:
+                                return False
+                            request += chunk
+                        client.sendall(b"OK\n")
+                except OSError:
+                    # The host gave up on an attempt that waited in the queue.
+                    return False
+                action, sent, beacon = request.decode("utf-8").split("\t", 2)
+                self.assertIn(action, ("REGISTER", "HEARTBEAT"))
+                self.assertEqual(sent, token)
+                return is_current(beacon)
+
+            self.wait_for("a registration with the player", publication, 60)
+        for process in (host, player):
+            self.assertNotIn(token, self.text(process))
+            for line in self.text(process).splitlines():
+                if "discovery" in line:
+                    # 32 random bytes in hex, whichever credential they come from.
+                    self.assertNotRegex(line, r"[0-9A-Fa-f]{64}")
+
     def test_unsafe_settings_are_refused(self):
         token = self.root / "token"
         token.write_text("a" * 64, encoding="ascii")
@@ -262,7 +335,9 @@ class ServerDiscovery(unittest.TestCase):
                 (("--directory", "192.168.77.1:27840", *file), "unencrypted"),
                 (("--directory", "8.8.8.8:27840", "--directory-plaintext", *file),
                  "on the local network"),
-                (("--directory", f"{LOOPBACK}:27840"), "used together")):
+                (("--directory", f"{LOOPBACK}:27840"), "used together"),
+                (("--world-name", "w" * 41), "1 to 40 bytes"),
+                (("--world-name", "a\tb"), "1 to 40 bytes")):
             with self.subTest(reason):
                 process = self.host(free_port(), *flags)
                 self.assertNotEqual(process.wait(timeout=180), 0)

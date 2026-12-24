@@ -13,6 +13,8 @@
 namespace Luminumbra::Net {
 
 inline constexpr std::size_t kMaxBeaconBytes = 448;
+inline constexpr std::size_t kMaxServerNameBytes = 64;
+inline constexpr std::size_t kMaxWorldNameBytes = 40;
 inline constexpr std::size_t kMaxLanHosts = 128;
 inline constexpr std::uint64_t kLanLifetimeMs = 6000;
 inline constexpr std::uint64_t kBeaconIntervalMs = 2000;
@@ -32,16 +34,42 @@ struct DiscoveryIdentity {
 
 [[nodiscard]] DiscoveryIdentity PublicIdentity(const HelloMsg& hello);
 
+// A server can have room and still admit only the players it already knows.
+enum class ServerAdmission {
+    AcceptingNew,
+    ReturningOnly
+};
+
+// Who occupies a server now. Bots are the players that the server itself controls.
+struct ServerPopulation {
+    std::uint32_t players = 0;
+    std::uint32_t max_players = 0;
+    std::uint32_t bots = 0;
+    ServerAdmission admission = ServerAdmission::AcceptingNew;
+};
+
+// Text and counts are the server's own unverified claims.
 struct ServerAdvertisement {
     std::string endpoint;
     std::string name;
+    // Includes bots.
     std::uint16_t players = 0;
     std::uint16_t max_players = 0;
     DiscoveryIdentity identity;
+    std::string world;
+    std::uint16_t bots = 0;
+    ServerAdmission admission = ServerAdmission::AcceptingNew;
+
+    [[nodiscard]] std::uint16_t Humans() const {
+        return static_cast<std::uint16_t>(players - bots);
+    }
 
     bool operator==(const ServerAdvertisement&) const = default;
 };
 
+// Printable UTF-8 of 1 to `limit` bytes, without controls, line separators, bidi overrides
+// or spaces at either end.
+[[nodiscard]] bool ValidDiscoveryText(std::string_view text, std::size_t limit);
 [[nodiscard]] bool ValidDiscoveryEndpoint(std::string_view endpoint);
 [[nodiscard]] bool ValidAdvertisement(const ServerAdvertisement& server);
 // One complete datagram, including its terminating LF. Invalid input encodes as empty.
