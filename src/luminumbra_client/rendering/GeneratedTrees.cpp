@@ -700,7 +700,7 @@ GeneratedTreeTexture Pack(const Layer& source) {
 
 // Sprays per mesh level. A coarser level keeps the first sprays of the finer one and enlarges
 // them, so the leaf area, and with it the colour and light of a far bush, stays the same.
-constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{72, 28, 10};
+constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{72, 28, 18};
 constexpr float kBushSpray = .54f;
 constexpr std::size_t kMoundShare = 2; // Sprays on the dome for each round of the lobes.
 
