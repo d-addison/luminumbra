@@ -587,7 +587,7 @@ TEST_F(SessionJoinTest, AcknowledgingWithoutProgressIsAStall) {
 }
 
 TEST_F(SessionJoinTest, ASlowJoinThatMakesProgressIsNotStopped) {
-    for (const std::size_t window : {8, 1}) {
+    for (const std::size_t window : {8u, 1u}) {
         SCOPED_TRACE(window);
         config.limits.piece_window = window;
         world = {};
