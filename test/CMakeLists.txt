@@ -1008,7 +1008,9 @@ add_test(NAME AudioDependencyRecord COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/check_audio_dependencies.py" --repository "${CMAKE_SOURCE_DIR}")
 add_test(NAME AudioDependencyGate COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/test_check_audio_dependencies.py")
-set_tests_properties(AudioDependencyRecord AudioDependencyGate PROPERTIES
+add_test(NAME SteamAudioStaging COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_stage_steam_audio.py")
+set_tests_properties(AudioDependencyRecord AudioDependencyGate SteamAudioStaging PROPERTIES
     LABELS "audio;tools" TIMEOUT 60)
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
@@ -1656,6 +1658,29 @@ add_executable(hrtf_spatializer_test
 target_include_directories(hrtf_spatializer_test PRIVATE ../include ../src)
 target_link_libraries(hrtf_spatializer_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(hrtf_spatializer_test)
+
+# Terrain paths, head filters and traced reverb (#2433, #2435). Without
+# LUMINUMBRA_STEAM_AUDIO_ROOT the spatializer test covers the fallback;
+# tools/audio/qualification builds both variants.
+set(ACOUSTIC_SPACE_SOURCES
+    ../src/luminumbra_client/audio/AcousticGrid.cpp
+    ../src/luminumbra_client/audio/AcousticPaths.cpp
+    ../src/luminumbra_client/audio/AcousticSpatializer.cpp
+    ../src/luminumbra_client/audio/SteamAudioBackend.cpp)
+add_executable(acoustic_paths_test audio/acoustic_paths_test.cpp ${ACOUSTIC_SPACE_SOURCES})
+add_executable(acoustic_spatializer_test audio/acoustic_spatializer_test.cpp ${ACOUSTIC_SPACE_SOURCES})
+target_link_libraries(acoustic_spatializer_test PRIVATE luminumbra_steam_audio)
+luminumbra_deploy_steam_audio(acoustic_spatializer_test)
+foreach(target IN ITEMS acoustic_paths_test acoustic_spatializer_test)
+    target_include_directories(${target} PRIVATE
+        ../include ../src ../src/luminumbra_client/audio)
+    target_compile_definitions(${target} PRIVATE
+        LUMINUMBRA_ACOUSTIC_MATERIALS="${CMAKE_SOURCE_DIR}/data/audio/acoustic_materials.json"
+        LUMINUMBRA_TEST_HRTF="${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa")
+    target_link_libraries(${target} PRIVATE
+        gtest_main glm::glm luminumbra_reverb acoustic_material_test_support ${CMAKE_DL_LIBS})
+    luminumbra_configure_first_party_target(${target})
+endforeach()
 
 # Client-side world placement without GL: the ambient wildlife, the scatter cells
 # and their streamer.
@@ -4257,6 +4282,9 @@ set(LUMINUMBRA_GTEST_TARGETS
     acoustic_material_table_test
     audio_device_recovery_test
     sound_engine_test
+    audio_output_test
+    acoustic_paths_test
+    acoustic_spatializer_test
     hrtf_spatializer_test
     frame_audio_state_test
     prop_feedback_test

@@ -67,8 +67,12 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Audio
     ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticEnvironmentEstimator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticGrid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticPaths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticSpatializer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioOutput.cpp
@@ -81,6 +85,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/SoundFileDecoder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/SoundMixer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioOutputDevice.cpp

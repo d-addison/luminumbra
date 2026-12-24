@@ -22,6 +22,8 @@ Each entry identifies how the build obtains the dependency:
 | [Monocypher](vendor/monocypher/README.md) | Ed25519 mod package signatures | BSD-2-Clause OR CC0-1.0 |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | [Steam Audio](vendor/steam-audio/README.md) | Modified reverb core | Apache-2.0 |
+| [Steam Audio SDK](https://github.com/ValveSoftware/steam-audio) | Headphone direction and traced reverb; pinned release binary, optional ([notices](vendor/steam-audio-sdk/NOTICE.txt)) | Apache-2.0 |
+| [SADIE II](https://zenodo.org/records/12092466) | Measured head-related filters, subject D1; pinned download, optional ([notices](vendor/steam-audio-sdk/NOTICE.txt)) | Apache-2.0 |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
 
 The FastNoise2 copy in `vendor/fastnoise` includes a local correction to AVX

@@ -31,7 +31,90 @@
       "spdx": "Unlicense OR MIT-0",
       "redistribution": "Public domain or MIT No Attribution, at the user's choice. No notice is required.",
       "notices": []
+    },
+    {
+      "name": "Steam Audio SDK",
+      "role": "hrtf and traced reverb",
+      "obtained": "release",
+      "version": "4.8.1",
+      "commit": "0da18255cca520771f363ee01f100572b39a308e",
+      "source": "https://github.com/ValveSoftware/steam-audio",
+      "spdx": "Apache-2.0",
+      "redistribution": "Binary redistribution permitted. Ship the licence, NOTICE.txt and THIRDPARTY.md beside the library.",
+      "notices": [
+        "vendor/steam-audio/LICENSE.md",
+        "vendor/steam-audio-sdk/NOTICE.txt",
+        "vendor/steam-audio-sdk/THIRDPARTY.md"
+      ],
+      "notice_sha256": {
+        "vendor/steam-audio/LICENSE.md": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "vendor/steam-audio-sdk/NOTICE.txt": "f5c015979d1afc333d7abc34f2e047a2d69df42a37c9c7f4aeabe96bb88dfe81",
+        "vendor/steam-audio-sdk/THIRDPARTY.md": "b3aa268aaf965d6a6fe3f545a948b2643130cbe7fefadc47f235b09a6813b679"
+      },
+      "archive": {
+        "url": "https://github.com/ValveSoftware/steam-audio/releases/download/v4.8.1/steamaudio_4.8.1.zip",
+        "bytes": 181171027,
+        "sha256": "4a0aa5ec1176f38f0b0993a37c2259d9e86f27e22d5e24f83ec4c3cb9a1d5449"
+      },
+      "platforms": {
+        "any": {
+          "include/phonon.h": {
+            "member": "steamaudio/include/phonon.h",
+            "sha256": "cfab67684fe1ed75a16bb9bccb81c31276b6fb3bad904073407db900045229e7"
+          },
+          "include/phonon_version.h": {
+            "member": "steamaudio/include/phonon_version.h",
+            "sha256": "ed3a14daa8a32c5884400ff12fe9acaee80b324279450f16083519cfc25270b1"
+          }
+        },
+        "linux-x64": {
+          "lib/libphonon.so": {
+            "member": "steamaudio/lib/linux-x64/libphonon.so",
+            "sha256": "faf7c4d69e0f104366f6553cda38d3f946f761f7db223baf12663f6fbf2387da"
+          }
+        },
+        "windows-x64": {
+          "bin/phonon.dll": {
+            "member": "steamaudio/lib/windows-x64/phonon.dll",
+            "sha256": "ca3dbc01dbc24492717011e80f6a51404ca143ae344ca660971d2c983f1e058d"
+          },
+          "lib/phonon.lib": {
+            "member": "steamaudio/lib/windows-x64/phonon.lib",
+            "sha256": "b6b2dc8c5f91b4d7ae8d9eef03203df8d4675f1f8816fb7ac1b7a6ee3eb0f4d8"
+          }
+        }
+      }
     }
   ],
-  "data": []
+  "data": [
+    {
+      "name": "SADIE II",
+      "role": "head-related transfer functions, subject D1 (KU100)",
+      "obtained": "release",
+      "version": "12092466",
+      "source": "https://zenodo.org/records/12092466",
+      "spdx": "Apache-2.0",
+      "notices": [
+        "vendor/steam-audio-sdk/NOTICE.txt",
+        "vendor/steam-audio-sdk/SADIE_II_LICENSE.txt"
+      ],
+      "notice_sha256": {
+        "vendor/steam-audio-sdk/NOTICE.txt": "f5c015979d1afc333d7abc34f2e047a2d69df42a37c9c7f4aeabe96bb88dfe81",
+        "vendor/steam-audio-sdk/SADIE_II_LICENSE.txt": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+      },
+      "archive": {
+        "url": "https://zenodo.org/api/records/12092466/files/D1_HRIR_SOFA.zip/content",
+        "bytes": 38151804,
+        "sha256": "366321fa78f211bacc0ec6bea96701625b196a5db54ec16748b0eab0b9705f75"
+      },
+      "platforms": {
+        "any": {
+          "hrtf/sadie_ii_d1_48k.sofa": {
+            "member": "D1_HRIR_SOFA/D1_48K_24bit_256tap_FIR_SOFA.sofa",
+            "sha256": "9af7cb19531e52fb7ae8ec92621e6ab62b1d5fe584b3742be36699a0ddb0ccd4"
+          }
+        }
+      }
+    }
+  ]
 }

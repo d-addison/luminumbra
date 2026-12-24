@@ -67,6 +67,35 @@ def check_fetched(root, library, problem):
         problem("commit does not match tools/ci/image/git.lock")
 
 
+def check_release(root, entry, problem):
+    """A pinned download: nothing of it is in the tree except its notices."""
+    archive = entry.get("archive", {})
+    if not archive.get("url", "").startswith("https://"):
+        problem("archive url must use https")
+    if not isinstance(archive.get("bytes"), int) or archive["bytes"] <= 0:
+        problem("archive size is missing")
+    hashes = [archive.get("sha256")]
+    platforms = entry.get("platforms", {})
+    if not any(platforms.values()):
+        problem("no files are recorded")
+    for files in platforms.values():
+        for name, item in files.items():
+            hashes.append(item.get("sha256"))
+            for path in (name, item.get("member", "")):
+                parts = pathlib.PurePosixPath(path).parts
+                if not parts or path.startswith("/") or ".." in parts or "\\" in path:
+                    problem(f"unsafe path: {path or '<none>'}")
+    if not all(re.fullmatch(r"[0-9a-f]{64}", value or "") for value in hashes):
+        problem("every archive and file needs a sha256")
+    if not entry.get("notices"):
+        problem("a redistributed release needs its licence text")
+    for notice in entry.get("notices", []):
+        if not (root / notice).is_file():
+            problem(f"{notice} is missing")
+        elif digest(root / notice) != entry.get("notice_sha256", {}).get(notice):
+            problem(f"{notice} does not match its recorded sha256")
+
+
 def check(root):
     problems = []
     try:
@@ -98,19 +127,26 @@ def check(root):
             check_vendored(root, library, problem)
         elif obtained == "fetched":
             check_fetched(root, library, problem)
+        elif obtained == "release":
+            check_release(root, library, problem)
         else:
-            problem("obtained must be vendored or fetched")
+            problem("obtained must be vendored, fetched or release")
 
     recorded = set()
     for entry in record.get("data", []):
         name, path = entry.get("name", "<unnamed>"), entry.get("path", "")
-        recorded.add(path)
+        if path:
+            recorded.add(path)
         licence = entry.get("spdx")
         if licence not in DATA_LICENCES and (licence is None or DATA_EXCEPTIONS.get(name) != licence):
             problems.append(f"{name}: data licence is not allowed: {licence or '<none>'}")
         if not entry.get("source"):
             problems.append(f"{name}: source is missing")
-        if not path or not (root / path).is_file():
+        if entry.get("obtained") == "release":
+            check_release(root, entry, lambda message, name=name: problems.append(f"{name}: {message}"))
+            if not any(line.startswith("|") and f"[{name}]" in line for line in notices):
+                problems.append(f"{name}: THIRD_PARTY_LICENSES.md has no row for it")
+        elif not path or not (root / path).is_file():
             problems.append(f"{name}: data file is missing")
         elif digest(root / path) != entry.get("sha256"):
             problems.append(f"{name}: {path} does not match its recorded sha256")
