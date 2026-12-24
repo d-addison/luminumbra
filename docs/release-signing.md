@@ -39,7 +39,7 @@ openssl pkeyutl -verify -pubin -keyform DER -inkey release.der -rawin \
 sha256sum --check --ignore-missing luminumbra-<version>-SHA256SUMS
 ```
 
-`sha256sum` warns about one improperly formatted line: the header with the version.
+The first line of the manifest must name the version that you wanted.
 
 ## Set up signing (owner only)
 
