@@ -182,11 +182,32 @@ Multiplayer and lockstep networking use strict **same-minor negotiation**:
   (`SystemConfigIdentity`) and resolved content/species identity
   (`PresetContentHash`), as specified in
   [development/system-config-identity.md](development/system-config-identity.md).
-  The current pre-1.0 baselines (`kLockstepProtocolVersion = 4` and
+  The current pre-1.0 baselines (`kLockstepProtocolVersion = 5` and
   `kReplProtocolVersion = 1`) anchor the `1.0` freeze.
 - **Replays:** `LREC1` replay artifacts remain bound to their recorded rules,
   configuration, and content identities. Playback refuses incompatible or
   elided-prefix diagnostic recordings explicitly.
+
+### Frozen network frames
+
+Session Hello version 5 ends with a mandatory 16-byte block after the
+retention limits. It carries the engine major, minor, patch and replication
+version as four little-endian unsigned 16-bit integers, then the ordered
+authoritative mod-set digest as a little-endian unsigned 64-bit integer. The
+fields before it already bind the lockstep version and content hash. An
+unmodded session uses the dependency solver's empty-set identity.
+
+A Hello of any other lockstep version is refused as soon as its version is
+read, with text naming both versions. Lockstep version, replication version,
+content identity and mod-set identity must match in every build.
+
+The freeze follows the engine version, like the save freeze. In `0.x` builds
+it is off: the wire versions may still change, and the engine version is sent
+but not compared. From `1.0.0` it is on: the build fails if either wire version
+differs from its frozen value, and peers must share the same major and minor
+version. Patch versions interoperate.
+
+Replication keeps its existing message tags and payloads.
 
 ## Supported release platforms
 

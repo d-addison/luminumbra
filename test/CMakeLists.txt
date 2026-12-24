@@ -364,6 +364,11 @@ add_executable(server_discovery_directory_test net/server_discovery_directory_te
 target_link_libraries(server_discovery_directory_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(server_discovery_directory_test)
 
+add_executable(protocol_v1_negotiation_test net/protocol_v1_negotiation_test.cpp)
+target_include_directories(protocol_v1_negotiation_test PRIVATE ../src)
+target_link_libraries(protocol_v1_negotiation_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(protocol_v1_negotiation_test)
+
 # Sole definition of the alternate authority-profile constructor, for tests only.
 set(_authority_profile_test_seam common/GameSessionAuthorityProfileTestSeam.cpp)
 
@@ -4054,6 +4059,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     creature_continuation_test
     net_sockets_transport_test
     server_discovery_directory_test
+    protocol_v1_negotiation_test
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test

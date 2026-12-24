@@ -296,7 +296,7 @@ append three LE `u32` fields: `daylightNumerator`, `daylightDenominator`,
 `lunarCycleDays` (28 payload bytes). They encode resolved values independently
 of source JSON. Representable legacy calendars preserve their enabled-clock
 hash bytes. The calendar change leaves container v2, LMR1, ARL1 and entity/chunk
-formats unchanged. Lockstep Hello v4 and all supported LREC1 versions bind
+formats unchanged. Lockstep Hello v5 and all supported LREC1 versions bind
 configuration and preset identity. See the [identity contract](development/system-config-identity.md).
 Save calls inside a simulation catch-up batch remain refused; successful
 snapshots observe completed tick boundaries.
@@ -1528,7 +1528,8 @@ cache retries I/O failures at five-second intervals using the existing frame
 clock, logs only changed failure diagnostics and recovery, and caches successful
 loads (including empty directories and valid neighbours of malformed JSON).
 
-Hello v4 carries negotiated lockstep admission limits. Legacy LREC1 streams use
+Hello v5 carries negotiated lockstep admission limits and the engine, replication
+and mod-set identity. Legacy LREC1 streams use
 version 3 and their elided diagnostic suffixes use version 4. Binding species does not
 change those layouts. A species mismatch refuses TCP admission, lockstep handshake
 and replay verification before simulation advances. Existing content-mismatch
