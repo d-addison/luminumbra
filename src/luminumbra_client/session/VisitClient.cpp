@@ -8,6 +8,9 @@
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_server/SessionScratch.h"
 
+#include <glm/geometric.hpp>
+
+#include <algorithm>
 #include <utility>
 
 namespace Luminumbra::Client {
@@ -110,16 +113,47 @@ bool VisitClient::Act(world::SessionActionKind kind,
     return request && guest->Do(kind, request->aim, request->subject);
 }
 
+bool VisitClient::ActAt(world::SessionActionKind kind, const Vec3& aim) {
+    auto* const guest = m_state->play.visit().guest();
+    if (!guest || !guest->Do(kind, aim))
+        return false;
+    // Answers can be lost with a link, so old aims make room.
+    constexpr std::size_t kAims = 16;
+    if (m_prop_aims.size() == kAims)
+        m_prop_aims.pop_front();
+    m_prop_aims.push_back(aim);
+    return true;
+}
+
+world::LooseProps* VisitClient::props() const {
+    auto* const runner = m_state->play.visit().world();
+    return runner && runner->Session() ? &runner->Props() : nullptr;
+}
+
+std::uint64_t VisitClient::body_id() const {
+    const auto* const guest = m_state->play.visit().guest();
+    const auto* const entry = guest ? guest->body() : nullptr;
+    return entry ? entry->ledger.state().key.id : 0;
+}
+
 std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {
     auto* const guest = m_state->play.visit().guest();
     const auto answer = guest ? guest->TakeAnswer() : std::nullopt;
     const auto* const carried = hands();
     if (!answer || !carried)
         return std::nullopt;
+    const auto ours = std::ranges::find_if(
+        m_prop_aims, [&](const Vec3& aim) { return glm::distance(aim, answer->aim) < 0.01f; });
+    const bool prop = ours != m_prop_aims.end();
+    if (prop)
+        m_prop_aims.erase(ours);
+    // A prop in the hands speaks for itself. The other texts count ground items.
     return Answer{answer->kind,
                   answer->result,
                   answer->aim,
-                  VisitActionText(answer->kind, answer->result, *carried)};
+                  prop && answer->result == world::SessionActionResult::Done
+                      ? std::string{}
+                      : VisitActionText(answer->kind, answer->result, *carried)};
 }
 
 const world::SessionHands* VisitClient::hands() const {

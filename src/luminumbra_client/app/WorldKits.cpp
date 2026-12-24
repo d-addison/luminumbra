@@ -395,6 +395,19 @@ void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& res
     result.caves = std::move(caves);
 }
 
+// Their collision, masses and pieces are read by World::LoadPropKinds.
+void LoadProps(const KitBrowser& browser, const Json& role, WorldKitContent& result) {
+    Authoring::KitJson::Fields(role, {"bundle", "parts"});
+    const auto& kit = Bundle(browser, role);
+    const auto key = role.at("bundle").get<std::string>();
+    const auto parts = role.at("parts").get<std::vector<std::string>>();
+    Require(!parts.empty() && parts.size() <= 64, "invalid loose prop list");
+    for (const auto& id : parts)
+        Require(result.props.emplace(id, PropModel(browser, kit, key, "loose prop", id, nullptr))
+                    .second,
+                "loose prop " + id + " is named twice");
+}
+
 double Unit(std::uint64_t hash) {
     return static_cast<double>(hash >> 40) / 16777216.0;
 }
@@ -407,7 +420,7 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
         try {
             const auto document = Authoring::KitJson::Parse(Read(pack.directory / "kit.json"));
             Authoring::KitJson::FieldsOptional(
-                document, {"schema"}, {"cover", "canopy", "rocks", "structures", "caves"});
+                document, {"schema"}, {"cover", "canopy", "rocks", "structures", "caves", "props"});
             Require(document.at("schema") == "luminumbra.world_kit.v1", "unknown kit.json schema");
             Require(document.size() > 1, "kit.json names no content");
             KitBrowser browser;
@@ -429,6 +442,8 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
                 LoadStructures(browser, document.at("structures"), data, result);
             if (document.contains("caves"))
                 LoadCaves(browser, document.at("caves"), result);
+            if (document.contains("props"))
+                LoadProps(browser, document.at("props"), result);
         } catch (const std::exception& error) {
             throw std::runtime_error("Kit pack " + pack.id + " was refused: " + error.what());
         }

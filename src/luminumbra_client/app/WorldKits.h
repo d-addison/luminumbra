@@ -48,6 +48,7 @@ struct WorldKitContent {
     // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
     std::map<std::pair<std::string, std::string>, Model> structures;
     std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
+    std::map<std::string, Model> props;   // Part id of a loose prop to its model.
     std::vector<std::string> notices;     // Accepted content the engine cannot fully show.
 };
 

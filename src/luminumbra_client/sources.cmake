@@ -38,6 +38,9 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp

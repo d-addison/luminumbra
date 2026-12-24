@@ -85,6 +85,8 @@ struct HudGameState {
     // prompt is written once per frame of play and shown once, so it clears itself.
     const world::Hearths* hearths = nullptr;
     HearthUse hearthUse;
+    // The loose props of the session.
+    const world::LooseProps* props = nullptr;
     std::string usePrompt;
     std::string usePromptShown;
 };

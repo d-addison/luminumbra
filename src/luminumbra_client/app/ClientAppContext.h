@@ -18,6 +18,7 @@
 #include "app/HearthDraws.h"
 #include "app/HearthLook.h"
 #include "app/PlaceMotes.h"
+#include "app/PropDraws.h"
 #include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
@@ -380,7 +381,8 @@ struct InteractionEdgeState {
     bool farmCycleSpecies = false;
     bool terraformDig = false;
     bool terraformFill = false;
-    // Only while visiting a world.
+    // Loose props everywhere, ground items and other players while visiting a world.
+    bool propUse = false;
     bool visitPickUp = false;
     bool visitThrow = false;
     bool visitEquip = false;
@@ -458,6 +460,7 @@ struct ClientAppContext {
     PlaceMotes placeMotes;
     HearthLooks hearthLooks;
     HearthDraws hearthDraws;
+    PropDraws propDraws;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;

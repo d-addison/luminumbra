@@ -78,6 +78,10 @@ const char* Refusal(Kind kind, Result result) {
             return "You have no seeds left.";
         case Result::NotRipe:
             return "It is not ripe yet.";
+        case Result::TooHeavy:
+            return "That is too heavy to move.";
+        case Result::Taken:
+            return "Somebody else has it.";
         case Result::Unsupported:
             return "This world does not allow that.";
     }
