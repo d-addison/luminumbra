@@ -4,11 +4,11 @@
 #include "luminumbra_client/app/PropSounds.h"
 #include "luminumbra_client/app/PropUse.h"
 
-#include "luminumbra_client/rendering/StaticDraw.h"
-#include "luminumbra_common/materials/PhysicalMaterialRegistry.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/world/PropSites.h"
 
 #include <gtest/gtest.h>
+#include <luminumbra/rendering/StaticScene.h>
 
 #include <algorithm>
 #include <cstdint>
