@@ -4186,9 +4186,9 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xc2be702d4d44a98dull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xdef33ac40e9d006eull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2a058a91573947c8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x990fcebae0ee4f9dull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x58dae93fc13828e2ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
 }

@@ -6094,8 +6094,10 @@ void RenderPipeline::register_static_model_textures() {
             if (m.value("generated", std::string{}) == "leaf_spray")
                 m_staticModelTextures[kLeafSprayKey] = tex;
         }
+        // The leaf spray key is a second name for one of the models, not another model.
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",
-                             m_staticModelTextures.size());
+                             m_staticModelTextures.size() -
+                                 m_staticModelTextures.count(kLeafSprayKey));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN("tree_textures.json parse failed: {}", e.what());
     }
