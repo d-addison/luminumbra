@@ -4,6 +4,7 @@
 #include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
 #include "../GBufferTargets.h"
+#include "../ImpostorCoverage.h"
 #include "../KitLods.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../rhi/DrawResources.h"
@@ -577,10 +578,10 @@ FarWorldSelection GBufferPass::SelectFarWorldRenderer(FarWorldSelection selectio
 }
 
 namespace {
-// Match the tree pack and procedural tree keys without treating a static kit
+// Match the shared tree keys and procedural tree keys without treating a static kit
 // name such as street_lamp.lmesh as a tree. Use the same bands for prefetch and draw.
 bool IsTreeMesh(std::string_view path) {
-    return path.starts_with("game-assets/tree-small-02/") ||
+    return path.starts_with(TreeMeshPrefix()) ||
            path.find("models/trees/") != std::string_view::npos ||
            (path.starts_with("procgen://") && path.find("tree") != std::string_view::npos);
 }
@@ -1656,7 +1657,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         }
         //  impostor classification (once here; the per-frame loop must not string-search the far
         //  field).
-        cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
+        cp.authoredTree = bp.starts_with(TreeMeshPrefix());
         cp.impostorTree = IsTreeMesh(bp);
         cp.impostorLeaf = cp.impostorTree && (bp.find("leaf") != std::string::npos ||
                                               bp.find("leaves") != std::string::npos);
@@ -1996,7 +1997,7 @@ void UploadStaticSeasonAndWeather(Shader& shader,
                                   const StaticModelTex* texture,
                                   const std::string& base_path,
                                   bool leaf) {
-    // Procedural leaves can share the packed tree's palette without changing
+    // Procedural leaves can share the tree leaf material's palette without changing
     // their existing texture bindings or cutout policy.
     const auto* seasonal = material;
     if (!seasonal && leaf && base_path.starts_with("procgen://tree") && input.static_model_tex) {

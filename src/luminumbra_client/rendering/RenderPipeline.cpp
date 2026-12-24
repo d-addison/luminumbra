@@ -9,6 +9,7 @@
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
+#include "GeneratedTrees.h"
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
@@ -415,6 +416,20 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
     m_canopies = std::move(ordered);
 }
 
+void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    if (trees.empty() || trees.size() > 5)
+        throw std::invalid_argument("invalid canopy variant count");
+    decltype(m_canopies) ordered;
+    for (auto& tree : trees) {
+        if (tree.impostorRange != trees.front().impostorRange)
+            throw std::invalid_argument("inconsistent canopy impostor range");
+        ordered.push_back(std::make_shared<const Canopy>(std::move(tree)));
+    }
+    m_canopies = std::move(ordered);
+}
+
 float RenderPipeline::tree_height_bound() const {
     float bound = 0.0f;
     for (const auto& canopy : m_canopies) {
@@ -598,8 +613,10 @@ bool RenderPipeline::startup(u32 screen_width,
                 pool.pinned = m_render_registry.tracked_texture_bytes();
                 refresh_tree_atlases(pool, m_sharedTreeImpostors);
             }
-            if (!m_canopies.empty())
+            if (!m_canopies.empty()) {
                 m_gbuffer_pass->bind_canopies(m_canopies);
+                LUMINUMBRA_CORE_INFO("Forest trees ready ({} variants).", m_canopies.size());
+            }
         }
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
@@ -6938,31 +6955,43 @@ bool RenderPipeline::load_static_model_texture_set(const std::filesystem::path& 
                                                    int& normal_layer_out) {
     if (m_staticModelTextureArray == 0)
         init_static_model_texture_array();
-    if (m_staticModelNextLayer >= kStaticModelTextureLayers)
-        return false;
     const int res = kStaticModelTextureResolution;
     std::array<LtexCpuImage, 3> images;
     const std::array<std::filesystem::path, 3> paths = {albedo_path, normal_path, surface_path};
     for (size_t kind = 0; kind < images.size(); ++kind) {
         auto& img = images[kind];
         if (!load_ltex_cpu_image(paths[kind], img) || img.width != static_cast<uint32_t>(res) ||
-            img.height != static_cast<uint32_t>(res) || img.channels != 4u || img.mip_count != 10) {
+            img.height != static_cast<uint32_t>(res) || img.channels != 4u ||
+            img.mip_count != kStaticModelTextureMips) {
             LUMINUMBRA_CORE_ERROR("Static-model texture set refused: '{}' requires a complete "
                                   "512x512 RGBA mip chain.",
                                   paths[kind].string());
             return false;
         }
     }
+    const int layer = upload_static_model_layer(
+        {images[0].bytes.data(), images[1].bytes.data(), images[2].bytes.data()});
+    if (layer < 0)
+        return false;
+    albedo_layer_out = layer;
+    normal_layer_out = layer;
+    return true;
+}
+
+int RenderPipeline::upload_static_model_layer(const std::array<const unsigned char*, 3>& chains) {
+    if (m_staticModelTextureArray == 0)
+        init_static_model_texture_array();
+    if (m_staticModelNextLayer >= kStaticModelTextureLayers)
+        return -1;
     const int layer = m_staticModelNextLayer;
-    for (size_t kind = 0; kind < images.size(); ++kind) {
-        const auto& img = images[kind];
+    for (size_t kind = 0; kind < chains.size(); ++kind) {
         glBindTexture(GL_TEXTURE_2D_ARRAY,
                       kind == 0
                           ? m_staticModelTextureArray
                           : (kind == 1 ? m_staticModelNormalArray : m_staticModelSurfaceArray));
         size_t offset = 0;
-        int size = res;
-        for (int mip = 0; mip < img.mip_count; ++mip) {
+        int size = kStaticModelTextureResolution;
+        for (int mip = 0; mip < kStaticModelTextureMips; ++mip) {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
                             mip,
                             0,
@@ -6973,7 +7002,7 @@ bool RenderPipeline::load_static_model_texture_set(const std::filesystem::path& 
                             1,
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
-                            img.bytes.data() + offset);
+                            chains[kind] + offset);
             offset += static_cast<size_t>(size) * static_cast<size_t>(size) * 4u;
             size = std::max(1, size / 2);
         }
@@ -6982,14 +7011,13 @@ bool RenderPipeline::load_static_model_texture_set(const std::filesystem::path& 
     // Regenerating the array mips here would discard that authored data.
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
     ++m_staticModelNextLayer;
-    albedo_layer_out = layer;
-    normal_layer_out = layer;
-    return true;
+    return layer;
 }
 
 void RenderPipeline::register_static_model_textures() {
     // Data-driven: data/models/trees/tree_textures.json maps each part mesh to its
-    // albedo/normal.ltex + an alpha-test flag (leaves). Render-only; absent file
+    // albedo/normal/surface .ltex files, or to the name of an engine-generated texture
+    // ("generated"), plus an alpha-test flag (leaves). Render-only; absent file
     // is a graceful no-op (parts keep the flat fallback / terrain look).
     const std::filesystem::path manifest = m_root_path / "data/models/trees/tree_textures.json";
     Filesystem::ContentInput in(manifest);
@@ -7002,15 +7030,26 @@ void RenderPipeline::register_static_model_textures() {
             const std::string mesh = m.value("mesh", std::string{});
             if (mesh.empty())
                 continue;
-            const std::filesystem::path albedo =
-                m.contains("albedo") ? (m_root_path / m["albedo"].get<std::string>())
-                                     : std::filesystem::path{};
-            const std::filesystem::path normal =
-                m.contains("normal") ? (m_root_path / m["normal"].get<std::string>())
-                                     : std::filesystem::path{};
-            const std::filesystem::path surface = m_root_path / m.at("surface").get<std::string>();
             int al = -1, nl = -1;
-            const bool ok = load_static_model_texture_set(albedo, normal, surface, al, nl);
+            bool ok = false;
+            if (const auto generated = m.value("generated", std::string{}); !generated.empty()) {
+                static_assert(GeneratedTreeTexture::side == kStaticModelTextureResolution &&
+                              GeneratedTreeTexture::mips == kStaticModelTextureMips);
+                const auto texture = GenerateTreeTexture(generated);
+                al = nl = upload_static_model_layer(
+                    {texture.albedo.data(), texture.normal.data(), texture.surface.data()});
+                ok = al >= 0;
+            } else {
+                const std::filesystem::path albedo =
+                    m.contains("albedo") ? (m_root_path / m["albedo"].get<std::string>())
+                                         : std::filesystem::path{};
+                const std::filesystem::path normal =
+                    m.contains("normal") ? (m_root_path / m["normal"].get<std::string>())
+                                         : std::filesystem::path{};
+                const std::filesystem::path surface =
+                    m_root_path / m.at("surface").get<std::string>();
+                ok = load_static_model_texture_set(albedo, normal, surface, al, nl);
+            }
             if (!ok)
                 continue;
             StaticModelTex tex;

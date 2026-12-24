@@ -140,6 +140,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
+#include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h" // far-field tree impostor atlas bake (render-only)
 #include "rendering/ImpostorCoverage.h"
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
@@ -3115,13 +3116,13 @@ int main(int argc, char* argv[]) {
         Luminumbra::Core::ParseNumber(*sq, ssao_quality);
     }
     const std::string game_asset_startup_error = VerifyGameAssets(root_dir);
-    // Mesh keys, canopy roles and the impostor atlas follow the pinned tree pack version.
-    Luminumbra::Rendering::SetTreeImpostorAtlasName(TreePackId(root_dir));
     if (!game_asset_startup_error.empty())
         LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
     if (const auto foliage_warning = FoliageFallbackWarning(root_dir); !foliage_warning.empty())
         LUMINUMBRA_CORE_WARN("{}", foliage_warning);
     renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
+    // Every forest stands on the engine's own trees until a kit supplies others here.
+    renderPipeline.set_canopy_variants(Luminumbra::Rendering::GenerateTrees());
     // Share the existing startup refusal/teardown path; no world exists yet.
     graphics_ready = graphics_ready && temporal_weather_ready;
     if (!graphics_ready || !renderPipeline.startup(static_cast<Luminumbra::u32>(framebufferWidth),
@@ -3306,7 +3307,7 @@ int main(int argc, char* argv[]) {
             if (!renderPipeline.static_model_tex(Luminumbra::Rendering::TreeMeshPrefix() + part +
                                                  ".lmesh"))
                 return "Required tree materials could not be loaded by the renderer. Check the "
-                       "client log, repair the asset pack and restart.";
+                       "client log, reinstall the game files and restart.";
         }
         if (Luminumbra::Rendering::TreeImpostorsRequested(
                 Luminumbra::Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS")) &&
@@ -6772,8 +6773,9 @@ int main(int argc, char* argv[]) {
                     if (!g_app.worldDressing.dispatched && ws) {
                         g_app.worldDressing.dispatched = true;
                         const Luminumbra::Vec3 anchor = gameSession->GetMetadata().spawnPoint;
-                        // The authored tree uses one asset. Rock and bush palettes retain
-                        // their existing generation and placement hash schedule.
+                        // Placement stores one tree; the renderer picks each site's variant from
+                        // its position. Rock and bush palettes keep their own generation and
+                        // placement hash schedule.
                         const glm::vec3 sunToward = -glm::normalize(renderPipeline.sun_direction());
                         g_procgen.treePaletteCount = 1;
                         BuildProcgenRockPalette(g_procgen, renderPipeline);

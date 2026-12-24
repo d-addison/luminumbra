@@ -318,8 +318,8 @@ Keep this extension outside the closed kit ZIP. The content owner supplies
 the pin, the admitted Atlas kit and its sound table to `Canopy::Compile`,
 then passes the result to `RenderPipeline::set_canopy` before startup.
 A binding covers one species and replaces geometry under the existing trunk,
-branches and leaves placement and material keys. The default tree pack stays
-active until a replacement is supplied.
+branches and leaves placement and material keys. The engine's generated
+trees stand until a replacement is supplied.
 
 For each delivery the producer supplies the following inputs.
 

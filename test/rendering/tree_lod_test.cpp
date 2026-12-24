@@ -157,16 +157,16 @@ TEST(TreeLod, NegativeOrNanDistanceClampsToLod0) {
 }
 
 TEST(TreeLod, Lod0PathIsUnchanged) {
-    const std::string base = "data/models/trees/tree_small_02_leaves.lmesh";
+    const std::string base = "data/models/trees/oak_leaves.lmesh";
     EXPECT_EQ(LodMeshPath(base, 0), base);
     // Defensive: negative also maps to base.
     EXPECT_EQ(LodMeshPath(base, -1), base);
 }
 
 TEST(TreeLod, LodPathInsertsSuffixBeforeExtension) {
-    const std::string base = "data/models/trees/tree_small_02_leaves.lmesh";
-    EXPECT_EQ(LodMeshPath(base, 1), "data/models/trees/tree_small_02_leaves.lod1.lmesh");
-    EXPECT_EQ(LodMeshPath(base, 2), "data/models/trees/tree_small_02_leaves.lod2.lmesh");
+    const std::string base = "data/models/trees/oak_leaves.lmesh";
+    EXPECT_EQ(LodMeshPath(base, 1), "data/models/trees/oak_leaves.lod1.lmesh");
+    EXPECT_EQ(LodMeshPath(base, 2), "data/models/trees/oak_leaves.lod2.lmesh");
 }
 
 TEST(TreeLod, LodPathAppendsWhenNoLmeshExtension) {

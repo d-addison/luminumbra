@@ -395,6 +395,8 @@ class PackageTests(unittest.TestCase):
                 "required": True, "version": "1.0.0", "install_dir": "game-assets/additional",
                 "archive": manifest["packs"]["foliage-profiles"]["archive"],
                 "files": [{"path": "other.bin"}]}
+            manifest["packs"]["optional"] = dict(
+                manifest["packs"]["additional"], required=False, install_dir="game-assets/optional")
             runtime_paths = []
             for name, pack in manifest["packs"].items():
                 if pack["required"]:
@@ -410,6 +412,9 @@ class PackageTests(unittest.TestCase):
                 destination.write_bytes(payload)
             extra = source / Path(runtime_paths[0]).parent / "unlisted.txt"
             extra.write_text("excluded", encoding="utf-8")
+            optional = source / "game-assets/optional/other.bin"
+            optional.parent.mkdir()
+            optional.write_bytes(b"fixture")
             (source / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.20)\nproject(GameAssetInstall LANGUAGES NONE)\n"
                 "option(ENABLE_BINARY_RELEASES \"Binary packages\" ON)\n" + verify[0] + "\n" +
@@ -429,7 +434,7 @@ class PackageTests(unittest.TestCase):
             for name, payload in members.items():
                 self.assertEqual((stage / name).read_bytes(), payload, name)
             self.assertFalse((stage / extra.relative_to(source)).exists())
-            self.assertFalse((stage / manifest["packs"]["tree-small-02-source"]["install_dir"]).exists())
+            self.assertFalse((stage / "game-assets/optional").exists())
             result = subprocess.run([sys.executable, "-I", "-B", "tools/assets/acquire.py",
                                      "--offline", "--repair"], cwd=stage, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -475,7 +480,7 @@ class PackageTests(unittest.TestCase):
                 for mutation in ("../outside", "/outside", "C:/outside", "bad//path", "."):
                     with self.subTest(field=field, path=mutation):
                         changed = copy.deepcopy(manifest)
-                        pack = changed["packs"]["tree-small-02-runtime"]
+                        pack = changed["packs"]["foliage-profiles"]
                         (pack if field == "install_dir" else pack["files"][0])[field] = mutation
                         (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
                         result = configure()
