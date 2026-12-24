@@ -1,0 +1,87 @@
+#include "../WaterfallDraw.h"
+#include "../../Shader.h"
+#include "FullscreenDevice.h"
+
+#include <algorithm>
+
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+namespace {
+using namespace Diligent;
+
+constexpr std::uint32_t site_vertices = 12; // A sheet and its plunge pool.
+constexpr std::array sheet_parameters{
+    "u_live_factor", "u_crest_y", "u_foot_y", "u_sheet_frame", "u_sheet_extent"};
+} // namespace
+
+bool FullscreenDevice::plan_waterfalls(const WaterfallDraw& draw, Program& program, Steps& steps) {
+    const auto* sites = lookup(geometry_, draw.geometry);
+    if (!sites || sites->indices || sites->count != draw.submitted.size() * site_vertices)
+        return refuse("the waterfall geometry is not registered");
+    // Strictly increasing, as the pass bakes them. This also bounds their number.
+    std::size_t next = 0;
+    for (const auto& sheet : draw.sheets) {
+        if (sheet.index < next || sheet.index >= draw.submitted.size())
+            return refuse("the waterfall sheets are out of order");
+        next = sheet.index + 1;
+    }
+    const auto* target = images_.find(draw.target);
+    if (draw.window || !target || !target->color)
+        return refuse("the waterfall target is not registered");
+    const auto& size = target->color->GetDesc();
+    if (size.Width != draw.extent.width || size.Height != draw.extent.height)
+        return refuse("the waterfall target has another size");
+    for (const auto* name : sheet_parameters)
+        if (!program.source.locate(name))
+            return refuse("the waterfall program has no '" + std::string(name) + "'");
+    if (!set_parameters(program, draw.write))
+        return false;
+
+    Step step;
+    use(*sites, step);
+    step.outputs[0] = target->color;
+    step.depth = target->depth;
+    step.extent = draw.extent;
+    step.count = site_vertices;
+    step.state.depth_test = step.depth ? DepthTest::Greater : DepthTest::None;
+    step.state.blending[0] = {true,
+                              BLEND_FACTOR_SRC_ALPHA,
+                              BLEND_FACTOR_INV_SRC_ALPHA,
+                              BLEND_FACTOR_SRC_ALPHA,
+                              BLEND_FACTOR_INV_SRC_ALPHA};
+    // A sheet hugs the cliff behind it. This pulls it toward the camera.
+    step.state.depth_bias = 1;
+    const Views views(program.source.samplers.size());
+    for (const auto& [index, uniforms] : draw.sheets) {
+        const auto write = [&, &values = uniforms](ProgramHandle handle) {
+            set_uniform(handle, sheet_parameters[0], values.live_factor);
+            set_uniform(handle, sheet_parameters[1], values.crest_y);
+            set_uniform(handle, sheet_parameters[2], values.foot_y);
+            set_uniform(handle, sheet_parameters[3], values.frame);
+            set_uniform(handle, sheet_parameters[4], values.extent);
+        };
+        if (!set_parameters(program, ParameterWriter(write)))
+            return false;
+        auto sheet = step;
+        sheet.first = static_cast<std::uint32_t>(index) * site_vertices;
+        if (!prepare(program, views, std::move(sheet), steps))
+            return false;
+    }
+    return true;
+}
+
+bool FullscreenDevice::draw_waterfalls(const WaterfallDraw& draw) {
+    auto* program = lookup(programs_, draw.program);
+    if (!program || !draw.diagnostic_source || draw.diagnostic_source->handle() != draw.program)
+        return refuse("the waterfall program is not registered");
+    const auto kept = program->values;
+    Steps steps;
+    if (!plan_waterfalls(draw, *program, steps)) {
+        program->values = kept;
+        return false;
+    }
+    record(steps);
+    for (const auto& sheet : draw.sheets)
+        draw.submitted[sheet.index] = 1;
+    return true;
+}
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

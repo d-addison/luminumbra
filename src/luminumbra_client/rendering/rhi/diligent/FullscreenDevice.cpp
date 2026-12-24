@@ -307,6 +307,8 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     graphics.PrimitiveTopology =
         key.layout.strip ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     graphics.RasterizerDesc.CullMode = CULL_MODE_NONE;
+    graphics.RasterizerDesc.DepthBias = key.depth_bias;
+    graphics.RasterizerDesc.SlopeScaledDepthBias = static_cast<float>(key.depth_bias);
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
     graphics.DepthStencilDesc.DepthWriteEnable = False;
     graphics.DepthStencilDesc.DepthFunc = key.depth_test == DepthTest::Less ? COMPARISON_FUNC_LESS
@@ -786,9 +788,10 @@ void FullscreenDevice::record(const Steps& steps) {
                                      SET_VERTEX_BUFFERS_FLAG_RESET);
         if (step.indices) {
             context.SetIndexBuffer(step.indices, 0, transition);
-            context.DrawIndexed(DrawIndexedAttribs{step.count, VT_UINT32, DRAW_FLAG_VERIFY_ALL});
+            context.DrawIndexed(DrawIndexedAttribs{
+                step.count, VT_UINT32, DRAW_FLAG_VERIFY_ALL, step.instances, step.first});
         } else {
-            context.Draw(DrawAttribs{step.count, DRAW_FLAG_VERIFY_ALL});
+            context.Draw(DrawAttribs{step.count, DRAW_FLAG_VERIFY_ALL, step.instances, step.first});
         }
     }
     // Leave no attachment bound: the next pass may sample this target.
@@ -873,12 +876,6 @@ FoliageResult FullscreenDevice::draw_foliage(const FoliageDraw&) {
     return {};
 }
 bool FullscreenDevice::draw_scene(const SceneDraw&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::draw_particles(const ParticleDraw&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::draw_waterfalls(const WaterfallDraw&) {
     return refuse(unavailable);
 }
 BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {

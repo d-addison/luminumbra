@@ -6,7 +6,9 @@
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
 #include "luminumbra_client/rendering/rhi/Compute.h"
 #include "luminumbra_client/rendering/rhi/FoliageDraw.h"
+#include "luminumbra_client/rendering/rhi/ParticleDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterDraw.h"
+#include "luminumbra_client/rendering/rhi/WaterfallDraw.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
 
@@ -60,6 +62,9 @@ protected:
     // The key is the program label and the binding.
     using Arrange = std::function<void(std::vector<std::byte>&)>;
     std::map<std::pair<std::string, unsigned>, Arrange> arrange;
+
+    // The vertex buffers behind a particle handle: instances, then history.
+    std::function<std::array<GLuint, 2>(std::size_t ring)> particle_buffers;
 
     std::size_t compared() const {
         return compared_;
@@ -354,6 +359,60 @@ private:
         return std::move(expected);
     }
 
+    // The caller must already have given Vulkan the geometry.
+    bool draw_waterfalls(const Rhi::WaterfallDraw& command) override {
+        begin_command();
+        const auto label = "waterfalls " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        const auto color = mirror_target(command.target);
+        std::vector<unsigned char> submitted(command.submitted.begin(), command.submitted.end());
+        const auto accepted =
+            on_opengl([&](auto& encoder) { return encoder.draw_waterfalls(command); });
+        auto again = command;
+        again.submitted = submitted;
+        const Rhi::DeviceScope scope(*draws);
+        const bool same = draws->graphics().draw_waterfalls(again);
+        ++compared_;
+        expect_outcome(same, accepted);
+        EXPECT_TRUE(std::ranges::equal(submitted, command.submitted));
+        compare_image(color, image_tolerance, label + " color");
+        return accepted;
+    }
+
+    bool draw_particles(const Rhi::ParticleDraw& command) override {
+        begin_command();
+        const auto label = "particles " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        mirror_images(command.textures);
+        const auto color = mirror_target(command.target);
+        mirror_image(command.motion_target, "Lockstep motion");
+        send_particles(command);
+        const auto [accepted, same] =
+            on_both([&](auto& encoder) { return encoder.draw_particles(command); });
+        expect_outcome(same, accepted);
+        compare_image(color, image_tolerance, label + " color");
+        if (command.motion_target)
+            compare_image(command.motion_target, image_tolerance, label + " motion");
+        return accepted;
+    }
+    void send_particles(const Rhi::ParticleDraw& command) {
+        ASSERT_TRUE(particle_buffers) << "the test must name the particle buffers";
+        const auto names = particle_buffers(command.ring);
+        std::vector<Rhi::ParticleInstance> instances(command.count);
+        std::vector<Rhi::ParticleMotionHistory> history(command.count);
+        const auto fetch = [](GLuint name, auto& records) {
+            const auto bytes = buffer_bytes(name, 0);
+            const auto wanted = std::as_writable_bytes(std::span(records));
+            ASSERT_GE(bytes.size(), wanted.size());
+            std::memcpy(wanted.data(), bytes.data(), wanted.size());
+        };
+        fetch(names[0], instances);
+        fetch(names[1], history);
+        EXPECT_TRUE(draws->write_particles(command.geometry, command.ring, instances, history));
+    }
+
     // Not compared here. They still run, so a pass that mixes commands works.
     bool draw_ui(const Rhi::UiDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_ui(command); });
@@ -382,12 +441,6 @@ private:
     }
     bool draw_scene(const Rhi::SceneDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_scene(command); });
-    }
-    bool draw_particles(const Rhi::ParticleDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_particles(command); });
-    }
-    bool draw_waterfalls(const Rhi::WaterfallDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_waterfalls(command); });
     }
     Rhi::BakedAtlas bake_atlas(const Rhi::AtlasBake& command, std::string& error) override {
         return on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });

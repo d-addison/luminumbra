@@ -20,7 +20,9 @@
 
 namespace Luminumbra::Rendering::Rhi {
 struct CausticsDraw;
-}
+struct ParticleInstance;
+struct ParticleMotionHistory;
+} // namespace Luminumbra::Rendering::Rhi
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 
@@ -50,8 +52,8 @@ struct VertexLayout {
 // one generation, so a reloaded program or recreated image must be tied again.
 //
 // Every fullscreen state is implemented except those that need a window. So are
-// compute and water. Anything else is refused before a command is recorded, and
-// last_refusal() says why.
+// compute, water, waterfalls and particles. Anything else is refused before a command is recorded,
+// and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
     explicit FullscreenDevice(DeviceVk& device);
@@ -83,6 +85,11 @@ public:
                    VertexLayout layout,
                    std::span<const std::span<const std::byte>> buffers,
                    std::span<const std::uint32_t> indices = {});
+    // The billboards of one ring slot. Both spans are equally long.
+    bool write_particles(GeometryHandle handle,
+                         std::size_t ring,
+                         std::span<const ParticleInstance> instances,
+                         std::span<const ParticleMotionHistory> history);
 
     // Null if the handle was never tied.
     Diligent::ITexture* texture(TextureHandle handle) const;
@@ -130,6 +137,7 @@ private:
         Diligent::TEXTURE_FORMAT depth_format{};
         std::array<Blending, 3> blending{};
         DepthTest depth_test = DepthTest::None;
+        int depth_bias = 0;  // For the slope and the constant alike.
         VertexLayout layout; // Without slots the program makes its own vertices.
 
         bool operator==(const State&) const = default;
@@ -165,7 +173,7 @@ private:
         Extent extent{};
         std::vector<Diligent::IBuffer*> vertices;
         Diligent::IBuffer* indices = nullptr;
-        std::uint32_t count = 0;
+        std::uint32_t count = 0, first = 0, instances = 1;
         // Filled in by prepare().
         Diligent::IPipelineState* pipeline = nullptr;
         Ref<Diligent::IShaderResourceBinding> resources;
@@ -174,6 +182,15 @@ private:
         // A copy has these and no pipeline. Its extent is the copied region.
         Diligent::ITexture* source = nullptr;
         Diligent::ITexture* destination = nullptr;
+    };
+    // One slot for each frame in flight. A slot is always written whole.
+    struct ParticleRing {
+        Ref<Diligent::IBuffer> instances, history;
+        std::uint32_t count = 0;
+    };
+    struct Particles {
+        GeometryHandle handle;
+        std::vector<ParticleRing> rings;
     };
     using Views = std::vector<Ref<Diligent::ITextureView>>;
     using Steps = std::vector<Step>;
@@ -220,6 +237,8 @@ private:
                           const Views& views,
                           const Step& base,
                           Steps& steps);
+    bool plan_waterfalls(const WaterfallDraw& draw, Program& program, Steps& steps);
+    bool plan_particles(const ParticleDraw& draw, Program& program, Steps& steps);
     void record(const Steps& steps);
 
     bool draw(const Draw& draw) override;
@@ -251,6 +270,7 @@ private:
     ComputeStore compute_;
     std::vector<Program> programs_;
     std::vector<Geometry> geometry_;
+    std::vector<Particles> particles_;
     Program scaled_copy_; // Built on first use.
     std::string parameter_error_;
     std::string refusal_;
