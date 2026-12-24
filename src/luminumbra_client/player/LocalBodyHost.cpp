@@ -88,7 +88,7 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
         m_capture.OnGamepadFrame(frame, seconds);
         return;
     }
-    if (!m_capture.Open() || frame.dismiss_screen)
+    if (!m_capture.Open())
         return;
     const bool detached = m_detached;
     m_blockedPad &= frame.held;

@@ -15,6 +15,7 @@
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "player/InputActions.h"
 #include "rendering/Camera.h"
 #include "rendering/FarWorldBudgetDisplay.h"
 #include "rendering/PixelIo.h"

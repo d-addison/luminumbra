@@ -24,7 +24,7 @@
 //    edges that were already captured.
 //
 // Capacity excess is refused visibly (Refused feedback, EdgeReason::Overflow); nothing is
-// evicted. Free camera, farming and screen dismissal stay with their local owners: those
+// evicted. Free camera and farming stay with their local owners: those
 // actions have no body meaning.
 //
 // Live dispatch of the sealed intent is not wired here.
