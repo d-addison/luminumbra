@@ -1,8 +1,11 @@
 #pragma once
 
+#include "RenderHistory.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -142,12 +145,18 @@ inline FarReplayRefusal CheckFarReplay(bool started,
         return FarReplayRefusal::TaauHistoryChanged;
     return FarReplayRefusal::None;
 }
-// Reset/invalidation is represented by valid. Texture identity is retained so
-// a resize or replacement cannot quietly replay against different history.
+// A replay must use the exact pair read by the original resolve. The pending
+// key distinguishes resets and bank reuse even when texture names survive.
 struct TaauHistoryState {
     std::array<std::uint32_t, 2> textures{};
     int write_index = 0;
-    bool valid = false;
+    std::optional<HistoryKey> color;
+    std::optional<HistoryKey> depth;
+    HistoryKey pending{};
+
+    bool valid() const {
+        return color && color == depth;
+    }
     bool operator==(const TaauHistoryState&) const = default;
 };
 struct TaauResolvePlan {
@@ -156,9 +165,11 @@ struct TaauResolvePlan {
 };
 inline TaauResolvePlan
 PlanTaauResolve(const TaauHistoryState& input, std::uint32_t scratch, bool replay) noexcept {
-    return {input.textures[static_cast<std::size_t>(1 - input.write_index)],
+    if (input.write_index != 0 && input.write_index != 1)
+        return {};
+    return {input.valid() ? input.textures[static_cast<std::size_t>(1 - input.write_index)] : 0u,
             replay ? scratch : input.textures[static_cast<std::size_t>(input.write_index)],
-            input.valid,
+            input.valid(),
             !replay};
 }
 struct FarReplayEffects {

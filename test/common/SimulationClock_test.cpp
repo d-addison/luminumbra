@@ -3,9 +3,12 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "luminumbra_common/core/PhaseScheduler.h"
 #include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/simulation/SimulationEventBus.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -172,6 +175,42 @@ TEST(GameSessionTickSimulationTest, FutureTickEventsStayQueuedUntilEligible) {
 
     EXPECT_EQ(session.TickSimulation(0.1), 2u); // ticks 1..2 (clamped at 2/frame in GameSession)
     EXPECT_EQ(bus.pending_count(), 1u);
+}
+
+TEST(GameSessionTickSimulationTest, FailedDeliveryStopsDispatchAndReleasesTheSubscriber) {
+    std::weak_ptr<int> subscriber;
+    std::uint64_t at_delivery = 0;
+    const auto initial = Luminumbra::ExecutionTrace{}.hash();
+    {
+        GameSession session;
+        session.SetActiveRegionsEnabled(true);
+        auto calls = std::make_shared<int>(0);
+        subscriber = calls;
+        auto& bus = session.GetSimulationEventBus();
+        bus.subscribe([&session, &at_delivery, calls](const SimulationEvent&) {
+            ++*calls;
+            at_delivery = session.GetSimulationScheduleTraceHash();
+            throw std::runtime_error("Delivery failed");
+        });
+        calls.reset();
+        bus.publish(1, "command", "first");
+        bus.publish(2, "command", "second");
+        EXPECT_EQ(session.TickSimulation(0.0), 0u);
+        EXPECT_EQ(session.GetSimulationScheduleTraceHash(), initial);
+        const auto dt = session.GetSimulationClock().fixed_dt();
+        ASSERT_EQ(session.TickSimulation(2 * dt), 1u);
+        ASSERT_TRUE(session.GetRegionSchedulerFault().has_value());
+        EXPECT_NE(at_delivery, initial);
+        EXPECT_EQ(session.GetSimulationScheduleTraceHash(), at_delivery);
+        EXPECT_EQ(session.TickSimulation(dt), 0u);
+        EXPECT_EQ(session.GetSimulationScheduleTraceHash(), at_delivery);
+        const auto count = subscriber.lock();
+        ASSERT_NE(count, nullptr);
+        EXPECT_EQ(*count, 1);
+    }
+    EXPECT_TRUE(subscriber.expired());
+    const GameSession next;
+    EXPECT_EQ(next.GetSimulationScheduleTraceHash(), initial);
 }
 
 } // namespace

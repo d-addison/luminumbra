@@ -6721,7 +6721,8 @@ std::string ComposeCompositeWorldHash(const std::string& chunk,
     const RuntimeContributor destruction("destruction", runtime.destruction);
     const RuntimeContributor trace_fields(TraceFieldAuthorityContributor::kId,
                                           runtime.trace_fields);
-    AuthorityContributorRegistry contributors;
+    // Extend a copy so the borrowed runtime views never escape this capture.
+    auto contributors = runtime.contributors;
     if (!contributors.Register(containers) || !contributors.Register(destruction) ||
         !contributors.Register(trace_fields)) {
         throw std::logic_error("authority contributor registration refused");
@@ -7618,6 +7619,10 @@ std::uint64_t WorldSaveService::record_compression_count_for_testing() {
 
 std::uint64_t WorldSaveService::chunk_record_decode_count_for_testing() {
     return ChunkRecordDecodeCounter().load(std::memory_order_acquire);
+}
+
+std::uint64_t WorldSaveService::publication_revision() noexcept {
+    return PublicationRevision().load(std::memory_order_relaxed);
 }
 
 SaveWorkCounts WorldSaveService::work_counts() {

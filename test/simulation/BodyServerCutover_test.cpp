@@ -14,6 +14,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -239,6 +240,49 @@ void CheckReconnect(Runner& runner, Peer& rejoin) {
     EXPECT_EQ(commands.begin()->second.control_epoch, 2u);
     EXPECT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
     EXPECT_EQ(Ledger(runner, kControlled).state().velocity_mm_s[0], 4000);
+}
+
+TEST(ServerWorldCommands, QueuedCommandsRunOnTheServerTickAndReportTheirResults) {
+    namespace commands = Luminumbra::Commands;
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Runner runner(Config(root.root_string()));
+    EXPECT_EQ(runner.SubmitCommand("game.mark", commands::Permission::Modify).status,
+              commands::Status::Unavailable);
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    std::vector<std::uint64_t> ticks;
+    commands::Definition mark;
+    mark.name = "game.mark";
+    mark.description = "Record the executing tick";
+    mark.authority = commands::Authority::Authoritative;
+    mark.state = &ticks;
+    mark.execute = [](void* state, const commands::Invocation& invocation) {
+        static_cast<std::vector<std::uint64_t>*>(state)->push_back(invocation.tick);
+        return commands::Result{};
+    };
+    Luminumbra::world::SessionModule module;
+    module.commands.push_back(mark);
+    ASSERT_EQ(runner.Session()->RegisterModule("game", std::move(module)),
+              Luminumbra::world::SessionModuleResult::Ok);
+    EXPECT_EQ(runner.SubmitCommand("game.mark", commands::Permission::ReadOnly).status,
+              commands::Status::Denied);
+    const auto queued = runner.SubmitCommand("game.mark", commands::Permission::Modify);
+    ASSERT_EQ(queued.status, commands::Status::Queued);
+    EXPECT_TRUE(ticks.empty());
+    const auto report = runner.RunFixedTicks(2);
+    ASSERT_EQ(report.ticks_executed, 2u);
+    EXPECT_EQ(ticks, (std::vector<std::uint64_t>{queued.tick}));
+    ASSERT_EQ(report.command_results.size(), 1u);
+    EXPECT_EQ(report.command_results[0].result.status, commands::Status::Ok);
+    EXPECT_EQ(report.command_results[0].result.tick, queued.tick);
+
+    ASSERT_EQ(runner.SubmitCommand("game.mark", commands::Permission::Modify).status,
+              commands::Status::Queued);
+    ASSERT_EQ(runner.Session()->UnregisterModule("game"),
+              Luminumbra::world::SessionModuleResult::Ok);
+    const auto unloaded = runner.RunFixedTicks(1);
+    ASSERT_EQ(unloaded.command_results.size(), 1u);
+    EXPECT_EQ(unloaded.command_results[0].result.status, commands::Status::Unavailable);
+    EXPECT_EQ(ticks.size(), 1u);
 }
 
 void ExerciseHost(bool mixed, bool reverse, std::vector<std::uint64_t>& hashes) {

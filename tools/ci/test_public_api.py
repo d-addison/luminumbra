@@ -54,6 +54,8 @@ class PublicApiCompatibility(unittest.TestCase):
 
     def test_checkout_against_published_snapshot(self):
         self.assertEqual([], gate.check(Inputs(self.files)))
+        self.assertIn("include/luminumbra/modules/AuthorityContributor.h", self.old["headers"])
+        self.assertIn("include/luminumbra/modules/ConfigRegistry.h", self.old["headers"])
         self.assertIn("include/luminumbra/modules/ModuleRegistry.h", self.old["headers"])
         self.assertIn("include/luminumbra/core/SimulationClock.h", self.old["headers"])
         structs = self.old["abi"][api.ABI_HEADER]["structs"]

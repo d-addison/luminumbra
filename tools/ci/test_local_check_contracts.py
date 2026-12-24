@@ -132,6 +132,7 @@ class RegistrationTests(unittest.TestCase):
                 '  set(_result 0)\n'
                 'endmacro()\n' + configure +
                 'if(NOT NETWORK_TEST_GENERATOR STREQUAL "Ninja Multi-Config")\n'
+                '  file(WRITE "${CMAKE_CURRENT_LIST_DIR}/outer-worker-failed" "")\n'
                 '  message(FATAL_ERROR "outer worker failed")\n'
                 'endif()\n', encoding="utf-8")
 
@@ -140,7 +141,11 @@ class RegistrationTests(unittest.TestCase):
                                               *options, "-P", str(wrapper)]
                 result = run_command(invocation)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("outer worker failed", result.stderr)
+                # Both workers share stderr and their text can interleave, so
+                # a marker file identifies the worker that failed.
+                marker = root / "outer-worker-failed"
+                self.assertTrue(marker.is_file(), result.stderr)
+                marker.unlink()
                 captured = []
                 for name in (generator, "Ninja Multi-Config"):
                     record = root / f"{name}.txt"

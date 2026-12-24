@@ -7,6 +7,64 @@
 #include <imgui.h>
 
 namespace Luminumbra::Client::Debug {
+namespace {
+bool ContainsCaseInsensitive(std::string_view text, std::string_view search) {
+    return search.empty() || std::search(text.begin(),
+                                         text.end(),
+                                         search.begin(),
+                                         search.end(),
+                                         [](unsigned char a, unsigned char b) {
+                                             return std::tolower(a) == std::tolower(b);
+                                         }) != text.end();
+}
+
+void RenderLogEntries(const std::vector<DeveloperLogRecord>& records) {
+    if (records.empty())
+        ImGui::TextDisabled("No log entries");
+    for (const auto& record : records) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            record.timestamp.time_since_epoch())
+                            .count();
+        ImGui::Text("%llu / %lld / %d",
+                    static_cast<unsigned long long>(record.sequence),
+                    static_cast<long long>(ms),
+                    static_cast<int>(record.severity));
+        ImGui::TextWrapped("%s", record.message.c_str());
+        if (record.truncated)
+            ImGui::TextDisabled("Message truncated");
+    }
+}
+
+void ApplyCommandCompletion(ImGuiInputTextCallbackData* data,
+                            std::string_view prefix,
+                            const std::vector<std::string>& candidates,
+                            DeveloperLogSink& log) {
+    if (candidates.empty())
+        return;
+    std::string replacement = candidates.front();
+    if (candidates.size() > 1) {
+        const auto shared = std::mismatch(replacement.begin(),
+                                          replacement.end(),
+                                          candidates.back().begin(),
+                                          candidates.back().end());
+        replacement.erase(shared.first, replacement.end());
+        std::string suggestions;
+        for (const auto& match : candidates) {
+            if (suggestions.size() >= DeveloperLogSink::kMessageLimit)
+                break;
+            suggestions += match + "\n";
+        }
+        log.Push(LogSeverity::Info, suggestions);
+    }
+    const auto suffix = static_cast<std::size_t>(data->BufTextLen - data->CursorPos);
+    if (replacement.size() + suffix <= DeveloperCommandRegistry::kInputLimit &&
+        replacement.size() > prefix.size()) {
+        data->DeleteChars(0, data->CursorPos);
+        data->InsertChars(0, replacement.c_str());
+    }
+}
+} // namespace
+
 void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
     m_widgets.DrawVisible(frame, Presentation::PassiveOverlay);
     if (m_open) {
@@ -32,13 +90,7 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                 "##Palette", "Find modules or commands", m_search.data(), m_search.size());
             const std::string search = m_search.data();
             const auto matches = [&](const std::string& text) {
-                return search.empty() || std::search(text.begin(),
-                                                     text.end(),
-                                                     search.begin(),
-                                                     search.end(),
-                                                     [](unsigned char a, unsigned char b) {
-                                                         return std::tolower(a) == std::tolower(b);
-                                                     }) != text.end();
+                return ContainsCaseInsensitive(text, search);
             };
             if (ImGui::BeginChild("Inventory",
                                   ImVec2(0, ImGui::GetWindowHeight() * 0.32f),
@@ -158,25 +210,20 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                 Submit("log clear");
             if (ImGui::BeginChild("Log", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), true)) {
                 const bool follow = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
-                const auto records = m_log->Snapshot(m_minimum);
-                if (records.empty())
-                    ImGui::TextDisabled("No log entries");
-                for (const auto& record : records) {
-                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        record.timestamp.time_since_epoch())
-                                        .count();
-                    ImGui::Text("%llu / %lld / %d",
-                                static_cast<unsigned long long>(record.sequence),
-                                static_cast<long long>(ms),
-                                static_cast<int>(record.severity));
-                    ImGui::TextWrapped("%s", record.message.c_str());
-                }
+                RenderLogEntries(m_log->Snapshot(m_minimum));
                 if (follow)
                     ImGui::SetScrollHereY(1.0f);
             }
             ImGui::EndChild();
-            auto history_callback = [](ImGuiInputTextCallbackData* data) {
+            auto input_callback = [](ImGuiInputTextCallbackData* data) {
                 auto* console = static_cast<DeveloperConsole*>(data->UserData);
+                if (data->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
+                    const std::string_view prefix(data->Buf,
+                                                  static_cast<std::size_t>(data->CursorPos));
+                    ApplyCommandCompletion(
+                        data, prefix, console->Complete(prefix), *console->m_log);
+                    return 0;
+                }
                 const auto line = data->EventKey == ImGuiKey_UpArrow
                                       ? console->m_history.Up(data->Buf)
                                       : console->m_history.Down();
@@ -192,8 +239,9 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                                  m_input.data(),
                                  m_input.size(),
                                  ImGuiInputTextFlags_EnterReturnsTrue |
-                                     ImGuiInputTextFlags_CallbackHistory,
-                                 history_callback,
+                                     ImGuiInputTextFlags_CallbackHistory |
+                                     ImGuiInputTextFlags_CallbackCompletion,
+                                 input_callback,
                                  this)) {
                 Submit(m_input.data());
                 m_input[0] = '\0';

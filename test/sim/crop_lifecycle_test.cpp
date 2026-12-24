@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -357,6 +358,59 @@ TEST(CropLifecycle, SimulationExhaustionPreservesAnnualAndPerennialParents) {
         EXPECT_EQ(allocator.next_persistent_id(),
                   Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit);
     }
+}
+
+TEST(CropLifecycle, TraceRecordsThePassesInExecutionOrder) {
+    using Gate = Luminumbra::world::RegionConsumerGate;
+    const auto run = [](entt::registry& registry, Luminumbra::ExecutionTrace* trace) {
+        Luminumbra::world::ActiveRegionLedger allocator;
+        for (const auto plant : registry.view<C::PlantTag>())
+            registry.emplace<C::SimulationIdentityComponent>(
+                plant, *Luminumbra::simulation::AllocateSimulationIdentity(allocator));
+        return F::RunCropLifecycleOnTick(
+            registry, 7, 99, Gate(Gate::PlantIdentity::Simulation), allocator, trace);
+    };
+    const auto expect = [](const Luminumbra::ExecutionTrace& trace,
+                           std::initializer_list<const char*> passes) {
+        Luminumbra::ExecutionTrace expected;
+        for (const auto* pass : passes)
+            expected.record("pass", "ecology.crops", pass);
+        EXPECT_EQ(trace.hash(), expected.hash());
+    };
+    {
+        entt::registry registry;
+        Luminumbra::ExecutionTrace trace;
+        run(registry, &trace);
+        expect(trace, {"crops.collect"});
+    }
+    {
+        // Ripening continues, so nothing germinates or dies.
+        entt::registry registry;
+        spawnRipe(registry, false, 5, {}, RandomGenome(1));
+        Luminumbra::ExecutionTrace trace;
+        EXPECT_EQ(run(registry, &trace).ripening, 1);
+        expect(trace, {"crops.collect", "crops.ripen"});
+    }
+    {
+        entt::registry registry;
+        spawnRipe(registry, true, 1, {}, RandomGenome(1));
+        Luminumbra::ExecutionTrace trace;
+        EXPECT_EQ(run(registry, &trace).reset, 1);
+        expect(trace, {"crops.collect", "crops.ripen", "crops.germinate"});
+    }
+    entt::registry traced;
+    entt::registry plain;
+    spawnRipe(traced, false, 1, {}, RandomGenome(1));
+    spawnRipe(plain, false, 1, {}, RandomGenome(1));
+    Luminumbra::ExecutionTrace trace;
+    const auto stats = run(traced, &trace);
+    EXPECT_EQ(stats.died, 1);
+    expect(trace, {"crops.collect", "crops.ripen", "crops.germinate", "crops.remove"});
+    // Tracing is observation only.
+    const auto silent = run(plain, nullptr);
+    EXPECT_EQ(silent.died, stats.died);
+    EXPECT_EQ(silent.reseeded, stats.reseeded);
+    EXPECT_EQ(plantCount(plain), plantCount(traced));
 }
 
 void ExpectInvalidOwnedDestinationUnchanged(const Luminumbra::Vec3& position,

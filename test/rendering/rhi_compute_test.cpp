@@ -55,6 +55,20 @@ TEST_F(RhiCompute, LuminanceGeometricMean) {
     ASSERT_NO_FATAL_FAILURE(Consume(meter, &mean, sizeof(mean)));
     EXPECT_NEAR(mean, 2.0f, 0.00001f);
     Capture("luminance.f32", &mean, sizeof(mean));
+    ASSERT_TRUE(meter.history_valid());
+    meter.invalidate_history(HistoryReset::Resize);
+    EXPECT_TRUE(meter.history_valid());
+    ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));
+    meter.invalidate_history(HistoryReset::WorldSwap);
+    EXPECT_FALSE(meter.history_valid());
+    glFinish();
+    const void* stale = nullptr;
+    std::size_t bytes = 0;
+    EXPECT_FALSE(meter.consume(&stale, &bytes));
+    EXPECT_EQ(stale, nullptr);
+    ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));
+    ASSERT_NO_FATAL_FAILURE(Consume(meter, &mean, sizeof(mean)));
+    EXPECT_TRUE(meter.history_valid());
     meter.destroy();
     glDeleteTextures(1, &scene);
 }

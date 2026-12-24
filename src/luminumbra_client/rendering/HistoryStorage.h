@@ -1,6 +1,10 @@
 #pragma once
 
+#include "RenderHistory.h"
+#include "RenderResourceHandles.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -38,11 +42,13 @@ inline std::optional<HistoryBudget> HistoryStorageBound(std::uint32_t width,
     const auto output = std::uint64_t{width} * height;
     const auto render =
         std::uint64_t{HistoryRenderExtent(width, scale)} * HistoryRenderExtent(height, scale);
-    const auto palettes = kHistoryPaletteBytes * instance_cap;
+    const auto palettes = 2 * kHistoryPaletteBytes * instance_cap;
     const auto available = std::numeric_limits<std::uint64_t>::max() - palettes;
-    if (output > available / 16 || render > (available - 16 * output) / 4)
+    // Two output banks, each with RGBA16F color and R32F reversed depth.
+    constexpr std::uint64_t output_bytes = 2 * (8 + 4);
+    if (output > available / output_bytes || render > (available - output_bytes * output) / 4)
         return std::nullopt;
-    return HistoryBudget{4 * render + 16 * output, palettes};
+    return HistoryBudget{4 * render + output_bytes * output, palettes};
 }
 
 // Live storage and lifetime allocation events are independent. Releasing a temporary
@@ -62,45 +68,118 @@ struct HistoryStorage {
     }
 
     bool within(const HistoryBudget& budget) const {
-        return targets <= 3 && texture_bytes <= budget.texture_bytes &&
+        return targets <= 5 && texture_bytes <= budget.texture_bytes &&
                palette_bytes <= budget.palette_bytes;
     }
 };
 
-// A dense prefix describes only the last submission. The cap limits retained poses,
-// never the number of draws. Slots are overwritten only after drawing the pose.
+// The entity value includes the EnTT version. A replacement mesh (including a
+// different joint remap) or skeleton cannot consume the former pose.
+struct PalettePose {
+    Rhi::GeometryHandle geometry{};
+    std::uintptr_t skeleton = 0;
+    glm::mat4 model{1};
+    glm::vec4 morph{};
+};
+
+// Both metadata and palette payload use identical bank/slot addressing. The
+// submitted bank remains immutable until the next normal G-buffer completes.
 class PaletteHistorySlots {
 public:
     struct Slot {
         std::uint32_t entity;
         std::uint32_t joints;
+        PalettePose pose;
+        std::uint64_t offset;
     };
 
     void reserve(std::uint32_t cap) {
-        slots_.reserve(cap);
+        for (auto& bank : banks_)
+            bank.reserve(cap);
         cap_ = cap;
         clear();
     }
 
-    void clear() {
-        slots_.clear();
+    void clear(HistoryReset reason = HistoryReset::DeviceReset) {
+        clock_.reset(reason);
+        for (auto& bank : banks_)
+            bank.clear();
+        write_ = 0;
+        replay_.reset();
+        pending_.reset();
     }
 
-    std::optional<std::uint64_t> append(std::uint32_t entity, std::span<const float> palette) {
-        if (slots_.size() >= cap_ || palette.empty() || palette.size() % 16 != 0 ||
+    void begin() {
+        banks_[write_].clear();
+        replay_.reset();
+        pending_ = clock_.next_write();
+    }
+
+    bool publish() {
+        if (!pending_)
+            return false;
+        const auto key = *pending_;
+        pending_.reset();
+        replay_ = clock_.read(HistoryResource::Motion);
+        HistoryWrites planes;
+        planes.set(static_cast<std::size_t>(HistoryResource::Motion));
+        if (!clock_.publish(key, planes))
+            return false;
+        write_ ^= 1u;
+        return true;
+    }
+
+    HistoryState state() const {
+        return clock_.state(HistoryResource::Motion);
+    }
+
+    HistoryKey next_write() const {
+        return clock_.next_write();
+    }
+
+    std::optional<HistoryKey> previous(bool frozen) const {
+        return frozen ? replay_ : clock_.read(HistoryResource::Motion);
+    }
+
+    const Slot* find(std::uint32_t entity,
+                     Rhi::GeometryHandle geometry,
+                     std::uintptr_t skeleton,
+                     std::uint32_t joints,
+                     bool frozen) const {
+        if (!previous(frozen))
+            return nullptr;
+        const auto& bank = banks_[frozen ? write_ : 1 - write_];
+        for (const auto& slot : bank) {
+            if (slot.entity == entity && slot.pose.geometry == geometry &&
+                slot.pose.skeleton == skeleton && slot.joints == joints)
+                return &slot;
+        }
+        return nullptr;
+    }
+
+    std::optional<std::uint64_t>
+    append(std::uint32_t entity, std::span<const float> palette, const PalettePose& pose = {}) {
+        if (!pending_)
+            begin();
+        auto& bank = banks_[write_];
+        if (bank.size() >= cap_ || palette.empty() || palette.size() % 16 != 0 ||
             palette.size_bytes() > kHistoryPaletteBytes)
             return std::nullopt;
-        const auto offset = kHistoryPaletteBytes * slots_.size();
-        slots_.push_back({entity, static_cast<std::uint32_t>(palette.size() / 16)});
+        const auto offset = kHistoryPaletteBytes * (write_ * cap_ + bank.size());
+        bank.push_back({entity, static_cast<std::uint32_t>(palette.size() / 16), pose, offset});
         return offset;
     }
 
     std::span<const Slot> slots() const {
-        return slots_;
+        const bool completed = !pending_ && clock_.read(HistoryResource::Motion).has_value();
+        return banks_[completed ? 1 - write_ : write_];
     }
 
 private:
-    std::vector<Slot> slots_;
+    RenderHistory clock_{1};
+    std::optional<HistoryKey> pending_, replay_;
+    std::array<std::vector<Slot>, 2> banks_;
+    std::size_t write_ = 0;
     std::uint32_t cap_ = 0;
 };
 

@@ -52,6 +52,7 @@
 #include <unistd.h>
 #endif
 
+#include "app/GameScreens.h"
 #include "app/RuntimeStateRecorder.h"
 #include "audio/MiniaudioManager.h"
 #include "audio/NullAudioManager.h"
@@ -607,6 +608,86 @@ private:
     Luminumbra::Client::Rml_UIManager& m_ui;
 };
 
+TEST(UiSmokeTest, EngineOnlyMountedScreensDispatchAndRestoreOrigin) {
+    using namespace Luminumbra::Client;
+    const Luminumbra::TestSupport::ScopedTempFile temporary("ui-panel-", ".rml");
+    const auto root = temporary.Path().parent_path();
+    {
+        std::ofstream panel(root / "panel.rml");
+        panel << R"(<rml><head><title>Tools</title>
+            <link type="text/rcss" href="panel.rcss"/></head>
+            <body id="tools_body"><button id="open" data-screen="details">Open</button>
+            <button id="apply_settings_btn" data-ui-action="inspect" data-value="sample">
+            Inspect</button></body></rml>)";
+        std::ofstream style(root / "panel.rcss");
+        style << "#tools_body { color: #123456; }";
+        std::ofstream details(root / "details.rml");
+        details << R"(<rml><head><title>Details</title></head>
+            <body id="details_body"><input type="text" id="query"/></body></rml>)";
+        ASSERT_TRUE(panel && style && details);
+    }
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RmlUiManager ui(SourceRoot().string());
+    EXPECT_TRUE(ui.Screens().List().empty());
+    EXPECT_EQ(ui.SettingsAccess().read("missing"), UI::Value(false));
+    ASSERT_TRUE(ui.Documents().RegisterMount("tools", root));
+    Debug::WidgetDef panel;
+    panel.id = "home";
+    panel.first_focus = "open";
+    panel.elements = {"open", "apply_settings_btn"};
+    ASSERT_TRUE(ui.Documents().RegisterScreen(std::move(panel), "tools", "panel.rml"));
+    LumUiScreenDesc details{};
+    details.struct_size = sizeof(details);
+    details.id = {"details", 7};
+    details.mount = {"tools", 5};
+    details.document = {"details.rml", 11};
+    details.first_focus = {"query", 5};
+    const auto registrar = ui.Documents().Registrar();
+    ASSERT_EQ(registrar.register_screen(registrar.host, &details), LUM_STATUS_OK);
+    ui.Init(gl.window(), nullptr);
+    const ScopedUiShutdown shutdown(ui);
+    ASSERT_NE(ui.GetContext(), nullptr);
+    ui.RequestLoadDocument("main_menu.rml");
+    ui.Update();
+    EXPECT_EQ(ui.document_generation(), 0u);
+    auto* body = LoadDocumentAndFind(ui, "home", "tools_body");
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(body->GetComputedValues().color().green, 0x34);
+    ASSERT_NE(ui.HostedElement("open"), nullptr);
+    EXPECT_EQ(ui.GetContext()->GetFocusElement(), ui.HostedElement("open"));
+    constexpr UI::ActionKey<UI::ButtonCallback> inspect{"inspect"};
+    int calls = 0;
+    ASSERT_TRUE(ui.Actions().Register(inspect, [&](const UI::ButtonEvent& event) {
+        EXPECT_EQ(event.screen, "home");
+        EXPECT_EQ(event.element, "apply_settings_btn");
+        EXPECT_EQ(event.value, "sample");
+        ++calls;
+    }));
+    ASSERT_NO_FATAL_FAILURE(ClickAndUpdate(ui, ui.HostedElement("apply_settings_btn")));
+    EXPECT_EQ(calls, 1);
+    ASSERT_NO_FATAL_FAILURE(ClickAndUpdate(ui, ui.HostedElement("open")));
+    EXPECT_TRUE(ui.HasTextInputFocus());
+    EXPECT_EQ(ui.HostedElement("open"), nullptr);
+    RmlUiManager::KeyCallback(gl.window(), GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+    ui.Update();
+    ASSERT_NE(ui.HostedElement("open"), nullptr);
+    EXPECT_EQ(ui.GetContext()->GetFocusElement(), ui.HostedElement("open"));
+    EXPECT_FALSE(ui.HasTextInputFocus());
+    ASSERT_TRUE(ui.Actions().Remove(inspect));
+    ASSERT_NO_FATAL_FAILURE(ClickAndUpdate(ui, ui.HostedElement("apply_settings_btn")));
+    EXPECT_EQ(calls, 1);
+    ASSERT_TRUE(ui.Actions().Register(inspect, [&](const UI::ButtonEvent&) { ++calls; }));
+    ui.ReloadActiveDocument();
+    ui.Update();
+    ASSERT_NO_FATAL_FAILURE(ClickAndUpdate(ui, ui.HostedElement("apply_settings_btn")));
+    EXPECT_EQ(calls, 2);
+    ui.Shutdown();
+    EXPECT_TRUE(ui.Screens().List().empty());
+    EXPECT_FALSE(ui.Actions().Find(inspect));
+    EXPECT_FALSE(ui.Back());
+}
+
 TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
     // Compare the same transition tick independently of shader startup and host speed.
     struct RestoreClock {
@@ -623,6 +704,7 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
     const fs::path source_root = SourceRoot();
     const fs::path capture_root = ArtifactRoot() / "screenshots";
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     const ScopedUiShutdown shutdown(ui);
     ASSERT_NE(ui.GetContext(), nullptr);
@@ -1022,6 +1104,7 @@ void CaptureTheme(const std::string& theme, int width, int height, float scale =
         }
         return catalog;
     });
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(gl.window(), nullptr);
     const ScopedUiShutdown shutdown(ui);
     ASSERT_NE(ui.GetContext(), nullptr);
@@ -1155,6 +1238,7 @@ TEST(UiSmokeTest, ThemeSwitchPreservesDocumentAndChangesComputedPalette) {
     if (!gl.ready())
         GTEST_SKIP() << gl.error();
     Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(gl.window(), nullptr);
     const ScopedUiShutdown shutdown(ui);
     auto* doc = LoadDocumentAndFind(ui, "main_menu.rml", "main_menu");
@@ -1213,6 +1297,7 @@ TEST(UiSmokeTest, AccessibilityThemeMotionCheckpointAndToastLifetime) {
         return true;
     };
     ui.SetSettingsBridge(std::move(bridge));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(gl.window(), nullptr);
     const ScopedUiShutdown shutdown(ui);
     auto* menu = LoadDocumentAndFind(ui, "main_menu.rml", "main_menu");
@@ -1269,6 +1354,7 @@ TEST(UiSmokeTest, LargePhotoReadoutsFitLiveLensRange) {
         return 1.5f;
     };
     ui.SetSettingsBridge(std::move(bridge));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(gl.window(), nullptr);
     const ScopedUiShutdown shutdown(ui);
     auto* doc = LoadDocumentAndFind(ui, "photo_mode.rml", "photo_mode");
@@ -1626,6 +1712,7 @@ TEST(UiSmokeTest, LayoutIncludesVisibleDocumentsDirectTextClipsAndTree) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     // Shut RmlUi down before its interfaces and the GL context, even on ASSERT failure.
     const ScopedUiShutdown shutdown(ui);
@@ -1768,6 +1855,7 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
     fs::create_directories(ArtifactRoot());
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -2023,6 +2111,7 @@ TEST(UiSmokeTest, AuthoredMenuInteractionsNavigateAndInvokeCallbacks) {
     fs::create_directories(ArtifactRoot());
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -2131,6 +2220,7 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
 
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -2351,6 +2441,7 @@ TEST(UiSmokeTest, TexturePoolOverlayTracksLivePreference) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
     bool enabled = false;
@@ -2381,6 +2472,7 @@ TEST(UiSmokeTest, GraphicsControlsUseOneBridgeAndShowSessionValuesAndFailures) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
     GraphicsSettingsState state({}, {{"render_scale", 0.67}});
@@ -2493,6 +2585,7 @@ TEST(UiSmokeTest, BackdropClassesFollowLiveQualityAndNewDocumentsWithoutCompound
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ui.SetSavedWorldList(SavedWorldFixture);
     for (const auto quality : {UiBlurQuality::Off,
@@ -2616,6 +2709,7 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     App::RuntimeStateRecorder recorder(config, camera);
     recorder.bind_audio_acceptance(audio_owner, settings_config, ui_owner, false);
     EXPECT_FALSE(recorder.audio_controls_changed());
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), &audio);
     ASSERT_NE(ui.GetContext(), nullptr);
     EXPECT_EQ(ui.AudioControlsState().present, 0u);
@@ -2707,6 +2801,7 @@ TEST(UiSmokeTest, RedesignedControlsAreFunctional) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -2907,6 +3002,7 @@ TEST(UiSmokeTest, CreateThenBackInOneEventPumpCancelsBeforeOpeningWorld) {
     ASSERT_TRUE(context.ready()) << context.error();
     Luminumbra::Client::WorldEntry<std::string> entry;
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
     ui.SetNavigationAwayCallback([&] { entry.cancel_input(true); });
@@ -2963,6 +3059,7 @@ TEST(UiSmokeTest, SaveAndListUserPresetsAreFunctional) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -3039,6 +3136,7 @@ TEST(UiSmokeTest, PauseMenuActionsAndNavigationAreFunctional) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -3085,6 +3183,7 @@ TEST(UiSmokeTest, GalleryBackNavigationAndContentArePresent) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
     const fs::path fixtures = source_root / "data" / "ui" / "fixtures" / "captures";
@@ -3173,6 +3272,7 @@ void CheckCaptureGalleryContentPolicy() {
     const HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     Luminumbra::Client::Rml_UIManager ui(root.path().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
     auto inspect = [&](std::size_t expected_cards, std::size_t expected_favorites) {
@@ -3435,6 +3535,7 @@ TEST(UiSmokeTest, WorldSelectEmptyGuardAndHotReload) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -3526,6 +3627,7 @@ TEST(UiSmokeTest, UserPresetDeleteRenameAndOverwriteConfirmAreFunctional) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -3711,6 +3813,7 @@ TEST(UiSmokeTest, UserPresetNamesRemainLiteralInChipsAndConfirmationLabels) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -3825,6 +3928,7 @@ TEST(UiSmokeTest, DestroyedComponentReceivesNoPropertyMutations) {
 
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -4179,6 +4283,7 @@ TEST(UiSmokeTest, SemanticKnobsSeedDriveCallbackAndPreview) {
     }
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 

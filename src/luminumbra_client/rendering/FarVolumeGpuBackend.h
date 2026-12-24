@@ -3,10 +3,12 @@
 #include "FarVolumeUpload.h"
 #include "FarWorldOwnership.h"
 #include "FarWorldSelection.h"
+#include "FarWorldTerrainCoverage.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace Luminumbra::Rendering {
 
@@ -38,6 +40,7 @@ struct FarDrawRecordValues {
     std::array<std::array<float, 2>, 4> child_local_y_spans{};
     std::int32_t arrival_eligible = 0;
     std::array<float, 4> tier_values{};
+    std::optional<FarVolumeRenderBounds> bounds{};
 };
 
 inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& command) noexcept {
@@ -230,6 +233,8 @@ bool CheckFarVolumeGpuSizes(std::uint64_t vertex_count,
                             FarVolumeGpuSizes& sizes,
                             std::uint64_t vertex_size = sizeof(FarTileVertex)) noexcept;
 
+FarSunTile BuildFarSunTile(const FarVolumeRenderMesh& mesh) noexcept;
+
 // A pool slot or one VAO, VBO and EBO, owned even on partial creation.
 // bytes() reports logical buffer stores, excluding driver overhead/physical VRAM.
 // Pool alignment padding is uncharged: the pool is one fixed, bounded,
@@ -265,6 +270,9 @@ public:
     const auto& bounds() const noexcept {
         return bounds_;
     }
+    const std::shared_ptr<const FarSunTile>& sun_tile() const noexcept {
+        return sun_tile_;
+    }
     bool pooled() const noexcept {
         return pooled_;
     }
@@ -277,14 +285,17 @@ private:
                                                                       FarVolumeGpuDriver&);
     FarVolumeGlAllocation(FarVolumeGpuDriver& driver,
                           FarVolumeGpuSizes sizes,
-                          const std::optional<FarVolumeRenderBounds>& bounds) noexcept
+                          const FarVolumeRenderMesh& mesh)
         : driver_(driver)
         , sizes_(sizes)
-        , bounds_(bounds) {}
+        , bounds_(mesh.bounds)
+        , sun_tile_(mesh.terrain_indices ? std::make_shared<const FarSunTile>(BuildFarSunTile(mesh))
+                                         : nullptr) {}
 
     FarVolumeGpuDriver& driver_;
     FarVolumeGpuSizes sizes_;
     std::optional<FarVolumeRenderBounds> bounds_;
+    std::shared_ptr<const FarSunTile> sun_tile_;
     FarVolumePoolSlot slot_;
     bool pooled_ = false;
     std::uint32_t vao_ = 0, vbo_ = 0, ebo_ = 0;
@@ -327,10 +338,10 @@ public:
             if (!prepare_(command))
                 return false;
             std::uint32_t index = 0;
-            if (!driver_.AppendFarDrawRecord(allocation.pool_slot(),
-                                             MakeFarDrawRecordValues(command),
-                                             command.index_count,
-                                             index))
+            auto values = MakeFarDrawRecordValues(command);
+            values.bounds = allocation.bounds();
+            if (!driver_.AppendFarDrawRecord(
+                    allocation.pool_slot(), values, command.index_count, index))
                 return false;
             ++count_;
             return true;
