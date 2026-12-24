@@ -1891,10 +1891,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 4778,
+      "bytes": 4904,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_canopy.py",
-      "sha256": "b807ae338443e2fa20c1f02850037536603d2404acbfce42a1cb4759b077e101",
+      "sha256": "b53dcc126eae78db9126ee58061da115df6307545c3be2e17ee5106989b57132",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1965,6 +1965,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/vignette_sets.json",
       "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 13144,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/world_kit.py",
+      "sha256": "e148420ac1867d2973478da214c677b7b5d4cd0a00b816e1864366165fc85da6",
       "source": "Luminumbra test fixtures"
     },
     {

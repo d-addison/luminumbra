@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../ModelDetail.h"
+#include "../StaticTemporalView.h"
 #include "../TexturePool.h"
 #include "../rhi/StaticDraw.h"
 #include "PassDepthState.h"
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace Luminumbra::Rendering {
 class RenderView;
@@ -17,6 +19,7 @@ struct GBuffer;
 
 struct StaticDrawStats {
     std::size_t draws = 0, indices = 0;
+    std::size_t culled = 0; // Opaque draws outside the view, when the caller asks for culling.
     std::size_t uploaded_meshes = 0, uploaded_textures = 0;
     std::size_t updated_instances = 0;
     TextureResidency residency{};
@@ -43,6 +46,8 @@ struct StaticCallerState {
     std::uint64_t world_tick = 0;
     TexturePoolConfig texture_pool{};
     bool replay = false;
+    std::optional<StaticTemporalView> temporal{};
+    bool frustum_cull = false; // World placements skip off-screen draws. Inspection draws all.
 };
 
 // Production material-aware static geometry stage. Draws into the existing

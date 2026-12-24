@@ -1,0 +1,378 @@
+#include "app/WorldKits.h"
+
+#include "../support/UniqueTempPath.h"
+#include "luminumbra_common/world/BiomeTable.h"
+#include "rendering/GroundCover.h"
+#include "rendering/ModelDetail.h"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <set>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace Luminumbra;
+using namespace Luminumbra::Client::App;
+using Json = nlohmann::json;
+
+const fs::path kSource = LUMINUMBRA_SOURCE_ROOT;
+const fs::path kFixture = WORLD_KIT_FIXTURE;
+constexpr char kPins[] = "config/game-asset-packs.json";
+
+Json ReadJson(const fs::path& path) {
+    return Json::parse(std::ifstream(path));
+}
+
+void WriteJson(const fs::path& path, const Json& value) {
+    std::ofstream(path, std::ios::binary) << value.dump();
+}
+
+WorldKitContent Load(const fs::path& root = kFixture) {
+    return LoadWorldKits(InstalledKitPacks(root), kSource / "data/common");
+}
+
+// The loaded content is immutable, so every read-only test shares one load.
+const WorldKitContent& Content() {
+    static const auto content = Load();
+    return content;
+}
+
+WorldKitContent::Model Rock(const std::string& part) {
+    for (const auto& model : Content().rocks)
+        if (model->part == part)
+            return model;
+    throw std::runtime_error("missing rock " + part);
+}
+
+bool AnyMaterial(const Rendering::KitModel& model,
+                 const std::function<bool(const Rendering::StaticMaterial&)>& test) {
+    // Every level must keep the finish, or it would change with the distance.
+    for (const auto& level : model.levels) {
+        bool found = false;
+        for (const auto& draw : level.draws->draws)
+            found = found || test(*draw.material);
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
+std::string Refusal(const std::function<void()>& run) {
+    try {
+        run();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+Rendering::KitSite Site(std::uint64_t id, WorldKitContent::Model model, glm::dvec3 ground) {
+    Rendering::KitSite site;
+    site.id = id;
+    site.model = std::move(model);
+    site.ground = ground;
+    return site;
+}
+
+const auto kView = Rendering::LodView::FromProjection(1080, 1.7320508f);
+
+TEST(WorldKits, AMissingPackIsNormalAndLeavesEverythingGenerated) {
+    const auto root = TestSupport::CreateUniqueTempDirectory("luminumbra-world-kits-");
+    EXPECT_TRUE(InstalledKitPacks(root).empty());
+    WorldKits kits;
+    EXPECT_EQ(kits.Load(root), "");
+    EXPECT_FALSE(kits.HasDraws());
+    EXPECT_EQ(kits.Cover(), nullptr);
+    EXPECT_FALSE(kits.Content().trees);
+    EXPECT_FALSE(kits.PlaceRock({1, 2, 3}));
+    EXPECT_EQ(kits.Draws(kView, {}), nullptr);
+    fs::remove_all(root);
+}
+
+TEST(WorldKits, TheInstalledPackSuppliesCoverTreesAndRocks) {
+    const auto packs = InstalledKitPacks(kFixture);
+    ASSERT_EQ(packs.size(), 1u);
+    EXPECT_EQ(packs[0].id, "kit-fixture");
+    const auto& content = Content();
+    ASSERT_TRUE(content.cover);
+    EXPECT_EQ(content.cover->kitId, "atlas");
+
+    // Fern and tuft have a chain that reaches the budget, with and without wind data.
+    for (const char* part : {"fern", "fern_b", "fern_c", "fern_d", "tuft", "tuft_b", "tuft_c"})
+        EXPECT_TRUE(content.plants.contains(part)) << part;
+    EXPECT_EQ(content.plants.at("fern")->levels.size(), 4u);
+    EXPECT_GT(content.plants.at("fern")->levels.front().triangles, 10000u);
+    // The one-LOD cactus stays over it, so its cards remain and a notice says why.
+    EXPECT_FALSE(content.plants.contains("cactus"));
+    const auto noticed = [&](const std::string& text) {
+        return std::ranges::any_of(content.notices, [&](const auto& notice) {
+            return notice.find(text) != std::string::npos;
+        });
+    };
+    EXPECT_TRUE(noticed("part cactus shows only as ground cover cards"));
+    EXPECT_TRUE(noticed("no part moss for moss"));
+
+    ASSERT_TRUE(content.trees);
+    ASSERT_EQ(content.trees->variants.size(), 1u);
+    EXPECT_EQ(content.trees->anchor, "fixture_oak");
+    EXPECT_TRUE(content.trees->variants[0].sound.soundId.empty());
+    EXPECT_EQ(content.rocks.size(), 6u);
+    for (const auto& rock : content.rocks) {
+        EXPECT_LE(rock->levels.back().triangles, Rendering::kMaxTrianglesPerVisibleInstance);
+        EXPECT_GT(rock->height, 0) << rock->part;
+    }
+}
+
+TEST(WorldKits, RocksKeepTheirFinishesAtEveryLevel) {
+    using Rendering::StaticMaterial;
+    const StaticMaterial plain;
+    const auto boulder = Rock("boulder");
+    EXPECT_FALSE(AnyMaterial(*boulder, [](const auto& m) { return m.glass || m.library; }));
+    EXPECT_TRUE(AnyMaterial(*Rock("wax_rock"),
+                            [&](const auto& m) { return m.finish.kind != plain.finish.kind; }));
+    EXPECT_TRUE(AnyMaterial(*Rock("glass_rock"), [](const auto& m) {
+        return m.alpha_mode == Rendering::StaticAlphaMode::Blend;
+    }));
+    EXPECT_TRUE(AnyMaterial(*Rock("ember_rock"), [](const auto& m) {
+        return m.emissive_strength == 4 && m.emissive[0] > 0;
+    }));
+    EXPECT_TRUE(AnyMaterial(*Rock("log"), [](const auto& m) { return m.library != nullptr; }));
+    // The geode carries an authored light on its glowing material.
+    EXPECT_TRUE(AnyMaterial(*Rock("geode"), [](const auto& m) { return m.landmark_radius > 0; }));
+    EXPECT_FALSE(AnyMaterial(*boulder, [](const auto& m) { return m.landmark_radius > 0; }));
+}
+
+TEST(WorldKits, CoverUsesEveryKitVariantAndPlantsStandOnTheirCards) {
+    const auto biomes = World::BiomeTable::Load(kSource / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(biomes.ok());
+    const auto palette = ReadJson(kSource / "data/common/foliage/scatter_set.json");
+    const auto cover =
+        Rendering::GroundCover::Compile(palette, &biomes, 42, std::nullopt, &*Content().cover);
+    std::set<std::string> parts;
+    std::size_t fern = 0;
+    for (std::size_t i = 0; i < cover.cards.size(); ++i) {
+        parts.insert(cover.cards[i].part);
+        if (cover.cards[i].part == "fern_d")
+            fern = i;
+    }
+    for (const char* part : {"fern", "fern_b", "fern_c", "fern_d", "tuft_c", "cactus_c"})
+        EXPECT_TRUE(parts.contains(part)) << part;
+
+    Rendering::FoliageScatterInput column;
+    column.density = 1;
+    const Rendering::FoliagePlacement placement(column, &cover, 1);
+    std::vector<glm::vec4> samples(Rendering::FoliagePlacement::kCandidates);
+    // Every other plant slot is rejected, whatever phase this column starts at.
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (i / kPlantStride % 2 != 0)
+            continue;
+        samples[i] = {static_cast<float>(i), 7, 3, static_cast<float>(fern + 1)};
+    }
+    const auto sites = KitPlantSites(placement, samples, Content().plants);
+    ASSERT_FALSE(sites.empty());
+    EXPECT_LE(sites.size(), samples.size() / kPlantStride + 1);
+    for (const auto& site : sites) {
+        EXPECT_EQ(site.model->part, "fern_d");
+        EXPECT_EQ(site.ground.y, 7);
+        // Only an accepted candidate grows a plant.
+        EXPECT_EQ(samples[static_cast<std::size_t>(site.ground.x)].w, static_cast<float>(fern + 1));
+    }
+    const auto again = KitPlantSites(placement, samples, Content().plants);
+    ASSERT_EQ(again.size(), sites.size());
+    for (std::size_t i = 0; i < sites.size(); ++i) {
+        EXPECT_EQ(again[i].id, sites[i].id);
+        EXPECT_EQ(again[i].yaw, sites[i].yaw);
+    }
+    EXPECT_TRUE(KitPlantSites(placement, samples, {}).empty());
+}
+
+TEST(WorldKits, RocksReplaceAStableShareOfTheScatter) {
+    const auto run = [] {
+        WorldKits kits;
+        kits.Adopt(Content());
+        std::vector<int> replaced;
+        for (int i = 0; i < 4000; ++i)
+            if (kits.PlaceRock({i * 1.5f, 10, i * -0.75f}))
+                replaced.push_back(i);
+        return replaced;
+    };
+    const auto first = run();
+    EXPECT_EQ(first, run());
+    // One in four, within a tenth.
+    EXPECT_GT(first.size(), 900u);
+    EXPECT_LT(first.size(), 1100u);
+
+    WorldKits kits;
+    kits.Adopt(Content());
+    ASSERT_TRUE(kits.HasDraws());
+    int placed = 0;
+    for (int i = 0; i < 40; ++i)
+        placed += kits.PlaceRock({static_cast<float>(i), 10, 0});
+    ASSERT_GT(placed, 0);
+    const auto draws = kits.Draws(kView, {0, 12, 0});
+    ASSERT_TRUE(draws);
+    EXPECT_EQ(kits.Stats().sites, static_cast<std::size_t>(placed));
+    std::set<std::string> ids;
+    for (const auto& draw : draws->draws)
+        ids.insert(draw.key.instance_id);
+    EXPECT_EQ(ids.size(), static_cast<std::size_t>(placed));
+    // Streaming the same cell out and in again gives the same rocks, once each.
+    for (int i = 0; i < 40; ++i)
+        kits.PlaceRock({static_cast<float>(i), 10, 0});
+    EXPECT_EQ(kits.Draws(kView, {0, 12, 0}), draws);
+    for (int i = 0; i < 40; ++i)
+        kits.RemoveRock({static_cast<float>(i), 10, 0});
+    EXPECT_EQ(kits.Draws(kView, {0, 12, 0}), nullptr);
+    for (int i = 0; i < 40; ++i)
+        kits.PlaceRock({static_cast<float>(i), 10, 0});
+    ASSERT_NE(kits.Draws(kView, {0, 12, 0}), nullptr);
+    EXPECT_EQ(kits.Stats().sites, static_cast<std::size_t>(placed));
+    EXPECT_EQ(kits.Draws(kView, {5000, 12, 0}), nullptr);
+    EXPECT_NE(kits.Draws(kView, {0, 12, 0}), nullptr);
+    kits.ResetWorld();
+    EXPECT_EQ(kits.Draws(kView, {0, 12, 0}), nullptr);
+}
+
+TEST(WorldKitDraws, SitesRestOnTheGroundAndLoseDetailWithDistance) {
+    using namespace Rendering;
+    const auto boulder = Rock("boulder");
+    WorldKitDraws draws;
+    auto site = Site(1, boulder, {4, 20, 6});
+    site.sink = .25;
+    site.scale = 2;
+    draws.SetSites(KitChannel::Rock, {200, 8}, {site});
+    std::size_t before = std::numeric_limits<std::size_t>::max();
+    for (const double distance : {2., 30., 150.}) {
+        const auto snapshot = draws.Select(kView, {4 + distance, 20, 6});
+        ASSERT_TRUE(snapshot);
+        EXPECT_LE(draws.Stats().triangles, before);
+        before = draws.Stats().triangles;
+        double low = 1e9;
+        for (const auto& draw : snapshot->draws)
+            low = std::min(low, draw.world_bounds.minimum[1]);
+        EXPECT_NEAR(low, 19.75, .1);
+    }
+    EXPECT_EQ(before, boulder->levels.back().triangles);
+    EXPECT_EQ(draws.Select(kView, {4 + 201, 20, 6}), nullptr);
+}
+
+TEST(WorldKitDraws, ACrowdStaysWithinTheAverageTriangleBudgetNearestFirst) {
+    using namespace Rendering;
+    const auto fern = Content().plants.at("fern");
+    std::vector<KitSite> sites;
+    for (std::uint64_t i = 0; i < 100; ++i)
+        sites.push_back(Site(i, fern, {static_cast<double>(i) * .1, 0, 0}));
+    WorldKitDraws draws;
+    draws.SetSites(KitChannel::Plant, {40, 60}, sites);
+    const auto first = draws.Select(kView, {0, 1, 0});
+    ASSERT_TRUE(first);
+    EXPECT_EQ(draws.Stats().sites, 60u); // The count limit keeps the nearest sixty.
+    EXPECT_GT(draws.Stats().demoted, 0u);
+    EXPECT_LE(draws.Stats().triangles, kMaxTrianglesPerVisibleInstance * 60);
+    // The nearest plant keeps more detail than the farthest one.
+    EXPECT_GT(first->draws.front().mesh->indices.size(), first->draws.back().mesh->indices.size());
+    // A still camera reuses the snapshot, and so does the same set again.
+    EXPECT_EQ(draws.Select(kView, {.2, 1, 0}), first);
+    draws.SetSites(KitChannel::Plant, {40, 60}, sites);
+    EXPECT_EQ(draws.Select(kView, {0, 1, 0}), first);
+
+    sites.push_back(sites.front());
+    EXPECT_THROW(draws.SetSites(KitChannel::Plant, {40, 60}, sites), std::invalid_argument);
+}
+
+// Each case gets its own copy of the staged pack, changed and pinned again.
+class WorldKitRefusal : public ::testing::Test {
+protected:
+    fs::path root = TestSupport::CreateUniqueTempDirectory("luminumbra-world-kits-");
+    fs::path pack = root / "game-assets/kits/fixture/1.0.0";
+
+    void SetUp() override {
+        fs::copy(kFixture, root, fs::copy_options::recursive);
+    }
+    void TearDown() override {
+        std::error_code error;
+        fs::remove_all(root, error);
+    }
+    void Repin(const std::string& relative) {
+        auto pins = ReadJson(root / kPins);
+        for (auto& file : pins["packs"]["kit-fixture"]["files"]) {
+            if (file["path"] != relative)
+                continue;
+            file["size"] = fs::file_size(pack / relative);
+            file["sha256"] = AssetFileSha256(pack / relative);
+            WriteJson(root / kPins, pins);
+            return;
+        }
+        FAIL() << relative;
+    }
+    std::string RefuseKit(const std::function<void(Json&)>& change) {
+        auto kit = ReadJson(pack / "kit.json");
+        change(kit);
+        WriteJson(pack / "kit.json", kit);
+        Repin("kit.json");
+        return Refusal([&] { Load(root); });
+    }
+    static void Has(const std::string& message, const std::string& text) {
+        EXPECT_NE(message.find(text), std::string::npos) << message;
+    }
+};
+
+TEST_F(WorldKitRefusal, ADamagedMissingOrUnlistedFileNamesTheRepair) {
+    std::ofstream(pack / "kit.json", std::ios::app) << ' ';
+    const auto damaged = Refusal([&] { InstalledKitPacks(root); });
+    Has(damaged, "Invalid kit pack kit-fixture");
+    Has(damaged, "acquire.py --pack kit-fixture --repair");
+    // World entry reports the same text and keeps the generated content.
+    WorldKits kits;
+    EXPECT_EQ(kits.Load(root), damaged);
+    EXPECT_FALSE(kits.HasDraws());
+    EXPECT_EQ(kits.Cover(), nullptr);
+
+    fs::copy_file(kFixture / fs::relative(pack, root) / "kit.json",
+                  pack / "kit.json",
+                  fs::copy_options::overwrite_existing);
+    EXPECT_EQ(InstalledKitPacks(root).size(), 1u);
+    std::ofstream(pack / "library/extra.glb") << "x";
+    Has(Refusal([&] { InstalledKitPacks(root); }),
+        "Unexpected file in the pack: library/extra.glb");
+    fs::remove(pack / "library/extra.glb");
+    fs::remove(pack / "trees/oak/canopy.json");
+    Has(Refusal([&] { InstalledKitPacks(root); }), "Invalid kit pack kit-fixture");
+
+    fs::remove_all(pack);
+    EXPECT_TRUE(InstalledKitPacks(root).empty());
+}
+
+TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {
+    const auto original = ReadJson(pack / "kit.json");
+    const auto refuse = [&](const std::function<void(Json&)>& change) {
+        return RefuseKit([&](Json& kit) {
+            kit = original;
+            change(kit);
+        });
+    };
+    EXPECT_EQ(refuse([](Json&) {}), "");
+    const auto wrong = refuse([](Json& kit) { kit["cover"]["bundle"] = "rocks-v1"; });
+    Has(wrong, "Kit pack kit-fixture was refused");
+    Has(wrong, "the ground cover kit is fixture_rocks, but the biomes use atlas");
+    Has(refuse([](Json& kit) { kit["cover"]["bundle"] = "other-v1"; }), "other-v1 is not in this");
+    Has(refuse([](Json& kit) { kit["schema"] = "luminumbra.world_kit.v2"; }), "unknown kit.json");
+    // Later placement kinds are refused until the engine can place them.
+    EXPECT_NE(refuse([](Json& kit) { kit["caves"] = {{"bundle", "rocks-v1"}}; }), "");
+    EXPECT_NE(
+        refuse([](Json& kit) { kit.erase("cover"), kit.erase("canopy"), kit.erase("rocks"); }), "");
+    EXPECT_NE(refuse([](Json& kit) { kit["canopy"]["trees"][0]["sha256"] = std::string(64, '0'); }),
+              "");
+    EXPECT_NE(refuse([](Json& kit) { kit["canopy"]["trees"][0]["directory"] = "../oak"; }), "");
+    Has(refuse([](Json& kit) { kit["canopy"]["anchor"] = "elm"; }), "is not in elm");
+    Has(refuse([](Json& kit) { kit["rocks"]["parts"][0] = "cliff"; }), "rock cliff is not a prop");
+    Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["hum"] = "x"; }), "hum");
+    Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["masks"] = Json::array(); }), "masks");
+    Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["part"] = "boulder"; }), "emissive texture");
+}
+
+} // namespace

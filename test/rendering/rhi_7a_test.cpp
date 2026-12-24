@@ -4,6 +4,7 @@
 #include "rendering/Camera.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
+#include "rendering/StaticTemporalView.h"
 #include "rendering/passes/GBufferPass.h"
 #include "rendering/passes/StaticDrawPass.h"
 #include "rendering/rhi/DebugGroups.h"
@@ -318,6 +319,74 @@ TEST(RhiMigration, StaticRejectsPartialBatch) {
     glDeleteSamplers(5, samplers.data());
     glDeleteBuffers(1, &buffer);
     glDeleteVertexArrays(1, &vao);
+    DestroyGBufferTargets(target, registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// A world caller resolves over time and skips what the camera cannot see.
+TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-temporal");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto view = Panels::view(32);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(*Panels::panels());
+    for (auto& draw : snapshot->draws)
+        draw.world_bounds = {{draw.model[12] - 1, -1, draw.model[14] - 3},
+                             {draw.model[12] + 1, 1, draw.model[14] - 3}};
+    snapshot->draws[2].key.instance_id = "right";
+    auto away = snapshot->draws[2];
+    away.key.instance_id = "away";
+    away.model[12] = 40;
+    away.world_bounds = {{39, -1, -3}, {41, 1, -3}};
+    snapshot->draws.push_back(away);
+    std::swap(snapshot->draws[2], snapshot->draws[3]); // Keep each placement contiguous.
+
+    RenderResourceRegistry registry;
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 64, 32);
+    const auto motion = [&](const StaticDrawPass::CallerState* caller, StaticDrawStats& stats) {
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
+        stats = pass.Render(view, snapshot, target, false, caller);
+        std::vector<glm::vec2> pixels(64u * 32u);
+        glGetTextureImage(RenderProbe::Name(target, target.motion()),
+                          0,
+                          GL_RG,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(pixels.size() * sizeof(glm::vec2)),
+                          pixels.data());
+        return pixels[16 * 64 + 48]; // The right panel.
+    };
+
+    StaticDrawStats all, some;
+    StaticDrawPass::CallerState caller{};
+    caller.draw_framebuffer = RenderProbe::Framebuffer(target);
+    EXPECT_EQ(motion(&caller, all), glm::vec2(0));
+    EXPECT_EQ(all.draws, 5u);
+    EXPECT_EQ(all.culled, 0u);
+
+    // The camera moved by a tenth of the half width since the last frame.
+    const glm::vec2 jitter{.02f, -.01f};
+    const auto current = glm::make_mat4(view.projection().data());
+    auto raster = current;
+    raster[3][0] += jitter.x;
+    raster[3][1] += jitter.y;
+    auto previous = current;
+    previous[3][0] += .1f;
+    caller.temporal = StaticTemporalView{raster, previous, jitter};
+    caller.frustum_cull = true;
+    const auto moved = motion(&caller, some);
+    EXPECT_NEAR(moved.x, -.1f, 1e-3f);
+    EXPECT_NEAR(moved.y, 0, 1e-3f);
+    EXPECT_EQ(some.draws, 4u);
+    EXPECT_EQ(some.culled, 1u);
+    EXPECT_EQ(some.indices, 24u);
+    EXPECT_EQ(some.model_detail.lod_histogram[0], 2u) << "one count for each visible placement";
     DestroyGBufferTargets(target, registry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

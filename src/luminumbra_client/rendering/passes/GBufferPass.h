@@ -138,6 +138,9 @@ public:
     ~GBufferPass();
 
     void prewarm_instance_culling(const std::filesystem::path& root);
+    // Worlds with kit placements build the authored program before the first frame and
+    // keep it while nothing is in reach, so no frame compiles it.
+    void prewarm_world_draws(const std::filesystem::path& root);
     void init_geometry_shader(const std::filesystem::path& root_path);
     void init_instanced_static_mesh(const std::filesystem::path& root_path);
     // non-instanced skinned draw stage (skinned_mesh.vert +
@@ -292,6 +295,7 @@ private:
         m_skinned_ladder_uniforms;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
+    bool m_keep_authored_pass = false;
     TextureResidency m_texture_residency;
     Rhi::StaticGlass m_static_glass;
     std::vector<Rhi::RuntimeGlassBatch> m_runtime_glass;

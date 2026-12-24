@@ -16,6 +16,7 @@
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
 #include "app/PhotoEnvironment.h"
+#include "app/WorldKits.h"
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
@@ -436,6 +437,7 @@ struct ClientAppContext {
     WorldDressingState worldDressing;
     LiveWeatherState weather;
     FoliageRenderState foliage;
+    Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;
     SceneCaptureState sceneCapture;
     RuntimeTelemetryState telemetry;
