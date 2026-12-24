@@ -33,6 +33,18 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
   include(cmake/gameinput.cmake)
 endif()
 option(ENABLE_BINARY_RELEASES "Enable Windows/Linux runtime package generation" OFF)
+option(LUMINUMBRA_ENGINE_ONLY "Build the engine targets without the game's sources, tests or content" OFF)
+if(LUMINUMBRA_ENGINE_ONLY)
+  # These add targets or packages that need the game.
+  foreach(_game_option IN ITEMS ENABLE_BINARY_RELEASES LUMINUMBRA_BUILD_TOOLS LUMINUMBRA_ENABLE_PREFAB_RUNTIME
+                                LUMINUMBRA_ENABLE_STATIC_PREVIEW LUMINUMBRA_ENABLE_GNS LUMINUMBRA_ENABLE_STEAM)
+    if(${_game_option})
+      message(FATAL_ERROR "LUMINUMBRA_ENGINE_ONLY cannot be combined with ${_game_option}")
+    endif()
+  endforeach()
+  # The test programs link the composed game.
+  set(BUILD_TESTING OFF)
+endif()
 
 if(ENABLE_BINARY_RELEASES)
   # Verify before dependency setup so a clean checkout fails with repair guidance.
@@ -281,6 +293,7 @@ include(cmake/pix.cmake)
 # 1. Add the tools subdirectory so the asset_processor target is created.
 add_subdirectory(tools)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # 2. Copy authored runtime data into the build tree as part of the build.
 set(DATA_SOURCE_DIR ${CMAKE_SOURCE_DIR}/data)
 set(DATA_OUTPUT_DIR ${CMAKE_BINARY_DIR}/data)
@@ -361,16 +374,19 @@ else()
     add_custom_target(process_assets ALL)
 endif()
 add_dependencies(process_assets copy_data)
+endif()
 
-# Add the main game source code subdirectory
+# Add the source code subdirectory
 add_subdirectory(src)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app luminumbra_client_main)
   target_compile_definitions(${CLIENT_EXE_TARGET} PRIVATE
       LUMINUMBRA_BUILD_DATA_DIR="${DATA_OUTPUT_DIR}"
       LUMINUMBRA_SOURCE_DATA_DIR="${DATA_SOURCE_DIR}"
   )
 endforeach()
+endif()
 
 target_include_directories(luminumbra_engine PUBLIC
     "${LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR}"
@@ -388,11 +404,13 @@ luminumbra_pin_fp_determinism(luminumbra_engine_graphical)
 luminumbra_pin_fp_determinism(luminumbra_server_engine)
 luminumbra_pin_fp_determinism(luminumbra_server_app)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # --- FINAL DEPENDENCY LINK ---
 # Make the main game executable depend on the asset processing target.
 # This ensures all assets are processed *before* the game is linked.
 add_dependencies(luminumbra_client_app process_assets)
 add_dependencies(luminumbra_client_qa_app process_assets)
+endif()
 
 # Tests are enabled by default for development presets and can be omitted from
 # packaging-only builds with -DBUILD_TESTING=OFF.
@@ -469,7 +487,9 @@ luminumbra_enable_frame_pointers(luminumbra_client)
 # Avoid unoptimized upload-queue scans in the GCC ASan test lane.
 if(LUMINUMBRA_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_compile_options(luminumbra_client_engine PRIVATE $<$<CONFIG:Debug>:-O1>)
-  target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
+  if(NOT LUMINUMBRA_ENGINE_ONLY)
+    target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
+  endif()
 endif()
 # The QA harness library carries the RuntimeScenarioHarness TU that used to
 # compile inside luminumbra_client, so it keeps the same coverage-only

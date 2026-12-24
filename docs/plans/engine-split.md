@@ -47,13 +47,24 @@ include that goes from an engine file to a game file, per CMake target. There we
 The renderer is not in the installed SDK yet. The graphical host in
 `test/sdk/runtime_hosts` uses the installed runtime SDK only.
 
+## Building without the game
+
+`-DLUMINUMBRA_ENGINE_ONLY=ON` defines the engine targets only. It needs no game source,
+test or content, and refuses the options that do (packages, tools, networking runtimes).
+`tools/ci/test_engine_only_build.py` copies the tree without the game and configures it
+(CTest `EngineOnlyConfigure`). With `--build` it also compiles the engine and runs the
+headless host.
+
 ## Next
 
-1. **Client loop.** `main_client.cpp`, `ClientAppContext.h` and the QA scenarios still
-   hold a game session, creatures and farming directly. They keep baseline rows.
-2. **Session server modes.** `ServerWorldRunner` is a concrete game class: it builds the
-   creature and plant rosters itself, and the engine has no interface for it. The modes
-   that use it stay game code until the engine gets a session runner interface.
+1. **Client loop.** `main_client.cpp` still drives the game session, creatures and
+   farming directly, and the QA scenarios drive a game session because that is what they
+   test. Both are compiled only into the composed client. They keep baseline rows until
+   the files move to the game repository. The shared `ClientAppContext.h` no longer names
+   the game: the game owns `HudGameState` and the context holds a pointer to it.
+2. **Session runner.** The game supplies its server modes as a table (`ServerModes.h`), so
+   the engine names none of them. `ServerWorldRunner` itself is still a concrete game
+   class, and `ServerCliOptions` still holds the game's flags.
 
 ## Last
 

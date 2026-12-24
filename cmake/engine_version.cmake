@@ -3,9 +3,11 @@ include_guard(GLOBAL)
 # Derive arity from the shipping parsers rather than maintaining another option list.
 function(luminumbra_cli_value_options output)
     set(_options)
-    set(_parsers
-        src/luminumbra_server/main_server.cpp
-        src/luminumbra_client/main_client.cpp
+    set(_parsers)
+    if(NOT LUMINUMBRA_ENGINE_ONLY)
+        list(APPEND _parsers src/luminumbra_server/main_server.cpp src/luminumbra_client/main_client.cpp)
+    endif()
+    list(APPEND _parsers
         src/luminumbra_client/core/RuntimeScenarioConfig.cpp
         src/luminumbra_client/app/RenderMeasurement.h
         src/luminumbra_client/rendering/DiagnosticCapture.cpp)

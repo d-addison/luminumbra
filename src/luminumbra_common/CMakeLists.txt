@@ -37,6 +37,7 @@ set_property(SOURCE mods/ModSignature.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "$
 target_link_libraries(luminumbra_engine PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # Engine plus game policy: what the client, the server, tools and tests link.
 # Object files do not travel through a second library, so both users name monocypher's.
 add_library(luminumbra_common STATIC ${COMMON_GAME_SOURCES}
@@ -45,6 +46,7 @@ set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)
 target_link_libraries(luminumbra_common PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
+endif()
 
 # Engine without a game. Linking the object library places every engine object in this
 # program, used or not, so a leaked game reference is an undefined symbol at link time.

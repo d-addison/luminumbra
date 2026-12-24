@@ -6061,6 +6061,12 @@ set_tests_properties(OfflineKitParity PROPERTIES LABELS "ci;tools")
 
 add_test(NAME EngineGameBoundarySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_game_boundary.py)
+# Configures the engine from a copy of the tree without the game. Compiling it is a separate run.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_GENERATOR STREQUAL "Ninja")
+    add_test(NAME EngineOnlyConfigure COMMAND "${Python3_EXECUTABLE}" -I -B
+        ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_only_build.py --build-dir "${CMAKE_BINARY_DIR}")
+    set_tests_properties(EngineOnlyConfigure PROPERTIES TIMEOUT 600)
+endif()
 add_test(NAME ReplaySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_replay_source_contract.py)
 add_test(NAME RenderRunnerEvidencePython COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/perf/test_render_runner_evidence.py)
