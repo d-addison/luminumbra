@@ -30,6 +30,7 @@
 #include "ActiveRegionLedger.h"
 #include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
+#include "PlaceDiscovery.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
 #include "WorldClock.h"
@@ -861,6 +862,11 @@ public:
     [[nodiscard]] const ExploredAreaRecord& GetExploredAreas() const {
         return m_exploredAreas;
     }
+    // Structures that any player of this world has come near, oldest first. Saved with the
+    // world; adds nothing to world hashes.
+    [[nodiscard]] const DiscoveredPlaces& GetDiscoveredPlaces() const {
+        return m_discoveredPlaces;
+    }
     // The terrain generator revision that must make a column: the recorded one where players have
     // been, `current` elsewhere. Generation does not ask yet, because only one revision exists;
     // a change that adds a second must choose the generator here for every column.
@@ -1464,6 +1470,8 @@ private:
     ScheduledFieldBuffers m_scheduledFieldBuffers; // Reused storage only.
     SimulatedTraceField m_traceField;
     ExploredAreaRecord m_exploredAreas;
+    DiscoveredPlaces m_discoveredPlaces;
+    PlaceSearchGate m_placeSearch; // Limits cost only.
     bool m_simulatedTracesEnabled = false;
     std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
     std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
