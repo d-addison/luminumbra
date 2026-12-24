@@ -2092,6 +2092,8 @@ public:
     const Canopy* canopy() const {
         return m_canopies.empty() ? nullptr : m_canopies.front().get();
     }
+    // The part name of every bound canopy, in variant order.
+    std::vector<std::string> canopy_parts() const;
     float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {

@@ -1396,20 +1396,21 @@ target_include_directories(hrtf_spatializer_test PRIVATE ../include ../src)
 target_link_libraries(hrtf_spatializer_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(hrtf_spatializer_test)
 
-# world-dressing placement determinism. Compiles the
-# extracted client-side WorldDressing.cpp directly (it depends only on
-# luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
-# glm — no GL, no entt storage, no world system) and drives it with synthetic
-# callbacks: same inputs must produce a byte-identical placement stream, and the
-# tree/rock/bush loops must share ONE sequential RNG stream (the legacy layout
-# contract that keeps the async extraction byte-equal to the old inline loops).
-add_library(world_dressing_test_support STATIC ../src/luminumbra_client/WorldDressing.cpp)
+# Client-side world placement without GL: the ambient wildlife, the scatter cells
+# and their streamer.
+add_library(world_dressing_test_support STATIC
+    ../src/luminumbra_client/WorldDressing.cpp
+    ../src/luminumbra_client/WorldScatter.cpp
+    ../src/luminumbra_client/WorldScatterStreamer.cpp)
 target_include_directories(world_dressing_test_support PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(world_dressing_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(world_dressing_test_support)
 luminumbra_pin_fp_determinism(world_dressing_test_support)
 
-add_executable(world_dressing_test client/world_dressing_test.cpp client/landmark_volumes_test.cpp)
+add_executable(world_dressing_test
+    client/world_dressing_test.cpp
+    client/world_scatter_test.cpp
+    client/landmark_volumes_test.cpp)
 
 target_include_directories(world_dressing_test PRIVATE
 ../src

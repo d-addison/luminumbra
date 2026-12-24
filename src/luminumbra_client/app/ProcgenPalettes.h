@@ -61,7 +61,6 @@ struct ProcgenPlantState {
     }
 
     // Instanced palette entry counts (each palette builds once per world load; 0 = not built).
-    int treePaletteCount = 0; // placement slots, not variants: the renderer owns those
     int rockPaletteCount = 0;
     int bushPaletteCount = 0;
     std::vector<float> rockTops;

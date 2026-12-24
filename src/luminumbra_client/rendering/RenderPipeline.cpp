@@ -458,6 +458,13 @@ void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
     m_canopies = std::move(ordered);
 }
 
+std::vector<std::string> RenderPipeline::canopy_parts() const {
+    std::vector<std::string> parts;
+    for (const auto& canopy : m_canopies)
+        parts.push_back(canopy->part);
+    return parts;
+}
+
 float RenderPipeline::tree_height_bound() const {
     float bound = 0.0f;
     for (const auto& canopy : m_canopies) {

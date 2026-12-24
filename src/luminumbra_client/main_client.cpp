@@ -13,7 +13,9 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <GLFW/glfw3.h>
 #include <glad/glad.h>
 
-#include "WorldDressing.h" // background world-dressing placement computation
+#include "WorldDressing.h" // background ambient-wildlife placement computation
+#include "WorldScatterContent.h"
+#include "WorldScatterStreamer.h"
 #include "app/AuthoringTools.h"
 #include "app/BodyTuning.h"
 #include "app/CaveFlourishes.h"
@@ -279,24 +281,16 @@ static std::string KeyDisplayLabel(int key) {
     }
     return "?";
 }
-// the one-time world-entry DRESSING bring-up (the
-// tree/rock/bush scatter + the ambient-wildlife spawn) cost ~30 s of main-thread
-// placement loops in a debug build on the first IN_GAME frame. The placement
-// COMPUTATION (RNG-driven candidate probing over terrain/water/biome queries —
-// see WorldDressing.h) now runs as ONE background JobSystem job (the same pure,
-// thread-safe worldgen reads the meshing workers already run concurrently); the
-// main thread polls the handle and consumes the placement vectors AMORTIZED over
-// a few frames (the GL palette uploads + EnTT/physics registrations were always
-// the cheap half). Capture/scenario runs compute synchronously so frame-1
-// content is unchanged. TEARDOWN CONTRACT: the job's callbacks hold a raw
-// SHIELD_WorldSystem* — every world transition (CreateWorld / session reset)
-// MUST wait for the dressing job first; discard its results only after adoption.
+// Ambient wildlife is placed once per world, by one background job that reads the
+// world through raw pointers (see WorldDressing.h). The main thread polls the
+// handle and spawns the animals over a few frames. Capture and scenario runs do
+// both on the entry frame. Every world transition must wait for the job first and
+// discard its results only after adoption. Trees, rocks and bushes stream by cell
+// instead, in WorldScatterStreamer.
 struct WorldDressingPending {
     const void* world = nullptr; // identity guard: consume only for the world computed
     Luminumbra::Client::WorldDressingResult result;
-    // Amortized consume cursors — each lane replays its vector strictly in order.
-    std::size_t trees_done = 0, rocks_done = 0, bushes_done = 0, wildlife_done = 0;
-    bool trees_logged = false, rocks_logged = false, bushes_logged = false;
+    std::size_t wildlife_done = 0;
     int creatures_spawned = 0; // Kind::Creature consumed (the legacy wlSpawned log)
     bool synchronous = false;  // capture/scenario: consume everything on one frame
     bool wildlife_ok = false;  // interactive play + roster + rig loaded (gates spawn/colony/log)
@@ -374,11 +368,8 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
     namespace anim = luminumbra::animation;
 
     // Consume: non-blocking poll of the JobHandle counter (
-    // pattern). Each lane replays its placement vector strictly in
-    // order under a per-frame budget sized to clear the worst-case
-    // caps (28000 trees / 14000 rocks / 40000 bushes / the herd) in
-    // well under 20 frames; the synchronous path consumes everything
-    // on this same frame, matching the old inline single-frame bring-up.
+    // pattern). The placement vector is replayed strictly in order under a
+    // per-frame budget; the synchronous path consumes everything at once.
     if (worldDressing && ws && worldDressing->world == ws &&
         (!worldDressingHandle.counter ||
          worldDressingHandle.counter->load(std::memory_order_acquire) <= 0)) {
@@ -389,91 +380,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
             return ws->GetTerrainHeightAt(x, z);
         };
         const std::size_t kNoBudget = std::numeric_limits<std::size_t>::max();
-        const std::size_t kTreeBudget = pend.synchronous ? kNoBudget : 2000;   // <=14 frames at cap
-        const std::size_t kRockBudget = pend.synchronous ? kNoBudget : 4000;   // <=4 frames at cap
-        const std::size_t kBushBudget = pend.synchronous ? kNoBudget : 6000;   // <=7 frames at cap
         const std::size_t kCreatureBudget = pend.synchronous ? kNoBudget : 64; // herd is ~12
-        // Each authored tree has trunk, branch and leaf parts. Placement and RNG
-        // remain in WorldDressing; these client-only entities use the verified pack.
-        {
-            std::size_t budget = kTreeBudget;
-            while (pend.trees_done < pend.result.trees.size() && budget-- > 0) {
-                const auto& t = pend.result.trees[pend.trees_done++];
-                if (t.palette_index < 0)
-                    continue; // empty palette: counted, nothing to emit
-                const Luminumbra::Vec3 treeScale(t.eff_scale, t.eff_scale, t.eff_scale);
-                auto emit = [&](const std::string& meshKey, std::uint32_t mat) {
-                    const auto e = reg.create();
-                    auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
-                    tf.position = t.position;
-                    tf.scale = treeScale;
-                    tf.rotation = t.rotation;
-                    auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
-                    sm.meshPath = meshKey;
-                    sm.materialId = mat;
-                };
-                const auto prefix = Luminumbra::Rendering::TreeMeshPrefix();
-                emit(prefix + "trunk.lmesh", 2u);
-                emit(prefix + "branches.lmesh", 2u);
-                emit(prefix + "leaves.lmesh", 3u);
-            }
-            if (!pend.trees_logged && pend.trees_done == pend.result.trees.size()) {
-                pend.trees_logged = true;
-                LUMINUMBRA_CORE_INFO(" trees: scattered {} tree instances",
-                                     pend.result.trees.size());
-            }
-        }
-
-        // ROCK FORMATIONS (worldgen-richness ): stone-triplanar
-        // instanced static meshes, denser on scree. The placement already
-        // applied the settle-into-ground offset and squash jitter (they
-        // were RNG draws on the shared scatter stream).
-        {
-            std::size_t budget = kRockBudget;
-            while (pend.rocks_done < pend.result.rocks.size() && budget-- > 0) {
-                const auto& r = pend.result.rocks[pend.rocks_done++];
-                const auto e = reg.create();
-                auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
-                tf.position = r.position; // settled into ground
-                tf.scale = r.scale;
-                tf.rotation = r.rotation;
-                auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
-                sm.meshPath = "procgen://rock_" + std::to_string(r.palette_index);
-                sm.materialId = 1u; // Stone -> stone triplanar texture
-            }
-            // Legacy logged only when the rock palette existed (the whole
-            // loop was skipped otherwise) — preserve that.
-            if (!pend.rocks_logged && pend.rocks_done == pend.result.rocks.size() &&
-                g_procgen.rockPaletteCount > 0) {
-                pend.rocks_logged = true;
-                LUMINUMBRA_CORE_INFO("ROCKS: scattered {} rock instances",
-                                     pend.result.rocks.size());
-            }
-        }
-        // SHRUB/BUSH LAYER: the undergrowth complement
-        // of the rocks — bushes on vegetated flats/gentle slopes, rocks
-        // on scree (the biome vegetation gating ran in the computation).
-        {
-            std::size_t budget = kBushBudget;
-            while (pend.bushes_done < pend.result.bushes.size() && budget-- > 0) {
-                const auto& b = pend.result.bushes[pend.bushes_done++];
-                const auto e = reg.create();
-                auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
-                tf.position = b.position; // settled into ground
-                tf.scale = b.scale;
-                tf.rotation = b.rotation;
-                auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
-                sm.meshPath = "procgen://bush_" + std::to_string(b.palette_index);
-                sm.materialId = 3u; // grass/green leaf material (shrub foliage)
-            }
-            if (!pend.bushes_logged && pend.bushes_done == pend.result.bushes.size() &&
-                g_procgen.bushPaletteCount > 0) {
-                pend.bushes_logged = true;
-                LUMINUMBRA_CORE_INFO("BUSHES: scattered {} shrub instances",
-                                     pend.result.bushes.size());
-            }
-        }
-
         // LIVING WORLD consume: replay the wildlife placement vector in
         // order. Each is the grovestrider rig recolored by its species
         // base_color and scaled by its genome build — GameSession's
@@ -583,10 +490,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // One-shot TAIL — runs exactly once, when every lane has fully
         // drained (the synchronous path reaches it on this same frame,
         // matching the old inline block's single-frame bring-up).
-        const bool dressing_complete = pend.trees_done == pend.result.trees.size() &&
-                                       pend.rocks_done == pend.result.rocks.size() &&
-                                       pend.bushes_done == pend.result.bushes.size() &&
-                                       pend.wildlife_done == pend.result.wildlife.size();
+        const bool dressing_complete = pend.wildlife_done == pend.result.wildlife.size();
         if (dressing_complete) {
             if (pend.wildlife_ok) {
                 LUMINUMBRA_CORE_INFO("Living world: spawned {} skinned, species-varied ambient "
@@ -1189,6 +1093,16 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
         }
     }
     return true;
+}
+
+// Capture, scenario and timelapse runs must see the full dressing in their first
+// settled frames, so they compute and apply it on the frame that asks for it.
+static bool CompleteWorldDressing(const ClientAppContext& app,
+                                  const RuntimeScenarioConfig& scenario_config) {
+    const auto& capture = app.capture;
+    return scenario_config.active() || capture.frame_scan_active || capture.scene_active ||
+           capture.play_paths || !capture.render_benchmark_path.empty() ||
+           !capture.survey_dir.empty() || capture.timelapse_frames > 0 || capture.ui_thumbs > 0;
 }
 
 // Fixed capture windows must not depend on worker scheduling. Complete
@@ -3243,16 +3157,22 @@ int main(int argc, char* argv[]) {
     std::chrono::steady_clock::time_point scenario_play_started_at{};
     RuntimeReadinessReport last_readiness_report;
 
+    // Its jobs read the world, so it is declared after the session and the job system.
+    std::unique_ptr<Luminumbra::Client::WorldScatterStreamer> world_scatter;
+    std::uint64_t world_scatter_generation = 0;
     auto prepare_world_entry = [&]() {
         renderPipeline.prepare_world_swap();
         DrainBackgroundWorldScan(jobSystem);
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+        world_scatter.reset();
     };
 
     auto wait_for_world_entry_readers = [&]() {
         renderPipeline.wait_for_world_readers();
         WaitForBackgroundWorldScan(jobSystem);
         jobSystem.wait(s_worldDressingHandle);
+        if (world_scatter)
+            world_scatter->wait_for_jobs();
     };
 
     // Player ownership marks a live gameplay presentation. Retiring it is the
@@ -6787,39 +6707,21 @@ int main(int argc, char* argv[]) {
         if (currentState != GameState::WORLD_LOADING) {
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             if (currentState == GameState::IN_GAME) {
-                //  trees: one-time deterministic vegetation scatter once the
-                // world is ready.  decoration on the client registry
-                // (never hashed). Places tree static-mesh instances on grassy,
-                // above-water, gentle-slope terrain around the spawn anchor with
-                // seeded jitter so the world reads forested. First pass uses the
-                // Grass material id; per-mesh bark/leaf texturing is a implementation note
-                // via the model-texture (skinned-UV) path.
-                // the placement loops (trees/rocks/bushes +
-                // the ambient-wildlife herd — together ~30 s of main-thread
-                // terrain/water/biome probing in a debug build) moved VERBATIM to
-                // WorldDressing.cpp and run as ONE background JobSystem job (the
-                //  BackgroundWorldScan pattern): dispatch once on the first
-                // IN_GAME frame, poll the handle non-blocking, then consume the
-                // placement vectors AMORTIZED (the GL palette uploads and the
-                // EnTT/physics registrations were always the cheap half).
-                // Capture/scenario/timelapse runs compute synchronously instead so
-                // frame-1 captures still see the full dressing (trees appear on
-                // the first ready frame, incl. the visual-sweep capture, exactly
-                // as before).
+                // World dressing: the first IN_GAME frame of a world places the
+                // ambient wildlife and starts the tree, rock and bush streamer.
+                // Everything here is client decoration and is never hashed.
                 {
                     auto* ws = gameSession->GetWorldSystem();
                     // The skinned wildlife rig: AnimationPlayerComponents hold POINTERS
                     // to these, so they must outlive every spawned creature (statics,
                     // exactly as before the extraction).
                     namespace anim = luminumbra::animation;
-                    if (!g_app.worldDressing.dispatched && ws) {
+                    const bool scatter_starts = !g_app.worldDressing.dispatched && ws;
+                    if (scatter_starts) {
                         g_app.worldDressing.dispatched = true;
                         const Luminumbra::Vec3 anchor = gameSession->GetMetadata().spawnPoint;
-                        // Placement stores one tree; the renderer picks each site's variant from
-                        // its position. Rock and bush palettes keep their own generation and
-                        // placement hash schedule.
+                        // Each generated tree is its own scatter part (WorldScatterContent.cpp).
                         const glm::vec3 sunToward = -glm::normalize(renderPipeline.sun_direction());
-                        g_procgen.treePaletteCount = 1;
                         BuildProcgenRockPalette(g_procgen, renderPipeline);
                         BuildProcgenBushPalette(g_procgen, renderPipeline);
                         // LIVING WORLD: ambient WILDLIFE for interactive play. The world
@@ -6840,16 +6742,7 @@ int main(int argc, char* argv[]) {
                         auto pending = std::make_shared<WorldDressingPending>();
                         pending->world = ws;
                         pending->sun_toward = sunToward;
-                        // Capture/scenario/timelapse runs must see the FULL dressing in
-                        // their first settled frames (visual sweep / frame-scan / thumbs
-                        // capture right after scenario_ready), so they compute + consume
-                        // synchronously — the placements are byte-identical either way.
-                        pending->synchronous =
-                            scenario_config.active() || g_app.capture.frame_scan_active ||
-                            g_app.capture.scene_active || g_app.capture.play_paths ||
-                            !g_app.capture.render_benchmark_path.empty() ||
-                            !g_app.capture.survey_dir.empty() ||
-                            g_app.capture.timelapse_frames > 0 || g_app.capture.ui_thumbs > 0;
+                        pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         // One-time skinned rig load (file IO — never the slow part). The
                         // wildlife placements are only computed when the rig is usable.
                         if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
@@ -6870,16 +6763,6 @@ int main(int argc, char* argv[]) {
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
                         dparams.anchor_z = anchor.z;
-                        dparams.tree_palette_count = g_procgen.treePaletteCount;
-                        dparams.rock_palette_count = g_procgen.rockPaletteCount;
-                        dparams.bush_palette_count = g_procgen.bushPaletteCount;
-                        if (const auto* foliage = renderPipeline.foliage())
-                            dparams.landmarks = foliage->landmark_volumes();
-                        if (dparams.landmarks) {
-                            dparams.tree_height_m = renderPipeline.tree_height_bound();
-                            dparams.rock_tops = g_procgen.rockTops;
-                            dparams.bush_tops = g_procgen.bushTops;
-                        }
                         dparams.compute_wildlife = pending->wildlife_ok;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
@@ -6915,15 +6798,6 @@ int main(int argc, char* argv[]) {
                         dcbs.water_level = [ws](float x, float z) {
                             return ws->WaterLevelAt(x, z);
                         };
-                        dcbs.density_at = [ws](float x, float y, float z) {
-                            return ws->get_density_at(Luminumbra::Vec3(x, y, z));
-                        };
-                        dcbs.structure_in_cell = [ws](int x, int z) {
-                            return ws->StructureOccupiesSurfaceCell(x, z);
-                        };
-                        dcbs.vegetation_density = [ws](float x, float z) {
-                            return ws->biomes_enabled() ? ws->BiomeBlendAt(x, z).density : 0.3f;
-                        };
                         dcbs.biome_name = [ws](float x, float z) -> std::string {
                             return ws->biome_table().name_for(ws->BiomeIdAt(x, z));
                         };
@@ -6950,11 +6824,35 @@ int main(int argc, char* argv[]) {
                             });
                             s_worldDressingHandle = jobSystem.dispatch_batch(djobs);
                             LUMINUMBRA_CORE_INFO(
-                                ": world-dressing placement (trees/rocks/bushes{}) dispatched to a "
-                                "background job",
-                                pending->wildlife_ok ? " + wildlife" : "");
+                                ": ambient wildlife placement{} dispatched to a background job",
+                                pending->wildlife_ok ? "" : " (none)");
                         }
                         s_worldDressing = std::move(pending);
+                    }
+                    if (ws && (scatter_starts ||
+                               ws->water_seed_terrain_generation() != world_scatter_generation)) {
+                        const auto anchor = gameSession->GetMetadata().spawnPoint;
+                        world_scatter_generation = ws->water_seed_terrain_generation();
+                        auto scatter = Luminumbra::Client::MakeWorldScatter(*ws,
+                                                                            renderPipeline,
+                                                                            g_procgen.rockTops,
+                                                                            g_procgen.bushTops,
+                                                                            {anchor.x, anchor.z});
+                        if (world_scatter)
+                            world_scatter->replace(std::move(scatter));
+                        else
+                            world_scatter =
+                                std::make_unique<Luminumbra::Client::WorldScatterStreamer>(
+                                    jobSystem, gameSession->GetRegistry(), std::move(scatter));
+                    }
+                    if (world_scatter) {
+                        const auto focus =
+                            g_camera ? g_camera->Position : gameSession->GetMetadata().spawnPoint;
+                        // A benchmark starts full and then measures streaming as in play.
+                        world_scatter->update(
+                            {focus.x, focus.z},
+                            CompleteWorldDressing(g_app, scenario_config) &&
+                                (g_app.capture.render_benchmark_path.empty() || scatter_starts));
                     }
                     ConsumeWorldDressing(g_app,
                                          ws,
@@ -9360,6 +9258,7 @@ int main(int argc, char* argv[]) {
     trace_shutdown("far_lod_drained");
     DrainBackgroundWorldScan(jobSystem);
     DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+    world_scatter.reset();
     trace_shutdown("world_readers_drained");
 
     // persist unsaved voxel edits on the world-exit/shutdown path,
@@ -9397,9 +9296,10 @@ int main(int argc, char* argv[]) {
         // the  background scan holds a raw world pointer — drain
         // it before the session (and its world) is destroyed.
         DrainBackgroundWorldScan(jobSystem);
-        // the world-dressing placement job likewise queries the world
+        // the wildlife placement job likewise queries the world
         // through its callbacks — drain it too.
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+        world_scatter.reset();
         gameSession.reset();
         mark_shutdown("game_session_reset");
         jobSystem.shutdown();
