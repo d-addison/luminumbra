@@ -2855,6 +2855,7 @@ add_executable(world_open_refusal_test
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
     simulation/BodyServerCutover_test.cpp
+    simulation/BipedRoster_test.cpp
     net/BodyPredictionHistory_test.cpp
     common/BodyReplayCheckpoints_test.cpp
     persistence/PlayerBodyContinuation_test.cpp
@@ -5610,6 +5611,9 @@ set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "render
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
+add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
+set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)

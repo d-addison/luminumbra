@@ -9,6 +9,7 @@
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
+#include "../game/BipedRoster.h"
 #include "../game/RuntimeCheckpoint.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
@@ -6079,7 +6080,7 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry,
     if (!m_bodyRoster.Add(std::move(entry))) {
         return false;
     }
-    m_bodyParticipants.push_back({key, entity, slot, load});
+    m_bodyParticipants.push_back({key, entity, slot, load, {}});
     if (m_transientWorld && entity != entt::null &&
         m_registry.all_of<Comp::CreatureComponent>(entity)) {
         m_registry.emplace<luminumbra::ai::BodyWishSource>(entity, key);
@@ -6092,6 +6093,27 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry,
         m_registry.all_of<luminumbra::animation::AnimationPlayerComponent>(entity)) {
         m_registry.emplace_or_replace<luminumbra::animation::BodyOwnedPoseTag>(entity);
     }
+    return true;
+}
+
+bool GameSession::ComposeBiped(const body::BodyKey& key,
+                               std::shared_ptr<const luminumbra::game::BipedPolicy> policy) {
+    const auto it = std::ranges::find(m_bodyParticipants, key, &BodyParticipant::key);
+    auto* entry = m_bodyRoster.Find(key);
+    if (it == m_bodyParticipants.end() || !entry || it->biped || !policy || !policy->profile) {
+        return false;
+    }
+    const auto& state = entry->ledger.state();
+    body::BipedMemory motion;
+    body::GroundMemory ground;
+    if (!body::ReadBiped(*policy->profile, state, motion) ||
+        !body::ReadGround(*policy->profile, state, ground)) {
+        return false;
+    }
+    if (!m_bipeds) {
+        m_bipeds = std::make_unique<luminumbra::game::BipedRoster>();
+    }
+    it->biped = std::move(policy);
     return true;
 }
 
@@ -6230,6 +6252,35 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         }
         eligible.push_back(key);
     }
+    const auto gather_box =
+        [&](const body::PathBox& box, body::CandidateSet& set, body::WorkBudget& budget) {
+            body::GatherBox gather;
+            gather.min = MillimetresToMetres(box.min_mm);
+            gather.max = MillimetresToMetres(box.max_mm);
+            return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+        };
+    // Biped owners freeze one complete read each. A body whose terrain or water
+    // is not readable waits at its last state and does not refuse its neighbours.
+    static const body::MediumView kNoMedium{};
+    const auto* medium = BodyMediumView();
+    std::erase_if(eligible, [&](const body::BodyKey& key) {
+        const auto* participant = FindBodyParticipant(key);
+        if (!participant->biped) {
+            return false;
+        }
+        const auto token = std::ranges::find(m_bodyViewOwners, key) - m_bodyViewOwners.begin();
+        if (m_bipeds->Add(*m_bodyRoster.Find(key),
+                          participant->biped,
+                          participant->load,
+                          medium ? *medium : kNoMedium,
+                          lease,
+                          static_cast<body::OwnerToken>(token),
+                          gather_box)) {
+            return false;
+        }
+        ++m_bodyTrace.biped_waits;
+        return true;
+    });
     hooks.eligible = [&](const body::BodyKey& key) {
         return std::find(eligible.begin(), eligible.end(), key) != eligible.end();
     };
@@ -6241,16 +6292,12 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         if (entry == nullptr) {
             return body::SweepFault::UnknownGeometry;
         }
-        const body::PathBox box = body::PathBoxOf(proposed, entry->shapes, kBodyGatherMarginMm);
-        body::GatherBox gather;
-        gather.min = MillimetresToMetres(box.min_mm);
-        gather.max = MillimetresToMetres(box.max_mm);
+        body::PathBox box = body::PathBoxOf(proposed, entry->shapes, kBodyGatherMarginMm);
         // Include the full up/across/down stair sweep and standing headroom.
-        constexpr float extra =
-            static_cast<float>(body::kLayerStepMm - kBodyGatherMarginMm) / 1000.0f;
-        gather.min.y -= extra;
-        gather.max.y += extra;
-        return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+        constexpr std::int64_t extra = body::kLayerStepMm - kBodyGatherMarginMm;
+        box.min_mm[1] -= extra;
+        box.max_mm[1] += extra;
+        return gather_box(box, set, budget);
     };
     hooks.pose = [&](const body::BodyKey& key,
                      const body::BodyState& state,
@@ -6269,7 +6316,13 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         return body::DefaultPoseDigest(key, state, boundary);
     };
 
+    if (m_bipeds) {
+        m_bipeds->Bind(hooks);
+    }
     m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
+    if (m_bipeds) {
+        m_bipeds->End();
+    }
     switch (m_lastBodyStep.status) {
         case body::StepStatus::Idle:
             ++m_bodyTrace.idle_steps;

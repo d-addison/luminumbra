@@ -94,6 +94,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/FallRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyAim.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/AimAssist.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/MeleeClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/RoleContacts.cpp

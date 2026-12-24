@@ -73,6 +73,10 @@ struct AuthorityHashWork;
 struct AuthorityRuntimeHashes;
 } // namespace Luminumbra::Persistence
 
+namespace luminumbra::game {
+struct BipedPolicy;
+class BipedRoster;
+} // namespace luminumbra::game
 namespace luminumbra::fields {
 class EnergyFieldState; //  (): the stateful energy layer
 }
@@ -919,6 +923,7 @@ public:
         entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
         std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
         body::BodyLoad load{};
+        std::shared_ptr<const luminumbra::game::BipedPolicy> biped = nullptr; // null: default motion
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -927,6 +932,7 @@ public:
         std::uint64_t refused_steps = 0;
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
+        std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads
         std::uint64_t rigid_updates = 0;           // PhysicsSystem::update by this session
         std::uint64_t avatar_updates = 0;          // update_avatars by StepHostPhysics
         std::uint64_t creature_avatar_updates = 0; // update_avatars by the creature bridge
@@ -945,6 +951,10 @@ public:
                             entt::entity entity = entt::null,
                             body::BodyLoad load = {});
     bool RemoveBodyParticipant(const body::BodyKey& key);
+    // Selects the composed biped modules for a registered body. Refused once a
+    // body has a policy, so no key can ever gain a second motion writer.
+    bool ComposeBiped(const body::BodyKey& key,
+                      std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,
@@ -1295,7 +1305,8 @@ private:
                                 bool joining);
     void ResetBodyRoster();
     std::vector<BodyParticipant> m_bodyParticipants;
-    std::vector<body::BodyKey> m_bodyViewOwners; // key order of the live reservation
+    std::unique_ptr<luminumbra::game::BipedRoster> m_bipeds; // one tick's stable module storage
+    std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
     BodyHostTrace m_bodyTrace;
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);

@@ -36,6 +36,10 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
 
+namespace luminumbra::game {
+struct BipedPolicy;
+} // namespace luminumbra::game
+
 namespace Luminumbra::Replay {
 struct ReplayHeader;
 }
@@ -85,6 +89,8 @@ struct ServerAvatarOwner {
 struct ServerBodyPlan {
     luminumbra::body::ContinuationPlan spawn;
     std::vector<ServerAvatarOwner> owners;
+    // Null keeps the default motion used by the isolated transport fixtures.
+    std::shared_ptr<const luminumbra::game::BipedPolicy> biped{};
 };
 
 // Shared by the synthetic joiners. A body setup supplies the sealed command

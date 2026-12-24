@@ -36,6 +36,7 @@
 #include "luminumbra_common/core/SystemConfig.h" // sim.water_high_res (host==peer)
 #include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
+#include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/net/ReplicationAdmission.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -762,7 +763,8 @@ bool ServerWorldRunner::PrepareBodyPlan() {
         plan.owners.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
         !m_config.world_id.empty() || m_config.preset_json_override ||
         m_continuationOptions.owner_continuation || m_continuationOptions.body_plan ||
-        !spawn.profile || !spawn.join_epoch.value_or(0) || !spawn.policy_epoch) {
+        !spawn.profile || !spawn.join_epoch.value_or(0) || !spawn.policy_epoch ||
+        (plan.biped && plan.biped->profile != spawn.profile)) {
         return false;
     }
     std::ranges::sort(plan.owners, {}, &ServerAvatarOwner::player_id);
@@ -810,6 +812,10 @@ bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
     }
     if (!m_session->AddBodyParticipant(std::move(initial.roster.entries().front()))) {
         m_bootError = "Duplicate body owner";
+        return false;
+    }
+    if (plan.biped && !m_session->ComposeBiped(spawn.player, plan.biped)) {
+        m_bootError = "Body modules refused their spawn state";
         return false;
     }
     return true;
@@ -993,6 +999,10 @@ bool ServerWorldRunner::AttachNpc(entt::entity entity, body::BodyKey key) {
         if (!body::MetresToMm(feet[i], INT32_MAX, state.position_mm[static_cast<std::size_t>(i)]))
             return false;
     }
+    // An idle ground slice is all zero; a later tick must never lack one.
+    if (const auto* ground = spawn.profile->find("ground.actions"))
+        state.modules.push_back(
+            {ground->module, ground->state_schema, std::vector<std::uint8_t>(ground->state_bytes)});
     if (!body::WriteBiped(*spawn.profile, {}, state))
         return false;
     body::BodyEntry entry(state, spawn.standing);
@@ -1000,6 +1010,10 @@ bool ServerWorldRunner::AttachNpc(entt::entity entity, body::BodyKey key) {
     entry.profile = spawn.motion;
     if (!m_session->AddBodyParticipant(std::move(entry), entity))
         return false;
+    if (m_config.body_plan->biped && !m_session->ComposeBiped(key, m_config.body_plan->biped)) {
+        (void)m_session->RemoveBodyParticipant(key);
+        return false;
+    }
     // Replicate's GOAP actor has no CreatureComponent. Its wish comes from
     // the previous action plan, outside the ecology producer in GameSession.
     auto& source =
