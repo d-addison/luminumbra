@@ -475,7 +475,7 @@ void main()
     // waterline wanders a little, which hides the straight steps of the bed mesh.
     float wander = 0.12 * foam_noise(fs_in.world_pos.xz * 1.1);
     float shore_cover = smoothstep(0.0, 0.26, water_depth - wander * exp(-6.0 * water_depth));
-    float alpha = 0.97 * mix(shore_cover, 1.0, foam_factor * shore_cover) * fs_in.body;
+    float alpha = 0.97 * mix(shore_cover, 1.0, foam_factor * min(1.0, 2.0 * shore_cover)) * fs_in.body;
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

@@ -6516,6 +6516,7 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const float thin = bed(-1.f).a;
     glVertexAttrib3f(1, 1, 1, 0);
     const float film = bed(-1.f).a;
+    glVertexAttrib3f(1, 0, 0, 1);
     EXPECT_GT(open, .9f);
     EXPECT_NEAR(thin, open * .5f, .02f);
     EXPECT_LT(film, .01f) << "a thin film paints a slab over the ground";

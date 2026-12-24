@@ -27,6 +27,19 @@ struct MenuRenderSettings {
     bool operator==(const MenuRenderSettings&) const = default;
 };
 
+// The backdrop world is a bounded slice: only these rings of chunks around the vantage are
+// built. Play discards the far ground out to its own, wider live range, which left the sky
+// showing between the two. The far ground starts one chunk inside the slice instead.
+struct MenuBackdropSlice {
+    static constexpr float kCenterX = 8.0f, kCenterY = 58.0f, kCenterZ = 8.0f;
+    static constexpr int kChunkM = 16; // CHUNK_SIZE_X
+    static constexpr int kSurfaceRings = 6;
+    static constexpr int kCollisionRings = 2;
+    static constexpr float far_inner_radius_m() {
+        return static_cast<float>((kSurfaceRings - 1) * kChunkM);
+    }
+};
+
 // Camera values before and after the elapsed-time scenic pan. Only external
 // edits invalidate immediately; the pan itself keeps the fixed 30 Hz cadence.
 class MenuCameraRevision {

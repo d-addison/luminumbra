@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -52,18 +53,22 @@ TEST(WaterfallSheetDefects, MeasuredFloatingMissingDryAndSupportedSheets) {
 // A river that has filled its step shows no fall, so no droplets may hang over it.
 TEST(WaterfallSheetDefects, NoSprayWhereTheWaterHasLevelledOutOrIsFarAway) {
     using Luminumbra::Rendering::WaterfallPass;
-    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 40.f, 36.f), 1.f);
-    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 40.f, 39.9f), 0.f);
-    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 39.f, 40.f), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 4.f), 1.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, .1f), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, -1.f), 0.f);
     EXPECT_FLOAT_EQ(WaterfallPass::SprayDistanceFactor(20.f), 1.f);
     EXPECT_FLOAT_EQ(WaterfallPass::SprayDistanceFactor(200.f), 0.f);
 }
 
 TEST(WaterfallSheetDefects, NoWhiteSliverOnTheDistantRiverSheet) {
     using Luminumbra::Rendering::WaterfallPass;
-    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(43.f, 40.f), 0.f);
-    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(46.f, 40.f), 0.f);
-    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(60.f, 40.f), 1.f);
+    for (const bool live : {false, true}) {
+        EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(3.f, 225.f, live), 0.f);
+        EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(6.f, 225.f, live), 0.f);
+        EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(20.f, 225.f, live), 1.f);
+    }
+    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(3.f, 20.f, false), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(3.f, 20.f, true), 1.f);
 }
 
 TEST(WaterfallAdoption, GeneratedResidentRiverCrestExceedsLiveWaterDrawThreshold) {
@@ -1647,6 +1652,25 @@ TEST(WaterfallAdoption, RefusedReplacementPreservesOldSprayAndAllowsRetry) {
     pass.destroy_geometry();
 }
 
+// At 4K with the default 45 degree view, half a mote's size covers this many pixels.
+TEST(AmbientMotes, NeverDrawALargeDiscBeforeTheCamera) {
+    ParticlePass particles;
+    particles.update_ambient_motes(LUMINUMBRA_SOURCE_ROOT, glm::vec3(0));
+    std::ifstream file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                       "data/common/particles/ambient_motes.json");
+    const auto mote = nlohmann::json::parse(file);
+    const float size = mote.at("size_curve").at(2).get<float>();
+    const float alpha = mote.at("color_a_curve").at(2).get<float>();
+    for (float metres = 0.5f; metres < 30.0f; metres += 0.5f) {
+        const float radius = size / metres * 2.414f * 1080.0f;
+        if (radius > 12.0f) {
+            EXPECT_LT(alpha * ParticlePass::AmbientMoteFade(metres), 0.15f) << metres;
+        }
+    }
+    EXPECT_FLOAT_EQ(ParticlePass::AmbientMoteFade(2.0f), 0.0f);
+    EXPECT_FLOAT_EQ(ParticlePass::AmbientMoteFade(12.0f), 1.0f);
+}
+
 TEST(WaterfallAdoption, CancellationRecreatesAmbientMotesWithoutMovingReusedSprayId) {
     ParticlePass particles;
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
@@ -1763,7 +1787,8 @@ TEST_F(WaterfallLiveness, SprayFollowsThePoolWithoutMovingAuthoredDescriptors) {
     ASSERT_TRUE(pass.adopt_next(&particles, std::filesystem::path(LUMINUMBRA_SOURCE_ROOT)));
     particles.rebuild_emitter_descriptors(123, 0);
     const auto hash = particles.emitter_descriptor_hash();
-    pass.update_liveness(world, &particles);
+    // Spray fades with distance, so the camera stands at the pool.
+    pass.update_liveness(world, &particles, glm::vec3(0.5f, bed, 4.0f));
     particles.update(0.05f);
     const auto states = particles.live_particle_states();
     ASSERT_FALSE(states.empty());

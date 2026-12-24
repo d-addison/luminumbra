@@ -289,6 +289,16 @@ class UploadBudgetWiring(unittest.TestCase):
                       "cmd.baseInstance != i", "cmd.instanceCount != 1", "end != running"):
             self.assertLess(submit.index(guard), submit.index("glPushDebugGroup("))
 
+    def test_menu_backdrop_joins_the_far_ground_to_its_own_slice(self):
+        menu = compact(read(ROOT / "src/luminumbra_client/app/MenuScreens.cpp"))
+        anchored = ("const BackdropFarGround far_ground(renderPipeline); "
+                    "renderPipeline.render_frame(gameSession->GetRegistry(),")
+        self.assertEqual(menu.count("renderPipeline.render_frame("), 2)
+        self.assertEqual(menu.count(anchored), 2)
+        guard = menu[menu.index("class BackdropFarGround {"):menu.index("void RenderMenuScreens(")]
+        self.assertIn("Slice::far_inner_radius_m()", guard)
+        self.assertIn("~BackdropFarGround() { m_pipeline.clear_far_lod_preview_anchor(); }", guard)
+
     def test_waterfall_sheets_retire_excavated_crest_and_landing_before_unknown_water(self):
         source = read(RENDERING / "WaterfallDetect.cpp")
         live = compact(body(source, "float LiveWaterFactorAt("))
@@ -316,7 +326,7 @@ class UploadBudgetWiring(unittest.TestCase):
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
         self.assertIn("const auto& site = m_sheet_sites[i];", update)
-        self.assertIn("m_live_factors[i] = Rendering::LiveWaterFactorAt(world, site) *", update)
+        self.assertIn("m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);", update)
         self.assertLess(draw.index("continue;"), draw.index("graphics().draw_waterfalls(draw)"))
 
     def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):

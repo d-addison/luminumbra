@@ -552,6 +552,10 @@ void ParticlePass::set_emitter_spawn_scale(uint32_t emitter_id, float scale) {
     }
 }
 
+float ParticlePass::AmbientMoteFade(float camera_metres) {
+    return glm::smoothstep(4.0f, 9.0f, camera_metres);
+}
+
 void ParticlePass::update_ambient_motes(const std::filesystem::path& root_path,
                                         const glm::vec3& camera_position) {
     if (m_ambient_emitter_index == kMaxEmitters) {
@@ -1026,7 +1030,11 @@ void ParticlePass::update(float dt) {
         rec.color[0] = to_unorm8(emitter.data.r_curve.sample(life_t));
         rec.color[1] = to_unorm8(emitter.data.g_curve.sample(life_t));
         rec.color[2] = to_unorm8(emitter.data.b_curve.sample(life_t));
-        rec.color[3] = to_unorm8(emitter.data.a_curve.sample(life_t));
+        float alpha = emitter.data.a_curve.sample(life_t);
+        if (p.emitter_index == m_ambient_emitter_index)
+            alpha *=
+                AmbientMoteFade(glm::distance(p.pos, emitter.world_origin - emitter.data.origin));
+        rec.color[3] = to_unorm8(alpha);
         rec.atlas_layer = emitter.data.atlas_layer;
         // Pack rotation as snorm8 (angle/pi in [-1,1]) and the per-emitter streak
         // aspect as unorm8 (aspect/kMaxStreakAspect). Round particles carry aspect

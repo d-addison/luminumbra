@@ -113,10 +113,11 @@ public:
                          glm::vec3 camera = {});
 
     // 0 once the water has levelled out most of the surveyed drop, 1 at a real fall.
-    static float VisibleFallFactor(float site_drop, float top_y, float foot_y);
-    // The distant river sheet slopes smoothly over a low step, so only a tall
-    // fall is drawn there; a low one would lie on the sheet as a white sliver.
-    static float DistantFallFactor(float top_y, float foot_y);
+    static float VisibleFallFactor(float site_drop, float drop);
+    // From afar, and on the distant river sheet, the water slopes smoothly over
+    // a low step, so only a tall fall is drawn there; a low one would lie on the
+    // river as a white sliver.
+    static float DistantFallFactor(float drop, float metres, bool live_water);
     // Far droplets are single bright pixels, so the spray ends before that.
     static float SprayDistanceFactor(float metres);
 

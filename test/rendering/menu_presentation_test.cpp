@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <sstream>
@@ -42,6 +43,19 @@ TEST(MenuPresentation, RefusedFirstCaptureCandidateExpiresWithoutAnImage) {
     EXPECT_FALSE(gate.arm(start + seconds{44}, 0, false));
     EXPECT_EQ(gate.decide(start + seconds{45}, false, true, false),
               MenuCaptureGate::Result::TimedOut);
+}
+
+// The live slice ends where its last ring of chunks does. Far ground that starts later than
+// that leaves a ring of open sky in the land behind the menu.
+TEST(MenuPresentation, FarGroundStartsInsideTheBackdropSlice) {
+    using Slice = MenuBackdropSlice;
+    const auto chunk = static_cast<float>(Slice::kChunkM);
+    for (const float centre : {Slice::kCenterX, Slice::kCenterZ}) {
+        const float first = (std::floor(centre / chunk) - Slice::kSurfaceRings) * chunk;
+        const float last = (std::floor(centre / chunk) + Slice::kSurfaceRings + 1) * chunk;
+        EXPECT_LT(Slice::far_inner_radius_m(), centre - first);
+        EXPECT_LT(Slice::far_inner_radius_m(), last - centre);
+    }
 }
 
 TEST(MenuPresentation, TransientCaptureWaitCanCompleteWithActualSceneSamples) {

@@ -39,10 +39,7 @@ float SupportedHeight(const Systems::SHIELD_WorldSystem& world,
                       const glm::vec3& point,
                       const std::optional<LiveWaterCell>& cell) {
     const float bed = world.GetTerrainHeightAt(point.x, point.z);
-    // Without a live grid the river shows its generated level, not its bed.
-    if (!cell)
-        return std::max(bed, world.WaterLevelAt(point.x, point.z));
-    return cell->depth_mm > 0 ? std::max(bed, cell->surface_y) : bed;
+    return cell && cell->depth_mm > 0 ? std::max(bed, cell->surface_y) : bed;
 }
 } // namespace
 
@@ -91,12 +88,16 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
         update_sheet_heights(world);
         for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
             const auto& site = m_sheet_sites[i];
+            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
+            if (site.drop_height <= 0.0f)
+                continue;
+            // Only live water can level out; until it is there the surveyed drop stands.
+            const bool live = LiveWaterCellAt(world, site.crest).has_value();
             const float top_y = m_vertices[i * kFloatsPerSite + 1];
             const float foot_y = m_vertices[i * kFloatsPerSite + 7];
-            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, site) *
-                                VisibleFallFactor(site.drop_height, top_y, foot_y);
-            if (site.drop_height > 0.0f && !LiveWaterCellAt(world, site.crest))
-                m_live_factors[i] *= DistantFallFactor(top_y, foot_y);
+            const float drop = live ? top_y - foot_y : site.drop_height;
+            m_live_factors[i] *= VisibleFallFactor(site.drop_height, drop) *
+                                 DistantFallFactor(drop, glm::distance(site.crest, camera), live);
         }
         frame = Falls::Select(m_sheet_sites, m_live_factors, camera);
         for (std::size_t i = 0; i < frame.count; ++i) {
@@ -109,14 +110,15 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
         particle_pass->bind_waterfall_frame(frame.spray());
 }
 
-float WaterfallPass::VisibleFallFactor(float site_drop, float top_y, float foot_y) {
+float WaterfallPass::VisibleFallFactor(float site_drop, float drop) {
     if (site_drop <= 0.0f)
         return 1.0f; // no surveyed drop to compare with
-    return glm::smoothstep(0.2f, 0.6f, (top_y - foot_y) / site_drop);
+    return glm::smoothstep(0.2f, 0.6f, drop / site_drop);
 }
 
-float WaterfallPass::DistantFallFactor(float top_y, float foot_y) {
-    return glm::smoothstep(7.0f, 12.0f, top_y - foot_y);
+float WaterfallPass::DistantFallFactor(float drop, float metres, bool live_water) {
+    const float distant = live_water ? glm::smoothstep(100.0f, 160.0f, metres) : 1.0f;
+    return glm::mix(1.0f, glm::smoothstep(6.0f, 8.0f, drop), distant);
 }
 
 float WaterfallPass::SprayDistanceFactor(float metres) {
