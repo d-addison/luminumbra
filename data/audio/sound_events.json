@@ -1,0 +1,5 @@
+{
+  "schema": "luminumbra.sound_events.v1",
+  "summary": "Sound events for the mixer. Empty until the owner approves the recordings; docs/audio-sound-engine.md describes the fields.",
+  "events": {}
+}

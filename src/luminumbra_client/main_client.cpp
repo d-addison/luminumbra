@@ -2763,6 +2763,8 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().audio_music); // apply persisted music-bus volume
         audioManager->SetSfxVolume(
             g_systemConfig.user().audio_sfx); // apply persisted sfx-bus volume
+        audioManager->SetHeadphones(g_systemConfig.user().audio_headphones);
+        audioManager->SetSoundPreset(g_systemConfig.user().audio_preset);
         audioManager->LoadBank("data/audio/sfx_main.bank.json");
         audioManager->LoadBank("data/audio/music.bank.json");
         // Environmental audio (day/night beds and biome/weather reverb).
@@ -4200,6 +4202,35 @@ int main(int argc, char* argv[]) {
             if (audioManager)
                 audioManager->SetMusicVolume(v); // applied live to the music bus
         };
+        sb.fields["setting_audio_output"] = {
+            .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
+                return std::string(g_systemConfig.user().audio_headphones ? "headphones"
+                                                                          : "speakers");
+            },
+            .write =
+                [&](const std::string&, const Luminumbra::Client::UI::Value& next) {
+                    const bool headphones = std::get<std::string>(next) == "headphones";
+                    g_systemConfig.user().audio_headphones = headphones;
+                    if (audioManager)
+                        audioManager->SetHeadphones(headphones);
+                },
+            .unavailable = [&](const std::string&) -> std::string {
+                return audioManager && !audioManager->HasHeadphoneMode()
+                           ? "Headphone sound is not available"
+                           : "";
+            }};
+        sb.fields["setting_audio_preset"] = {
+            .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
+                return g_systemConfig.user().audio_preset;
+            },
+            .write =
+                [&](const std::string&, const Luminumbra::Client::UI::Value& next) {
+                    const auto& preset = std::get<std::string>(next);
+                    g_systemConfig.user().audio_preset = preset;
+                    if (audioManager)
+                        audioManager->SetSoundPreset(preset);
+                },
+            .unavailable = {}};
         // Controls: resolve the current binding label, and begin capturing the next key press
         // as a rebind (the existing key_callback applies it into user.keybinds[action]).
         sb.GetKeybind = [&](const std::string& action) -> std::string {

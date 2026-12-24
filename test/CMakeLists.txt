@@ -894,6 +894,7 @@ luminumbra_configure_first_party_target(audio_manager_test_support)
 
 add_executable(headless_audio_harness_test
     audio/headless_audio_harness_test.cpp
+    audio/sound_engine_wiring_test.cpp
     ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp)
 target_link_libraries(headless_audio_harness_test PRIVATE gtest_main audio_manager_test_support)
 luminumbra_configure_first_party_target(headless_audio_harness_test)

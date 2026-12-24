@@ -420,6 +420,7 @@ void RmlUiManager::Update() {
         }
         ProcessDocumentLoadRequest();
         PollWorldScan();
+        RefreshAudioSettings();
         if (m_settingsBridge.TexturePoolText) {
             for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
                 auto* document = m_context->GetDocument(i);
@@ -1568,15 +1569,16 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
         if (const auto it = m_settingsBridge.fields.find(id); it != m_settingsBridge.fields.end()) {
             if (!it->second.read || !it->second.write)
                 return "Setting service unavailable";
-            if (it->second.unavailable)
-                return it->second.unavailable(id);
+            if (it->second.unavailable) {
+                if (auto reason = it->second.unavailable(id); !reason.empty())
+                    return reason;
+            }
         }
         if ((id == "setting_vsync" || id == "setting_frame_cap") &&
             m_settingsBridge.FramePacingOverridden && m_settingsBridge.FramePacingOverridden())
             return "Off for this measurement run";
-        if (id.starts_with("setting_audio_") && m_audioManager &&
-            !m_audioManager->IsPlaybackEnabled())
-            return "Audio playback disabled or unavailable";
+        if (id.starts_with("setting_audio_"))
+            return AudioUnavailableReason();
         return {};
     };
     return access;
@@ -1612,42 +1614,9 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
     for (const auto& field : SettingsSchema()) {
         if (field.page == "graphics")
             continue;
-        const auto value = access.read(field.id);
-        auto* control = document->GetElementById(field.id);
-        SetControlValue(control, UI::Format(value));
-        const auto reason = access.unavailable(field.id);
-        if (control && !reason.empty()) {
-            control->SetAttribute("disabled", "");
-            SetValueLabel(document, field.id + "_value", Rml::StringUtilities::EncodeRml(reason));
-            continue;
-        }
-        if (control)
-            control->RemoveAttribute("disabled");
-        if (const auto* number = std::get_if<double>(&value)) {
-            const float f = static_cast<float>(*number);
-            SetValueLabel(document,
-                          field.id + "_value",
-                          field.page == "audio" || field.page == "accessibility"
-                              ? FormatPercent(f)
-                              : FormatFloat(f, field.id == "setting_fov" ? 0 : 3));
-        }
+        PopulateSettingsField(document, field, access);
     }
-    // A host without an audio manager can still edit saved levels through the bridge.
-    // A real null backend explicitly disables playback and the volume controls.
-    const bool audio_disabled = m_audioManager && !m_audioManager->IsPlaybackEnabled();
-    if (auto* status = document->GetElementById("setting_audio_status")) {
-        status->SetInnerRML(audio_disabled   ? "Audio playback disabled or unavailable."
-                            : m_audioManager ? "Audio playback enabled."
-                                             : "Saved audio levels.");
-    }
-    for (const char* id : {"setting_audio_master", "setting_audio_sfx", "setting_audio_music"}) {
-        if (auto* control = document->GetElementById(id)) {
-            if (audio_disabled)
-                control->SetAttribute("disabled", "");
-            else
-                control->RemoveAttribute("disabled");
-        }
-    }
+    PopulateAudioStatus(document);
     // Custom widgets mirror the hidden controls: vsync toggle.on state, window-mode stepper
     // label, and each keybind chip filled from the live bindings.
     if (b.GetVSync) {
@@ -1677,6 +1646,66 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
             status->SetInnerRML(Rml::StringUtilities::EncodeRml(b.GetKeybindStatus()));
     }
     m_syncing = false;
+}
+
+void RmlUiManager::PopulateSettingsField(Rml::ElementDocument* document,
+                                         const UI::Parameter& field,
+                                         const UI::ParameterAccess& access) {
+    const auto value = access.read(field.id);
+    auto* control = document->GetElementById(field.id);
+    SetControlValue(control, UI::Format(value));
+    const auto reason = access.unavailable(field.id);
+    if (control && !reason.empty()) {
+        control->SetAttribute("disabled", "");
+        SetValueLabel(document, field.id + "_value", Rml::StringUtilities::EncodeRml(reason));
+        return;
+    }
+    if (control)
+        control->RemoveAttribute("disabled");
+    if (const auto* number = std::get_if<double>(&value)) {
+        const float f = static_cast<float>(*number);
+        SetValueLabel(document,
+                      field.id + "_value",
+                      field.page == "audio" || field.page == "accessibility"
+                          ? FormatPercent(f)
+                          : FormatFloat(f, field.id == "setting_fov" ? 0 : 3));
+    } else if (field.page == "audio") {
+        SetValueLabel(document, field.id + "_value", ""); // Clears an old reason.
+    }
+}
+
+// A host without an audio manager can still edit saved levels through the bridge.
+std::string RmlUiManager::AudioUnavailableReason() const {
+    return m_audioManager ? m_audioManager->OutputUnavailableReason() : std::string();
+}
+
+void RmlUiManager::PopulateAudioStatus(Rml::ElementDocument* document) {
+    m_audioReason = AudioUnavailableReason();
+    if (auto* status = document->GetElementById("setting_audio_status"))
+        status->SetInnerRML(!m_audioReason.empty()
+                                ? Rml::StringUtilities::EncodeRml(m_audioReason) + "."
+                            : m_audioManager ? "Audio playback enabled."
+                                             : "Saved audio levels.");
+}
+
+// Devices come and go while the settings screen is open. Only the audio fields are
+// refilled, so nothing else the player is editing changes.
+void RmlUiManager::RefreshAudioSettings() {
+    if (m_activeDocument != "settings.rml" || !m_audioManager ||
+        AudioUnavailableReason() == m_audioReason)
+        return;
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (!document->GetElementById("setting_audio_status"))
+            continue;
+        const bool syncing = std::exchange(m_syncing, true);
+        const auto access = SettingsAccess();
+        for (const auto& field : SettingsSchema())
+            if (field.page == "audio")
+                PopulateSettingsField(document, field, access);
+        PopulateAudioStatus(document);
+        m_syncing = syncing;
+    }
 }
 
 void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
@@ -1783,11 +1812,8 @@ void RmlUiManager::ApplySettingFromElement(Rml::Element* element) {
     if (!element)
         return;
     const std::string id = element->GetId();
-    if (m_audioManager && !m_audioManager->IsPlaybackEnabled() &&
-        (id == "setting_audio_master" || id == "setting_audio_sfx" ||
-         id == "setting_audio_music")) {
+    if (id.starts_with("setting_audio_") && !AudioUnavailableReason().empty())
         return;
-    }
     const std::string value = ReadFormControlValue(element, "");
     SettingsBridge& b = m_settingsBridge;
     Rml::ElementDocument* doc = element->GetOwnerDocument();

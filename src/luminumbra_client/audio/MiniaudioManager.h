@@ -156,7 +156,7 @@ public:
     AudioBackendState AcceptanceState() const {
         auto* device = m_engine ? ma_engine_get_device(m_engine.get()) : nullptr;
         return {.mode = "device",
-                .playback_enabled = IsPlaybackEnabled(),
+                .playback_enabled = OutputUnavailableReason().empty(),
                 .engine_initialized = m_engine != nullptr,
                 .device_started = m_output ? m_output->State().output_active
                                            : device && ma_device_is_started(device) == MA_TRUE,

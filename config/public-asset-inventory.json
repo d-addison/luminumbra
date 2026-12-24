@@ -22,6 +22,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 201,
+      "license": "MIT",
+      "path": "data/audio/sound_events.json",
+      "sha256": "66318ca7e2010ee24a5164520ae40ba1d5c6ef1b5fdd8dfcb6d43dbb9e2dcbc5",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 2137,
       "license": "MIT",
       "path": "data/audio/soundscape.json",
@@ -1933,10 +1940,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 18431,
+      "bytes": 18435,
       "license": "MIT",
       "path": "test/fixtures/world_content/world_kit.py",
-      "sha256": "803e1f68a3f971db688ee6ee63256a566f9d9a3fe40f7bb3f586ed0f39be7e5c",
+      "sha256": "72e4fb0c63daa015cb0c5b1e1010b9970bf1ea42ba0765caa71370d5769485c0",
       "source": "Luminumbra test fixtures"
     },
     {

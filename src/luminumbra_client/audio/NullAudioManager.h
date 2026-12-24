@@ -24,7 +24,7 @@ enum class NullAudioActivation {
     ExplicitNoAudio
 };
 
-class NullAudioManager final : public IAudioManager {
+class NullAudioManager : public IAudioManager {
 public:
     explicit NullAudioManager(
         std::filesystem::path telemetry_path = {},
