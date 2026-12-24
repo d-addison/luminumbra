@@ -6111,6 +6111,11 @@ int main(int argc, char* argv[]) {
         platformSession.update(currentState);
 
         try {
+            if (currentState != GameState::IN_GAME && g_app.audio.caves.drawn) {
+                g_app.audio.caves.Silence(*audioManager);
+                g_app.audio.hum.update(*audioManager, {}, false);
+                g_app.audio.caves.drawn = false;
+            }
             kitBrowser.BeginFrame(
                 renderPipeline,
                 currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
@@ -7615,15 +7620,32 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
+                    auto& caves = g_app.audio.caves;
+                    const auto& worldSystem = *gameSession->GetWorldSystem();
+                    g_app.audio.caveLive.Tick(jobSystem,
+                                              worldSystem,
+                                              g_camera->Position,
+                                              caves,
+                                              g_app.kits.Content().caves);
+                    const bool updateCaveAudio = caves.fitted || caves.drawn;
                     try {
                         if (const auto* world = gameSession->GetWorldSystem())
                             g_app.kits.UpdateStructures(*world, g_camera->Position);
                         // Simulation may settle or remove a member after BeginFrame.
-                        kitBrowser.Submit(renderPipeline,
-                                          *g_camera,
-                                          kitGround.Snapshot(&gameSession->GetGroundObjects()),
-                                          g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
-                                                           g_camera->Position));
+                        CaveDraws cave;
+                        if (updateCaveAudio)
+                            cave = caves.Frame(gameSession->GetWorldSystem(),
+                                               *audioManager,
+                                               g_camera->Position,
+                                               observedFrame);
+                        const bool shown = kitBrowser.Submit(
+                            renderPipeline,
+                            *g_camera,
+                            kitGround.Snapshot(&gameSession->GetGroundObjects()),
+                            AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
+                                                             g_camera->Position),
+                                            cave));
+                        caves.drawn = shown && cave;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;
@@ -7688,6 +7710,17 @@ int main(int argc, char* argv[]) {
                         developerConsole.Log()->Push(result.success ? Developer::LogSeverity::Info
                                                                     : Developer::LogSeverity::Error,
                                                      result.message);
+                    }
+                    if (updateCaveAudio) {
+                        // No draws after submit: retired, or refused by the renderer.
+                        // Keeping a refused fit would restart its beds every frame.
+                        if (!g_app.audio.caves.drawn)
+                            g_app.audio.caves.Retire(*audioManager);
+                        // The ordinary listener update precedes simulation edits. Reconcile
+                        // the selected hum with the newly submitted sites before the next tick.
+                        g_app.audio.hum.update(*audioManager,
+                                               renderPipeline.prepared_landmarks(),
+                                               g_app.audio.traversalCue > 0);
                     }
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;

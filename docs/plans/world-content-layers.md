@@ -576,7 +576,7 @@ A scenic result carries no route, dry exit or sockets.
 
 Keep `CaveRouteManifest` inside Lum. The first node is the dry exit and
 each edge connects successive nodes in both directions. Send the producer
-only `CaveSocketManifest` (`luminumbra.cave_sockets.v1`). Join on the opaque
+the clearance envelope in `CaveSocketManifest` (`luminumbra.cave_sockets.v1`). Join on the opaque
 opening key. All positions are metres relative to the window corner, with
 world axis directions. Floor sockets use right-handed frames with local Y
 along the support normal. Each free capsule stands vertically at its base
@@ -592,6 +592,58 @@ coarse and full render residency. Record the window, preset hash, collision
 hash, graph digest and distance from GoogleTest properties. A missing route
 fails the seed gate. Keep any proposed carving change in a separate terrain
 revision.
+
+### Fitted cave parts
+
+For the same opening send `CaveMountManifest` (`luminumbra.cave_mounts.v1`).
+Each row gives a `socket` index into the floor export, a `role` of `floor`,
+`ceiling` or `wall`, an `origin_m` relative to the window and three unit
+`axes` in X, Y, Z order. Y points into the cave. The survey worker casts
+from inside the cleared volume to find the underside and a nearby wall.
+Use only exported pairs. Scenic shafts offer none.
+
+Return one closed `luminumbra.cave_dressing.v1` sidecar per opening. Its
+fields are `schema`, the unchanged string `opening_key`, `kit_id` and a
+nonempty `clusters` array. Each cluster describes one cosmetic instance.
+
+- Give each cluster a unique, stable kit identifier in `id`. Lum selects
+  the first 32 instances in ascending ID order.
+- Copy an exported unsigned `socket` index and `role`. Use each pair once.
+- Set `part` to the admitted kit prop ID and `attachment` to a named socket
+  in its bench frame. Supply a single rigid attachment across LODs.
+- Set `placement` to the proposed bench transform with window-local
+  `origin_m` and three right-handed orthonormal `axes` as columns.
+  Composing this with the named socket must reproduce the mount within
+  2 cm and 5° including twist.
+- Supply bench-space `min_m` and `max_m` triples in `exclusion`. Enclose
+  every transformed primitive at every level plus any extra clearance.
+- For luminous parts, include a complete `luminumbra.emission.v1` object
+  in `light`. Use one shared luminous material per level, a compiled mask
+  for each GLB and an optional spatial hum.
+- For audible parts, include `sound` with `sound_id`, `drip` and `impact`
+  naming the part sound and its two event markers. Bind the Drip and
+  Impact recipes to distinct spatial loop stems in `sfx_main`.
+
+The client host supplies the reviewed kit, compiled local draw snapshots
+keyed by GLB, the pinned sound revision and part sound rows, and the sound
+bank. Run `Client::App::FitCaveDressing` off-thread on a consumed survey.
+Lum snaps the attachment to the measured frame and tests its transformed
+box against the swept capsule on both vertical legs and the crossing of
+every bidirectional edge. Any bad row refuses the candidate.
+
+Publish the immutable result to `FrameAudioState::caves.fitted` on the owner
+thread. The slot holds one opening and defaults to empty. The client checks
+the world, edit revisions, local water and resident anchor support before
+submitting draws. A stale survey drops the opening until a fresh fit arrives.
+The nearest drip and impact share the ambient room path. Draws supply the
+existing landmark light and hum selection. Clearing the slot disables the
+effect. No game objects, save records, terrain selectors or production packs
+are installed by this path.
+
+`cave_dressing_test` uses the surveyed tunnel, the existing prism fixture
+and a recording audio backend. `StaticPreviewSoftwareGL` checks the same
+pendant profile at both levels with the existing night and cave step masks.
+Production captures and listening review still require the authored pack.
 
 ## 7. Fauna
 

@@ -245,6 +245,70 @@ bool Roof(const body::ViewColumn& column, Vec3 p, float top) {
     });
 }
 
+// Cast from inside the independently cleared socket capsule. Only visit the
+// cells along a cardinal ray. A wall must be within two metres of the socket.
+struct Contact {
+    float distance;
+    Vec3 point{}, normal{};
+
+    void probe(const Snapshot& snapshot, Vec3 start, Vec3 direction) {
+        const auto base = Vec3(snapshot.origin);
+        for (int i = 0; i <= (direction.y == 0 ? 4 : 0); ++i) {
+            const auto p = start + direction * (kCavePitch * static_cast<float>(i));
+            if (p.x < base.x || p.z < base.z || p.x >= base.x + kCaveWindowMetres ||
+                p.z >= base.z + kCaveWindowMetres)
+                break;
+            const auto* column = body::detail::FindColumn(
+                snapshot.view, body::detail::ChunkOf(p.x), body::detail::ChunkOf(p.z));
+            if (!column)
+                break;
+            const int x = static_cast<int>(p.x - static_cast<float>(column->x * 16));
+            const int z = static_cast<int>(p.z - static_cast<float>(column->z * 16));
+            body::detail::VisitTerrain(*column, x, z, [&](const body::Triangle& tri) {
+                const auto a = tri.b - tri.a;
+                const auto b = tri.c - tri.a;
+                const auto h = glm::cross(direction, b);
+                const float det = glm::dot(a, h);
+                if (det <= 0)
+                    return true;
+                const auto offset = start - tri.a;
+                const auto q = glm::cross(offset, a);
+                const float u = glm::dot(offset, h);
+                const float v = glm::dot(direction, q);
+                const float t = glm::dot(b, q) / det;
+                if (u >= 0 && v >= 0 && u + v <= det && t > 0 && t < distance) {
+                    distance = t;
+                    point = start + direction * t;
+                    normal = glm::normalize(glm::cross(a, b));
+                }
+                return true;
+            });
+        }
+    }
+};
+
+void Mounts(const Snapshot& snapshot, CaveRoute& route) {
+    for (std::size_t i = 0; i < route.sockets.size(); ++i) {
+        const auto& socket = route.sockets[i];
+        const auto add = [&](CaveRole role, Vec3 p, Vec3 y) {
+            const auto ref = std::abs(y.z) > .95f ? Vec3(1, 0, 0) : Vec3(0, 0, 1);
+            const auto x = glm::normalize(glm::cross(y, ref));
+            route.mounts.push_back({i, role, p, x, y, glm::cross(x, y)});
+        };
+        add(CaveRole::Floor, socket.floor, socket.normal);
+        const auto start = socket.floor + Vec3(0, kHeight * .5f, 0);
+        Contact roof{static_cast<float>(snapshot.origin.y + kCaveWindowMetres) - start.y};
+        roof.probe(snapshot, start, {0, 1, 0});
+        if (roof.normal.y < -.5f)
+            add(CaveRole::Ceiling, roof.point, roof.normal);
+        Contact wall{2.f};
+        for (const auto& d : {Vec3(1, 0, 0), Vec3(-1, 0, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)})
+            wall.probe(snapshot, start, d);
+        if (glm::length(wall.normal) > 0 && std::abs(wall.normal.y) < .5f)
+            add(CaveRole::Wall, wall.point, wall.normal);
+    }
+}
+
 class Graph {
 public:
     explicit Graph(const Snapshot& s)
@@ -434,6 +498,7 @@ CaveRoute Derive(const Snapshot& snapshot) {
     Graph graph(snapshot);
     graph.sample();
     graph.solve(route);
+    Mounts(snapshot, route);
     return route;
 }
 } // namespace Luminumbra::World::Caves

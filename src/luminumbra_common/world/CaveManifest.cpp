@@ -54,12 +54,30 @@ Json Envelope(const CaveRoute& route) {
 Json Opening(const CaveRoute& route) {
     return {route.origin.x, route.origin.y, route.origin.z};
 }
+} // namespace
+
 // The opaque join key survives edits without exposing world coordinates.
-std::string OpeningKey(const CaveRoute& route) {
+std::string CaveOpeningKey(const CaveRoute& route) {
     const auto data = std::to_string(route.terrain) + "/" + Opening(route).dump();
     return std::to_string(Core::Fnv1a64(data.data(), data.size(), Core::kFnv1a64StandardBasis));
 }
-} // namespace
+
+std::string CaveMountManifest(const CaveRoute& route) {
+    Json mounts = Json::array();
+    for (const auto& m : route.mounts) {
+        const auto role = m.role == CaveRole::Floor     ? "floor"
+                          : m.role == CaveRole::Ceiling ? "ceiling"
+                                                        : "wall";
+        mounts.push_back({{"socket", m.socket},
+                          {"role", role},
+                          {"origin_m", Triple(m.point - Vec3(route.origin))},
+                          {"axes", {Triple(m.x), Triple(m.y), Triple(m.z)}}});
+    }
+    return Json{{"schema", "luminumbra.cave_mounts.v1"},
+                {"opening_key", CaveOpeningKey(route)},
+                {"mounts", mounts}}
+        .dump();
+}
 
 std::string CaveRouteManifest(const CaveRoute& route) {
     Json nodes = Json::array();
@@ -79,7 +97,7 @@ std::string CaveRouteManifest(const CaveRoute& route) {
                 {"terrain", std::to_string(route.terrain)},
                 {"collision", std::to_string(route.collision)},
                 {"seed", route.seed},
-                {"opening_key", OpeningKey(route)},
+                {"opening_key", CaveOpeningKey(route)},
                 {"opening_m", Opening(route)},
                 {"access", walkable ? "walkable" : "scenic_shaft"},
                 {"dry_exits", exits},
@@ -94,7 +112,7 @@ std::string CaveRouteManifest(const CaveRoute& route) {
 
 std::string CaveSocketManifest(const CaveRoute& route) {
     return Json{{"schema", "luminumbra.cave_sockets.v1"},
-                {"opening_key", OpeningKey(route)},
+                {"opening_key", CaveOpeningKey(route)},
                 {"local_sockets", Frames(route)},
                 {"clearance", Envelope(route)}}
         .dump();

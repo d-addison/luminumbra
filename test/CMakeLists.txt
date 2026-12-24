@@ -126,6 +126,10 @@ target_include_directories(waterfall_detect_test_support PUBLIC ../src ../src/lu
 target_link_libraries(waterfall_detect_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(waterfall_detect_test_support)
 
+add_executable(cave_dressing_test client/cave_dressing_test.cpp)
+target_link_libraries(cave_dressing_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(cave_dressing_test)
+
 add_executable(atlas_features_test
     rendering/atlas_emission_test.cpp
     rendering/atlas_fall_test.cpp
@@ -1440,7 +1444,8 @@ luminumbra_configure_first_party_target(prop_feedback_test)
 
 add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)
 target_include_directories(frame_audio_state_test PRIVATE ../include ../src ../src/luminumbra_client)
-target_link_libraries(frame_audio_state_test PRIVATE gtest_main prop_audio_test_support glm::glm entt)
+target_link_libraries(frame_audio_state_test PRIVATE
+    gtest_main prop_audio_test_support glm::glm entt nlohmann_json)
 luminumbra_configure_first_party_target(frame_audio_state_test)
 add_test(NAME FrameAudioOwnershipContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_frame_audio_state_contract.py")
@@ -4055,6 +4060,7 @@ add_test(NAME TemporalMontagesPython COMMAND "${Python3_EXECUTABLE}" -I -B
 set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60)
 
 set(LUMINUMBRA_GTEST_TARGETS
+    cave_dressing_test
     atlas_features_test
     inspector_registry_test
     local_capture_test

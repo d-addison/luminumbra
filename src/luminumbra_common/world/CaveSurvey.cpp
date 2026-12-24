@@ -87,18 +87,51 @@ bool SameGeometry(const View& saved, const View& live) {
 }
 } // namespace
 
+// Retain just the local water grids and revision stamps, never a worker's
+// sampler, collision view or mutable chunk handles.
+struct CaveRouteEvidence {
+    const Sampler* owner;
+    u64 generation, terrain_edit, collision_edit;
+    std::vector<IVec2> columns;
+    std::vector<Caves::Grid> water;
+};
+
+bool CaveRouteCurrent(const CaveRoute& route, const Sampler& world) {
+    const auto& stamp = route.evidence;
+    if (!stamp || stamp->owner != &world ||
+        stamp->generation != world.water_seed_terrain_generation() ||
+        stamp->terrain_edit != world.terrain_edit_revision() ||
+        stamp->collision_edit != world.collision_edit_revision())
+        return false;
+    std::size_t index = 0;
+    bool current = true;
+    for (const auto& c : stamp->columns) {
+        world.visit_resident_water(c.x, c.y, [&](const Chunk& chunk) {
+            if (index >= stamp->water.size()) {
+                current = false;
+                return;
+            }
+            const auto& grid = stamp->water[index++];
+            current = current && grid.x == c.x && grid.z == c.y &&
+                      grid.side == chunk.current_water_resolution.load() &&
+                      grid.bed == chunk.water_bed_mm && grid.depth == chunk.water_depth_mm;
+        });
+    }
+    return current && index == stamp->water.size();
+}
+
 struct CaveRouteSurvey::Pending {
     Caves::Snapshot snapshot;
     u64 generation = 0;
     u64 terrain_edit = 0;
-    std::shared_ptr<const CaveRoute> result;
+    std::shared_ptr<CaveRoute> result;
     std::exception_ptr error;
     std::atomic<bool> done{false};
 
     static void Run(void* payload) {
         auto& job = *static_cast<Pending*>(payload);
         try {
-            job.result = std::make_shared<const CaveRoute>(Caves::Derive(job.snapshot));
+            job.result = std::make_shared<CaveRoute>(Caves::Derive(job.snapshot));
         } catch (...) {
             job.error = std::current_exception();
         }
@@ -148,6 +181,15 @@ std::shared_ptr<const CaveRoute> CaveRouteSurvey::take(const Sampler& world, con
         !SameGeometry(saved.view, view) || !CaptureWater(world, saved.view, water) ||
         water != saved.water)
         return {};
+    auto stamp = std::make_shared<CaveRouteEvidence>();
+    stamp->owner = &world;
+    stamp->generation = job->generation;
+    stamp->terrain_edit = job->terrain_edit;
+    stamp->collision_edit = view.edit_revision;
+    for (const auto& column : std::span(saved.view.columns).first(saved.view.column_count))
+        stamp->columns.emplace_back(column.x, column.z);
+    stamp->water = std::move(water);
+    job->result->evidence = std::move(stamp);
     return std::move(job->result);
 }
 } // namespace Luminumbra::World

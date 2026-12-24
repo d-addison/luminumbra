@@ -1,3 +1,4 @@
+#include "app/CaveContent.h"
 #include "app/GameAssets.h"
 #include "app/WorldKits.h"
 
@@ -465,6 +466,32 @@ TEST_F(WorldKitRefusal, ADamagedMissingOrUnlistedFileNamesTheRepair) {
 
     fs::remove_all(pack);
     EXPECT_TRUE(InstalledKitPacks(root).empty());
+}
+
+TEST_F(WorldKitRefusal, AKitCaveSetIsLoadedCompleteOrRefused) {
+    const auto original = ReadJson(pack / "kit.json");
+    const auto caves = [&](Json part) {
+        return RefuseKit([&](Json& kit) {
+            kit = original;
+            kit["caves"] = {{"bundle", "rocks-v1"}, {"parts", Json::array({std::move(part)})}};
+        });
+    };
+    const Json boulder = {{"part", "boulder"}, {"role", "floor"}, {"attachment", "root"}};
+    EXPECT_EQ(caves(boulder), "");
+    const auto content = Load(root);
+    ASSERT_NE(content.caves, nullptr);
+    ASSERT_EQ(content.caves->parts.size(), 1u);
+    EXPECT_EQ(content.caves->assets.models.size(),
+              content.caves->kit.parts.at("boulder").lodGlbs.size());
+
+    auto wrong = boulder;
+    wrong["attachment"] = "hook";
+    Has(caves(wrong), "has no socket hook");
+    Json geode = {{"part", "geode"}, {"role", "wall"}, {"attachment", "root"}};
+    Has(caves(geode), "emits light without a glow profile");
+    geode["glow"] = original.at("rocks").at("glow").at(0);
+    EXPECT_EQ(caves(geode), "");
+    EXPECT_NE(Load(root).caves->parts.front().light, nullptr);
 }
 
 TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {

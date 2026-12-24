@@ -26,6 +26,8 @@ class SHIELD_WorldSystem;
 
 namespace Luminumbra::Client::App {
 
+struct CaveSet;
+
 // Everything the installed kit packs contribute to a world, checked and in memory.
 struct WorldKitContent {
     using Model = std::shared_ptr<const Rendering::KitModel>;
@@ -42,7 +44,8 @@ struct WorldKitContent {
     World::RockShapes rockShapes; // Collision of `rocks`, in the same order.
     // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
     std::map<std::pair<std::string, std::string>, Model> structures;
-    std::vector<std::string> notices; // Accepted content the engine cannot fully show.
+    std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
+    std::vector<std::string> notices;     // Accepted content the engine cannot fully show.
 };
 
 // Reads kit.json (luminumbra.world_kit.v1) and the bundles it names from every pack.

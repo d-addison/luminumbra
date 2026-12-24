@@ -301,6 +301,30 @@ open. The last LOD must have at most 800 triangles. A piece without a part keeps
 stone. A part disappears when somebody digs into its stone. Parts draw up to 220 m
 away.
 
+**Caves.** `caves` names the prop parts that may dress a surveyed opening. Without it the
+engine uses its own stalagmites, stalactites, rubble and glowing growth.
+
+```json
+"caves": {"bundle": "caves-v1", "parts": [
+  {"part": "drip_stone", "role": "floor", "attachment": "root"},
+  {"part": "lumin_cluster", "role": "wall", "attachment": "root", "glow": {
+     "schema": "luminumbra.emission.v1", "material_version": 1, "kit_id": "<bundle kit_id>",
+     "part": "lumin_cluster", "material": "LuminCrystal", "linear_rgb": [0.2, 0.8, 0.6],
+     "intensity": 3, "radius_m": 4, "aether_response": 1, "pulse_amplitude": 0.05,
+     "pulse_hz": 0.2}}
+]}
+```
+
+- `role` is `floor`, `ceiling` or `wall`. Each part is listed once, at most 64 parts.
+- `attachment` names a prop socket. Its origin lands on the surveyed surface and its Y axis
+  points away from the rock, so the part grows along +Y.
+- Each part is a prop with a complete LOD chain within the visible triangle budget.
+- A part that emits light needs `glow`, one glowing material in each level with an sRGB
+  emissive texture, `material_id` `glass` and no `soil` slot. Do not give `masks` or `hum`.
+- Keep parts small (about 0.8 m tall, 0.5 m wide). A part that would narrow the walking
+  route is left out at that mount.
+- Cave sounds are not part of this format yet.
+
 **Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
 in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024
 instances and 256 groups per cascade, and trees choose first. Alpha-mask materials cast
