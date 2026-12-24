@@ -923,7 +923,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "boolGameSession::CreateWorld(", 1)[0]
         self.assertIn("ValidateWorldConfigInputs(root_path,worldType,required_assets)", named)
         self.assertIn("LoadTerrainPreset(result.preset_path,RuntimeRoot(root_path)/"
-                      '"data",stop)', named)
+                      '"data",content_roots,stop)', named)
 
     def test_preset_rename_refuses_occupied_targets_before_publication(self):
         writer = compact_cpp((ROOT / "src/luminumbra_client/world/WorldgenOverride.cpp")
