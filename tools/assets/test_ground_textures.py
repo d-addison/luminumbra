@@ -38,6 +38,22 @@ class GroundTextures(unittest.TestCase):
                 with self.subTest(look=name, role=role):
                     self.assertLess(wrap_sigma(maps[role]), 5)
 
+    def test_strokes_wrap_exactly(self):
+        # A stroke that crosses the tile edge must equal the same stroke drawn half a tile away.
+        def drawn(x, y):
+            tile = ground.Tile("strokes", EDGE, 1.0)
+            n = tile.size
+            pen = ground.Strokes(tile, np.zeros((n, n), np.float32), np.zeros((n, n, 3), np.float32),
+                                 np.zeros((n, n), np.float32))
+            one = np.ones(1, np.float32)
+            pen.draw(one * x, one * y, one * .8, one * 0, one * .25, one * .06, one * .01, one * .01,
+                     np.ones((1, 3), np.float32), np.ones((1, 3), np.float32))
+            return pen.h.reshape(n, n) > 0
+
+        crossing, inside = drawn(-.0801, -.0801), drawn(.4199, .4199)
+        self.assertGreater(inside.sum(), 0)
+        np.testing.assert_array_equal(np.roll(crossing, [side // 2 for side in crossing.shape], (0, 1)), inside)
+
     def test_seam_check_sees_a_broken_wrap(self):
         broken = self.looks["sand_b"]["albedo"].copy()
         broken = np.clip(broken * np.linspace(.8, 1.2, EDGE)[None, :, None], 0, 255)

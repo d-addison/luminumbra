@@ -248,7 +248,8 @@ class Strokes:
             z = (base_z[q, None] + arc)[..., None] + np.abs(s) * half[..., None] * crease
             shade = (.72 + .34 * t)[None, :, None] * (1 - .16 * (s > 0))
             colour = mix(colours[q, None], tips[q, None], np.broadcast_to(t ** 1.5, a.shape))
-            idx = ((wy * px).astype(np.int64) % n * n + (wx * px).astype(np.int64) % n).ravel()
+            # floor, not truncation: truncating draws row and column 0 twice
+            idx = (np.floor(wy * px).astype(np.int64) % n * n + np.floor(wx * px).astype(np.int64) % n).ravel()
             z = z.ravel()
             seen = np.flatnonzero(z > self.h[idx])
             order = seen[np.argsort(z[seen], kind="stable")]
