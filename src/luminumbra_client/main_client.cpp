@@ -2352,6 +2352,9 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_rain = HasCommandLineFlag(argc, argv, "--timelapse-rain");
     g_app.capture.timelapse_rain_mm =
         GetCommandLineIntOption(argc, argv, "--timelapse-rain-mm", 18);
+    g_app.capture.timelapse_snow = Luminumbra::TimelapseVista::SettledSnow(
+        HasCommandLineFlag(argc, argv, "--timelapse-snow"),
+        GetCommandLineIntOption(argc, argv, "--timelapse-snow-percent", 100));
     const std::string timelapse_weather = GetCommandLineOption(
         argc, argv, "--timelapse-weather", g_app.capture.timelapse_moon ? "clear" : "");
     const bool pin_clear_weather = timelapse_weather == "clear";
@@ -7363,6 +7366,9 @@ int main(int argc, char* argv[]) {
                             particles->set_wind(glm::vec3(0.0f));
                         }
                     }
+                    // After the clear-weather pin, so snow can be seen under an open sky.
+                    if (g_app.capture.timelapse_frames > 0 && g_app.capture.timelapse_snow)
+                        renderPipeline.set_snow_cover(*g_app.capture.timelapse_snow);
                     // Snapshot completed simulation events once, before scatter and decals.
                     if (traces_enabled) {
                         const auto tick = gameSession->GetSimulationTickCount();
