@@ -75,6 +75,7 @@ struct FboDesc {
 
 namespace Rhi {
 class PassResources;
+struct LayeredImage;
 enum class MeshShape;
 } // namespace Rhi
 namespace Rhi::Gl {
@@ -111,6 +112,11 @@ public:
     // The same for a mesh of the ground or the water. Fill it through the device.
     [[nodiscard]] Rhi::GeometryHandle
     create_ground(Rhi::PassResources& device, u32 vertices, u32 indices);
+    // Counted and released like any texture of the registry.
+    Rhi::TextureHandle create_layers(Rhi::PassResources& device,
+                                     std::string_view name,
+                                     const Rhi::LayeredImage& image,
+                                     const char* label);
     // Call before relinquishing the context. Imports remain the caller's
     // property. No token from the old context can address the next one.
     void reset();

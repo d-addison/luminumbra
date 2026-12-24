@@ -2,6 +2,8 @@
 
 #include "../../RenderResourceRegistry.h"
 
+#include "GraphicsAccessories.hpp"
+
 #include <algorithm>
 #include <utility>
 
@@ -121,6 +123,16 @@ TextureHandle PassStorage::create_texture(const TextureDesc& desc, const char* l
     return {};
 }
 
+TextureHandle PassStorage::create_layers(const LayeredImage& desc, const char* label) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Texture>(1, ViewDimension::Array2D);
+    if (images_.create(handle, desc, label))
+        return handle;
+    release(handle);
+    return {};
+}
+
 DepthHandle PassStorage::create_depth(const RenderbufferDesc& desc, const char* label) {
     if (!device_.loss().empty())
         return {};
@@ -194,6 +206,39 @@ bool PassStorage::write(GeometryHandle ground,
 
 bool PassStorage::write(TextureHandle image, std::span<const float> texels) {
     return made(image) && device_.loss().empty() && images_.upload_halves(image, texels);
+}
+
+bool PassStorage::write(TextureHandle image,
+                        std::uint32_t level,
+                        std::uint32_t layer,
+                        std::span<const std::byte> texels) {
+    return made(image) && device_.loss().empty() &&
+           images_.upload_layer(image, level, layer, texels);
+}
+
+bool PassStorage::fill_levels(TextureHandle image) {
+    return made(image) && device_.loss().empty() && images_.fill_levels(image);
+}
+
+bool PassStorage::read(TextureHandle handle, std::uint32_t level, std::span<std::byte> texels) {
+    const auto* image = made(handle) ? images_.find(handle) : nullptr;
+    if (!image)
+        return false;
+    const auto& desc = image->texture->GetDesc();
+    const auto& format = Diligent::GetTextureFormatAttribs(desc.Format);
+    if (level >= desc.MipLevels || format.BlockWidth > 1)
+        return false;
+    const auto one = Diligent::GetMipLevelProperties(desc, level).MipSize;
+    const auto layers = desc.Type == Diligent::RESOURCE_DIM_TEX_2D_ARRAY ? desc.ArraySize : 1u;
+    if (texels.size() != one * layers)
+        return false;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const auto bytes = device_.read(*image->texture, format.GetElementSize(), level, layer);
+        if (bytes.size() != one)
+            return false;
+        std::ranges::copy(bytes, texels.begin() + static_cast<std::ptrdiff_t>(layer * one));
+    }
+    return true;
 }
 
 bool PassStorage::clear(TextureHandle image) {

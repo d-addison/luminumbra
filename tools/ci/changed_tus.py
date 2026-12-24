@@ -280,6 +280,7 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "test/rendering/rhi_vulkan_storage_test.cpp",
     "test/rendering/rhi_vulkan_program_test.cpp",
     "test/rendering/rhi_vulkan_contents_test.cpp",
+    "test/rendering/rhi_vulkan_scene_texture_test.cpp",
     "test/rendering/rhi_vulkan_ground_test.cpp",
     "test/rendering/rhi_vulkan_registry_test.cpp",
     "test/rendering/rhi_vulkan_gbuffer_test.cpp",

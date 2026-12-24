@@ -501,6 +501,24 @@ RenderResourceRegistry::create_ground(Rhi::PassResources& device, u32 vertices, 
     return mesh;
 }
 
+Rhi::TextureHandle RenderResourceRegistry::create_layers(Rhi::PassResources& device,
+                                                         std::string_view name,
+                                                         const Rhi::LayeredImage& image,
+                                                         const char* label) {
+    const std::string key(name);
+    if (owns_texture(key) || owns_renderbuffer(key))
+        return {};
+    OwnedTexture owned;
+    owned.desc.width = owned.desc.height = image.side;
+    owned.desc.layers = image.layers;
+    owned.desc.format = image.format;
+    owned.handle = device.create_layers(image, label);
+    if (!owned.handle)
+        return {};
+    owned.allocation_bytes = texture_allocation_bytes(owned.desc, image.levels);
+    return m_owned_textures.emplace(key, owned).first->second.handle;
+}
+
 template<Rhi::ResourceKind K>
 bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
     if (m_table->find(handle) || m_imports->find(handle))

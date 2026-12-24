@@ -63,6 +63,19 @@ public:
                std::uint32_t first_index,
                std::span<const std::uint32_t> indices) override;
     bool write(TextureHandle image, std::span<const float> texels) override;
+    TextureHandle create_layers(const LayeredImage& desc, const char* label) override;
+    bool write(TextureHandle image,
+               std::uint32_t level,
+               std::uint32_t layer,
+               std::span<const std::byte> texels) override;
+    bool fill_levels(TextureHandle image) override;
+    bool read(TextureHandle image, std::uint32_t level, std::span<std::byte> texels) override;
+    void place(std::uint32_t unit, TextureHandle image) override {
+        images_.place(unit, image);
+    }
+    bool block_compression() const override {
+        return device_.snapshot().adapter.block_compression;
+    }
     bool clear(TextureHandle image) override;
     bool reserve_palette_history(std::size_t bytes) override {
         return raster_.reserve_palette_history(bytes);

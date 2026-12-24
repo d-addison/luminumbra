@@ -562,7 +562,8 @@ bool FullscreenDevice::empty_views(const Program& program, Views& views) {
     for (const auto& sampler : program.source.samplers) {
         if (sampler.integer)
             return refuse("sampled image '" + sampler.name + "' holds integers");
-        views.emplace_back(images_.empty(sampler.dimension));
+        auto* placed = images_.placed(sampler.gl_unit, sampler.dimension);
+        views.emplace_back(placed ? placed : images_.empty(sampler.dimension));
     }
     return true;
 }

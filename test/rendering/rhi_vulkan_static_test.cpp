@@ -5,6 +5,8 @@
 #include "luminumbra_client/rendering/SurfaceWeatherFrame.h"
 #include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
+#include "luminumbra_client/rendering/rhi/PassResources.h"
+#include "luminumbra_client/rendering/rhi/SceneTextures.h"
 #include "pass_resource_probe.h"
 
 #include <glm/ext/matrix_clip_space.hpp>
@@ -385,6 +387,34 @@ TEST_F(RhiVulkanStatic, MatchesWeatherWhenTheFirstModelStaysTheSame) {
     clear();
     render(given, &caller);
     EXPECT_EQ(gl_values(scene.albedo()), wet);
+}
+
+// The ground is not part of the draw command. It stays in its place between draws.
+TEST_F(RhiVulkanStatic, MatchesSoilAtTheFootOfAModel) {
+    constexpr int size = 8;
+    std::vector<glm::vec4> ground;
+    for (int i = 0; i < size * size; ++i)
+        ground.emplace_back(.1f + .1f * float(i % size), .9f, .1f * float(i / size), i % 3 * .1f);
+    Rhi::SceneTextures on_opengl(registry);
+    RenderResourceRegistry own;
+    Rhi::SceneTextures on_vulkan(own);
+    ASSERT_TRUE(on_opengl.upload_ground_patch(ground, size));
+    on_opengl.bind_ground_patch();
+    {
+        const Rhi::DeviceScope scope(*draws);
+        ASSERT_TRUE(on_vulkan.upload_ground_patch(ground, size));
+        on_vulkan.bind_ground_patch();
+    }
+    SurfaceWeatherFrame weather;
+    auto caller = caller_state();
+    caller.surface_weather = &weather;
+    const auto given = snapshot({place(pyramid("shape"), material("post"), at(0))});
+    render(given, &caller);
+    const auto clean = gl_values(scene.albedo());
+    clear();
+    weather.contact = {0, 0, 28, 1};
+    render(given, &caller);
+    EXPECT_NE(gl_values(scene.albedo()), clean) << "no soil reached the model";
 }
 
 TEST_F(RhiVulkanStatic, RefusesABadModelBeforeDrawingAnything) {

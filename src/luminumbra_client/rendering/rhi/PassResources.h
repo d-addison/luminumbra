@@ -28,6 +28,14 @@ struct TargetImages {
     DepthHandle depth_only; // In place of the depth image, when nothing samples it.
 };
 
+// Square images of one size in layers, as shaders read materials. They repeat, blend between
+// levels and stay sharp at grazing angles. Even a single layer is an array.
+struct LayeredImage {
+    std::uint32_t side = 0, layers = 1, levels = 1;
+    StorageFormat format = StorageFormat::Unknown;
+    bool srgb_blocks = false; // The storage format has one entry for both kinds of BC7.
+};
+
 // Small meshes that never change.
 enum class MeshShape {
     TexturedStrip, // Position in three floats, then two for UV. One triangle strip.
@@ -72,6 +80,7 @@ public:
     // The contents start undefined, as on OpenGL. An image never changes its size: whoever
     // resizes one makes another, and the handle of the old one is no longer valid.
     virtual TextureHandle create_texture(const TextureDesc& desc, const char* label) = 0;
+    virtual TextureHandle create_layers(const LayeredImage& desc, const char* label) = 0;
     virtual DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) = 0;
     // Keeps the images alive, but not their handles.
     virtual TargetHandle create_target(const TargetImages& images) = 0;
@@ -90,6 +99,19 @@ public:
     // The whole first level of an image with 16-bit float channels. The texels have the
     // channels of the format that the pass asked for, even if the device stores more.
     virtual bool write(TextureHandle image, std::span<const float> texels) = 0;
+    // One whole level of one layer, as the image stores it.
+    virtual bool write(TextureHandle image,
+                       std::uint32_t level,
+                       std::uint32_t layer,
+                       std::span<const std::byte> texels) = 0;
+    // Fills every level after the first from the one before it. Not for blocks.
+    virtual bool fill_levels(TextureHandle image) = 0;
+    // One level of all layers, in order. Waits for the device. Not for blocks.
+    virtual bool read(TextureHandle image, std::uint32_t level, std::span<std::byte> texels) = 0;
+    // The image that a scene draw finds at this unit when it names no other for it, until
+    // the image is gone or another takes its place.
+    virtual void place(std::uint32_t unit, TextureHandle image) = 0;
+    virtual bool block_compression() const = 0;
     // Sets a color image that targets can hold to zero.
     virtual bool clear(TextureHandle image) = 0;
 

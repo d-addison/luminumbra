@@ -16,7 +16,8 @@ struct RenderbufferDesc;
 struct TextureDesc;
 namespace Rhi {
 struct ImageDesc;
-}
+struct LayeredImage;
+} // namespace Rhi
 } // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
@@ -81,11 +82,20 @@ public:
     // An empty image that the same description would give on OpenGL. False if the
     // format, or a filter that needs levels the image lacks, has no equivalent.
     bool create(TextureHandle handle, const TextureDesc& desc, std::uint32_t levels = 1);
+    bool create(TextureHandle handle, const LayeredImage& desc, const char* label);
     // What a compute pass writes. The levels start undefined, as on OpenGL.
     bool create(TextureHandle handle, const ImageDesc& desc, const char* label);
     // Depth that nothing samples.
     bool create(DepthHandle handle, const RenderbufferDesc& desc, const char* label);
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
+    bool upload_layer(TextureHandle handle,
+                      std::uint32_t level,
+                      std::uint32_t layer,
+                      std::span<const std::byte> pixels);
+    bool fill_levels(TextureHandle handle);
+    // What a draw reads from a unit that it names no image for. Null when nothing fits.
+    void place(std::uint32_t unit, TextureHandle handle);
+    Diligent::ITextureView* placed(std::uint32_t unit, ViewDimension dimension) const;
     // Level zero of an image with 16-bit float channels. Three channels gain an alpha of one
     // where the image stores four.
     bool upload_halves(TextureHandle handle, std::span<const float> texels);
@@ -121,6 +131,7 @@ public:
 private:
     DeviceVk& device_;
     std::vector<Image> images_;
+    std::vector<std::pair<std::uint32_t, TextureHandle>> placed_;
     std::vector<Target> targets_;
     std::vector<Depth> depths_;
     std::array<Ref<Diligent::ISampler>, 4> samplers_; // By filter, then wrap.

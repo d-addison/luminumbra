@@ -2,6 +2,7 @@
 
 #include "../../RenderResourceRegistry.h"
 #include "../Compute.h"
+#include "../PassResources.h"
 
 #include "GraphicsAccessories.hpp"
 #include "TextureView.h"
@@ -189,6 +190,56 @@ bool ImageStore::create(TextureHandle handle,
     return true;
 }
 
+bool ImageStore::create(TextureHandle handle, const LayeredImage& source, const char* label) {
+    auto format = vulkan_format(source.format);
+    const bool blocks = format == TEX_FORMAT_BC7_UNORM;
+    if (blocks && source.srgb_blocks)
+        format = TEX_FORMAT_BC7_UNORM_SRGB;
+    if (!handle || format == TEX_FORMAT_UNKNOWN || !source.side || !source.layers ||
+        !source.levels || (blocks && !device_.snapshot().adapter.block_compression))
+        return false;
+    Diligent::TextureDesc desc;
+    desc.Name = label;
+    desc.Type = RESOURCE_DIM_TEX_2D_ARRAY;
+    desc.Width = desc.Height = source.side;
+    desc.ArraySize = source.layers;
+    desc.MipLevels = source.levels;
+    desc.Format = format;
+    desc.Usage = USAGE_DEFAULT;
+    desc.BindFlags = BIND_SHADER_RESOURCE;
+    if (!blocks && source.levels > 1) {
+        desc.BindFlags |= BIND_RENDER_TARGET;
+        desc.MiscFlags = MISC_TEXTURE_FLAG_GENERATE_MIPS;
+    }
+    Image image{handle, {}, {}, false};
+    device_.device().CreateTexture(desc, nullptr, &image.texture);
+    if (!image.texture)
+        return false;
+    // As far as OpenGL goes for the same images.
+    constexpr std::uint8_t sharpest = 8;
+    SamplerDesc filtering;
+    filtering.Name = label;
+    filtering.AddressU = filtering.AddressV = filtering.AddressW = TEXTURE_ADDRESS_WRAP;
+    filtering.MinFilter = filtering.MagFilter = filtering.MipFilter = FILTER_TYPE_LINEAR;
+    const auto offered = device_.device().GetAdapterInfo().Sampler.MaxAnisotropy;
+    if (offered > 1) {
+        filtering.MinFilter = filtering.MagFilter = FILTER_TYPE_ANISOTROPIC;
+        filtering.MipFilter = FILTER_TYPE_ANISOTROPIC;
+        filtering.MaxAnisotropy = std::min<Uint32>(offered, sharpest);
+    }
+    Ref<ISampler> sampler;
+    device_.device().CreateSampler(filtering, &sampler);
+    TextureViewDesc view;
+    view.Name = label;
+    view.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+    image.texture->CreateView(view, &image.view);
+    if (!sampler || !image.view)
+        return false;
+    image.view->SetSampler(sampler);
+    store(images_, std::move(image));
+    return true;
+}
+
 bool ImageStore::create(TextureHandle handle, const ImageDesc& source, const char* label) {
     const bool volume = source.dimension == ViewDimension::Volume3D;
     if (!handle || source.dimension == ViewDimension::Array2D || !source.width || !source.height ||
@@ -253,19 +304,61 @@ bool ImageStore::upload(TextureHandle handle,
     const auto slices = desc.Type == RESOURCE_DIM_TEX_2D_ARRAY ? desc.ArraySize : 1u;
     if (pixels.size() != mip.MipSize * slices)
         return false;
-    const Box box(0, mip.LogicalWidth, 0, mip.LogicalHeight, 0, mip.Depth);
-    for (std::uint32_t slice = 0; slice < slices; ++slice) {
-        const TextureSubResData data(
-            pixels.data() + slice * mip.MipSize, mip.RowSize, mip.DepthSliceSize);
-        device_.context().UpdateTexture(image->texture,
-                                        level,
-                                        slice,
-                                        box,
-                                        data,
-                                        RESOURCE_STATE_TRANSITION_MODE_NONE,
-                                        RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-    }
+    for (std::uint32_t slice = 0; slice < slices; ++slice)
+        if (!upload_layer(handle, level, slice, pixels.subspan(slice * mip.MipSize, mip.MipSize)))
+            return false;
     return true;
+}
+
+bool ImageStore::upload_layer(TextureHandle handle,
+                              std::uint32_t level,
+                              std::uint32_t layer,
+                              std::span<const std::byte> pixels) {
+    const auto* image = find(handle);
+    if (!image)
+        return false;
+    const auto& desc = image->texture->GetDesc();
+    const auto layers = desc.Type == RESOURCE_DIM_TEX_2D_ARRAY ? desc.ArraySize : 1u;
+    if (level >= desc.MipLevels || layer >= layers)
+        return false;
+    const auto mip = GetMipLevelProperties(desc, level);
+    if (pixels.size() != mip.MipSize)
+        return false;
+    device_.context().UpdateTexture(image->texture,
+                                    level,
+                                    layer,
+                                    Box(0, mip.LogicalWidth, 0, mip.LogicalHeight, 0, mip.Depth),
+                                    {pixels.data(), mip.RowSize, mip.DepthSliceSize},
+                                    RESOURCE_STATE_TRANSITION_MODE_NONE,
+                                    RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    return true;
+}
+
+bool ImageStore::fill_levels(TextureHandle handle) {
+    const auto* image = find(handle);
+    if (!image || !(image->texture->GetDesc().MiscFlags & MISC_TEXTURE_FLAG_GENERATE_MIPS))
+        return false;
+    device_.context().GenerateMips(image->texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE));
+    return true;
+}
+
+void ImageStore::place(std::uint32_t unit, TextureHandle handle) {
+    std::erase_if(placed_, [&](const auto& known) { return known.first == unit; });
+    if (handle)
+        placed_.emplace_back(unit, handle);
+}
+
+ITextureView* ImageStore::placed(std::uint32_t unit, ViewDimension dimension) const {
+    const auto known =
+        std::ranges::find(placed_, unit, &std::pair<std::uint32_t, TextureHandle>::first);
+    const auto* image = known == placed_.end() ? nullptr : find(known->second);
+    if (!image)
+        return nullptr;
+    const auto type = image->texture->GetDesc().Type;
+    const bool fits = dimension == ViewDimension::Volume3D  ? type == RESOURCE_DIM_TEX_3D
+                      : dimension == ViewDimension::Array2D ? type == RESOURCE_DIM_TEX_2D_ARRAY
+                                                            : type == RESOURCE_DIM_TEX_2D;
+    return fits ? image->view.RawPtr() : nullptr;
 }
 
 bool ImageStore::upload_halves(TextureHandle handle, std::span<const float> texels) {

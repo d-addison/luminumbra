@@ -82,6 +82,7 @@
 #include "rhi/DrawResources.h"
 #include "rhi/FarDraw.h"
 #include "rhi/ParityTargets.h"
+#include "rhi/PassResources.h"
 #include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
@@ -376,7 +377,9 @@ std::vector<std::pair<std::string, StaticModelTex>> RenderPipeline::install_cano
     if (m_canopyPages.empty())
         return replaced;
     // Colour keeps its cutout alpha and all three share one block format, so BC7 or nothing.
-    auto support = Rhi::Gl::KitTextureSupport();
+    const auto* device = Rhi::PassResources::current();
+    auto support = device ? Kit::TextureSupport{.bc7 = device->block_compression()}
+                          : Rhi::Gl::KitTextureSupport();
     support.bc1 = support.bc5 = false;
     constexpr auto kinds =
         std::to_array({Kit::MapKind::Color, Kit::MapKind::Normal, Kit::MapKind::Orm});

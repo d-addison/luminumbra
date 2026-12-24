@@ -1,6 +1,8 @@
 #include "../SceneTextures.h"
 #include "../../RenderContext.h"
 #include "../../TerrainLayers.h"
+#include "../../kit/KitTexture.h"
+#include "../PassResources.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
@@ -14,7 +16,10 @@
 #include <bit>
 #include <cmath>
 #include <glad/glad.h>
+#include <glm/gtc/packing.hpp>
 #include <istream>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -45,6 +50,19 @@ std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, 
 using Texel = std::array<unsigned char, 4>;
 constexpr Texel kFlatNormal{128, 128, 255, 255};
 
+std::vector<glm::vec4> linear_means(std::span<const unsigned char> bytes) {
+    // The bytes are stored sRGB values, while shaders see them decoded.
+    const auto linear = [](unsigned char byte) {
+        const float value = static_cast<float>(byte) / 255.0f;
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    std::vector<glm::vec4> means;
+    means.reserve(bytes.size() / 4);
+    for (std::size_t at = 0; at < bytes.size(); at += 4)
+        means.emplace_back(linear(bytes[at]), linear(bytes[at + 1]), linear(bytes[at + 2]), 1.0f);
+    return means;
+}
+
 // Linear mean colour per layer of the bound sRGB array, from its 1x1 level.
 std::vector<glm::vec4> bound_array_means(int level, int layers) {
     GLint side = 0, depth = 0;
@@ -54,16 +72,16 @@ std::vector<glm::vec4> bound_array_means(int level, int layers) {
         return {};
     std::vector<unsigned char> bytes(static_cast<std::size_t>(layers) * 4);
     glGetTexImage(GL_TEXTURE_2D_ARRAY, level, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
-    // The read returns stored sRGB values, while shaders see them decoded.
-    const auto linear = [](unsigned char byte) {
-        const float value = static_cast<float>(byte) / 255.0f;
-        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
-    };
-    std::vector<glm::vec4> means;
-    means.reserve(static_cast<std::size_t>(layers));
-    for (std::size_t at = 0; at < bytes.size(); at += 4)
-        means.emplace_back(linear(bytes[at]), linear(bytes[at + 1]), linear(bytes[at + 2]), 1.0f);
-    return means;
+    return linear_means(bytes);
+}
+
+std::span<const std::byte> texels(const void* data, std::size_t side) {
+    return {static_cast<const std::byte*>(data), side * side * sizeof(Texel)};
+}
+
+bool fill_layer(PassResources& device, TextureHandle image, u32 side, u32 layer, Texel color) {
+    const std::vector<Texel> plane(std::size_t{side} * side, color);
+    return device.write(image, 0, layer, texels(plane.data(), side));
 }
 
 void upload_layer(int layer, int mip, int side, const void* data) {
@@ -94,9 +112,111 @@ TextureDesc array_description(u32 side, u32 layers, StorageFormat format) {
 }
 } // namespace
 
+const unsigned char* SceneTextures::load_plate(const std::filesystem::path& path,
+                                               unsigned first_mip,
+                                               LtexCpuImage& image) {
+    if (!load_ltex_cpu_image(path, image) || image.width != kTerrainTextureResolution ||
+        image.height != kTerrainTextureResolution || image.channels != 4 ||
+        image.mip_count <= first_mip) {
+        LUMINUMBRA_CORE_ERROR("Terrain texture: failed to load .ltex layer '{}'", path.string());
+        return nullptr;
+    }
+    constexpr std::size_t top = std::size_t{kTerrainTextureResolution} * kTerrainTextureResolution;
+    return image.bytes.data() + (first_mip ? top * sizeof(Texel) : 0);
+}
+
+bool SceneTextures::renew(PassResources& device,
+                          TextureHandle& slot,
+                          const char* key,
+                          const char* label,
+                          u32 side,
+                          u32 layers,
+                          u32 levels,
+                          StorageFormat format) {
+    if (slot)
+        (void)m_render_registry.release(slot);
+    slot = m_render_registry.create_layers(
+        device, key, {.side = side, .layers = layers, .levels = levels, .format = format}, label);
+    return static_cast<bool>(slot);
+}
+
+void SceneTextures::init_device_terrain(PassResources& device,
+                                        const std::filesystem::path& root,
+                                        unsigned first_mip) {
+    const u32 side = static_cast<u32>(kTerrainTextureResolution) >> first_mip;
+    const auto levels = static_cast<u32>(std::bit_width(side));
+    constexpr auto layers = static_cast<u32>(kTerrainLayers.size());
+    m_terrain_texture_fallback_layers = 0;
+    m_terrain_layer_means.clear();
+    m_terrainRoughnessValid = 0;
+    // Returns how many plates did not load, or nothing when the device refused.
+    const auto load = [&](TextureHandle& slot,
+                          const char* key,
+                          const char* label,
+                          StorageFormat format,
+                          const char* TerrainLayerAssets::*plate,
+                          auto&& fallback) -> std::optional<std::size_t> {
+        if (!renew(device, slot, key, label, side, layers, levels, format))
+            return std::nullopt;
+        std::size_t missing = 0;
+        bool kept = true;
+        for (u32 layer = 0; layer < layers; ++layer) {
+            LtexCpuImage image;
+            const auto* first = load_plate(root / (kTerrainLayers[layer].*plate), first_mip, image);
+            if (first) {
+                kept &= device.write(slot, 0, layer, texels(first, side));
+            } else {
+                kept &= fallback(slot, layer);
+                ++missing;
+            }
+        }
+        if (!device.fill_levels(slot) || !kept)
+            return std::nullopt;
+        return missing;
+    };
+    const auto flat = [&](Texel color) {
+        return [&device, side, color](TextureHandle image, u32 layer) {
+            return fill_layer(device, image, side, layer, color);
+        };
+    };
+    const auto albedo =
+        load(m_device.terrain,
+             "terrain_albedo",
+             "terrain.texture_array",
+             StorageFormat::RGBA8Srgb,
+             &TerrainLayerAssets::albedo,
+             [&](TextureHandle image, u32 layer) {
+                 const auto pixels = make_terrain_fallback_texture(
+                     static_cast<int>(side), static_cast<int>(side), static_cast<int>(layer));
+                 return device.write(image, 0, layer, texels(pixels.data(), side));
+             });
+    m_terrain_texture_fallback_layers = albedo.value_or(layers);
+    std::vector<unsigned char> means(layers * sizeof(Texel));
+    if (albedo &&
+        device.read(m_device.terrain, levels - 1, std::as_writable_bytes(std::span(means))))
+        m_terrain_layer_means = linear_means(means);
+    const auto normals = load(m_device.normals,
+                              "terrain_normal",
+                              "terrain.normal_array",
+                              StorageFormat::RGBA8Unorm,
+                              &TerrainLayerAssets::normal,
+                              flat(kFlatNormal));
+    const auto roughness = load(m_device.roughness,
+                                "terrain_roughness",
+                                "terrain.roughness_array",
+                                StorageFormat::RGBA8Unorm,
+                                &TerrainLayerAssets::roughness,
+                                flat({217, 217, 217, 217}));
+    m_terrainRoughnessValid = roughness == std::size_t{0} ? 1 : 0;
+    if (!albedo || !normals || !roughness)
+        LUMINUMBRA_CORE_ERROR("Terrain texture arrays are incomplete on the device.");
+}
+
 void SceneTextures::init_terrain_textures(const std::filesystem::path& root, unsigned first_mip) {
-    const Gl::TextureUnpack unpack;
     first_mip = std::min(first_mip, 1u);
+    if (auto* device = PassResources::current())
+        return init_device_terrain(*device, root, first_mip);
+    const Gl::TextureUnpack unpack;
     const auto& assets = kTerrainLayers;
     const int res = static_cast<int>(static_cast<unsigned>(kTerrainTextureResolution) >> first_mip);
     const bool shrink = m_terrainTextureArray && first_mip;
@@ -107,15 +227,10 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
     // only the selected base, then generate its tail in the array as usual.
     const auto upload_plate = [&](const char* relative, int layer) {
         LtexCpuImage img;
-        if (!load_ltex_cpu_image(root / relative, img) || img.width != kTerrainTextureResolution ||
-            img.height != kTerrainTextureResolution || img.channels != 4 ||
-            img.mip_count <= first_mip) {
-            LUMINUMBRA_CORE_ERROR("Terrain texture: failed to load .ltex layer '{}'", relative);
-            return false;
-        }
-        constexpr int top_bytes = kTerrainTextureResolution * kTerrainTextureResolution * 4;
-        upload_layer(layer, 0, res, img.bytes.data() + (first_mip ? top_bytes : 0));
-        return true;
+        const auto* plate = load_plate(root / relative, first_mip, img);
+        if (plate)
+            upload_layer(layer, 0, res, plate);
+        return plate != nullptr;
     };
 
     // All three terrain channels need the same grazing-angle footprint.
@@ -249,6 +364,25 @@ void SceneTextures::init_skinned_texture_array(int set_count) {
     // Each set is an sRGB pair in one array: even layers albedo, odd layers normal.
     const int res = kSkinnedTextureResolution;
     const int layer_count = 2 * std::max(set_count, 1);
+    constexpr Texel skin{120, 150, 90, 255};
+
+    if (auto* device = PassResources::current()) {
+        const auto side = static_cast<u32>(res);
+        const auto layers = static_cast<u32>(layer_count);
+        if (!renew(*device,
+                   m_device.skinned,
+                   "skinned_array",
+                   "skinned.texture_array",
+                   side,
+                   layers,
+                   static_cast<u32>(std::bit_width(side)),
+                   StorageFormat::RGBA8Srgb))
+            return;
+        for (u32 layer = 0; layer < layers; ++layer)
+            fill_layer(*device, m_device.skinned, side, layer, layer % 2 ? kFlatNormal : skin);
+        finish_skinned_textures();
+        return;
+    }
 
     const Gl::TextureUnpack unpack;
     if (!m_skinnedTextureArray)
@@ -268,7 +402,7 @@ void SceneTextures::init_skinned_texture_array(int set_count) {
                  nullptr);
 
     for (int layer = 0; layer < layer_count; layer += 2) {
-        fill_layers(res, layer, 1, {120, 150, 90, 255});
+        fill_layers(res, layer, 1, skin);
         fill_layers(res, layer + 1, 1, kFlatNormal);
     }
     repeat_with_mips();
@@ -287,7 +421,16 @@ void SceneTextures::init_skinned_texture_array(int set_count) {
                          res);
 }
 
-// The array must be bound; the caller rebuilds the mips once for all layers.
+void SceneTextures::finish_skinned_textures() {
+    if (auto* device = PassResources::owner(m_device.skinned)) {
+        device->fill_levels(m_device.skinned);
+        return;
+    }
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+}
+
+// On OpenGL the array must be bound. The caller rebuilds the mips once for all layers.
 bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, int layer) {
     constexpr int res = kSkinnedTextureResolution;
     LtexCpuImage img;
@@ -297,6 +440,9 @@ bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, in
                              path.string());
         return false;
     }
+    if (auto* device = PassResources::owner(m_device.skinned))
+        return device->write(
+            m_device.skinned, 0, static_cast<u32>(layer), texels(img.bytes.data(), res));
     upload_layer(layer, 0, res, img.bytes.data());
     return true;
 }
@@ -305,16 +451,18 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
     if (sets.empty())
         return false;
     init_skinned_texture_array(static_cast<int>(sets.size()));
-    const Gl::TextureUnpack unpack;
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    std::optional<Gl::TextureUnpack> unpack;
+    if (!m_device.skinned) {
+        unpack.emplace();
+        glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    }
     bool loaded = true;
     int layer = 0;
     for (const auto& set : sets) {
         loaded &= upload_skinned_texture(set.albedo, layer++);
         loaded &= upload_skinned_texture(set.normal, layer++);
     }
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    finish_skinned_textures();
     return loaded;
 }
 
@@ -323,18 +471,20 @@ bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo
                                              int& albedo_layer_out,
                                              int& normal_layer_out) {
     // Keep the current layer if its replacement is missing or mismatched.
-    if (m_skinnedTextureArray == 0) {
+    if (m_skinnedTextureArray == 0 && !m_device.skinned) {
         init_skinned_texture_array();
     }
-    const Gl::TextureUnpack unpack;
     const int res = kSkinnedTextureResolution;
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    std::optional<Gl::TextureUnpack> unpack;
+    if (!m_device.skinned) {
+        unpack.emplace();
+        glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    }
 
     const bool albedo_ok = !albedo_path.empty() && upload_skinned_texture(albedo_path, 0);
     if (!normal_path.empty())
         upload_skinned_texture(normal_path, 1);
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    finish_skinned_textures();
 
     albedo_layer_out = skinned_albedo_layer();
     normal_layer_out = skinned_normal_layer();
@@ -346,11 +496,37 @@ bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo
 }
 
 void SceneTextures::init_static_model_texture_array() {
-    if (m_staticModelTextureArray)
+    if (m_staticModelTextureArray || m_device.models[0])
         return;
-    const Gl::TextureUnpack unpack;
     const int res = kStaticModelTextureResolution;
     const int layers = kStaticModelTextureLayers;
+    constexpr auto fallbacks =
+        std::to_array<Texel>({{120, 120, 120, 255}, kFlatNormal, {255, 217, 0, 255}});
+    if (auto* device = PassResources::current()) {
+        constexpr auto keys = std::to_array<const char*>(
+            {"static_model_albedo", "static_model_normal", "static_model_surface"});
+        constexpr auto labels = std::to_array<const char*>({"static_model.albedo_array",
+                                                            "static_model.normal_array",
+                                                            "static_model.surface_array"});
+        for (std::size_t map = 0; map < keys.size(); ++map) {
+            auto& image = m_device.models[map];
+            if (!renew(*device,
+                       image,
+                       keys[map],
+                       labels[map],
+                       static_cast<u32>(res),
+                       static_cast<u32>(layers),
+                       kStaticModelTextureMips,
+                       map ? StorageFormat::RGBA8Unorm : StorageFormat::RGBA8Srgb))
+                continue;
+            for (u32 layer = 0; layer < static_cast<u32>(layers); ++layer)
+                fill_layer(*device, image, static_cast<u32>(res), layer, fallbacks[map]);
+            device->fill_levels(image);
+        }
+        m_staticModelNextLayer = 0;
+        return;
+    }
+    const Gl::TextureUnpack unpack;
     // At grazing angles an isotropic mip averages across the gaps between
     // leaves even when they span several pixels along the row. Keep opacity,
     // normals and surface properties on the same bounded footprint.
@@ -385,17 +561,17 @@ void SceneTextures::init_static_model_texture_array() {
              "static_model_albedo",
              "static_model.albedo_array",
              StorageFormat::RGBA8Srgb,
-             {120, 120, 120, 255});
+             fallbacks[0]);
     allocate(m_staticModelNormalArray,
              "static_model_normal",
              "static_model.normal_array",
              StorageFormat::RGBA8Unorm,
-             kFlatNormal);
+             fallbacks[1]);
     allocate(m_staticModelSurfaceArray,
              "static_model_surface",
              "static_model.surface_array",
              StorageFormat::RGBA8Unorm,
-             {255, 217, 0, 255});
+             fallbacks[2]);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
     m_staticModelNextLayer = 0;
     LUMINUMBRA_CORE_INFO(
@@ -405,9 +581,61 @@ void SceneTextures::init_static_model_texture_array() {
         res);
 }
 
+namespace {
+constexpr auto kPageMaps = std::to_array<const char*>({"albedo", "normal", "surface"});
+
+std::string page_key(std::size_t page, std::size_t map) {
+    return "static_model_page" + std::to_string(page) + "_" + kPageMaps[map];
+}
+
+void check_page_map(const StaticTexture& texture, std::size_t map) {
+    const bool stored =
+        texture.storage == StaticStorage::Bc7 || texture.storage == StaticStorage::Rgba8;
+    if (texture.mips.empty() || !stored || (texture.encoding == StaticEncoding::Srgb) != (map == 0))
+        throw std::invalid_argument("unsupported model page storage");
+}
+
+// Block formats have no separate sRGB entry. Both take one byte per texel.
+StorageFormat page_format(const StaticTexture& texture) {
+    return texture.storage == StaticStorage::Bc7      ? StorageFormat::BC7Unorm
+           : texture.encoding == StaticEncoding::Srgb ? StorageFormat::RGBA8Srgb
+                                                      : StorageFormat::RGBA8Unorm;
+}
+} // namespace
+
+SceneTextures::ModelPage
+SceneTextures::upload_device_page(PassResources& device, const std::array<StaticTexture, 3>& maps) {
+    ModelPage page;
+    const auto index = m_modelPages.size() / maps.size();
+    for (std::size_t map = 0; map < maps.size(); ++map) {
+        const auto& texture = maps[map];
+        check_page_map(texture, map);
+        auto& owned = m_modelPages.emplace_back();
+        const auto key = page_key(index, map);
+        owned.image =
+            m_render_registry.create_layers(device,
+                                            key,
+                                            {.side = texture.mips.front().width,
+                                             .levels = static_cast<u32>(texture.mips.size()),
+                                             .format = page_format(texture),
+                                             .srgb_blocks = map == 0},
+                                            key.c_str());
+        for (std::size_t level = 0; level < texture.mips.size(); ++level) {
+            const auto bytes = std::as_bytes(std::span(texture.mips[level].rgba8));
+            if (!owned.image || !device.write(owned.image, static_cast<u32>(level), 0, bytes))
+                throw std::runtime_error("the device refused a model page");
+            owned.bytes += bytes.size();
+        }
+        page.maps[map] = owned.image;
+    }
+    page.roughness = static_cast<float>(Kit::LastTexel(maps[2])[1]) / 255.0f;
+    return page;
+}
+
 SceneTextures::ModelPage
 SceneTextures::upload_model_page(const std::array<StaticTexture, 3>& maps) {
-    constexpr auto kinds = std::to_array<const char*>({"albedo", "normal", "surface"});
+    if (auto* device = PassResources::current())
+        return upload_device_page(*device, maps);
     const Gl::TextureUnpack unpack;
     float anisotropy = 1.0f;
     if (GLAD_GL_VERSION_4_6 ||
@@ -420,13 +648,11 @@ SceneTextures::upload_model_page(const std::array<StaticTexture, 3>& maps) {
         const auto& texture = maps[map];
         const bool blocks = texture.storage == StaticStorage::Bc7;
         const bool srgb = texture.encoding == StaticEncoding::Srgb;
-        if (texture.mips.empty() || (!blocks && texture.storage != StaticStorage::Rgba8) ||
-            srgb != (map == 0))
-            throw std::invalid_argument("unsupported model page storage");
+        check_page_map(texture, map);
         auto& owned = m_modelPages.emplace_back();
         glGenTextures(1, &owned.name);
         glBindTexture(GL_TEXTURE_2D_ARRAY, owned.name);
-        const auto key = "static_model_page" + std::to_string(index) + "_" + kinds[map];
+        const auto key = page_key(index, map);
         Gl::label_gl_object(GL_TEXTURE, owned.name, key.c_str());
         for (std::size_t i = 0; i < texture.mips.size(); ++i) {
             const auto& mip = texture.mips[i];
@@ -466,14 +692,10 @@ SceneTextures::upload_model_page(const std::array<StaticTexture, 3>& maps) {
             glGetTexImage(GL_TEXTURE_2D_ARRAY, last, GL_RGBA, GL_UNSIGNED_BYTE, mean.data());
             page.roughness = static_cast<float>(mean[1]) / 255.0f;
         }
-        // Block formats have no separate sRGB entry. Both take one byte per texel.
-        const auto format = blocks ? StorageFormat::BC7Unorm
-                            : srgb ? StorageFormat::RGBA8Srgb
-                                   : StorageFormat::RGBA8Unorm;
         m_render_registry.track_texture_allocation(
             key,
             owned.name,
-            array_description(texture.mips.front().width, 1, format),
+            array_description(texture.mips.front().width, 1, page_format(texture)),
             static_cast<u32>(texture.mips.size()));
         page.names[map] = owned.name;
         page.maps[map] = Gl::Resources::import_texture(
@@ -484,8 +706,12 @@ SceneTextures::upload_model_page(const std::array<StaticTexture, 3>& maps) {
 }
 
 void SceneTextures::release_model_pages() {
-    for (auto& map : m_modelPages)
-        Gl::Resources::destroy_tracked_texture(m_render_registry, map.name);
+    for (auto& map : m_modelPages) {
+        if (map.image)
+            (void)m_render_registry.release(map.image);
+        else
+            Gl::Resources::destroy_tracked_texture(m_render_registry, map.name);
+    }
     m_modelPages.clear();
 }
 
@@ -501,7 +727,7 @@ bool SceneTextures::load_static_model_texture_set(const std::filesystem::path& a
                                                   const std::filesystem::path& surface_path,
                                                   int& albedo_layer_out,
                                                   int& normal_layer_out) {
-    if (m_staticModelTextureArray == 0)
+    if (m_staticModelTextureArray == 0 && !m_device.models[0])
         init_static_model_texture_array();
     const int res = kStaticModelTextureResolution;
     std::array<LtexCpuImage, 3> images;
@@ -527,10 +753,26 @@ bool SceneTextures::load_static_model_texture_set(const std::filesystem::path& a
 }
 
 int SceneTextures::upload_static_model_layer(const std::array<const unsigned char*, 3>& chains) {
-    if (m_staticModelTextureArray == 0)
+    if (m_staticModelTextureArray == 0 && !m_device.models[0])
         init_static_model_texture_array();
     if (m_staticModelNextLayer >= kStaticModelTextureLayers)
         return -1;
+    if (auto* device = PassResources::owner(m_device.models[0])) {
+        const int layer = m_staticModelNextLayer;
+        for (std::size_t kind = 0; kind < chains.size(); ++kind) {
+            const auto* bytes = chains[kind];
+            auto side = static_cast<std::size_t>(kStaticModelTextureResolution);
+            for (u32 mip = 0; mip < static_cast<u32>(kStaticModelTextureMips); ++mip) {
+                if (!device->write(
+                        m_device.models[kind], mip, static_cast<u32>(layer), texels(bytes, side)))
+                    return -1;
+                bytes += side * side * sizeof(Texel);
+                side = std::max<std::size_t>(1, side / 2);
+            }
+        }
+        ++m_staticModelNextLayer;
+        return layer;
+    }
     const Gl::TextureUnpack unpack;
     const auto textures = std::to_array(
         {m_staticModelTextureArray, m_staticModelNormalArray, m_staticModelSurfaceArray});
@@ -553,7 +795,6 @@ int SceneTextures::upload_static_model_layer(const std::array<const unsigned cha
 }
 
 void SceneTextures::init_material_lut(const MaterialTextureLut& materials) {
-    const Gl::TextureUnpack unpack;
     // The shader samples row centers at (row + 0.5) / 4. RGBA8 storage
     // normalizes the material properties, layer indices, emission and tint.
     constexpr int width = 256;
@@ -586,6 +827,25 @@ void SceneTextures::init_material_lut(const MaterialTextureLut& materials) {
             glm::vec4(glm::clamp(materials.albedo_tint[id], glm::vec3(0.f), glm::vec3(1.f)), 0.f);
     }
 
+    TextureDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.format = StorageFormat::RGBA8Unorm;
+    if (auto* device = PassResources::current()) {
+        desc.min_filter = desc.mag_filter = SamplerFilter::Nearest;
+        desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToEdge;
+        desc.debug_label = "terrain.material_lut";
+        if (!m_device.materials)
+            m_device.materials = m_render_registry.create_texture("material_lut", desc);
+        std::array<u32, width * height> packed{};
+        std::ranges::transform(
+            rows, packed.begin(), [](const glm::vec4& row) { return glm::packUnorm4x8(row); });
+        if (!device->write(m_device.materials, 0, 0, std::as_bytes(std::span(packed))))
+            LUMINUMBRA_CORE_ERROR("The device refused the material LUT.");
+        return;
+    }
+
+    const Gl::TextureUnpack unpack;
     if (!m_materialLUT)
         glGenTextures(1, &m_materialLUT);
     glBindTexture(GL_TEXTURE_2D, m_materialLUT);
@@ -596,10 +856,6 @@ void SceneTextures::init_material_lut(const MaterialTextureLut& materials) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    TextureDesc desc;
-    desc.width = width;
-    desc.height = height;
-    desc.format = StorageFormat::RGBA8Unorm;
     m_render_registry.track_texture_allocation("material_lut", m_materialLUT, desc, 1);
     LUMINUMBRA_CORE_INFO("Material LUT initialized ({} materials x {} rows).", width, height);
 }
@@ -714,6 +970,9 @@ std::size_t SceneTextures::static_model_texture_bytes() const {
             bytes += RenderResourceRegistry::texture_allocation_bytes(model_array, 10);
         }
     }
+    for (const auto image : m_device.models)
+        if (image)
+            bytes += RenderResourceRegistry::texture_allocation_bytes(model_array, 10);
     return bytes;
 }
 
@@ -727,21 +986,39 @@ std::size_t SceneTextures::texture_count() const {
                                        m_staticModelTextureArray,
                                        m_staticModelNormalArray,
                                        m_staticModelSurfaceArray});
-    return static_cast<std::size_t>(std::ranges::count_if(arrays, [](u32 id) { return id != 0; })) +
-           m_modelPages.size() + (m_field ? 1u : 0u);
+    const auto images = std::to_array({m_device.terrain,
+                                       m_device.normals,
+                                       m_device.roughness,
+                                       m_device.materials,
+                                       m_device.ground,
+                                       m_device.skinned,
+                                       m_device.models[0],
+                                       m_device.models[1],
+                                       m_device.models[2],
+                                       m_field});
+    return static_cast<std::size_t>(
+               std::ranges::count_if(arrays, [](u32 id) { return id != 0; }) +
+               std::ranges::count_if(images, [](TextureHandle image) { return bool(image); })) +
+           m_modelPages.size();
 }
 
 TextureHandle SceneTextures::model_albedo() const {
+    if (m_device.models[0])
+        return m_device.models[0];
     return Gl::Resources::import_texture(m_render_registry,
                                          "static_model_albedo",
                                          m_staticModelTextureArray,
                                          ViewDimension::Array2D);
 }
 TextureHandle SceneTextures::model_normal() const {
+    if (m_device.models[1])
+        return m_device.models[1];
     return Gl::Resources::import_texture(
         m_render_registry, "static_model_normal", m_staticModelNormalArray, ViewDimension::Array2D);
 }
 TextureHandle SceneTextures::model_surface() const {
+    if (m_device.models[2])
+        return m_device.models[2];
     return Gl::Resources::import_texture(m_render_registry,
                                          "static_model_surface",
                                          m_staticModelSurfaceArray,
@@ -753,6 +1030,14 @@ void SceneTextures::populate_gbuffer(RenderContext& ctx) const {
     ctx.terrain_roughness_valid = m_terrainRoughnessValid;
     ctx.skinned_albedo_layer = skinned_albedo_layer();
     ctx.skinned_normal_layer = skinned_normal_layer();
+    if (m_device.terrain) {
+        ctx.material_lut = m_device.materials;
+        ctx.terrain_textures = m_device.terrain;
+        ctx.terrain_normals = m_device.normals;
+        ctx.terrain_roughness = m_device.roughness;
+        ctx.skinned_textures = m_device.skinned;
+        return;
+    }
     ctx.material_lut =
         Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
     ctx.terrain_textures = Gl::Resources::import_texture(
@@ -767,10 +1052,15 @@ void SceneTextures::populate_gbuffer(RenderContext& ctx) const {
 
 void SceneTextures::populate_lighting(RenderContext& ctx) const {
     ctx.registry = &m_render_registry;
-    ctx.terrain_textures = Gl::Resources::import_texture(
-        m_render_registry, "terrain_textures", m_terrainTextureArray, ViewDimension::Array2D);
-    ctx.material_lut =
-        Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
+    if (m_device.terrain) {
+        ctx.terrain_textures = m_device.terrain;
+        ctx.material_lut = m_device.materials;
+    } else {
+        ctx.terrain_textures = Gl::Resources::import_texture(
+            m_render_registry, "terrain_textures", m_terrainTextureArray, ViewDimension::Array2D);
+        ctx.material_lut =
+            Gl::Resources::import_texture(m_render_registry, "material_lut", m_materialLUT);
+    }
     ctx.emissive_lut_scale = kEmissiveLutScale;
     ctx.aether_field = m_field;
     ctx.aether_active = m_field_active;
@@ -812,8 +1102,6 @@ void SceneTextures::update_aether_field_dual(std::span<const float> energy,
 
 void SceneTextures::upload_field(
     std::span<const float> pixels, glm::vec2 origin, int extent, float cell_size, bool dual) {
-    const Gl::TextureUnpack unpack;
-    const GLenum format = dual ? GL_RG : GL_RED;
     // A change of channel count also invalidates the previous sampled generation.
     if (!m_field || m_field_extent != extent || m_field_dual != dual) {
         m_field_active = false;
@@ -832,9 +1120,18 @@ void SceneTextures::upload_field(
         m_field_extent = extent;
         m_field_dual = dual;
     }
-    glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(m_render_registry, m_field));
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, extent, extent, format, GL_FLOAT, pixels.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
+    if (auto* device = PassResources::owner(m_field)) {
+        if (!device->write(m_field, 0, 0, std::as_bytes(pixels))) {
+            m_field_active = false;
+            return;
+        }
+    } else {
+        const Gl::TextureUnpack unpack;
+        const GLenum format = dual ? GL_RG : GL_RED;
+        glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(m_render_registry, m_field));
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, extent, extent, format, GL_FLOAT, pixels.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
     m_field_origin = origin;
     m_cell_size = cell_size;
     m_field_active = true;
@@ -854,6 +1151,17 @@ void Gl::Resources::destroy_tracked_texture(RenderResourceRegistry& registry, u3
 bool SceneTextures::upload_ground_patch(std::span<const glm::vec4> texels, int side) {
     if (side <= 0 || texels.size() != static_cast<std::size_t>(side) * side)
         return false;
+    if (auto* device = PassResources::current()) {
+        if (!m_device.ground) {
+            TextureDesc desc;
+            desc.width = desc.height = static_cast<u32>(side);
+            desc.format = StorageFormat::RGBA32F;
+            desc.min_filter = desc.mag_filter = SamplerFilter::Linear;
+            desc.debug_label = "props.ground_patch";
+            m_device.ground = m_render_registry.create_texture("ground_patch", desc);
+        }
+        return device->write(m_device.ground, 0, 0, std::as_bytes(texels));
+    }
     if (m_groundPatch == 0) {
         glCreateTextures(GL_TEXTURE_2D, 1, &m_groundPatch);
         if (m_groundPatch == 0)
@@ -870,6 +1178,10 @@ bool SceneTextures::upload_ground_patch(std::span<const glm::vec4> texels, int s
 }
 
 void SceneTextures::bind_ground_patch() const {
+    if (auto* device = PassResources::owner(m_device.ground)) {
+        device->place(kGroundPatchUnit, m_device.ground);
+        return;
+    }
     glBindTextureUnit(kGroundPatchUnit, m_groundPatch);
     glBindSampler(kGroundPatchUnit, 0);
 }
@@ -889,6 +1201,18 @@ void SceneTextures::destroy() {
                           &m_staticModelNormalArray,
                           &m_staticModelSurfaceArray})
         Gl::Resources::destroy_tracked_texture(m_render_registry, *texture);
+    for (const auto image : {m_device.terrain,
+                             m_device.normals,
+                             m_device.roughness,
+                             m_device.materials,
+                             m_device.ground,
+                             m_device.skinned,
+                             m_device.models[0],
+                             m_device.models[1],
+                             m_device.models[2]})
+        if (image)
+            (void)m_render_registry.release(image);
+    m_device = {};
     if (m_field)
         (void)m_render_registry.release(m_field);
     m_field = {};
