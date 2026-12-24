@@ -342,7 +342,11 @@ int RunLockstepLoopback(const ServerCliOptions& options,
             host_transport->Close();
             peer_transport->Close();
         }
-        if (host.Status().suspended && peer.Status().suspended) {
+        // A session stays suspended, and keeps its new link, until its reconnection ends.
+        const auto needs_link = [](const Luminumbra::Net::LockstepStatus& status) {
+            return status.suspended && !status.reconnecting;
+        };
+        if (needs_link(host.Status()) && needs_link(peer.Status())) {
             std::tie(host_transport, peer_transport) = Luminumbra::Net::MakeLoopbackPair();
             if (!host.Reconnect(host_transport.get()) || !peer.Reconnect(peer_transport.get())) {
                 LUMINUMBRA_CORE_ERROR("lockstep: reconnect refused: {} {}",
