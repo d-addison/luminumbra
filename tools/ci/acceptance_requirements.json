@@ -3543,8 +3543,8 @@
     {
       "id": "dw.vertical.012",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies.",
-      "text": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies."
+      "quote": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b` including dependencies.",
+      "text": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b` including dependencies."
     },
     {
       "id": "dw.regions.029",

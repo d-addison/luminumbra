@@ -198,7 +198,7 @@ Qualification must pin the cave-dense revision and identity. The packaged
 `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.
 The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.
 When comparing captures or syncing the game fixture and identity sidecar,
-use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876`
+use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b`
 including dependencies.
 
 ### Edits and the far authority overlay
