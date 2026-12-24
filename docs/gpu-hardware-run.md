@@ -16,6 +16,7 @@ cmake --build --preset release --target rhi_vulkan_rewrite_test rhi_vulkan_pass_
 mkdir -p evidence
 nvidia-smi --query-gpu=name,driver_version,memory.used --format=csv > evidence/gpu.csv
 export LUMINUMBRA_VULKAN_VENDOR=0x10DE
+export LUMINUMBRA_SHADER_CACHE=0   # the tests read program sources, which cached ones lack
 find build/release -name 'rhi_vulkan_*_test.exe'
 R=$(find build/release -name rhi_vulkan_rewrite_test.exe)
 P=$(find build/release -name rhi_vulkan_pass_test.exe)
