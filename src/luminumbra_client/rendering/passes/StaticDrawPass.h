@@ -16,6 +16,7 @@ namespace Luminumbra::Rendering {
 class RenderView;
 struct StaticDrawSnapshot;
 struct GBuffer;
+struct StaticCasterGroup;
 
 struct StaticDrawStats {
     std::size_t draws = 0, indices = 0;
@@ -47,6 +48,7 @@ struct StaticCallerState {
     TexturePoolConfig texture_pool{};
     bool replay = false;
     std::optional<StaticTemporalView> temporal{};
+    std::optional<StaticWind> wind;
     bool frustum_cull = false; // World placements skip off-screen draws. Inspection draws all.
 };
 
@@ -68,6 +70,9 @@ public:
                            const GBuffer& target,
                            bool temporal_enabled = false,
                            const CallerState* caller = nullptr);
+    // Draws one sun-shadow group with the bound shadow-caster program. False when its mesh or
+    // cutout texture is not resident yet; this never uploads either.
+    bool DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group);
 
 private:
     struct Impl;

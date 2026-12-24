@@ -89,7 +89,8 @@ struct StaticDrawPass::Impl {
         }
         const auto mesh_bytes = unique_bytes(meshes, [](const StaticMesh& mesh) {
             return mesh.vertices.size() * sizeof(StaticVertex) +
-                   mesh.indices.size() * sizeof(std::uint32_t) + mesh.wear.size() * 4;
+                   mesh.indices.size() * sizeof(std::uint32_t) + mesh.wear.size() * 4 +
+                   mesh.wind.size() * 4;
         });
         auto texture_bytes = unique_bytes(textures, [](const StaticTexture& texture) {
             std::uint64_t bytes = 0;
@@ -265,4 +266,10 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     stats.glass_detail.submitted_triangles = stats.glass.indices / 3;
     return stats;
 }
+bool StaticDrawPass::DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group) {
+    const Rhi::StaticCasterBatch batch{
+        m_impl->resources, program, group, group.mesh->wind.empty() ? 0.0f : StaticWind{}.strength};
+    return Rhi::current_device().graphics().draw_static_casters(batch);
+}
+
 } // namespace Luminumbra::Rendering

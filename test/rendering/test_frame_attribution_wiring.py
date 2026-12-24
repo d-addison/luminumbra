@@ -1771,6 +1771,13 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertEqual(panel.count("set_authored_static_draws("), 3)
         self.assertIn("renderer.set_authored_static_draws(std::move(world));",
                       block(panel, "void KitBrowserPanel::Submit("))
+        # Without these calls an installed kit loads but never appears.
+        structures = "g_app.kits.UpdateStructures(*world, g_camera->Position);"
+        self.assertEqual(main.count(structures), 1)
+        self.assertLess(main.index(structures), main.index("g_app.kits.Draws("))
+        self.assertEqual(main.count(
+            "g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);"), 1)
+        self.assertEqual(main.count("= g_app.kits.Cover();"), 1)
         world = "renderPipeline.set_world_static_draws(g_app.kits.HasDraws());"
         self.assertEqual(main.count(world), 1)
         self.assertLess(main.index("g_app.kits.Load(root_dir, &InstalledKitPacks)"), main.index(world))
@@ -8324,7 +8331,11 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("m_shadow_pass->set_tree_casters_enabled("
                       "TreeCastersForPreset(resolved.base_preset))", settings)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
-        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions\(\).empty\(\)\)")
+        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, "
+                         r"!m_gbuffer_pass->shadow_caster_positions\(\).empty\(\) \|\| "
+                         r"m_gbuffer_pass->has_authored_casters\(\)\)")
+        self.assertRegex(compact(stage), r"prepare_authored_casters\( ?shadow_ctx.frozen_replay \? "
+                         r"nullptr : m_authored_draws.get\(\), camera.Position\)")
         context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
         self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")

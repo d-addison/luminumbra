@@ -2,6 +2,7 @@
 
 #include "../LodFade.h"
 #include "../RenderHistory.h"
+#include "../StaticCasters.h"
 #include "../StaticPropRegions.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
@@ -120,6 +121,12 @@ public:
         std::size_t submitted_instances = 0;
     };
     // Last prepared selection in distance/content order; clock-free render diagnostics.
+    // Authored rocks and plants share the tree budget. Trees choose first, so call this after
+    // prepare_shadow_casters().
+    void prepare_authored_casters(const StaticDrawSnapshot* snapshot, const glm::vec3& camera);
+    bool has_authored_casters() const noexcept {
+        return !m_authoredCasters.empty();
+    }
     const std::vector<glm::vec3>& shadow_caster_positions() const noexcept {
         return m_shadowCasterPositions;
     }
@@ -496,6 +503,7 @@ private:
     std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
+    std::vector<StaticCasterGroup> m_authoredCasters;
     std::vector<glm::vec3> m_shadowCasterPositions;
     bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);
     void release_anchor_chunks();

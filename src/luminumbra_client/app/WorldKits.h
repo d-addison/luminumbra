@@ -2,6 +2,7 @@
 
 #include "app/InstalledPack.h"
 #include "app/WorldContentKit.h"
+#include "luminumbra_common/world/RockField.h"
 #include "rendering/Canopy.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/WorldKitDraws.h"
@@ -12,10 +13,15 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
 class FoliagePass;
+}
+
+namespace Luminumbra::Systems {
+class SHIELD_WorldSystem;
 }
 
 namespace Luminumbra::Client::App {
@@ -33,6 +39,9 @@ struct WorldKitContent {
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
     std::optional<Trees> trees;
     std::vector<Model> rocks;
+    World::RockShapes rockShapes; // Collision of `rocks`, in the same order.
+    // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
+    std::map<std::pair<std::string, std::string>, Model> structures;
     std::vector<std::string> notices; // Accepted content the engine cannot fully show.
 };
 
@@ -56,7 +65,7 @@ public:
     }
 
     bool HasDraws() const {
-        return !content.plants.empty() || !content.rocks.empty();
+        return !content.plants.empty() || !content.rocks.empty() || !content.structures.empty();
     }
 
     // Forget the placements of the previous world.
@@ -65,7 +74,13 @@ public:
     // The seam to whatever scatters rocks. `surface` is the terrain point below the rock.
     // Returns false when this rock stays procedural; the caller then adds its own mesh.
     // Asking again for a placed rock returns true and adds nothing.
+    // `World::RockField` built from CollisionShapes() blocks where this draws, as long as
+    // its sites return exactly the same points.
     bool PlaceRock(const glm::vec3& surface);
+    // Null when no pack supplies rocks.
+    [[nodiscard]] const World::RockShapes& CollisionShapes() const {
+        return content.rockShapes;
+    }
     // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
     void RemoveRock(const glm::vec3& surface);
 
@@ -73,6 +88,10 @@ public:
     void UpdatePlants(const Rendering::FoliagePass& pass,
                       std::span<const Rendering::FoliageScatterInput> columns,
                       const glm::vec3& eye);
+
+    // Draws kit models over the stamped stone of the cairns and ruins around the eye. The
+    // stone keeps its collision and stays minable: a piece shows its stone once dug into.
+    void UpdateStructures(const Systems::SHIELD_WorldSystem& world, const glm::vec3& eye);
 
     // Null when nothing is in reach.
     std::shared_ptr<const Rendering::StaticDrawSnapshot> Draws(const Rendering::LodView& view,
@@ -92,6 +111,9 @@ private:
     std::map<std::uint64_t, Rendering::KitSite> rocks;
     std::map<std::pair<int, int>, PlantColumn> plants;
     bool rocksChanged = false;
+    std::optional<glm::vec3> structureEye; // Eye of the last structure query.
+    std::uint64_t structureEdits = 0;
+    int structureAge = 0;
 };
 
 // One in kPlantStride placement candidates near the camera becomes a mesh.

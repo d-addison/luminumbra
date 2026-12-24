@@ -29,7 +29,12 @@ StaticMatrix4 Placement(const KitSite& site) {
 }
 
 std::string InstanceId(KitChannel channel, std::uint64_t id) {
-    return (channel == KitChannel::Rock ? "world:rock:" : "world:plant:") + std::to_string(id);
+    const char* prefix = "world:structure:";
+    if (channel == KitChannel::Rock)
+        prefix = "world:rock:";
+    else if (channel == KitChannel::Plant)
+        prefix = "world:plant:";
+    return prefix + std::to_string(id);
 }
 
 bool SameView(const LodView& a, const LodView& b) {
@@ -38,6 +43,43 @@ bool SameView(const LodView& a, const LodView& b) {
 }
 
 } // namespace
+
+std::shared_ptr<const StaticDrawSnapshot>
+WithPlantWind(std::shared_ptr<const StaticDrawSnapshot> part) {
+    double bottom = std::numeric_limits<double>::max(), top = -bottom;
+    const auto height = [](const StaticDraw& draw, const StaticVertex& vertex) {
+        const auto& p = vertex.position;
+        return draw.model[1] * p[0] + draw.model[5] * p[1] + draw.model[9] * p[2] + draw.model[13];
+    };
+    for (const auto& draw : part->draws) {
+        if (!draw.mesh->wind.empty() || draw.material->alpha_mode == StaticAlphaMode::Blend)
+            return part;
+        for (const auto& vertex : draw.mesh->vertices) {
+            bottom = std::min(bottom, height(draw, vertex));
+            top = std::max(top, height(draw, vertex));
+        }
+    }
+    if (!(top > bottom))
+        return part;
+    // The trunk term moves a full weight by 6 cm. See windSway() in static_asset.vert.
+    const double tip = std::min(1.0, (top - bottom) * 0.04 / 0.06);
+    auto result = std::make_shared<StaticDrawSnapshot>(*part);
+    for (std::size_t i = 0; i < result->draws.size(); ++i) {
+        auto& draw = result->draws[i];
+        auto mesh = std::make_shared<StaticMesh>(*draw.mesh);
+        mesh->identity += ":plant-wind:" + std::to_string(i);
+        mesh->wind.reserve(mesh->vertices.size());
+        for (const auto& vertex : mesh->vertices) {
+            const double t = (height(draw, vertex) - bottom) / (top - bottom);
+            const auto weight = [&](double full) {
+                return static_cast<std::uint8_t>(std::lround(255 * full * tip * t * t));
+            };
+            mesh->wind.push_back({weight(1), weight(0.5), weight(0.5), 0});
+        }
+        draw.mesh = std::move(mesh);
+    }
+    return result;
+}
 
 std::shared_ptr<const KitModel>
 KitModel::Make(std::string part,

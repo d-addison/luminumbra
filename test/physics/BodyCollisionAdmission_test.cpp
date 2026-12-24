@@ -23,6 +23,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/RockField.h"
 
 #include <gtest/gtest.h>
 
@@ -35,6 +36,8 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -1008,3 +1011,206 @@ TEST(BodyCollisionAdmission, FrozenRetry) {
         ASSERT_NO_FATAL_FAILURE(ExpectSessionFrozenRetryInMode(mode));
     }
 }
+
+namespace {
+
+// ---- kit rocks -------------------------------------------------------------
+
+using Luminumbra::World::ChooseRock;
+using Luminumbra::World::RockField;
+using Luminumbra::World::RockShapes;
+
+RockShapes TestRocks() {
+    body::RockShape shape;
+    shape.part = "slab";
+    shape.solids.push_back(
+        {.kind = body::RockSolid::Kind::Box, .center = {0, 1, 0}, .half_extents = {1, 1, 0.5f}});
+    shape.bottom = 0;
+    shape.height = 2;
+    return std::make_shared<const std::vector<body::RockShape>>(std::vector{shape});
+}
+
+// A terrain point of column (0, 0) that the kit takes.
+glm::vec3 RockPoint(const RockShapes& shapes, float height, int skip = 0) {
+    for (int i = 0; i < 400; ++i) {
+        const glm::vec3 point{4.0f + static_cast<float>(i % 20) * 0.4f,
+                              height,
+                              4.0f + static_cast<float>(i / 20) * 0.4f};
+        if (ChooseRock(point, *shapes) && skip-- == 0)
+            return point;
+    }
+    throw std::runtime_error("no kit rock");
+}
+
+std::shared_ptr<const RockField> FieldOf(const RockShapes& shapes, std::vector<glm::vec3> points) {
+    return std::make_shared<const RockField>(
+        shapes, [points = std::move(points)](int, int) { return points; });
+}
+
+const body::PreparedCollisionView& FrozenView(PhysicsSystem& physics, std::uint64_t tick) {
+    const auto owners = OwnersAt({{0, 0}});
+    const auto outcome = physics.prepare_collision_view(owners, {}, tick);
+    if (!outcome.ok() || physics.freeze_collision_view(outcome.lease) != body::Refusal::None)
+        throw std::runtime_error("collision preparation refused");
+    return *physics.collision_view(outcome.lease);
+}
+
+TEST(KitRocks, AFieldKeepsItsColumnAndIgnoresScatterOrder) {
+    const auto shapes = TestRocks();
+    std::vector<glm::vec3> points;
+    for (int i = 0; i < 12; ++i)
+        points.push_back(RockPoint(shapes, 8, i));
+    auto shuffled = points;
+    std::ranges::reverse(shuffled);
+    shuffled.push_back(points.front());                        // asked for twice
+    shuffled.push_back(points.front() + glm::vec3(160, 0, 0)); // another column
+    const auto first = FieldOf(shapes, points)->column(0, 0);
+    const auto second = FieldOf(shapes, shuffled)->column(0, 0);
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(first->poses.size(), points.size());
+    EXPECT_EQ(second->poses.size(), points.size());
+    EXPECT_EQ(first->digest, second->digest);
+    EXPECT_EQ(FieldOf(shapes, points)->column(3, 3), nullptr);
+
+    auto moved = points;
+    moved.front().y += 0.5f;
+    EXPECT_NE(FieldOf(shapes, moved)->column(0, 0)->digest, first->digest);
+
+    // Other proxies are another kit, even at the same places.
+    auto wider = *shapes;
+    wider.front().solids.front().half_extents.x = 2;
+    const auto other = std::make_shared<const std::vector<body::RockShape>>(wider);
+    EXPECT_NE(FieldOf(other, points)->shapes_digest(), FieldOf(shapes, points)->shapes_digest());
+    EXPECT_NE(FieldOf(other, points)->column(0, 0)->digest, first->digest);
+
+    // A dense scatter has a fixed limit.
+    std::vector<glm::vec3> dense;
+    for (int i = 0; i < 1024; ++i)
+        dense.push_back({static_cast<float>(i % 32) * 0.5f, 8, static_cast<float>(i / 32) * 0.5f});
+    EXPECT_EQ(FieldOf(shapes, dense)->column(0, 0)->poses.size(), RockField::kMaxPerColumn);
+}
+
+TEST(KitRocks, RocksBlockRaysAndBodiesInBothHosts) {
+    const auto shapes = TestRocks();
+    for (const bool durable : {false, true}) {
+        SCOPED_TRACE(durable);
+        Rig rig(durable);
+        const auto ground = FrozenView(rig.physics, 1).columns[0].heights[0];
+        const auto point = RockPoint(shapes, ground);
+        const auto choice = *ChooseRock(point, *shapes);
+        const auto top = static_cast<float>(ground - choice.sink + 2 * choice.scale);
+
+        Rig rocky(durable);
+        rocky.world->set_rock_field(FieldOf(shapes, {point}));
+        const auto& view = FrozenView(rocky.physics, 1);
+        ASSERT_EQ(view.solid_count, 1u);
+        const auto& solid = view.solids[0];
+        EXPECT_NE(solid.key.provider & body::kRockProvider, 0u);
+        EXPECT_NEAR(solid.center.x, point.x, 1e-4f);
+        EXPECT_NEAR(solid.center.z, point.z, 1e-4f);
+        EXPECT_NEAR(solid.center.y + solid.half_extents.y, top, 1e-4f);
+        EXPECT_NEAR(solid.half_extents.x, choice.scale, 1e-4f);
+
+        if (!durable) {
+            Chunk chunk(IVec3(0, static_cast<int>(std::floor(ground / 16)), 0));
+            rocky.world->GenerateChunkData(chunk, 1);
+            ASSERT_TRUE(rocky.physics.add_chunk_collision(chunk));
+        }
+        const auto hit = rocky.physics.audio_raycast({point.x, 40, point.z}, {point.x, 0, point.z});
+        ASSERT_TRUE(hit.hit);
+        EXPECT_NEAR(hit.hit_point.y, top, 0.01f);
+        // The rock is turned with its model: a corner of the box is solid, the space beside
+        // the short side is not.
+        const auto across = static_cast<float>(choice.scale);
+        const glm::vec2 along{std::cos(static_cast<float>(choice.yaw)),
+                              -std::sin(static_cast<float>(choice.yaw))};
+        const auto at = [&](glm::vec2 offset) {
+            const glm::vec3 probe{point.x + offset.x, 40, point.z + offset.y};
+            return rocky.physics.audio_raycast(probe, {probe.x, 0, probe.z}).hit_point.y;
+        };
+        EXPECT_NEAR(at(along * (across * 0.8f)), top, 0.01f);
+        EXPECT_NEAR(at(glm::vec2(-along.y, along.x) * (across * 0.8f)), ground, 0.05f);
+    }
+}
+
+TEST(KitRocks, HashesChangeOnlyWithARockAndPeersAgree) {
+    const auto shapes = TestRocks();
+    Rig plain(true), empty(true), left(true), right(true);
+    const auto ground = FrozenView(plain.physics, 1).columns[0].heights[0];
+    const auto point = RockPoint(shapes, ground);
+    empty.world->set_rock_field(FieldOf(shapes, {}));
+    left.world->set_rock_field(FieldOf(shapes, {point}));
+    right.world->set_rock_field(FieldOf(shapes, {point, point}));
+    const auto hash = FrozenView(plain.physics, 1).content_hash;
+    EXPECT_EQ(FrozenView(empty.physics, 1).content_hash, hash);
+    const auto rocky = FrozenView(left.physics, 1).content_hash;
+    EXPECT_NE(rocky, hash);
+    EXPECT_EQ(FrozenView(right.physics, 1).content_hash, rocky);
+}
+
+TEST(KitRocks, RestoredTerrainKeepsItsRocks) {
+    const auto shapes = TestRocks();
+    Rig source(true), target(true), probe(true);
+    const auto ground = FrozenView(probe.physics, 1).columns[0].heights[0];
+    const auto point = RockPoint(shapes, ground);
+    source.world->set_rock_field(FieldOf(shapes, {point}));
+    target.world->set_rock_field(FieldOf(shapes, {point}));
+    (void)FrozenView(source.physics, 1);
+    const glm::vec3 from{point.x, 40, point.z}, to{point.x, 0, point.z};
+    const auto hit = source.physics.audio_raycast(from, to);
+    ASSERT_TRUE(hit.hit);
+    EXPECT_GT(hit.hit_point.y, ground + 1);
+    PhysicsSystem::SimulationTerrainState terrain;
+    ASSERT_TRUE(source.physics.capture_simulation_terrain(terrain));
+    ASSERT_TRUE(target.physics.restore_simulation_terrain(terrain));
+    EXPECT_EQ(target.physics.simulation_collision_hash(),
+              source.physics.simulation_collision_hash());
+    EXPECT_EQ(target.physics.audio_raycast(from, to).hit_point, hit.hit_point);
+}
+
+TEST(KitRocks, GameSolidsComeFirstAndKeysStaySorted) {
+    const auto shapes = TestRocks();
+    Rig rig(true);
+    const auto ground = FrozenView(rig.physics, 1).columns[0].heights[0];
+    std::vector<glm::vec3> points;
+    for (int i = 0; i < 20; ++i)
+        points.push_back(RockPoint(shapes, ground, i));
+    rig.world->set_rock_field(FieldOf(shapes, points));
+    for (std::uint32_t i = 0; i < 60; ++i)
+        ASSERT_TRUE(rig.physics.register_collision_solid({.key = {.provider = 7, .subshape = i}}));
+    // The rock provider bit belongs to the engine.
+    EXPECT_FALSE(rig.physics.register_collision_solid({.key = {.provider = body::kRockProvider}}));
+    const auto& view = FrozenView(rig.physics, 2);
+    ASSERT_EQ(view.solid_count, body::kViewSolidBudget);
+    const auto solids = std::span(view.solids).first(view.solid_count);
+    EXPECT_TRUE(std::ranges::is_sorted(solids, {}, &body::SolidDescriptor::key));
+    EXPECT_EQ(std::ranges::count_if(solids, [](const auto& s) { return s.key.provider == 7; }), 60);
+}
+
+TEST(KitRocks, EveryProxyShapeBecomesASolid) {
+    using Kind = body::RockSolid::Kind;
+    const std::vector<body::RockSolid> solids{
+        {.kind = Kind::Sphere, .center = {0, 1, 0}, .radius = 1},
+        {.kind = Kind::Capsule, .center = {0, 1.5f, 0}, .radius = 0.5f, .half_height = 1},
+        {.kind = Kind::Hull, .points = {{-1, 0, -1}, {1, 0, -1}, {0, 0, 1}, {0, 2, 0}}},
+        // Flat: Jolt refuses the hull, so its bounding box stands in.
+        {.kind = Kind::Hull, .points = {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}}}};
+    const std::array<float, 4> tops{2, 3, 2, 1};
+    for (std::size_t i = 0; i < solids.size(); ++i) {
+        SCOPED_TRACE(i);
+        body::ViewColumn column;
+        column.heights.fill(0);
+        auto rocks = std::make_shared<body::ColumnRocks>();
+        rocks->shapes = std::make_shared<const std::vector<body::RockShape>>(
+            std::vector{body::RockShape{.part = "rock", .solids = {solids[i]}}});
+        rocks->poses.push_back({.origin = {8, 0, 8}});
+        column.rocks = rocks;
+        const auto shape = PhysicsSystem::build_terrain_shape(column);
+        ASSERT_FALSE(shape.HasError());
+        EXPECT_NEAR(shape.Get()->GetLocalBounds().mMax.GetY(), tops[i], 0.06f);
+        const auto box = body::BoxOf(solids[i]);
+        EXPECT_NEAR(box.center.y + box.half_extents.y, tops[i], 1e-5f);
+    }
+}
+
+} // namespace

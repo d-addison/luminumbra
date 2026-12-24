@@ -38,6 +38,12 @@ struct KitModel {
          PropVariationRanges variation = {});
 };
 
+// Wind weights by height for a plant whose part carries none: still at the root, and the tip
+// sways by 4% of the plant's height. Returns the input when any draw has authored weights,
+// even all zero, or when a draw is glass, which cannot sway with the rest.
+[[nodiscard]] std::shared_ptr<const StaticDrawSnapshot>
+WithPlantWind(std::shared_ptr<const StaticDrawSnapshot> part);
+
 // One placement on the ground. The id is stable for the life of a world and unique in its
 // channel; it also seeds the cosmetic wear.
 struct KitSite {
@@ -51,7 +57,8 @@ struct KitSite {
 
 enum class KitChannel {
     Rock,
-    Plant
+    Plant,
+    Structure
 };
 
 struct KitReach {

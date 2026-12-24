@@ -1,17 +1,24 @@
 #include "app/GameAssets.h"
 #include "app/WorldKits.h"
 
+#include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/GroundCover.h"
 #include "rendering/ModelDetail.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <set>
 
 namespace {
@@ -191,6 +198,31 @@ TEST(WorldKits, CoverUsesEveryKitVariantAndPlantsStandOnTheirCards) {
     EXPECT_TRUE(KitPlantSites(placement, samples, {}).empty());
 }
 
+TEST(WorldKits, PlantsSwayWithAuthoredWeightsOrByHeight) {
+    const auto weights = [](const std::string& part) {
+        const auto& model = *Content().plants.at(part);
+        std::array<int, 2> range{255, 0}; // The trunk weight at the root and at the tip.
+        for (const auto& level : model.levels)
+            for (const auto& draw : level.draws->draws) {
+                EXPECT_EQ(draw.mesh->wind.size(), draw.mesh->vertices.size()) << part;
+                for (const auto& wind : draw.mesh->wind) {
+                    range[0] = std::min<int>(range[0], wind[0]);
+                    range[1] = std::max<int>(range[1], wind[0]);
+                }
+            }
+        return range;
+    };
+    // The fixture authors a full trunk weight at the tip of fern, and none for fern_c.
+    EXPECT_EQ(weights("fern"), (std::array{0, 255}));
+    const auto derived = weights("fern_c");
+    EXPECT_EQ(derived[0], 0);
+    EXPECT_NEAR(derived[1], 255 * 0.6 * 0.04 / 0.06, 3); // 4% of 0.6 m.
+    // Rocks never get weights of their own.
+    for (const auto& rock : Content().rocks)
+        for (const auto& draw : rock->levels.front().draws->draws)
+            EXPECT_TRUE(draw.mesh->wind.empty());
+}
+
 TEST(WorldKits, RocksReplaceAStableShareOfTheScatter) {
     const auto run = [] {
         WorldKits kits;
@@ -236,6 +268,93 @@ TEST(WorldKits, RocksReplaceAStableShareOfTheScatter) {
     EXPECT_NE(kits.Draws(kView, {0, 12, 0}), nullptr);
     kits.ResetWorld();
     EXPECT_EQ(kits.Draws(kView, {0, 12, 0}), nullptr);
+}
+
+TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
+    const auto& shapes = Content().rockShapes;
+    ASSERT_TRUE(shapes);
+    ASSERT_EQ(shapes->size(), Content().rocks.size());
+    // The proxy that the fixture writes for every rock.
+    const auto& solid = shapes->front().solids.at(0);
+    EXPECT_EQ(solid.center, glm::vec3(0, .5f, 0));
+    EXPECT_EQ(solid.half_extents, glm::vec3(.4f, .5f, .4f));
+
+    std::vector<glm::vec3> points;
+    for (int i = 0; i < 16; ++i)
+        points.push_back({static_cast<float>(i), 10, 3});
+    const World::RockField field(shapes, [&](int, int) { return points; });
+    const auto column = field.column(0, 0);
+    ASSERT_TRUE(column);
+    WorldKits kits;
+    kits.Adopt(Content());
+    for (const auto& point : points)
+        kits.PlaceRock(point);
+    const auto draws = kits.Draws(kView, {0, 12, 0});
+    ASSERT_TRUE(draws);
+    std::map<std::string, Rendering::StaticMatrix4> drawn;
+    for (const auto& draw : draws->draws)
+        drawn.emplace(draw.key.instance_id, draw.world);
+    ASSERT_EQ(drawn.size(), column->poses.size());
+    for (const auto& pose : column->poses) {
+        const auto& world = drawn.at("world:rock:" + std::to_string(pose.id));
+        EXPECT_NEAR(world[0], std::cos(pose.yaw) * pose.scale, 1e-5);
+        EXPECT_NEAR(world[8], std::sin(pose.yaw) * pose.scale, 1e-5);
+        EXPECT_NEAR(world[12], pose.origin.x, 1e-5);
+        EXPECT_NEAR(world[13], pose.origin.y, 1e-5);
+        EXPECT_NEAR(world[14], pose.origin.z, 1e-5);
+    }
+}
+
+TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
+    ASSERT_EQ(Content().structures.size(), 4u);
+    auto params = Test::SyntheticTerrainParams();
+    params.base_frequency = .01f;
+    params.base_amplitude = 4;
+    params.height_offset = 40;
+    params.caves_enabled = false;
+    params.surface_breaks_enabled = false;
+    params.island_mask_enabled = false;
+    params.biomes_enabled = false;
+    params.hydro_enabled = false;
+    params.structures_enabled = true;
+    params.structures_data_dir = (kSource / "data/common/structures").generic_string();
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 4242);
+    const auto pieces = world.StructurePieces(-400, -400, 400, 400);
+    const auto cairn = std::ranges::find_if(
+        pieces, [](const auto& placed) { return placed.piece->name == "cairn"; });
+    ASSERT_NE(cairn, pieces.end());
+    const glm::vec3 eye(cairn->origin);
+
+    WorldKits kits;
+    kits.Adopt(Content());
+    EXPECT_TRUE(kits.HasDraws());
+    kits.UpdateStructures(world, eye);
+    const auto id = "world:structure:" + std::to_string(cairn->id);
+    const auto shown = [&] {
+        std::size_t count = 0;
+        if (const auto snapshot = kits.Draws(kView, eye))
+            for (const auto& draw : snapshot->draws)
+                if (draw.key.instance_id == id) {
+                    ++count;
+                    // No turn and no scale, so the part covers the stamped voxels.
+                    EXPECT_NEAR(draw.world[0], 1, 1e-9);
+                    for (int axis = 0; axis < 3; ++axis)
+                        EXPECT_NEAR(draw.world[12 + axis], cairn->origin[axis], 1e-5);
+                }
+        return count;
+    };
+    EXPECT_EQ(shown(), 3u); // One draw for each box material.
+
+    const auto coords = Systems::SHIELD_WorldSystem::world_to_chunk_coords(eye);
+    const auto chunk = std::make_shared<Chunk>(coords);
+    world.GenerateChunkData(*chunk, 1);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    ASSERT_GT(world.EditTerrainVoxel(eye, 1.2f, false, nullptr), 0);
+    kits.UpdateStructures(world, eye);
+    EXPECT_EQ(shown(), 0u);
+
+    kits.ResetWorld();
+    EXPECT_EQ(kits.Draws(kView, eye), nullptr);
 }
 
 TEST(WorldKitDraws, SitesRestOnTheGroundAndLoseDetailWithDistance) {
@@ -362,10 +481,22 @@ TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {
     Has(wrong, "the ground cover kit is fixture_rocks, but the biomes use atlas");
     Has(refuse([](Json& kit) { kit["cover"]["bundle"] = "other-v1"; }), "other-v1 is not in this");
     Has(refuse([](Json& kit) { kit["schema"] = "luminumbra.world_kit.v2"; }), "unknown kit.json");
+    const auto pieces = [&](const std::function<void(Json&)>& change) {
+        return refuse([&](Json& kit) { change(kit["structures"]["pieces"]); });
+    };
+    Has(pieces([](Json& all) { all["tower"] = all["ruin"]; }), "unknown structure tower");
+    Has(pieces([](Json& all) { all["../structures/ruin"] = all["ruin"]; }), "unknown structure");
+    Has(pieces([](Json& all) { all["ruin"]["roof"] = "ruin_floor"; }), "ruin has no piece roof");
+    Has(pieces([](Json& all) { all["ruin"]["ruin_base"] = "ruin_column"; }),
+        "ruin_column does not cover the stone of ruin_base");
+    Has(refuse([](Json& kit) { kit["structures"]["bundle"] = "plants-v1"; }), "is not a prop part");
     // Later placement kinds are refused until the engine can place them.
     EXPECT_NE(refuse([](Json& kit) { kit["caves"] = {{"bundle", "rocks-v1"}}; }), "");
-    EXPECT_NE(
-        refuse([](Json& kit) { kit.erase("cover"), kit.erase("canopy"), kit.erase("rocks"); }), "");
+    EXPECT_NE(refuse([](Json& kit) {
+                  kit.erase("cover"), kit.erase("canopy"), kit.erase("rocks"),
+                      kit.erase("structures");
+              }),
+              "");
     EXPECT_NE(refuse([](Json& kit) { kit["canopy"]["trees"][0]["sha256"] = std::string(64, '0'); }),
               "");
     EXPECT_NE(refuse([](Json& kit) { kit["canopy"]["trees"][0]["directory"] = "../oak"; }), "");

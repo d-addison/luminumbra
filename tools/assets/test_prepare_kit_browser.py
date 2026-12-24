@@ -23,7 +23,8 @@ class StaticProfile(unittest.TestCase):
         fitted = document(*copy.deepcopy(materials))
         browser.fit_static_profile(fitted)
         for primitive in fitted["meshes"][0]["primitives"]:
-            self.assertEqual(primitive["attributes"], {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2})
+            self.assertEqual(primitive["attributes"],
+                             {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "_WIND": 5})
         return fitted
 
     def test_plain_slots_drop_inert_specular_and_ior(self):

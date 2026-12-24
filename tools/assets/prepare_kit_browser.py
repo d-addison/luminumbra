@@ -69,8 +69,8 @@ def fit_static_profile(document):
     """Drop what the static layout and the plain matte finish cannot hold; keep every other finish."""
     for mesh in document.get("meshes", []):
         for primitive in mesh["primitives"]:
-            # No wind, colour or tangent stream. The shader derives tangents.
-            for name in ("_WIND", "COLOR_0", "TANGENT"):
+            # No colour or tangent stream. The shader derives tangents.
+            for name in ("COLOR_0", "TANGENT"):
                 primitive["attributes"].pop(name, None)
     if has_kit_finishes(document):
         return

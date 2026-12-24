@@ -1,4 +1,5 @@
-"""Stage a small installed kit pack: ground cover, one silent tree, and rocks with every finish.
+"""Stage a small installed kit pack: ground cover, one silent tree, rocks with every finish,
+and the shells of ruins and cairns.
 
 All geometry and colour comes from this file. The result is a whole game root:
 config/game-asset-packs.json pins game-assets/kits/fixture/1.0.0 file by file.
@@ -52,6 +53,31 @@ def blob(radius, height, slices, rings, phase, wind=False):
                 if j < rings - 1:
                     indices += [b, a + 1, b + 1]
     return positions, normals, uvs, indices, motion if wind else None
+
+
+def crate(low, high, splits):
+    """A box whose faces are split into a grid."""
+    positions, normals, uvs, indices = [], [], [], []
+    for axis in range(3):
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        for side in (0, 1):
+            first = len(positions) // 3
+            for j in range(splits + 1):
+                for i in range(splits + 1):
+                    point, normal = [0, 0, 0], [0, 0, 0]
+                    point[axis] = (low, high)[side][axis]
+                    point[u] = low[u] + (high[u] - low[u]) * i / splits
+                    point[v] = low[v] + (high[v] - low[v]) * j / splits
+                    normal[axis] = 2 * side - 1
+                    positions += point
+                    normals += normal
+                    uvs += [i / splits, j / splits]
+            for j in range(splits):
+                for i in range(splits):
+                    a = first + j * (splits + 1) + i
+                    b, c, d = a + 1, a + splits + 1, a + splits + 2
+                    indices += [a, b, d, a, d, c] if side else [a, d, b, a, c, d]
+    return positions, normals, uvs, indices, None
 
 
 def glb(solids, materials, emissive=None):
@@ -182,6 +208,40 @@ def rocks(matlib_pin):
     return manifest, glbs, glow
 
 
+# Type, piece and part. Each part covers the stone that data/common/structures stamps.
+STRUCTURES = (("cairn", "cairn", "cairn_shell"), ("ruin", "ruin_base", "ruin_floor"),
+              ("ruin", "ruin_pillar", "ruin_column"), ("ruin", "ruin_wall", "ruin_course"))
+
+
+def structures():
+    template = parse_json(Path(__file__).with_name("prop_kit.json").read_bytes())["parts"][0]["prop"]
+    glbs, parts, pieces = {}, [], {}
+    for kind, piece, name in STRUCTURES:
+        templates = map(parse_json, (path.read_bytes() for path in sorted(
+            (ROOT / "data/common/structures" / kind).glob("*.json"))))
+        boxes = next(value["boxes"] for value in templates if value.get("name") == piece)
+        # A voxel fills half a metre around its lattice point.
+        spans = [([value - .55 for value in box["min"]],
+                  [value + size - .45 for value, size in zip(box["min"], box["size"])])
+                 for box in boxes]
+        lods = []
+        for level, splits in enumerate((6, 1)):
+            file = f"{name}_{level}.glb"
+            glbs[file] = glb([crate(low, high, splits) for low, high in spans],
+                             [matte(f"stone_{i}", (.38, .36, .32)) for i in range(len(spans))])
+            lods.append(dict(level=level, glb=file, max_deviation_m=.001 * (level + 1)))
+        prop = {key: template[key] for key in ("bench_frame", "item_origin", "footprint",
+                                               "contact_centroid", "support_normal")}
+        prop.update(mass_g=900, material_id="stone", sockets=[], proxies=[
+            dict(shape="box", center=[(a + b) / 2 for a, b in zip(low, high)],
+                 half_extents=[(b - a) / 2 for a, b in zip(low, high)]) for low, high in spans])
+        parts.append(dict(id=name, kind="prop", lods=lods, prop=prop))
+        pieces.setdefault(kind, {})[piece] = name
+    manifest = dict(schema="luminumbra.asset_kit.v2", kit_id="fixture_structures",
+                    material_version=1, acoustic_version=1, parts=parts)
+    return manifest, glbs, pieces
+
+
 # Kit trees wear the engine's leaf cutout, and startup compares the silhouette with
 # views.alpha. The solid crown stays on the main stem of the generated leaf spray, which has no
 # holes. generated_trees_test checks this patch.
@@ -219,9 +279,11 @@ def stage(root, processor):
     seed = build / "matlib"
     matlib_pin = make_matlib_seed.generate(seed)
     rock_manifest, rock_glbs, glow = rocks(matlib_pin)
+    structure_manifest, structure_glbs, pieces = structures()
     pins, bundles = {}, {}
     for key, (manifest, glbs) in {"plants-v1": cover(),
-                                  "rocks-v1": (rock_manifest, rock_glbs)}.items():
+                                  "rocks-v1": (rock_manifest, rock_glbs),
+                                  "structures-v1": (structure_manifest, structure_glbs)}.items():
         pins[key], bundles[key] = install(pack, key, manifest, glbs)
     (pack / "library/pins.json").write_bytes(canonical(pins))
     (pack / "library/bundles.json").write_bytes(canonical(bundles))
@@ -234,11 +296,12 @@ def stage(root, processor):
         "canopy": {"bundle": "plants-v1", "anchor": "fixture_oak",
                    "trees": [{"directory": "trees/oak", "sha256": pinned}]},
         "rocks": {"bundle": "rocks-v1", "parts": [part["id"] for part in rock_manifest["parts"]],
-                  "glow": [glow]}}))
+                  "glow": [glow]},
+        "structures": {"bundle": "structures-v1", "pieces": pieces}}))
     files = [dict(path=path.relative_to(pack).as_posix(), size=path.stat().st_size,
                   sha256=digest(path.read_bytes()))
              for path in sorted(pack.rglob("*")) if path.is_file()]
-    if len(files) > 256:
+    if len(files) > 1024:
         raise ValueError(f"{len(files)} files do not fit in one asset pack")
     (root / "config").mkdir()
     (root / "config/game-asset-packs.json").write_bytes(canonical({

@@ -2111,6 +2111,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_moving_anchor = m_ownerMovingAnchor,
             .owner_water_smoke = m_ownerWaterSmoke,
             .container_tables = m_containerTables,
+            .rock_fields = m_rockFieldSource,
             .fractures = m_destruction.fracture_library()};
 }
 
@@ -4316,6 +4317,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // Physics borrows the world for procedural audio queries. Teardown detaches
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
+    if (m_rockFieldSource)
+        m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
     LUMINUMBRA_CORE_INFO("World system initialized for seed {}.", world_seed);
 
     // 2. Create the Water System
@@ -4579,6 +4582,8 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     // Physics borrows the world for procedural audio queries. Teardown detaches
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
+    if (m_rockFieldSource)
+        m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
     m_waterSystem = std::make_unique<Systems::WaterSystem>(m_jobSystem, m_worldSystem.get());
     m_worldSystem->SetWaterSystem(m_waterSystem.get());
     m_worldSystem->SetWaterHydrology(m_finiteHydrologyEnabled, 0, 0);
@@ -9573,6 +9578,8 @@ bool GameSession::ReadPreparedWorldState(
                 if (source && source->has_terrain_authority())
                     sampler->adopt_streamed_chunk(source);
             }
+            if (options.rock_fields)
+                sampler->set_rock_field(options.rock_fields(*sampler));
             return sampler;
         };
         // Legacy chunk bodies belong to worlds without durable residency, and a

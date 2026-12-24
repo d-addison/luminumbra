@@ -2441,6 +2441,9 @@ static int g_only_primitive = -1;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static bool g_bake_wear = false;
 
+// --wind: keep the authored _WIND stream (LMS5) without the other --kit rules.
+static bool g_wind = false;
+
 // --texture-mode bc|basis selects the kit texture payload. Direct BC is the
 // first-party default; Basis Universal stays available per part.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
@@ -2685,12 +2688,12 @@ static bool ProcessMesh(const std::string& input_path,
     }
 
     KitWind wind;
-    if (kit && !ValidateKitWind(*data, wind)) {
+    if ((kit || g_wind) && !ValidateKitWind(*data, wind)) {
         cgltf_free(data);
         return false;
     }
     // Explicit wear bakes retain their existing format for color-only inputs.
-    wind.response = wind.response && !data->skins_count && !g_bake_wear;
+    wind.response = kit && wind.response && !data->skins_count && !g_bake_wear;
     const bool windStream = wind.authored || wind.response;
     if (lods) {
         lods->authoredWind = wind.authored;
@@ -3040,6 +3043,7 @@ int main(int argc, char* argv[]) {
     g_only_primitive = -1;
     g_max_tris = 0;
     g_bake_wear = false;
+    g_wind = false;
     if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest") {
         const Luminumbra::Kit::MeshCompiler compile = [](const std::string& input,
                                                          const std::string& output,
@@ -3238,6 +3242,8 @@ int main(int argc, char* argv[]) {
             emit_lods = true;
         } else if (arg == "--bake-wear") {
             g_bake_wear = true;
+        } else if (arg == "--wind") {
+            g_wind = true;
         } else {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
