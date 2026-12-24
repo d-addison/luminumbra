@@ -730,6 +730,7 @@ void BodyReplicationOut::OnAck(const BodyAckMsg& ack) {
         }
         if (ack.seq > m_snapshot_acked && m_snapshot_history.contains(ack.seq)) {
             m_snapshot_acked = ack.seq;
+            m_snapshot_newest_acked = std::max(m_snapshot_newest_acked, ack.seq);
             m_snapshot_history.erase(m_snapshot_history.begin(), m_snapshot_history.find(ack.seq));
         }
     }

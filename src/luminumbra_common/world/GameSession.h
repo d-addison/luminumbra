@@ -37,9 +37,9 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
-#include <functional>
 #include <optional>
 #include <set>
 #include <span>
@@ -244,6 +244,11 @@ public:
     bool CreateTransientWorld(const std::string& name,
                               const std::string& seed,
                               const std::string& worldType);
+    // As above, from an inline preset when one is given.
+    bool CreateTransientWorld(const std::string& name,
+                              const std::string& seed,
+                              const std::string& worldType,
+                              const std::string* customPresetJson);
 
     // Load an existing world from disk. Catalog/preset preflight refusals preserve
     // the current world and save eligibility. Snapshot reader refusals clear
@@ -924,7 +929,8 @@ public:
         entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
         std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
         body::BodyLoad load{};
-        std::shared_ptr<const luminumbra::game::BipedPolicy> biped = nullptr; // null: default motion
+        std::shared_ptr<const luminumbra::game::BipedPolicy> biped =
+            nullptr; // null: default motion
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -972,6 +978,13 @@ public:
                          body::CandidateSet& out,
                          body::WorkBudget& budget,
                          const std::optional<Vec3>& anchor = std::nullopt);
+    // Builds one idle body for the standing eye `anchor`, checked against the
+    // collision around it. A place that overlaps the ground slightly, as an old
+    // anchor or an edited world can, is lifted to the first clear height.
+    bool AdmitBodySpawn(body::ContinuationPlan plan,
+                        Vec3 anchor,
+                        body::RestoredBodies& out,
+                        std::string& error);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,
@@ -1310,6 +1323,7 @@ private:
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
+    std::uint64_t m_bodyProbe = 0; // views reserved outside the roster step
     body::BodyRegistry m_bodyRoster;
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,

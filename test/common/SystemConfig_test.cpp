@@ -243,14 +243,14 @@ TEST(SystemConfig, SimulationIdentityPinsShippingDefaults) {
     // See docs/development/system-config-identity.md for the complete computation.
     EXPECT_EQ(Luminumbra::world::GameSession{}.LegacyRevision3SystemConfigIdentity(),
               "60ab3c242d54ce89");
-    EXPECT_EQ(ConfigIdentity(SystemConfig::Defaults()), "8beb22a82a91d65d");
+    EXPECT_EQ(ConfigIdentity(SystemConfig::Defaults()), "e036440a9367a6d2");
     const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
                       "data/common/systems.json";
     ASSERT_TRUE(std::filesystem::exists(path));
     Luminumbra::world::GameSession legacy;
     legacy.ApplySystemConfig(SystemConfig::LoadFromFile(path));
     EXPECT_EQ(legacy.LegacyRevision3SystemConfigIdentity(), "60ab3c242d54ce89");
-    EXPECT_EQ(ConfigIdentity(SystemConfig::LoadFromFile(path)), "8beb22a82a91d65d");
+    EXPECT_EQ(ConfigIdentity(SystemConfig::LoadFromFile(path)), "e036440a9367a6d2");
     EXPECT_EQ(luminumbra::core::SimulationIdentityValues{}.ComputeIdentity(),
               ConfigIdentity(SystemConfig::Defaults()));
     // The previously admitted revision-4 shipping identity must no longer match.
@@ -267,10 +267,10 @@ TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
     using Values = luminumbra::core::SimulationIdentityValues;
     namespace C = Luminumbra::Components;
     Luminumbra::world::GameSession session;
-    EXPECT_EQ(Values::kAuthorityRulesRevision, 25u);
-    EXPECT_EQ(Values::kNonRegionalAuthorityRulesRevision, 20u);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 25u);
-    EXPECT_EQ(session.SystemConfigIdentity(), "8beb22a82a91d65d");
+    EXPECT_EQ(Values::kAuthorityRulesRevision, 26u);
+    EXPECT_EQ(Values::kNonRegionalAuthorityRulesRevision, 21u);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 26u);
+    EXPECT_EQ(session.SystemConfigIdentity(), "e036440a9367a6d2");
     // Revision 18 distant creature admission and revision 19 storm drift applied only
     // with active regions.
     EXPECT_NE(session.SystemConfigIdentity(), "c77b015c7d1db61a");
@@ -279,19 +279,22 @@ TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
     EXPECT_NE(session.SystemConfigIdentity(), "150e44861315f399");
     EXPECT_NE(session.SystemConfigIdentity(), "20d5aab174fec48e");
     EXPECT_NE(session.SystemConfigIdentity(), "0a43814eb2168d0b");
+    EXPECT_NE(session.SystemConfigIdentity(), "8beb22a82a91d65d");
     EXPECT_NE(session.SystemConfigIdentity(), "bf48b15682a969bd");
     EXPECT_TRUE(session.SimulationHostIntegrationEnabled());
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 20u);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 21u);
     EXPECT_NE(session.SystemConfigIdentity(), "bafe22eabc5fc385");
     // Plant persistence moves the nonregional profile from revision 17 to 18.
     EXPECT_NE(session.SystemConfigIdentity(), "55226f4e073e8f0c");
     // Layered cave contacts move it from revision 19 to 20.
     EXPECT_NE(session.SystemConfigIdentity(), "b796dfbcb733780a");
-    EXPECT_EQ(session.SystemConfigIdentity(), "777187cfc7a26889");
+    // Player bodies move it from revision 20 to 21.
+    EXPECT_NE(session.SystemConfigIdentity(), "777187cfc7a26889");
+    EXPECT_EQ(session.SystemConfigIdentity(), "d1a78ca3525730e8");
     EXPECT_FALSE(session.SimulationHostIntegrationEnabled());
     session.SetActiveRegionsEnabled(true);
-    EXPECT_EQ(session.SystemConfigIdentity(), "8beb22a82a91d65d");
+    EXPECT_EQ(session.SystemConfigIdentity(), "e036440a9367a6d2");
 
     // Public production construction must dispatch elapsed consumers, including
     // reduced owners. Twelve ticks and one inert creature keep this bounded.
@@ -330,89 +333,89 @@ TEST(SystemConfig, FrozenHistoricalIdentityVectorsCoverEveryAppliedSetting) {
     };
     constexpr Vector vectors[]{
         {"hydrology_weather",
-         {"b1975c398a0d70f1", "6623442b14dc1e76", "23be26e2546a0e7a", "a7c06567bcebecd2"}},
+         {"b1975c398a0d70f1", "1dab2aa9e2123577", "23be26e2546a0e7a", "5375440554161c5d"}},
         {"weather_events",
-         {"979cacb197b79b45", "1202f8e544cf4bfa", "455e323c2d5080de", "a66f6dae768994d6"}},
+         {"979cacb197b79b45", "999b32f571742d6b", "455e323c2d5080de", "415e29aa0b834dc1"}},
         {"aether_state",
-         {"4da37f266978b979", "38d56aa5a98680ae", "a9f11c36b15d4702", "726cb2eb4c7d07ba"}},
+         {"4da37f266978b979", "9b2ba271b397f46f", "a9f11c36b15d4702", "d9d3115bc6e57c65"}},
         {"water_high_res",
-         {"f19ddc19ff363221", "b2ccc039801ed0e6", "77bc1aa8d3d992aa", "1113ff478c63bea2"}},
+         {"f19ddc19ff363221", "10cf80e9b6198367", "77bc1aa8d3d992aa", "ee1d1033287a66ad"}},
         {"active_regions",
-         {"0820e02bb23ece12", "777187cfc7a26889", "60ab3c242d54ce89", "8beb22a82a91d65d"}},
+         {"0820e02bb23ece12", "d1a78ca3525730e8", "60ab3c242d54ce89", "e036440a9367a6d2"}},
         {"mutation_rate",
-         {"685d3dd6e3bacd77", "bc03e9f7065062e4", "87c6f0914eb60e88", "4262a129f4b283e0"}},
+         {"685d3dd6e3bacd77", "14fdfd017b3a6525", "87c6f0914eb60e88", "bc427997d9213257"}},
         {"energy_drain_per_second",
-         {"f308a2a1a5d112a9", "801471db220e5ba2", "2049da7218c8c4b2", "583ad8812b1ed42e"}},
+         {"f308a2a1a5d112a9", "9cfe7fc3572653b3", "2049da7218c8c4b2", "5542c70ab3cd7939"}},
         {"energy_rest_recover",
-         {"f316851aa23f4334", "d4e5ff144249e693", "5c667288b978f003", "cb3384b5e4f1f24f"}},
+         {"f316851aa23f4334", "167c12b459974202", "5c667288b978f003", "31b8687a028fbbf8"}},
         {"energy_sleep_recover",
-         {"07d7dc3b1cb8e286", "c685e09dc79ddbd5", "10afe978edc705ad", "9dc454ac991240d9"}},
+         {"07d7dc3b1cb8e286", "580e124b9937e894", "10afe978edc705ad", "49b16d26eb4a79ce"}},
         {"hunger_growth_per_second",
-         {"789f49bc80b89f48", "66822327bef6bfdb", "fcded29c6381fc37", "88f7163be650cf47"}},
+         {"789f49bc80b89f48", "3ed5cc52ab4bceea", "fcded29c6381fc37", "ff01752e544e8090"}},
         {"hunger_graze_sate",
-         {"e0c54945f81bebd2", "28be0637d422b2c9", "bfa151bde98c6f49", "c4acc9364cd6b99d"}},
+         {"e0c54945f81bebd2", "ed76ee7abcb52d28", "bfa151bde98c6f49", "0a87e2d710981712"}},
         {"stamina_rest_recover",
-         {"1d8582c805590483", "3e4548dff90c3784", "7fbbf8d5d02193b4", "3f61ac544b55dc40"}},
+         {"1d8582c805590483", "d6038a6abfaf4145", "7fbbf8d5d02193b4", "0c6f8793c809d6b7"}},
         {"stamina_move_drain",
-         {"32e3f58cad39f794", "360831bf37829c4f", "3670057f1b14c3e3", "a4d2ed67a8fecd3b"}},
+         {"32e3f58cad39f794", "31a79c0114e9310e", "3670057f1b14c3e3", "8745afa192229314"}},
         {"herd_weight",
-         {"01da4d6dacc5ce11", "ae158f6b0ab955ca", "0cd5ce25eea4171a", "ff1462779fa64f46"}},
+         {"01da4d6dacc5ce11", "08ac6d34a600ba3b", "0cd5ce25eea4171a", "3d4d3f1b1bc976b1"}},
         {"alignment_weight",
-         {"8548338bfa873dd2", "d77d07817a899349", "64243c03ebf7c149", "a9710e0e7f3ab61d"}},
+         {"8548338bfa873dd2", "f5adb414d20dafa8", "64243c03ebf7c149", "275dbc94e8315592"}},
         {"catch_radius",
-         {"9c9a064a0d815352", "c3889fb16eec7349", "77592945e93dc0c9", "77a57c017cf3961d"}},
+         {"9c9a064a0d815352", "e1b94c44c6708fa8", "77592945e93dc0c9", "f5922a87e5ea3592"}},
         {"catch_satiation",
-         {"ff92cc970fa81e81", "00e6d76c0715ad92", "f4b51fb6cf0e578a", "d7e75f66a114ce3e"}},
+         {"ff92cc970fa81e81", "a0165867be165b63", "f4b51fb6cf0e578a", "e3e86b564539e849"}},
         {"flock_neighbor_radius",
-         {"66d35a8ed48e9382", "505201254208c019", "57846f6b4646eff9", "d98291296bdda58d"}},
+         {"66d35a8ed48e9382", "2b0136c050386cf8", "57846f6b4646eff9", "ba3495dae72e4d02"}},
         {"flock_separation_radius",
-         {"f36052321e998752", "98c0f319303aa7c9", "ce1f752dfa55f4c9", "9a05a1cb5a3dbe9d"}},
+         {"f36052321e998752", "5d79db5c18cd2228", "ce1f752dfa55f4c9", "dfe0bb6c1dff1c12"}},
         {"flock_cohesion_weight",
-         {"35799529611c3ef7", "eeec8ae4fdd2657c", "6419052d9ac49008", "8cc05ff74a3e3c48"}},
+         {"35799529611c3ef7", "326e766795eeef5d", "6419052d9ac49008", "8090b383ea2f9f9f"}},
         {"flock_separation_weight",
-         {"fc70e688455b7206", "323fba777b42bb65", "7b895025fac53f2d", "57d4394a9f689f09"}},
+         {"fc70e688455b7206", "d7d7db856a759e24", "7b895025fac53f2d", "5d30016fd42690fe"}},
         {"graze_radius",
-         {"43327ef3839a8cd2", "77f1580a13cc84c9", "220e876b750b1049", "425cbdfffeeb2b9d"}},
+         {"43327ef3839a8cd2", "3caa404cfc5eff28", "220e876b750b1049", "8837d7a0c2ac8912"}},
         {"graze_per_creature",
-         {"fc072684a572ed4b", "8278c7ee922941c8", "4821155bbaf8af5c", "17a7eec19c8ba984"}},
+         {"fc072684a572ed4b", "d6b1efd6190b6269", "4821155bbaf8af5c", "92a08c6eeef219eb"}},
         {"regrow_per_tick",
-         {"8829887f8c91cf3d", "0a7896b9fbabc71e", "a26425a9c07e3cd6", "ee7e8003744b088a"}},
+         {"8829887f8c91cf3d", "d58f59696a5e575f", "a26425a9c07e3cd6", "0cc2476a6365b9b5"}},
         {"feed_per_graze",
-         {"6a01bedb4fea3e78", "c046abb4f722f083", "4b8920bf3f9be767", "01c486ba47ed8f9f"}},
+         {"6a01bedb4fea3e78", "15c1e3c7b514a3b2", "4b8920bf3f9be767", "0df4332da7fc2c48"}},
         {"rise_rate_per_second",
-         {"d58e9289ead43be3", "c60bc4d1753617dc", "d20282977cf96f94", "388cd46ffae700e8"}},
+         {"d58e9289ead43be3", "9d4f274a13ea533d", "d20282977cf96f94", "4e679fe49118c03f"}},
         {"drink_rate_per_second",
-         {"23959a73c2d11e52", "7c4c5bba8e5117c9", "fe54bd6f9e8d8bc9", "1cdf49f5bf0f2e9d"}},
+         {"23959a73c2d11e52", "410543fd76e39228", "fe54bd6f9e8d8bc9", "62ba639682d08c12"}},
         {"seek_threshold",
-         {"a4818c84cd83cc33", "a9d71b540472b1ac", "77c086e95acb7d64", "5f235f466b7ebf18"}},
+         {"a4818c84cd83cc33", "1a14efb8407faecd", "77c086e95acb7d64", "54085bd4eabdccef"}},
         {"hunger_threshold",
-         {"187dca69ca9a513b", "13cf91c80864050c", "0e2a413a6b9f490c", "298e6118fa7406b8"}},
+         {"187dca69ca9a513b", "1e7e38dedcc540ad", "0e2a413a6b9f490c", "49fde2c803e7eb0f"}},
         {"feed_radius",
-         {"23cb6d3f5fd7e78b", "3f5bc8433f285254", "3262959885cf209c", "7cf3f4ec77ab04b0"}},
+         {"23cb6d3f5fd7e78b", "e904cadd8e88aa95", "3262959885cf209c", "30b013be980ec567"}},
         {"feed_rate_per_tick",
-         {"2634683024d49a3b", "cbd2ad337c007460", "1be0df00c5d9920c", "ab239967a675584c"}},
+         {"2634683024d49a3b", "68ebf12e615b0021", "1be0df00c5d9920c", "4c10eb471c8425b3"}},
         {"maturity_ticks",
-         {"aa5addef1bd017a3", "a98df68491f149b8", "8da2c96e50024954", "e76ccb44f6e82c94"}},
+         {"aa5addef1bd017a3", "cbc0af07eb2c6ad9", "8da2c96e50024954", "04fa090b0dc466bb"}},
         {"cooldown_ticks",
-         {"9855901802c6298b", "474ec08159a0d4d8", "a6ecb87128bd629c", "89e2099de23bf374"}},
+         {"9855901802c6298b", "2681c13384a19979", "a6ecb87128bd629c", "cbd252f918396e9b"}},
         {"healthy_stamina",
-         {"6f47172c8a7d2fd2", "cfba399d32491349", "4e231fa47bedb349", "351d5af5c692361d"}},
+         {"6f47172c8a7d2fd2", "edeae63089cd2fa8", "4e231fa47bedb349", "b30a097c2f88d592"}},
         {"mate_seek_radius",
-         {"f2dc3640d6074196", "a1d93ba4e3518925", "ea4ca76611a910fd", "751639236baa3fc9"}},
+         {"f2dc3640d6074196", "48df289a6e6786e4", "ea4ca76611a910fd", "69152d33c78525be"}},
         {"courtship_radius",
-         {"75bdd1c6e3c940d2", "4cd79995de028dc9", "5499da3ed539c449", "75f99ced5840849d"}},
+         {"75bdd1c6e3c940d2", "119081d8c6950828", "5499da3ed539c449", "bbd4b68e1c01e212"}},
         {"courtship_ticks",
-         {"bdf689fe074c9c27", "87aa5098e4f7a124", "1c0427bf58fe8038", "93daca15342c5720"}},
+         {"bdf689fe074c9c27", "e2122f8af5c4be65", "1c0427bf58fe8038", "cb9b56adbaafa697"}},
         {"spawn_radius",
-         {"9d31f8449f67230e", "e8f28f9f870dfbe9", "cfe1b76e5757ddb5", "3f8fc20681d2867d"}},
+         {"9d31f8449f67230e", "ee312c086f1d7d48", "cfe1b76e5757ddb5", "124ff31d927182f2"}},
         {"deposit",
-         {"7568296522c4fe1b", "6c62a64a42898324", "2857e1634040ad6c", "d91d4d668835d920"}},
+         {"7568296522c4fe1b", "c6ca853c5356a065", "2857e1634040ad6c", "10ddd9ff0eb92897"}},
         {"trail_weight",
-         {"5f470b8621134834", "04338abd18e81ac3", "c896f8f4384cf503", "ef30a4b5afec11df"}},
+         {"5f470b8621134834", "1a16da8782f2bdf2", "c896f8f4384cf503", "4675fb9ae8e6d488"}},
         {"goal_weight",
-         {"39b325ecef65bad3", "630969f2797abdfc", "05629935822ec304", "16991990c71138c8"}},
+         {"39b325ecef65bad3", "a68b5575119747dd", "05629935822ec304", "d257d837c1cd5a1f"}},
         {"amplitude",
-         {"a01007e699175c93", "14c21d9e7692296c", "fdcc2987aac02fdc", "6ea1172ebda49840"}},
+         {"a01007e699175c93", "817f569de7834d8d", "fdcc2987aac02fdc", "3baef26e3a5892b7"}},
     };
     const auto variants = Luminumbra::TestSupport::SimulationConfigVariants();
     ASSERT_EQ(variants.size(), std::size(vectors));
@@ -432,18 +435,18 @@ TEST(SystemConfig, FrozenHistoricalIdentityVectorsCoverEveryAppliedSetting) {
 
 TEST(SystemConfig, FrozenIdentitySessionOptionsCoverBothRegionProfiles) {
     constexpr std::array<const char*, 2> expected[]{
-        {"6940021d07bb62cf", "25fda01544d63944"},
-        {"dc39d8a56618c7ff", "2b1e2295deb7b1d0"},
-        {"0017f78957d1631d", "3aa0f64ce23a7932"},
-        {"c66b76418c25cab5", "3f5a733d7cd197ea"},
-        {"fb71ff0134ef6715", "8f755dd9b975570a"},
-        {"0820df2bb23ecc5f", "72bcf7194bd921f0"},
-        {"973a17daa4bfe1cc", "cb2cfb0fb210147c"},
-        {"e49a4f3da30a6690", "4551d6a8183a7e6c"},
-        {"8426406d0826954e", "85a094d256084746"},
-        {"acd293f874d98fe6", "ef74667dfb1f5bbe"},
-        {"6d5a1d4eaaa43586", "477fc881dd1a475e"},
-        {"60ab39242d54c970", "1107b46d7e98e88c"},
+        {"6940021d07bb62cf", "513ba1327f143605"},
+        {"dc39d8a56618c7ff", "e03ff44fcb96c791"},
+        {"0017f78957d1631d", "e525be3a2448c603"},
+        {"c66b76418c25cab5", "6706ca12907c88db"},
+        {"fb71ff0134ef6715", "b1f6834291e6277b"},
+        {"0820df2bb23ecc5f", "9ceb5b1c0cce1ab1"},
+        {"973a17daa4bfe1cc", "9476bfca79278fe3"},
+        {"e49a4f3da30a6690", "ea36f90105209b53"},
+        {"8426406d0826954e", "c3d97175d22b6eb1"},
+        {"acd293f874d98fe6", "fb75726d9f4475c9"},
+        {"6d5a1d4eaaa43586", "36f1e7125fbcb1e9"},
+        {"60ab39242d54c970", "727ea82c48a0f1f3"},
     };
     std::size_t index = 0;
     for (const bool regions : {false, true}) {

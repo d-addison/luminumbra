@@ -26,12 +26,20 @@ struct ContinuationPlan {
     SweepShapeSet standing;
     // Complete frozen fixture geometry at the boundary. Absence fails closed.
     std::vector<SweepCandidate> geometry;
+    // `geometry` was read from the live world around a new spawn, so none means
+    // open air. Saved continuations never accept it.
+    bool live_scene = false;
     std::vector<TraversalDescriptor> descriptors;
     // A fresh network join gets new input epochs and no offline command buffer.
     std::optional<std::uint32_t> join_epoch;
     // Detached hosts supply the camera through the existing session spawn point.
     bool noclip = false;
 };
+
+// The largest saved coordinate, on any axis.
+inline constexpr std::int64_t kAnchorLimitMm = 16'777'216'000;
+// The refusal of a body that overlaps its scene. A spawn may retry elsewhere.
+inline constexpr const char* kBlockedClearance = "Blocked body clearance.";
 
 // Binds the module pin to the exact motion policy and frozen fixture input.
 // Equivalent provider registration orders have a single projection.

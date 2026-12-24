@@ -346,6 +346,13 @@ public:
     [[nodiscard]] std::uint32_t acked_snapshot_seq() const {
         return m_snapshot_acked;
     }
+    // Telemetry. Unlike the delta base above, a replacement request does not reset it.
+    [[nodiscard]] std::uint32_t newest_acked_snapshot() const {
+        return m_snapshot_newest_acked;
+    }
+    [[nodiscard]] std::uint32_t snapshot_age() const {
+        return m_snapshot_seq - m_snapshot_newest_acked;
+    }
     [[nodiscard]] std::size_t deltas_sent() const {
         return m_deltas_sent;
     }
@@ -367,6 +374,7 @@ private:
     std::map<std::uint32_t, StateSlot> m_state_history;
     std::uint32_t m_snapshot_seq = 0;
     std::uint32_t m_snapshot_acked = 0;
+    std::uint32_t m_snapshot_newest_acked = 0;
     std::map<std::uint32_t, BodySnapshotMsg> m_snapshot_history;
     std::size_t m_deltas_sent = 0;
     std::size_t m_fulls_sent = 0;

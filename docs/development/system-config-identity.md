@@ -59,7 +59,7 @@ The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 20 and **339 bytes → `777187cfc7a26889`**.
+The off profile uses revision 21 and **339 bytes → `d1a78ca3525730e8`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -237,14 +237,22 @@ terrain edits can create enclosed rooms.
 `kAuthorityRulesRevision` 25 binds destructible props, rubble and terrain carves
 to simulation authority. The shipping configuration retains the regional cadence
 suffix and advances from `51ac3566060bf9a8` to `8beb22a82a91d65d`. Disabling only
-active regions keeps revision 20 and identity `777187cfc7a26889`.
+active regions kept revision 20 and identity `777187cfc7a26889`.
+
+`kAuthorityRulesRevision` 26 (`kNonRegionalAuthorityRulesRevision` 21) moves player
+characters from the legacy physics players to the shared body controller on the client
+and the server. Player motion changes in both region modes, so both profiles advance:
+the shipping configuration to `e036440a9367a6d2` and the off profile to
+`d1a78ca3525730e8`. Peers, replays and saves from revision 25 (20 without active
+regions) are refused.
+
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
 advancement. Historical replay parsing remains available for inspection. Save admission requires the plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload. Save
-metadata and region manifests require [authority rules revision 25](@ref simulation-authority-compatibility).
+metadata and region manifests require [authority rules revision 26](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding

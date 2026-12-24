@@ -1818,6 +1818,11 @@
     ],
     [
       "luminumbra_server_app",
+      "src/luminumbra_server/BalancedBodies.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
+      "luminumbra_server_app",
       "src/luminumbra_server/ServerWorldRunner.cpp",
       "src/luminumbra_common/ai/EcologyHash.h"
     ],

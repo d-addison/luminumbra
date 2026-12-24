@@ -411,11 +411,20 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     // Two consecutive little-endian length-prefixed identities, with the new-world
     // calendar and the original preset/species hash, even with an authored policy.
-    // Revision 20 cave contacts replaced the revision 19 identity 018fcb6984d41804.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2fa782446b278e3" +
+    // Revision 21 player bodies replaced the revision 20 identity c2fa782446b278e3.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2ca3c23875e0eb2" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
+
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value() && recorded->header.authority_boot.has_value());
+    EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
+    auto legacy_player = recorded->header;
+    legacy_player.system_config_identity = "c2fa782446b278e3";
+    legacy_player.authority_boot->system_config_identity = "c2fa782446b278e3";
+    legacy_player.authority_boot->authority_rules_revision = 20;
+    EXPECT_FALSE(ReplayRunnerConfigFrom(options, legacy_player).has_value());
 }
 
 using CaptureRefusalCase = std::tuple<std::uint64_t, std::size_t, bool>;
@@ -1182,12 +1191,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 25u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 26u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 19; ++mutation) {
+    for (unsigned mutation = 0; mutation < 21; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1271,11 +1280,21 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "20d5aab174fec48e";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 22;
-        } else {
+        } else if (mutation == 18) {
             // Revision 23 projected roofed floors onto a single heightfield.
             changed.header.system_config_identity = "0a43814eb2168d0b";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 23;
+        } else if (mutation == 19) {
+            // Revision 24 predates destructible props in authority.
+            changed.header.system_config_identity = "51ac3566060bf9a8";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 24;
+        } else {
+            // Revision 25 moved players through the legacy character path.
+            changed.header.system_config_identity = "8beb22a82a91d65d";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 25;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

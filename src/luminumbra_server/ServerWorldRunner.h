@@ -85,7 +85,7 @@ struct ServerAvatarOwner {
     luminumbra::body::BodyKey key;
 };
 
-// Explicit transient hosts only. The CLI keeps the v1 path until cutover.
+// Transient hosts only. The network modes fill it with UseBalancedBodies.
 struct ServerBodyPlan {
     luminumbra::body::ContinuationPlan spawn;
     std::vector<ServerAvatarOwner> owners;
@@ -97,14 +97,19 @@ struct ServerBodyPlan {
 // address and the first due tick, including after a late join.
 class ServerMovementSender {
 public:
-    bool Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move);
+    // `move.tick` counts from the first snapshot after setup. A body client also
+    // sends the same move for the next `lead` - 1 ticks, so a host that does not
+    // wait for its peers still has a command when each tick is due.
+    bool Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move, std::uint8_t lead = 1);
 
     [[nodiscard]] std::optional<float> ControlledX(const Net::ReplicationClient& client) const;
 
 private:
+    bool Setup(Net::ReplicationClient& client);
+    bool SendTick(Net::ReplicationClient& client, const Net::UsercmdMsg& move, std::uint64_t tick);
+
     Net::BodyIdTable::Ident m_control;
     std::optional<luminumbra::body::BodyIntentV1> m_first;
-    std::uint64_t m_start = 0;
     std::uint64_t m_sent = 0;
 };
 

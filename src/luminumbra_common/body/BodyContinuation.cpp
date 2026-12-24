@@ -16,7 +16,6 @@ namespace binary = Luminumbra::Props::Codec;
 using binary::Require;
 using Luminumbra::world::GroundObjectStore;
 constexpr auto kImpulseLimit = kSweepPairBudget + kMeleeHitLimit;
-constexpr std::int64_t kAnchorLimitMm = 16'777'216'000;
 
 std::span<const std::uint8_t> Bytes(std::string_view text) {
     return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
@@ -285,7 +284,8 @@ bool ValidateLinks(const ContinuationPlan& plan,
         CandidateSet scene;
         WorkBudget work;
         error = "Incomplete body clearance geometry.";
-        if (plan.geometry.empty() || plan.geometry.size() > kSweepCandidateBudget)
+        if ((plan.geometry.empty() && !plan.live_scene) ||
+            plan.geometry.size() > kSweepCandidateBudget)
             return false;
         for (const auto& obstacle : plan.geometry)
             if (obstacle.kind == CandidateKind::BodyShape ||
@@ -314,7 +314,7 @@ bool ValidateLinks(const ContinuationPlan& plan,
             SweepFault fault{};
             const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
             if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm) {
-                error = "Blocked body clearance.";
+                error = kBlockedClearance;
                 return false;
             }
             if (state.support.kind != SupportKind::None &&
@@ -339,7 +339,7 @@ bool ValidateLinks(const ContinuationPlan& plan,
 
 std::string ContinuationModuleDigest(const ContinuationPlan& plan) {
     if (!Luminumbra::Props::IsDigest(plan.module_digest) || !plan.standing.count ||
-        plan.standing.count > kSweepShapeBudget || plan.geometry.empty() ||
+        plan.standing.count > kSweepShapeBudget || (plan.geometry.empty() && !plan.live_scene) ||
         plan.geometry.size() > kSweepCandidateBudget || plan.descriptors.size() > kViewSolidBudget)
         return {};
     binary::Writer writer;
@@ -544,6 +544,10 @@ bool RestoreContinuations(const ContinuationPlan& plan,
     if (!plan.profile || plan.profile->plan != RigPlan::Biped ||
         records.size() != plan.avatars.size() + 1 || records.size() > kViewOwnerBudget) {
         error = "Incomplete biped roster.";
+        return false;
+    }
+    if (plan.live_scene) {
+        error = "A saved body needs its own geometry.";
         return false;
     }
     RestoredBodies scratch;

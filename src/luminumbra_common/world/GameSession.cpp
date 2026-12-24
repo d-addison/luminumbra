@@ -4087,8 +4087,15 @@ bool GameSession::CreateWorld(const std::string& name,
 bool GameSession::CreateTransientWorld(const std::string& name,
                                        const std::string& seed,
                                        const std::string& worldType) {
+    return CreateTransientWorld(name, seed, worldType, nullptr);
+}
+
+bool GameSession::CreateTransientWorld(const std::string& name,
+                                       const std::string& seed,
+                                       const std::string& worldType,
+                                       const std::string* customPresetJson) {
     return CreateWorldInternal(
-        name, seed, worldType, nullptr, true, nullptr, TerrainPresetUse::NewWorld);
+        name, seed, worldType, customPresetJson, true, nullptr, TerrainPresetUse::NewWorld);
 }
 
 std::shared_ptr<GameSession::WorldPreparation>
@@ -6231,14 +6238,59 @@ bool GameSession::GatherBodyScene(const body::PathBox& box,
     if (!anchor) {
         return false;
     }
-    // Tick zero never belongs to a roster step, so this view cannot be reused as one.
+    // The top bit never belongs to a roster step, so this view cannot be reused as
+    // one. Each probe has its own number, because one tick has one owner set.
+    const std::uint64_t probe = (std::uint64_t{1} << 63) | ++m_bodyProbe;
     const body::OwnerRequest owner{0, *anchor};
     m_bodyViewOwners.clear();
     out.count = 0;
     out.fault = body::SweepFault::UnknownGeometry;
-    return ReserveBodyView(0, {&owner, 1}).ok() && FreezeBodyView() == body::Refusal::None &&
+    return ReserveBodyView(probe, {&owner, 1}).ok() && FreezeBodyView() == body::Refusal::None &&
            Systems::gather_sweep_candidates(
                *m_physicsSystem, m_bodyView->lease, gather, out, budget) == body::SweepFault::None;
+}
+
+bool GameSession::AdmitBodySpawn(body::ContinuationPlan plan,
+                                 Vec3 anchor,
+                                 body::RestoredBodies& out,
+                                 std::string& error) {
+    const auto tick = GetSimulationTickCount();
+    if (!plan.geometry.empty()) {
+        return body::AdmitSpawn(plan, anchor, tick, out, error);
+    }
+    constexpr std::int64_t kSpawnMarginMm = 100;
+    constexpr int kLiftStepMm = 100;
+    constexpr int kLiftSteps = 20;
+    body::BodyState stand;
+    const Vec3 feet = anchor - Vec3(0.0f, 1.8f * 0.95f, 0.0f);
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!body::MetresToMm(feet[axis],
+                              body::kAnchorLimitMm - 1,
+                              stand.position_mm[static_cast<std::size_t>(axis)])) {
+            error = "Invalid body spawn anchor.";
+            return false;
+        }
+    }
+    auto box = body::PathBoxOf(stand, plan.standing, kSpawnMarginMm);
+    box.max_mm[1] += kLiftSteps * kLiftStepMm;
+    body::CandidateSet scene;
+    body::WorkBudget work;
+    if (!GatherBodyScene(box, scene, work, feet)) {
+        error = "The ground at the body spawn is not readable.";
+        return false;
+    }
+    plan.geometry.assign(scene.view().begin(), scene.view().end());
+    plan.live_scene = true;
+    for (int step = 0; step <= kLiftSteps; ++step) {
+        const Vec3 lift(0.0f, static_cast<float>(step * kLiftStepMm) / 1000.0f, 0.0f);
+        if (body::AdmitSpawn(plan, anchor + lift, tick, out, error)) {
+            return true;
+        }
+        if (error != body::kBlockedClearance) {
+            return false;
+        }
+    }
+    return false;
 }
 
 // A composed biped that did not step this tick keeps its place, consumes its

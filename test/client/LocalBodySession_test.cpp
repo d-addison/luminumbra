@@ -7,6 +7,9 @@
 
 #include "../support/GameSessionTestWorld.h"
 #include "app/LocalBodySession.h"
+#include "game/BipedRoster.h"
+#include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "player/SaveAnchor.h"
@@ -16,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -30,7 +34,8 @@ constexpr body::BodyKey kPlayer{body::BodyKind::Avatar, 1, 1};
 
 class PlayedWorld {
 public:
-    explicit PlayedWorld(LocalBodySession::Mode mode = LocalBodySession::Mode::Live) {
+    explicit PlayedWorld(LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
+                         float height = 0.5f) {
         jobs_.startup(1);
         session_ = std::make_unique<Luminumbra::world::GameSession>();
         session_->SetRootPath(root_.root_string());
@@ -42,7 +47,7 @@ public:
         const glm::vec3 ground(
             spawn.x, session_->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z), spawn.z);
         camera_ = std::make_unique<Camera>(
-            client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, 0.5f, 0)));
+            client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, height, 0)));
         std::string error;
         player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error);
         EXPECT_NE(player_, nullptr) << error;
@@ -125,6 +130,56 @@ TEST(BodyHostCutover, Production) {
     world.player().reset();
     EXPECT_TRUE(world.session().BodyRoster().empty());
     world.Tick();
+}
+
+// The spawn reads the live ground. An anchor a little inside it is lifted, open
+// air is legal.
+TEST(BodyHostCutover, SpawnPlace) {
+    for (const float height : {-0.4f, 0.0f, 40.0f}) {
+        SCOPED_TRACE(height);
+        PlayedWorld world(LocalBodySession::Mode::Live, height);
+        ASSERT_NE(world.player(), nullptr);
+        const auto& feet = world.state().position_mm;
+        const float ground = world.session().GetWorldSystem()->GetTerrainHeightAt(
+            static_cast<float>(feet[0]) / 1000.0f, static_cast<float>(feet[2]) / 1000.0f);
+        const float above = static_cast<float>(feet[1]) / 1000.0f - ground;
+        if (height > 1.0f) {
+            EXPECT_NEAR(above, height, 0.1f);
+        } else {
+            EXPECT_TRUE(above > -0.1f && above < 1.5f) << above;
+        }
+        world.Tick(3);
+        EXPECT_EQ(world.session().BodyTrace().biped_waits, 0u);
+        if (height > 1.0f) {
+            EXPECT_FALSE(world.player()->Grounded());
+        }
+    }
+}
+
+TEST(BodyHostCutover, SpawnRefusal) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    std::string error;
+    auto policy = luminumbra::game::CompileBalancedBiped(error);
+    ASSERT_NE(policy, nullptr) << error;
+    body::ContinuationPlan plan;
+    plan.player = {body::BodyKind::Avatar, 2, 1};
+    plan.profile = policy->profile;
+    plan.standing = policy->stances.sets[0];
+    plan.motion = policy->motion;
+    plan.policy_epoch = plan.join_epoch.emplace(1);
+    plan.item_digest = body::Sha256Hex("none");
+    plan.module_digest = body::Sha256Hex("biped/1");
+    const auto eye = world.camera().Position;
+    body::RestoredBodies out;
+    EXPECT_TRUE(world.session().AdmitBodySpawn(plan, eye, out, error)) << error;
+    // A caller without live geometry still fails closed.
+    body::RestoredBodies none;
+    EXPECT_FALSE(body::AdmitSpawn(plan, eye, 0, none, error));
+    EXPECT_EQ(error, "Incomplete body clearance geometry.");
+    const glm::vec3 nowhere(std::numeric_limits<float>::quiet_NaN(), eye.y, eye.z);
+    EXPECT_FALSE(world.session().AdmitBodySpawn(plan, nowhere, none, error));
+    EXPECT_FALSE(error.empty());
 }
 
 TEST(BodyHostCutover, Callers) {

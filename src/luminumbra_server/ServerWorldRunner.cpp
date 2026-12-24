@@ -1,5 +1,7 @@
 #include "ServerWorldRunner.h"
 
+#include "BalancedBodies.h"
+
 #include "RegionalHashes.h"
 #include "ServerStreamingBudget.h"
 
@@ -403,8 +405,11 @@ bool ServerWorldRunner::Boot() {
             return false;
         }
         m_config.autosave_interval_ticks = 0;
-        world_ready =
-            m_session->CreateTransientWorld(m_config.world_name, m_config.seed, m_config.preset);
+        world_ready = m_session->CreateTransientWorld(
+            m_config.world_name,
+            m_config.seed,
+            m_config.preset,
+            m_config.preset_json_override ? &*m_config.preset_json_override : nullptr);
     } else if (!m_config.world_id.empty()) {
         world_ready = m_session->LoadWorld(m_config.world_id);
     } else {
@@ -761,10 +766,9 @@ bool ServerWorldRunner::PrepareBodyPlan() {
     if (m_config.avatar_count <= 0 ||
         plan.owners.size() != static_cast<std::size_t>(m_config.avatar_count) ||
         plan.owners.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
-        !m_config.world_id.empty() || m_config.preset_json_override ||
-        m_continuationOptions.owner_continuation || m_continuationOptions.body_plan ||
-        !spawn.profile || !spawn.join_epoch.value_or(0) || !spawn.policy_epoch ||
-        (plan.biped && plan.biped->profile != spawn.profile)) {
+        !m_config.world_id.empty() || m_continuationOptions.owner_continuation ||
+        m_continuationOptions.body_plan || !spawn.profile || !spawn.join_epoch.value_or(0) ||
+        !spawn.policy_epoch || (plan.biped && plan.biped->profile != spawn.profile)) {
         return false;
     }
     std::ranges::sort(plan.owners, {}, &ServerAvatarOwner::player_id);
@@ -777,22 +781,9 @@ bool ServerWorldRunner::PrepareBodyPlan() {
             return false;
     }
 
-    const auto& profile = *spawn.profile;
-    auto& wire = m_bodyIdentity;
-    wire.rules_revision = m_session->EffectiveIdentityValues().EffectiveAuthorityRulesRevision();
-    wire.body_digest = profile.authority_sha256;
-    wire.rig_digest = profile.rig_authority;
-    wire.item_digest = spawn.item_digest;
-    wire.module_digest = body::ContinuationModuleDigest(spawn);
-    wire.plugin_features = profile.caps.plugin_features;
-    wire.state_bytes = profile.caps.state_bytes;
-    wire.id_length = profile.caps.id_length;
-    wire.events = profile.caps.events;
-    wire.core_handling_mask = profile.verbs.core_handling_mask;
-    wire.modules = profile.verbs.modules;
-    wire.policy_epoch = spawn.policy_epoch;
-    wire.max_command_lead_ticks = Net::kMaxBodyCommandLeadTicks;
-    return !Net::EncodeBodyHello(wire).empty();
+    m_bodyIdentity = BodyIdentityFor(
+        plan, m_session->EffectiveIdentityValues().EffectiveAuthorityRulesRevision());
+    return !Net::EncodeBodyHello(m_bodyIdentity).empty();
 }
 
 bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
@@ -800,13 +791,18 @@ bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
         return false;
     const auto& plan = *m_config.body_plan;
     auto spawn = plan.spawn;
-    spawn.player = plan.owners[avatar.player_id].key;
+    const auto key = plan.owners[avatar.player_id].key;
+    spawn.player = key;
     // AdmitSpawn takes the saved standing eye. The server starts with feet.
     Vec3 eye = avatar.position;
     eye.y += 1.8f * 0.95f;
     body::RestoredBodies initial;
     std::string error;
-    if (!body::AdmitSpawn(spawn, eye, m_session->GetSimulationTickCount(), initial, error)) {
+    const bool admitted =
+        plan.biped
+            ? m_session->AdmitBodySpawn(std::move(spawn), eye, initial, error)
+            : body::AdmitSpawn(spawn, eye, m_session->GetSimulationTickCount(), initial, error);
+    if (!admitted) {
         m_bootError = "Body spawn refused: " + error;
         return false;
     }
@@ -814,7 +810,7 @@ bool ServerWorldRunner::SpawnBody(const World::PlayerAvatar& avatar) {
         m_bootError = "Duplicate body owner";
         return false;
     }
-    if (plan.biped && !m_session->ComposeBiped(spawn.player, plan.biped)) {
+    if (plan.biped && !m_session->ComposeBiped(key, plan.biped)) {
         m_bootError = "Body modules refused their spawn state";
         return false;
     }
@@ -869,11 +865,7 @@ bool ServerWorldRunner::AttachClient(std::uint32_t client_id, Net::ILockstepTran
     return true;
 }
 
-bool ServerMovementSender::Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move) {
-    if (!client.body_enabled()) {
-        client.SendUsercmd(move);
-        return true;
-    }
+bool ServerMovementSender::Setup(Net::ReplicationClient& client) {
     for (const auto& control : client.TakeBodyControls()) {
         if (control.kind != Net::BodyControlKind::Setup)
             continue;
@@ -884,17 +876,16 @@ bool ServerMovementSender::Send(Net::ReplicationClient& client, const Net::Userc
             return false;
         m_first = std::move(first);
         m_control = {control.net_id, control.generation};
-        m_start = move.tick;
         m_sent = 0;
     }
-    if (!m_first)
-        return true; // Wait for reliable setup without sending legacy input.
-    if (!move.tick || move.tick < m_start)
-        return false;
-    if (move.tick <= m_sent)
-        return true; // A refused host preparation retries the same sealed tick.
+    return true;
+}
+
+bool ServerMovementSender::SendTick(Net::ReplicationClient& client,
+                                    const Net::UsercmdMsg& move,
+                                    std::uint64_t tick) {
     auto command = *m_first;
-    const auto offset = move.tick - m_start;
+    const auto offset = tick - 1;
     if (offset >= UINT32_MAX - command.command_sequence || offset > UINT64_MAX - command.tick)
         return false;
     command.tick += offset;
@@ -904,7 +895,29 @@ bool ServerMovementSender::Send(Net::ReplicationClient& client, const Net::Userc
     command.pace = UINT16_MAX;
     if (!client.SendBodyCommand(command, client.body_replication().state_seq()))
         return false;
-    m_sent = move.tick;
+    m_sent = tick;
+    return true;
+}
+
+bool ServerMovementSender::Send(Net::ReplicationClient& client,
+                                const Net::UsercmdMsg& move,
+                                std::uint8_t lead) {
+    if (!client.body_enabled()) {
+        client.SendUsercmd(move);
+        return true;
+    }
+    if (!Setup(client))
+        return false;
+    if (!m_first)
+        return true; // Wait for reliable setup without sending legacy input.
+    if (!move.tick)
+        return false;
+    // A tick that was already sent is sealed. A refused host tick asks for it again.
+    const auto last = move.tick + std::max<std::uint64_t>(lead, 1) - 1;
+    for (auto tick = std::max<std::uint64_t>(move.tick, m_sent + 1); tick <= last; ++tick) {
+        if (!SendTick(client, move, tick))
+            return false;
+    }
     return true;
 }
 
@@ -1159,7 +1172,6 @@ bool ServerWorldRunner::BroadcastBodies() {
     }
     // Each independently controlled root has a singleton correction group.
     // Terrain, supports and fields are all frozen at the same fixed tick.
-    std::uint32_t clients = 0;
     for (const auto& owner : m_config.body_plan->owners) {
         if (!m_replication.BodyInbox(owner.client_id))
             continue;
@@ -1169,14 +1181,18 @@ bool ServerWorldRunner::BroadcastBodies() {
             return false;
         const auto bytes = Net::EncodeBodyCorrection(
             group, m_bodyIdentity.policy_epoch, {step.tick, step.tick, step.tick});
-        if (bytes.empty() || m_replication.SendBodyState(owner.client_id, bytes, step.tick) !=
-                                 Net::ReplicationServer::BodySend::Sent)
+        if (bytes.empty())
             return false;
-        ++clients;
+        // These frames are unreliable. A peer that just left or has a full queue
+        // loses this one; it must not stop the host for everyone else.
+        using BodySend = Net::ReplicationServer::BodySend;
+        const auto sent = m_replication.SendBodyState(owner.client_id, bytes, step.tick);
+        if (sent != BodySend::Sent && sent != BodySend::TransportBusy)
+            return false;
     }
     m_snapshotTick = step.tick;
     const auto stats = m_replication.BroadcastBodySnapshots(step.tick, candidates, 48000);
-    return !stats.refused && stats.sent == clients;
+    return stats.refused == 0;
 }
 
 void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, float move_z) {

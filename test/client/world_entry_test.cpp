@@ -1300,7 +1300,7 @@ TEST_F(WorldEntryFilesystem, CancelRollsBackRealMetadataAndActiveRegionWriters) 
             nlohmann::json metadata = {
                 {"container_version", Luminumbra::Persistence::WorldSaveService::kContainerVersion},
                 {"terrainGenerationRevision", 1},
-                {"authorityRulesRevision", 25},
+                {"authorityRulesRevision", 26},
                 {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
             clock.write_metadata(metadata);
             std::vector<std::string> errors;
@@ -1520,7 +1520,7 @@ TEST_F(WorldEntryFilesystem, FailedFinalLedgerReservationRollsBackEveryOwnedArti
     ASSERT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25},
+                               {"authorityRulesRevision", 26},
                                {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
     clock.write_metadata(metadata);
     EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(

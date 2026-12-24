@@ -120,7 +120,10 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     plan.item_digest = body::Sha256Hex("none");
     plan.module_digest = body::Sha256Hex("biped/1");
     body::RestoredBodies spawned;
-    if (!body::AdmitSpawn(plan, eye, m_session.GetSimulationTickCount(), spawned, error))
+    // A parked player never steps, so only a live one needs the ground around it.
+    plan.live_scene = !m_live;
+    if (m_live ? !m_session.AdmitBodySpawn(std::move(plan), eye, spawned, error)
+               : !body::AdmitSpawn(plan, eye, m_session.GetSimulationTickCount(), spawned, error))
         return false;
     auto entry = std::move(spawned.roster.entries().front());
     auto state = entry.ledger.state();

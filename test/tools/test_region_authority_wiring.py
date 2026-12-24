@@ -1294,7 +1294,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertIn("std::this_thread::sleep_", retry)
         self.assertTrue(retry.endswith("continue;"))
         for forbidden in ("Close", "Shutdown", "return", "executed", "SetAvatarMove",
-                          "SendUsercmd", "BroadcastSnapshot", "PumpInbound"):
+                          "SendUsercmd", "BroadcastBodies", "PumpInbound"):
             self.assertNotIn(forbidden, retry)
         terminal_guard = "if (step.region_fault || step.ticks_executed == 0)"
         self.assertIn(terminal_guard, loop)
@@ -1303,7 +1303,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertNotIn("continue;", terminal)
         self.assertEqual(loop.count("executed += step.ticks_executed;"), 1)
         ordered = ("runner.RunFixedTicks(1)", "executed += step.ticks_executed;",
-                   retry_guard, terminal_guard, "server.BroadcastSnapshot(executed,")
+                   retry_guard, terminal_guard, "runner.BroadcastBodies()")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(loop.index(before), loop.index(after))
         if entry == "RunNetHostServerMode":
@@ -1314,7 +1314,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         else:
             self.assertIn("cmd.tick = executed + 1;", loop)
             self.assertIn("std::this_thread::sleep_for(std::chrono::milliseconds(33));", retry)
-            for publication in ("get_avatar_position(", "create_dynamic_sphere(",
+            for publication in ("ClientRecord(server", "create_dynamic_sphere(",
                                 "destroy_body(", "client.PumpInbound()"):
                 self.assertLess(loop.index(terminal_guard), loop.index(publication))
 
@@ -1351,12 +1351,12 @@ class SimulationCollisionWiring(unittest.TestCase):
                 self.assertIn("std::this_thread::sleep_for(std::chrono::milliseconds(33));", retry)
                 self.assertTrue(retry.endswith("continue;"))
                 for forbidden in ("Close", "Shutdown", "return", "RecordInput", "SetAvatarMove",
-                                  "BroadcastSnapshot"):
+                                  "BroadcastBodies"):
                     self.assertNotIn(forbidden, retry)
                 terminal_guard = "if (step.region_fault || step.ticks_executed == 0)"
                 self.assertIn("return 1;", function(body, terminal_guard))
                 self.assertLess(body.index(retry_guard), body.index(terminal_guard))
-                self.assertLess(body.index(terminal_guard), body.index("server.BroadcastSnapshot("))
+                self.assertLess(body.index(terminal_guard), body.index("runner.BroadcastBodies()"))
                 self.assertLess(body.index("server.PumpInbound()"), body.index("runner.RunFixedTicks(1)"))
                 self.assertLess(body.index("runner.SetAvatarMove("), body.index("runner.RunFixedTicks(1)"))
                 if path == "NetSoak.cpp":
@@ -2093,7 +2093,7 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn(token, guard)
         replicate = (ROOT / "src/luminumbra_server/modes/Replicate.cpp").read_text(encoding="utf-8")
         self.assertIn("return 1;", function(
-            replicate, "if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar)"))
+            replicate, "BodyKind::Creature, static_cast<std::uint64_t>(i), 1}))"))
         self.assertIn("return 1;", function(replicate, "if (arrow_body.IsInvalid())"))
         self.assertLess(replicate.index("if (arrow_body.IsInvalid())"),
                         replicate.index("arrow_entity = registry.create();"))
