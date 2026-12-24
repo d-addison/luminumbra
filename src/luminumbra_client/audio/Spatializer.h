@@ -5,6 +5,8 @@
 // The mixer owns voices, buses, gains and fades. A spatializer turns one mono
 // voice into stereo and may add shared output such as a reverb tail. HRTF,
 // occlusion and reverb live behind this interface; the mixer never sees them.
+// Samples arrive with distance gain applied. Muffling by air or by obstacles
+// belongs to the spatializer.
 //
 // Two threads call it:
 //   control thread  Prepare, UpdateScene. May allocate, lock and trace rays.

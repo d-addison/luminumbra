@@ -1610,7 +1610,15 @@ luminumbra_configure_first_party_target(audio_device_recovery_test)
 # Sound engine core rendered offline (CPU-only, GL-free, no audio device).
 add_executable(sound_engine_test
     audio/spatializer_test.cpp
+    audio/sound_events_test.cpp
+    audio/master_chain_test.cpp
+    ../src/luminumbra_client/audio/SoundEvents.cpp
+    ../src/luminumbra_client/audio/SoundClips.cpp
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp
+    ../src/luminumbra_common/materials/PhysicalMaterial.cpp
 )
+target_compile_definitions(sound_engine_test PRIVATE
+    LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(sound_engine_test PRIVATE ../include ../src ../src/luminumbra_client)
 target_link_libraries(sound_engine_test PRIVATE gtest_main glm::glm nlohmann_json)
 luminumbra_configure_first_party_target(sound_engine_test)
