@@ -4,7 +4,6 @@
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/NetworkSim.h"
 #include "player/LocalBodyHost.h"
-#include "player/PlayerController.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 #include "ui/Rml_UIManager.h"
@@ -43,28 +42,25 @@ protected:
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         window = glfwCreateWindow(64, 64, "local body", nullptr, nullptr);
         ASSERT_NE(window, nullptr);
-        // Keep the legacy owner and comparison sink installed as tripwires.
-        legacy = std::make_unique<client::PlayerController>(window, camera.get(), nullptr);
+        // Keep the comparison sink installed as a tripwire.
         bindings.app = &app;
         bindings.router = &router;
         bindings.in_world = true;
         bindings.systemConfig = &config;
         bindings.windowState = &windowState;
         bindings.camera = &camera;
-        bindings.playerController = &legacy;
         bindings.uiManager = &ui;
         bindings.bodyCapture = &comparison;
         bindings.localBody = &host;
         glfwSetWindowUserPointer(window, &bindings);
         RefreshInputOwnership(window);
         ASSERT_TRUE(host.GameplayAllowed());
-        // Noclip ships without a key, so give the host one to toggle with.
+        // An old settings file may still bind noclip. No key may toggle it.
         config.user().keybinds["ToggleNoclip"] = GLFW_KEY_V;
         host.ApplyKeyBindings(config);
     }
 
     void TearDown() override {
-        legacy.reset();
         if (window)
             glfwDestroyWindow(window);
         glfwTerminate();
@@ -150,12 +146,14 @@ protected:
 
     void CheckNoclip() {
         const auto anchor = host.SavedSpawnAnchor();
-        Tap(GLFW_KEY_V);
+        EXPECT_FALSE(host.ToggleNoclip());
         host.ProfileDriveNoclip(1, {0, 1, 0});
         EXPECT_FALSE(host.Detached());
         EXPECT_EQ(host.GetPosition(), glm::vec3(0));
         permitted = true;
         Tap(GLFW_KEY_V);
+        ASSERT_FALSE(host.Detached()) << "a key toggled noclip";
+        ASSERT_TRUE(host.ToggleNoclip());
         ASSERT_TRUE(host.Detached());
         scroll_callback(window, 0, 4);
         EXPECT_FLOAT_EQ(host.SpeedMultiplier(), 4);
@@ -221,7 +219,6 @@ protected:
     WindowState windowState;
     std::unique_ptr<Camera> camera =
         std::make_unique<Camera>(client::Player::SavedSpawnAnchorForFeet({0, 0, 0}));
-    std::unique_ptr<client::PlayerController> legacy;
     std::unique_ptr<client::RmlUiManager> ui;
     InputCallbackBindings bindings;
     client::BodyCapture comparison;
@@ -312,14 +309,89 @@ TEST_F(BodyHostCutover, LocalViewAndAnchor) {
     EXPECT_EQ(host.Present(input, {}, budget), nullptr);
 }
 
-TEST_F(BodyHostCutover, LocalLegacyDelegate) {
+// Outside a world there is no player. Keys still reach the comparison sink and nothing else.
+TEST_F(BodyHostCutover, LocalAbsentPlayerTakesNoCommands) {
     bindings.localBody = nullptr;
     Tap(GLFW_KEY_P);
     Tap(GLFW_KEY_ENTER);
-    EXPECT_TRUE(app.hud.freeCamera.active());
-    EXPECT_TRUE(app.hud.freeCamera.TakeScreenshotRequest());
-    Tap(GLFW_KEY_P);
+    Tap(GLFW_KEY_ESCAPE);
+    EXPECT_FALSE(app.hud.paused);
     EXPECT_FALSE(app.hud.freeCamera.active());
+    Tap(GLFW_KEY_SPACE);
+    EXPECT_GT(comparison.QueuedEdges(), 0u);
+    EXPECT_TRUE(Dispatch(1).edges.empty());
+}
+
+// `player noclip` runs while the console owns the input, so a closed gate must not refuse it.
+// Flying itself waits for the gate.
+TEST_F(BodyHostCutover, LocalConsoleNoclipIgnoresTheClosedGate) {
+    permitted = true;
+    app.hud.paused = true;
+    RefreshInputOwnership(window);
+    ASSERT_FALSE(host.GameplayAllowed());
+    ASSERT_TRUE(host.ToggleNoclip());
+    EXPECT_TRUE(host.Detached());
+    const auto anchor = host.SavedSpawnAnchor();
+    host.ProfileDriveNoclip(1, {1, 0, 0});
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor);
+    app.hud.paused = false;
+    RefreshInputOwnership(window);
+    host.ProfileDriveNoclip(0.25f, {1, 0, 0});
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(5, 0, 0));
+}
+
+// Leaving noclip inside a rock lands on the clear ground the session names.
+TEST_F(BodyHostCutover, LocalReturnLandsClearOfARock) {
+    body::SweepPose landed;
+    client::LocalBodyHost local(*camera,
+                                Player(),
+                                {[] { return true; },
+                                 Standing(),
+                                 [](const auto&, auto&, auto&) { return true; },
+                                 [&](const auto& pose) {
+                                     landed = pose;
+                                     return true;
+                                 },
+                                 [](const glm::vec3& feet) {
+                                     return feet + glm::vec3(2, 0, 0);
+                                 }});
+    ASSERT_TRUE(local.ToggleNoclip());
+    ASSERT_TRUE(local.ToggleNoclip());
+    EXPECT_EQ(landed.position_mm[0], 2000);
+    EXPECT_EQ(local.GetPosition(), glm::vec3(2, 0, 0));
+}
+
+// Profile flights run with no input owner and detach on their own.
+TEST_F(BodyHostCutover, LocalProfileFlightNeedsNoGate) {
+    permitted = true;
+    app.hud.paused = true;
+    RefreshInputOwnership(window);
+    const auto anchor = host.SavedSpawnAnchor();
+    host.ProfileFly(0.25f, {1, 0, 0});
+    EXPECT_TRUE(host.Detached());
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(5, 0, 0));
+}
+
+TEST_F(BodyHostCutover, LocalLookFollowsTheSensitivitySetting) {
+    camera->MouseSensitivity *= 2.0f;
+    host.OnLook(10, 0);
+    EXPECT_EQ(host.PendingLook().yaw, -512);
+    // Peeking does not consume the motion.
+    EXPECT_EQ(host.PendingLook().yaw, -512);
+    EXPECT_EQ(Dispatch(1).look_yaw, -512);
+    EXPECT_EQ(host.PendingLook().yaw, 0);
+}
+
+TEST_F(BodyHostCutover, LocalResyncContinuesFromTheCommittedTick) {
+    auto state = Player();
+    state.tick = 9;
+    state.ledger.last_command_sequence = 4;
+    host.Resync(state);
+    const auto command = Dispatch(10);
+    EXPECT_EQ(command.command_sequence, 5u);
+    ++state.key.generation;
+    host.Resync(state);
+    EXPECT_EQ(Dispatch(11).key, Player().key);
 }
 
 TEST_F(BodyHostCutover, LocalPrediction) {

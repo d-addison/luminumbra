@@ -1,10 +1,9 @@
 // Offline projection of the legacy per-frame player input onto the body intent bytes.
 //
-// The legacy controller consumes PlayerReplayInputFrame (a world-space wish vector, a
+// The retired per-frame controller consumed PlayerReplayInputFrame (a world-space wish vector, a
 // move scale, three flags) plus a right-stick look delta applied straight to the camera.
-// This header keeps an independent copy of those values and the rules that project them
-// onto BodyIntentV1, so the characterization tests can compare the two at equal
-// boundaries and a later retirement of the legacy path keeps the oracle.
+// The controller is gone. This header keeps its record types and the rules that project
+// them onto BodyIntentV1, so recorded values stay readable as historical vectors.
 //
 // An authoritative import must carry every field the body contract needs. A record
 // without a look delta or a movement mode is refused instead of completed; diagnostic
@@ -12,7 +11,6 @@
 #pragma once
 
 #include "luminumbra_common/body/BodyIntent.h"
-#include "player/PlayerController.h"
 
 #include <glm/glm.hpp>
 
@@ -23,6 +21,20 @@
 #include <string_view>
 
 namespace Luminumbra::Client::Testing {
+
+enum class MovementMode {
+    Walking,
+    Noclip
+};
+
+struct PlayerReplayInputFrame {
+    glm::vec3 wishDirection{0.0f};
+    bool jumpPressed = false;
+    bool crouchPressed = false;
+    bool sprintHeld = false;
+    // Analog stick deflection. Keyboard input leaves this at 1.
+    float moveScale = 1.0f;
+};
 
 // One legacy input boundary: the replay frame plus the sampled values around it.
 struct LegacyBodyFrame {
@@ -39,12 +51,6 @@ struct LegacyBodyFrame {
 // the rate into a per-tick look delta.
 inline constexpr float kLegacyLookRateDegreesPerSecond = 90.0f;
 inline constexpr float kLegacyTickSeconds = 1.0f / 30.0f;
-
-// Pinned legacy movement constants (metres per second).
-inline constexpr float kLegacyWalkSpeed = 8.0f;
-inline constexpr float kLegacySprintSpeed = 15.0f;
-inline constexpr float kLegacyCrouchSpeed = 4.0f;
-inline constexpr float kLegacyJumpSpeed = 9.0f;
 
 [[nodiscard]] inline std::int16_t QuantizeAxis(float value) {
     const float clamped = std::clamp(value, -1.0f, 1.0f);

@@ -60,9 +60,10 @@ void LocalBodyHost::ApplyInputEvent(InputAction action, int event) {
 }
 
 void LocalBodyHost::ProcessKeyInput(int code, int event) {
-    const bool detached = m_detached;
     for (std::size_t i = 0; i < m_keys.size(); ++i) {
-        if (code == GLFW_KEY_UNKNOWN || code != m_keys[i])
+        // Keyboard never toggles noclip, including a binding in saved settings.
+        if (code == GLFW_KEY_UNKNOWN || code != m_keys[i] ||
+            i == static_cast<std::size_t>(InputAction::ToggleNoclip))
             continue;
         if (event == GLFW_RELEASE) {
             m_keysDown.reset(i);
@@ -74,8 +75,6 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
             continue;
         m_keysDown.set(i);
         ApplyInputEvent(static_cast<InputAction>(i), event);
-        if (detached != m_detached)
-            return;
     }
     if (!m_detached)
         m_capture.OnKey(code, event);
@@ -96,6 +95,8 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     allowed.held &= ~m_blockedPad;
     allowed.pressed &= ~m_blockedPad;
     m_pad = BodySampleFromGamepad(allowed);
+    allowed.look_x *= static_cast<float>(LookScale());
+    allowed.look_y *= static_cast<float>(LookScale());
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
         if (allowed.pressed.test(i))
             ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
@@ -105,7 +106,7 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     if (!m_detached)
         m_capture.OnGamepadFrame(allowed, seconds);
     else if (CanFly())
-        m_look.AddStick(frame.look_x, frame.look_y, m_config.stick_degrees_per_second, seconds);
+        m_look.AddStick(allowed.look_x, allowed.look_y, m_config.stick_degrees_per_second, seconds);
 }
 
 void LocalBodyHost::OnMouseButton(int button, int event) {
@@ -113,7 +114,15 @@ void LocalBodyHost::OnMouseButton(int button, int event) {
         m_capture.OnMouseButton(button, event);
 }
 
+double LocalBodyHost::LookScale() const {
+    const double base = m_config.mouse_degrees_per_pixel;
+    const double scale = base > 0 ? m_camera.MouseSensitivity / base : 1.0;
+    return std::isfinite(scale) && scale >= 0 ? scale : 1.0;
+}
+
 void LocalBodyHost::OnLook(double dx, double dy) {
+    dx *= LookScale();
+    dy *= LookScale();
     if (!m_detached)
         m_capture.OnLook(dx, dy);
     else if (CanFly())
@@ -171,6 +180,22 @@ bool LocalBodyHost::Dispatch(std::uint64_t tick, const Submit& local) {
     return true;
 }
 
+void LocalBodyHost::Resync(const body::BodyState& state) {
+    if (state.key != m_next.key)
+        return;
+    m_sealed.reset();
+    m_next = {state.session_epoch,
+              state.key,
+              state.control_epoch,
+              state.tick + 1,
+              state.ledger.last_command_sequence + 1};
+    Observe(state);
+}
+
+BodyLookAccumulator::Delta LocalBodyHost::PendingLook() const {
+    return m_detached ? BodyLookAccumulator::Delta{} : m_capture.PendingLook();
+}
+
 void LocalBodyHost::PumpPrediction() {
     if (m_prediction)
         m_prediction->Pump();
@@ -189,9 +214,13 @@ std::shared_ptr<const Rendering::BodyViewFrame> LocalBodyHost::Present(
     Observe(input.state);
     if (m_prediction)
         input.root_correction = Metres(m_prediction->RenderPosition()) - m_feet;
+    const auto look = PendingLook();
+    input.look_yaw = look.yaw;
+    input.look_pitch = look.pitch;
     auto frame = Rendering::BuildBodyView(input, cover, budget);
-    if (frame && !m_detached)
+    if (frame && !m_detached) {
         frame->Apply(m_camera);
+    }
     return frame;
 }
 
@@ -200,7 +229,9 @@ bool LocalBodyHost::ReturnToFeet() {
     if (!m_access.relocate || !m_access.gather || !standing.count ||
         standing.count > body::kSweepShapeBudget)
         return false;
-    const auto feet = Player::FeetFromSpawnAnchor(m_camera.Position);
+    auto feet = Player::FeetFromSpawnAnchor(m_camera.Position);
+    if (m_access.clear)
+        feet = m_access.clear(feet);
     body::SweepPose pose;
     for (int i = 0; i < 3; ++i)
         if (!body::MetresToMm(
@@ -213,7 +244,7 @@ bool LocalBodyHost::ReturnToFeet() {
     body::CandidateSet scene;
     body::WorkBudget work;
     if (!m_access.gather(pose, scene, work) || scene.fault != body::SweepFault::None ||
-        !scene.count || scene.count > body::kSweepCandidateBudget)
+        scene.count > body::kSweepCandidateBudget)
         return false;
     body::FinalizeCandidates(scene);
     body::SweepFault fault{};
@@ -227,13 +258,17 @@ bool LocalBodyHost::ReturnToFeet() {
 }
 
 bool LocalBodyHost::ToggleNoclip() {
-    if (m_sealed || !m_capture.Open() || !m_access.permitted || !m_access.permitted())
+    // The console calls this while it owns input, so the gate does not decide.
+    if (m_sealed || !m_access.permitted || !m_access.permitted())
         return false;
     if (m_detached && !ReturnToFeet())
         return false;
     // Withdraw unsealed actions and emit Up for published holds exactly once.
-    m_capture.OnFocus(false);
-    m_capture.OnFocus(true);
+    // A closed gate has already done both.
+    if (m_capture.Open()) {
+        m_capture.OnFocus(false);
+        m_capture.OnFocus(true);
+    }
     ReleaseControls();
     m_detached = !m_detached;
     return true;
@@ -280,6 +315,13 @@ void LocalBodyHost::UpdateNoclip(float seconds) {
 
 void LocalBodyHost::ProfileDriveNoclip(float seconds, const glm::vec3& wish) {
     if (CanFly() && seconds > 0 && std::isfinite(seconds))
+        m_camera.Position += wish * (5.0f * m_multiplier * seconds);
+}
+
+void LocalBodyHost::ProfileFly(float seconds, const glm::vec3& wish) {
+    if (!m_access.permitted || !m_access.permitted() || (!m_detached && !ToggleNoclip()))
+        return;
+    if (seconds > 0 && std::isfinite(seconds))
         m_camera.Position += wish * (5.0f * m_multiplier * seconds);
 }
 

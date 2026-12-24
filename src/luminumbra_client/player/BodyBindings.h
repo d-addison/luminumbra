@@ -139,6 +139,11 @@ public:
         std::int16_t pitch = 0;
     };
     Delta Take();
+    // What Take would return now, without consuming it.
+    [[nodiscard]] Delta Peek() const {
+        auto copy = *this;
+        return copy.Take();
+    }
     void Clear();
 
 private:

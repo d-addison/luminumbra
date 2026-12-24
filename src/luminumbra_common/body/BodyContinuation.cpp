@@ -16,7 +16,6 @@ namespace binary = Luminumbra::Props::Codec;
 using binary::Require;
 using Luminumbra::world::GroundObjectStore;
 constexpr auto kImpulseLimit = kSweepPairBudget + kMeleeHitLimit;
-constexpr std::int64_t kAnchorLimitMm = 16'777'216'000;
 
 std::span<const std::uint8_t> Bytes(std::string_view text) {
     return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
@@ -209,6 +208,65 @@ bool ProfileMatches(const ContinuationPlan& plan, const BodyEntry& entry, const 
     return true;
 }
 
+// An empty scene is open air only when its reader says so.
+bool SceneAdmitsBody(const ContinuationPlan& plan,
+                     const BodyRegistry& roster,
+                     const BodyEntry& entry,
+                     std::span<const SweepCandidate> geometry,
+                     bool open_air,
+                     std::string& error) {
+    const auto& state = entry.ledger.state();
+    CandidateSet scene;
+    WorkBudget work;
+    error = "Incomplete body clearance geometry.";
+    if ((geometry.empty() && !open_air) || geometry.size() > kSweepCandidateBudget)
+        return false;
+    for (const auto& obstacle : geometry)
+        if (obstacle.kind == CandidateKind::BodyShape ||
+            AddCandidate(scene, obstacle, work) != SweepFault::None)
+            return false;
+    FinalizeCandidates(scene);
+    if (scene.count != geometry.size())
+        return false;
+    for (const auto peer_index : roster.SortedIndices()) {
+        const auto& peer = roster.entries()[peer_index];
+        const auto& other = peer.ledger.state();
+        if (other.key != state.key &&
+            BodyCandidates(
+                other.key, peer.shapes, other.position_mm, other.yaw, {}, 0, scene, work) !=
+                SweepFault::None)
+            return false;
+    }
+    FinalizeCandidates(scene);
+    if (!ProfileMatches(plan, entry, scene)) {
+        error = "Invalid body feature continuation.";
+        return false;
+    }
+    const SweepPose pose{state.position_mm, state.yaw};
+    bool supported = state.support.kind == SupportKind::None;
+    for (const auto& candidate : scene.view()) {
+        SweepFault fault{};
+        const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
+        if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm) {
+            error = kBlockedClearance;
+            return false;
+        }
+        if (state.support.kind != SupportKind::None &&
+            TargetDigest(candidate.target) == state.support.support_id) {
+            const auto kind = candidate.kind == CandidateKind::BodyShape   ? SupportKind::Body
+                              : candidate.priority == Obstruction::Terrain ? SupportKind::Terrain
+                                                                           : SupportKind::Rigid;
+            supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
+                        WalkableContact(candidate.target, state.support.normal);
+        }
+    }
+    if (!supported) {
+        error = "Missing body support.";
+        return false;
+    }
+    return true;
+}
+
 bool ValidateLinks(const ContinuationPlan& plan,
                    const RestoredBodies& bodies,
                    const GroundObjectStore& ground,
@@ -282,55 +340,9 @@ bool ValidateLinks(const ContinuationPlan& plan,
                 error = "Missing body impulse source.";
                 return false;
             }
-        CandidateSet scene;
-        WorkBudget work;
-        error = "Incomplete body clearance geometry.";
-        if (plan.geometry.empty() || plan.geometry.size() > kSweepCandidateBudget)
+        if (!plan.host_checks_scene &&
+            !SceneAdmitsBody(plan, bodies.roster, entry, plan.geometry, plan.live_scene, error))
             return false;
-        for (const auto& obstacle : plan.geometry)
-            if (obstacle.kind == CandidateKind::BodyShape ||
-                AddCandidate(scene, obstacle, work) != SweepFault::None)
-                return false;
-        FinalizeCandidates(scene);
-        if (scene.count != plan.geometry.size())
-            return false;
-        for (const auto peer_index : bodies.roster.SortedIndices()) {
-            const auto& peer = bodies.roster.entries()[peer_index];
-            const auto& other = peer.ledger.state();
-            if (other.key != state.key &&
-                BodyCandidates(
-                    other.key, peer.shapes, other.position_mm, other.yaw, {}, 0, scene, work) !=
-                    SweepFault::None)
-                return false;
-        }
-        FinalizeCandidates(scene);
-        if (!ProfileMatches(plan, entry, scene)) {
-            error = "Invalid body feature continuation.";
-            return false;
-        }
-        const SweepPose pose{state.position_mm, state.yaw};
-        bool supported = state.support.kind == SupportKind::None;
-        for (const auto& candidate : scene.view()) {
-            SweepFault fault{};
-            const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
-            if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm) {
-                error = "Blocked body clearance.";
-                return false;
-            }
-            if (state.support.kind != SupportKind::None &&
-                TargetDigest(candidate.target) == state.support.support_id) {
-                const auto kind = candidate.kind == CandidateKind::BodyShape ? SupportKind::Body
-                                  : candidate.priority == Obstruction::Terrain
-                                      ? SupportKind::Terrain
-                                      : SupportKind::Rigid;
-                supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
-                            WalkableContact(candidate.target, state.support.normal);
-            }
-        }
-        if (!supported) {
-            error = "Missing body support.";
-            return false;
-        }
     }
     error.clear();
     return true;
@@ -339,7 +351,8 @@ bool ValidateLinks(const ContinuationPlan& plan,
 
 std::string ContinuationModuleDigest(const ContinuationPlan& plan) {
     if (!Luminumbra::Props::IsDigest(plan.module_digest) || !plan.standing.count ||
-        plan.standing.count > kSweepShapeBudget || plan.geometry.empty() ||
+        plan.standing.count > kSweepShapeBudget ||
+        (plan.geometry.empty() && !plan.live_scene && !plan.host_checks_scene) ||
         plan.geometry.size() > kSweepCandidateBudget || plan.descriptors.size() > kViewSolidBudget)
         return {};
     binary::Writer writer;
@@ -390,7 +403,26 @@ std::string ContinuationModuleDigest(const ContinuationPlan& plan) {
         writer.put(TargetDigest({CandidateKind::Box, d.id}));
         writer.put(static_cast<std::uint8_t>(d.tag));
     }
+    // Appended only here, so the pins of every other plan keep their value.
+    if (plan.host_checks_scene)
+        writer.put<std::uint8_t>(1);
     return Luminumbra::Props::Digest(writer.bytes);
+}
+
+bool CheckBodyScene(const ContinuationPlan& plan,
+                    const BodyRegistry& roster,
+                    const BodyKey& key,
+                    std::span<const SweepCandidate> geometry,
+                    std::string& error) {
+    const auto* entry = roster.Find(key);
+    if (!plan.profile || !entry) {
+        error = "Unknown restored body.";
+        return false;
+    }
+    if (!SceneAdmitsBody(plan, roster, *entry, geometry, true, error))
+        return false;
+    error.clear();
+    return true;
 }
 
 bool EncodeContinuation(const BodyContinuation& record,
@@ -541,18 +573,25 @@ bool RestoreContinuations(const ContinuationPlan& plan,
                           RestoredBodies& output,
                           std::string& error,
                           bool joining) {
-    if (!plan.profile || plan.profile->plan != RigPlan::Biped ||
-        records.size() != plan.avatars.size() + 1 || records.size() > kViewOwnerBudget) {
+    // A headless host has avatars and no local player.
+    const std::size_t local = plan.player.valid() ? 1 : 0;
+    if (!plan.profile || plan.profile->plan != RigPlan::Biped || records.empty() ||
+        records.size() != plan.avatars.size() + local || records.size() > kViewOwnerBudget) {
         error = "Incomplete biped roster.";
+        return false;
+    }
+    if (plan.live_scene ||
+        (plan.host_checks_scene && (!plan.geometry.empty() || !plan.descriptors.empty()))) {
+        error = "A saved body needs its own geometry.";
         return false;
     }
     RestoredBodies scratch;
     for (std::size_t i = 0; i < records.size(); ++i) {
         const auto& r = records[i];
         if (r.identity != identity || r.state.tick != tick ||
-            r.state.key != (i ? plan.avatars[i - 1] : plan.player) ||
-            r.kind != (i ? ControllerKind::Avatar : ControllerKind::Player) ||
-            r.player_id != (i ? i - 1 : 0) || !ValidRecord(r)) {
+            r.state.key != (i < local ? plan.player : plan.avatars[i - local]) ||
+            r.kind != (i < local ? ControllerKind::Player : ControllerKind::Avatar) ||
+            r.player_id != (i < local ? 0 : i - local) || !ValidRecord(r)) {
             error = "Incompatible body identity, generation or boundary.";
             return false;
         }

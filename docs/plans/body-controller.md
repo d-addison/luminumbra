@@ -407,7 +407,10 @@ The A4.2 fixture selects exactly one authority feature from
 52-byte schema 1 module slice for velocity segments, turn inertia, resource
 clocks and posture. Existing state fields carry position remainders, gait,
 stamina and fatigue. The optional `stamina` and `injury` features contribute
-only when authority enables them. The fixture uses a 1.2 m stride, a 65%
+only when authority enables them. The fixture rig has a 1.2 m stride. The
+shipped rig has 3.6 m, a full cycle of two steps at walking speed. Each preset
+scales the stride for its gaits and shortens it at lower speed, so Balanced
+walks at 2 steps per second and sprints at 3. The fixture uses a 65%
 injured stride and a dead zone of 1/32 of full travel. The step hooks stage
 the slice and clearance shapes until the entire roster can publish.
 

@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -135,17 +136,20 @@ int RunLockstepLoopback(const ServerCliOptions& options,
             Luminumbra::Replay::MakeBodyReplayBoot(base.authority_rules_revision, bodies->roster);
         if (Luminumbra::Replay::EncodeBodyBoot(*boot).empty() ||
             !Luminumbra::Net::LockstepBodySource(*boot, true) ||
-            base.avatar_count > Luminumbra::Replay::kBodyReplayOwners - bodies->roster.size())
+            base.avatar_count != 0) // One recording holds one body roster.
             return 1;
     }
 
     // Two runners: host (client 0) + the one remote (client 1). Same seed/preset => the
     // two worlds tick identically and their hashes agree at every cadence.
-    auto make_runner = [&](const char* name) {
+    auto make_runner =
+        [&](const char* name) -> std::unique_ptr<Luminumbra::Server::ServerWorldRunner> {
         Luminumbra::Server::ServerWorldRunnerConfig cfg = RunnerConfigFrom(options);
         cfg.world_id.clear();
         cfg.world_name = name;
         cfg.autosave_interval_ticks = 0;
+        if (!Luminumbra::Server::UseDurableBodies(cfg))
+            return nullptr;
         return std::make_unique<Luminumbra::Server::ServerWorldRunner>(
             std::move(cfg),
             Luminumbra::world::OwnerContinuationOptions{.owner_continuation =
@@ -155,12 +159,12 @@ int RunLockstepLoopback(const ServerCliOptions& options,
     Luminumbra::Server::ThrowawaySaveDirGuard peer_cleanup;
     auto host_runner = make_runner("Lockstep Host");
     auto peer_runner = make_runner("Lockstep Peer");
-    if (!host_runner->Boot()) {
+    if (!host_runner || !host_runner->Boot()) {
         LUMINUMBRA_CORE_ERROR("lockstep: a peer session failed to boot");
         return 1;
     }
     host_cleanup.Arm(host_runner->Session()->GetWorldSaveDir());
-    if (!peer_runner->Boot()) {
+    if (!peer_runner || !peer_runner->Boot()) {
         LUMINUMBRA_CORE_ERROR("lockstep: a peer session failed to boot");
         return 1;
     }

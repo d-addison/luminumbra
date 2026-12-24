@@ -381,13 +381,14 @@ class PlayerControllerRelease(unittest.TestCase):
     def test_release_leaves_the_free_camera_before_the_player_is_destroyed(self):
         release = compact(block(self.main, "auto release_player_controller ="))
         self.assertIn("if (g_camera) g_app.hud.freeCamera.Exit(*g_camera); "
-                      "g_playerController.reset();", release)
+                      "inputCallbackBindings.localBody = nullptr; "
+                      "g_localPlayer.reset();", release)
 
     def test_release_drops_the_look_before_the_player_is_destroyed(self):
         release = compact(block(self.main, "auto release_player_controller ="))
         reset = ("look_follower.restart(); "
                  "renderPipeline.set_look(look_follower.update({}, 0.0)); "
-                 "look_follower.restart(); if (g_playerController) {")
+                 "look_follower.restart(); if (g_localPlayer) {")
         self.assertIn(reset, release)
 
     def test_quit_to_menu_releases_the_player_before_the_menu_preview(self):
@@ -419,7 +420,7 @@ class PlayerControllerRelease(unittest.TestCase):
     def test_every_controller_retirement_uses_the_shared_release(self):
         # Includes quit, benchmark quit, immediate and staged load/create,
         # adopted-world refusal, rollback-to-menu and final shutdown.
-        self.assertEqual(self.main.count("g_playerController.reset();"), 1)
+        self.assertEqual(self.main.count("g_localPlayer.reset();"), 1)
         for marker in ("auto finish_world_replacement =", "auto refuse_world_entry =",
                        "auto finish_world_entry =", 'else if (act == "quit")',
                        "auto drain_entry =", "auto return_entry_to_menu =",
@@ -2041,8 +2042,8 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertEqual(ticking.count('gameSession->TickSimulation('), 4)
         physics = block(self.main, 'if (advance_frame_simulation)')
         self.assertIn('physics->update(deltaTime * g_app.capture.timeScale);', physics)
-        self.assertIn('g_playerController && !benchmark_v4 && advance_frame_simulation)', main)
-        self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_playerController && g_camera && '
+        self.assertIn('g_localPlayer && !benchmark_v4 && advance_frame_simulation)', main)
+        self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_localPlayer && g_camera && '
                       'advance_frame_simulation)', main)
         anchors = block(session, 'if (advance_frame_simulation)')
         self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 2)
@@ -8509,7 +8510,8 @@ class SweepCameraInputWiring(unittest.TestCase):
         refresh = block(callbacks, "void RefreshInputOwnership(")
         changed = block(refresh, "if (b.router->SetOwnership(ownership))")
         self.assertIn("app.input.firstMouse = true;", changed)
-        self.assertIn("player->ClearQueuedLiveInput();", changed)
+        # The changed revision closes the body's gate, which drops queued input.
+        self.assertLess(refresh.index(changed), refresh.index("b.localBody->OnGate(gate);"))
         for signature in ("void mouse_callback(", "void scroll_callback("):
             callback = compact(block(callbacks, signature))
             owner = ("const auto owner = bindings.router ? bindings.router->PointerOwner() : "
@@ -8522,8 +8524,12 @@ class SweepCameraInputWiring(unittest.TestCase):
         router = read(CLIENT / "app/UiInputRouter.cpp")
         self.assertIn("return m_gameplayInputHeld ? InputOwner::Unfocused : Owner();",
                       compact(block(router, "InputOwner UiInputRouter::PointerOwner(")))
-        self.assertIn("g_playerController->SetLiveInputGate(", loop)
-        self.assertIn("uiInputRouter.GameplayKeyAllowed(key)", loop)
+        # The body takes key events only through its gate, which a held input closes.
+        self.assertIn("return !m_gameplayInputHeld && Owner() == InputOwner::Gameplay;",
+                      compact(block(router, "bool UiInputRouter::GameplayAllowed(")))
+        self.assertIn("const auto gate = Input::MakeGamepadGate(*b.router);", refresh)
+        gate_header = read(CLIENT / "input/GamepadGate.h")
+        self.assertIn("router.GameplayAllowed()", block(gate_header, "MakeGamepadGate("))
 
 
 class ScenarioGeometryMaskWiringTests(unittest.TestCase):

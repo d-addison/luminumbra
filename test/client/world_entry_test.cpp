@@ -1300,7 +1300,7 @@ TEST_F(WorldEntryFilesystem, CancelRollsBackRealMetadataAndActiveRegionWriters) 
             nlohmann::json metadata = {
                 {"container_version", Luminumbra::Persistence::WorldSaveService::kContainerVersion},
                 {"terrainGenerationRevision", 1},
-                {"authorityRulesRevision", 25},
+                {"authorityRulesRevision", 26},
                 {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
             clock.write_metadata(metadata);
             std::vector<std::string> errors;
@@ -1520,7 +1520,7 @@ TEST_F(WorldEntryFilesystem, FailedFinalLedgerReservationRollsBackEveryOwnedArti
     ASSERT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25},
+                               {"authorityRulesRevision", 26},
                                {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
     clock.write_metadata(metadata);
     EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
@@ -1869,7 +1869,7 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
                                         "cancel_waterfall_adoption()",
                                         "clear_world(",
                                         "menu_backdrop_active = false",
-                                        "g_playerController.reset()",
+                                        "g_localPlayer.reset()",
                                         "release_player_controller()"}) {
             EXPECT_EQ(outside.find(destructive), std::string::npos) << region << destructive;
         }
@@ -1894,7 +1894,7 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
     const auto helper_end = source.find("\n    };", helper);
     ASSERT_NE(helper_end, std::string::npos);
     const auto helper_body = source.substr(helper, helper_end - helper);
-    EXPECT_NE(helper_body.find("g_playerController.reset()"), std::string::npos);
+    EXPECT_NE(helper_body.find("g_localPlayer.reset()"), std::string::npos);
 }
 
 } // namespace

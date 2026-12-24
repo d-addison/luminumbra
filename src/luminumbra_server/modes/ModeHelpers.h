@@ -41,14 +41,36 @@ inline bool AwaitReplicationAdmission(Luminumbra::Net::AdmittedReplicationTransp
     return true;
 }
 
+// The same wait with the body rules in the exchange. A missing identity means the
+// body policy was refused locally.
+inline bool AwaitBodyAdmission(Luminumbra::Net::AdmittedReplicationTransport& transport,
+                               const std::optional<Luminumbra::Net::BodyWireIdentity>& identity,
+                               void (*run_callbacks)()) {
+    if (!identity) {
+        LUMINUMBRA_CORE_ERROR("replication admission failed: no body identity");
+        return false;
+    }
+    transport.EnableBody(*identity);
+    return AwaitReplicationAdmission(transport, run_callbacks);
+}
+
 struct RuntimeTcpClientSlot {
     std::uint32_t client_id = 0;
     std::unique_ptr<Luminumbra::Net::TcpTransport> transport;
+    // Present on a body host. It reads through `transport`, so it goes first.
+    std::unique_ptr<Luminumbra::Net::AdmittedReplicationTransport> gate;
     bool accepted = false; // Retain admission history after departure.
     std::uint64_t joined_tick = 0;
     std::uint64_t left_tick = 0;
     std::uint32_t last_ack = 0;
     float initial_x = 0.0f;
+
+    // The endpoint that replication uses.
+    [[nodiscard]] Luminumbra::Net::ILockstepTransport* link() const {
+        if (gate)
+            return gate.get();
+        return transport.get();
+    }
 };
 
 class RuntimeTcpHost {
@@ -72,6 +94,11 @@ public:
     // What Poll would do with the next player. Discovery publishes this.
     [[nodiscard]] Luminumbra::Net::ServerPopulation Population() const;
 
+    // Peers must also agree on the body before they get a slot.
+    void SetBodyIdentity(const Luminumbra::Net::BodyWireIdentity& identity) {
+        m_body = identity;
+    }
+
     // Pump replication first so a FIN and a reconnect in one tick release the old id first.
     std::uint32_t Prune(Luminumbra::Net::ReplicationServer& server,
                         std::uint64_t tick,
@@ -84,12 +111,23 @@ private:
     struct Pending {
         std::unique_ptr<Luminumbra::Net::TcpTransport> transport;
         Clock::time_point deadline{};
+        std::unique_ptr<Luminumbra::Net::AdmittedReplicationTransport> gate{};
+        std::uint32_t client_id = 0; // Set once the Hello matches.
+        Clock::time_point greeted{};
     };
+    enum class Step {
+        Wait,
+        Join,
+        Drop
+    };
+    Step Greet(Pending& pending, const Luminumbra::Net::HelloMsg& expected, Clock::time_point now);
+    static Step Admit(Pending& pending, Clock::time_point now);
 
     Luminumbra::Net::TcpListener m_listener;
     std::string m_host;
     std::vector<RuntimeTcpClientSlot> m_slots;
     std::deque<Pending> m_pending;
+    std::optional<Luminumbra::Net::BodyWireIdentity> m_body;
 };
 
 Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOptions& options);
@@ -107,4 +145,7 @@ bool ResolveNetworkClientPort(std::uint16_t base_port,
                               std::uint32_t client_id,
                               std::uint16_t& out_port);
 Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options);
+// The body offer of a joiner with these options. Empty when it cannot make one.
+std::optional<Luminumbra::Net::BodyWireIdentity>
+RuntimeBodyIdentityFrom(const ServerCliOptions& options);
 void CloseRuntimeTcpSlot(RuntimeTcpClientSlot& slot);

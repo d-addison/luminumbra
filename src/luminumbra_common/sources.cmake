@@ -81,6 +81,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodySoundEvents.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BipedMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyResources.cpp
@@ -249,6 +250,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp

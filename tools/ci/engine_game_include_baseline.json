@@ -253,8 +253,18 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/app/InputCallbacks.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
+      "src/luminumbra_client/app/LocalBodySession.cpp",
+      "src/luminumbra_client/app/LocalBodySession.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/LocalBodySession.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/LocalBodySession.cpp",
+      "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client",
@@ -344,6 +354,11 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
+      "src/luminumbra_client/app/LocalBodySession.h"
+    ],
+    [
+      "luminumbra_client_main",
+      "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_client/app/MenuScreens.h"
     ],
     [
@@ -360,11 +375,6 @@
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_client/game/WildlifePresentation.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
     ],
     [
       "luminumbra_client_main",
@@ -952,6 +962,21 @@
       "src/luminumbra_common/world/GameSession.h"
     ],
     [
+      "luminumbra_common",
+      "src/luminumbra_common/game/BipedRoster.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/world/GameSession.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/BalancedBodies.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
       "luminumbra_server_app",
       "src/luminumbra_server/ServerWorldRunner.cpp",
       "src/luminumbra_common/ai/EcologyHash.h"
@@ -990,6 +1015,11 @@
       "luminumbra_server_app",
       "src/luminumbra_server/ServerWorldRunner.cpp",
       "src/luminumbra_common/components/TerritoryComponents.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
     ],
     [
       "luminumbra_server_app",

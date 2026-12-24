@@ -1126,8 +1126,8 @@ class SimulationCollisionWiring(unittest.TestCase):
         prepare = body.index("PrepareSimulationCollisions(")
         self.assertLess(prepare, body.index(step))
         if name is None:
-            self.assertLess(prepare, body.index("g_playerController->Update("))
-            self.assertIn("break;", body[prepare:body.index("g_playerController->Update(")])
+            self.assertLess(prepare, body.index("host.ApplyGamepadFrame("))
+            self.assertIn("break;", body[prepare:body.index("host.ApplyGamepadFrame(")])
         elif "ServerWorldRunner" in name:
             self.assertLess(prepare, body.index("physics_system->update_avatars("))
             self.assertIn("break;", body[prepare:body.index(step)])
@@ -1301,7 +1301,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertIn("std::this_thread::sleep_", retry)
         self.assertTrue(retry.endswith("continue;"))
         for forbidden in ("Close", "Shutdown", "return", "executed", "SetAvatarMove",
-                          "SendUsercmd", "BroadcastSnapshot", "PumpInbound"):
+                          "SendUsercmd", "BroadcastBodies", "PumpInbound"):
             self.assertNotIn(forbidden, retry)
         terminal_guard = "if (step.region_fault || step.ticks_executed == 0)"
         self.assertIn(terminal_guard, loop)
@@ -1310,7 +1310,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertNotIn("continue;", terminal)
         self.assertEqual(loop.count("executed += step.ticks_executed;"), 1)
         ordered = ("runner.RunFixedTicks(1)", "executed += step.ticks_executed;",
-                   retry_guard, terminal_guard, "server.BroadcastSnapshot(executed,")
+                   retry_guard, terminal_guard, "runner.BroadcastBodies()")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(loop.index(before), loop.index(after))
         if entry == "RunNetHostServerMode":
@@ -1321,7 +1321,7 @@ class SimulationCollisionWiring(unittest.TestCase):
         else:
             self.assertIn("cmd.tick = executed + 1;", loop)
             self.assertIn("std::this_thread::sleep_for(std::chrono::milliseconds(33));", retry)
-            for publication in ("get_avatar_position(", "create_dynamic_sphere(",
+            for publication in ("ClientRecord(server", "create_dynamic_sphere(",
                                 "destroy_body(", "client.PumpInbound()"):
                 self.assertLess(loop.index(terminal_guard), loop.index(publication))
 
@@ -1358,12 +1358,12 @@ class SimulationCollisionWiring(unittest.TestCase):
                 self.assertIn("std::this_thread::sleep_for(std::chrono::milliseconds(33));", retry)
                 self.assertTrue(retry.endswith("continue;"))
                 for forbidden in ("Close", "Shutdown", "return", "RecordInput", "SetAvatarMove",
-                                  "BroadcastSnapshot"):
+                                  "BroadcastBodies"):
                     self.assertNotIn(forbidden, retry)
                 terminal_guard = "if (step.region_fault || step.ticks_executed == 0)"
                 self.assertIn("return 1;", function(body, terminal_guard))
                 self.assertLess(body.index(retry_guard), body.index(terminal_guard))
-                self.assertLess(body.index(terminal_guard), body.index("server.BroadcastSnapshot("))
+                self.assertLess(body.index(terminal_guard), body.index("runner.BroadcastBodies()"))
                 self.assertLess(body.index("server.PumpInbound()"), body.index("runner.RunFixedTicks(1)"))
                 self.assertLess(body.index("runner.SetAvatarMove("), body.index("runner.RunFixedTicks(1)"))
                 if path == "NetSoak.cpp":
@@ -2076,11 +2076,17 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertEqual(client.count("PhysicsSystem::kInvalidAvatar"), 2)
         self.assertEqual(attachment.count("create_avatar_character("), 1)
         self.assertEqual(attachment.count("PhysicsSystem::kInvalidAvatar"), 1)
-        player = (ROOT / "src/luminumbra_client/player/PlayerController.cpp").read_text(
+        # The body session owns the player. A refused spawn must reach the caller,
+        # and the caller must leave instead of running without a player.
+        self.assertFalse(list((ROOT / "src").rglob("PlayerController.*")))
+        session = (ROOT / "src/luminumbra_client/app/LocalBodySession.cpp").read_text(
             encoding="utf-8")
-        self.assertEqual(player.count("create_player_controller("), 3)
-        self.assertEqual(len(re.findall(r"m_hasInitializedPhysicsPlayer\s*=\s*"
-                                       r"m_physicsSystem->create_player_controller", player)), 3)
+        create = function(session, "LocalBodySession::Create(")
+        self.assertRegex(create, r"if \(!player->Join\([^;]*\)\s*return (nullptr|\{\});")
+        created = client.index("g_localPlayer = LocalBodySession::Create(")
+        refused = client[client.index("} else {", created):][:600]
+        self.assertIn("The player could not enter the world", refused)
+        self.assertIn("glfwSetWindowShouldClose(", refused)
         roster = (ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8")
         boot = function(roster, "bool ServerWorldRunner::Boot(")
         self.assertLess(boot.index("m_config.avatar_count > static_cast<int>(Systems::PhysicsSystem::kSimulationOwnerBudget)"),
@@ -2091,7 +2097,7 @@ class SimulationCollisionWiring(unittest.TestCase):
             self.assertIn(token, guard)
         replicate = (ROOT / "src/luminumbra_server/modes/Replicate.cpp").read_text(encoding="utf-8")
         self.assertIn("return 1;", function(
-            replicate, "if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar)"))
+            replicate, "BodyKind::Creature, static_cast<std::uint64_t>(i), 1}))"))
         self.assertIn("return 1;", function(replicate, "if (arrow_body.IsInvalid())"))
         self.assertLess(replicate.index("if (arrow_body.IsInvalid())"),
                         replicate.index("arrow_entity = registry.create();"))
@@ -2363,7 +2369,7 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertRegex(play, r"if \(benchmark_v4 && g_camera && "
                               r"!gameSession->SimulationHostIntegrationEnabled\(\)\) "
                               r"gameSession->SetLocalPlayerSimulationPosition\(g_camera->Position, true\)")
-        self.assertIn("g_playerController->GetPosition()", play)
+        self.assertIn("g_localPlayer->Host().GetPosition()", play)
 
     def assert_smoke(self, session, server, native):
         diagnostic = function(session, "int GameSession::SimulationSmokeWetRegionSeamPairs(")
@@ -2599,7 +2605,7 @@ class SimulationHostWiring(unittest.TestCase):
         }
         no_world = {
             "src/luminumbra_server/ServerWorldRunner.cpp": 1,  # DescribeReplayBoot: identity only
-            "src/luminumbra_server/modes/ModeHelpers.cpp": 2,  # hello and replay identity only
+            "src/luminumbra_server/modes/ModeHelpers.cpp": 3,  # hello, body and replay identity only
             "tools/active_regions_bench.cpp": 1,  # times the scheduler in a world without kits
         }
         made = re.compile(
@@ -2653,9 +2659,16 @@ class SimulationHostWiring(unittest.TestCase):
         joiner = function(text("luminumbra_common/game/SessionWorld.cpp"), "bool FindSessionSpawn(")
         self.assertIn("if (blocked(0.0f) || blocked(kClearance)) continue;", joiner)
         self.assertLess(joiner.index("RockBlocks("), joiner.index("EncodeAvatarSpawn("))
-        player = text("luminumbra_client/player/PlayerController.cpp")
-        # The first body, restored feet, and the return from free flight.
-        self.assertEqual(player.count("m_position = m_physicsSystem->feet_clear_of_rocks("), 2)
+        # The first body, restored feet and a relocation on the client and the server.
+        spawn = function(session, "bool GameSession::AdmitBodySpawn(")
+        self.assertLess(spawn.index("feet_clear_of_rocks(feet)"),
+                        spawn.index("GatherBodyScene("))
+        # The return from free flight.
+        client = text("luminumbra_client/app/LocalBodySession.cpp")
+        self.assertIn("physics ? physics->feet_clear_of_rocks(feet) : feet", client)
+        back = function(text("luminumbra_client/player/LocalBodyHost.cpp"),
+                        "LocalBodyHost::ReturnToFeet(")
+        self.assertIn("m_access.clear(", back)
 
     def test_every_hello_names_the_rock_kit(self):
         for name, value in (

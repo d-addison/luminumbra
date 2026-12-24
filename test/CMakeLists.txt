@@ -593,18 +593,21 @@ add_executable(common_tests
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
     physics/BodyContactCourse_test.cpp
+    physics/BodyConformance_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
     common/BodyAimTrace_test.cpp
     common/MeleePhase_test.cpp
     physics/MeleeContact_test.cpp
     ../src/luminumbra_client/player/BodyFeedback.cpp
+    ../src/luminumbra_client/player/BodySounds.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp
     ai/TraversalClearanceTrace_test.cpp
     physics/TraversalPath_test.cpp
     simulation/TraversalMediumTimeline_test.cpp
+    simulation/BodySoundEvents_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -2628,6 +2631,13 @@ target_compile_definitions(world_entry_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(world_entry_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support)
 luminumbra_configure_first_party_target(world_entry_test)
 
+# The local player on a real session. No window or GL context is opened.
+add_executable(local_body_session_test client/LocalBodySession_test.cpp)
+target_include_directories(local_body_session_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(local_body_session_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client luminumbra_save_fixture_support)
+luminumbra_configure_first_party_target(local_body_session_test)
+
 # Scan lifecycle is CPU-only: no renderer, window or real world.
 add_executable(background_world_scan_state_test
     client/background_world_scan_state_test.cpp
@@ -2762,6 +2772,7 @@ target_link_libraries(ecology_tick_perf_test PRIVATE
 
 add_executable(runtime_world_visual_validation_test
     performance/runtime_world_visual_validation_test.cpp
+    ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
@@ -3103,7 +3114,11 @@ add_executable(world_open_refusal_test
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
     simulation/BodyServerCutover_test.cpp
+    simulation/BalancedBodies_test.cpp
+    simulation/DurableBodies_test.cpp
+    simulation/BipedRoster_test.cpp
     net/BodyPredictionHistory_test.cpp
+    net/BodyPredictionSoak_test.cpp
     common/BodyReplayCheckpoints_test.cpp
     persistence/PlayerBodyContinuation_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
@@ -3112,6 +3127,7 @@ add_executable(world_open_refusal_test
     persistence/saved_world_catalog_responsiveness_test.cpp
     persistence/host_scheduler_fault_test.cpp
     persistence/verified_snapshot_region_test.cpp
+    ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
@@ -3383,7 +3399,7 @@ target_link_libraries(client_policy_test PRIVATE
     luminumbra_common
 )
 
-# Real key callback + ownership router + developer console + PlayerController: a one-shot
+# Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
@@ -3395,6 +3411,8 @@ add_executable(input_capture_one_shot_test
     client/BodyView_test.cpp
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
+    client/BodyFeelMatrix_test.cpp
+    rendering/BodyCapture_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
@@ -3402,6 +3420,7 @@ target_include_directories(input_capture_one_shot_test PRIVATE
 )
 target_link_libraries(input_capture_one_shot_test PRIVATE
     gtest_main
+    luminumbra_client_qa
     luminumbra_client
 )
 
@@ -3482,7 +3501,7 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
 endif()
 luminumbra_configure_first_party_target(gamepad_input_test)
 
-# Gamepad frames through the real PlayerController (hidden no-API window, no physics).
+# Gamepad frames through the real LocalBodyHost (no window, no physics).
 add_executable(gamepad_player_controller_test client/gamepad_player_controller_test.cpp)
 target_include_directories(gamepad_player_controller_test PRIVATE
     ../src ../src/luminumbra_client)
@@ -4250,6 +4269,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     ui_page_load_test
     worldgen_preview_test
     world_entry_test
+    local_body_session_test
     background_world_scan_state_test
     created_world_artifacts_test
     initial_world_loading_perf_test
@@ -5917,6 +5937,15 @@ set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "render
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
+add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
+set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
+add_test(NAME BodyAQualification.Evidence COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_body_a_evidence.py)
+set_tests_properties(BodyAQualification.Evidence PROPERTIES TIMEOUT 30)
+add_test(NAME BodyAQualification.CaptureIndex COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/qualify/test_body_views.py)
+set_tests_properties(BodyAQualification.CaptureIndex PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)

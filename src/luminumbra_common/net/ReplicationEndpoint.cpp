@@ -582,6 +582,8 @@ ReplicationServer::BroadcastBodySnapshots(std::uint64_t server_tick,
                                           const std::vector<BodyInterestCandidate>& candidates,
                                           std::int64_t radius_mm) {
     BodyBroadcastStats stats;
+    m_last_broadcast_total_bytes = 0;
+    m_last_broadcast_max_client_bytes = 0;
     for (auto& [id, link] : m_clients) {
         (void)id;
         if (!link.body || !link.body_out || !link.transport || link.closed ||
@@ -604,6 +606,9 @@ ReplicationServer::BroadcastBodySnapshots(std::uint64_t server_tick,
             ++stats.refused;
             continue;
         }
+        m_last_broadcast_total_bytes += frame.size();
+        m_last_broadcast_max_client_bytes =
+            std::max(m_last_broadcast_max_client_bytes, frame.size());
         if (link.transport->SendFrame(frame, FrameDelivery::Unreliable))
             ++stats.sent;
         else
@@ -758,7 +763,11 @@ const world::TraceAckedRevisions* ReplicationServer::TraceAcked(std::uint32_t cl
 
 std::uint32_t ReplicationServer::AckedSnapshotSeq(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
-    return it == m_clients.end() ? 0u : it->second.inbound.acked_snapshot_seq();
+    if (it == m_clients.end())
+        return 0u;
+    const auto& link = it->second;
+    return link.body_out ? link.body_out->newest_acked_snapshot()
+                         : link.inbound.acked_snapshot_seq();
 }
 
 // backpressure + snapshot-aging telemetry. All derived from live
@@ -769,6 +778,12 @@ namespace {
 std::uint32_t SeqAge(std::uint32_t next_snapshot_seq, std::uint32_t acked) {
     const std::uint32_t last_sent = next_snapshot_seq > 0 ? next_snapshot_seq - 1u : 0u;
     return last_sent >= acked ? last_sent - acked : 0u;
+}
+// A body client is served by its own snapshot stream, with its own acknowledgements.
+template<class Link>
+std::uint32_t LinkAge(const Link& link) {
+    return link.body_out ? link.body_out->snapshot_age()
+                         : SeqAge(link.next_snapshot_seq, link.inbound.acked_snapshot_seq());
 }
 // Nearest-rank p95 over an unsorted value set (sorts a copy); 0 for an empty set.
 std::uint32_t Percentile95U32(std::vector<std::uint32_t> v) {
@@ -789,7 +804,7 @@ std::uint32_t ReplicationServer::SnapshotAge(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
     if (it == m_clients.end())
         return 0u;
-    return SeqAge(it->second.next_snapshot_seq, it->second.inbound.acked_snapshot_seq());
+    return LinkAge(it->second);
 }
 
 std::uint32_t ReplicationServer::PeakOutboundQueueDepth(std::uint32_t client_id) const {
@@ -827,7 +842,7 @@ std::uint32_t ReplicationServer::SnapshotAgeP95() const {
     ages.reserve(m_clients.size());
     for (const auto& [id, link] : m_clients) {
         (void)id;
-        ages.push_back(SeqAge(link.next_snapshot_seq, link.inbound.acked_snapshot_seq()));
+        ages.push_back(LinkAge(link));
     }
     return Percentile95U32(std::move(ages));
 }

@@ -77,6 +77,10 @@ struct AuthorityHashWork;
 struct AuthorityRuntimeHashes;
 } // namespace Luminumbra::Persistence
 
+namespace luminumbra::game {
+struct BipedPolicy;
+class BipedRoster;
+} // namespace luminumbra::game
 namespace luminumbra::fields {
 class EnergyFieldState; //  (): the stateful energy layer
 }
@@ -243,6 +247,11 @@ public:
     bool CreateTransientWorld(const std::string& name,
                               const std::string& seed,
                               const std::string& worldType);
+    // As above, from an inline preset when one is given.
+    bool CreateTransientWorld(const std::string& name,
+                              const std::string& seed,
+                              const std::string& worldType,
+                              const std::string* customPresetJson);
 
     // Load an existing world from disk. Catalog/preset preflight refusals preserve
     // the current world and save eligibility. Snapshot reader refusals clear
@@ -965,6 +974,8 @@ public:
         entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
         std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
         body::BodyLoad load{};
+        std::shared_ptr<const luminumbra::game::BipedPolicy> biped =
+            nullptr; // null: default motion
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -973,6 +984,7 @@ public:
         std::uint64_t refused_steps = 0;
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
+        std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads
         std::uint64_t rigid_updates = 0;           // PhysicsSystem::update by this session
         std::uint64_t avatar_updates = 0;          // update_avatars by StepHostPhysics
         std::uint64_t creature_avatar_updates = 0; // update_avatars by the creature bridge
@@ -991,6 +1003,37 @@ public:
                             entt::entity entity = entt::null,
                             body::BodyLoad load = {});
     bool RemoveBodyParticipant(const body::BodyKey& key);
+    // Selects the composed biped modules for a registered body. Refused once a
+    // body has a policy, so no key can ever gain a second motion writer.
+    bool ComposeBiped(const body::BodyKey& key,
+                      std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
+    // Presentation and input callbacks of a local host, run on the tick thread
+    // around each roster step. `before` may admit the tick's intent. `after`
+    // reads the settled states and may gather cover from the tick's own view.
+    // Neither may add or remove bodies.
+    struct BodyTickHooks {
+        std::function<void(std::uint64_t)> before;
+        std::function<void(std::uint64_t)> after;
+    };
+    void SetBodyTickHooks(BodyTickHooks hooks);
+    // Collision near `box` for a caller outside the roster step. The live tick
+    // view answers first; with `anchor` set an uncovered box reserves its own
+    // view there. The next tick reserves again. False leaves `out` faulted.
+    bool GatherBodyScene(const body::PathBox& box,
+                         body::CandidateSet& out,
+                         body::WorkBudget& budget,
+                         const std::optional<Vec3>& anchor = std::nullopt);
+    // Builds one idle body for the standing eye `anchor`, checked against the
+    // collision around it. A place that overlaps the ground slightly, as an old
+    // anchor or an edited world can, is lifted to the first clear height.
+    bool AdmitBodySpawn(body::ContinuationPlan plan,
+                        Vec3 anchor,
+                        body::RestoredBodies& out,
+                        std::string& error);
+    // Checks bodies from an exact save against the restored world. Call it once
+    // before the first tick when the plan says `host_checks_scene`. It changes no
+    // simulation state. False names the reason, and the caller must not step.
+    bool CheckRestoredBodies(std::string& error);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,
@@ -1335,6 +1378,7 @@ private:
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
+    std::uint64_t m_bodyProbe = 0; // views reserved outside the roster step
     body::BodyRegistry m_bodyRoster;
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,
@@ -1347,15 +1391,20 @@ private:
                                 bool joining);
     void ResetBodyRoster();
     std::vector<BodyParticipant> m_bodyParticipants;
-    std::vector<body::BodyKey> m_bodyViewOwners; // key order of the live reservation
+    std::unique_ptr<luminumbra::game::BipedRoster> m_bipeds; // one tick's stable module storage
+    std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
     BodyHostTrace m_bodyTrace;
+    BodyTickHooks m_bodyTickHooks;
+    void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
     // Steps every creature avatar that no shared body owns. A session without
     // physics has none.
     void StepCreaturePhysicsAvatars(const luminumbra::ai::CreatureTickAdmission* admission);
     void StepBodyRoster(std::uint64_t tick, const luminumbra::ai::CreatureTickAdmission* admission);
+    void StepReadyBodies(std::uint64_t tick,
+                         const luminumbra::ai::CreatureTickAdmission* admission);
     [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);

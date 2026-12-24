@@ -196,7 +196,7 @@ parent unchanged; senescence completes only after child creation. Recovered plan
 can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
-active regions. Enabled defaults identify as `51ac3566060bf9a8`. Off defaults
+active regions. Enabled defaults identify as `e036440a9367a6d2`. Off defaults
 identify as `d1a78ca3525730e8`. Earlier enabled identities `342142f30fc7d753`,
 `458db7209241a996`, `d927d41f80a63381`, `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
 `c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity

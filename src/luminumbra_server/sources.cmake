@@ -5,6 +5,7 @@
 set(SERVER_APP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../startup/RuntimeEntry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/main_server.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/BalancedBodies.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ServerWorldRunner.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ServerWorldSession.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/SessionGuest.cpp"

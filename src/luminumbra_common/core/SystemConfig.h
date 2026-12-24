@@ -134,13 +134,16 @@ struct SimulationIdentityValues {
     // Revision 24 (20 without active regions) adds SDF cave floor, wall and
     // roof contacts. Both hosts simulate these contacts, including after edits.
     // Revision 25 binds destructible props, rubble and terrain carves to authority.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 25;
+    // Revision 26 (21 without active regions) moves player characters from the
+    // legacy physics players to the shared body controller, on client and server.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 26;
     // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water
     // activity applies in both region modes and advances this profile to 19;
     // revision 24 cave contacts apply in both modes and advance it to 20;
-    // flooring water source cells, a path only this profile runs, advances it to 21.
+    // flooring water source cells, a path only this profile runs, and the revision 26
+    // player bodies, which apply in both modes, advance it to 21 together.
     static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 21;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;

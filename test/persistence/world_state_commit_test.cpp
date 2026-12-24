@@ -77,7 +77,7 @@ protected:
         ledger.mark_edited({0, 0}, session.GetWorldClock());
         nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                    {"terrainGenerationRevision", 1},
-                                   {"authorityRulesRevision", 25}};
+                                   {"authorityRulesRevision", 26}};
         session.GetWorldClock().write_metadata(metadata);
         {
             WorldSaveService::SaveFactsScope facts(input);

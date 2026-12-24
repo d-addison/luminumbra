@@ -51,6 +51,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
@@ -108,9 +109,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/FreeCamera.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/BodySounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
@@ -282,6 +283,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerFactoryQa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioHarness.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/AtmosphereAudio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/BodyViewStage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CloudShadow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CreatureSliceSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/FarHorizonStations.cpp
@@ -308,6 +310,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/WeatherVisual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/WindowModeStressSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/WorldVisualSweep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerBodyViews.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerDrive.cpp
 )

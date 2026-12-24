@@ -65,6 +65,9 @@ struct BodyViewInput {
     bool server_allows_third = false;
     std::int32_t comfort_ppm = 1'000'000;
     glm::vec3 root_correction{0.0f}; // metres, shared with the observer
+    // Local look that no tick has committed yet, in view units.
+    std::int32_t look_yaw = 0;
+    std::int32_t look_pitch = 0;
 };
 
 // One evaluation per presented owner. Unknown cover or unusable bindings

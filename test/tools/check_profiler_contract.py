@@ -700,7 +700,9 @@ def check_zones():
     admission = function_body(tcp, "RuntimeTcpHost::Poll(")
     require(admission.lstrip().startswith('LUMIN_PROFILE_ZONE_N("TCP admission poll");'),
             "TCP admission must profile the whole poll including Hello processing")
-    require("m_listener.AcceptOne(" in admission and "TryReceiveFrame(" in admission,
+    greeting = function_body(tcp, "RuntimeTcpHost::Greet(")
+    require("m_listener.AcceptOne(" in admission and "Greet(pending" in admission and
+            "TryReceiveFrame(" in greeting,
             "TCP admission zone must cover nonblocking accept and receive")
     require(not re.search(r"\b(?:std::async|AcceptOneBlocking|LUMIN_PROFILE_THREAD|"
                           r"SetThreadName(?:WithHint)?)\s*\(", tcp),

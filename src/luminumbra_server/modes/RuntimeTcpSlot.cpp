@@ -75,43 +75,19 @@ std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::H
     }
 
     for (auto& pending : m_pending) {
-        auto transport = std::move(pending.transport);
-        if (now >= pending.deadline) {
-            LUMINUMBRA_CORE_WARN("net-host: Hello handshake deadline expired");
+        const auto step = pending.gate ? Admit(pending, now) : Greet(pending, expected, now);
+        if (step == Step::Wait)
+            continue;
+        const auto claimed = pending.client_id;
+        if (step == Step::Drop || !claimed || claimed > m_slots.size() ||
+            m_slots[claimed - 1].transport) {
+            pending.gate.reset();
+            pending.transport.reset();
             continue;
         }
-        std::vector<std::uint8_t> frame;
-        if (!transport->TryReceiveFrame(frame)) {
-            if (transport->IsPeerConnected())
-                pending.transport = std::move(transport);
-            continue;
-        }
-
-        Luminumbra::Net::HelloMsg hello;
-        if (!Luminumbra::Net::DecodeHello(frame, hello) ||
-            Luminumbra::Net::EncodeHello(hello) != frame) {
-            const auto problem = Luminumbra::Net::UnsupportedHelloVersion(frame);
-            LUMINUMBRA_CORE_WARN("net-host: {}", problem.empty() ? "malformed Hello" : problem);
-            continue;
-        }
-        if (!Luminumbra::Net::HelloMatches(expected, hello)) {
-            const auto verdict =
-                Luminumbra::Net::NegotiateSessionProtocol(expected.protocol, hello.protocol);
-            const std::string reason =
-                !verdict.accepted ? verdict.reason
-                : expected.preset_content_hash != hello.preset_content_hash
-                    ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
-                                                      hello.preset_content_hash)
-                    : "incompatible session identity";
-            LUMINUMBRA_CORE_WARN("net-host: {} for client {}", reason, hello.client_id);
-            continue;
-        }
-        if (!hello.client_id || hello.client_id > m_slots.size())
-            continue;
-        auto& slot = m_slots[hello.client_id - 1];
-        if (slot.transport)
-            continue;
-        slot.transport = std::move(transport);
+        auto& slot = m_slots[claimed - 1];
+        slot.transport = std::move(pending.transport);
+        slot.gate = std::move(pending.gate);
         slot.joined_tick = tick;
         slot.left_tick = 0;
         slot.last_ack = 0;
@@ -136,6 +112,70 @@ Luminumbra::Net::ServerPopulation RuntimeTcpHost::Population() const {
             .admission = Luminumbra::Net::ServerAdmission::AcceptingNew};
 }
 
+RuntimeTcpHost::Step RuntimeTcpHost::Greet(Pending& pending,
+                                           const Luminumbra::Net::HelloMsg& expected,
+                                           Clock::time_point now) {
+    if (now >= pending.deadline) {
+        LUMINUMBRA_CORE_WARN("net-host: Hello handshake deadline expired");
+        return Step::Drop;
+    }
+    std::vector<std::uint8_t> frame;
+    if (!pending.transport->TryReceiveFrame(frame))
+        return pending.transport->IsPeerConnected() ? Step::Wait : Step::Drop;
+
+    Luminumbra::Net::HelloMsg hello;
+    if (!Luminumbra::Net::DecodeHello(frame, hello) ||
+        Luminumbra::Net::EncodeHello(hello) != frame) {
+        const auto problem = Luminumbra::Net::UnsupportedHelloVersion(frame);
+        LUMINUMBRA_CORE_WARN("net-host: {}", problem.empty() ? "malformed Hello" : problem);
+        return Step::Drop;
+    }
+    if (!Luminumbra::Net::HelloMatches(expected, hello)) {
+        const auto verdict =
+            Luminumbra::Net::NegotiateSessionProtocol(expected.protocol, hello.protocol);
+        const std::string reason =
+            !verdict.accepted ? verdict.reason
+            : expected.preset_content_hash != hello.preset_content_hash
+                ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
+                                                  hello.preset_content_hash)
+                : "incompatible session identity";
+        LUMINUMBRA_CORE_WARN("net-host: {} for client {}", reason, hello.client_id);
+        return Step::Drop;
+    }
+    pending.client_id = hello.client_id;
+    if (!m_body)
+        return Step::Join;
+    if (!hello.client_id)
+        return Step::Drop;
+    auto local = expected;
+    local.client_id = 0;
+    pending.gate = std::make_unique<Luminumbra::Net::AdmittedReplicationTransport>(
+        *pending.transport,
+        Luminumbra::Net::ReplicationAdmissionRole::Host,
+        std::move(local),
+        hello.client_id);
+    pending.gate->EnableBody(*m_body);
+    pending.greeted = now;
+    pending.gate->Begin(0);
+    return Admit(pending, now);
+}
+
+// The admission gate has its own limit of kAdmissionTimeoutTicks steady 30 Hz ticks.
+RuntimeTcpHost::Step RuntimeTcpHost::Admit(Pending& pending, Clock::time_point now) {
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::duration<std::int64_t, std::ratio<1, 30>>>(
+            now - pending.greeted);
+    pending.gate->PumpAdmission(static_cast<std::uint64_t>(elapsed.count()));
+    const auto& admission = pending.gate->admission();
+    if (admission.body_ready())
+        return Step::Join;
+    if (!admission.failed() && pending.transport->IsPeerConnected())
+        return Step::Wait;
+    LUMINUMBRA_CORE_WARN(
+        "net-host: client {} was not admitted: {}", pending.client_id, admission.reason());
+    return Step::Drop;
+}
+
 std::uint32_t RuntimeTcpHost::Prune(Luminumbra::Net::ReplicationServer& server,
                                     std::uint64_t tick,
                                     const std::function<void(std::uint32_t)>& stop) {
@@ -155,5 +195,6 @@ std::uint32_t RuntimeTcpHost::Prune(Luminumbra::Net::ReplicationServer& server,
 }
 
 void CloseRuntimeTcpSlot(RuntimeTcpClientSlot& slot) {
+    slot.gate.reset();
     slot.transport.reset();
 }
