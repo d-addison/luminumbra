@@ -20,8 +20,8 @@ struct GraphicsRow {
     // Nothing can be chosen here on this machine, so the control is disabled.
     bool locked = false;
     // Choices shown but not selectable.
-    std::vector<std::string> unavailable_options;
-    std::string reason;
+    std::vector<std::string> unavailable_options{};
+    std::string reason{};
 };
 using GraphicsRows = std::map<std::string, GraphicsRow, std::less<>>;
 

@@ -13,10 +13,10 @@ struct StartupDisplayRequest {
     // command-line size, because their evidence depends on it.
     bool interactive = false;
     // Command-line values, absent when the flag was not given.
-    std::optional<ScenarioHarness::WindowMode> command_mode;
-    std::string_view command_resolution;
-    std::string_view saved_mode;
-    std::string_view saved_resolution;
+    std::optional<ScenarioHarness::WindowMode> command_mode{};
+    std::string_view command_resolution{};
+    std::string_view saved_mode{};
+    std::string_view saved_resolution{};
 };
 
 struct StartupDisplay {
