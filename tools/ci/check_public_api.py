@@ -198,6 +198,12 @@ def changes(old, new):
     if not major_bump:
         yield from header_changes(old["headers"], new["headers"])
         yield from schema_changes(old["mod"], new["mod"])
+        if "script_package" in old:
+            if "script_package" in new:
+                yield from schema_changes(
+                    old["script_package"], new["script_package"], "script_package")
+            else:
+                yield f"removed schema {api.SCRIPT_SCHEMA}"
     yield from abi_changes(old["abi"], new["abi"], major_bump)
     yield from lua_changes(old["lua"], new["lua"], major_bump)
 

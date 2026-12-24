@@ -1292,5 +1292,178 @@
     "title": "Luminumbra mod manifest",
     "type": "object"
   },
+  "script_package": {
+    "$defs": {
+      "argument": {
+        "additionalProperties": false,
+        "properties": {
+          "max": {
+            "$ref": "#/$defs/bound"
+          },
+          "min": {
+            "$ref": "#/$defs/bound"
+          },
+          "name": {
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "min",
+          "max"
+        ],
+        "type": "object"
+      },
+      "bound": {
+        "maximum": 9007199254740991,
+        "minimum": -9007199254740991,
+        "type": "integer"
+      },
+      "command": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "items": {
+              "$ref": "#/$defs/argument"
+            },
+            "maxItems": 15,
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "function": {
+            "$ref": "#/$defs/function"
+          },
+          "name": {
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "function"
+        ],
+        "type": "object"
+      },
+      "function": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "names": {
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "path": {
+        "description": "Relative to the package folder.",
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?(/[A-Za-z0-9_-]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*$",
+        "type": "string"
+      },
+      "script": {
+        "additionalProperties": false,
+        "properties": {
+          "commands": {
+            "items": {
+              "$ref": "#/$defs/command"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "id": {
+            "maxLength": 80,
+            "pattern": "^[a-z0-9_.:-]+$",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/$defs/path"
+          },
+          "task": {
+            "$ref": "#/$defs/task"
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "type": "object"
+      },
+      "task": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "$ref": "#/$defs/names"
+          },
+          "before": {
+            "$ref": "#/$defs/names"
+          },
+          "function": {
+            "$ref": "#/$defs/function"
+          },
+          "phase": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "phase",
+          "function"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "The scripts.json file of a package. The engine also checks file sizes, duplicate keys, unique script ids and argument names, that each min is at most its max, that every named file, function and phase exists, and the save limit.",
+    "properties": {
+      "components": {
+        "items": {
+          "$ref": "#/$defs/path"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "limits": {
+        "additionalProperties": false,
+        "properties": {
+          "allocation_bytes": {
+            "maximum": 67108864,
+            "minimum": 65536,
+            "type": "integer"
+          },
+          "steps": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "schema": {
+        "const": "luminumbra.script_package.v1"
+      },
+      "scripts": {
+        "items": {
+          "$ref": "#/$defs/script"
+        },
+        "maxItems": 256,
+        "type": "array"
+      }
+    },
+    "required": [
+      "schema",
+      "components",
+      "scripts"
+    ],
+    "title": "Luminumbra script package",
+    "type": "object"
+  },
   "version": "0.3.3-dev"
 }
