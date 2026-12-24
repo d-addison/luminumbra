@@ -18,8 +18,10 @@ struct ModuleVersion {
     bool operator==(const ModuleVersion&) const = default;
     // Same major version, and not older than the version asked for.
     [[nodiscard]] constexpr bool satisfies(const ModuleVersion& minimum) const noexcept {
-        if (major_version != minimum.major_version) return false;
-        if (minor_version != minimum.minor_version) return minor_version > minimum.minor_version;
+        if (major_version != minimum.major_version)
+            return false;
+        if (minor_version != minimum.minor_version)
+            return minor_version > minimum.minor_version;
         return patch_version >= minimum.patch_version;
     }
 };

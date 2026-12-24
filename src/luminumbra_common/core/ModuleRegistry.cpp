@@ -246,10 +246,9 @@ bool ModuleRegistry::publish_service(std::string_view service, const void* type,
             module.provides.end()) {
             continue;
         }
-        const bool live =
-            index == m_starting ||
-            (m_state == State::Running &&
-             std::find(m_started.begin(), m_started.end(), index) != m_started.end());
+        const bool live = index == m_starting ||
+                          (m_state == State::Running &&
+                           std::find(m_started.begin(), m_started.end(), index) != m_started.end());
         if (!live || std::any_of(m_services.begin(), m_services.end(), [&](const auto& entry) {
                 return entry.name == service;
             })) {

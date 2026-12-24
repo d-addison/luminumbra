@@ -2866,7 +2866,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "0cf7f9e75081d325c877a573d087aecde4a1630dd65bdbaae9639ef4c015c015",
+            "linux": "9ec803daf8d17b58d20beebd5e32af4fdb3ef8abe28eb875ac6f3c51e1e3408e",
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             # Runs in the pinned image and follows the base-loaded native route.
             # #85 adds the shared socket tests and a two-process GNS loopback run.
@@ -3358,13 +3358,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         timeout = value(linux, "timeout-minutes", 4)
         self.assertEqual(timeout,
                          "${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}")
-        for event, base, shard in product(
-                ("pull_request", "push", "workflow_dispatch", "schedule"),
-                ("main", "devel", "", "release/v0.3.2-rc.3"), (0, 1, 2)):
-            with self.subTest(event=event, base=base, shard=shard):
+        # GitHub sets base_ref only for pull requests; ref_name is then the merge ref.
+        runs = [("pull_request", base, "7/merge") for base in ("main", "devel", "release/v0.3.2-rc.3")]
+        runs += [(event, "", ref) for event in ("push", "workflow_dispatch", "schedule")
+                 for ref in ("main", "devel", "release/v0.3.2-rc.3")]
+        for (event, base, ref), shard in product(runs, (0, 1, 2)):
+            with self.subTest(event=event, base=base, ref=ref, shard=shard):
                 actual = WorkflowBaseEditPolicyTests.expression(timeout, {
-                    "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
-                self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
+                    "github.event_name": event, "github.base_ref": base, "github.ref_name": ref,
+                    "matrix.shard": shard})
+                self.assertEqual(actual, 120 if "main" in (base, ref) else 60)
 
     def test_gcc_matrix_name_and_planner_count_must_agree(self):
         count = shards.SHARD_COUNTS["gcc"]

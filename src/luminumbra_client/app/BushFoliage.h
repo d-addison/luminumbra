@@ -41,18 +41,18 @@ inline constexpr int kBushPaletteSize = 6;
 
 inline BushShape BuildBushShape(int p) {
     constexpr float t = 1.6180339887f;
-    constexpr std::array<glm::vec3, 12> ico{glm::vec3(-1, t, 0),
-                                            {1, t, 0},
-                                            {-1, -t, 0},
-                                            {1, -t, 0},
-                                            {0, -1, t},
-                                            {0, 1, t},
-                                            {0, -1, -t},
-                                            {0, 1, -t},
-                                            {t, 0, -1},
-                                            {t, 0, 1},
-                                            {-t, 0, -1},
-                                            {-t, 0, 1}};
+    constexpr auto ico = std::to_array<glm::vec3>({{-1, t, 0},
+                                                   {1, t, 0},
+                                                   {-1, -t, 0},
+                                                   {1, -t, 0},
+                                                   {0, -1, t},
+                                                   {0, 1, t},
+                                                   {0, -1, -t},
+                                                   {0, 1, -t},
+                                                   {t, 0, -1},
+                                                   {t, 0, 1},
+                                                   {-t, 0, -1},
+                                                   {-t, 0, 1}});
     // Unsigned only: a signed product overflows, and optimized builds miscompile that.
     const auto h01 = [](int a, int b) {
         const std::uint32_t ua =
