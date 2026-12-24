@@ -354,7 +354,7 @@ def check_enabled_compile():
         # A path in set_source_files_properties alone does not compile it.
         sources = "\n".join(re.findall(
             r"\bset\((?:COMMON_ENGINE_SOURCES|COMMON_GAME_SOURCES|COMMON_ENGINE_ONLY_SOURCES|CLIENT_INTERNAL_SOURCES|CLIENT_VENDOR_SOURCES|"
-            r"CLIENT_QA_SOURCES|CLIENT_APP_SOURCES|SERVER_APP_SOURCES)\b(.*?)\n\)",
+            r"CLIENT_QA_SOURCES|CLIENT_APP_SOURCES|SERVER_APP_SOURCES|SERVER_ENGINE_SOURCES)\b(.*?)\n\)",
             manifest, re.DOTALL))
         for source in (ROOT / "src" / component).rglob("*.cpp"):
             if re.search(r"\bLUMIN_PROFILE_\w+\(", source.read_text(encoding="utf-8")):

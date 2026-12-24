@@ -192,16 +192,6 @@
       "src/luminumbra_common/world/PlayerAvatar.h"
     ],
     [
-      "headers",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/PlayerAvatar.h"
-    ],
-    [
       "luminumbra_client",
       "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_client/app/FarmSpeciesCache.h"
@@ -663,28 +653,8 @@
     ],
     [
       "luminumbra_server_app",
-      "src/luminumbra_server/main_server.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/main_server.cpp",
-      "src/luminumbra_common/world/PlayerAvatar.h"
-    ],
-    [
-      "luminumbra_server_app",
       "src/luminumbra_server/modes/ModeHelpers.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/modes/ModeIncludes.h",
-      "src/luminumbra_common/world/PlayerAvatar.h"
     ],
     [
       "luminumbra_server_app",

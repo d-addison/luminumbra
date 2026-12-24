@@ -113,6 +113,15 @@ target_link_libraries(luminumbra_client_qa PUBLIC
 # and the HeadlessServerTick validator mode enforce the include boundary.
 include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_server/sources.cmake")
 
+# The server modes that start no game session. This target links the engine only;
+# the boundary check refuses a game include, source or link here.
+add_library(luminumbra_server_engine OBJECT
+    ${SERVER_ENGINE_SOURCES}
+)
+target_include_directories(luminumbra_server_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(luminumbra_server_engine PUBLIC luminumbra_engine PRIVATE luminumbra_profiler)
+luminumbra_configure_first_party_target(luminumbra_server_engine)
+
 add_executable(luminumbra_server_app
     ${SERVER_APP_SOURCES}
 )
@@ -123,6 +132,7 @@ target_include_directories(luminumbra_server_app PRIVATE
 )
 
 target_link_libraries(luminumbra_server_app PRIVATE
+    luminumbra_server_engine
     luminumbra_common
     # Tracy seam: empty INTERFACE when LUMINUMBRA_ENABLE_TRACY=OFF (default) -> zero
     # effect, byte-identical --smoke. Carries the define + TracyClient when ON.

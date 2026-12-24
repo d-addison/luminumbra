@@ -35,5 +35,3 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
-#include "luminumbra_common/world/GameSession.h"
-#include "luminumbra_common/world/PlayerAvatar.h"

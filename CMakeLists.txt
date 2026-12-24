@@ -384,6 +384,7 @@ luminumbra_pin_fp_determinism(luminumbra_engine)
 luminumbra_pin_fp_determinism(luminumbra_common)
 luminumbra_pin_fp_determinism(luminumbra_engine_headless)
 luminumbra_pin_fp_determinism(luminumbra_engine_host)
+luminumbra_pin_fp_determinism(luminumbra_server_engine)
 luminumbra_pin_fp_determinism(luminumbra_server_app)
 
 # --- FINAL DEPENDENCY LINK ---
