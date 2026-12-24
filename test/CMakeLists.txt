@@ -2592,6 +2592,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_client_test.cpp
         rendering/synthetic_mesh_fixture.cpp
         rendering/rhi_vulkan_diagnostic_test.cpp
+        rendering/rhi_vulkan_capture_test.cpp
         rendering/rhi_vulkan_scene_mesh_test.cpp
         rendering/rhi_vulkan_streams_test.cpp
     )

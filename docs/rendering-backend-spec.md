@@ -668,9 +668,11 @@ Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
   far tiles that the depth pyramid hides are culled there too, and `LUMIN_HIZ_STATS` counts
   their triangles. The vertex stage reports where sampled plants put their vertices,
   where OpenGL uses transform feedback. Diagnostic captures work. The geometry stage of the
-  particles, which only a test switches on, is refused. Still OpenGL only: the debug views,
-  the parity and coverage captures, the far world replay, and reading uniforms back for the
-  benchmark report and the debug panel.
+  particles, which only a test switches on, is refused. The debug views, the parity and
+  coverage captures, the far world replay, and reading uniforms back for the benchmark
+  report and the debug panel also have Vulkan code. `RhiVulkanCapture` tests the captures
+  and the replay. This last group has passed syntax checks only: it must be built and its
+  tests must pass before the row can be complete.
 - Row 15 is partial. `Window` shows an image through a swap chain, follows the size of
   the window and waits while it is minimized. The client reads
   the backend request, and `Startup` already retries once with OpenGL and restores the
