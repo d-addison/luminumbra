@@ -2838,7 +2838,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "0cf7f9e75081d325c877a573d087aecde4a1630dd65bdbaae9639ef4c015c015",
+            "linux": "9ec803daf8d17b58d20beebd5e32af4fdb3ef8abe28eb875ac6f3c51e1e3408e",
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             # Runs in the pinned image and follows the base-loaded native route.
             "gns-compile-probe": "27fce8d9b38e1011959d97514081cf63e51f035de8fccf1d147a9672cfe528a8",
@@ -3223,7 +3223,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(shard, "needs", 4), "[changes, fast-lane]")
         self.assertEqual(value(shard, "if", 4), "${{ (" + ASAN_ADMISSION + ") && (!cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success')) }}")
         self.assertEqual(value(shard, "runs-on", 4), "ubuntu-24.04")
-        self.assertEqual(value(shard, "timeout-minutes", 4), "90")
+        self.assertEqual(value(shard, "timeout-minutes", 4),
+                         "${{ github.ref_name == 'main' && 150 || 90 }}")
         self.assertEqual(value(shard, "fail-fast", 6), "false")
         self.assertEqual(value(shard, "shard", 8), "[1, 2, 3, 4, 5, 6, 7, 8]")
         self.assertIsNone(value(shard, "continue-on-error", 4))
@@ -3321,14 +3322,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         linux = jobs(self.workflows["ci.yml"])["linux"]
         timeout = value(linux, "timeout-minutes", 4)
         self.assertEqual(timeout,
-                         "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}")
-        for event, base, shard in product(
-                ("pull_request", "push", "workflow_dispatch", "schedule"),
-                ("main", "devel", "", "release/v0.3.2-rc.3"), (0, 1, 2)):
-            with self.subTest(event=event, base=base, shard=shard):
+                         "${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}")
+        # GitHub sets base_ref only for pull requests; ref_name is then the merge ref.
+        runs = [("pull_request", base, "7/merge") for base in ("main", "devel", "release/v0.3.2-rc.3")]
+        runs += [(event, "", ref) for event in ("push", "workflow_dispatch", "schedule")
+                 for ref in ("main", "devel", "release/v0.3.2-rc.3")]
+        for (event, base, ref), shard in product(runs, (0, 1, 2)):
+            with self.subTest(event=event, base=base, ref=ref, shard=shard):
                 actual = WorkflowBaseEditPolicyTests.expression(timeout, {
-                    "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
-                self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
+                    "github.event_name": event, "github.base_ref": base, "github.ref_name": ref,
+                    "matrix.shard": shard})
+                self.assertEqual(actual, 120 if "main" in (base, ref) else 60)
 
     def test_gcc_matrix_name_and_planner_count_must_agree(self):
         count = shards.SHARD_COUNTS["gcc"]
@@ -3481,7 +3485,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         matrix = "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}"
         for job_id, profile, title, runner, limit, floor in (
                 ("linux", "gcc", "Linux / GCC", "ubuntu-24.04",
-                 "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}", "2340"),
+                 "${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}", "2340"),
                 ("windows-msvc", "msvc", "Windows / MSVC", "${{ fromJSON(inputs.runner) }}", "90", "2320"),
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
