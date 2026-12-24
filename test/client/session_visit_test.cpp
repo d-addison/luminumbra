@@ -6,6 +6,7 @@
 #include "luminumbra_client/session/PlayTogether.h"
 #include "luminumbra_client/session/SessionCredentials.h"
 #include "luminumbra_client/session/SessionVisit.h"
+#include "luminumbra_client/session/VisitScreen.h"
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_server/SessionHost.h"
@@ -498,6 +499,28 @@ TEST(VisitFailureText, EveryRefusalHasItsOwnSentence) {
     EXPECT_NE(DescribeVisitFailure(VisitFailure::Refused, Refusal::Package, "needs trees 2")
                   .find("needs trees 2"),
               std::string::npos);
+}
+
+// Red: the menu comes back while a newer copy of the world is on its way, a world that is gone
+// stays on screen, or a visit replaces the player's own running world.
+TEST(VisitScreenTest, TheScreenFollowsTheVisit) {
+    using Screen = Luminumbra::Client::VisitScreen;
+    using Stage = Luminumbra::Client::PlayStage;
+    // A first join stays on the page until its world is there.
+    EXPECT_EQ(NextVisitScreen(Screen::None, Stage::Joining, true, true), Screen::None);
+    EXPECT_EQ(NextVisitScreen(Screen::None, Stage::Playing, false, true), Screen::None);
+    EXPECT_EQ(NextVisitScreen(Screen::None, Stage::Playing, true, true), Screen::World);
+    EXPECT_EQ(NextVisitScreen(Screen::None, Stage::Playing, true, false), Screen::None);
+    // The menu is not on screen during a visit, and that must not end it.
+    EXPECT_EQ(NextVisitScreen(Screen::World, Stage::Playing, true, false), Screen::World);
+    // A silent host leaves the last picture; a replaced world waits for the next one.
+    EXPECT_EQ(NextVisitScreen(Screen::World, Stage::Reconnecting, true, false), Screen::World);
+    EXPECT_EQ(NextVisitScreen(Screen::Waiting, Stage::Reconnecting, true, false), Screen::Waiting);
+    EXPECT_EQ(NextVisitScreen(Screen::Waiting, Stage::Playing, true, false), Screen::World);
+    for (const auto over : {Stage::Idle, Stage::Leaving, Stage::StoppingHost}) {
+        EXPECT_EQ(NextVisitScreen(Screen::World, over, true, false), Screen::None);
+        EXPECT_EQ(NextVisitScreen(Screen::Waiting, over, false, false), Screen::None);
+    }
 }
 
 } // namespace

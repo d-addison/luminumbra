@@ -22,5 +22,8 @@
             <div class="hud-farming-crop" id="farm_crop">no crop in reach</div>
             <div class="hud-farming-hint"><strong>F</strong> plant · <strong>V</strong> species · <strong>G</strong> water · <strong>H</strong> fertilize · <strong>J</strong> harvest</div>
         </div>
+        <div id="notification" class="notification hidden">
+            <span id="notification_text"></span>
+        </div>
     </body>
 </rml>

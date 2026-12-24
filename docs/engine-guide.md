@@ -680,7 +680,19 @@ has collision. Without those settings, no join class is constructed. In `luminum
 - `--allow-public-plaintext` lifts the restriction to the local network.
 - `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
 
-The graphical client cannot host or join a session yet.
+The graphical client can host and join worlds too, but its menu entry is off by default. Start
+the client with `LUMIN_PLAY_TOGETHER=1` to get **Play together** in the main menu. The page
+hosts a new world or one that was hosted before, and joins a world from the local network list
+or a typed address and port. A typed address must also answer server discovery.
+
+- A host runs its world in the same program and joins it through the same path as everybody
+  else. Hosted worlds are saved in `multiplayer` under the save root, apart from single-player
+  worlds, which cannot be hosted.
+- Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
+  the client returns with the credential that it saved. After a refused credential the page
+  offers to join as a new player.
+- The client only draws a visited world and sends input. Movement follows the host's ticks,
+  other players are plain figures, and digging, planting and building are not sent yet.
 
 #### Reconnecting lockstep peers {#lockstep-reconnect}
 
@@ -1422,6 +1434,7 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_MOON_WRAP_FLOOR` | Float, default `0.25`; parse failure retains the default. The C++ environment parser does not clamp it. | Once per process on first lighting use |
 | `LUMIN_CAVE_AO` | `enabled,maxDist,floor,steps,thickness`; defaults `1,24,0.06,8,1.5` (on). Parses a float prefix with an integer fourth field; unparsed fields retain defaults. This is screen-space cave/sky-visibility AO, independent of terrain cave generation. | Once per process on first lighting use |
 | `LUMIN_SCENT_DECAL` | On when absent. Exactly `0` disables the scent ground decal; other values enable it. Requires scent data to display. | Cached on first scent-decal initialization |
+| `LUMIN_PLAY_TOGETHER` | Off when absent. Exactly `1` shows the page to host or join a world in the main menu. Ignored in scenarios and captures. | Client startup |
 | `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
 | `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
