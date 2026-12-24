@@ -35,10 +35,6 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthSounds.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -290,6 +286,10 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/ComponentPresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp

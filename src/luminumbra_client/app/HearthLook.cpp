@@ -1,5 +1,8 @@
 #include "app/HearthLook.h"
 
+#include "app/ComponentPresentation.h"
+#include "rendering/EffectAnchors.h"
+
 #include <algorithm>
 #include <cmath>
 #include <numbers>
@@ -168,6 +171,10 @@ void HearthLooks::OfferLights(std::vector<Rendering::LightAndEffectRequest>& lig
         light.intensity = kLightIntensity * shown.look.light * shown.level;
         lights.push_back(light);
     }
+}
+
+ComponentPresentation HearthLooks::Presentation() const {
+    return {.component = std::string(world::Hearths::kComponent), .state = this, .lights = &Lights};
 }
 
 void HearthLooks::Lights(const void* state,

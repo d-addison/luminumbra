@@ -126,6 +126,7 @@ struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 namespace Luminumbra::world {
 
 class RegionConsumerGate;
+struct Hearth;
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
@@ -1203,6 +1204,11 @@ public:
     // world changes. A session without modules keeps its exact schedule and state.
     [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner,
                                                      SessionModule module) override;
+    // Fires, and the warmth, wetness and food of players. Every played world has them. Register
+    // once, before a world exists; the session owns their state.
+    [[nodiscard]] bool RegisterPlayModules(std::string& error);
+    // The fires of this world, by ascending id. Empty without the play modules.
+    [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
     [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;
@@ -1275,7 +1281,9 @@ private:
     void StoreCommandResults(Commands::TickResults results);
 
     struct SimulationSchedule;
+    struct PlayModules;
     const AuthorityProfileOptions m_authorityProfile;
+    std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;
     std::deque<Commands::HistoryEntry> m_commandResults;
