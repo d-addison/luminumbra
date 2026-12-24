@@ -547,6 +547,52 @@ TEST_F(HostSchedulerFault, PreparationReadFaultIsTerminalBeforeAnyTickIsConsumed
     EXPECT_EQ(latched.ticks_executed, 0u);
 }
 
+TEST_F(HostSchedulerFault, ModulesStopOnceWhileTheirWorldExistsWhenAHostCloses) {
+    struct Hooks {
+        int starts = 0;
+        int stops = 0;
+        bool world_at_stop = false;
+    };
+    const auto attach = [](GameSession& session, Hooks& hooks) {
+        Luminumbra::world::SessionModule module;
+        module.state = &hooks;
+        module.start = [](void* state, GameSession&, Luminumbra::ModuleRegistry&) noexcept {
+            ++static_cast<Hooks*>(state)->starts;
+            return true;
+        };
+        module.stop = [](void* state, GameSession& closing) noexcept {
+            auto& self = *static_cast<Hooks*>(state);
+            ++self.stops;
+            self.world_at_stop = closing.GetWorldSystem() != nullptr;
+        };
+        ASSERT_EQ(session.RegisterModule("game", std::move(module)),
+                  Luminumbra::world::SessionModuleResult::Ok);
+    };
+    observation.inject_fault = false;
+    Hooks server;
+    {
+        Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(Options()));
+        ASSERT_TRUE(runner.Boot());
+        ASSERT_NO_FATAL_FAILURE(attach(*runner.Session(), server));
+        EXPECT_EQ(runner.RunFixedTicks(2).ticks_executed, 2u);
+        EXPECT_EQ(server.stops, 0);
+        runner.Shutdown();
+        EXPECT_EQ(server.stops, 1);
+    }
+    EXPECT_EQ(server.starts, 1);
+    EXPECT_EQ(server.stops, 1) << "destroying the runner must not stop the module again";
+    EXPECT_TRUE(server.world_at_stop);
+    Hooks dropped;
+    {
+        // A host that leaves without a shutdown call must not leave callbacks either.
+        Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(Options()));
+        ASSERT_TRUE(runner.Boot());
+        ASSERT_NO_FATAL_FAILURE(attach(*runner.Session(), dropped));
+    }
+    EXPECT_EQ(dropped.stops, 1);
+    EXPECT_TRUE(dropped.world_at_stop);
+}
+
 TEST_F(HostSchedulerFault, ServerRetriesPreparationAfterPartialProgressBeforeCompleteExit) {
     observation.inject_fault = false;
     observation.preparation = std::make_shared<PreparationReads>();
