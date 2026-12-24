@@ -54,7 +54,7 @@ bool ServerWorldRunner::RefuseSessionConfig() {
         m_bootError = "The body policy of the session was refused";
         return true;
     }
-    if (!m_config.body_plan->durable_world || !m_config.body_plan->biped) {
+    if (!m_config.body_plan || !m_config.body_plan->durable_world || !m_config.body_plan->biped) {
         m_bootError = "A joinable session needs exact bodies of the common controller";
         return true;
     }
@@ -68,6 +68,10 @@ bool ServerWorldRunner::PrepareSession() {
     }
     if (!m_config.session_host && !m_config.joins_session)
         return true;
+    if (!m_config.body_plan) {
+        m_bootError = "A joinable session needs a body policy";
+        return false;
+    }
     m_parts = std::make_shared<SessionParts>();
     if (!m_parts->players.Register(*m_session, m_config.body_plan->biped)) {
         m_bootError = "Session player state refused";
@@ -165,6 +169,8 @@ void ServerWorldRunner::SyncSessionOwners() {
     // the host's own.
     constexpr std::uint32_t kGuestClient = 0x80000000u;
     const auto own = static_cast<std::size_t>(m_config.avatar_count);
+    if (!m_config.body_plan)
+        return;
     auto& owners = m_config.body_plan->owners;
     owners.clear();
     for (const auto& key : m_session->BodyPlan()->avatars) {

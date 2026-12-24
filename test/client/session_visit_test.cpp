@@ -72,17 +72,18 @@ TEST(SessionCredentials, ReturnsWhatItKeptForThatServerOnly) {
     const SessionCredentials store(folder.path / "players");
     EXPECT_FALSE(store.Load("10.0.0.2:5000/default/7"));
     ASSERT_TRUE(store.Save("10.0.0.2:5000/default/7", Somebody(12)));
-    const auto kept = store.Load("10.0.0.2:5000/default/7");
-    ASSERT_TRUE(kept);
-    EXPECT_EQ(kept->player, 12u);
-    EXPECT_EQ(kept->credential, Somebody(12).credential);
-    EXPECT_TRUE(kept->entered);
-    EXPECT_EQ(kept->completed_tick, 0u) << "a new process has no world to continue";
-    EXPECT_EQ(kept->completed_hash, 0u);
+    const auto loaded = store.Load("10.0.0.2:5000/default/7");
+    ASSERT_TRUE(loaded);
+    const auto kept = loaded.value_or(Net::SessionResume{});
+    EXPECT_EQ(kept.player, 12u);
+    EXPECT_EQ(kept.credential, Somebody(12).credential);
+    EXPECT_TRUE(kept.entered);
+    EXPECT_EQ(kept.completed_tick, 0u) << "a new process has no world to continue";
+    EXPECT_EQ(kept.completed_hash, 0u);
     EXPECT_FALSE(store.Load("10.0.0.2:5001/default/7"));
 
     ASSERT_TRUE(store.Save("10.0.0.2:5000/default/7", Somebody(13)));
-    EXPECT_EQ(store.Load("10.0.0.2:5000/default/7")->player, 13u);
+    EXPECT_EQ(store.Load("10.0.0.2:5000/default/7").value_or(Net::SessionResume{}).player, 13u);
     const auto file = OnlyFile(folder.path / "players");
     ASSERT_FALSE(file.empty()) << "no draft stays behind";
 #if !defined(_WIN32)

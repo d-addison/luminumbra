@@ -137,7 +137,7 @@ protected:
     std::size_t SavedWorlds() const {
         std::size_t count = 0;
         for (const auto& file : std::filesystem::recursive_directory_iterator(root.path()))
-            count += file.path().filename() == "world_info.json" ? 1 : 0;
+            count += file.path().filename() == "world_info.json" ? 1u : 0u;
         return count;
     }
     void UntilActive() {

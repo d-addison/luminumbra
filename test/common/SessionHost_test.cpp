@@ -114,12 +114,12 @@ TEST_F(SessionHostTest, ItsOwnerJoinsAndReturnsLikeEverybodyElse) {
         }));
         EXPECT_EQ(guest.phase(), SessionJoinPhase::Active);
         EXPECT_TRUE(Until([this] { return host.status().players == 1; }));
-        const auto resume = guest.resume();
-        ASSERT_TRUE(resume.has_value());
-        returning.resume = resume;
+        ASSERT_TRUE(guest.resume().has_value());
+        auto resume = guest.resume().value_or(SessionResume{});
         // The program ends without a word. Only this much of its world was written down.
-        returning.resume->completed_tick = 0;
-        returning.resume->completed_hash = 0;
+        resume.completed_tick = 0;
+        resume.completed_hash = 0;
+        returning.resume = resume;
     }
     {
         SessionGuest guest(World(), root.path());

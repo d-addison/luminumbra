@@ -182,7 +182,7 @@ bool LocalBodySession::SendRemote(const body::BodyIntentV1& intent) {
                 continue;
             edge.addressed = known->second;
         }
-        poll.edges.assign(1, std::move(edge));
+        poll.edges.assign(1, edge);
         const auto number = m_remote->NextEdge();
         m_remote->Act(poll);
         if (m_remote->NextEdge() == number)

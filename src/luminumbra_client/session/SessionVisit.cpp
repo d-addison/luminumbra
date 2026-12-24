@@ -200,7 +200,7 @@ void SessionVisit::PollGuest(Clock::time_point now) {
         return LinkLost(now);
     m_refusal = refusal;
     auto detail = m_guest->refusal_detail();
-    Fail(VisitFailure::Refused, detail.empty() ? m_guest->error() : std::move(detail));
+    Fail(VisitFailure::Refused, detail.empty() ? m_guest->error() : detail);
 }
 
 void SessionVisit::LinkLost(Clock::time_point now) {

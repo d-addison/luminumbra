@@ -91,6 +91,8 @@ void SessionHost::Fail(std::string error) {
 }
 
 void SessionHost::Run(SessionHostConfig config) {
+    if (!config.world.session_host)
+        return Fail("The world is not set up for guests");
     const auto limits = *config.world.session_host;
     // Listens before the boot, so that a taken port is known at once.
     Net::TcpListener listener;
