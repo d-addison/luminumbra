@@ -106,10 +106,6 @@ AUDITED_EXCLUSIONS = frozenset({
     ('dw.tiers.022', 'docs/distant-world.md#tier-ladder',
      'current-behaviour', '63df65c87941e51dd537a5019c6d8bb9465ef255a6b72e6d9b1fa25c05a0ff39'),
     # Explicit Current behaviour: shipped systems and legacy cadence, not C4 duties.
-    ('dw.policy.031', 'docs/distant-world.md#per-system-distant-policy',
-     'current-behaviour', 'e9c01e269e8d38eadc083bf2e18abc1f4f325ad39b1cd60eee26319e2760335b'),
-    ('dw.policy.032', 'docs/distant-world.md#per-system-distant-policy',
-     'current-behaviour', '9434099b059075c7f98e7c74e83e3365561a65a59bb37ea4c1c6c731b24bddae'),
     ('dw.policy.033', 'docs/distant-world.md#per-system-distant-policy',
      'current-behaviour', '9e353e05c508ef37e59954ca963443e5d98106cde1ee99e8b4ab995309070e3f'),
     ('dw.policy.034', 'docs/distant-world.md#per-system-distant-policy',
