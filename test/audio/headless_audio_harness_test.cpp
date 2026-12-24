@@ -111,6 +111,46 @@ protected:
     }
 };
 
+// The wind and rain loops of a passing storm (#87), repeated: every start, blend and stop
+// must hand back the voice it took. Mixer allocations and nodes show a leak that the
+// bed map alone would miss.
+TEST_F(HeadlessAudioTest, WeatherLoopCyclesLeaveNoVoiceBehind) {
+    ASSERT_TRUE(harness.Load(manifest));
+    auto& manager = harness.Manager();
+    const auto settle = [&] {
+        for (int i = 0; i < 30; ++i) {
+            ASSERT_EQ(harness.Pull(block), kFrames);
+            manager.Update();
+        }
+    };
+    const auto storm = [&] {
+        manager.SetAmbientBedTarget("tone", 0.4f);
+        ASSERT_NO_FATAL_FAILURE(settle());
+        EXPECT_EQ(manager.AmbientBedCount(), 1u);
+        manager.SetAmbientBedTarget("track", 0.8f);
+        ASSERT_NO_FATAL_FAILURE(settle());
+        EXPECT_EQ(manager.AmbientBedCount(), 2u);
+        manager.SetAmbientBedTarget("tone", 1.0f);
+        manager.SetAmbientBedTarget("track", 0.2f);
+        ASSERT_NO_FATAL_FAILURE(settle());
+        EXPECT_EQ(manager.AmbientBedCount(), 2u);
+        manager.SetAmbientBedTarget("tone", 0.0f);
+        manager.ReleaseAmbientBed("track");
+        ASSERT_NO_FATAL_FAILURE(settle());
+        EXPECT_EQ(manager.AmbientBedCount(), 0u);
+    };
+    ASSERT_NO_FATAL_FAILURE(storm());
+    const auto after_first = harness.Resources();
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        ASSERT_NO_FATAL_FAILURE(storm());
+    }
+    const auto after_more = harness.Resources();
+    EXPECT_EQ(after_more.voices, after_first.voices);
+    EXPECT_EQ(after_more.nodes, after_first.nodes);
+    EXPECT_EQ(after_more.files, after_first.files);
+    EXPECT_EQ(after_more.allocations, after_first.allocations);
+}
+
 TEST_F(HeadlessAudioTest, DecodesEveryRateAndLayoutThroughTheRoomToStereo) {
     for (const auto rate : {22050u, 44100u, 48000u, 96000u}) {
         SCOPED_TRACE(rate);
