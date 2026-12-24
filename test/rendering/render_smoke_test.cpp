@@ -3979,6 +3979,114 @@ TEST(RenderSmokeTest, TaauSkyKeepsCurrentColorWhileDistantGeometryAccumulates) {
     glDeleteProgram(program);
 }
 
+// #2939: jitter moves the sample by up to a pixel, so a slope stores a different
+// depth for the same surface. History must survive that and still be refused where
+// another surface was seen last frame.
+TEST(RenderSmokeTest, TaauKeepsHistoryOnSlopesUnderJitterAndRejectsNewSurfaces) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const GLuint program = LinkProgram({"taau_resolve", "ssao.vert", "taau_resolve.frag"});
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    glUseProgram(program);
+    const char* samplers[] = {
+        "u_current", "u_history", "u_motion", "u_sceneDepth", "u_composition"};
+    for (int unit = 0; unit < 5; ++unit)
+        glUniform1i(glGetUniformLocation(program, samplers[unit]), unit);
+    // An odd height puts the probed row on texel centres.
+    constexpr int width = FullscreenFloatProbe::width;
+    constexpr int height = 33;
+    glUniform2f(glGetUniformLocation(program, "u_texel"), 1.0f / width, 1.0f / height);
+    glUniform1f(glGetUniformLocation(program, "u_blend"), 0.9f);
+    glUniform1f(glGetUniformLocation(program, "u_sharpness"), 0.0f);
+    glUniform1i(glGetUniformLocation(program, "u_history_valid"), 1);
+    SetMat4Identity(program, "u_previousClip");
+    // Color mode runs without the reactive and disocclusion masks.
+    glUniform1i(glGetUniformLocation(program, "u_masked"), 0);
+    const std::vector<glm::vec4> zero(static_cast<std::size_t>(width * height), glm::vec4(0.0f));
+    probe.texture(2, zero, height);
+    probe.texture(4, zero, height);
+    std::vector<glm::vec4> current;
+    current.reserve(width);
+    for (int x = 0; x < width; ++x)
+        current.emplace_back(x % 2 == 0 ? 0.25f : 0.75f);
+
+    // Reversed-Z depth is near/distance, linear across a plane. Slopes are the
+    // relative change per pixel at 1080p with a 70 degree view.
+    constexpr float pixel = 0.0013f;
+    struct Plane {
+        const char* name;
+        float distance;
+        glm::vec2 slope;
+    };
+    const Plane planes[] = {
+        {"facing wall", 10.0f, {0.0f, 0.0f}},
+        {"45 degree wall", 10.0f, {pixel, 0.0f}},
+        {"far 45 degree wall", 900.0f, {-pixel, 0.0f}},
+        // Eye at 1.7 m, floor seen 10 m and 30 m ahead.
+        {"near floor", 10.0f, {0.0f, -pixel * 10.0f / 1.7f}},
+        {"far floor", 30.0f, {0.0f, -pixel * 30.0f / 1.7f}},
+    };
+    // Columns left of `edge` belong to an object at half the plane's distance.
+    const auto depth = [&](const Plane& plane, glm::vec2 jitter, int edge) {
+        std::vector<glm::vec4> pixels;
+        pixels.reserve(zero.size());
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const glm::vec2 at = glm::vec2(x - width / 2, y - height / 2) + jitter;
+                const float z = 0.1f / plane.distance * (1.0f + glm::dot(at, plane.slope));
+                pixels.emplace_back(x < edge ? 0.2f / plane.distance : z);
+            }
+        return pixels;
+    };
+    const glm::vec2 jitters[] = {{0.5f, 0.5f}, {-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.25f, 0.4f}};
+    for (const int mode : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_resolveMode"), mode);
+        // Color mode reads the depth history; mask mode reads the history alpha.
+        glUniform1i(glGetUniformLocation(program, "u_historyDepth"), 5);
+        const auto accepted =
+            [&](const Plane& plane, glm::vec2 before, glm::vec2 now, int was, int is) {
+                const auto previous = depth(plane, before, was);
+                probe.texture(5, previous, height);
+                if (mode == 0) {
+                    probe.texture(0, current);
+                    probe.texture(1, {glm::vec4(0.5f)});
+                } else {
+                    std::vector<glm::vec4> metadata;
+                    metadata.reserve(previous.size());
+                    for (const auto& texel : previous)
+                        metadata.emplace_back(
+                            glm::unpackHalf2x16(glm::packHalf2x16(glm::vec2(texel.r, 0.0f))).x);
+                    probe.texture(1, metadata, height);
+                }
+                probe.texture(3, depth(plane, now, is), height);
+                const auto pixels = probe.draw();
+                std::array<bool, FullscreenFloatProbe::width> kept{};
+                for (std::size_t x = 0; x < kept.size(); ++x)
+                    kept[x] = mode == 0 ? std::abs(pixels[x].r - current[x].r) > 0.1f
+                                        : pixels[x].r == 0.0f;
+                return kept;
+            };
+        for (const Plane& plane : planes)
+            for (const auto before : jitters)
+                for (const auto now : jitters) {
+                    SCOPED_TRACE(std::string(plane.name) + " mode " + std::to_string(mode));
+                    const auto still = accepted(plane, before, now, 0, 0);
+                    EXPECT_GE(std::count(still.begin(), still.end(), true), width - 1);
+                    // The object leaves four columns, then enters four columns.
+                    const auto revealed = accepted(plane, before, now, 16, 12);
+                    const auto hidden = accepted(plane, before, now, 12, 16);
+                    for (std::size_t x = 0; x < still.size(); ++x) {
+                        const bool changed = x >= 12 && x < 16;
+                        EXPECT_EQ(revealed[x], !changed) << "revealed column " << x;
+                        EXPECT_EQ(hidden[x], !changed) << "hidden column " << x;
+                    }
+                }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
