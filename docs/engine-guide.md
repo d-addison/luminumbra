@@ -475,7 +475,7 @@ input to `Restore` is untrusted: its version, sizes, order and digest are checke
 A module codec has a version, a maximum size and two callbacks. The receiving session
 must register the same modules with the same tasks and codec versions before `Restore`.
 
-#### Joining a running session {#session-join}
+#### Joining and rejoining a running session {#session-join}
 
 `Net::SessionJoinHost` admits a first-time player while the host keeps ticking.
 `Net::SessionJoinClient` is the other end. Each fixed tick the host calls `Poll`,
@@ -494,6 +494,26 @@ must register the same modules with the same tasks and codec versions before `Re
 An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
+
+A player that is lost after its activation keeps its avatar and its place for
+`reserve_ticks` (five minutes at 30 Hz). One tick record suspends the avatar, which then has
+neutral input. To return, the client starts with `SessionResume` from `resume()`:
+
+- The credential proves who the player is. An unknown player and a wrong credential get the
+  same refusal. A return replaces a connection that the host still believes in.
+- When the host still has the missed tick records, the player continues its own world.
+  Otherwise, or when its hash differs, it gets a new checkpoint.
+- After a matching hash, one tick record resumes the same avatar with a new epoch. The host
+  drops input from an older epoch. Discard local predictions when `epoch()` changes.
+
+`Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
+
+The credential is a bearer secret. Keep it out of logs. A transport without encryption, such
+as `TcpTransport`, sends it in the clear. The host keeps memberships in memory only, so a
+player cannot return after the host restarts. A player lost before its activation joins again
+as a new player.
+
+`LockstepSession` between two established peers is unchanged and does not use this protocol.
 
 The caller supplies the `spawn` hook and must check streamed terrain there. The dedicated
 server and the client application do not use these classes yet.

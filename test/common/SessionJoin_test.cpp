@@ -201,12 +201,30 @@ protected:
                     }});
     }
 
-    Client& Join(LinkFaults faults = {}, std::uint64_t fingerprint = kFingerprint) {
+    // The player returns with the world it had when the connection broke.
+    Client& Return(const Client& old,
+                   std::optional<SessionResume> resume,
+                   LinkFaults faults = {},
+                   std::uint64_t fingerprint = kFingerprint) {
+        auto& client = Join(faults, fingerprint, std::move(resume));
+        client.world = old.world;
+        return client;
+    }
+    Client& Return(const Client& old, LinkFaults faults = {}) {
+        return Return(old, old.join->resume(), faults);
+    }
+    static void Break(Client& client) {
+        client.link->open[1] = false;
+    }
+    Client& Join(LinkFaults faults = {},
+                 std::uint64_t fingerprint = kFingerprint,
+                 std::optional<SessionResume> resume = std::nullopt) {
         auto& client = *clients.emplace_back(std::make_unique<Client>());
         client.link = std::make_shared<LinkState>();
         client.link->faults = faults;
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
+        settings.resume = std::move(resume);
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
         EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(client.link, 0)));
@@ -263,6 +281,14 @@ protected:
         EXPECT_EQ(status.joining, 0u);
         EXPECT_EQ(status.in_world, 0u);
         EXPECT_EQ(status.checkpoints, 0u);
+    }
+    // One avatar, created once, whose events alternate as they must.
+    void ExpectOneAvatar(std::uint64_t player, int returns) const {
+        EXPECT_EQ(Count(SessionEventKind::Activate, player), 1);
+        EXPECT_EQ(Count(SessionEventKind::Suspend, player), returns);
+        EXPECT_EQ(Count(SessionEventKind::Resume, player), returns);
+        EXPECT_EQ(Count(SessionEventKind::Depart, player), 0);
+        EXPECT_EQ(world.avatars.at(player).epoch, static_cast<std::uint32_t>(returns + 1));
     }
 };
 
@@ -353,7 +379,7 @@ TEST_F(SessionJoinTest, LimitsConcurrentTransfersAndOpenConnections) {
 
     // A connection that says nothing is closed.
     EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(extra, 0)));
-    ASSERT_NO_FATAL_FAILURE(Steps(121));
+    ASSERT_NO_FATAL_FAILURE(Steps(160));
     EXPECT_FALSE(extra->open[0]);
     EXPECT_EQ(host->status().connections, 0u);
 }
@@ -487,6 +513,257 @@ TEST_F(SessionJoinTest, InputIsHeldBrieflyAndStaleInputIsDropped) {
     EXPECT_EQ(host->status().ignored_inputs, 2u);
 }
 
+TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
+    Start();
+    auto* client = &Join({.latency = 2});
+    client->input = 5;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    const auto secret = client->join->resume()->credential;
+    for (int round = 1; round <= 5; ++round) {
+        SCOPED_TRACE(round);
+        Break(*client);
+        ASSERT_NO_FATAL_FAILURE(Steps(20 + round));
+        EXPECT_TRUE(Failed(*client));
+        EXPECT_TRUE(world.avatars.at(2).suspended);
+        EXPECT_EQ(host->status().suspended, 1u);
+        const auto place = world.avatars.at(2).place;
+        ASSERT_NO_FATAL_FAILURE(Steps(10));
+        EXPECT_EQ(world.avatars.at(2).place, place) << "a lost player has neutral input";
+
+        client = &Return(*client, {.latency = 2});
+        client->input = 5;
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
+        EXPECT_EQ(client->player(), 2u);
+        EXPECT_EQ(client->restores, 0);
+        EXPECT_EQ(client->join->epoch(), static_cast<std::uint32_t>(round + 1));
+        ASSERT_NO_FATAL_FAILURE(Steps(30));
+        EXPECT_NE(world.avatars.at(2).place, place);
+        ExpectOneAvatar(2, round);
+        ExpectSame(*client);
+        EXPECT_EQ(client->join->resume()->credential, secret);
+    }
+    EXPECT_EQ(checkpoints, 1);
+    EXPECT_EQ(host->status().suspended, 0u);
+}
+
+TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
+    config.limits.history_ticks = 60;
+    Start();
+    auto& client = Join();
+    client.input = 5;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(100));
+    const auto place = world.avatars.at(2).place;
+    auto& expired = Return(client);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(expired); }));
+    EXPECT_EQ(expired.restores, 1);
+    EXPECT_EQ(expired.world.avatars.at(2).place, place);
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    ExpectOneAvatar(2, 1);
+    ExpectSame(expired);
+
+    // A process that lost its world only has its credential.
+    Break(expired);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto resume = expired.join->resume();
+    ASSERT_TRUE(resume);
+    resume->completed_tick = resume->completed_hash = 0;
+    auto& empty = Return(expired, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(empty); }));
+    EXPECT_EQ(empty.restores, 1);
+
+    // A tick that the host has not reached is not believed.
+    Break(empty);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    resume->completed_tick = world.tick + 1000;
+    auto& ahead = Return(empty, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(ahead); }));
+    EXPECT_EQ(ahead.restores, 1);
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    ExpectOneAvatar(2, 3);
+    ExpectSame(ahead);
+}
+
+// The world a player kept is wrong, with and without a hash that says so at once.
+TEST_F(SessionJoinTest, ReturningPlayerWithAnotherWorldGetsACheckpoint) {
+    for (const bool hashed : {true, false}) {
+        SCOPED_TRACE(hashed);
+        clients.clear();
+        events.clear();
+        world.avatars = {{1, {}}};
+        config.completed_tick = world.tick;
+        Start();
+        auto& client = Join();
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+        ASSERT_NO_FATAL_FAILURE(
+            Until([&] { return (client.join->resume()->completed_hash != 0) == hashed; }));
+        Break(client);
+        ++client.world.mixed;
+        auto resume = client.join->resume();
+        if (hashed)
+            resume->completed_hash = client.world.Hash();
+        auto& back = Return(client, resume);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+        EXPECT_EQ(back.restores, 1);
+        ASSERT_NO_FATAL_FAILURE(Steps(30));
+        ExpectOneAvatar(2, 1);
+        ExpectSame(back);
+    }
+}
+
+TEST_F(SessionJoinTest, LossAndReorderingOnlyDelayAReturn) {
+    config.limits.resend_ticks = 6;
+    Start();
+    auto* client = &Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
+    for (std::uint64_t seed = 1; seed <= 12; ++seed) {
+        SCOPED_TRACE(seed);
+        Break(*client);
+        ASSERT_NO_FATAL_FAILURE(Steps(10));
+        client = &Return(*client, {.latency = 2, .jitter = 5, .drop_one_in = 5, .seed = seed});
+        client->input = 3;
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
+        ASSERT_NO_FATAL_FAILURE(Steps(60));
+        EXPECT_TRUE(Active(*client));
+        ExpectOneAvatar(2, static_cast<int>(seed));
+        ExpectSame(*client);
+    }
+}
+
+TEST_F(SessionJoinTest, WrongCredentialsAndConfigurationsCannotReturn) {
+    config.limits.players = 2;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    const auto good = *client.join->resume();
+    auto wrong = good, unknown = good, blank = good;
+    wrong.credential[31] ^= 1;
+    unknown.player = 77;
+    blank.player = 78;
+    blank.credential = {};
+    std::vector<Client*> refused;
+    for (const auto& resume : {wrong, unknown, blank})
+        refused.push_back(&Return(client, resume));
+    auto& other = Return(client, good, {}, kFingerprint + 1);
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    for (const auto* attempt : refused)
+        EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::Credential);
+    EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Incompatible);
+    EXPECT_TRUE(Active(client)) << "a failed attempt must not touch the real player";
+    ExpectOneAvatar(2, 0);
+
+    // A lost player keeps its place against new players.
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& late = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
+    EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Full);
+    auto& back = Return(client);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    ExpectOneAvatar(2, 1);
+}
+
+TEST_F(SessionJoinTest, ReturnReplacesAConnectionTheHostStillBelievesIn) {
+    Start();
+    auto& client = Join();
+    client.input = 9;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    auto& back = Return(client);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_TRUE(Failed(client));
+    ExpectOneAvatar(2, 1);
+
+    // Input from before the return is stale, whatever its sequence number.
+    const auto place = world.avatars.at(2).place;
+    LinkEnd raw(back.link, 1);
+    ASSERT_TRUE(raw.SendFrame(EncodeSessionInput({1, 5000, {9}})));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    EXPECT_EQ(world.avatars.at(2).place, place);
+    EXPECT_EQ(host->status().ignored_inputs, 1u);
+    ExpectSame(back);
+}
+
+TEST_F(SessionJoinTest, InterruptedReturnsKeepTheAvatarUntilTheTimeIsOver) {
+    config.limits.reserve_ticks = 600;
+    config.limits.history_ticks = 20;
+    checkpoint_delay = 4;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(40));
+    const auto resume = client.join->resume();
+    using Phase = SessionJoinPhase;
+    for (const auto stage : {Phase::Requesting, Phase::Transferring, Phase::CatchingUp}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        auto& attempt = Return(client, resume, {.latency = 1});
+        ASSERT_NO_FATAL_FAILURE(Step());
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return attempt.join->phase() == stage; }));
+        Break(attempt);
+        ASSERT_NO_FATAL_FAILURE(Steps(10));
+        EXPECT_EQ(host->status().joining, 0u);
+        EXPECT_EQ(host->status().checkpoints, 0u);
+        EXPECT_EQ(world.avatars.size(), 2u);
+        EXPECT_EQ(Count(SessionEventKind::Suspend, 2), 1);
+        EXPECT_EQ(Count(SessionEventKind::Resume, 2), 0);
+    }
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Count(SessionEventKind::Depart, 2) == 1; }, 600));
+    EXPECT_EQ(world.avatars.size(), 1u);
+    EXPECT_EQ(host->status().in_world, 0u);
+    auto& late = Return(client, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
+    EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Credential);
+}
+
+TEST_F(SessionJoinTest, OnlyALostPlayerIsKept) {
+    Start();
+    auto& leaves = Join({.latency = 2});
+    auto& removed = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(leaves) && Active(removed); }));
+    leaves.join->Leave();
+    EXPECT_FALSE(leaves.join->resume());
+    host->Remove(removed.player());
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    EXPECT_TRUE(Failed(leaves));
+    EXPECT_TRUE(Failed(removed));
+    EXPECT_EQ(world.avatars.size(), 1u);
+    auto& back = Return(removed);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(back); }));
+    EXPECT_EQ(back.join->refusal(), SessionJoinRefusal::Credential);
+
+    // A silent player and one whose world goes wrong are lost, not removed.
+    auto& silent = Join();
+    auto& diverged = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(silent) && Active(diverged); }));
+    silent.link->silent = true;
+    diverged.corrupt = true;
+    ASSERT_NO_FATAL_FAILURE(Steps(200));
+    EXPECT_EQ(diverged.join->refusal(), SessionJoinRefusal::Diverged);
+    EXPECT_EQ(host->status().suspended, 2u);
+    EXPECT_EQ(world.avatars.size(), 3u);
+    auto& mended = Return(diverged);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(mended); }));
+    EXPECT_EQ(mended.restores, 1);
+    ExpectOneAvatar(diverged.player(), 1);
+
+    config.limits.reserve_ticks = 0;
+    config.completed_tick = world.tick;
+    world.avatars = {{1, {}}};
+    Start();
+    clients.clear();
+    events.clear();
+    auto& kept = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(kept); }));
+    Break(kept);
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    EXPECT_EQ(world.avatars.size(), 1u);
+}
+
 // A client's memory follows the bytes that arrived, not the length the host announced.
 TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
     const auto run = [](const auto& talk) {
@@ -526,6 +803,10 @@ TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol) << "wrong digest";
     EXPECT_EQ(client->restores, 0);
     accept.checkpoint_bytes = 5001;
+    client = run([&](LinkEnd& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
+    EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
+    // Nothing to continue: this client never had a world.
+    accept.checkpoint_bytes = accept.piece_bytes = 0;
     client = run([&](LinkEnd& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
     client = run([](LinkEnd& peer) { (void)peer.SendFrame({0x7F, 0, 0}); });

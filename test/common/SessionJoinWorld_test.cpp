@@ -191,23 +191,29 @@ struct Host {
 };
 
 struct Joiner {
+    // Outlives world, whose module state can point into its roster.
+    std::unique_ptr<Joiner> previous;
     SessionRoster roster;
     std::unique_ptr<RestoredCheckpointWorld> world;
     std::unique_ptr<SessionJoinClient> join;
     std::string error;
     Trace trace;
+    int restores = 0;
 
     void Start(std::shared_ptr<ILockstepTransport> link,
                std::function<std::unique_ptr<GameSession>()> fresh,
-               const std::filesystem::path& scratch) {
+               const std::filesystem::path& scratch,
+               std::optional<SessionResume> resume = std::nullopt) {
         SessionJoinClientConfig config;
         config.fingerprint = kFingerprint;
+        config.resume = std::move(resume);
         join = std::make_unique<SessionJoinClient>(
             std::move(link),
             config,
             SessionJoinClientHooks{
                 .restore =
                     [this, fresh, scratch](std::uint64_t tick, const std::string& bytes) {
+                        ++restores;
                         RuntimeCheckpointReport report;
                         world = RuntimeCheckpoint::Restore(bytes, fresh(), scratch, report);
                         error = report.error;
@@ -297,6 +303,79 @@ TEST_F(SessionJoinWorldTest, FirstPlayersJoinAWetEditedWorldThatKeepsRunning) {
     ASSERT_TRUE(joiners[1]->active());
     ExpectSameTrace(host.trace, joiners[1]->trace);
     EXPECT_GE(joiners[1]->trace.rbegin()->first + 16, host.trace.rbegin()->first);
+}
+
+// A player is lost and comes back twice: once with the world it had, once with nothing.
+TEST_F(SessionJoinWorldTest, ReturningPlayerGetsItsAvatarBack) {
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.Start(Fresh(host.roster)));
+    std::shared_ptr<Support::LinkState> link;
+    std::unique_ptr<Joiner> joiner;
+    const auto connect = [&](std::unique_ptr<Joiner> next, std::optional<SessionResume> resume) {
+        joiner = std::move(next);
+        link = std::make_shared<Support::LinkState>();
+        joiner->Start(
+            std::make_shared<Support::LinkEnd>(link, 1),
+            [this, roster = &joiner->roster] { return Fresh(*roster); },
+            root.path(),
+            std::move(resume));
+        ASSERT_TRUE(host.join->AddConnection(std::make_shared<Support::LinkEnd>(link, 0)));
+    };
+    const auto steps = [&](int count, const auto& done) {
+        for (int i = 0; i < count && !done(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(host.Step());
+            link->Advance();
+            joiner->Step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto never = [] {
+        return false;
+    };
+    const auto active = [&] {
+        return joiner->active();
+    };
+    ASSERT_NO_FATAL_FAILURE(connect(std::make_unique<Joiner>(), std::nullopt));
+    ASSERT_NO_FATAL_FAILURE(steps(5000, active));
+    ASSERT_TRUE(joiner->active()) << joiner->error;
+    ASSERT_NO_FATAL_FAILURE(steps(40, never));
+
+    for (const bool keeps_world : {true, false}) {
+        SCOPED_TRACE(keeps_world);
+        link->open[1] = false;
+        ASSERT_NO_FATAL_FAILURE(steps(40, never));
+        ASSERT_EQ(host.avatars.size(), 2u);
+        ASSERT_NE(host.roster.Find(2), nullptr);
+        EXPECT_TRUE(host.roster.Find(2)->suspended);
+        auto resume = joiner->join->resume();
+        ASSERT_TRUE(resume);
+        auto next = std::make_unique<Joiner>();
+        if (keeps_world) {
+            std::string players;
+            joiner->roster.Capture(players);
+            ASSERT_TRUE(next->roster.Restore(players));
+            // The old world refers to the old roster, so only its owner moves.
+            next->world = std::move(joiner->world);
+            next->previous = std::move(joiner);
+        } else {
+            resume->completed_tick = resume->completed_hash = 0;
+        }
+        ASSERT_NO_FATAL_FAILURE(connect(std::move(next), resume));
+        ASSERT_NO_FATAL_FAILURE(steps(5000, active));
+        ASSERT_TRUE(joiner->active())
+            << joiner->error << DescribeSessionJoinRefusal(joiner->join->refusal());
+        ASSERT_NO_FATAL_FAILURE(steps(40, never));
+        EXPECT_EQ(joiner->restores, keeps_world ? 0 : 1);
+        EXPECT_EQ(joiner->join->player(), 2u);
+        EXPECT_FALSE(host.roster.Find(2)->suspended);
+        EXPECT_EQ(host.avatars.size(), 2u);
+        ExpectSameTrace(host.trace, joiner->trace);
+        EXPECT_GE(joiner->trace.rbegin()->first + 16, host.trace.rbegin()->first);
+    }
+    EXPECT_EQ(host.Count(SessionEventKind::Activate), 1);
+    EXPECT_EQ(host.Count(SessionEventKind::Suspend), 2);
+    EXPECT_EQ(host.Count(SessionEventKind::Resume), 2);
+    EXPECT_EQ(host.Count(SessionEventKind::Depart), 0);
 }
 
 TEST_F(SessionJoinWorldTest, RosterRefusesEventsThatDoNotFit) {
@@ -391,7 +470,15 @@ TEST_F(SessionJoinWorldTest, JoinsOverTcp) {
     if (role != "host") {
         auto link = std::make_shared<TcpTransport>();
         ASSERT_TRUE(link->Connect("127.0.0.1", static_cast<std::uint16_t>(port), 5000));
-        joiner.Start(link, [&] { return Fresh(joiner.roster); }, root.path());
+        joiner.Start(
+            link,
+            [&] {
+                // The process dies here, in the middle of its join.
+                if (role == "abort")
+                    std::_Exit(0);
+                return Fresh(joiner.roster);
+            },
+            root.path());
     }
     std::uint64_t joined_at = 0;
     bool done = false;
@@ -409,9 +496,6 @@ TEST_F(SessionJoinWorldTest, JoinsOverTcp) {
             joiner.Step();
             ASSERT_NE(joiner.join->phase(), SessionJoinPhase::Failed)
                 << joiner.error << DescribeSessionJoinRefusal(joiner.join->refusal());
-            // The process dies here, in the middle of its join.
-            if (role == "abort" && joiner.join->staged_bytes() != 0)
-                std::_Exit(0);
             if (joiner.active() && joined_at == 0)
                 joined_at = joiner.join->completed_tick();
             done = joined_at != 0 && joiner.join->completed_tick() >= joined_at + 60;
@@ -421,6 +505,13 @@ TEST_F(SessionJoinWorldTest, JoinsOverTcp) {
     ASSERT_TRUE(done) << "out of time as " << role;
     if (role != "host") {
         joiner.join->Leave();
+        while (joiner.join->phase() != SessionJoinPhase::Failed &&
+               std::chrono::steady_clock::now() < deadline) {
+            if (hosts)
+                ASSERT_NO_FATAL_FAILURE(host.Step());
+            joiner.Step();
+            std::this_thread::sleep_for(5ms);
+        }
         if (role == "join")
             WriteTrace(joiner.trace, "joined.txt");
     }

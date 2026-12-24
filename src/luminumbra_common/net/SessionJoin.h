@@ -1,9 +1,12 @@
 #pragma once
 
-// Admits first-time players to a running session. Every world, host and client, applies
-// the same tick records. A joiner restores a checkpoint and replays the records since it
-// in its own process. The host then puts an Activate event into one tick record, so the
-// avatar appears in every world at the same tick. The host never waits for a joiner.
+// Admits first-time and returning players to a running session. Every world, host and client,
+// applies the same tick records. A joiner restores a checkpoint and replays the records since it in
+// its own process. The host then puts an Activate event into one tick record, so the avatar appears
+// in every world at the same tick. The host never waits for a joiner.
+//
+// A player that is lost keeps its avatar, with neutral input, for a limited time. It comes
+// back with its credential, catches up, proves its hash and gets the same avatar again.
 //
 // Single-threaded: call each object from the thread that steps its world. Protocol and
 // content admission (ReplicationAdmission) can wrap the transports passed in here.
@@ -46,6 +49,10 @@ struct SessionJoinLimits {
     std::uint64_t stall_ticks = 300;
     std::uint64_t join_ticks = 5400;
     std::uint64_t input_hold_ticks = 15;
+    // How long a lost player keeps its avatar and its place. Zero keeps nothing.
+    std::uint64_t reserve_ticks = 9000;
+    // How long a refused connection stays open so that its peer can read the reason.
+    std::uint64_t close_ticks = 30;
 };
 
 struct JoinCheckpoint {
@@ -82,6 +89,8 @@ struct SessionJoinStatus {
     std::size_t joining = 0;
     // Avatars created through this host that are still in the world.
     std::size_t in_world = 0;
+    // Those among them that wait for their player to return.
+    std::size_t suspended = 0;
     std::size_t history_ticks = 0;
     std::size_t history_bytes = 0;
     // Distinct checkpoints still held for a transfer.
@@ -145,6 +154,10 @@ private:
         bool in_world = false;
         bool driven = false;
         bool departing = false;
+        // The player is lost. The Suspend event is due, or every world has applied it.
+        bool suspending = false;
+        bool suspended = false;
+        std::uint64_t lost = 0;
         std::uint32_t epoch = 0;
         std::uint32_t sequence = 0;
         std::vector<std::uint8_t> input;
@@ -158,10 +171,16 @@ private:
     using Members = std::map<std::uint64_t, Member>;
 
     void Admit(Connection& connection, const SessionJoinRequest& request);
+    void Readmit(Connection& connection, const SessionJoinRequest& request);
+    void Attach(Member& member, Connection& connection);
     void Receive(Member& member);
     [[nodiscard]] bool Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why);
-    void Refuse(ILockstepTransport& link, SessionJoinRefusal reason);
+    void Refuse(std::shared_ptr<ILockstepTransport> link, SessionJoinRefusal reason);
+    // Ends the membership. Lose only ends the connection of a player with an avatar.
     void Drop(Member& member, SessionJoinRefusal reason);
+    void Lose(Member& member, SessionJoinRefusal reason);
+    void Detach(Member& member, SessionJoinRefusal reason);
+    void StartReplay(std::uint64_t player, Member& member, std::uint64_t completed);
     void ServeCheckpoints();
     void StartTransfer(std::uint64_t player, Member& member, const JoinCheckpoint& source);
     void Restart(Member& member);
@@ -178,6 +197,7 @@ private:
     bool m_open = false;
     SessionTickRecord m_record;
     std::vector<Connection> m_connections;
+    std::vector<Connection> m_closing;
     Members m_members;
     std::deque<History> m_history;
     std::size_t m_historyBytes = 0;
@@ -201,8 +221,21 @@ struct SessionJoinClientHooks {
         apply;
 };
 
+// What a player needs to return to its avatar. The credential is a secret.
+struct SessionResume {
+    std::uint64_t player = 0;
+    SessionCredential credential{};
+    // The last tick of the world that the player still has. Zero asks for a checkpoint.
+    std::uint64_t completed_tick = 0;
+    // Authority hash after that tick. Zero when the host did not ask for one there.
+    std::uint64_t completed_hash = 0;
+};
+
 struct SessionJoinClientConfig {
     std::uint64_t fingerprint = 0;
+    // Set for a return. apply then continues the player's own world when the host still has
+    // the records it missed. Otherwise restore replaces that world.
+    std::optional<SessionResume> resume;
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     // Records applied per Poll. More than one lets a joiner catch up.
     std::size_t ticks_per_poll = 8;
@@ -218,6 +251,8 @@ enum class SessionJoinPhase {
     Restoring,
     CatchingUp,
     Active,
+    // Tells the host. Keep polling until Failed, or the host may only see a lost player.
+    Leaving,
     Failed,
 };
 
@@ -231,7 +266,8 @@ public:
     // False unless the player's avatar is active. The host repeats the newest input for a
     // short time, then uses neutral input.
     bool SendInput(std::span<const std::uint8_t> bytes);
-    // Gives up the join, or leaves the session.
+    // Gives up the join, or leaves the session for good. To return later, close the
+    // transport instead.
     void Leave();
 
     [[nodiscard]] SessionJoinPhase phase() const {
@@ -246,6 +282,13 @@ public:
     [[nodiscard]] std::uint64_t completed_tick() const {
         return m_completed;
     }
+    // Zero without an active avatar. A new value makes every prediction and every input
+    // from before it stale.
+    [[nodiscard]] std::uint32_t epoch() const {
+        return m_epoch;
+    }
+    // Empty until the host has accepted the player, and after Leave.
+    [[nodiscard]] std::optional<SessionResume> resume() const;
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
     }
@@ -272,6 +315,9 @@ private:
     std::map<std::uint32_t, std::vector<std::uint8_t>> m_early;
     std::map<std::uint64_t, SessionTickFrame> m_ticks;
     std::uint64_t m_completed = 0;
+    // The caller has a world at m_completed.
+    bool m_hasWorld = false;
+    bool m_left = false;
     std::optional<SessionTickAck> m_verified;
     std::uint32_t m_epoch = 0;
     std::uint32_t m_sequence = 0;
