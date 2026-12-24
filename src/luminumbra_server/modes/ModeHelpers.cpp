@@ -107,6 +107,14 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_ERROR("Content pack refused: {}", e.what());
         return hello;
     }
+    std::string package_error;
+    const auto packages =
+        Luminumbra::world::ScriptPackages::Load(options.packages_path, package_error);
+    if (!packages) {
+        LUMINUMBRA_CORE_ERROR("Script packages refused: {}", package_error);
+        return hello;
+    }
+    hello.protocol.packages = packages->identities();
     Luminumbra::world::GameSession session;
     if (!ConfigureRuntimeSession(options, session))
         return hello;
@@ -138,6 +146,7 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
 Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOptions& options) {
     Luminumbra::Server::ServerWorldRunnerConfig config;
     config.root_path = options.root;
+    config.packages_path = options.packages_path;
     config.systems_config_override = options.systems_config_override;
     config.preset_json_override = options.preset_json_override;
     config.weather_schedule = options.weather_schedule;
@@ -188,6 +197,15 @@ std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
     return {};
 }
 
+std::string ReplayPackageRefusal(const ServerCliOptions& options,
+                                 const Luminumbra::Replay::ReplayHeader& header) {
+    std::string error;
+    const auto packages = Luminumbra::world::ScriptPackages::Load(options.packages_path, error);
+    return packages ? luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(),
+                                                                        header.packages)
+                    : "Script packages refused: " + error;
+}
+
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
                        const Luminumbra::Replay::ReplayHeader& header,
@@ -196,7 +214,8 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
     using Luminumbra::world::TerrainPresetUse;
     if (refusal)
         *refusal = Luminumbra::Replay::ConfigurationRefusal::IncompatibleConfiguration;
-    if (!ScheduledWorkloadRefusal(options, header).empty())
+    if (!ScheduledWorkloadRefusal(options, header).empty() ||
+        !ReplayPackageRefusal(options, header).empty())
         return std::nullopt;
     // Keep the new-world 4 KiB seed bound before hashing or replacing the input.
     if (header.seed_string.size() > Luminumbra::Persistence::SavedInputLimits::kWorldSeedBytes)
@@ -205,6 +224,7 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
         return std::nullopt;
     Luminumbra::Server::ServerWorldRunnerConfig config;
     config.root_path = options.root;
+    config.packages_path = options.packages_path;
     config.seed = header.seed_string;
     if ((header.seed >> 32) == (Luminumbra::Replay::kResolvedSeedTag >> 32)) {
         config.seed = std::to_string(static_cast<std::uint32_t>(header.seed));

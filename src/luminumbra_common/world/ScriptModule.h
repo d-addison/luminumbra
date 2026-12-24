@@ -51,6 +51,7 @@ struct PackageScript {
 struct ScriptPackage {
     // [a-z0-9_.:-].
     std::string id;
+    std::string version = {};
     // The only simulation values that its scripts can read or change.
     std::vector<ComponentDeclaration> components = {};
     std::vector<PackageScript> scripts = {};
@@ -83,6 +84,18 @@ public:
     // in one session at a time, while it is registered.
     [[nodiscard]] SessionModule Module();
 
+    // SHA-256 of everything in the package that can change the simulation, as lower-case hex.
+    // Formatting and key order in the package's JSON files do not count.
+    [[nodiscard]] const std::string& content_hash() const noexcept {
+        return m_content_hash;
+    }
+    // Its first 64 bits, which joining peers compare. Never zero.
+    [[nodiscard]] std::uint64_t content_digest() const noexcept;
+    // Every session component that Module() registers, in id order.
+    [[nodiscard]] std::vector<std::string> component_ids() const;
+    // The most that a save can need for this package's components.
+    [[nodiscard]] std::size_t max_saved_bytes() const noexcept;
+
     // nullptr if the package does not declare it.
     [[nodiscard]] DeclaredComponent* Component(std::string_view id) noexcept;
     // Ticks in a row in which the script's task failed. Zero for an unknown script.
@@ -105,6 +118,8 @@ private:
 
     explicit ScriptModule(ScriptPackage package);
 
+    [[nodiscard]] bool HasTasks() const noexcept;
+
     [[nodiscard]] scripting::BoundedScriptResult Run(const Script& script,
                                                      const std::string& function,
                                                      std::span<const std::int64_t> arguments,
@@ -123,6 +138,7 @@ private:
     DecodeFailures(void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept;
 
     std::string m_id;
+    std::string m_content_hash;
     scripting::BoundedScriptLimits m_limits;
     std::vector<std::unique_ptr<DeclaredComponent>> m_components;
     // Ascending by id. Neither vector changes after construction, so addresses stay valid.

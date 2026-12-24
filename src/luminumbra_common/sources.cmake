@@ -110,6 +110,7 @@ set(COMMON_ENGINE_SOURCES
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/PackageIdentity.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModArchive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModSignature.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
@@ -268,6 +269,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp

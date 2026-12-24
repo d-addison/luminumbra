@@ -85,12 +85,35 @@ ComponentResult ComponentRegistry::Add(std::span<const ComponentCodec> codecs) {
     std::ranges::sort(candidate, {}, &ComponentCodec::id);
     if (std::ranges::adjacent_find(candidate, {}, &ComponentCodec::id) != candidate.end())
         return ComponentResult::Duplicate;
+    std::size_t room = kMaxBytes;
+    for (const auto& codec : candidate) {
+        if (codec.max_record_bytes == 0)
+            continue;
+        if (room < kEnvelopeBytes || codec.max_record_bytes > room - kEnvelopeBytes)
+            return ComponentResult::LimitExceeded;
+        room -= kEnvelopeBytes + codec.max_record_bytes;
+    }
     auto leases = m_leases;
     for (const auto& codec : codecs)
         leases.emplace(codec.id, std::make_shared<const int>(0));
     m_codecs = std::move(candidate);
     m_leases = std::move(leases);
     return ComponentResult::Ok;
+}
+
+std::size_t ComponentRegistry::max_saved_bytes() const noexcept {
+    std::size_t bytes = 0;
+    for (const auto& codec : m_codecs) {
+        if (codec.max_record_bytes != 0)
+            bytes += kEnvelopeBytes + codec.max_record_bytes;
+    }
+    return bytes;
+}
+
+const ComponentCodec* ComponentRegistry::FirstUnsized() const noexcept {
+    const auto found =
+        std::ranges::find(m_codecs, std::size_t{0}, &ComponentCodec::max_record_bytes);
+    return found == m_codecs.end() ? nullptr : &*found;
 }
 
 void ComponentRegistry::Remove(std::string_view id) {

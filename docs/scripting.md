@@ -56,7 +56,8 @@ return M
 ```
 
 `ScriptModule` runs a package's scripts in a session, as described in
-[Tasks and commands](#script-tasks). Nothing loads scripts from a package file yet.
+[Tasks and commands](#script-tasks). The server loads them from
+[package folders](#script-packages).
 
 ### Limits
 
@@ -175,7 +176,9 @@ succeeds. After an error or a reached limit, everything the call changed is drop
 - If a task fails, the session logs it and counts it. After 5 failures in a row the script
   is disabled: its task no longer runs and its commands are unavailable. One success resets
   the count. Counts are saved, hashed and replicated as the required component
-  `<package>.script-failures`, so all peers disable a script at the same tick.
+  `<package>.script-failures`, so all peers disable a script at the same tick. A saved count
+  belongs to the exact source of the script. If you change the source, the count starts at zero
+  when the world loads, before the first tick. An unchanged script stays disabled.
 - If a command fails, it reports the script's message. This does not count, because a
   player could otherwise disable a script with bad arguments.
 - After a host fault, the session stops, and `GetRegionSchedulerFault` names the package and
@@ -183,3 +186,59 @@ succeeds. After an error or a reached limit, everything the call changed is drop
 
 Scripts cannot create or destroy entities. They can find only the entities that have one of
 their own components or that a command names. They keep no values outside components.
+
+### Package folders {#script-packages}
+
+`--packages <folder>`, for `luminumbra_server_app` and the graphical client, loads every folder directly inside `<folder>` as
+one package, except names that start with `.`. Without the option, no package is loaded. A
+client needs the same packages as the server that it joins. A package holds:
+
+- `mod.json`, the mod manifest. Its `tier` must be `sim_script`. Its `dependencies` and
+  `load_order` decide the load order.
+- `scripts.json`, which names the other files. Paths are relative, use `/`, and cannot lead out
+  of the package.
+
+```json
+{
+  "schema": "luminumbra.script_package.v1",
+  "components": ["components/ember.json"],
+  "scripts": [
+    {
+      "id": "cool",
+      "source": "scripts/cool.luau",
+      "task": {"phase": "Behaviour", "function": "tick", "after": ["test.breeze.blow"]},
+      "commands": [
+        {
+          "name": "test.ember",
+          "description": "Lights an ember.",
+          "function": "light",
+          "arguments": [{"name": "entity", "min": 1, "max": 1000000}]
+        }
+      ]
+    }
+  ],
+  "limits": {"steps": 50000}
+}
+```
+
+`task`, its `after` and `before`, `commands`, `arguments` and `limits` are optional. A file can
+have at most 256 KiB, and `mod.json` and component files at most 64 KiB. The server does not
+start if any package is refused, and the message names it. `test/fixtures/script_packages`
+holds two small packages. `docs/schemas/script-package.v1.schema.json` describes `scripts.json`
+for editors and tools.
+
+**Save size.** A save holds at most 8 MiB for all components together. The server adds up the
+most that every loaded package can need, from `max_entities` and the fields, and refuses the
+set if it could go over. The message names the first package in load order that goes over, and
+the total. Components that a host registers in C++ share this limit: each must state its own
+size in `ComponentCodec::max_record_bytes`, or no package can load.
+
+**Playing together.** The host and every player need the same packages, in the same load order.
+Each side sends every package's id and a digest of its scripts, components, tasks, commands,
+limits and version. If they differ, the join is refused with the name of the first package that
+differs. The layout of the JSON files does not count, but every byte of a script does, also line
+endings.
+
+**Recordings.** A recording holds the ids and digests of the packages that the session ran.
+`--replay` needs the same `--packages`, and otherwise refuses with the name of the first package
+that differs.

@@ -17,6 +17,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include <cstdint>
@@ -206,6 +207,8 @@ void NetSessionCaptureAuthorityHashes(std::uint64_t tick,
 // stays free of the Net/JobSystem includes.
 struct NetworkedSessionDriver::Impl {
     Luminumbra::JobSystem host_job_system;
+    // The host runs its own copy of the client's packages. The session ends before them.
+    Luminumbra::world::ScriptPackages host_packages;
     std::unique_ptr<Luminumbra::world::GameSession> host_session;
 
     std::unique_ptr<Luminumbra::Net::LoopbackTransport> host_transport;
@@ -276,7 +279,9 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     m_impl->host_session->ApplySystemConfig(client_session->AppliedSystemConfig());
     // That configuration already holds the game's layer; only the content folders remain.
     if (!m_impl->host_session->SetGamePackage({.content_roots = client_session->ContentRoots()},
-                                              m_failure_reason))
+                                              m_failure_reason) ||
+        !Luminumbra::world::LoadScriptPackages(
+            *m_impl->host_session, config.packages_path, m_impl->host_packages, m_failure_reason))
         return false;
     if (!m_impl->host_session->CreateWorld(
             "Networked Host",
@@ -330,6 +335,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     host_cfg.system_config_identity = m_impl->host_session->SystemConfigIdentity();
     host_cfg.preset_content_hash = m_impl->host_session->PresetContentHash();
     host_cfg.protocol.rock_kit = m_impl->host_session->RockKitDigest();
+    host_cfg.protocol.packages = m_impl->host_session->PackageIdentities();
     host_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
         Luminumbra::Replay::CaptureReplayHeader(
             *m_impl->host_session,
@@ -344,6 +350,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     client_cfg.system_config_identity = client_session->SystemConfigIdentity();
     client_cfg.preset_content_hash = client_session->PresetContentHash();
     client_cfg.protocol.rock_kit = client_session->RockKitDigest();
+    client_cfg.protocol.packages = client_session->PackageIdentities();
 
     client_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
         Luminumbra::Replay::CaptureReplayHeader(

@@ -59,9 +59,12 @@ bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
 }
 
 // TCP loses unsent and unread bytes at once when a socket closes, so the peer closes first.
-void SessionJoinHost::Refuse(std::shared_ptr<ILockstepTransport> link, SessionJoinRefusal reason) {
+void SessionJoinHost::Refuse(std::shared_ptr<ILockstepTransport> link,
+                             SessionJoinRefusal reason,
+                             std::string_view detail) {
     m_lastRefusal = reason;
-    const bool sent = link->IsPeerConnected() && link->SendFrame(EncodeSessionJoinRefuse(reason));
+    const bool sent =
+        link->IsPeerConnected() && link->SendFrame(EncodeSessionJoinRefuse(reason, detail));
     if (sent && m_closing.size() < m_config.limits.connections)
         m_closing.push_back({std::move(link), m_completed, std::nullopt, {}});
     else
@@ -158,6 +161,13 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
         return refuse(SessionJoinRefusal::Version);
     if (request.rock_kit != m_config.rock_kit)
         return refuse(SessionJoinRefusal::RockKit);
+    // The player reads the answer, so it is written from the player's side.
+    if (const auto mismatch =
+            luminumbra::mods::DescribePackageMismatch(request.packages, m_config.packages);
+        !mismatch.empty()) {
+        Refuse(connection.link, SessionJoinRefusal::Package, mismatch);
+        return false;
+    }
     if (request.fingerprint != m_config.fingerprint)
         return refuse(SessionJoinRefusal::Incompatible);
     if (request.player == 0) {
@@ -636,6 +646,7 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
         throw std::invalid_argument("Invalid session join client");
     m_request.fingerprint = config.fingerprint;
     m_request.rock_kit = config.rock_kit;
+    m_request.packages = config.packages;
     if (config.resume) {
         m_request.player = config.resume->player;
         m_request.nonce = MakeSessionSecret();
@@ -759,7 +770,11 @@ void SessionJoinClient::Handle(const SessionFrame& frame) {
     const auto tag = PeekSessionJoinTag(frame);
     if (tag == SessionJoinTag::Refuse) {
         SessionJoinRefusal reason{};
-        return Fail(DecodeSessionJoinRefuse(frame, reason) ? reason : SessionJoinRefusal::Protocol);
+        std::string detail;
+        if (!DecodeSessionJoinRefuseDetail(frame, reason, detail))
+            return Fail(SessionJoinRefusal::Protocol);
+        m_refusalDetail = std::move(detail);
+        return Fail(reason);
     }
     if (tag == SessionJoinTag::Challenge) {
         SessionNonce nonce;

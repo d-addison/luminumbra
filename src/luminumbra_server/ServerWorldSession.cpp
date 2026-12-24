@@ -20,6 +20,14 @@ struct ServerWorldRunner::SessionParts {
     std::unique_ptr<world::WorldSessionHost> host;
 };
 
+bool ServerWorldRunner::LoadPackages() {
+    // The session is new, so nothing uses an earlier set of packages.
+    if (world::LoadScriptPackages(*m_session, m_config.packages_path, m_packages, m_bootError))
+        return true;
+    LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+    return false;
+}
+
 bool ServerWorldRunner::RefuseSessionConfig() {
     if (!m_config.session_host && !m_config.joins_session)
         return false;

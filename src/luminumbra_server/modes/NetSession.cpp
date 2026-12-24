@@ -22,8 +22,8 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 constexpr auto kTick = std::chrono::nanoseconds(1'000'000'000 / 30);
-// A request is far smaller. Checked before anything of a new connection is buffered.
-constexpr std::size_t kFirstFrameLimit = 256;
+// Checked before anything of a new connection is buffered.
+constexpr std::size_t kFirstFrameLimit = Net::kMaxSessionJoinRequestBytes;
 // Without a verified tick or an active avatar for this long, a joining process gives up.
 constexpr auto kJoinPatience = std::chrono::seconds(180);
 
@@ -241,8 +241,9 @@ int RunSessionJoin(const ServerCliOptions& options) {
                        guest.refusal() == Net::SessionJoinRefusal::Timeout) {
                 link.reset(); // lost: return with the same player
             } else {
-                LUMINUMBRA_CORE_ERROR("session join refused: {} {}",
+                LUMINUMBRA_CORE_ERROR("session join refused: {} {} {}",
                                       Net::DescribeSessionJoinRefusal(guest.refusal()),
+                                      guest.refusal_detail(),
                                       guest.error());
                 return 1;
             }

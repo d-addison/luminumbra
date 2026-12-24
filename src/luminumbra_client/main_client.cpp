@@ -134,6 +134,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/RockSites.h"
+#include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
 #include "platform/PlatformSession.h"
@@ -1616,6 +1617,7 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("{}", error.what());
         return 2;
     }
+    scenario_config.packages_path = path_options.packages;
     if (scenario_config.temporal_audit) {
         Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     }
@@ -2538,6 +2540,8 @@ int main(int argc, char* argv[]) {
     };
     GameStateManager gameStateManager;
     Luminumbra::JobSystem jobSystem;
+    // The session calls into the packages until it ends, so they are destroyed after it.
+    Luminumbra::world::ScriptPackages script_packages;
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
@@ -2708,7 +2712,10 @@ int main(int argc, char* argv[]) {
         gameSession->ApplySystemConfig(g_systemConfig);
         // g_systemConfig already holds the game's configuration layer.
         game_package.config.clear();
-        if (std::string package_error; !gameSession->SetGamePackage(game_package, package_error)) {
+        if (std::string package_error;
+            !gameSession->SetGamePackage(game_package, package_error) ||
+            !Luminumbra::world::LoadScriptPackages(
+                *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
         }
         if (scenario_config.temporal_audit &&

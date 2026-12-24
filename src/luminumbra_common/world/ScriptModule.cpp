@@ -1,5 +1,6 @@
 #include "ScriptModule.h"
 
+#include "../authoring/PrefabDigest.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
 #include "../scripting/StagedComponents.h"
@@ -14,6 +15,9 @@ namespace Luminumbra::world {
 namespace {
 
 constexpr std::string_view kFailureComponent = ".script-failures";
+constexpr std::size_t kSourceDigestBytes = 64;
+// The script's source digest and the count, and an identity and a size around them.
+constexpr std::size_t kFailureRecordBytes = kSourceDigestBytes + 4 + 12;
 
 bool ValidName(std::string_view name) {
     return !name.empty() && name.size() <= Commands::Registry::MaxModuleName &&
@@ -69,6 +73,91 @@ std::string CheckPackage(const ScriptPackage& package) {
     return {};
 }
 
+// One unambiguous text for everything that a package declares.
+class ContentText {
+public:
+    void Add(std::string_view text) {
+        Add(static_cast<std::int64_t>(text.size()));
+        m_text += text;
+    }
+    void Add(std::int64_t value) {
+        m_text += std::to_string(value) + ' ';
+    }
+    void AddSize(std::size_t value) {
+        Add(static_cast<std::int64_t>(value));
+    }
+    void Add(const std::vector<std::string>& list) {
+        AddSize(list.size());
+        for (const std::string& text : list) {
+            Add(std::string_view(text));
+        }
+    }
+    [[nodiscard]] std::string Hash() const {
+        return Authoring::Detail::Sha256(
+            {reinterpret_cast<const std::uint8_t*>(m_text.data()), m_text.size()});
+    }
+
+private:
+    std::string m_text;
+};
+
+void AddComponent(ContentText& content, const ComponentDeclaration& component) {
+    content.Add(std::string_view(component.id()));
+    content.Add(std::int64_t{component.codec_version()});
+    content.Add(std::int64_t{component.required()});
+    content.AddSize(component.max_entities());
+    content.AddSize(component.fields().size());
+    for (const DeclaredField& field : component.fields()) {
+        content.Add(std::string_view(field.name));
+        content.Add(static_cast<std::int64_t>(field.type));
+        for (const std::int64_t value :
+             {field.minimum, field.maximum, field.initial, field.scale}) {
+            content.Add(value);
+        }
+    }
+}
+
+void AddScript(ContentText& content, const PackageScript& script) {
+    content.Add(std::string_view(script.id));
+    content.Add(std::string_view(script.program.source_digest()));
+    content.Add(std::int64_t{script.task.has_value()});
+    if (const auto& task = script.task) {
+        content.Add(std::string_view(task->phase));
+        content.Add(std::string_view(task->function));
+        content.Add(task->after);
+        content.Add(task->before);
+    }
+    content.AddSize(script.commands.size());
+    for (const ScriptCommand& command : script.commands) {
+        content.Add(std::string_view(command.name));
+        content.Add(std::string_view(command.function));
+        content.AddSize(command.arguments.size());
+        for (const ScriptCommandArgument& argument : command.arguments) {
+            content.Add(argument.minimum);
+            content.Add(argument.maximum);
+        }
+    }
+}
+
+// `scripts` are in id order.
+std::string ContentHash(const ScriptPackage& package) {
+    ContentText content;
+    content.Add(std::string_view("luminumbra.script_package.v1"));
+    content.Add(std::string_view(package.id));
+    content.Add(std::string_view(package.version));
+    content.Add(static_cast<std::int64_t>(package.limits.steps));
+    content.Add(static_cast<std::int64_t>(package.limits.allocation_bytes));
+    content.AddSize(package.components.size());
+    for (const ComponentDeclaration& component : package.components) {
+        AddComponent(content, component);
+    }
+    content.AddSize(package.scripts.size());
+    for (const PackageScript& script : package.scripts) {
+        AddScript(content, script);
+    }
+    return content.Hash();
+}
+
 std::string EncodeCount(std::uint32_t count) {
     std::string bytes;
     for (int shift = 0; shift < 32; shift += 8) {
@@ -87,10 +176,28 @@ std::uint32_t DecodeCount(std::string_view bytes) noexcept {
     return count;
 }
 
+struct SavedFailure {
+    std::string_view source_digest;
+    std::uint32_t count = 0;
+};
+
+std::optional<SavedFailure> DecodeFailure(std::string_view bytes) noexcept {
+    if (bytes.size() != kSourceDigestBytes + 4) {
+        return std::nullopt;
+    }
+    const std::string_view digest = bytes.substr(0, kSourceDigestBytes);
+    const bool valid = std::ranges::all_of(digest, [](char value) {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+    });
+    return valid ? std::optional(SavedFailure{digest, DecodeCount(bytes.substr(digest.size()))})
+                 : std::nullopt;
+}
+
 } // namespace
 
 std::unique_ptr<ScriptModule> ScriptModule::Create(ScriptPackage package, std::string& error) {
     std::ranges::sort(package.scripts, {}, &PackageScript::id);
+    std::ranges::sort(package.components, {}, &ComponentDeclaration::id);
     error = CheckPackage(package);
     if (!error.empty()) {
         error = "package '" + package.id + "': " + error;
@@ -100,7 +207,8 @@ std::unique_ptr<ScriptModule> ScriptModule::Create(ScriptPackage package, std::s
 }
 
 ScriptModule::ScriptModule(ScriptPackage package)
-    : m_id(std::move(package.id))
+    : m_id(package.id)
+    , m_content_hash(ContentHash(package))
     , m_limits(package.limits) {
     for (ComponentDeclaration& component : package.components) {
         m_components.push_back(std::make_unique<DeclaredComponent>(std::move(component)));
@@ -122,6 +230,7 @@ ScriptModule::ScriptModule(ScriptPackage package)
 SessionModule ScriptModule::Module() {
     SessionModule module;
     module.state = this;
+    module.content_digest = content_digest();
     module.start = [](void* state, GameSession& session, ModuleRegistry&) noexcept {
         auto& self = *static_cast<ScriptModule*>(state);
         if (self.m_session != nullptr) {
@@ -182,6 +291,41 @@ DeclaredComponent* ScriptModule::Component(std::string_view id) noexcept {
     const auto found = std::ranges::find_if(
         m_components, [&](const auto& component) { return component->declaration().id() == id; });
     return found == m_components.end() ? nullptr : found->get();
+}
+
+std::uint64_t ScriptModule::content_digest() const noexcept {
+    std::uint64_t digest = 0;
+    std::from_chars(m_content_hash.data(), m_content_hash.data() + 16, digest, 16);
+    return digest == 0 ? 1 : digest;
+}
+
+bool ScriptModule::HasTasks() const noexcept {
+    return std::ranges::any_of(
+        m_scripts, [](const Script& script) { return script.content.task.has_value(); });
+}
+
+std::vector<std::string> ScriptModule::component_ids() const {
+    std::vector<std::string> ids;
+    for (const auto& component : m_components) {
+        ids.push_back(component->declaration().id());
+    }
+    if (HasTasks()) {
+        ids.push_back(m_id + std::string(kFailureComponent));
+    }
+    std::ranges::sort(ids);
+    return ids;
+}
+
+std::size_t ScriptModule::max_saved_bytes() const noexcept {
+    std::size_t bytes = 0;
+    for (const auto& component : m_components) {
+        bytes +=
+            ComponentDeclaration::kEnvelopeBytes + component->declaration().max_encoded_bytes();
+    }
+    if (HasTasks()) {
+        bytes += ComponentDeclaration::kEnvelopeBytes + m_scripts.size() * kFailureRecordBytes;
+    }
+    return bytes;
 }
 
 std::uint32_t ScriptModule::Failures(std::string_view script) const noexcept {
@@ -298,9 +442,10 @@ Commands::Result ScriptModule::RunCommand(void* state, const Commands::Invocatio
 }
 
 // One record for each script with failures. The record's entity is the script's position in
-// id order, from 1, so no failures mean no bytes and an unchanged world hash.
+// id order, from 1, so no failures mean no bytes and an unchanged world hash. It holds the
+// digest of the source that failed, so that a corrected script starts again from zero.
 ComponentCodec ScriptModule::FailureCodec() {
-    std::string rules = EncodeCount(kFailureLimit);
+    std::string rules = "source-digest\n" + EncodeCount(kFailureLimit);
     for (const Script& script : m_scripts) {
         rules += script.content.id;
         rules += '\n';
@@ -313,6 +458,7 @@ ComponentCodec ScriptModule::FailureCodec() {
     codec.encode = &ScriptModule::EncodeFailures;
     codec.validate_with_state = &ScriptModule::ValidateFailures;
     codec.decode = &ScriptModule::DecodeFailures;
+    codec.max_record_bytes = m_scripts.size() * kFailureRecordBytes;
     return codec;
 }
 
@@ -323,7 +469,8 @@ bool ScriptModule::EncodeFailures(const void* state,
     for (const Script& script : static_cast<const ScriptModule*>(state)->m_scripts) {
         ++position;
         if (script.failures != 0) {
-            out.push_back({position, EncodeCount(script.failures)});
+            out.push_back(
+                {position, script.content.program.source_digest() + EncodeCount(script.failures)});
         }
     }
     return true;
@@ -336,8 +483,8 @@ bool ScriptModule::ValidateFailures(const void* state,
     for (const ComponentRecord& record : records) {
         const bool known = record.entity >= 1 && record.entity <= scripts.size() &&
                            scripts[record.entity - 1].content.task.has_value();
-        const std::uint32_t count = record.bytes.size() == 4 ? DecodeCount(record.bytes) : 0;
-        if (!known || count == 0 || count > kFailureLimit) {
+        const auto failure = DecodeFailure(record.bytes);
+        if (!known || !failure || failure->count == 0 || failure->count > kFailureLimit) {
             reason = "a script failure count is not valid";
             return false;
         }
@@ -353,7 +500,11 @@ void ScriptModule::DecodeFailures(void* state,
         script.failures = 0;
     }
     for (const ComponentRecord& record : records) {
-        scripts[record.entity - 1].failures = DecodeCount(record.bytes);
+        Script& script = scripts[record.entity - 1];
+        const auto failure = DecodeFailure(record.bytes);
+        if (failure && failure->source_digest == script.content.program.source_digest()) {
+            script.failures = failure->count;
+        }
     }
 }
 

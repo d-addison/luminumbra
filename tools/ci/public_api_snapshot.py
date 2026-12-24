@@ -15,6 +15,7 @@ import ratchet
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = "tools/ci/public_api_baseline.json"
 MOD_SCHEMA = "docs/schemas/mod-manifest.v1.schema.json"
+SCRIPT_SCHEMA = "docs/schemas/script-package.v1.schema.json"
 LUA_SOURCE = "src/luminumbra_common/scripting/LuaApiManifest.cpp"
 SDK = "tools/sdk/CMakeLists.txt"
 ABI_HEADER = "include/luminumbra/abi/luminumbra_abi.h"
@@ -220,8 +221,12 @@ def snapshot(tree):
             abi[path] = abi_contract(source, types)
         else:
             cpp[path] = cpp_declarations(source)
-    return {"version": tree.read("VERSION").strip(), "headers": cpp, "abi": abi,
-            "lua": lua_manifest(tree.read(LUA_SOURCE)), "mod": tree.json(MOD_SCHEMA)}
+    contract = {"version": tree.read("VERSION").strip(), "headers": cpp, "abi": abi,
+                "lua": lua_manifest(tree.read(LUA_SOURCE)), "mod": tree.json(MOD_SCHEMA)}
+    # Trees from before script packages do not have it.
+    if SCRIPT_SCHEMA in tree.paths:
+        contract["script_package"] = tree.json(SCRIPT_SCHEMA)
+    return contract
 
 
 if __name__ == "__main__":

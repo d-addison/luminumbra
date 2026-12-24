@@ -19,6 +19,7 @@
 #include "../fields/FieldPageState.h"
 #include "../fields/SimulatedTraceField.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
+#include "../mods/PackageIdentity.h"
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
@@ -1156,6 +1157,9 @@ public:
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
     [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    // Every module with a content digest, in registration order. Session hellos and join
+    // requests carry the list, and refuse a peer that has another one.
+    [[nodiscard]] std::vector<luminumbra::mods::PackageIdentity> PackageIdentities() const;
     // Every module's components, for replication. Valid until the next module change.
     [[nodiscard]] const ComponentRegistry& RegisteredComponents() const;
     // Validates now and executes at the start of the next fixed tick, before regional

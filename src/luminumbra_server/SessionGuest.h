@@ -49,6 +49,10 @@ public:
     [[nodiscard]] Net::SessionJoinRefusal refusal() const {
         return m_join ? m_join->refusal() : Net::SessionJoinRefusal::Closed;
     }
+    // More about the refusal, such as the package that differs. Often empty.
+    [[nodiscard]] std::string refusal_detail() const {
+        return m_join ? m_join->refusal_detail() : std::string();
+    }
     [[nodiscard]] std::uint64_t player() const {
         return m_join ? m_join->player() : 0;
     }

@@ -25,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Luminumbra::Net {
@@ -87,6 +88,7 @@ struct SessionJoinHostHooks {
 struct SessionJoinHostConfig {
     std::uint64_t fingerprint = 0;
     std::uint64_t rock_kit = 0;
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
     // Players below this id belong to the host. Joining players get ids from here on.
     std::uint64_t first_player = 2;
     std::size_t host_players = 1;
@@ -197,7 +199,9 @@ private:
     void Attach(Member& member, Connection& connection);
     void Receive(Member& member);
     [[nodiscard]] bool Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why);
-    void Refuse(std::shared_ptr<ILockstepTransport> link, SessionJoinRefusal reason);
+    void Refuse(std::shared_ptr<ILockstepTransport> link,
+                SessionJoinRefusal reason,
+                std::string_view detail = {});
     // Ends the membership. Lose only ends the connection of a player with an avatar.
     void Drop(Member& member, SessionJoinRefusal reason);
     void Lose(Member& member, SessionJoinRefusal reason);
@@ -257,6 +261,7 @@ struct SessionResume {
 struct SessionJoinClientConfig {
     std::uint64_t fingerprint = 0;
     std::uint64_t rock_kit = 0;
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
     // Set for a return. apply then continues the player's own world when the host still has
     // the records it missed. Otherwise restore replaces that world.
     std::optional<SessionResume> resume;
@@ -302,6 +307,10 @@ public:
     [[nodiscard]] SessionJoinRefusal refusal() const {
         return m_refusal;
     }
+    // What the host said about a Package refusal. Empty for any other.
+    [[nodiscard]] const std::string& refusal_detail() const {
+        return m_refusalDetail;
+    }
     [[nodiscard]] std::uint64_t player() const {
         return m_request.player;
     }
@@ -344,6 +353,7 @@ private:
     std::optional<SessionNonce> m_challenge;
     SessionJoinPhase m_phase = SessionJoinPhase::Requesting;
     SessionJoinRefusal m_refusal = SessionJoinRefusal::None;
+    std::string m_refusalDetail;
     SessionJoinAccept m_accept;
     std::string m_staged;
     std::uint32_t m_nextPiece = 0;

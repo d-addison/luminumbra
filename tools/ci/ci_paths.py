@@ -603,7 +603,8 @@ def needs_python(path: str) -> bool:
             or path == "tools/perf/fixtures/regional-admission-workloads.json"
             or path == "tools/perf/qualification/reference-workloads.v1.json"
             or path == "docs/schemas/reference-workloads.v1.schema.json"
-            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json"}
+            or path in {"VERSION", "docs/schemas/mod-manifest.v1.schema.json",
+                        "docs/schemas/script-package.v1.schema.json"}
             or path == "test/fixtures/world_content/placements.json"
             or path == "tools/rendering/acceptance/world_content_routes.v1.json"
             or path == "tools/rendering/acceptance/lighting_baseline_scenes.json"

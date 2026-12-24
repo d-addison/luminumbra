@@ -1001,6 +1001,40 @@ TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeB
     ExpectAdmissionRefused("truncated (no valid trailer)");
 }
 
+TEST_F(ReplayModeAdmission, PlaybackNeedsTheRecordedPackages) {
+    const fs::path fixtures = fs::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/script_packages";
+    options.packages_path = fixtures.string();
+    options.ticks = 3;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    const auto& header = recorded->header;
+    ASSERT_EQ(header.packages.size(), 2u);
+    EXPECT_EQ(header.packages.front().id, "test.breeze");
+    ASSERT_EQ(RunReplay(options), 0) << logs.str();
+
+    const auto expect_refused = [&](const replay::ReplayHeader& other, const std::string& reason) {
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, other).has_value());
+        const auto refusal = ReplayPackageRefusal(options, other);
+        EXPECT_NE(refusal.find(reason), std::string::npos) << refusal;
+    };
+    auto changed = header;
+    changed.packages.back().digest ^= 1;
+    expect_refused(changed, "Package 'test.embers' is not the version");
+    changed = header;
+    std::swap(changed.packages.front(), changed.packages.back());
+    expect_refused(changed, "loads in another order");
+    changed.packages.clear();
+    expect_refused(changed, "Package 'test.breeze' is loaded, but the recording was made without");
+
+    options.packages_path.clear();
+    expect_refused(header, "The recording needs package 'test.breeze', which is not loaded");
+    ExpectAdmissionRefused("replay: The recording needs package 'test.breeze'");
+}
+
 INSTANTIATE_TEST_SUITE_P(WeatherBackends, ReplayModeWeatherRoundtrip, testing::Bool());
 
 TEST_F(ReplayModeAdmission, ScheduledRecordWithNonDefaultWorkloadRefusesBeforeBoot) {

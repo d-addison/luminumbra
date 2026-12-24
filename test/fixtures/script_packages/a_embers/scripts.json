@@ -1,0 +1,23 @@
+{
+  "schema": "luminumbra.script_package.v1",
+  "components": ["components/ember.json"],
+  "scripts": [
+    {
+      "id": "cool",
+      "source": "scripts/cool.luau",
+      "task": {"phase": "Behaviour", "function": "tick", "after": ["test.breeze.blow"]},
+      "commands": [
+        {
+          "name": "test.ember",
+          "description": "Lights an ember.",
+          "function": "light",
+          "arguments": [
+            {"name": "entity", "min": 1, "max": 1000000},
+            {"name": "heat", "min": 0, "max": 1000}
+          ]
+        }
+      ]
+    }
+  ],
+  "limits": {"steps": 50000}
+}

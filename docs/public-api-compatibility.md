@@ -34,6 +34,9 @@ prevents a snapshot refresh from masking a break.
   field, changing its type or default, requiring a new field, narrowing an enum
   or tightening a bound breaks compatibility. The native reader also validates
   relation IDs, version ranges, byte limits and nesting.
+- The script package schema (`docs/schemas/script-package.v1.schema.json`) follows
+  `scripts.json` in `ScriptPackages.cpp`, under the same rules. The reader refuses unknown
+  fields.
 - The [Lua host](scripting.md) publishes literal manifest rows keyed by module
   and name. Keep rows sorted, implement additions in the host, update the
   live binding tests and advance the manifest minor for new bindings.

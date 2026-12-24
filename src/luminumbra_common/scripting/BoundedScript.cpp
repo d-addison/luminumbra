@@ -1,5 +1,6 @@
 #include "BoundedScript.h"
 
+#include "../authoring/PrefabDigest.h"
 #include "../core/DeterministicScriptMath.h"
 
 #include <Luau/Ast.h>
@@ -972,7 +973,11 @@ BoundedScriptProgram::Compile(std::string_view name, std::string_view source, st
     if (!bytecode) {
         return std::nullopt;
     }
-    return BoundedScriptProgram(std::string(name), std::move(*bytecode));
+    return BoundedScriptProgram(
+        std::string(name),
+        Authoring::Detail::Sha256(
+            {reinterpret_cast<const std::uint8_t*>(source.data()), source.size()}),
+        std::move(*bytecode));
 }
 
 BoundedScriptResult BoundedScriptProgram::Run(const std::string& function,

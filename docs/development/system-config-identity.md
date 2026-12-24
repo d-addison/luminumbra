@@ -299,7 +299,8 @@ for that incorrect behavior are retained or introduced.
 
 Lockstep Hello is version 4. LREC1 complete and diagnostic versions come in pairs.
 The legacy layout uses 3/4, authority boot v1 uses 5/6, weather schedules use
-7/8 and the isolated body fixture uses 9/10 with authority boot v2. Only a
+7/8 and the isolated body fixture uses 9/10 with authority boot v2. Version 11 adds a
+list of script packages to any of them. Only a
 complete recording supports playback from seed. Hello and
 replay headers carry length-prefixed configuration identity and `preset_content_hash`
 strings. Versions 1

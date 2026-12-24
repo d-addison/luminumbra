@@ -477,6 +477,10 @@ A module can add its own values to entities and have the engine carry them. List
   untrusted records before anything is restored, and can run on another thread.
   `decode` replaces all values and cannot fail. If the checks depend on data, set
   `validate_with_state` in place of `validate`; it also gets the codec's state.
+- `max_record_bytes` is the most that all records together can need, plus
+  `kRecordOverheadBytes` for each. All components share the limit
+  `ComponentRegistry::kMaxBytes`. A session with script packages needs this size from every
+  component, and otherwise refuses with `InvalidComponent`.
 
 A record names its entity by `SimulationIdentityComponent::id` or
 `CreatureRegionComponent::persistent_id`, never by an `entt` handle. A creature stays in
@@ -606,7 +610,8 @@ must register the same modules with the same tasks and codec versions before `Re
 `BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
 
 1. The client sends a request. The host refuses another protocol version, another rock
-   content pack, another fingerprint, or a full session before it makes a checkpoint.
+   content pack, other [script packages](scripting.md#script-packages), another fingerprint,
+   or a full session before it makes a checkpoint.
 2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
    that wait at the same time share one checkpoint.
 3. The client restores the checkpoint in a separate world and applies the tick records
@@ -860,7 +865,9 @@ record contains its last tick and a rolling FNV-1a digest of its exact encoded
 record bytes. `ReadReplay` exposes `elided_through_tick` and
 `elided_prefix_digest`; these artifacts support diagnostics, and `--replay`
 explicitly refuses to replay them from the seed. LREC1 uses 3/4 for legacy complete/suffix
-recordings, 5/6 for the original authority boot and 7/8 for scheduled weather.
+recordings, 5/6 for the original authority boot and 7/8 for scheduled weather. A recording of
+a session with script packages is version 11: a list of package ids and digests around one of
+the other versions. Recordings without packages do not change.
 The [body controller fixture](@ref body-network) uses 9/10 with a version 2
 boot descriptor. It retains only consumed ticks through the divergence and
 checks the final tick even when it falls between scheduled checkpoints.

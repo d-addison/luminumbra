@@ -4,17 +4,26 @@
 // and the per-player inputs are opaque bytes. Every decoder refuses truncated, oversized,
 // trailing and out-of-range input before it allocates from a received length.
 
+#include "../mods/PackageIdentity.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace Luminumbra::Net {
 
 // Changes whenever a join frame or its meaning changes.
-inline constexpr std::uint16_t kSessionJoinVersion = 3;
+inline constexpr std::uint16_t kSessionJoinVersion = 4;
+// No request is larger, even with the most packages. A host can refuse a larger first frame
+// before it buffers anything.
+inline constexpr std::size_t kMaxSessionJoinRequestBytes =
+    256 + luminumbra::mods::PackageIdentity::kMaxCount *
+              (1 + luminumbra::mods::PackageIdentity::kMaxIdBytes + sizeof(std::uint64_t));
 // Announced instead of a lockstep version, so only players of this protocol pick the host.
 inline constexpr std::uint16_t kSessionDiscoveryProtocol = 0x100 + kSessionJoinVersion;
 inline constexpr std::size_t kMaxSessionPlayers = 64;
@@ -23,6 +32,7 @@ inline constexpr std::size_t kMaxJoinPieceBytes = 64u * 1024u;
 inline constexpr std::size_t kMaxJoinPieceWindow = 64;
 inline constexpr std::size_t kMaxJoinWindowBytes = 1024u * 1024u;
 inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
+inline constexpr std::size_t kMaxRefusalDetailBytes = 256;
 inline constexpr std::size_t kMaxSpawnBytes = 64;
 inline constexpr std::size_t kMaxSessionInputBytes = 256;
 inline constexpr std::size_t kMaxTickRecordBytes = 32u * 1024u;
@@ -63,6 +73,8 @@ enum class SessionJoinRefusal : std::uint8_t {
     Unprotected,
     // One side has another rock content pack, or none.
     RockKit,
+    // The two sides do not run the same packages. The refusal carries a sentence that names one.
+    Package,
 };
 [[nodiscard]] const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal);
 
@@ -80,6 +92,8 @@ struct SessionJoinRequest {
     // Digest of the rock content pack, zero without one. The fingerprint covers it too;
     // the separate value lets the host name the cause.
     std::uint64_t rock_kit = 0;
+    // Named one by one for the same reason.
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
     // Zero for a first join. The rest only applies to a reconnect.
     // The host answers it with a Challenge, and the player that with a Proof.
     std::uint64_t player = 0;
@@ -173,7 +187,10 @@ using SessionFrame = std::vector<std::uint8_t>;
 
 [[nodiscard]] SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message);
 [[nodiscard]] SessionFrame EncodeSessionJoinAccept(const SessionJoinAccept& message);
-[[nodiscard]] SessionFrame EncodeSessionJoinRefuse(SessionJoinRefusal refusal);
+// Only a Package refusal has a detail, and it needs one: printable ASCII, at most
+// kMaxRefusalDetailBytes.
+[[nodiscard]] SessionFrame EncodeSessionJoinRefuse(SessionJoinRefusal refusal,
+                                                   std::string_view detail = {});
 [[nodiscard]] SessionFrame EncodeSessionJoinPiece(std::uint32_t attempt,
                                                   std::uint32_t index,
                                                   std::span<const std::uint8_t> bytes);
@@ -191,6 +208,9 @@ using SessionFrame = std::vector<std::uint8_t>;
                                             SessionJoinRequest& out);
 [[nodiscard]] bool DecodeSessionJoinAccept(std::span<const std::uint8_t> frame,
                                            SessionJoinAccept& out);
+[[nodiscard]] bool DecodeSessionJoinRefuseDetail(std::span<const std::uint8_t> frame,
+                                                 SessionJoinRefusal& out,
+                                                 std::string& detail);
 [[nodiscard]] bool DecodeSessionJoinRefuse(std::span<const std::uint8_t> frame,
                                            SessionJoinRefusal& out);
 [[nodiscard]] bool DecodeSessionJoinPiece(std::span<const std::uint8_t> frame,
