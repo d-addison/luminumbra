@@ -146,15 +146,17 @@ TEST(BodyAQualification, CourseFeelMatrix) {
                 direct = Press(direct, 1, verbs::kHandling, verbs::kMelee);
                 direct.edges.back().sector = 1; // forward, as the keyed press sends
             }
-            std::optional<BodyIntentV1> keyed;
+            BodyIntentV1 keyed;
+            int sent = 0;
             ASSERT_TRUE(
                 host.Dispatch(static_cast<std::uint64_t>(tick), [&](const BodyIntentV1& intent) {
                     keyed = intent;
+                    ++sent;
                     return true;
                 }));
-            ASSERT_TRUE(keyed.has_value());
-            course.step(*keyed, direct);
-            player.step(*keyed);
+            ASSERT_EQ(sent, 1);
+            course.step(keyed, direct);
+            player.step(keyed);
             npc.step(direct);
             for (const auto& key : {kPlayer, kNpc}) {
                 const auto& strike = key == kNpc ? npc : player;
