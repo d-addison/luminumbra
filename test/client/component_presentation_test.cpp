@@ -265,6 +265,7 @@ TEST(ComponentPresentation, EndedAndUnusableSoundsDoNotRestartEveryFrame) {
 TEST(ComponentPresentation, AuthorityHashIsTheSameWithAndWithoutIt) {
     const Luminumbra::TestSupport::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
+    jobs.startup(1);
     const auto run = [&](bool present, float heat) {
         Fires fires{{7, {.heat = heat, .position = {1, 2, 3}}}};
         LightAndEffectSubmissionQueue lights;
