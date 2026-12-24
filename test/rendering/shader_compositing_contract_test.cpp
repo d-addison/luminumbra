@@ -1075,7 +1075,7 @@ TEST(FarWorldShadowContract, NegativeAOBypassesOnlyTheThreeCascadeLookups) {
     ASSERT_FALSE(body.empty());
     ExpectContains(body, "bool isFarSurface = matData.g < 0.0;");
     ExpectContains(body, "float materialAO = isFarSurface ? -matData.g - 1.0 : matData.g;");
-    ExpectContains(body, "if (authored) ao *= clamp(materialAO, 0.0, 1.0);");
+    ExpectContains(body, "if (authored && finish.kind != COATED) ao *= clamp(materialAO, 0.0, 1.0);");
     // GLSL conditionals evaluate only the selected operand: far fragments never
     // call the cascade samplers. The untagged operands are the original calls.
     ExpectContains(body,
