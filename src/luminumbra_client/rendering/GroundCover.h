@@ -37,7 +37,9 @@ struct CoverCard {
     std::string part;
     Client::App::PartSound sound{};
     std::optional<SeasonRamp> seasonRamp{};
-    float rampIndex = 0; // one-based draw palette index, zero keeps the original tint
+    // One-based draw palette index, zero keeps the original tint. A kit cover surface page adds
+    // 1024 per page; the vertex shader splits the two.
+    float rampIndex = 0;
 };
 
 // Relative weights are local to their parent. Adding a variant never changes

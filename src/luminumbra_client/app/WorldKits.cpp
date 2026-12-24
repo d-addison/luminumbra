@@ -148,8 +148,9 @@ std::string OverBudget(const Rendering::KitModel& model) {
 void LoadCover(const KitBrowser& browser,
                const Json& role,
                const fs::path& data,
+               const fs::path& pack,
                WorldKitContent& result) {
-    Authoring::KitJson::Fields(role, {"bundle"});
+    Authoring::KitJson::FieldsOptional(role, {"bundle"}, {"surface"});
     Require(!result.cover, "another installed kit already supplies the ground cover");
     const auto& kit = Bundle(browser, role);
     const auto bindings = LoadBiomeScatterBindings(Read(data / "atlas_content.json"));
@@ -185,6 +186,22 @@ void LoadCover(const KitBrowser& browser,
         result.notices.push_back("part " + id + " shows only as ground cover cards: " + reason);
     }
     result.cover = kit.manifest;
+    if (!role.contains("surface"))
+        return; // Cards keep the procedural blade, as before.
+    const auto& surface = role.at("surface");
+    Authoring::KitJson::Fields(surface, {"directory", "sha256"});
+    std::set<std::string> scatter;
+    for (const auto& [id, part] : kit.manifest.parts)
+        if (part.kind == "scatter")
+            scatter.insert(id);
+    const auto directory = Below(pack, surface.at("directory").get<std::string>());
+    auto pages = Rendering::LoadCoverSurface(Read(directory / "surface.json"),
+                                             surface.at("sha256").get<std::string>(),
+                                             scatter,
+                                             directory);
+    for (const auto& page : pages.pages)
+        result.cover->coverSlots.emplace(page.part, pages.slot(page.part));
+    result.coverSurface = std::move(pages);
 }
 
 void LoadTrees(const KitBrowser& browser,
@@ -420,7 +437,7 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
             Require(total.kits <= KitResidency::maxKits && total.bytes <= KitResidency::maxBytes,
                     "the installed kits exceed the kit memory limit");
             if (document.contains("cover"))
-                LoadCover(browser, document.at("cover"), data, result);
+                LoadCover(browser, document.at("cover"), data, pack.directory, result);
             if (document.contains("canopy"))
                 LoadTrees(browser, document.at("canopy"), pack.directory, result);
             if (document.contains("rocks"))
