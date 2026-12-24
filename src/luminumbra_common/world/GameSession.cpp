@@ -3836,8 +3836,11 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 if (id == "regions.sync") {
                     SyncCreatureRegionsWhen(m_activeRegionsEnabled);
                 } else if (id == "regions.schedule") {
-                    if (!m_activeRegionsEnabled)
+                    if (!m_activeRegionsEnabled) {
+                        // Still reports zero region work, so every counter has one row per tick.
+                        RunRegionScheduler(current_tick);
                         return;
+                    }
                     m_simBudgetTelemetry.MeasureRegion(
                         RegionStage::RegionSchedule,
                         current_tick,
