@@ -59,6 +59,13 @@ TEST(WaterfallSheetDefects, NoSprayWhereTheWaterHasLevelledOutOrIsFarAway) {
     EXPECT_FLOAT_EQ(WaterfallPass::SprayDistanceFactor(200.f), 0.f);
 }
 
+TEST(WaterfallSheetDefects, NoWhiteSliverOnTheDistantRiverSheet) {
+    using Luminumbra::Rendering::WaterfallPass;
+    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(43.f, 40.f), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(46.f, 40.f), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::DistantFallFactor(60.f, 40.f), 1.f);
+}
+
 TEST(WaterfallAdoption, GeneratedResidentRiverCrestExceedsLiveWaterDrawThreshold) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.height_offset = 200.0f;

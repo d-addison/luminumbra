@@ -53,6 +53,26 @@ struct FoliageClimateGrid {
     }
 };
 
+// Depth of the generated water over one column, zero on dry ground.
+struct FoliageWaterGrid {
+    static constexpr std::size_t cells = 8;
+    static constexpr std::size_t side = cells + 1;
+    std::array<float, side * side> depth{};
+    std::uint64_t signature = Core::kFnv1a64HistoricalBasis;
+
+    float at(float u, float v) const {
+        const float x = std::clamp(u, 0.0f, 1.0f) * cells;
+        const float z = std::clamp(v, 0.0f, 1.0f) * cells;
+        const auto ix = std::min(static_cast<std::size_t>(x), cells - 1);
+        const auto iz = std::min(static_cast<std::size_t>(z), cells - 1);
+        const auto line = [&](std::size_t start) {
+            return std::lerp(depth[start], depth[start + 1], x - static_cast<float>(ix));
+        };
+        const auto start = iz * side + ix;
+        return std::lerp(line(start), line(start + side), z - static_cast<float>(iz));
+    }
+};
+
 struct FoliageScatterInput {
     glm::ivec2 chunk_xz{0, 0};
     glm::vec3 origin{0.0f};
@@ -64,6 +84,26 @@ struct FoliageScatterInput {
     float density = 0.0f;
     std::optional<glm::vec4> density_corners{};
     std::shared_ptr<const FoliageClimateGrid> climate{};
+    // Null where the column holds no water above its ground.
+    std::shared_ptr<const FoliageWaterGrid> water{};
+
+    template<class Depth>
+    void sample_water(Depth depth) {
+        auto grid = std::make_shared<FoliageWaterGrid>();
+        const float step = extent_m / FoliageWaterGrid::cells;
+        bool wet = false;
+        for (std::size_t i = 0; i < grid->depth.size(); ++i) {
+            grid->depth[i] =
+                depth(origin.x + step * static_cast<float>(i % FoliageWaterGrid::side),
+                      origin.z + step * static_cast<float>(i / FoliageWaterGrid::side));
+            wet = wet || grid->depth[i] > 0;
+        }
+        water.reset();
+        if (!wet)
+            return;
+        grid->signature = Core::Fnv1a64(grid->depth.data(), sizeof(grid->depth), grid->signature);
+        water = std::move(grid);
+    }
 
     template<class Sample>
     void sample_climate(const World::BiomeTable& table, Sample sample) {
@@ -304,6 +344,11 @@ struct FoliagePlacement {
         if (!anchors && foliage_hash_unit(h2) > accept) {
             return {};
         }
+        // Ground cover on the bed of a river or lake would stick out of the water.
+        constexpr float kWadeDepth = 0.15f;
+        if (chunk.water && chunk.water->at((x - chunk.origin.x) / chunk.extent_m,
+                                           (z - chunk.origin.z) / chunk.extent_m) > kWadeDepth)
+            return {};
         const auto h3 = foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
         const auto index = anchors ? anchors->at(candidate).card : select(h3, *choices);
         const auto& card = cover->cards[index];
