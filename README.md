@@ -73,7 +73,7 @@ ctest --preset debug -LE manual --no-tests=error --output-on-failure
 
 ### 2. Acquire Runtime Game Assets
 
-Before entering a world interactively, fetch the separately versioned tree asset pack:
+Before entering a world interactively, fetch the separately versioned game asset packs:
 
 ```sh
 python3 tools/assets/acquire.py

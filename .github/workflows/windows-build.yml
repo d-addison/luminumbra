@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       python_runner:
-        description: 'Optional runner labels JSON array for standalone Python contracts'
+        description: 'Optional runner labels JSON array for routing and standalone Python contracts'
         required: false
         type: string
         default: ''
@@ -40,7 +40,7 @@ jobs:
   # Daily proof always runs the full selection; retain fail-closed aggregate routing.
   changes:
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) }}
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: ${{ fromJSON(inputs.python_runner != '' && inputs.python_runner || inputs.runner) }}
     timeout-minutes: 5
     outputs:
       head_sha: ${{ steps.source.outputs.head_sha }}
@@ -86,9 +86,122 @@ jobs:
           'needs_heavy=true' >> $env:GITHUB_OUTPUT
           'heavy_reason=classification_uncertain' >> $env:GITHUB_OUTPUT
 
+  windows-msvc-objects:
+    # Fill this runner's compiler cache before the two test shards. With an empty
+    # cache, compiling and testing do not fit one 90-minute job. The shards
+    # compile whatever this job did not, so they do not require its success.
+    name: Windows / MSVC compiler cache
+    needs: changes
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (!(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 90
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 20G
+      CMAKE_C_COMPILER_LAUNCHER: ""
+      CMAKE_CXX_COMPILER_LAUNCHER: ""
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Verify runner prerequisites
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/ci/windows_runner_preflight.py --lane host-msvc'
+      - name: Locate compiler cache
+        shell: pwsh
+        run: '"CCACHE_DIR=$(Join-Path $env:LOCALAPPDATA ''Luminumbra/ccache-msvc'')" >> $env:GITHUB_ENV'
+      - name: Install Python test dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Stage ccache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '4.14.1'
+          $sha256 = '6219f3865ca59aec41ee4b678df171d5d35855ecb2b6dbbbd20690b3a68af7b4'
+          $archive = "ccache-$version-windows-x86_64.zip"
+          $url = "https://github.com/ccache/ccache/releases/download/v$version/$archive"
+          $archivePath = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest -Uri $url -OutFile $archivePath
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) {
+            throw "ccache archive sha256 mismatch: expected $sha256, got $actual"
+          }
+          $ccacheRoot = Join-Path $env:RUNNER_TEMP 'ccache-bin'
+          try { Remove-Item -Recurse -Force $ccacheRoot -ErrorAction Stop }
+          catch [System.Management.Automation.ItemNotFoundException] { }
+          7z x $archivePath "-o$ccacheRoot" | Out-Null
+          # Discover the executable whether the zip has a top-level directory
+          # or places it directly at the extraction root; refuse ambiguity.
+          $executables = @(Get-ChildItem -Path $ccacheRoot -Filter 'ccache.exe' -File -Recurse)
+          if ($executables.Count -ne 1) {
+            throw "Expected exactly one ccache.exe in the archive, found $($executables.Count)"
+          }
+          $executables[0].DirectoryName >> $env:GITHUB_PATH
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Configure and compile the pinned objects
+        # Running out of time keeps every object compiled so far in the cache.
+        continue-on-error: true
+        timeout-minutes: 75
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          # Developer-shell setup can change PATH; retain the selected runtime.
+          Set-Alias -Name python -Value $pythonExecutable
+          python -I -B tools/ci/windows_runner_preflight.py --lane native
+          python -I -B tools/ci/rmlui_source.py init --root build/release
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
+            -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
+            '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ccache -z
+          python -I -B tools/ci/windows_split.py targets --objects --build build/release --output build/release/pinned-objects.ninja
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned object selection failed' }
+          ninja -C build/release -f pinned-objects.ninja -j 4 windows_pinned_objects
+      - name: Report compiler cache statistics
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: ccache -s -v
+
   windows-msvc:
     name: ${{ matrix.shard == 0 && 'Windows / MSVC full qualification' || format('Windows / MSVC shard {0}/2', matrix.shard) }}
-    needs: changes
+    needs: [changes, windows-msvc-objects]
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: 90
@@ -341,7 +454,16 @@ jobs:
             -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers
-          cmake --build --preset release --parallel 4
+          if (${{ matrix.shard }} -eq 0) {
+            cmake --build --preset release --parallel 4
+          } else {
+            # Hosted jobs build and test everything else.
+            $targetFile = Join-Path $env:RUNNER_TEMP 'pinned-targets.txt'
+            python -I -B tools/ci/windows_split.py targets --build build/release --output $targetFile
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned target selection failed' }
+            $pinnedTargets = @(Get-Content $targetFile | Where-Object { $_.Trim() -ne '' })
+            cmake --build --preset release --parallel 4 -- @pinnedTargets
+          }
           # Print hits, size and evictions now: a job cancelled in its tests
           # still shows what its compile cost. Statistics never fail the job.
           if ($compilerLaunchers.Count -ne 0) {
@@ -349,8 +471,11 @@ jobs:
           }
           # Require the file-only production writer/oracle integration even
           # when optional PowerShell discovery would omit it from the suite.
-          ctest --preset release --no-tests=error `
-            -R '^FarLadderOracleWriterContract$' --output-on-failure
+          # On the split route the result job requires it from a hosted shard.
+          if (${{ matrix.shard }} -eq 0) {
+            ctest --preset release --no-tests=error `
+              -R '^FarLadderOracleWriterContract$' --output-on-failure
+          }
           # Retain one CPU-only diagnostic binary with its compiler runtime so a
           # terrain-hash failure can distinguish compiler output from host effects.
           # This temporary CI artifact is not a software release or game package.
@@ -383,8 +508,14 @@ jobs:
           $env:GALLIUM_DRIVER = 'llvmpipe'
           ctest --preset release -LE manual --show-only=json-v1 | Set-Content -Encoding utf8 build/release/ctest.inventory.json
           ctest --preset release --show-only=json-v1 | Set-Content -Encoding utf8 build/release/ctest.all.json
-          python tools/ci/ctest_shards.py plan --profile msvc --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$env:CI_NEEDS_HEAVY"
-          python tools/ci/ctest_shards.py run --profile msvc --directory build/release | Tee-Object -FilePath build/release/ctest-output.log
+          if (${{ matrix.shard }} -eq 0) {
+            python tools/ci/ctest_shards.py plan --profile msvc --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$env:CI_NEEDS_HEAVY"
+            python tools/ci/ctest_shards.py run --profile msvc --directory build/release | Tee-Object -FilePath build/release/ctest-output.log
+          } else {
+            python tools/ci/windows_split.py plan --lane self-hosted --shard ${{ matrix.shard }} --directory build/release --needs-heavy "$env:CI_NEEDS_HEAVY"
+            if ($LASTEXITCODE -ne 0) { throw 'CTest plan failed' }
+            python tools/ci/windows_split.py run --directory build/release | Tee-Object -FilePath build/release/ctest-output.log
+          }
           if ($LASTEXITCODE -ne 0) { throw 'CTest execution failed' }
           # With llvmpipe deployed this lane holds the same standard as the
           # Linux software-GL lane: no GL-related skip is acceptable, and any
@@ -469,7 +600,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Validate dormant and enabled Windows packaging
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && matrix.shard != 2 && (github.ref_name == 'main' || github.base_ref == 'main') }}
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
@@ -522,6 +653,301 @@ jobs:
           path: |
             build/release/ctest.junit.xml
             build/release/ctest.inventory.json
+            build/release/ctest.partition.json
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-msvc-hosted-build:
+    # GitHub-hosted and free for this public repository. Four jobs compile the
+    # whole build once and hand their programs to the hosted test shards.
+    name: Windows / Hosted MSVC compile shard ${{ matrix.shard }}/4
+    needs: changes
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ""
+      CMAKE_CXX_COMPILER_LAUNCHER: ""
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Install Python test dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
+      # No compiler cache: one hosted build needs about 2.5 GB of entries and the
+      # repository's 10 GB Actions cache is already full.
+      - name: Configure and compile with hosted MSVC
+        id: compile
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          # Developer-shell setup can change PATH; retain the selected runtime.
+          Set-Alias -Name python -Value $pythonExecutable
+          $compiler = Get-Item (Get-Command cl.exe).Source
+          "Hosted MSVC shard ${{ matrix.shard }}/4: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit ${{ needs.changes.outputs.head_sha }}" >> $env:GITHUB_STEP_SUMMARY
+          python -I -B tools/ci/rmlui_source.py init --root build/release
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
+            -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF
+          $state = Join-Path $env:RUNNER_TEMP 'handoff-state.json'
+          $targetFile = Join-Path $env:RUNNER_TEMP 'handoff-targets.txt'
+          python -I -B tools/ci/windows_handoff.py targets --build build/release --state $state `
+            --shard ${{ matrix.shard }} --output $targetFile | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC target partition failed' }
+          $shardTargets = @(Get-Content $targetFile | Where-Object { $_.Trim() -ne '' })
+          if ($shardTargets.Count -eq 0) { throw 'Empty hosted MSVC shard target set' }
+          cmake --build --preset release --parallel 4 -- @shardTargets
+          python -I -B tools/ci/windows_handoff.py pack --build build/release --state $state `
+            --shard ${{ matrix.shard }} --revision ${{ needs.changes.outputs.head_sha }} --output (Join-Path $env:RUNNER_TEMP 'handoff')
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC handoff failed' }
+          Set-Content -Encoding utf8 hosted-msvc-shard.txt '${{ needs.changes.outputs.head_sha }}'
+      - name: Upload build outputs for the hosted test shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msvc-hosted-build-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-part-${{ matrix.shard }}
+          path: ${{ runner.temp }}/handoff
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+          overwrite: true
+          retention-days: 2
+      # windows-daily.yml turns these four into the hosted compile evidence that
+      # the release gate reads.
+      - name: Publish hosted shard identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosted-msvc-shard-${{ matrix.shard }}-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-msvc-shard.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-msvc-hosted-tests:
+    # Every MSVC test that windows_split.py does not pin to the self-hosted
+    # runner. windows-msvc-result proves that no test is lost between the lanes.
+    name: Windows / Hosted MSVC tests shard ${{ matrix.shard }}
+    needs: [changes, windows-msvc-hosted-build]
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.windows-msvc-hosted-build.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shards 1 and 2 are the self-hosted windows-msvc job.
+        shard: [3, 4, 5]
+    env:
+      CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
+      CMAKE_C_COMPILER_LAUNCHER: ""
+      CMAKE_CXX_COMPILER_LAUNCHER: ""
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Select test temporary directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $localData = [Environment]::GetFolderPath('LocalApplicationData')
+          $testTemp = (Join-Path $localData 'Temp/Luminumbra-tests').Replace('\', '/')
+          New-Item -ItemType Directory -Force -Path $testTemp | Out-Null
+          foreach ($variable in 'WINDOWS_TEST_TEMP', 'TMPDIR', 'TMP', 'TEMP') {
+            "$variable=$testTemp" >> $env:GITHUB_ENV
+          }
+          Write-Host "Test temporary directory: $testTemp"
+      - name: Verify runner prerequisites
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/ci/windows_runner_preflight.py --lane host-msvc'
+      - name: Install standalone Python test dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/contracts.txt
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Stage jq
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '1.8.1'
+          $asset = 'jq-windows-amd64.exe'
+          $release = "https://github.com/jqlang/jq/releases/download/jq-$version"
+          $jqRoot = Join-Path $env:RUNNER_TEMP 'jq-bin'
+          New-Item -ItemType Directory -Force -Path $jqRoot | Out-Null
+          $pending = Join-Path $jqRoot 'jq.pending'
+          Invoke-WebRequest -Uri "$release/$asset" -OutFile $pending
+          $expected = '23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334'
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
+          Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
+          & "$jqRoot\jq.exe" --version
+          $jqRoot >> $env:GITHUB_PATH
+      - name: Install Python test dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Stage software OpenGL (Mesa3D llvmpipe)
+        shell: pwsh
+        run: |
+          # Hosted Windows workers expose no GPU-backed GL. Stage the Mesa3D
+          # llvmpipe rasterizer (the same driver the Linux lanes use through
+          # LIBGL_ALWAYS_SOFTWARE=1) so the GL 4.5 core rendering/UI suites
+          # run here instead of skipping. Pinned by version + sha256.
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '26.1.7'
+          $sha256 = 'c6e90c3117233b66f7816df05026a5fb0f88eaf7829bd07a1724b981487ec0bb'
+          $archive = "mesa3d-$version-release-msvc.7z"
+          $url = "https://github.com/pal1000/mesa-dist-win/releases/download/$version/$archive"
+          $archivePath = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest -Uri $url -OutFile $archivePath
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) {
+            throw "Mesa3D archive sha256 mismatch: expected $sha256, got $actual"
+          }
+          $mesaRoot = Join-Path $env:RUNNER_TEMP 'mesa3d'
+          try { Remove-Item -Recurse -Force $mesaRoot -ErrorAction Stop }
+          catch [System.Management.Automation.ItemNotFoundException] { }
+          # opengl32.dll is the WGL loader; libgallium_wgl.dll carries the
+          # llvmpipe driver itself. dxil.dll is only needed for the d3d12
+          # backends, which this lane does not use.
+          7z x $archivePath "-o$mesaRoot" 'x64\opengl32.dll' 'x64\libgallium_wgl.dll' | Out-Null
+          foreach ($dll in 'opengl32.dll', 'libgallium_wgl.dll') {
+            if (-not (Test-Path (Join-Path $mesaRoot 'x64' $dll))) {
+              throw "Mesa3D archive is missing x64/$dll"
+            }
+          }
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Download hosted build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: msvc-hosted-build-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-part-*
+          path: ${{ runner.temp }}/handoff-parts
+      - name: Configure, restore, and test
+        id: native
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          # Developer-shell setup can change PATH; retain the selected runtime.
+          Set-Alias -Name python -Value $pythonExecutable
+          python -I -B tools/ci/windows_runner_preflight.py --lane native
+          python -I -B tools/ci/rmlui_source.py init --root build/release
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
+            -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF
+          # Same checkout path and configuration as the compile shards. This
+          # refuses a missing part, another revision and any altered file.
+          python -I -B tools/ci/windows_handoff.py unpack --build build/release `
+            --parts (Join-Path $env:RUNNER_TEMP 'handoff-parts') --revision ${{ needs.changes.outputs.head_sha }}
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC build outputs refused' }
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'mesa3d/x64/opengl32.dll'), `
+            (Join-Path $env:RUNNER_TEMP 'mesa3d/x64/libgallium_wgl.dll') `
+            -Destination build/release/bin
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          ctest --preset release -LE manual --show-only=json-v1 | Set-Content -Encoding utf8 build/release/ctest.inventory.json
+          ctest --preset release --show-only=json-v1 | Set-Content -Encoding utf8 build/release/ctest.all.json
+          python tools/ci/windows_split.py plan --lane hosted --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$env:CI_NEEDS_HEAVY"
+          if ($LASTEXITCODE -ne 0) { throw 'CTest plan failed' }
+          python tools/ci/windows_split.py run --directory build/release | Tee-Object -FilePath build/release/ctest-output.log
+          if ($LASTEXITCODE -ne 0) { throw 'CTest execution failed' }
+      - name: Check CTest timeout headroom
+        if: ${{ always() && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          & "$env:CI_PYTHON_EXECUTABLE" -I -B tools/ci/ctest_headroom.py --profile msvc --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log --timings-json build/release/ctest-timings.json
+      - name: Upload hosted test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-msvc-hosted-test-evidence-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            build/release/ctest-timings.json
+            build/release/ctest-output.log
+            build/release/Testing/Temporary
+            build/release/test-artifacts
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload shard JUnit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msvc-hosted-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            build/release/ctest.junit.xml
+            build/release/ctest.inventory.json
+            build/release/ctest.all.json
             build/release/ctest.partition.json
           if-no-files-found: error
           retention-days: 30
@@ -941,10 +1367,10 @@ jobs:
 
   windows-msvc-result:
     name: Windows / MSVC
-    needs: [changes, windows-msvc, windows-msvc-python-contracts]
+    needs: [changes, windows-msvc, windows-msvc-hosted-build, windows-msvc-hosted-tests, windows-msvc-python-contracts]
     # Keep invalid dependencies on the explicit failure path during cancellation.
     # Otherwise cancellation must stop the job even after its first guard.
-    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (!cancelled() || needs.changes.result != 'success' || (needs.windows-msvc.result != 'success' && needs.windows-msvc.result != 'skipped') || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')) }}
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (!cancelled() || needs.changes.result != 'success' || (needs.windows-msvc.result != 'success' && needs.windows-msvc.result != 'skipped') || (needs.windows-msvc-hosted-build.result != 'success' && needs.windows-msvc-hosted-build.result != 'skipped') || (needs.windows-msvc-hosted-tests.result != 'success' && needs.windows-msvc-hosted-tests.result != 'skipped') || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
     defaults:
       run:
@@ -1000,7 +1426,7 @@ jobs:
         shell: pwsh
         run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/ci/windows_runner_preflight.py --lane aggregate'
       - name: Reject invalid dependencies
-        if: ${{ always() && (needs.changes.result != 'success' || (needs.windows-msvc.result != 'success' && needs.windows-msvc.result != 'skipped') || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')) }}
+        if: ${{ always() && (needs.changes.result != 'success' || (needs.windows-msvc.result != 'success' && needs.windows-msvc.result != 'skipped') || (needs.windows-msvc-hosted-build.result != 'success' && needs.windows-msvc-hosted-build.result != 'skipped') || (needs.windows-msvc-hosted-tests.result != 'success' && needs.windows-msvc-hosted-tests.result != 'skipped') || (needs.windows-msvc-python-contracts.result != 'success' && needs.windows-msvc-python-contracts.result != 'skipped')) }}
         run: |
           echo "Aggregate dependencies did not pass" >&2
           exit 1
@@ -1014,6 +1440,34 @@ jobs:
           CI_DRAFT: ${{ github.event.pull_request.draft }}
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
           CI_ENABLED: ${{ needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false' }}
+        run: >-
+          python3 tools/ci/ctest_shards.py gate --result "$SHARD_RESULT" --cpp "$NEEDS_CPP"
+          --cancelled "$CI_CANCELLED" --event "$CI_EVENT" --draft "$CI_DRAFT"
+          --qualification "$CI_QUALIFICATION" --enabled "$CI_ENABLED" --classification "$CI_PATHS_RESULT"
+      - name: Require hosted compile shards
+        env:
+          CI_PATHS_RESULT: ${{ needs.changes.result }}
+          SHARD_RESULT: ${{ needs.windows-msvc-hosted-build.result }}
+          NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}
+          CI_CANCELLED: "false"
+          CI_EVENT: ${{ github.event_name }}
+          CI_DRAFT: ${{ github.event.pull_request.draft }}
+          CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+          CI_ENABLED: ${{ needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false' }}
+        run: >-
+          python3 tools/ci/ctest_shards.py gate --result "$SHARD_RESULT" --cpp "$NEEDS_CPP"
+          --cancelled "$CI_CANCELLED" --event "$CI_EVENT" --draft "$CI_DRAFT"
+          --qualification "$CI_QUALIFICATION" --enabled "$CI_ENABLED" --classification "$CI_PATHS_RESULT"
+      - name: Require hosted test shards
+        env:
+          CI_PATHS_RESULT: ${{ needs.changes.result }}
+          SHARD_RESULT: ${{ needs.windows-msvc-hosted-tests.result }}
+          NEEDS_CPP: ${{ needs.changes.outputs.needs_cpp }}
+          CI_CANCELLED: "false"
+          CI_EVENT: ${{ github.event_name }}
+          CI_DRAFT: ${{ github.event.pull_request.draft }}
+          CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+          CI_ENABLED: ${{ !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') }}
         run: >-
           python3 tools/ci/ctest_shards.py gate --result "$SHARD_RESULT" --cpp "$NEEDS_CPP"
           --cancelled "$CI_CANCELLED" --event "$CI_EVENT" --draft "$CI_DRAFT"
@@ -1038,17 +1492,33 @@ jobs:
         with:
           pattern: msvc-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-*-attempt-*
           path: build/msvc-shards
+      - name: Download hosted shard JUnit
+        if: needs.windows-msvc-hosted-tests.result == 'success' && needs.changes.outputs.needs_cpp != 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: msvc-hosted-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-*-attempt-*
+          path: build/msvc-hosted-shards
       - name: Merge shard JUnit and check inventory
         if: needs.windows-msvc.result == 'success' && needs.changes.outputs.needs_cpp != 'false'
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          full=()
-          if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
-          python3 tools/ci/ctest_shards.py collect --profile msvc --directory build/msvc-shards \
-            --prefix msvc-junit-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
-          python3 tools/ci/ctest_shards.py merge --profile msvc --directory build/msvc-shards \
-            --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
+          prefix=${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}
+          if [ "$CI_QUALIFICATION" = true ]; then
+            python3 tools/ci/ctest_shards.py collect --profile msvc --directory build/msvc-shards \
+              --prefix "msvc-junit-$prefix" --attempt ${{ github.run_attempt }} --full
+            python3 tools/ci/ctest_shards.py merge --profile msvc --directory build/msvc-shards \
+              --output build/release/ctest.junit.xml --full --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
+          else
+            python3 tools/ci/windows_split.py collect --lane self-hosted --directory build/msvc-shards \
+              --prefix "msvc-junit-$prefix" --attempt ${{ github.run_attempt }}
+            python3 tools/ci/windows_split.py collect --lane hosted --directory build/msvc-hosted-shards \
+              --prefix "msvc-hosted-junit-$prefix" --attempt ${{ github.run_attempt }}
+            # Refuses a test that ran in no shard, in two shards or in the wrong lane,
+            # and a run without FarLadderOracleWriterContract.
+            python3 tools/ci/windows_split.py merge --self-hosted build/msvc-shards --hosted build/msvc-hosted-shards \
+              --output build/release/ctest.junit.xml --needs-heavy "$CI_NEEDS_HEAVY"
+          fi
           # The full discovery floor is enforced before the reviewed selection.
           minimum_tests=2320
           if [ "$CI_NEEDS_HEAVY" = false ]; then

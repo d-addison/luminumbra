@@ -130,18 +130,14 @@ public:
         if (durable_ && !SimulationEvent::separate_budget(topic))
             usage.add(topic, payload);
         const std::uint64_t sequence = next_sequence_;
-        pending_events_.push_back({SimulationEvent{
-                                       tick,
-                                       lane,
-                                       sequence,
-                                       std::move(topic),
-                                       std::move(payload),
-                                   },
-                                   0,
-                                   std::nullopt});
+        SimulationEvent event{tick, lane, sequence, std::move(topic), std::move(payload)};
+        // Size calculation and a new topic node can allocate. Do both before
+        // publishing an event that a failed activation would otherwise leave queued.
+        const auto charge = event.canonical_size() + 1;
+        auto& bytes = pending_bytes_[event.topic];
+        pending_events_.push_back({std::move(event), 0, std::nullopt});
         order_dirty_ = true;
-        const auto& event = pending_events_.back().event;
-        pending_bytes_[event.topic] += event.canonical_size() + 1;
+        bytes += charge;
         usage_ = usage;
         ++next_sequence_;
         return sequence;

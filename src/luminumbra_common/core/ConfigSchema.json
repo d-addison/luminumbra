@@ -164,13 +164,13 @@
       "constant_system": "systems/PollinationSystem.h"
     },
     {
-      "enum": "MoonlightStrength",
+      "enum": "RetiredMoonlightStrength",
       "owner": "RenderMoonlight",
-      "json_name": "strength",
+      "json_name": "retired_strength",
       "type": "scalar",
       "default": 0.0,
       "constant": null,
-      "constant_note": "render-only (residency 'excluded', never hashed); default is an inline literal at the luminumbra_client consumer, a TU not linked into common_tests. No named owning constant to cross-check."
+      "constant_note": "Reserved slot of the removed render.moonlight.strength, which nothing read. SysParam ids are encoded in the simulation configuration identity, so removing the row would renumber every later parameter and change the identity of existing saves. Do not reuse or delete."
     },
     {
       "enum": "MoonlightColor",

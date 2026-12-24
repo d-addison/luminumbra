@@ -201,6 +201,10 @@ void PlanChanges(GraphicsCapabilityState& state,
         change(Setting::MeshShaders, ApplyMode::PipelineRebuild);
     if (previous.shadow_distance_m != next.shadow_distance_m)
         change(Setting::ShadowDistance, ApplyMode::Live);
+    if (previous.lighting != next.lighting)
+        change(Setting::Lighting, ApplyMode::Live);
+    if (previous.look != next.look)
+        change(Setting::Look, ApplyMode::Live);
     if (active.fov != effective.fov)
         change(Setting::FieldOfView, ApplyMode::Live);
     if (active.hud_scale != effective.hud_scale)
@@ -258,8 +262,10 @@ bool ValidGraphicsFeatures(const GraphicsFeatures& features) {
            features.upscaler <= GraphicsUpscaler::Dlss &&
            features.ray_tracing >= RayTracingTier::Off &&
            features.ray_tracing <= RayTracingTier::Full &&
-           std::isfinite(features.shadow_distance_m) && features.shadow_distance_m >= 1.0 &&
-           features.shadow_distance_m <= 3000.0;
+           features.lighting >= LightingPreset::Low &&
+           features.lighting <= LightingPreset::UltraRt && features.look >= LookStyle::Natural &&
+           features.look <= LookStyle::Painterly && std::isfinite(features.shadow_distance_m) &&
+           features.shadow_distance_m >= 1.0 && features.shadow_distance_m <= 3000.0;
 }
 
 GraphicsCapabilityState ResolveGraphicsCapabilities(const GraphicsSettings& settings,

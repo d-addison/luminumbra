@@ -269,6 +269,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     m_impl->host_session->SetJobSystem(&m_impl->host_job_system);
     m_impl->host_session->SetRootPath(config.root_path);
     m_impl->host_session->SetSaveRootPath(client_session->GetSaveRootPath());
+    m_impl->host_session->SetRockFieldSource(client_session->GetRockFieldSource());
     // Forward the client's effective simulation configuration (gates, active regions and
     // tuning) before the host world exists, so both peers select the same identity and hash
     // recipe. Never substitute runtime defaults: the client may run an overridden config.
@@ -324,6 +325,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     // This driver steps one authoritative host; its client renders that host's state.
     host_cfg.system_config_identity = m_impl->host_session->SystemConfigIdentity();
     host_cfg.preset_content_hash = m_impl->host_session->PresetContentHash();
+    host_cfg.protocol.rock_kit = m_impl->host_session->RockKitDigest();
     host_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
         Luminumbra::Replay::CaptureReplayHeader(
             *m_impl->host_session,
@@ -337,6 +339,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     client_cfg.preset = client_session->GetMetadata().worldType;
     client_cfg.system_config_identity = client_session->SystemConfigIdentity();
     client_cfg.preset_content_hash = client_session->PresetContentHash();
+    client_cfg.protocol.rock_kit = client_session->RockKitDigest();
 
     client_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
         Luminumbra::Replay::CaptureReplayHeader(

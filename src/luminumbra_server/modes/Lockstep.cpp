@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -135,17 +136,20 @@ int RunLockstepLoopback(const ServerCliOptions& options,
             Luminumbra::Replay::MakeBodyReplayBoot(base.authority_rules_revision, bodies->roster);
         if (Luminumbra::Replay::EncodeBodyBoot(*boot).empty() ||
             !Luminumbra::Net::LockstepBodySource(*boot, true) ||
-            base.avatar_count > Luminumbra::Replay::kBodyReplayOwners - bodies->roster.size())
+            base.avatar_count != 0) // One recording holds one body roster.
             return 1;
     }
 
     // Two runners: host (client 0) + the one remote (client 1). Same seed/preset => the
     // two worlds tick identically and their hashes agree at every cadence.
-    auto make_runner = [&](const char* name) {
+    auto make_runner =
+        [&](const char* name) -> std::unique_ptr<Luminumbra::Server::ServerWorldRunner> {
         Luminumbra::Server::ServerWorldRunnerConfig cfg = RunnerConfigFrom(options);
         cfg.world_id.clear();
         cfg.world_name = name;
         cfg.autosave_interval_ticks = 0;
+        if (!Luminumbra::Server::UseDurableBodies(cfg))
+            return nullptr;
         return std::make_unique<Luminumbra::Server::ServerWorldRunner>(
             std::move(cfg),
             Luminumbra::world::OwnerContinuationOptions{.owner_continuation =
@@ -155,12 +159,12 @@ int RunLockstepLoopback(const ServerCliOptions& options,
     Luminumbra::Server::ThrowawaySaveDirGuard peer_cleanup;
     auto host_runner = make_runner("Lockstep Host");
     auto peer_runner = make_runner("Lockstep Peer");
-    if (!host_runner->Boot()) {
+    if (!host_runner || !host_runner->Boot()) {
         LUMINUMBRA_CORE_ERROR("lockstep: a peer session failed to boot");
         return 1;
     }
     host_cleanup.Arm(host_runner->Session()->GetWorldSaveDir());
-    if (!peer_runner->Boot()) {
+    if (!peer_runner || !peer_runner->Boot()) {
         LUMINUMBRA_CORE_ERROR("lockstep: a peer session failed to boot");
         return 1;
     }
@@ -195,8 +199,10 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         c.peer_client_id = 1;
         c.system_config_identity = host_runner->Session()->SystemConfigIdentity();
         c.preset_content_hash = host_runner->Session()->PresetContentHash();
+        c.protocol.rock_kit = host_runner->Session()->RockKitDigest();
         return c;
     }();
+    host_cfg.reconnect = options.lockstep_drops > 0;
     auto peer_cfg = host_cfg;
     peer_cfg.local_client_id = 1;
     peer_cfg.peer_client_id = 0;
@@ -262,6 +268,13 @@ int RunLockstepLoopback(const ServerCliOptions& options,
     const int max_pumps = static_cast<int>(budget) * 50 + 100000;
     int pumps = 0;
     bool diverged = false;
+    std::uint64_t reconnects = 0;
+    // The ticks after which the link is lost, spread evenly over the run.
+    const auto next_drop = [&] {
+        return reconnects < options.lockstep_drops
+                   ? budget * (reconnects + 1) / (options.lockstep_drops + 1)
+                   : std::numeric_limits<std::uint64_t>::max();
+    };
     for (; pumps < max_pumps; ++pumps) {
         // Prepare both peers before either PumpTick schedules or consumes input.
         // A retry leaves both input sets and agreed ticks available for replay.
@@ -325,6 +338,21 @@ int RunLockstepLoopback(const ServerCliOptions& options,
             diverged = true;
             break;
         }
+        if (host.Status().agreed_tick >= next_drop()) {
+            host_transport->Close();
+            peer_transport->Close();
+        }
+        if (host.Status().suspended && peer.Status().suspended) {
+            std::tie(host_transport, peer_transport) = Luminumbra::Net::MakeLoopbackPair();
+            if (!host.Reconnect(host_transport.get()) || !peer.Reconnect(peer_transport.get())) {
+                LUMINUMBRA_CORE_ERROR("lockstep: reconnect refused: {} {}",
+                                      host.Status().reconnect_error,
+                                      peer.Status().reconnect_error);
+                return 1;
+            }
+            ++reconnects;
+            continue;
+        }
         if (hr.outcome == Luminumbra::Net::TickOutcome::Finished &&
             pr.outcome == Luminumbra::Net::TickOutcome::Finished) {
             break;
@@ -364,7 +392,8 @@ int RunLockstepLoopback(const ServerCliOptions& options,
                  !emitted_dump.empty() && fs::exists(emitted_dump);
     } else {
         passed = !desynced && host_status.agreed_tick == budget &&
-                 peer_status.agreed_tick == budget && host_hash == peer_hash && !host_hash.empty();
+                 peer_status.agreed_tick == budget && host_hash == peer_hash &&
+                 !host_hash.empty() && reconnects == options.lockstep_drops;
     }
 
     nlohmann::json artifact{
@@ -377,6 +406,7 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         {"hash_cadence_ticks", 30},
         {"delay_input_ticks", options.lockstep_delay_input},
         {"corrupt_tick", options.lockstep_corrupt_tick},
+        {"reconnects", reconnects},
         {"expect_desync", expect_desync},
         {"desynced", desynced},
         {"desync_tick", desync_tick},

@@ -89,11 +89,11 @@ class TerrainShaderContract(unittest.TestCase):
             self.assertIn(f"double {constant} = {value};", header)
             for shader in (vertex, fragment):
                 self.assertIn(f"edge / {value}", shader)
-        self.assertIn("vec3 localPosition = aPos; vec3 localNormal = aNormal;", vertex)
+        self.assertIn("vec3 localPosition = aPos; vec3 localNormal = aNormal.xyz;", vertex)
         self.assertIn("if (u_farWorldLadder == 1) { float edge = u_farUseRecords == 1 ? "
                       "u_farRecords[aFarRecord].tier_values.x : u_farTileEdge; "
                       "localPosition = aPos * vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0); "
-                      "localNormal = octDecode(aNormal.xy); }", vertex)
+                      "localNormal = octDecode(aNormal.zw); }", vertex)
         self.assertIn("vec3 decoded = vec3(encoded.x, 1.0 - abs(encoded.x) - abs(encoded.y), encoded.y);", vertex)
         self.assertIn("if (decoded.y < 0.0)", vertex)
         self.assertIn("(1.0 - abs(decoded.zx))", vertex)
@@ -106,10 +106,10 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertIn("uint packedZ = u_farVertexWords[word + 1u];", fragment)
         self.assertIn("vec3(packedXY & 65535u, packedXY >> 16u, packedZ & 65535u)", fragment)
         backend = source("src/luminumbra_client/rendering/rhi/gl/FarUpload.cpp")
-        self.assertIn("0, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
-        self.assertIn("1, 2, GL_BYTE, GL_TRUE", backend)
-        self.assertIn("location, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
-        self.assertIn("location, 2, GL_BYTE, GL_TRUE", backend)
+        self.assertIn("0, 4, GL_UNSIGNED_SHORT, GL_FALSE", backend)
+        self.assertIn("1, 4, GL_BYTE, GL_TRUE, static_cast<GLuint>(kFarTileNormalAttributeOffset)", backend)
+        self.assertIn("location, 4, GL_UNSIGNED_SHORT, GL_FALSE", backend)
+        self.assertIn("location, 4, GL_BYTE, GL_TRUE", backend)
         self.assertIn("offsetof(FarTileVertex, material)", backend)
         storage = source("src/luminumbra_client/rendering/rhi/gl/SceneStorage.cpp")
         self.assertIn("payload.indices.size(), checked_sizes, sizeof(VoxelVertex)", storage)

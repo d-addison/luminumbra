@@ -168,7 +168,8 @@ HARD_FLAGS.update({"SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_R
 
 # Showcase bounds are in RGB8 display levels. Provisional until the native
 # recapture. Use the same camera and weather for the two sides of a comparison.
-HARD_FLAGS.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
+HARD_FLAGS.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "NIGHT_HORIZON_DARK_BAND",
+                   "AURORA_STRAIGHT_EDGE",
                    "STORM_FOG_TINT", "SHRUB_DISC"})
 HARD_FLAGS.update({lighting_baseline.TINT_REGRESSION_FLAG,
                    lighting_baseline.NIGHT_READABILITY_FLAG})
@@ -228,6 +229,27 @@ def night_horizon_step(a, horizon, fov):
     # moves between columns and isolated stars have negligible support.
     steps = np.median(band[:-stride] - band[stride:], axis=1)
     return float(np.abs(steps).max() * .005*focal/stride)
+
+
+def night_horizon_deficit(a, horizon, fov):
+    """How much darker the sky is at the horizon than up to 12 degrees above it.
+
+    None means too little open sky. Night sky is blue; terrain and trees are not."""
+    h = len(a)
+    focal = h / (2*math.tan(math.radians(fov)/2))
+    end = int(horizon - .01*focal)
+    top = max(0, int(horizon - .21*focal))
+    if not 0 < end < h or end - top < .06*focal:
+        return None
+    band = a[top:end].astype(np.float32)
+    open_sky = band[..., 2] - band[..., 0] >= 12
+    light = luma(band)
+    rows = np.array([np.median(light[y, open_sky[y]]) if open_sky[y].mean() >= .1 else np.nan
+                     for y in range(len(band))])
+    low = rows[-max(1, round(.015*focal)):]
+    if np.isnan(low).all():
+        return None
+    return float(np.nanmax(rows) - np.nanmedian(low))
 
 
 def aurora_straight_edge(sky):
@@ -325,6 +347,10 @@ def showcase_metrics(a, m):
         step = metrics["night_horizon_step"] = night_horizon_step(a, horizon, fov)
         if step is not None and step > 6:
             flags.append("NIGHT_HORIZON_BAND")
+        deficit = metrics["night_horizon_deficit"] = night_horizon_deficit(a, horizon, fov)
+        # Mirrors HORIZON_BRIGHT_BAND: the skyline may be brighter, never a dark strip.
+        if deficit is not None and deficit > HORIZON_BRIGHT_BAND_MAX_EXCESS:
+            flags.append("NIGHT_HORIZON_DARK_BAND")
     if camera:
         # The moon is opposite the sun. Native manifests record the actual
         # sun travel direction, including seasonal tilt. Scene recipes without

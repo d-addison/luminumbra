@@ -81,7 +81,7 @@ struct GraphicsValues {
     bool taau = true;
     bool gpu_sky_lut = true;
     bool exposure_meter = false;
-    // Saved preference for the main-menu preview; no render path consumes it yet.
+    // Whether the main menu renders its live world background.
     // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
     int texture_pool_mib = 0; // Zero follows the startup driver budget.
@@ -124,6 +124,19 @@ enum class RayTracingTier {
     Full
 };
 
+enum class LightingPreset {
+    Low,
+    High,
+    UltraRt
+};
+
+// The base of the picture's look, before a world's own layers.
+enum class LookStyle {
+    Natural,
+    Film,
+    Painterly
+};
+
 // Independent preferences survive preset changes, including automatic detection.
 struct GraphicsFeatures {
     GraphicsBackend backend = GraphicsBackend::Gl;
@@ -133,6 +146,8 @@ struct GraphicsFeatures {
     bool mesh_shaders = false;
     bool temporal_aa = true;
     double shadow_distance_m = 250.0;
+    LightingPreset lighting = LightingPreset::High;
+    LookStyle look = LookStyle::Natural;
     bool operator==(const GraphicsFeatures&) const = default;
 };
 

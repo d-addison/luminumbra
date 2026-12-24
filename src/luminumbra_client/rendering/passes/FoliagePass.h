@@ -285,6 +285,13 @@ public:
                           const Client::App::WorldContentKit* kit = nullptr,
                           const World::EcotopeResult* ecotopes = nullptr,
                           const std::filesystem::path& bindings_path = {});
+    const GroundCover* cover() const {
+        return m_cover.get();
+    }
+    // Every candidate of a column on the rendered ground, with its version, once the
+    // column's build finished. Null before that and on the CPU fallback.
+    const std::vector<glm::vec4>* finished_ground_samples(const FoliageScatterInput& chunk,
+                                                          FoliageGroundVersion& version) const;
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }

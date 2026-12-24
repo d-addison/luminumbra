@@ -1009,6 +1009,93 @@ TEST(FieldPageStateTest, WeatherSeedAndStepPathsAgreeAcrossLatticeBoundaries) {
     }
 }
 
+TEST(FieldPageStateTest, OwnedCellCountMatchesTheEnumeratedCells) {
+    for (const auto x : {-32769, -32768, -3, -1, 0, 1, 2, 32767, 32768}) {
+        for (const auto z : {-32768, -1, 0, 5, 32767}) {
+            const RegionKey owner{x, z};
+            EXPECT_EQ(FieldPageState::owned_cells(owner),
+                      FieldPageState::cells_of_region(owner).size())
+                << x << ',' << z;
+        }
+    }
+}
+
+TEST(FieldPageStateTest, BufferedStepsMatchTheCellReferenceAndReuseStorage) {
+    const std::vector<RegionKey> owners{{-2, -1}, {-1, -1}, {-1, 0}, {0, 0}, {1, 0}, {3, 2}};
+    const RegionKey frozen{0, 0}, reduced{1, 0}, late{2, 0};
+    std::map<RegionKey, ActiveRegionRecord> records;
+    FieldPageState live;
+    for (const auto owner : owners) {
+        records[owner].state = owner == frozen    ? RegionState::Frozen
+                               : owner == reduced ? RegionState::Reduced
+                                                  : RegionState::Active;
+        ASSERT_TRUE(live.activate_region(owner, kSeed, 0));
+    }
+    records[late].state = RegionState::Active;
+    ScheduledFieldBuffers buffers;
+    std::uint64_t updates = 0, settled_allocations = 0;
+    // Three seed epochs. A due set that changes each tick, a frozen neighbour, an owner that
+    // enters part-way through, and a seed change all reach the kept targets and page nodes.
+    for (std::uint64_t tick = 4; tick < 28; ++tick) {
+        SCOPED_TRACE(tick);
+        const auto seed = tick < 22 ? kSeed : kSeed + 1;
+        std::vector<RegionKey> due, participants = owners;
+        for (const auto owner : owners) {
+            if (owner != frozen && (owner != reduced || tick % 3 == 0)) {
+                due.push_back(owner);
+            }
+        }
+        if (tick >= 10) {
+            participants.push_back(late);
+            due.push_back(late);
+        }
+        std::sort(due.begin(), due.end());
+        std::sort(participants.begin(), participants.end());
+        const auto previous = live.scheduled_snapshot(participants);
+        const auto sealed_live = live;
+        auto candidate = live.scheduled_candidate(participants, buffers);
+        ASSERT_EQ(candidate.pages(), previous.pages());
+        if (tick >= 10) {
+            ASSERT_TRUE(candidate.activate_region(late, seed, tick));
+        }
+        const auto reference =
+            ReferenceScheduledStep(candidate, records, due, seed, tick, previous);
+        EXPECT_EQ(candidate.step_scheduled(records, due, seed, tick, live, buffers),
+                  reference.work);
+        ASSERT_EQ(candidate.pages(), reference.pages);
+        ASSERT_EQ(live.pages(), sealed_live.pages());
+        for (const auto& [owner, count] : reference.work) {
+            updates += count;
+        }
+        auto expected = live;
+        expected.adopt_scheduled_pages(FieldPageState(candidate));
+        static_assert(noexcept(live.adopt_scheduled_pages(std::move(candidate), buffers)));
+        live.adopt_scheduled_pages(std::move(candidate), buffers);
+        ASSERT_EQ(live.pages(), expected.pages());
+        ASSERT_EQ(live.serialize(), expected.serialize());
+        if (tick == 11) {
+            settled_allocations = buffers.page_allocations;
+        }
+        if (tick > 11) {
+            EXPECT_EQ(buffers.page_allocations, settled_allocations);
+        }
+    }
+    EXPECT_GT(settled_allocations, 0u);
+    // Most updates land in an epoch whose target is already known.
+    EXPECT_GT(buffers.target_cells, 0u);
+    EXPECT_LT(buffers.target_cells * 3, updates);
+}
+
+TEST(FieldPageStateTest, BufferedStepsRefuseTheLivePagesAsTheirOwnInput) {
+    FieldPageState live;
+    ASSERT_TRUE(live.activate_region({0, 0}, kSeed, 0));
+    const std::map<RegionKey, ActiveRegionRecord> records{{{0, 0}, {}}};
+    const std::array due{RegionKey{0, 0}};
+    ScheduledFieldBuffers buffers;
+    EXPECT_THROW((void)live.step_scheduled(records, due, kSeed, 1, live, buffers),
+                 std::logic_error);
+}
+
 TEST(FieldPageStateTest, RegionalWeatherStepsClipWorldEdgesAndPreserveEmptyRegions) {
     FieldPageState store;
     for (const auto owner : {RegionKey{-32768, -32768}, RegionKey{32767, 32767}}) {

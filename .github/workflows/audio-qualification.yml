@@ -1,0 +1,78 @@
+# Builds the acoustics subset on the four toolchains and runs its pin, licence,
+# allocation and lock checks (#2433). It is not a required check. A toolchain has
+# no recorded result until a run of this workflow reports one.
+name: Audio acoustics qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/audio-qualification.yml'
+      - 'vendor/steam-audio/**'
+      - 'vendor/audio-dependencies.json'
+      - 'src/luminumbra_client/audio/DiffuseReverb.*'
+      - 'test/audio/diffuse_reverb*'
+      - 'tools/audio/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audio-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    name: Qualify (${{ matrix.toolchain }})
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - toolchain: linux-gcc
+            os: ubuntu-24.04
+            configure: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          - toolchain: linux-clang
+            os: ubuntu-24.04
+            configure: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+          - toolchain: windows-msvc
+            os: windows-2025
+            configure: -A x64
+          - toolchain: windows-ucrt64
+            os: windows-2025
+            configure: -G Ninja -DCMAKE_BUILD_TYPE=Release
+    defaults:
+      run:
+        shell: ${{ matrix.toolchain == 'windows-ucrt64' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up MSYS2 UCRT64
+        if: matrix.toolchain == 'windows-ucrt64'
+        id: msys
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          cache: false
+          msystem: UCRT64
+          update: false
+      - name: Install MSYS2 packages
+        if: matrix.toolchain == 'windows-ucrt64'
+        uses: ./tools/ci/packages
+        with:
+          list: pacman/ucrt64.txt
+          msys-root: ${{ steps.msys.outputs.msys2-location }}
+          python: python
+      - name: Verify dependency record, hashes and licences
+        run: |
+          python -I -B tools/audio/test_check_audio_dependencies.py
+          python -I -B tools/audio/check_audio_dependencies.py
+      # BUILD_TESTING=OFF states that this configure needs none of the engine
+      # suite's Python packages. The standalone project registers its two tests
+      # regardless.
+      - name: Build the subset and its probes
+        run: |
+          cmake -S tools/audio/qualification -B build/audio-qualification -DBUILD_TESTING=OFF ${{ matrix.configure }}
+          cmake --build build/audio-qualification --config Release --parallel 2
+      - name: Run the smoke test and the allocation and lock probe
+        run: ctest --test-dir build/audio-qualification -C Release --output-on-failure

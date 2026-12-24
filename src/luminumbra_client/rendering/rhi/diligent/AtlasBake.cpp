@@ -25,8 +25,10 @@ int layers(const ITexture* image, bool color) {
     if (!image)
         return 0;
     const auto& desc = image->GetDesc();
-    const bool readable = desc.Format == TEX_FORMAT_RGBA8_UNORM ||
-                          (color && desc.Format == TEX_FORMAT_RGBA8_UNORM_SRGB);
+    const bool readable =
+        desc.Format == TEX_FORMAT_RGBA8_UNORM || desc.Format == TEX_FORMAT_BC7_UNORM ||
+        (color &&
+         (desc.Format == TEX_FORMAT_RGBA8_UNORM_SRGB || desc.Format == TEX_FORMAT_BC7_UNORM_SRGB));
     return desc.Type == RESOURCE_DIM_TEX_2D_ARRAY && readable ? static_cast<int>(desc.ArraySize)
                                                               : 0;
 }
@@ -57,26 +59,25 @@ struct AtlasImages final : BakedAtlas::Images {
 };
 } // namespace
 
-bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
-                                   ITexture* albedo,
-                                   ITexture* normal,
-                                   ITexture* depth,
-                                   Steps& steps) {
-    Views views;
-    const SampledTexture inputs[] = {
-        {"uTex", bake.inputs.albedo, ViewDimension::Array2D},
-        {"uNormals", bake.inputs.normal, ViewDimension::Array2D},
-        {"uSurface", bake.inputs.surface, ViewDimension::Array2D},
-    };
-    if (!resolve_inputs(atlas_, inputs, views))
-        return false;
-
+bool FullscreenDevice::atlas_steps(
+    const AtlasBake& bake, ITexture* albedo, ITexture* normal, ITexture* depth, Steps& steps) {
     // The first step clears the whole atlas and keeps what the others share.
     Step first;
     const auto side = static_cast<std::uint32_t>(bake.grid * bake.tile);
     std::array<Step, 3> parts;
+    std::array<Views, 3> views;
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const auto& part = bake.parts[i];
+        if (part.absent)
+            continue;
+        const auto& maps = part_maps(bake, part);
+        const SampledTexture inputs[] = {
+            {"uTex", maps.albedo, ViewDimension::Array2D},
+            {"uNormals", maps.normal, ViewDimension::Array2D},
+            {"uSurface", maps.surface, ViewDimension::Array2D},
+        };
+        if (!resolve_inputs(atlas_, inputs, views[i]))
+            return false;
         auto& step = parts[i];
         step.outputs = {albedo, normal};
         step.depth = depth;
@@ -98,6 +99,7 @@ bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
     first.clear_depth = true;
     steps.push_back(std::move(first));
 
+    assign(atlas_, "uLeafLight", int{bake.leaf_light});
     for (std::size_t view = 0; view < bake.views.size(); ++view) {
         assign(atlas_, "uMVP", bake.views[view]);
         const auto column =
@@ -105,6 +107,9 @@ bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
         const auto row = static_cast<std::uint32_t>(view) / static_cast<std::uint32_t>(bake.grid);
         for (std::size_t i = 0; i < parts.size(); ++i) {
             const auto& part = bake.parts[i];
+            if (part.absent)
+                continue;
+            assign(atlas_, "uTransmitted", part.transmitted_light);
             assign(atlas_, "uLayer", part.layer);
             assign(atlas_, "uNormalLayer", part.normal_layer);
             assign(atlas_, "uAlphaTest", int{part.alpha_test});
@@ -112,7 +117,7 @@ bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
             auto step = parts[i];
             step.left = column * step.extent.width;
             step.bottom = row * step.extent.height;
-            if (!prepare(atlas_, views, std::move(step), steps))
+            if (!prepare(atlas_, views[i], std::move(step), steps))
                 return false;
         }
     }
@@ -125,10 +130,14 @@ BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake& bake, std::string& erro
         refuse(error);
         return BakedAtlas();
     };
-    if (!can_bake(bake,
-                  layers(texture(bake.inputs.albedo), true),
-                  layers(texture(bake.inputs.normal), false),
-                  layers(texture(bake.inputs.surface), false)))
+    std::array<AtlasLayers, 3> counts;
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        const auto& maps = part_maps(bake, bake.parts[i]);
+        counts[i] = {layers(texture(maps.albedo), true),
+                     layers(texture(maps.normal), false),
+                     layers(texture(maps.surface), false)};
+    }
+    if (!can_bake(bake, counts))
         return fail("invalid impostor atlas input");
     if (!atlas_.fragment) {
         const auto [vertex, fragment] = atlas_shader();

@@ -2223,7 +2223,6 @@ TEST(DiagnosticInspector, ViewportInputSharesOwnershipGatesAndLeavesMenusAndPane
                              "bindings.in_world",
                              "bindings.window_focused",
                              "!app.hud.paused",
-                             "!app.hud.codexOpen",
                              "diagnostics.enabled",
                              "diagnostics.inspector_open",
                              "diagnostics.armed",

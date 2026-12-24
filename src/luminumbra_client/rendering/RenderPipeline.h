@@ -18,8 +18,10 @@
 #include "FrameBufferObject.h" // FrameBufferObject (extracted)
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
+#include "GroundPatch.h"
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
+#include "LightingRuntime.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -91,6 +93,7 @@ namespace Luminumbra::Rendering {
 enum class BodyPass;
 struct BodyViewFrame;
 struct Canopy;
+struct CanopyPage;
 struct CanopySource;
 struct TreeAtlasBake;
 struct StaticDrawSnapshot;
@@ -253,7 +256,7 @@ public:
         bool foliage_instance_count_known = true;
         size_t final_blits = 0;
         // Per-pass GPU timings sampled from a GL_TIMESTAMP query ring
-        // (frame N publishes the timings recorded at frame ). Values stay
+        // (frame N polls timestamps from frame N-2). Legacy values stay
         // 0.0 when timers are unsupported or no sample has resolved yet.
         bool gpu_timers_supported = false;
         double shadow_gpu_ms = 0.0;
@@ -317,6 +320,8 @@ public:
         InstanceSubmissionStats instances{};
         double cpu_static_prop_ms = 0.0; // static-mesh submit within the g-buffer pass
         double cpu_post_ms = 0.0;        // ssao + lighting + skybox + water + particles + final
+        // Inspection uses only observations resolved by this frame's poll.
+        Client::Measurement::GpuTimingFrame gpu_timing{};
     };
 
     using RenderPassMetadata = Rendering::RenderPassMetadata;
@@ -536,6 +541,11 @@ public:
     void set_authored_static_draws(std::shared_ptr<const StaticDrawSnapshot> draws) {
         m_authored_draws = std::move(draws);
     }
+    // Set before startup when the world can draw kits or caves, so the authored program is
+    // prewarmed and kept while the scene has no draws.
+    void set_world_static_draws(bool enabled) {
+        m_world_static_draws = enabled;
+    }
     // Const diagnostic of the camera that produced the prepared frame. The live
     // camera may already have moved when CLI capture runs after rendering.
     const FarReplayCamera* capture_camera() const {
@@ -668,8 +678,8 @@ public:
     // default — the analytic AutoExposureForElevation curve stays the auto source
     // ( is satisfied by it); ON routes the mean-log-luminance readback
     // (luminance_meter stage -> AsyncReadbackRing -> the damped servo in
-    // prepare_frame) into the auto half of SelectRenderExposure. Manual photo EV
-    // overrides either. Render-only; never world_hash.
+    // prepare_frame) into the auto half of SelectRenderExposure. A manual override
+    // wins over either. Render-only; never world_hash.
     void set_auto_exposure_metered(bool on) {
         m_auto_exposure_metered = on;
     }
@@ -686,6 +696,33 @@ public:
     }
     int volumetric_quality() const {
         return m_volumetric_quality;
+    }
+    // Lighting requests from the host, the scene and the look. A request takes
+    // effect on the next prepared frame. Defaults leave the picture unchanged.
+    void set_lighting_capabilities(const LightingCapabilities& caps) {
+        m_lighting_request.caps = caps;
+        m_resolved_lighting_state.reset();
+    }
+    void set_lighting_settings(const LightingSettings& settings) {
+        m_lighting_request.settings = settings;
+        m_resolved_lighting_state.reset();
+    }
+    void set_scene_lighting(const LightingOverrides& scene) {
+        m_lighting_request.scene = scene;
+        m_resolved_lighting_state.reset();
+    }
+    void set_look(const LookParameters& look) {
+        if (m_lighting_request.look == look)
+            return;
+        m_lighting_request.look = look;
+        m_resolved_lighting_state.reset();
+    }
+    // What the passes draw with the current requests, and why anything differs.
+    [[nodiscard]] ResolvedRuntimeLighting resolve_lighting() const;
+    // Presentation thread only. Bind each mod with for_mod(). The next prepared
+    // frame draws the accepted lights and clears the queue.
+    [[nodiscard]] LightAndEffectSubmissionQueue& light_submissions() {
+        return *m_light_submissions;
     }
     // Run the shader variant manifest on the GL owner thread at startup and
     // staged world entry. Passes retain their quality, replay and failure gates.
@@ -905,10 +942,8 @@ public:
     float get_moon_illumination() const {
         return m_moonIllumination;
     }
-    //  rendering ( /  ): photo-mode MANUAL exposure override.
-    // When photo mode is active the player's lens (aperture/shutter/ISO -> EV) drives the
-    // render exposure directly (see ExposureModel.h), OVERRIDING the analytic time-of-day
-    // curve so the photographer exposes for the light. >0 forces the multiplier;
+    // Manual exposure override for captures and previews. It wins over the analytic
+    // time-of-day curve (see ExposureModel.h). >0 forces the multiplier;
     // <0 (the default) restores the automatic TOD exposure. Render-only; never world_hash.
     void set_exposure_override(float mult) {
         m_exposureOverride = mult;
@@ -1189,6 +1224,11 @@ public:
     }
     const PlantProcgenPass* plant_procgen() const {
         return m_plant_procgen_pass.get();
+    }
+    // Animals too small to be entities with a mesh, such as ants. A second instance
+    // of the plant pass, because the plant bake owns the first one's buffers.
+    PlantProcgenPass* small_fauna() {
+        return m_small_fauna_pass.get();
     }
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
@@ -1647,8 +1687,7 @@ private:
     // exposure (noon image preserved); lifts at night for navigability; dips through the
     // golden-hour band for contrast/mood. Render-only — never world_hash.
     float m_scene_exposure = 1.12f;
-    //  rendering: photo-mode manual exposure override. >0 forces the render
-    // exposure (mapped from the lens EV by ExposureModel::ManualExposureMultiplier) over
+    // Manual exposure override. >0 forces the render exposure over
     // m_scene_exposure; <0 (default) selects the automatic TOD exposure. See
     // ExposureModel::SelectRenderExposure — the precedence applied at ctx assembly.
     // Render-only; never world_hash.
@@ -1683,6 +1722,10 @@ private:
     WeatherRenderState m_weather_state;
     SurfaceWeatherFrame m_surfaceWeather;
     void prepare_surface_weather(const Camera& camera);
+    // Soil colour and height around the viewer for the foot of grounded props.
+    GroundPatch m_ground_patch;
+    const Systems::SHIELD_WorldSystem* m_ground_patch_world = nullptr;
+    void prepare_ground_contact(const Camera& camera);
     void load_surface_profiles();
     // render-only cloud layer state + the wind-advection scroll
     // phase. Live scroll integrates negative wind velocity; captures replace it
@@ -1740,6 +1783,7 @@ private:
     std::unique_ptr<ParticlePass> m_particle_pass;          //
     std::unique_ptr<FoliagePass> m_foliage_pass;            //
     std::unique_ptr<PlantProcgenPass> m_plant_procgen_pass; //  (flag-gated)
+    std::unique_ptr<PlantProcgenPass> m_small_fauna_pass;
     std::unique_ptr<GroundDecalPass> m_ground_decal_pass; //   pheromone trail (enabled by default)
     std::unique_ptr<DecalBoxPass> m_decal_box_pass;       // instanced box decals (docs/decals.md)
     std::unique_ptr<Materials::DecalManifest>
@@ -1749,6 +1793,23 @@ private:
     std::unique_ptr<PostPass> m_post_pass;
     bool m_post_lut_enabled = false;
     int m_bloom_quality = 0;
+    struct LightingRequest {
+        LightingCapabilities caps;
+        LightingSettings settings;
+        LightingOverrides scene;
+        LookParameters look;
+    } m_lighting_request;
+    RuntimeLighting m_runtime_lighting;
+    // The renderer state those values were resolved for. Empty after a new request.
+    std::optional<RendererLightingState> m_resolved_lighting_state;
+    [[nodiscard]] RendererLightingState lighting_state() const;
+    void refresh_runtime_lighting();
+    // Heap storage keeps the callbacks' address stable and this object small.
+    std::unique_ptr<LightAndEffectSubmissionQueue> m_light_submissions =
+        std::make_unique<LightAndEffectSubmissionQueue>(RendererSubmissionLimits());
+    [[nodiscard]] int drawn_volumetric_quality() const {
+        return m_runtime_lighting.volumetric_lighting ? m_volumetric_quality : 0;
+    }
     // The aerial/god-rays/TAAU post-passes take a RenderContext& (frame state
     // from ctx; only the pass-owned shaders + TAAU history stay members) so
     // they sit on the same seam as the other pass classes.
@@ -1776,6 +1837,7 @@ private:
     // runs and the lighting color blits through unchanged (byte-identical default render).
     bool m_taau_enabled = true;
     std::shared_ptr<const StaticDrawSnapshot> m_authored_draws;
+    bool m_world_static_draws = false;
     std::unique_ptr<RenderView> m_authored_view;
     glm::vec2 m_taau_jitter_ndc =
         glm::vec2(0.0f); // current-frame sub-pixel projection jitter (NDC); (0,0) when OFF
@@ -1893,6 +1955,11 @@ public:
                                   const std::filesystem::path& normal_path,
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
+    using SkinnedTextureFiles = Rhi::SceneTextures::SkinnedTextureFiles;
+    // Loads one pair per model: set i fills layers 2i and 2i + 1, which
+    // SkinnedMeshComponent::textureSet selects. Returns false if any file did not
+    // load; its layer keeps the flat fallback.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     // Keep the qualified name used by the mesh and impostor hosts.
     using StaticModelTex = Luminumbra::Rendering::StaticModelTex;
@@ -1909,6 +1976,17 @@ public:
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
                              const std::string& anchor,
                              std::vector<Canopy> trees);
+    // The same replacement for trees that no kit describes, such as GenerateTrees().
+    void set_canopy_variants(std::vector<Canopy> trees);
+    // The surfaces of the trees set last, one for each of their roles. Empty keeps the engine's.
+    // Every set_canopy call drops them.
+    void set_canopy_pages(std::vector<CanopyPage> pages);
+    // The tree that a single-atlas diagnostic shows; null before any tree is set.
+    const Canopy* canopy() const {
+        return m_canopies.empty() ? nullptr : m_canopies.front().get();
+    }
+    // The part name of every bound canopy, in variant order.
+    std::vector<std::string> canopy_parts() const;
     float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
@@ -1931,8 +2009,19 @@ public:
         return m_treeImpostorCenter;
     }
 
+    // Why startup kept the engine's trees instead of a kit's. Empty when it did not.
+    const std::string& canopy_refusal() const {
+        return m_canopyRefusal;
+    }
+
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<std::shared_ptr<const Canopy>> m_replacedCanopies;
+    bool m_canopiesFromKit = false;
+    std::string m_canopyRefusal;
+    std::vector<CanopyPage> m_canopyPages;
+    // Uploads the pages over the engine's tree materials, which it returns for a fallback.
+    std::vector<std::pair<std::string, StaticModelTex>> install_canopy_pages();
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
     std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
     TreeAtlasPlan m_treeAtlasPlan;
@@ -1946,7 +2035,7 @@ private:
     int m_treeImpostorGrid = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
-    // Loads the tree-part textures and populates m_staticModelTextures (data-driven
+    // Loads or generates the tree-part textures and populates m_staticModelTextures (data-driven
     // from data/models/trees/tree_textures.json; silently no-ops if absent).
     void register_static_model_textures();
 
@@ -1966,27 +2055,8 @@ public:
         return m_scene_textures.static_model_surface_array();
     }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        auto it = m_staticModelTextures.find(mesh_path);
-        if (it != m_staticModelTextures.end())
-            return &it->second;
-        // VAST-FOREST: the procedural tree palette (procgen://tree_N_{leaf,bark}[.lodN])
-        // has no JSON entry, so its leaf/bark submeshes fell through to the world
-        // triplanar GRASS texture with NO alpha cutout -> flat green solid blobs.
-        // Reuse the baked tree-part textures by part suffix: leaves -> the alpha-tested
-        // leaf plate (cutout foliage cards), bark -> the branch plate. Render-only.
-        if (mesh_path.rfind("procgen://tree", 0) == 0) {
-            const char* baked = nullptr;
-            if (mesh_path.find("_leaf") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_leaves.lmesh";
-            else if (mesh_path.find("_bark") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_branches.lmesh";
-            if (baked) {
-                auto b = m_staticModelTextures.find(baked);
-                if (b != m_staticModelTextures.end())
-                    return &b->second;
-            }
-        }
-        return nullptr;
+        const auto it = m_staticModelTextures.find(mesh_path);
+        return it == m_staticModelTextures.end() ? nullptr : &it->second;
     }
 
 private:

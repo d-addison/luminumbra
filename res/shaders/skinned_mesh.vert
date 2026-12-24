@@ -41,6 +41,7 @@ out VS_OUT {
     flat vec3 PropVariation;
     flat vec3 PropStory;
     flat vec4 PropMarks;
+    flat vec2 PropFire;
     vec3 Tint;         // per-instance tint (skinned: white = no-op, matches g_buffer.frag VS_OUT)
     vec3 PrevWorldPos;
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
@@ -114,6 +115,7 @@ void main()
     vs_out.PropVariation = vec3(0.0);
     vs_out.PropStory = vec3(0.0);
     vs_out.PropMarks = vec4(0.0);
+    vs_out.PropFire = vec2(0.0);
     vs_out.Tint = vec3(1.0);  // skinned meshes are never per-instance tinted
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);

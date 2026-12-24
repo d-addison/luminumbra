@@ -61,7 +61,7 @@ bool FullscreenDevice::plan_far_tiles(const FarTiles& tiles, Program& program, S
     auto step = terrain_->step;
     step.state.layout = {
         .attributes = {{0, 1, 3, VT_FLOAT32, false, 0},
-                       {1, 0, 2, VT_INT8, true, offsetof(FarTileVertex, normal)},
+                       {1, 0, 4, VT_INT8, true, kFarTileNormalAttributeOffset},
                        {2, 0, 1, VT_UINT32, false, offsetof(FarTileVertex, material)},
                        {kFarDrawRecordAttribute, 2, 1, VT_UINT32, false, 0}},
         .slots = {{sizeof(FarTileVertex), false},
@@ -522,7 +522,7 @@ void FarVolumeVkDriver::SetAttribute(FarVolumeVertexAttribute attribute,
                                      std::int32_t stride,
                                      std::size_t offset) noexcept {
     constexpr std::array offsets{offsetof(FarTileVertex, position),
-                                 offsetof(FarTileVertex, normal),
+                                 kFarTileNormalAttributeOffset,
                                  offsetof(FarTileVertex, material)};
     const auto index = static_cast<std::size_t>(attribute);
     const auto array = arrays_.find(bound_array_);

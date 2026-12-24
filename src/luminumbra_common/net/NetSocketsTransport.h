@@ -34,7 +34,10 @@ public:
     NetSocketsTransport(const NetSocketsTransport&) = delete;
     NetSocketsTransport& operator=(const NetSocketsTransport&) = delete;
 
+    // Listens on every interface.
     bool Listen(std::uint16_t port);
+    // Listens on one local address, or on every interface for "0.0.0.0".
+    bool Listen(std::uint16_t port, const std::string& address);
     bool Connect(const std::string& host, std::uint16_t port);
 
     // Refusals: oversized for this backend (terminal, no bytes written), permanent

@@ -42,7 +42,9 @@ GraphicsSettings UltraRequest() {
                          .hdr = true,
                          .mesh_shaders = true,
                          .temporal_aa = true,
-                         .shadow_distance_m = 150.0};
+                         .shadow_distance_m = 150.0,
+                         .lighting = LightingPreset::UltraRt,
+                         .look = LookStyle::Painterly};
     return settings;
 }
 
@@ -221,6 +223,8 @@ TEST(GraphicsCapabilitySettings, RestartChangesStayPendingWhileOtherEditsTakeEff
                                Setting::ViewDistance,
                                Setting::FieldOfView,
                                Setting::HudScale,
+                               Setting::Lighting,
+                               Setting::Look,
                                Setting::Vsync,
                                Setting::FrameCap}) {
         EXPECT_EQ(edit.changes.at(setting), ApplyMode::Live);
@@ -291,6 +295,20 @@ TEST(GraphicsCapabilitySettings, MalformedPreferencesPreserveLastValidOverlay) {
     EXPECT_EQ(config.settings_load_report().state, SettingsLoadState::Recovery);
     EXPECT_EQ(config.user().graphics.base_preset, GraphicsPreset::Ultra);
     EXPECT_EQ(config.user().graphics.features, UltraRequest().features);
+}
+
+TEST(GraphicsCapabilitySettings, UnknownLightingAndLookNamesAreRefused) {
+    for (const char* features : {R"({"lighting": "medium"})", R"({"look": "sepia"})"}) {
+        auto config = SystemConfig::Defaults();
+        config.user().graphics = UltraRequest();
+        config.OverlayUserFromJsonString(
+            std::string(R"({"settings_schema_version": 2, "user": {"graphics": {)"
+                        R"("base_preset": "low", "preset_revision": 1, "overrides": {}, )"
+                        R"("features": )") +
+            features + "}}}");
+        EXPECT_EQ(config.settings_load_report().state, SettingsLoadState::Recovery) << features;
+        EXPECT_EQ(config.user().graphics.features, UltraRequest().features) << features;
+    }
 }
 
 TEST(GraphicsCapabilitySettings, OverlayRetainsIntentAcrossDriverFallbackAndRecovery) {

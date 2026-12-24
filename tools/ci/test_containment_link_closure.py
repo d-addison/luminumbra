@@ -621,7 +621,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
                 self.assertIn('MissingContent::Optional', (ROOT / source).read_text(encoding='utf-8'))
         native = (ROOT / 'test/rendering/render_configuration_test.cpp').read_text(encoding='utf-8')
         self.assertIn('optional_capture_inputs(content);', native)
-        for path in ('game-assets/tree-small-02/1.0.0/data/models/trees/staged.lmesh',
+        for path in ('game-assets/example/1.0.0/data/models/trees/staged.lmesh',
                      'data/models/creatures/grovestrider/grovestrider.lmesh',
                      'assets/audio/sfx/ui/button_click.mp3',
                      'worlds/saves/optional/missing.json'):
@@ -684,7 +684,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             'src/luminumbra_client/core/RuntimeScenarioConfig.cpp',
             'src/luminumbra_client/rendering/Shader.cpp',
             'src/luminumbra_client/rendering/Mesh.cpp',
-            'src/luminumbra_client/app/GameAssets.cpp',
+            'src/luminumbra_common/core/InstalledPacks.cpp',
             'src/luminumbra_client/rendering/RenderPipeline.cpp',
             'src/luminumbra_client/rendering/passes/FoliagePass.cpp',
             'src/luminumbra_client/rendering/passes/FroxelPass.cpp',
@@ -728,7 +728,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertNotIn('std::ifstream', buffered)
         self.assertNotIn('std::filesystem::file_size', buffered)
         # The only pathname-only guards discover names. Their byte consumers
-        # are covered above (gallery images go through RmlFileInterface).
+        # are covered above.
         guards = set()
         for directory in ('src', 'test'):
             for path in (ROOT / directory).rglob('*'):
@@ -737,7 +737,6 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertEqual(guards, {
             'src/luminumbra_common/foliage/SpeciesRegistry.h',
             'src/luminumbra_common/ai/CreatureSpeciesRegistry.h',
-            'src/luminumbra_client/ui/Rml_UIManager.cpp',
         })
         native = (ROOT / 'test/rendering/render_configuration_test.cpp').read_text(encoding='utf-8')
         self.assertIn('verified_loader_bytes(content);', native)

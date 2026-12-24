@@ -534,48 +534,11 @@ class RenderContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cold.*timed out'):
             contract.validate(data, QUALIFIED, far_budget=True)
 
-    def test_gallery_capture_omits_only_personal_metadata(self):
+    def test_interface_files_are_read_through_the_capture_path_check(self):
         root = Path(__file__).resolve().parents[2]
-        source = (root / 'src/luminumbra_client/ui/Rml_UIManager.cpp').read_text(encoding='utf-8')
-        gallery = source.split('void RmlUiManager::PopulateGallery(', 1)[1].split(
-            'void RmlUiManager::PopulateSettingsForm(', 1)[0]
-        # Check the actual file-open boundary, including the closing brace of
-        # its inactive-only block. A guard around parsing alone still reads
-        # private metadata and is insufficient.
-        guard = 'if (!Filesystem::capture_content_paths().active()) {'
-        self.assertIn(guard, gallery)
-        tail = gallery.split(guard, 1)[1]
-        depth = 1
-        end = None
-        for index, char in enumerate(tail):
-            if char == '{':
-                depth += 1
-            elif char == '}':
-                depth -= 1
-                if depth == 0:
-                    end = index
-                    break
-        self.assertIsNotNone(end)
-        # Metadata now uses a verified handle in a shared completion reader.
-        # Every call that can open that handle must stay inside this guard.
-        call = 'Rendering::ReadCompletedPhotoCapture(m_assetRoot, id, photo.stars, legacy)'
-        self.assertIn(call, tail[:end])
-        self.assertEqual(gallery.count('ReadCompletedPhotoCapture('), 1)
-        self.assertNotIn('std::ifstream', gallery)
-        pixels = (root / 'src/luminumbra_client/rendering/PixelIo.cpp').read_text(encoding='utf-8')
-        reader = pixels.split('bool ReadCompletedPhotoCapture(', 1)[1]
-        self.assertIn('Filesystem::VerifiedFileInput sidecar(', reader)
-        self.assertIn('photos / (stamp + ".photo.json")', reader)
-        self.assertIn('photo_dir / "verdict.photo.json"', reader)
-        self.assertIn('sidecar.read(buffer)', reader)
-        self.assertNotIn('allows(sidecar)', reader)
-        self.assertNotIn('allows(sidecar)', gallery)
-        self.assertIn('if (!Filesystem::capture_content_paths().allows(thumbs_dir))\n        return;', gallery)
-        self.assertLess(gallery.index('allows(thumbs_dir)'), gallery.index('fs::directory_iterator'))
         file_interface = (root / 'src/luminumbra_client/ui/RmlInterfaces.cpp').read_text(encoding='utf-8')
         self.assertIn('capture_content_paths().read_file(', file_interface)
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', file_interface)
-        self.assertIn('if (stars >= 4)', gallery)
 
     def test_far_cpu_and_submission_evidence_is_complete_and_consistent(self):
         data = artifact()
@@ -1463,7 +1426,7 @@ def workload_artifact(kind, script):
             'data/common/creatures/species/example.json', 'data/common/materials.json',
             'data/ui/main_menu.rml', 'res/shaders/water.frag', 'config/game-asset-packs.json',
             'assets/audio/music/themes/main_menu_theme.mp3',
-            'game-assets/tree-small-02/1.0.0/data/models/trees/tree.lmesh',
+            'game-assets/foliage/1.0.0/data/common/foliage/scatter_set.json',
             'inputs/systems_config.json', 'inputs/preset.json', 'inputs/user_settings.json')}
     content = data['settings']['content_files']
     # Match the native recursive inventories; their scan roots are not entries.
@@ -1988,7 +1951,7 @@ class ScriptedWorkloadTests(unittest.TestCase):
                      lambda s: s['content_files'].pop('data/common/foliage/scatter_set.json'),
                      lambda s: s['content_files'].pop('res/shaders/water.frag'),
                      lambda s: s['content_files'].pop('config/game-asset-packs.json'),
-                     lambda s: s['content_files'].pop('game-assets/tree-small-02/1.0.0/data/models/trees/tree.lmesh'),
+                     lambda s: s['content_files'].pop('game-assets/foliage/1.0.0/data/common/foliage/scatter_set.json'),
                      lambda s: s['content_files'].update({'data/../outside': 'fnv1a64:0000000000000000'}),
                      lambda s: s['content_files'].update({'assets/private.mp3': 'fnv1a64:0000000000000000'}),
                      lambda s: s['content_files'].update({'assets/audio/../private.mp3': 'fnv1a64:0000000000000000'}),

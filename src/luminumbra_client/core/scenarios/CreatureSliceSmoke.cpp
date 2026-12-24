@@ -4,6 +4,7 @@
 
 #include <glad/glad.h>
 
+#include "app/WildlifeLibrary.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -16,7 +17,6 @@
 #include "luminumbra_common/ecs/EntitySnapshot.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
-#include "luminumbra_common/systems/CreatureProcgen.h" //  genome -> body-proportion build
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -36,7 +36,6 @@
 // the AudioPropagationSystem ambience bed and emits the AtmosphereAudio artifact.
 // Client-side dressing only -- no world_hash, no visual-gate dependency.
 #include "audio/AudioPropagationSystem.h"
-#include "audio/EnvironmentalAudioSystem.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -349,7 +348,7 @@ CreatureSliceScene SpawnCreatureSliceScene(Luminumbra::world::GameSession* game_
         mesh_component.meshPath = mesh_relative;
         mesh_component.materialId = creature_data.value("material_id", 2u);
         //  tint the creature from its species base_color (by archetype name), so
-        // the rendered creature matches its codex identity. White (no-op) if unregistered.
+        // the rendered creature matches its species. White (no-op) if unregistered.
         {
             luminumbra::ai::CreatureSpeciesRegistry _sp_reg;
             std::vector<std::string> _sp_errs;
@@ -359,6 +358,9 @@ CreatureSliceScene SpawnCreatureSliceScene(Luminumbra::world::GameSession* game_
                 mesh_component.tintR = sp->base_color[0];
                 mesh_component.tintG = sp->base_color[1];
                 mesh_component.tintB = sp->base_color[2];
+                const auto coat = Luminumbra::Client::WildlifeCoat(root_dir, sp->id);
+                mesh_component.coatStrength = coat.strength;
+                mesh_component.coatLay = coat.lay;
             }
         }
         auto& player = registry.emplace<anim::AnimationPlayerComponent>(creature);

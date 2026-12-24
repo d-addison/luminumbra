@@ -23,22 +23,8 @@ enum class InputAction : int {
     NoclipUp,
     NoclipDown,
     ToggleNoclip,
-    // photography photo-mode capture loop (feature). Read-only w.r.t. sim:
-    // these drive a client-only PhotoModeState + capture/persist, never a tick.
-    TogglePhotoMode,
-    Shutter,
-    LensApertureUp,    // stop DOWN (larger f-number, deeper DoF)
-    LensApertureDown,  // open UP   (smaller f-number, shallower DoF / more bokeh)
-    LensFocusUp,       // push focus distance farther
-    LensFocusDown,     // pull focus distance nearer
-    LensShutterUp,     // FASTER shutter (less light / higher EV) —  manual exposure
-    LensShutterDown,   // SLOWER shutter (more light / lower EV)
-    LensIsoUp,         // raise ISO (more sensitivity / lower required EV)
-    LensIsoDown,       // lower ISO (less sensitivity / higher required EV)
-    PhotoTodBack,      // photo mode: scrub time-of-day BACKWARD (toward dawn) —
-    PhotoTodForward,   // photo mode: scrub time-of-day FORWARD (toward dusk/night)
-    PhotoWeatherCycle, // photo mode: cycle weather/atmosphere preset (clear/fog/rain/snow/storm)
-    ToggleCodex,       // open/close the creature codex browse screen (client-only)
+    ToggleFreeCamera, // detach the view from the player and hide the HUD (client-only)
+    Screenshot,       // free camera: save the current frame
     //   farming verbs: act on the plant nearest the player's aim. The sim verbs
     // are deterministic (FarmingSystem.h); only fire on a key press, so headless gates are
     // unaffected.
@@ -46,9 +32,13 @@ enum class InputAction : int {
     FarmWater,     // water the nearest plant (boost growth)
     FarmFertilize, // fertilize the nearest plant (stronger boost + stress recovery)
     FarmHarvest,   // harvest the nearest mature plant
-    // Body controls (body-controller plan, input parity). These are appended so every
-    // earlier index and user.controls name keeps its meaning. BodyBindings.h maps each one
-    // to a body axis, held bit or manual verb; the legacy controller ignores them.
+    // World verbs: dig or fill the terrain at the aim point, and choose what to plant.
+    TerrainDig,
+    TerrainFill,
+    FarmCycleSpecies,
+    // Body controls (body-controller plan, input parity). They stay last: the settings screen
+    // lists only the actions before them. Saved bindings use names, not indices. BodyBindings.h
+    // maps each one to a body axis, held bit or manual verb; the legacy controller ignores them.
     LeanLeft,       // lean axis, negative
     LeanRight,      // lean axis, positive
     BankLeft,       // bank (roll) axis, negative
@@ -92,25 +82,17 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::Sprint, "Sprint", GLFW_KEY_LEFT_SHIFT},
     {InputAction::NoclipUp, "NoclipUp", GLFW_KEY_SPACE},
     {InputAction::NoclipDown, "NoclipDown", GLFW_KEY_LEFT_CONTROL},
-    {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_V},
-    {InputAction::TogglePhotoMode, "TogglePhotoMode", GLFW_KEY_P},
-    {InputAction::Shutter, "Shutter", GLFW_KEY_ENTER},
-    {InputAction::LensApertureUp, "LensApertureUp", GLFW_KEY_RIGHT_BRACKET},
-    {InputAction::LensApertureDown, "LensApertureDown", GLFW_KEY_LEFT_BRACKET},
-    {InputAction::LensFocusUp, "LensFocusUp", GLFW_KEY_EQUAL},
-    {InputAction::LensFocusDown, "LensFocusDown", GLFW_KEY_MINUS},
-    {InputAction::LensShutterUp, "LensShutterUp", GLFW_KEY_PERIOD},
-    {InputAction::LensShutterDown, "LensShutterDown", GLFW_KEY_COMMA},
-    {InputAction::LensIsoUp, "LensIsoUp", GLFW_KEY_APOSTROPHE},
-    {InputAction::LensIsoDown, "LensIsoDown", GLFW_KEY_SEMICOLON},
-    {InputAction::PhotoTodBack, "PhotoTodBack", GLFW_KEY_K},
-    {InputAction::PhotoTodForward, "PhotoTodForward", GLFW_KEY_L},
-    {InputAction::PhotoWeatherCycle, "PhotoWeatherCycle", GLFW_KEY_T},
-    {InputAction::ToggleCodex, "ToggleCodex", GLFW_KEY_C},
+    // No default key: the developer console's "player noclip" command toggles noclip.
+    {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN},
+    {InputAction::ToggleFreeCamera, "ToggleFreeCamera", GLFW_KEY_P},
+    {InputAction::Screenshot, "Screenshot", GLFW_KEY_ENTER},
     {InputAction::FarmPlant, "FarmPlant", GLFW_KEY_F},
     {InputAction::FarmWater, "FarmWater", GLFW_KEY_G},
     {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H},
     {InputAction::FarmHarvest, "FarmHarvest", GLFW_KEY_J},
+    {InputAction::TerrainDig, "TerrainDig", GLFW_KEY_R},
+    {InputAction::TerrainFill, "TerrainFill", GLFW_KEY_T},
+    {InputAction::FarmCycleSpecies, "FarmCycleSpecies", GLFW_KEY_V},
     // Body control defaults avoid the world interaction keys (R, T, V) and the reserved
     // window/navigation keys (Tab, Backspace, Delete, arrows, Home/End, PgUp/PgDn, F11).
     {InputAction::LeanLeft, "LeanLeft", GLFW_KEY_Q},

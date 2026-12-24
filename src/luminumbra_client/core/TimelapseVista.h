@@ -24,6 +24,13 @@ inline int ClampSettleFrames(int requested, int default_frames) {
 }
 
 // Empty, malformed or non-finite input keeps the default (nullopt).
+// Settled snow pinned for a capture. Absent means the live accumulation decides.
+inline std::optional<float> SettledSnow(bool requested, int percent) {
+    if (!requested)
+        return std::nullopt;
+    return static_cast<float>(std::clamp(percent, 0, 100)) * 0.01f;
+}
+
 inline std::optional<float> ParsePanDegrees(const std::string& text) {
     float parsed = 0.0f;
     if (!Core::ParseNumber(text, parsed)) {

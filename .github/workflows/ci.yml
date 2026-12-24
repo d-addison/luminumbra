@@ -663,7 +663,7 @@ jobs:
           # performance tests; their release/perf lanes remain uninstrumented.
           cmake --build build/gns-probe --parallel 4 --target \
             luminumbra_common luminumbra_server_app luminumbra_client_app luminumbra_client_qa_app \
-            profiler_enabled_compile profiler_disabled_compile
+            profiler_enabled_compile profiler_disabled_compile net_sockets_transport_test
           # Fail loudly if the shared body was not actually part of that build,
           # so this job cannot silently degrade back into proving nothing.
           find build/gns-probe -name 'NetSocketsTransport.cpp.o' -print -quit \
@@ -672,6 +672,13 @@ jobs:
             | grep -q . || { echo "Gns.cpp was not compiled"; exit 1; }
       - name: Check profiler build and source contracts
         run: ctest --test-dir build/gns-probe --no-tests=error -R '^ProfilerSourceContract$' --output-on-failure
+      # The socket unit tests use a fake SDK. The loopback pair is the only run of
+      # the real GNS library; the fault and load matrix (#85) is not covered here.
+      - name: Test the shared socket transport
+        run: ctest --test-dir build/gns-probe --no-tests=error -R '^NetSockets' --output-on-failure
+      - name: Replicate between two processes over GNS loopback
+        timeout-minutes: 8
+        run: python3 -I -B tools/ci/gns_loopback.py --server build/gns-probe/bin/luminumbra_server_app --log-dir build/gns-probe/gns-loopback
 
   diligent-rhi:
     name: Diligent RHI / software GL

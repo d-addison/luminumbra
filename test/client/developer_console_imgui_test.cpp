@@ -1,9 +1,12 @@
+#include "../support/ActiveRegionAcceptanceWorld.h"
 #include "app/RegionPanel.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "debug/DeveloperConsole.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/RegionObservation.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/rhi/ImGuiBackend.h"
 #include "rendering/rhi/gl/InspectorImage.h"
@@ -12,7 +15,10 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
+#include <cstdint>
 #include <limits>
+#include <string>
+#include <vector>
 
 using namespace Luminumbra::Client::App;
 using namespace Luminumbra::Client::Debug;
@@ -255,6 +261,74 @@ TEST(RegionPanel, CaptureDrawsThePopulatedLedgerWithoutTakingInputOrChangingRows
                               "Frozen",
                               "Water cursor"})
         EXPECT_NE(text.find(value), std::string::npos) << text;
+}
+
+void CapturePanelHashes(bool open, bool extra_owner, std::vector<std::string>& hashes) {
+    using Luminumbra::TestSupport::ActiveRegionAcceptanceWorld;
+    ActiveRegionAcceptanceWorld fixture(1);
+    Luminumbra::world::GameSession session;
+    fixture.Configure(session);
+    ASSERT_EQ(session.GetWorldSystem()->get_seed(), 1337);
+    ActiveRegionAcceptanceWorld::AdoptAuthority(session);
+    session.PinActiveRegion({40, -40}, true);
+    ScopedImGuiContext context;
+    std::size_t page = 0;
+    for (std::uint64_t tick = 1; tick <= 8; ++tick) {
+        SCOPED_TRACE(tick);
+        if (extra_owner && tick == 5)
+            session.PinActiveRegion({41, -40}, true);
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto& ledger = session.GetActiveRegionLedger();
+        ASSERT_EQ(ledger.tick(), tick);
+        ASSERT_GE(ledger.records().size(), 10u);
+        ASSERT_TRUE(session.GetFieldPages().has_ambient());
+
+        context.NextFrame();
+        bool drawn = false;
+        if (open) {
+            DrawRegionPanelCapture([&] {
+                const auto view = Luminumbra::simulation::ObserveRegions(
+                    ledger, session.GetRegionSchedule(), session.GetFieldPages(), page);
+                EXPECT_EQ(view.rows.size(), ledger.records().size());
+                DrawRegionPanelContents(view, page);
+                drawn = true;
+            });
+        }
+        ImGui::Render();
+        ASSERT_EQ(drawn, open);
+        const auto* draw_data = ImGui::GetDrawData();
+        ASSERT_NE(draw_data, nullptr);
+        ASSERT_EQ(draw_data->TotalVtxCount > 0, open);
+        const auto result = session.CaptureAuthorityHashes();
+        ASSERT_EQ(result.status, Luminumbra::Persistence::AuthorityCaptureStatus::Ready);
+        if (!result.capture)
+            FAIL() << "Missing authority capture at tick " << tick;
+        ASSERT_FALSE(result.capture->composite.empty());
+        hashes.push_back(result.capture->composite);
+    }
+}
+
+TEST(RegionPanel, OpenAndClosedMatchAuthorityAtEveryTick) {
+    std::vector<std::string> closed, open;
+    ASSERT_NO_FATAL_FAILURE(CapturePanelHashes(false, false, closed));
+    ASSERT_NO_FATAL_FAILURE(CapturePanelHashes(true, false, open));
+    ASSERT_EQ(closed.size(), 8u);
+    ASSERT_EQ(open.size(), closed.size());
+    EXPECT_EQ(open, closed);
+    RecordProperty("seed", 1337);
+    for (std::size_t i = 0; i < closed.size(); ++i) {
+        RecordProperty("closed_tick_" + std::to_string(i + 1), closed.at(i));
+        RecordProperty("open_tick_" + std::to_string(i + 1), open.at(i));
+    }
+}
+
+TEST(RegionPanel, AdditionalPinnedOwnerChangesAuthorityAtTheSameTick) {
+    std::vector<std::string> baseline, changed;
+    ASSERT_NO_FATAL_FAILURE(CapturePanelHashes(true, false, baseline));
+    ASSERT_NO_FATAL_FAILURE(CapturePanelHashes(true, true, changed));
+    EXPECT_EQ(baseline.at(3), changed.at(3));
+    EXPECT_NE(baseline.at(4), changed.at(4));
 }
 
 TEST(PerfHudInspector, PresentationReportsSourceAgeAndEveryAvailabilityWithoutFalseZeros) {

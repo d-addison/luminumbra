@@ -16,13 +16,8 @@
 // replays when a capturing surface closes, and a stick pushed through a capture must
 // return to centre before it moves the player again.
 //
-// The single exception is dismissal. When the host reports that a closable gameplay screen
-// (the Codex) owns input, a fresh press of the screen's toggle button or of B raises
-// GamepadFrame::dismiss_screen, which the host routes to the same UI-owner close path the
-// keyboard uses. No action, stick or trigger is released by it.
-//
-// Gamepad input reaches the simulation only through the existing PlayerController
-// command path (PlayerReplayInputFrame and the per-action press handlers).
+// Gamepad input reaches the simulation only through LocalBodyHost, which
+// turns frames into the same body commands the keyboard and mouse produce.
 //
 // No window, renderer or simulation dependencies.
 
@@ -147,12 +142,10 @@ private:
 
 // Whether gameplay input is currently allowed, as decided by the keyboard ownership
 // router. `revision` changes whenever ownership changes, including a surface that opens
-// and closes between two polls. `dismissible_screen_open` is true while a gameplay screen
-// that a controller must be able to close (the Codex) is what blocks gameplay.
+// and closes between two polls.
 struct GamepadGate {
     bool gameplay_allowed = true;
     std::uint64_t revision = 0;
-    bool dismissible_screen_open = false;
 };
 
 struct GamepadFrame {
@@ -173,9 +166,6 @@ struct GamepadFrame {
     // its chord modifier (if any) is held. With the default chords this is the right minus
     // the left trigger while the left bumper is held.
     float lean = 0.0f;
-    // A fresh press of the screen toggle button or B while the gate reported an open
-    // dismissible screen and gameplay was blocked. Never set while gameplay is allowed.
-    bool dismiss_screen = false;
     // Actions whose bound button is held, and the subset that went down in this poll.
     GamepadActionSet held;
     GamepadActionSet pressed;
@@ -223,7 +213,7 @@ private:
     GamepadButtonSet m_triggerDown;
     GamepadButtonSet m_previous;
     // Physical buttons (including digital triggers) down at the previous poll, kept across
-    // blocked polls so a screen can be dismissed on a fresh press only.
+    // blocked polls so UI navigation reacts to a fresh press only.
     GamepadButtonSet m_navigationHeld;
     GamepadButtonSet m_navigationPressed;
     GamepadButtonSet m_quarantined;

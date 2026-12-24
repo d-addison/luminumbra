@@ -10,6 +10,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
@@ -121,6 +122,54 @@ protected:
             offset += static_cast<std::size_t>(sent);
         }
         return true;
+    }
+
+    // For payloads that may not fit the socket buffers. This thread is also the reader, so a
+    // blocking send could wait for itself: send without blocking and run `pump` whenever full.
+    template<typename Pump>
+    bool SendPumping(const std::vector<std::uint8_t>& bytes, Pump pump) {
+        if (!SetSenderNonBlocking(true))
+            return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const auto sent = ::send(m_sender.handle,
+                                     reinterpret_cast<const char*>(bytes.data() + offset),
+                                     static_cast<int>(bytes.size() - offset),
+                                     0);
+            if (sent > 0) {
+                offset += static_cast<std::size_t>(sent);
+                continue;
+            }
+#ifdef _WIN32
+            const bool full = ::WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+            const bool full = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+            if (!full || std::chrono::steady_clock::now() >= deadline)
+                break;
+            pump();
+            std::this_thread::yield();
+        }
+        return SetSenderNonBlocking(false) && offset == bytes.size();
+    }
+
+    bool SetSenderNonBlocking(bool enabled) {
+#ifdef _WIN32
+        u_long mode = enabled ? 1u : 0u;
+        return ::ioctlsocket(m_sender.handle, FIONBIO, &mode) == 0;
+#else
+        int mode = enabled ? 1 : 0;
+        return ::ioctl(m_sender.handle, FIONBIO, &mode) == 0;
+#endif
+    }
+
+    bool SetBufferSize(SocketHandle socket, int option, int bytes) {
+        return ::setsockopt(socket,
+                            SOL_SOCKET,
+                            option,
+                            reinterpret_cast<const char*>(&bytes),
+                            sizeof(bytes)) == 0;
     }
 
     // A negative receive assertion is meaningful only after the raw bytes have arrived.
@@ -347,7 +396,9 @@ TEST_F(TcpFrameBoundsTest, MaximumFrameIsDeliveredCompletely) {
     std::vector<std::uint8_t> received{0xA5};
     bool complete = false;
     for (std::size_t sent = 0; sent < kMaxFramePayloadBytes; sent += chunk.size()) {
-        ASSERT_TRUE(SendRaw(chunk));
+        // The frame cannot complete before the chunk's last byte is sent.
+        ASSERT_TRUE(
+            SendPumping(chunk, [&] { EXPECT_FALSE(m_receiver->TryReceiveFrame(received)); }));
         complete = m_receiver->TryReceiveFrame(received);
         if (sent + chunk.size() < kMaxFramePayloadBytes) {
             ASSERT_FALSE(complete);
@@ -367,6 +418,30 @@ TEST_F(TcpFrameBoundsTest, MaximumFrameIsDeliveredCompletely) {
     EXPECT_EQ(m_receiver->GetBufferDiagnostics().receive_bytes, 0u);
     EXPECT_LE(m_receiver->GetBufferDiagnostics().receive_capacity, 4u + kMaxFramePayloadBytes);
     EXPECT_FALSE(m_receiver->TryReceiveFrame(received));
+}
+
+// Regression: one send step larger than both socket buffers hangs a send-then-read loop.
+TEST_F(TcpFrameBoundsTest, FrameLargerThanSocketBuffersIsDeliveredCompletely) {
+    constexpr int kSocketBufferBytes = 4096;
+    ASSERT_TRUE(SetBufferSize(m_sender.handle, SO_SNDBUF, kSocketBufferBytes));
+    ASSERT_TRUE(SetBufferSize(m_receive_socket, SO_RCVBUF, kSocketBufferBytes));
+    const std::vector<std::uint8_t> payload(std::size_t{1} << 20, 0xCD);
+    std::vector<std::uint8_t> wire;
+    AppendWireFrame(wire, payload);
+    std::vector<std::uint8_t> received;
+    bool complete = false;
+    const auto pump = [&] {
+        complete = complete || m_receiver->TryReceiveFrame(received);
+    };
+    ASSERT_TRUE(SendPumping(wire, pump));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!complete && std::chrono::steady_clock::now() < deadline) {
+        pump();
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(complete);
+    EXPECT_EQ(received, payload);
+    EXPECT_TRUE(m_receiver->IsPeerConnected());
 }
 
 TEST_F(TcpFrameBoundsTest, OversizedPrefixDiscardsFollowingBytes) {

@@ -437,7 +437,6 @@
   "StationDiscoveryCliSmoke": 16,
   "TemporalCapturePython": 19,
   "UcrtAttributionContract": 8,
-  "UiSmokeDeathTest.CaptureGalleryOmitsPersonalRatingsAndRetainsContentRefusals": 9,
   "UiSmokeTest.CapturesMaintainedMenuScreenshots": 4,
   "UiSmokeTest.LayoutIncludesVisibleDocumentsDirectTextClipsAndTree": 4,
   "WaterDeterminism.DamBedEditPoolsWaterDeterministically": 5,

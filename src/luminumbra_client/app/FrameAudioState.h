@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/CaveDressing.h"
+#include "app/CaveLive.h"
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
@@ -10,7 +12,6 @@
 
 #include <glm/glm.hpp>
 
-#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -74,6 +75,8 @@ struct FrameAudioState {
     }
     PropAudio::Queue props;
     Rendering::LandmarkHum hum;
+    CavePresentation caves;
+    CaveLive caveLive;
     float traversalCue = 0;
     std::vector<PendingThunder> pendingThunder;
 
@@ -96,9 +99,6 @@ struct FrameAudioState {
 
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
-    bool footInitialized = false;
-    glm::vec3 footLastPos{0.0f};
-    float footDist = 0.0f;
     float envTimer = 0.0f;
     float callTimer = 0.0f;
     float sleepTimer = 0.0f;
@@ -141,9 +141,13 @@ struct FrameAudioState {
 
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
+        // A new world can reuse the old address and revision counts.
+        caveLive.Reset();
+        caves.fitted.reset();
         if (audioManager) {
             UpdateBiomeBeds(*audioManager, {}, {});
             hum.update(*audioManager, {}, false);
+            caves.Silence(*audioManager);
             audioManager->ClearPropVoices();
             if (canopyHandle)
                 audioManager->StopEvent(canopyHandle);
@@ -159,7 +163,9 @@ struct FrameAudioState {
             // reload, so unbind here, at the world-replacement boundary.
             audioManager->DetachPhysicsSystem();
         }
-        *this = FrameAudioState{};
+        // Rebuilt in place: GCC 13 reports a moved-from temporary here as uninitialised.
+        std::destroy_at(this);
+        std::construct_at(this);
     }
 
     void AdvanceTimers(float deltaTime) {
@@ -188,28 +194,6 @@ struct FrameAudioState {
             default:
                 return "footstep_grass";
         }
-    }
-
-    // Called only on eligible live frames, preserving pause/scenario/audio-disabled gating.
-    bool PlayerFootstep(const glm::vec3& position, float deltaTime) {
-        if (!footInitialized) {
-            footLastPos = position;
-            footInitialized = true;
-        }
-        const float dx = position.x - footLastPos.x, dz = position.z - footLastPos.z;
-        const float horizontal = std::sqrt(dx * dx + dz * dz);
-        footLastPos = position;
-        const float speed = deltaTime > 0.0f ? horizontal / deltaTime : 0.0f;
-        if (speed < 0.8f || speed > 25.0f) {
-            footDist = 0.0f;
-        } else {
-            footDist += horizontal;
-            if (footDist >= 1.9f) {
-                footDist = 0.0f;
-                return true;
-            }
-        }
-        return false;
     }
 
     void BeginCreatureFrame() {

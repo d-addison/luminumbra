@@ -58,10 +58,10 @@
 // mid-cycle resumes bit-exactly (proving signal c). Absent record == all zeros.
 //
 // Seed-offset registry (append-only): +38 energy-field-state (RE-CHARTERED from
-// the stale +35, which PhotoFilters owns; +28 light-tools, +36 germination also
+// the stale +35, taken; +28, +36 germination also
 // taken — grep-verified 2026-07-05). The layer has NO RNG; the offset is
 // recorded for collision-avoidance only and intentionally never consumed
-// (the PhotoScoring +24 / PhotoFilters +35 precedent).
+// (as with +24 and +35).
 
 #include <array>
 #include <cstddef>

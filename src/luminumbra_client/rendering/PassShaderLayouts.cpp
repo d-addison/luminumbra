@@ -44,6 +44,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      {"u_staticSurface", SamplerType::Sampler2DArray, 6},
                      {"u_kitBase", SamplerType::Sampler2D, 7},
                      {"u_kitMask", SamplerType::Sampler2D, 8},
+                     {"u_groundPatch", SamplerType::Sampler2D, 14},
                      {"u_terrainRoughness", SamplerType::Sampler2DArray, -1},
                  };
                  return e;
@@ -87,6 +88,8 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      expected.samplers.push_back({name, SamplerType::Sampler2D, -1});
                  expected.samplers.push_back({"u_matlibBase", SamplerType::Sampler2DArray, 5});
                  expected.samplers.push_back({"u_matlibData", SamplerType::Sampler2DArray, 6});
+                 expected.samplers.push_back({"u_groundPatch", SamplerType::Sampler2D, 14});
+                 expected.samplers.push_back({"u_grain", SamplerType::Sampler2DArray, 15});
                  return expected;
              }()});
 

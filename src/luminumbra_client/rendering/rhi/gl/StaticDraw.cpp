@@ -2,6 +2,7 @@
 
 #include "../../AttributedGl.h"
 #include "../../GBuffer.h"
+#include "../../StaticCasters.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../Program.h"
@@ -109,7 +110,7 @@ bool valid_program(GLuint program, bool diagnostic) {
            matches("u_propStory", GL_FLOAT_VEC3) && matches("u_propMarks", GL_FLOAT_VEC4);
 }
 
-constexpr GLuint base_unit = 5, data_unit = 6;
+constexpr GLuint base_unit = 5, data_unit = 6, grain_unit = 15;
 struct GlState {
     GLint program{}, vao{}, front_face{}, active{}, array_buffer{};
     GLboolean blend{}, framebuffer_srgb{};
@@ -118,7 +119,7 @@ struct GlState {
     Gl::TextureUnpack unpack;
     std::array<GLint, 6> textures{};
     std::array<GLint, data_unit + 1> samplers{};
-    GLint library_base{}, library_data{};
+    GLint library_base{}, library_data{}, grain{}, grain_sampler{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -142,6 +143,8 @@ struct GlState {
         framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
         glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, base_unit, &library_base);
         glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, data_unit, &library_data);
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, grain_unit, &grain);
+        glGetIntegeri_v(GL_SAMPLER_BINDING, grain_unit, &grain_sampler);
         for (GLuint i = 0; i < samplers.size(); ++i)
             glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
         for (GLuint i = 0; i < textures.size(); ++i) {
@@ -150,6 +153,9 @@ struct GlState {
         }
     }
     ~GlState() {
+        glActiveTexture(GL_TEXTURE0 + grain_unit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(grain));
+        glBindSampler(grain_unit, static_cast<GLuint>(grain_sampler));
         glActiveTexture(GL_TEXTURE0 + base_unit);
         glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library_base));
         glActiveTexture(GL_TEXTURE0 + data_unit);
@@ -178,17 +184,22 @@ struct GlState {
     }
 };
 struct MeshObject : MeshEntry {
-    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0;
+    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0, wind_vbo = 0;
+    GLuint caster_vao = 0; // Built when the mesh first casts a shadow.
     GLsizei count = 0;
     ~MeshObject() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
+        if (caster_vao)
+            glDeleteVertexArrays(1, &caster_vao);
         if (vbo)
             glDeleteBuffers(1, &vbo);
         if (ebo)
             glDeleteBuffers(1, &ebo);
         if (wear_vbo)
             glDeleteBuffers(1, &wear_vbo);
+        if (wind_vbo)
+            glDeleteBuffers(1, &wind_vbo);
     }
 };
 
@@ -321,6 +332,18 @@ void upload_mesh(MeshObject& result) {
         glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
         result.has_wear = true;
     }
+    if (!mesh->wind.empty()) {
+        glGenBuffers(1, &result.wind_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, result.wind_vbo);
+        Gl::label_gl_object(GL_BUFFER, result.wind_vbo, "static_draw_pass.result.wind_vbo");
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(mesh->wind.size() * 4),
+                     mesh->wind.data(),
+                     GL_STATIC_DRAW);
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
+        result.has_wind = true;
+    }
     Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
 }
 
@@ -347,13 +370,60 @@ void upload_texture(LibraryObject& result) {
     result.upload();
 }
 
+struct InstanceBuffer {
+    GLuint name = 0;
+    InstanceBuffer() = default;
+    InstanceBuffer(const InstanceBuffer&) = delete;
+    InstanceBuffer& operator=(const InstanceBuffer&) = delete;
+    ~InstanceBuffer() {
+        if (name)
+            glDeleteBuffers(1, &name);
+    }
+};
+
+// The four close-up relief tiles, one array layer each.
+GLuint make_grain_tiles() {
+    using namespace SurfaceStateModel;
+    GLuint name = 0;
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+    Require(name != 0, "Grain tile allocation failed");
+    Gl::label_gl_object(GL_TEXTURE, name, "props.grain");
+    glTextureStorage3D(name,
+                       std::bit_width(static_cast<unsigned>(kGrainSide)),
+                       GL_RGBA8,
+                       kGrainSide,
+                       kGrainSide,
+                       static_cast<GLsizei>(kGrains.size()));
+    for (std::size_t layer = 0; layer < kGrains.size(); ++layer) {
+        const auto texels = GrainTile(static_cast<Grain>(layer));
+        glTextureSubImage3D(name,
+                            0,
+                            0,
+                            0,
+                            static_cast<GLint>(layer),
+                            kGrainSide,
+                            kGrainSide,
+                            1,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            texels.data());
+    }
+    glGenerateTextureMipmap(name);
+    glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(name, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTextureParameteri(name, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    return name;
+}
+
 void submit(const auto& batch,
             const StaticDraw& draw,
             const GlStore::Prepared& prepared,
+            StaticFinishLod finish,
             std::uint64_t world_tick = 0) {
     const auto& material = *draw.material;
     const bool glass = history_class(draw) == HistoryClass::Transparent;
-    draw_parameters(batch.program, draw, prepared, world_tick);
+    draw_parameters(batch.program, draw, prepared, finish, world_tick);
     const auto count = glass ? glass_units.size() : sampler_names.size();
     for (size_t i = 0; !prepared.library && i < count; ++i) {
         const auto unit = glass ? glass_units[i] : static_cast<GLuint>(i);
@@ -380,6 +450,15 @@ void submit(const auto& batch,
 } // namespace
 
 struct StaticResources::Storage : GlStore {
+    GLuint grain_tiles = 0; // Made for the first close-up cloth, wood, hide or stone draw.
+    Storage() = default;
+    Storage(const Storage&) = delete;
+    Storage& operator=(const Storage&) = delete;
+    ~Storage() {
+        if (grain_tiles)
+            glDeleteTextures(1, &grain_tiles);
+    }
+    InstanceBuffer caster_instances;
     PassParameterCache<ProgramHandle, bool> base_layout, diagnostic_layout;
 };
 
@@ -472,9 +551,15 @@ bool Gl::draw_static(const StaticBatch& batch) {
 
     // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
+    bool grain_bound = false;
+    const auto& eye = batch.view.eye();
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
+        if (culled(batch, draws[i], *storage.prepared[i].mesh)) {
+            ++batch.stats.culled;
+            continue;
+        }
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
             glActiveTexture(GL_TEXTURE0 + base_unit);
@@ -485,7 +570,21 @@ bool Gl::draw_static(const StaticBatch& batch) {
             glBindSampler(data_unit, 0);
             bound = library;
         }
-        submit(batch, draws[i], storage.prepared[i], batch.caller ? batch.caller->world_tick : 0);
+        const auto grain = SelectStaticGrain(
+            draws[i], storage.prepared[i].grain, storage.prepared[i].mesh->metres_per_uv, eye);
+        if (grain.layer >= 0 && !grain_bound) {
+            if (!storage.grain_tiles)
+                storage.grain_tiles = make_grain_tiles();
+            glBindTextureUnit(grain_unit, storage.grain_tiles);
+            glBindSampler(grain_unit, 0);
+            grain_bound = true;
+        }
+        grain_parameters(program, grain);
+        submit(batch,
+               draws[i],
+               storage.prepared[i],
+               SelectStaticFinish(draws[i], eye),
+               batch.caller ? batch.caller->world_tick : 0);
         ++batch.stats.draws;
         batch.stats.indices += draws[i].mesh->indices.size();
     }
@@ -499,6 +598,101 @@ bool Gl::draw_static(const StaticBatch& batch) {
                              batch.snapshot,
                              storage.blended.size(),
                              storage.blended_indices};
+    return true;
+}
+
+namespace {
+// The shadow-caster layout of shadow_map.vert over the buffers of a resident mesh.
+void create_caster_layout(MeshObject& mesh, GLuint instances) {
+    glCreateVertexArrays(1, &mesh.caster_vao);
+    const auto vao = mesh.caster_vao;
+    Gl::label_gl_object(GL_VERTEX_ARRAY, mesh.caster_vao, "static_draw_pass.caster_vao");
+    const auto attribute =
+        [vao](GLuint index, GLuint binding, GLint size, GLenum type, GLuint offset) {
+            glEnableVertexArrayAttrib(vao, index);
+            glVertexArrayAttribFormat(vao, index, size, type, type != GL_FLOAT, offset);
+            glVertexArrayAttribBinding(vao, index, binding);
+        };
+    glVertexArrayElementBuffer(vao, mesh.ebo);
+    glVertexArrayVertexBuffer(vao, 0, mesh.vbo, 0, sizeof(StaticVertex));
+    attribute(0, 0, 3, GL_FLOAT, offsetof(StaticVertex, position));
+    attribute(2, 0, 2, GL_FLOAT, offsetof(StaticVertex, uv));
+    glVertexArrayVertexBuffer(vao, 1, instances, 0, sizeof(glm::mat4));
+    glVertexArrayBindingDivisor(vao, 1, 1);
+    for (GLuint column = 0; column < 4; ++column)
+        attribute(3 + column, 1, 4, GL_FLOAT, column * static_cast<GLuint>(sizeof(glm::vec4)));
+    if (mesh.wind_vbo) {
+        glVertexArrayVertexBuffer(vao, 2, mesh.wind_vbo, 0, 4);
+        attribute(8, 2, 4, GL_UNSIGNED_BYTE, 0);
+    }
+}
+} // namespace
+
+bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
+    auto& storage = *batch.resources.storage_;
+    const auto& group = batch.group;
+    const auto name = program_name(batch.program);
+    GLint active = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &active);
+    if (!name || static_cast<GLuint>(active) != name || !group.mesh || !group.material ||
+        group.models.empty() || group.material->alpha_mode == StaticAlphaMode::Blend)
+        return false;
+    const auto found = storage.meshes.find(group.mesh->identity);
+    if (found == storage.meshes.end() || !found->second.vao)
+        return false;
+    auto& mesh = found->second;
+    const auto& material = *group.material;
+    int alpha_test = 0;
+    if (material.alpha_mode == StaticAlphaMode::Mask && !material.library &&
+        material.textures[0].texture) {
+        const auto& binding = material.textures[0];
+        const auto texture = storage.textures.find(binding.texture->identity);
+        const auto& sampler = binding.sampler;
+        const auto filter = storage.samplers.find(
+            SamplerKey{sampler.wrap_s, sampler.wrap_t, sampler.min_filter, sampler.mag_filter});
+        if (texture == storage.textures.end() || !texture->second.name ||
+            filter == storage.samplers.end() || !filter->second.name)
+            return false;
+        alpha_test = 4;
+        glBindTextureUnit(4, texture->second.name);
+        glBindSampler(4, filter->second.name);
+        set_uniform(batch.program, "u_cutoutUv", uv_transform(binding));
+        set_uniform(batch.program, "u_cutoutAlpha", Value(material.base_color[3]));
+        set_uniform(batch.program, "u_cutoutCutoff", Value(material.alpha_cutoff));
+    }
+    auto& instances = storage.caster_instances.name;
+    if (!instances) {
+        glCreateBuffers(1, &instances);
+        Gl::label_gl_object(GL_BUFFER, instances, "static_draw_pass.caster_vbo");
+    }
+    if (!mesh.caster_vao)
+        create_caster_layout(mesh, instances);
+    // A fresh store per draw; an earlier draw may still read the previous one.
+    glNamedBufferData(instances,
+                      static_cast<GLsizeiptr>(group.models.size() * sizeof(glm::mat4)),
+                      group.models.data(),
+                      GL_STREAM_DRAW);
+    set_uniform(batch.program, "u_alphaTest", alpha_test);
+    set_uniform(batch.program, "u_albedoLayer", -1);
+    set_uniform(batch.program, "u_windStrength", mesh.wind_vbo ? batch.wind : 0.0f);
+    set_uniform(batch.program, "u_hasWind", mesh.wind_vbo ? 1 : 0);
+    // Casters render back faces. A mirrored placement winds the other way.
+    if (material.double_sided || group.reversed)
+        glDisable(GL_CULL_FACE);
+    else
+        glEnable(GL_CULL_FACE);
+    glCullFace(GL_FRONT);
+    glBindVertexArray(mesh.caster_vao);
+    AttributedGl::Submit(glDrawElementsInstanced,
+                         GLenum{GL_TRIANGLES},
+                         mesh.count,
+                         GLenum{GL_UNSIGNED_INT},
+                         nullptr,
+                         static_cast<GLsizei>(group.models.size()));
+    if (alpha_test == 4) {
+        glBindSampler(4, 0);
+        glBindTextureUnit(4, 0);
+    }
     return true;
 }
 
@@ -528,6 +722,6 @@ void Gl::draw_static_glass(const StaticGlass& glass, ProgramHandle program) {
     };
     const GlassSubmission batch{program, StaticIdentity(glass.write_identity)};
     for (const auto index : storage->blended)
-        submit(batch, snapshot->draws[index], storage->prepared[index]);
+        submit(batch, snapshot->draws[index], storage->prepared[index], {});
 }
 } // namespace Luminumbra::Rendering::Rhi

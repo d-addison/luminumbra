@@ -114,7 +114,8 @@ bool model_array(GLuint name, bool albedo) {
         return false;
     GLint format = 0;
     glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-    return format == GL_RGBA8 || (albedo && format == GL_SRGB8_ALPHA8);
+    return format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM ||
+           (albedo && (format == GL_SRGB8_ALPHA8 || format == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM));
 }
 
 bool feedback(const RenderResourceRegistry& resources, GLuint name) {
@@ -550,7 +551,8 @@ bool valid_surface_layout(GLuint program) {
             return false;
         GLint values[3]{};
         glGetProgramResourceiv(program, GL_PROGRAM_INPUT, index, 3, properties, 3, nullptr, values);
-        if (values[0] != location || values[1] != GL_FLOAT_VEC3 || values[2] != 1)
+        const GLint expected = location >= 10 ? GL_FLOAT_VEC4 : GL_FLOAT_VEC3;
+        if (values[0] != location || values[1] != expected || values[2] != 1)
             return false;
     }
     return true;
@@ -558,7 +560,7 @@ bool valid_surface_layout(GLuint program) {
 
 struct BatchLocations {
     GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
-        has_wind, flat, leaf, kit, base_factor, emission, cutoff, previous_model;
+        has_wind, flat, leaf, kit, base_factor, emission, cutoff, previous_model, leaf_light;
     bool valid_surface;
 };
 
@@ -846,14 +848,22 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     const auto image = [&](TextureHandle handle) {
         return Resources::sampled_name(pipeline.stage.resources, handle, ViewDimension::Array2D);
     };
-    const auto source = texture ? models.albedo : (samples.skin ? samples.skin : samples.terrain);
+    // A kit page replaces the shared arrays for its own draw.
+    const std::array<TextureHandle, 3> page =
+        texture ? texture->maps : std::array<TextureHandle, 3>{};
+    const bool own = page[0] || page[1] || page[2];
+    const auto source = own       ? page[0]
+                        : texture ? models.albedo
+                                  : (samples.skin ? samples.skin : samples.terrain);
+    const auto normals = models.normal ? models.normal : samples.normals;
+    const auto surfaces = models.surface ? models.surface : samples.terrain;
     const auto albedo = image(source);
     if ((source && !albedo) ||
         (texture && (!albedo || !valid_layer(albedo, texture->albedoLayer) ||
-                     !valid_layer(image(models.normal ? models.normal : samples.normals),
-                                  texture->normalLayer) ||
-                     !valid_layer(image(models.surface ? models.surface : samples.terrain),
-                                  texture->surfaceLayer))))
+                     !valid_layer(image(own ? page[1] : normals), texture->normalLayer) ||
+                     !valid_layer(image(own ? page[2] : surfaces), texture->surfaceLayer))) ||
+        (own && (!model_array(albedo, true) || !model_array(image(page[1]), false) ||
+                 !model_array(image(page[2]), false))))
         return false;
 
     // Resolve the whole batch layout once per program generation. Diagnostic
@@ -880,6 +890,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_kitEmission"),
                               get("u_kitCutoff"),
                               get("u_hasPreviousModel"),
+                              get("u_leafLight"),
                               valid_surface_layout(name)};
     });
     if (!loc.valid_surface)
@@ -887,6 +898,12 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     glUniform1i(loc.material, draw.material);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
+    if (own) {
+        glBindTextureUnit(5, image(page[1]));
+        glBindTextureUnit(6, image(page[2]));
+    }
+    const auto light = own ? texture->leafLight : glm::vec4(1, 1, 1, 0);
+    glUniform4f(loc.leaf_light, light.x, light.y, light.z, light.w);
     glUniform1i(loc.albedo, texture ? texture->albedoLayer : -1);
     glUniform1i(loc.normal, texture ? texture->normalLayer : -1);
     glUniform1i(loc.alpha, draw.alpha_test);
@@ -955,7 +972,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         const auto attribute = [&](GLuint location, GLenum type, std::size_t field) {
             glEnableVertexAttribArray(location);
             glVertexAttribPointer(location,
-                                  3,
+                                  type == GL_FLOAT ? 3 : 4,
                                   type,
                                   type == GL_FLOAT ? GL_FALSE : GL_TRUE,
                                   stride,
@@ -966,7 +983,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         attribute(9, GL_FLOAT, offsetof(StaticInstanceSurface, variation));
         constexpr auto story = offsetof(StaticInstanceSurface, story);
         attribute(10, GL_UNSIGNED_BYTE, story);
-        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, flood_line));
+        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, damage));
         if (draw.indirect) {
             Gl::submit_elements(storage->counted,
                                 indirect.commands,
@@ -993,6 +1010,11 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                 glDisableVertexAttribArray(location);
         }
         glBindVertexArray(0);
+    }
+    if (own) {
+        // The next draw expects the arrays that bind_gbuffer set.
+        glBindTextureUnit(5, image(normals));
+        glBindTextureUnit(6, image(surfaces));
     }
     return true;
 }
@@ -1043,8 +1065,11 @@ bool Gl::draw_casters(const CasterDraw& draw) {
         draw.resources
             ? Resources::sampled_name(*draw.resources, draw.albedo, ViewDimension::Array2D)
             : 0;
-    if ((draw.albedo && !albedo) || !valid_layer(albedo, draw.albedo_layer))
+    if ((draw.albedo && (!albedo || !model_array(albedo, true))) ||
+        !valid_layer(albedo, draw.albedo_layer))
         return false;
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
     set_uniform(draw.program, "u_alphaTest", draw.alpha_test);
     set_uniform(draw.program, "u_albedoLayer", draw.albedo_layer);
     set_uniform(draw.program, "u_windStrength", draw.wind);

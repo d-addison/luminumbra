@@ -1,4 +1,5 @@
 #include "SHIELD_WorldSystem.h"
+#include "../core/DeterministicRng.h"
 #include "../core/Environment.h"
 #include "../core/FilesystemPath.h"
 #include "../core/IntegerPrimitives.h"
@@ -289,6 +290,34 @@ constexpr float kCaveSurfaceCapBand = kCaveSurfaceFullDepth - kCaveSurfaceCapDep
 // distinct placement salt for surface-break dolines/cave-mouths, kept
 // separate from every structure/biome stream (StructurePlacement salts).
 constexpr u32 kSurfaceBreakSalt = 0xA3CA7E5u;
+
+// Air this far under the generated surface marks a cave, sinkhole or cenote mouth.
+constexpr float kOpeningProbeDepth = 0.5f;
+
+// Half the diagonal of a one-metre cell: every cell that a rock touches then has a
+// corner within this distance of the rock.
+constexpr float kRockCellReach = 0.71f;
+
+// `x` and `z` are relative to the corner of the rocks' column.
+bool RockStandsNear(const ::luminumbra::body::ColumnRocks& rocks, float x, float z) {
+    return std::ranges::any_of(rocks.poses, [&](const ::luminumbra::body::RockPose& pose) {
+        const float dx = x - pose.origin.x;
+        const float dz = z - pose.origin.z;
+        const float c = std::cos(pose.yaw);
+        const float s = std::sin(pose.yaw);
+        const float part_x = c * dx - s * dz;
+        const float part_z = s * dx + c * dz;
+        return std::ranges::any_of((*rocks.shapes)[pose.shape].solids, [&](const auto& solid) {
+            const auto box = ::luminumbra::body::BoxOf(solid);
+            const auto gap = [&](float part, float center, float half_extent) {
+                return std::max(std::abs(part - center * pose.scale) - half_extent * pose.scale,
+                                0.0f);
+            };
+            return std::hypot(gap(part_x, box.center.x, box.half_extents.x),
+                              gap(part_z, box.center.z, box.half_extents.z)) <= kRockCellReach;
+        });
+    });
+}
 
 float smoothstep01(float value) {
     const float t = std::clamp(value, 0.0f, 1.0f);
@@ -3844,6 +3873,7 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                 const std::vector<Vec3>& anchor_positions,
                                 PhysicsSystem* physics_system,
                                 bool advance_simulation) {
+    LUMIN_PROFILE_ZONE_N("World streaming");
     const MeshingSnapshotPass snapshot_pass(m_last_meshing_snapshot_bytes,
                                             m_meshing_snapshot_pass_active);
     if (m_durable_read_failed)
@@ -7482,6 +7512,71 @@ SHIELD_WorldSystem::AssembleSite(const World::StructureTemplatePool& pool,
     return voxels;
 }
 
+std::vector<SHIELD_WorldSystem::StructurePieceView>
+SHIELD_WorldSystem::StructurePieces(int min_x, int min_z, int max_x, int max_z) const {
+    std::vector<StructurePieceView> result;
+    if (!m_structures_enabled)
+        return result;
+    // True once an edit has opened the voxel. Chunks that are not loaded, and generated
+    // ones, still hold what was stamped.
+    const auto dug = [&](const IVec3& voxel) {
+        const auto coords = world_to_chunk_coords(Vec3(voxel));
+        const auto chunk = find_streamed_chunk(coords);
+        constexpr std::size_t side_x = CHUNK_SIZE_X + 1;
+        constexpr std::size_t side_y = CHUNK_SIZE_Y + 1;
+        constexpr std::size_t side_z = CHUNK_SIZE_Z + 1;
+        if (!chunk || !chunk->has_terrain_authority() ||
+            chunk->sdf_data.size() != side_x * side_y * side_z)
+            return false;
+        const IVec3 local = voxel - coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+        const auto index = static_cast<std::size_t>(local.x) +
+                           side_x * (static_cast<std::size_t>(local.y) +
+                                     side_y * static_cast<std::size_t>(local.z));
+        return chunk->sdf_data[index] >= 0.0f;
+    };
+    const auto intact = [&](const World::PlacedStructurePiece& placed) {
+        for (const auto& box : placed.piece->boxes)
+            for (int z = 0; z < box.size.z; ++z)
+                for (int y = 0; y < box.size.y; ++y)
+                    for (int x = 0; x < box.size.x; ++x)
+                        if (dug(placed.origin + box.min + IVec3(x, y, z)))
+                            return false;
+        return true;
+    };
+    for (const auto& pool : m_structure_pools) {
+        if (!pool.ok())
+            continue;
+        for (auto site : World::SitesInArea(pool,
+                                            m_seed,
+                                            min_x - pool.spacing,
+                                            min_z - pool.spacing,
+                                            max_x + pool.spacing,
+                                            max_z + pool.spacing)) {
+            // The same site rules as StampStructuresIntoChunk.
+            const float surface = GetTerrainHeightAt(static_cast<float>(site.origin.x),
+                                                     static_cast<float>(site.origin.z));
+            if (surface < SEA_LEVEL)
+                continue;
+            site.origin.y = static_cast<int>(std::floor(surface));
+            if (AssembleSite(pool, site).empty())
+                continue;
+            const auto* culture = m_biome_table.has_cultures()
+                                      ? CultureAt(static_cast<float>(site.origin.x),
+                                                  static_cast<float>(site.origin.z))
+                                      : nullptr;
+            const auto pieces = World::AssembleStructurePieces(
+                pool, site, culture ? &culture->structures.at(pool.type) : nullptr);
+            for (std::size_t i = 0; i < pieces.size(); ++i)
+                result.push_back({&pool,
+                                  pieces[i].piece,
+                                  pieces[i].origin,
+                                  ::luminumbra::core::DeterministicRng::mix(site.site_seed + i),
+                                  intact(pieces[i])});
+        }
+    }
+    return result;
+}
+
 bool SHIELD_WorldSystem::StructureOccupiesSurfaceCell(int x, int z) const {
     if (!m_structures_enabled)
         return false;
@@ -8749,6 +8844,63 @@ world::SimulationTerrain::Result SHIELD_WorldSystem::ground_object_surface(
     return fallback;
 }
 
+float SHIELD_WorldSystem::CollisionColumn::project(float generated, std::size_t index) const {
+    float height = generated;
+    const double layer = std::floor(static_cast<double>(height) / CHUNK_SIZE_Y);
+    if (layer >= Chunk::kPackedMinY && layer <= static_cast<double>(Chunk::kPackedMaxY) + 1) {
+        auto run = runs.upper_bound(static_cast<i32>(layer));
+        if (run != runs.begin()) {
+            --run;
+            if (height <= static_cast<float>((run->second + 1) * CHUNK_SIZE_Y))
+                height = static_cast<float>(run->first * CHUNK_SIZE_Y);
+        }
+    }
+    return samples ? std::max(height, samples->highest[index]) : height;
+}
+
+std::optional<float> SHIELD_WorldSystem::LoadedSurfaceHeightAt(i32 world_x, i32 world_z) const {
+    const i32 chunk_x = Core::FloorDiv(world_x, CHUNK_SIZE_X);
+    const i32 chunk_z = Core::FloorDiv(world_z, CHUNK_SIZE_Z);
+    const auto found =
+        m_collision_columns.find(World::ActivationResidencyIndex::column_key(chunk_x, chunk_z));
+    const bool edited = found != m_collision_columns.end();
+    if (edited && (!found->second.pending.empty() || found->second.invalid != 0))
+        return std::nullopt;
+    const float generated =
+        GetTerrainHeightAt(static_cast<float>(world_x), static_cast<float>(world_z));
+    if (!std::isfinite(generated))
+        return std::nullopt;
+    // A rock can reach out of the column that it stands in.
+    for (i32 z = chunk_z - 1; z <= chunk_z + 1; ++z) {
+        for (i32 x = chunk_x - 1; x <= chunk_x + 1; ++x) {
+            const auto rocks = collision_rocks(x, z);
+            if (rocks && RockStandsNear(*rocks,
+                                        static_cast<float>(world_x - x * CHUNK_SIZE_X),
+                                        static_cast<float>(world_z - z * CHUNK_SIZE_Z)))
+                return std::nullopt;
+        }
+    }
+    float height = generated;
+    if (edited && !found->second.runs.empty()) {
+        const auto& column = found->second;
+        const auto index =
+            static_cast<std::size_t>((world_z - chunk_z * CHUNK_SIZE_Z) * (CHUNK_SIZE_X + 1) +
+                                     world_x - chunk_x * CHUNK_SIZE_X);
+        height = column.project(generated, index);
+        // Loaded ground already holds its openings. An all-air slab reports its
+        // own floor, so a height on a slab boundary still needs the probe below.
+        if (column.samples && column.samples->highest[index] >= height &&
+            std::fmod(height, static_cast<float>(CHUNK_SIZE_Y)) != 0.0f)
+            return height;
+    }
+    // Collision roofs generated openings over; nothing should rest on that roof.
+    const Vec3 below{
+        static_cast<float>(world_x), height - kOpeningProbeDepth, static_cast<float>(world_z)};
+    if (get_density_at_from_precalculated(below, generated) >= 0.0f)
+        return std::nullopt;
+    return height;
+}
+
 void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
                                                const std::shared_ptr<Chunk>& source,
                                                std::span<const bool> changed) const {
@@ -9653,6 +9805,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
             }
             item.column.x = cc.x;
             item.column.z = cc.z;
+            item.column.rocks = collision_rocks(cc.x, cc.z);
             if (!sample_simulation_collision(
                     cc.x, cc.z, item.column.heights, chunk.heightmap_data, nullptr)) {
                 item.layers_ok = false;
@@ -9981,19 +10134,7 @@ bool SHIELD_WorldSystem::sample_simulation_collision(
                 auto& height = heights[index];
                 if (!std::isfinite(height))
                     return false;
-                const double baseline_layer =
-                    std::floor(static_cast<double>(height) / CHUNK_SIZE_Y);
-                if (baseline_layer >= Chunk::kPackedMinY &&
-                    baseline_layer <= static_cast<double>(Chunk::kPackedMaxY) + 1) {
-                    auto run = column.runs.upper_bound(static_cast<i32>(baseline_layer));
-                    if (run != column.runs.begin()) {
-                        --run;
-                        if (height <= static_cast<float>((run->second + 1) * CHUNK_SIZE_Y))
-                            height = static_cast<float>(run->first * CHUNK_SIZE_Y);
-                    }
-                }
-                if (column.samples)
-                    height = std::max(height, column.samples->highest[index]);
+                height = column.project(height, index);
             }
         }
         if (cached.sdf) {

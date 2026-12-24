@@ -85,6 +85,12 @@ TEST(MotionHistoryGl, RigidUsesLastRenderedModelAtHalfScaleAndRejectsReusedEntit
     ASSERT_EQ(entt::to_entity(actor), entt::to_entity(replacement));
     ASSERT_NE(actor, replacement);
     scene.check(scene.draw("reused", glm::vec2(0)), 16, glm::vec2(0));
+    // A pool gives the same entity to another prop between two draws. The new
+    // prop never moved, so it must not get the vector between the two places.
+    scene.entities.remove<Components::StaticMeshComponent, Transform>(replacement);
+    scene.entities.emplace<Transform>(replacement).position = {.75f, .375f, -4};
+    scene.entities.emplace<Components::StaticMeshComponent>(replacement).meshPath = key;
+    scene.check(scene.draw("pooled", glm::vec2(0)), 16, glm::vec2(0));
     scene.camera.Position.x = .5f;
     scene.check(scene.draw("camera", {-.02f, .01f}), 16, {1.f, 0});
 }

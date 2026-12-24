@@ -399,7 +399,7 @@ void content_configuration() {
                               "res/shaders/water.frag",
                               "config/game-asset-packs.json",
                               "assets/audio/music/themes/main_menu_theme.mp3",
-                              "game-assets/tree-small-02/1.0.0/data/models/trees/tree.lmesh"};
+                              "game-assets/example/1.0.0/data/models/trees/tree.lmesh"};
     for (const auto* file : files) {
         std::filesystem::create_directories((root / file).parent_path());
         std::ofstream output(root / file, std::ios::binary);
@@ -416,11 +416,11 @@ void content_configuration() {
                                     "res/shaders/",
                                     "assets/audio/music/",
                                     "assets/audio/music/themes/",
-                                    "game-assets/tree-small-02/",
-                                    "game-assets/tree-small-02/1.0.0/",
-                                    "game-assets/tree-small-02/1.0.0/data/",
-                                    "game-assets/tree-small-02/1.0.0/data/models/",
-                                    "game-assets/tree-small-02/1.0.0/data/models/trees/"};
+                                    "game-assets/example/",
+                                    "game-assets/example/1.0.0/",
+                                    "game-assets/example/1.0.0/data/",
+                                    "game-assets/example/1.0.0/data/models/",
+                                    "game-assets/example/1.0.0/data/models/trees/"};
     require(original.size() == files.size() + directories.size());
     for (const auto* directory : directories)
         require(original.at(directory).is_null());
@@ -638,7 +638,7 @@ void optional_capture_inputs(const TemporaryContent& content) {
     const auto optional = paths::MissingContent::Optional;
     // Match staged packages: a real (possibly hard-linked) package asset and
     // absent ambient wildlife/audio next to it, with saves outside the inventory.
-    const auto package = "game-assets/tree-small-02/1.0.0/data/models/trees/staged.lmesh";
+    const auto package = "game-assets/example/1.0.0/data/models/trees/staged.lmesh";
     content.write(package, "staged bytes");
     content.write("worlds/saves/optional/world.json", "{}");
     const auto hardlink = content.root() / "data/staged-link.lmesh";
@@ -653,7 +653,7 @@ void optional_capture_inputs(const TemporaryContent& content) {
     require(fs::remove(audio));
     for (const auto* relative : {"data/models/creatures/grovestrider/grovestrider.lmesh",
                                  "assets/audio/sfx/ui/button_click.mp3",
-                                 "game-assets/tree-small-02/1.0.0/data/missing.lmesh"}) {
+                                 "game-assets/example/1.0.0/data/missing.lmesh"}) {
         const auto path = content.root() / relative;
         paths::ContentInput input(path);
         require(!input.is_open() && input.fail());

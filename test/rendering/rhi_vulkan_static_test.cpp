@@ -52,14 +52,16 @@ protected:
         }
     }
 
-    static RenderView view() {
+    // A larger zoom shows the same scene from closer by.
+    RenderView view() const {
         RenderViewDescription description;
         description.width = wide;
         description.height = high;
         description.revision = 1;
         description.near_plane = 1;
         description.far_plane = 9;
-        const auto projection = glm::orthoRH_ZO(-4., 4., -2., 2., 9., 1.);
+        const auto projection =
+            glm::orthoRH_ZO(-4. / zoom, 4. / zoom, -2. / zoom, 2. / zoom, 9., 1.);
         std::copy_n(glm::value_ptr(projection), 16, description.projection.begin());
         return RenderView::Validate(description);
     }
@@ -171,6 +173,7 @@ protected:
 
     GBuffer scene;
     std::unique_ptr<StaticDrawPass> pass;
+    double zoom = 1;
 };
 
 TEST_F(RhiVulkanStatic, MatchesOpaqueCutMirroredAndTwoSidedModels) {
@@ -247,6 +250,58 @@ TEST_F(RhiVulkanStatic, MatchesWearAndFinishes) {
         place(pyramid("shape"), coat, at(1)),
         place(pyramid("shape"), wax, at(3)),
     }));
+}
+
+TEST_F(RhiVulkanStatic, MatchesModelsThatSway) {
+    const auto still = pyramid("still");
+    const auto leaves = pyramid("leaves");
+    for (std::size_t i = 0; i < leaves->vertices.size(); ++i)
+        leaves->wind.push_back({255, 200, 90, static_cast<std::uint8_t>(20 * i)});
+    const auto given = snapshot(
+        {place(still, material("plain"), at(-2)), place(leaves, material("plain"), at(2))});
+    auto caller = caller_state();
+    caller.wind = StaticWind{.time = 1.2f, .previous_time = 1.0f, .strength = 0};
+    render(given, &caller);
+    const auto calm = gl_values(scene.depth());
+    clear();
+    caller.wind->strength = 6;
+    render(given, &caller);
+    EXPECT_NE(gl_values(scene.depth()), calm) << "nothing moved";
+}
+
+TEST_F(RhiVulkanStatic, MatchesCloseUpGrain) {
+    zoom = 24;
+    auto draws = std::vector{place(pyramid("shape"), material("bare"), at(.1, -2))};
+    const auto picture = [&](StaticGrain grain) {
+        auto surface = material("surface");
+        surface->identity += std::to_string(int(grain));
+        surface->grain = grain;
+        draws[0].material = surface;
+        draws[0].world_bounds = {{-.9, -1, -2}, {1.1, 1, -1.5}};
+        clear();
+        render(snapshot(draws));
+        return gl_values(scene.normal());
+    };
+    const auto bare = picture(StaticGrain::None);
+    for (const auto grain :
+         {StaticGrain::Cloth, StaticGrain::Wood, StaticGrain::Leather, StaticGrain::Stone})
+        EXPECT_NE(picture(grain), bare) << int(grain);
+    // The next plain model does not keep the relief of the last one.
+    EXPECT_EQ(picture(StaticGrain::None), bare);
+}
+
+TEST_F(RhiVulkanStatic, SkipsWhatTheCameraCannotSee) {
+    const auto mesh = pyramid("shape");
+    auto seen = place(mesh, material("plain"), at(0));
+    seen.world_bounds = {{-1, -1, -4}, {1, 1, -3.5}};
+    auto hidden = place(mesh, material("plain"), at(30));
+    hidden.world_bounds = {{29, -1, -4}, {31, 1, -3.5}};
+    auto caller = caller_state();
+    caller.frustum_cull = true;
+    const auto stats = render(snapshot({seen, hidden}), &caller);
+    EXPECT_EQ(stats.draws, 1u);
+    EXPECT_EQ(stats.culled, 1u);
+    EXPECT_GT(covered(), 0);
 }
 
 TEST_F(RhiVulkanStatic, MatchesTheMaterialLibrary) {

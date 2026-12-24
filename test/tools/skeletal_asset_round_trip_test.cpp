@@ -773,6 +773,37 @@ std::vector<float> BindPalette(const SkinnedMeshAsset& mesh) {
 
 } // namespace
 
+// Packages install the committed files, so they must be what the tracked glTF compiles to.
+TEST(SkeletalAssetRoundTrip, CommittedWildlifeModelsMatchTheirSource) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    // Read the table as plain JSON: this tool test does not link the client.
+    std::ifstream table(root / "data/common/creatures/presentation.json");
+    const auto models = nlohmann::json::parse(table).at("models");
+    ASSERT_FALSE(models.empty());
+    for (const auto& model : models) {
+        const TempDirectory temp;
+        const std::filesystem::path mesh = model.at("mesh").get<std::string>();
+        auto source = root / mesh;
+        source.replace_extension(".glb");
+        auto text_source = source;
+        text_source.replace_extension(".gltf");
+        SCOPED_TRACE(source.string());
+        ASSERT_NE(std::filesystem::exists(source), std::filesystem::exists(text_source))
+            << "a model needs exactly one source, .glb or .gltf";
+        if (!std::filesystem::exists(source))
+            source = text_source;
+        ASSERT_TRUE(
+            process_gltf_checked(source.string(), (temp.path() / mesh.filename()).string()));
+        for (const char* key : {"mesh", "idle_clip", "walk_clip"}) {
+            const std::filesystem::path committed = model.at(key).get<std::string>();
+            const auto bytes = ReadAllBytes(root / committed);
+            ASSERT_FALSE(bytes.empty()) << committed;
+            EXPECT_EQ(bytes, ReadAllBytes(temp.path() / committed.filename()))
+                << committed << " is stale: recompile it with asset_processor";
+        }
+    }
+}
+
 TEST(SkeletalSceneImport, NormalizesJointOrderAndRemapsInfluencesAndInverseBinds) {
     const TempDirectory temp;
     const auto source = temp.path() / "rig.gltf";

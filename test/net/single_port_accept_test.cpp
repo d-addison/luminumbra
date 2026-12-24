@@ -52,7 +52,7 @@ TEST(SinglePortAccept, AcceptsThreeSimultaneousConnectionsAsDistinctClients) {
 
     // ONE listen socket on an ephemeral port.
     TcpListener listener;
-    ASSERT_TRUE(listener.Listen(/*port=*/0, /*backlog=*/kNumClients + 4));
+    ASSERT_TRUE(listener.Listen(/*port=*/0, /*backlog=*/kNumClients + 4, "127.0.0.1"));
     ASSERT_TRUE(listener.IsListening());
     const std::uint16_t port = listener.port();
     ASSERT_NE(port, 0) << "ephemeral port should be resolved via getsockname";
@@ -115,7 +115,7 @@ TEST(SinglePortAccept, NonBlockingAcceptOneFansIntoDistinctClients) {
     constexpr int kNumClients = 4;
 
     TcpListener listener;
-    ASSERT_TRUE(listener.Listen(/*port=*/0, /*backlog=*/kNumClients + 4));
+    ASSERT_TRUE(listener.Listen(/*port=*/0, /*backlog=*/kNumClients + 4, "127.0.0.1"));
     const std::uint16_t port = listener.port();
     ASSERT_NE(port, 0);
 

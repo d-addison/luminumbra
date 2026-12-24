@@ -24,8 +24,12 @@ outputs and agrees with the host verdict, or blocks:
   guest boot after the cut and the same persistent test volume.
 
 There is no fallback to simulation. A synthetic exchange (binding class "synthetic") is
-strictly diagnostic: it can satisfy the dry contract check, never a native plan. The lab
-is the Linux model only; Windows lanes are planned as blocked (`windows-guest-seam`).
+strictly diagnostic: it can satisfy the dry contract check, never a native plan.
+
+The host lane is always Linux; a Windows host is planned as blocked (`windows-guest-seam`).
+`guest_lane` selects the guest: `posix` (default), `windows-msvc` or `windows-ucrt64`, one
+plan each. A Windows cell also carries its red control: the same cut on the same guest with a
+deliberately broken commit point, which the guest must have refused before the request.
 """
 
 from __future__ import annotations
@@ -59,10 +63,16 @@ CUT_STEPS = {
 }
 # These cases first stop at the publish, then cut the recovery that follows.
 CUT_DURING_RECOVERY = frozenset({"matching_restore", "absent_create"})
+POSIX_LANE = "posix"
+WINDOWS_LANES = ("windows-msvc", "windows-ucrt64")
 STAGES = ("ready", "cut_acknowledged", "interruption_observed", "inspection", "retry")
 
 REQUEST_SCHEMA = "luminumbra.recovery_lab_request.v1"
 RECEIPT_SCHEMA = "luminumbra.recovery_lab_receipt.v1"
+RED_CONTROL_SCHEMA = "luminumbra.recovery_lab_red_control.v1"
+RED_CONTROL_REASON = "retired-before-retry"
+# Written by the lab controller from an event newer than the reset.
+UNEXPECTED_SHUTDOWN = b"Kernel-Power 41 record "
 VERDICT_SCHEMA = "luminumbra.recovery_lab_host_verdict.v1"
 BINDING_CLASSES = ("lab", "synthetic")
 MAX_JSON_BYTES = 64 * 1024
@@ -78,6 +88,12 @@ _REQUEST_KEYS = ("schema", "binding_class", "plan_digest", "lane", "nonce", "cas
                  "storage_fingerprint")
 _COMMON_KEYS = ("schema", "stage", "seq", "nonce", "request_sha256", "previous_sha256",
                 "guest_id", "boot_id", "volume_id", "storage_fingerprint")
+# Fields a red control shares with the request it admits.
+_RED_SHARED_KEYS = ("case", "mechanism", "plan_digest", "lane", "candidate", "guest_id",
+                    "guest_executable_sha256", "volume_id", "storage_fingerprint",
+                    "controller_id")
+_RED_KEYS = _RED_SHARED_KEYS + ("schema", "boot_before", "boot_after", "inspect_exit",
+                                "inspect_reason", "trace_sha256")
 _VERDICT_KEYS = ("schema", "binding_class", "case", "mechanism", "nonce", "request_sha256",
                  "status", "reasons")
 
@@ -116,10 +132,16 @@ def receipt_name(index: int) -> str:
     return f"{index + 1}-{STAGES[index]}.json"
 
 
-def receipt_keys(index: int, mechanism: str) -> tuple[str, ...]:
+def request_keys(lane: Any) -> tuple[str, ...]:
+    return _REQUEST_KEYS + (("red_control_sha256",) if lane in WINDOWS_LANES else ())
+
+
+def receipt_keys(index: int, mechanism: str, lane: str = POSIX_LANE) -> tuple[str, ...]:
     extra: tuple[str, ...]
     if index == 0:
         extra = ("guest_executable_sha256", "prepare_exit")
+        if lane in WINDOWS_LANES:
+            extra += ("guest_toolchain",)
     elif index == 1:
         extra = ("cut_step", "guest_pid", "hold")
     elif index == 2:
@@ -144,7 +166,14 @@ def expected_events(case: str, mechanism: str) -> list[str]:
     return events + ["inspected", "retry_started", "retry_complete"]
 
 
-def cell_outputs(case: str, mechanism: str) -> tuple[OutputSpec, ...]:
+def red_control_events(case: str, mechanism: str) -> list[str]:
+    events = expected_events(case, mechanism)
+    events = events[:events.index("inspected")]
+    armed = ["armed"] if mechanism == "injected_fault" else []
+    return events[:len(events) - len(armed)] + ["commit_point_broken"] + armed
+
+
+def cell_outputs(case: str, mechanism: str, lane: str = POSIX_LANE) -> tuple[OutputSpec, ...]:
     base = cell_directory(case, mechanism)
     outputs = [OutputSpec("request", f"{base}/request.json"),
                OutputSpec("verdict", f"{base}/host-verdict.json"),
@@ -153,6 +182,9 @@ def cell_outputs(case: str, mechanism: str) -> tuple[OutputSpec, ...]:
                 for index, stage in enumerate(STAGES)]
     if mechanism == "abrupt_vm_reset":
         outputs.append(OutputSpec("controller_log", f"{base}/controller.log"))
+    if lane in WINDOWS_LANES:
+        outputs += [OutputSpec("red_control", f"{base}/red-control.json"),
+                    OutputSpec("red_control_trace", f"{base}/red-control-trace.jsonl")]
     return tuple(outputs)
 
 
@@ -162,21 +194,28 @@ def cell_outputs(case: str, mechanism: str) -> tuple[OutputSpec, ...]:
 
 def recipes(inputs: Mapping[str, Any]) -> list[Recipe]:
     config = inputs["families"][FAMILY]
-    expect_mapping(config, "lab", ("issues", "lane"), ("lane",))
+    expect_mapping(config, "lab", ("issues", "lane", "guest_lane"), ("lane",))
     lane = config["lane"]
     if lane not in inputs["lanes"]:
         raise PlanError("lab-lane-unknown", str(lane))
     issues = tuple(config.get("issues", ISSUES_DEFAULT))
-    # Linux model only: a Windows guest binding is a named follow-up.
+    guest_lane = config.get("guest_lane", POSIX_LANE)
+    if guest_lane != POSIX_LANE and guest_lane not in WINDOWS_LANES:
+        raise PlanError("lab-guest-lane-unknown", str(guest_lane))
+    # The posix plan keeps its former ids and attributes.
+    posix = guest_lane == POSIX_LANE
+    prefix = f"{lane}/lab" if posix else f"{lane}/lab/{guest_lane}"
+    guest = {} if posix else {"guest_lane": guest_lane}
+    # Windows guests are driven from a Linux host; a Windows host is not supported.
     windows = inputs["lanes"][lane]["platform"] == "windows"
     jobs = []
     for case in CASES:
         for mechanism in MECHANISMS:
             jobs.append(Job(
-                id=f"{lane}/lab/{case}/{mechanism}", family=FAMILY, issues=issues,
+                id=f"{prefix}/{case}/{mechanism}", family=FAMILY, issues=issues,
                 kind="native", role="gtest",
                 argv=("{executable}", f"--gtest_filter={selector(case, mechanism)}"),
-                outputs=cell_outputs(case, mechanism),
+                outputs=cell_outputs(case, mechanism, guest_lane),
                 timeout_seconds=TIMEOUT_SECONDS, timeout_source=TIMEOUT_SOURCE,
                 seed_note="not applicable: the fixture inputs are fixed per case",
                 required=not windows,
@@ -184,7 +223,7 @@ def recipes(inputs: Mapping[str, Any]) -> list[Recipe]:
                 attributes={"case": case, "mechanism": mechanism, "cut_step": CUT_STEPS[case],
                             "ctest": ctest_name(case, mechanism), "target": TARGET,
                             "binding_variable": BINDING_VARIABLE,
-                            "steps": phase_steps(case, mechanism)}))
+                            "steps": phase_steps(case, mechanism), **guest}))
     return [Recipe(id="lab.recovery", family=FAMILY, issues=issues, jobs=tuple(jobs),
                    description="recovery lab exchange, one cell per case and mechanism")]
 
@@ -220,8 +259,10 @@ def _hex(value: Any, length: int) -> bool:
             and all(ch in "0123456789abcdef" for ch in value))
 
 
-def _check_request(request: Any, case: str, mechanism: str, reasons: list[str]) -> bool:
-    if (not _exact(request, _REQUEST_KEYS) or request["schema"] != REQUEST_SCHEMA
+def _check_request(request: Any, case: str, mechanism: str, lane: str,
+                   reasons: list[str]) -> bool:
+    if (not isinstance(request, dict) or not isinstance(request.get("lane"), str)
+            or not _exact(request, request_keys(request["lane"])) or request["schema"] != REQUEST_SCHEMA
             or request["binding_class"] not in BINDING_CLASSES
             or not _hex(request["nonce"], 32) or not is_sha256(request["plan_digest"])
             or not _hex(request["candidate"], 40)
@@ -236,12 +277,16 @@ def _check_request(request: Any, case: str, mechanism: str, reasons: list[str]) 
         reasons.append("request-for-another-cell")
     if request["cut_step"] != CUT_STEPS[case]:
         reasons.append("wrong-cut-step")
-    if request["lane"] != "posix":
-        reasons.append("windows-guest-seam")
+    if request["lane"] != lane:
+        reasons.append("windows-guest-seam" if lane == POSIX_LANE else "wrong-guest-lane")
+    volume = request["volume_id"]
+    if request["lane"] in WINDOWS_LANES and not (volume.startswith("ntfs:")
+                                                 and _hex(volume[5:], 32)):
+        reasons.append("volume-not-ntfs")
     return True
 
 
-def _check_controller_log(reference: Any, log: bytes | None, nonce: str,
+def _check_controller_log(reference: Any, log: bytes | None, nonce: str, lane: str,
                           reasons: list[str]) -> None:
     if (not _exact(reference, ("path", "length", "sha256"))
             or reference["path"] != "controller.log" or log is None
@@ -253,6 +298,9 @@ def _check_controller_log(reference: Any, log: bytes | None, nonce: str,
         return
     if nonce.encode("ascii") not in log:
         reasons.append("controller-log-unbound")
+    # Windows itself records at the next boot that it went down without a shutdown.
+    if lane in WINDOWS_LANES and UNEXPECTED_SHUTDOWN not in log:
+        reasons.append("unexpected-shutdown-unproven")
 
 
 def _check_stage(index: int, receipt: dict, request: dict, receipts: list, log: bytes | None,
@@ -265,6 +313,8 @@ def _check_stage(index: int, receipt: dict, request: dict, receipts: list, log: 
             reasons.append("guest-executable-mismatch")
         if not _int_is(receipt["prepare_exit"], 0):
             reasons.append(f"nonzero-exit:{stage}")
+        if request["lane"] in WINDOWS_LANES and receipt["guest_toolchain"] != request["lane"]:
+            reasons.append("wrong-guest-toolchain")
     elif index == 1:
         if receipt["cut_step"] != cut_step:
             reasons.append("wrong-cut-step")
@@ -291,7 +341,8 @@ def _check_stage(index: int, receipt: dict, request: dict, receipts: list, log: 
         else:
             if receipt["graceful_shutdown"] is not False:
                 reasons.append("graceful-shutdown")
-            _check_controller_log(receipt["controller_log"], log, request["nonce"], reasons)
+            _check_controller_log(receipt["controller_log"], log, request["nonce"],
+                                  request["lane"], reasons)
     elif index == 3:
         if not _int_is(receipt["inspect_exit"], 0):
             reasons.append(f"nonzero-exit:{stage}")
@@ -336,7 +387,7 @@ def _check_receipts(files: Mapping[str, bytes], base: str, request: dict, reques
             reasons.append("missing-acknowledgement" if index == 1 else f"missing-receipt:{stage}")
             continue
         receipt = _document(raw)
-        if (not _exact(receipt, receipt_keys(index, request["mechanism"]))
+        if (not _exact(receipt, receipt_keys(index, request["mechanism"], request["lane"]))
                 or receipt["schema"] != RECEIPT_SCHEMA or not _field(receipt["boot_id"])):
             reasons.append(f"malformed-receipt:{stage}")
             continue
@@ -360,18 +411,24 @@ def _check_receipts(files: Mapping[str, bytes], base: str, request: dict, reques
     _check_boots(request["mechanism"], receipts, reasons)
 
 
-def _check_trace(raw: bytes | None, case: str, mechanism: str, reasons: list[str]) -> None:
+def _trace_lines(raw: bytes | None) -> list[dict] | None:
     if raw is None or not raw or len(raw) > MAX_FILE_BYTES or not raw.endswith(b"\n"):
-        reasons.append("trace-malformed")
-        return
+        return None
     lines = []
     for number, text in enumerate(raw[:-1].split(b"\n"), start=1):
         line = _document(text)
         if (not _exact(line, ("seq", "event", "detail")) or not _int_is(line["seq"], number)
                 or not isinstance(line["event"], str) or not isinstance(line["detail"], str)):
-            reasons.append("trace-malformed")
-            return
+            return None
         lines.append(line)
+    return lines
+
+
+def _check_trace(raw: bytes | None, case: str, mechanism: str, reasons: list[str]) -> None:
+    lines = _trace_lines(raw)
+    if lines is None:
+        reasons.append("trace-malformed")
+        return
     events = [line["event"] for line in lines]
     if events != expected_events(case, mechanism):
         # A killed or reset guest cannot have recorded "armed": a substituted fault.
@@ -383,7 +440,35 @@ def _check_trace(raw: bytes | None, case: str, mechanism: str, reasons: list[str
         reasons.append("wrong-cut-step")
 
 
-def validate_exchange(case: str, mechanism: str, files: Mapping[str, bytes]) -> tuple[list[str], dict]:
+def _check_red_control(files: Mapping[str, bytes], base: str, request: dict,
+                       reasons: list[str]) -> None:
+    """The broken commit point was refused on this guest, before this very request."""
+    raw = files.get(f"{base}/red-control.json")
+    trace = files.get(f"{base}/red-control-trace.jsonl")
+    if raw is None or trace is None:
+        reasons.append("red-control-missing")
+        return
+    if hashlib.sha256(raw).hexdigest() != request["red_control_sha256"]:
+        reasons.append("red-control-unbound")
+    record = _document(raw)
+    lines = _trace_lines(trace)
+    case, mechanism = request["case"], request["mechanism"]
+    if (not _exact(record, _RED_KEYS) or record["schema"] != RED_CONTROL_SCHEMA
+            or any(record[key] != request[key] for key in _RED_SHARED_KEYS)
+            or not _int_is(record["inspect_exit"], 1)
+            or record["inspect_reason"] != RED_CONTROL_REASON
+            or not _field(record["boot_before"]) or not _field(record["boot_after"])
+            or request["host_boot_id"] in (record["boot_before"], record["boot_after"])
+            or (record["boot_before"] != record["boot_after"]) != (mechanism == "abrupt_vm_reset")
+            or record["trace_sha256"] != hashlib.sha256(trace).hexdigest()
+            or lines is None
+            or [line["event"] for line in lines] != red_control_events(case, mechanism)
+            or lines[0]["detail"] != case):
+        reasons.append("red-control-not-red")
+
+
+def validate_exchange(case: str, mechanism: str, files: Mapping[str, bytes],
+                      lane: str = POSIX_LANE) -> tuple[list[str], dict]:
     """Reasons the exchange for one cell blocks (empty when it holds), plus its identity."""
     base = cell_directory(case, mechanism)
     reasons: list[str] = []
@@ -392,11 +477,13 @@ def validate_exchange(case: str, mechanism: str, files: Mapping[str, bytes]) -> 
     request = _document(raw_request)
     if raw_request is None:
         return ["missing-request"], info
-    if not _check_request(request, case, mechanism, reasons):
+    if not _check_request(request, case, mechanism, lane, reasons):
         return reasons, info
     info["binding_class"] = request["binding_class"]
     info["nonce"] = request["nonce"]
     request_sha256 = hashlib.sha256(raw_request).hexdigest()
+    if request["lane"] in WINDOWS_LANES:
+        _check_red_control(files, base, request, reasons)
     _check_receipts(files, base, request, request_sha256, reasons)
     _check_trace(files.get(f"{base}/trace/external-trace.jsonl"), case, mechanism, reasons)
     verdict = _document(files.get(f"{base}/host-verdict.json"))
@@ -428,7 +515,8 @@ def validate_exchange(case: str, mechanism: str, files: Mapping[str, bytes]) -> 
 
 def observe(job: Job, files: Mapping[str, bytes]) -> dict:
     case, mechanism = job.attributes["case"], job.attributes["mechanism"]
-    reasons, info = validate_exchange(case, mechanism, files)
+    reasons, info = validate_exchange(case, mechanism, files,
+                                      job.attributes.get("guest_lane", POSIX_LANE))
     if "missing-request" in reasons:
         entries = [missing_observation("exchange_reasons", "count", "request.json absent"),
                    missing_observation("lab_bound", "flag", "request.json absent")]
@@ -479,10 +567,31 @@ def reduce(plan: native_plan.Plan, observations: Mapping[str, dict]) -> dict:
 
 FORGERIES = ("stale_nonce", "reset_same_boot", "cross_volume_retry", "missing_acknowledgement",
              "kill_across_boots", "substituted_fault")
+WINDOWS_FORGERIES = ("missing_red_control", "red_control_passed", "red_control_swapped",
+                     "other_toolchain", "no_unexpected_shutdown")
 
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _synthetic_red_control(request: Mapping[str, Any], base: str,
+                           forgery: str | None) -> dict[str, bytes]:
+    case, mechanism = request["case"], request["mechanism"]
+    trace = b"".join(
+        canonical_bytes({"seq": seq, "event": event,
+                         "detail": case if event == "prepare_started" else "synthetic"})
+        for seq, event in enumerate(red_control_events(case, mechanism), start=1))
+    record = {key: request[key] for key in _RED_SHARED_KEYS}
+    record.update({
+        "schema": RED_CONTROL_SCHEMA, "boot_before": "synthetic-red-boot-1",
+        "boot_after": ("synthetic-red-boot-2" if mechanism == "abrupt_vm_reset"
+                       else "synthetic-red-boot-1"),
+        "inspect_exit": 0 if forgery == "red_control_passed" else 1,
+        "inspect_reason": RED_CONTROL_REASON,
+        "trace_sha256": hashlib.sha256(trace).hexdigest()})
+    return {f"{base}/red-control.json": canonical_bytes(record),
+            f"{base}/red-control-trace.jsonl": trace}
 
 
 def synthetic_exchange(case: str, mechanism: str, *, forgery: str | None = None,
@@ -492,7 +601,8 @@ def synthetic_exchange(case: str, mechanism: str, *, forgery: str | None = None,
     The trace stands in for the guest fixture's external trace; images are checked by the
     host test, whose verdict is reproduced here.
     """
-    if forgery is not None and forgery not in FORGERIES:
+    windows = lane in WINDOWS_LANES
+    if forgery is not None and forgery not in FORGERIES + (WINDOWS_FORGERIES if windows else ()):
         raise ValueError(forgery)
     base = cell_directory(case, mechanism)
     nonce = _sha(f"nonce {case} {mechanism}")[:32]
@@ -505,9 +615,19 @@ def synthetic_exchange(case: str, mechanism: str, *, forgery: str | None = None,
                "guest_executable_sha256": _sha("synthetic guest executable"),
                "guest_id": "synthetic-guest", "volume_id": "synthetic-volume",
                "storage_fingerprint": "synthetic-storage"}
+    red_files: dict[str, bytes] = {}
+    if windows:
+        request["volume_id"] = "ntfs:" + "a" * 32
+        red_files = _synthetic_red_control(request, base, forgery)
+        request["red_control_sha256"] = hashlib.sha256(
+            red_files[f"{base}/red-control.json"]).hexdigest()
+        if forgery == "missing_red_control":
+            red_files = {}
+        elif forgery == "red_control_swapped":
+            red_files[f"{base}/red-control.json"] += b"\n"
     raw_request = canonical_bytes(request)
     request_sha256 = hashlib.sha256(raw_request).hexdigest()
-    files = {f"{base}/request.json": raw_request}
+    files = {f"{base}/request.json": raw_request, **red_files}
     first, second = "synthetic-guest-boot-1", "synthetic-guest-boot-2"
     guest_pid = 4242
     previous = request_sha256
@@ -529,8 +649,11 @@ def synthetic_exchange(case: str, mechanism: str, *, forgery: str | None = None,
         files[f"{base}/receipts/{receipt_name(index)}"] = raw
         previous = hashlib.sha256(raw).hexdigest()
 
-    publish(0, {"boot_id": first, "guest_executable_sha256": request["guest_executable_sha256"],
-                "prepare_exit": 0})
+    ready = {"boot_id": first, "guest_executable_sha256": request["guest_executable_sha256"],
+             "prepare_exit": 0}
+    if windows:
+        ready["guest_toolchain"] = POSIX_LANE if forgery == "other_toolchain" else lane
+    publish(0, ready)
     if forgery != "missing_acknowledgement":
         publish(1, {"boot_id": first, "cut_step": CUT_STEPS[case], "guest_pid": guest_pid,
                     "hold": mechanism != "injected_fault"})
@@ -546,6 +669,8 @@ def synthetic_exchange(case: str, mechanism: str, *, forgery: str | None = None,
         if forgery != "reset_same_boot":
             later = second
         log = f"synthetic controller log\nnonce {nonce}\nreset {first} -> {later}\n".encode()
+        if windows and forgery != "no_unexpected_shutdown":
+            log += UNEXPECTED_SHUTDOWN + b"7\n"
         files[f"{base}/controller.log"] = log
         interruption.update({"reset_from_boot": first, "graceful_shutdown": False,
                              "controller_log": {"path": "controller.log", "length": len(log),
@@ -574,7 +699,7 @@ def synthetic_exchange(case: str, mechanism: str, *, forgery: str | None = None,
 
     # The host verdict the controller test writes for this exchange.
     files[f"{base}/host-verdict.json"] = b""
-    reasons, _info = validate_exchange(case, mechanism, files)
+    reasons, _info = validate_exchange(case, mechanism, files, lane)
     host_reasons = sorted(reason for reason in reasons
                           if reason not in ("missing-host-verdict", "verdict-disagrees"))
     status = ("blocked" if host_reasons else "pass" if binding_class == "lab" else "diagnostic")

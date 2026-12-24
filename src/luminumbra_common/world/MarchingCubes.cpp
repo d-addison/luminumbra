@@ -730,6 +730,45 @@ Vec3 ShorelineOffset(const WaterGridView& grid, int x, int z, int resolution, Ve
     return pitch * toward_wet * (wet == 1 ? 0.20f : -0.20f);
 }
 
+// How much of a thin film the water at a grid corner is: 0 on open water, rising
+// to 1 as the mean standing depth of the cells around the corner falls to zero. A
+// dry neighbour counts as zero depth, so a small puddle thins toward its rim. A
+// cell that is not loaded is left out; both sides of a chunk edge read the same
+// cells and agree. Water surfaces are always level, so the client reads this from
+// the otherwise unused X of the vertex normal; every other water mesh leaves it 0.
+float WaterFilmAtCorner(const WaterGridView& grid,
+                        int corner_x,
+                        int corner_z,
+                        int resolution,
+                        const WaterCellRing& ring) {
+    constexpr float kOpenWaterDepthMm = 200.0f;
+    const bool have_ring = ring.level != nullptr && ring.depth_mm != nullptr &&
+                           ring.level->size() == WaterRingCellCount(resolution) &&
+                           ring.depth_mm->size() == WaterRingCellCount(resolution);
+    float depth_sum = 0.0f;
+    float cells = 0.0f;
+    for (int z = corner_z - 1; z <= corner_z; ++z) {
+        for (int x = corner_x - 1; x <= corner_x; ++x) {
+            float level = std::numeric_limits<float>::quiet_NaN();
+            std::int32_t depth_mm = 0;
+            if (x >= 0 && x < resolution && z >= 0 && z < resolution) {
+                const auto index = static_cast<std::size_t>(z * resolution + x);
+                level = grid.water_level_data[index];
+                depth_mm = grid.water_depth_mm[index];
+            } else if (const auto slot = WaterRingIndex(resolution, x, z);
+                       have_ring && slot != kNoWaterRingCell) {
+                level = (*ring.level)[slot];
+                depth_mm = (*ring.depth_mm)[slot];
+            }
+            if (std::isfinite(level)) {
+                depth_sum += static_cast<float>(std::max(depth_mm, 0));
+                cells += 1.0f;
+            }
+        }
+    }
+    return cells > 0.0f ? 1.0f - std::min(depth_sum / (cells * kOpenWaterDepthMm), 1.0f) : 0.0f;
+}
+
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
     for (const VoxelVertex& vertex : chunk.mesh_vertices) {
         if (VertexOnTransitionFace(vertex, face)) {
@@ -2452,10 +2491,18 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                     p11 += ShorelineOffset(water_source, x + 1, z + 1, resolution, pitch);
                 }
 
-                water_vertices.push_back({p00, normal, water_mat_id});
-                water_vertices.push_back({p01, normal, water_mat_id});
-                water_vertices.push_back({p11, normal, water_mat_id});
-                water_vertices.push_back({p10, normal, water_mat_id});
+                const auto surface_normal = [&](int corner_x, int corner_z) {
+                    Vec3 result = normal;
+                    if (have_depth) {
+                        result.x =
+                            WaterFilmAtCorner(water_source, corner_x, corner_z, resolution, ring);
+                    }
+                    return result;
+                };
+                water_vertices.push_back({p00, surface_normal(x, z), water_mat_id});
+                water_vertices.push_back({p01, surface_normal(x, z + 1), water_mat_id});
+                water_vertices.push_back({p11, surface_normal(x + 1, z + 1), water_mat_id});
+                water_vertices.push_back({p10, surface_normal(x + 1, z), water_mat_id});
 
                 water_indices.push_back(base_idx);
                 water_indices.push_back(base_idx + 1);

@@ -5,13 +5,28 @@
 
 namespace luminumbra::body {
 namespace {
-constexpr BipedTuning kBalanced{{3600, 6000, 1800, 900}, 8, 5, {15, 9}, {5, 9}};
-constexpr BipedTuning kAgile{{4200, 7200, 2100, 1200}, 6, 4, {18, 12}, {4, 7}};
-constexpr BipedTuning kMilsim{{3000, 5400, 1500, 600}, 10, 7, {12, 6}, {6, 12}};
+constexpr BipedTuning kBalanced{
+    {3600, 6000, 1800, 900}, {1'000'000, 1'111'111, 666'667, 666'667}, 8, 5, {15, 9}, {5, 9}};
+constexpr BipedTuning kAgile{
+    {4200, 7200, 2100, 1200}, {1'166'667, 1'333'333, 777'778, 888'889}, 6, 4, {18, 12}, {4, 7}};
+constexpr BipedTuning kMilsim{
+    {3000, 5400, 1500, 600}, {833'333, 1'000'000, 555'556, 444'444}, 10, 7, {12, 6}, {6, 12}};
 constexpr std::array<std::string_view, 3> kMotionIds{
     "motion.balanced", "motion.agile", "motion.milsim"};
-constexpr int kDeadZone = 1024; // 1/32 of normalized axis range
+constexpr int kSlowStridePpm = 222'222; // the cycle at a crawl, of the rig's stride
+constexpr int kDeadZone = 1024;         // 1/32 of normalized axis range
 constexpr int kVelocityLimit = 1'000'000;
+
+// Stride grows with speed, so a slow walk is not a slow-motion full stride and a
+// sprint does not turn into a blur of steps. A limp is a slower, shorter walk.
+std::int64_t StrideUm(
+    std::int64_t rig_um, const BipedTuning& tune, std::size_t row, std::int64_t speed, bool limp) {
+    const std::int64_t part = limp ? 65 : 100;
+    const auto full = RoundDiv(tune.speeds[row] * part, 100);
+    const auto ppm =
+        kSlowStridePpm + RoundDiv((tune.strides_ppm[row] - kSlowStridePpm) * speed, full);
+    return std::max<std::int64_t>(1, RoundDiv(RoundDiv(rig_um * ppm, kRigUnit) * part, 100));
+}
 
 const ResolvedFeature* MotionFeature(const BodyProfile& profile) {
     const auto preset = MotionPreset(profile);
@@ -345,9 +360,16 @@ SweepFault BipedModules::Posture(const DecideInput& in,
         const auto x = travel(0), z = travel(2);
         if (std::abs(x) > kSweepLocalRangeMm || std::abs(z) > kSweepLocalRangeMm)
             return SweepFault::OutOfRange;
-        const auto stride = std::max<std::int64_t>(
-            1, proposed.gait == 5 ? RoundDiv(stances.stride_um * 65LL, 100) : stances.stride_um);
-        const auto phase = RoundDiv(Length({x, 0, z}) * 65536 * 1000, stride);
+        const bool limp = proposed.gait == 5;
+        const auto distance = Length({x, 0, z});
+        const auto stride = StrideUm(stances.stride_um,
+                                     Tuning(*preset),
+                                     proposed.posture     ? proposed.posture + 1u
+                                     : proposed.gait == 2 ? 1u
+                                                          : 0u,
+                                     distance * kTickDivisor,
+                                     limp);
+        const auto phase = RoundDiv(distance * 65536 * 1000, stride);
         proposed.gait_phase = static_cast<std::uint16_t>(in.previous.gait_phase + phase);
     }
     return WriteBiped(profile, memory, proposed) ? SweepFault::None : SweepFault::BadShape;

@@ -201,6 +201,47 @@
         "Transmission Weight": 0.0
       }
     },
+    "iridescent_metal": {
+      "ball": {
+        "base_color": [0.76, 0.74, 0.78],
+        "metallic": 1.0,
+        "roughness": 0.22
+      },
+      "cloth": {
+        "base_a": [0.76, 0.74, 0.78],
+        "base_b": [0.68, 0.7, 0.74],
+        "metallic_hi": 1.0,
+        "metallic_lo": 1.0,
+        "roughness_hi": 0.3,
+        "roughness_lo": 0.16
+      },
+      "limits": {
+        "layers": ["film"],
+        "luminance_min": 0.35,
+        "metallic_max": 1,
+        "metallic_min": 1,
+        "roughness_median_max": 0.55,
+        "roughness_median_min": 0.05,
+        "roughness_p5_min": 0.05
+      },
+      "material_property": {
+        "luminumbra_material_class": "iridescent_metal"
+      },
+      "node_group": "LUM_Finish_iridescent_metal",
+      "principled": {
+        "Base Color": [0.76, 0.74, 0.78, 1.0],
+        "Coat Roughness": 0.03,
+        "Coat Weight": 0.0,
+        "IOR": 1.5,
+        "Metallic": 1.0,
+        "Roughness": 0.22,
+        "Sheen Roughness": 0.5,
+        "Sheen Weight": 0.0,
+        "Specular IOR Level": 0.5,
+        "Subsurface Weight": 0.0,
+        "Transmission Weight": 0.0
+      }
+    },
     "matte_dielectric": {
       "ball": {
         "base_color": [0.33, 0.3, 0.27],

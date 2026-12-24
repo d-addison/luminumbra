@@ -13,6 +13,8 @@
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/RenderInputs.h"
 #include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_client/rendering/rhi/DrawResources.h"
+#include "luminumbra_client/rendering/rhi/FrameStages.h"
 #include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 
 #define GLFW_INCLUDE_NONE
@@ -396,6 +398,50 @@ TEST_F(FarWorldShadowGl, UploadedLadderAllocationsNeverEnterProductionCascades) 
         EXPECT_EQ(injected_stats[static_cast<std::size_t>(cascade)].draws, requests.size());
         EXPECT_GT(injected_stats[static_cast<std::size_t>(cascade)].indices, 0u);
     }
+    ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    // A request without shadows must empty every layer and call no caster.
+    const auto depth_name = RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth);
+    const auto tint_name = RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.tint);
+    glClearTexImage(depth_name, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &stale_depth);
+    glClearTexImage(tint_name, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    injected.unshadowed = true;
+    prepared = 0;
+    const auto lit_stats = pass.execute_external(RenderContext{}, injected);
+    EXPECT_EQ(prepared, 0u);
+    for (const auto& stats : lit_stats)
+        EXPECT_EQ(stats.draws, 0u);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, depth_name);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+    EXPECT_TRUE(std::ranges::all_of(depths, [](float value) { return value == 1.0f; }));
+    std::vector<std::uint8_t> tints(depths.size() * 4);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tint_name);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, tints.data());
+    EXPECT_TRUE(std::ranges::all_of(tints, [](std::uint8_t value) { return value == 255; }));
+
+    // Turning shadows back on draws every layer again at once.
+    injected.unshadowed = false;
+    (void)pass.execute_external(RenderContext{}, injected);
+    EXPECT_EQ(prepared, requests.size() * ShadowMap::CASCADE_COUNT);
+    ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(FarWorldShadowGl, OcclusionTurnedOffLeavesAWhiteImage) {
+    RenderResourceRegistry registry;
+    const auto image = Rhi::create_color(
+        registry, "ao_off", {4, 3}, Rhi::ColorFormat::R16, Rhi::Sampling::Nearest, "ao_off.color");
+    const auto target = Rhi::create_color_target(registry, "ao_off_fbo", "ao_off", "ao_off.fbo");
+    RenderContext context;
+    context.registry = &registry;
+    const auto name = RenderProbe::Name(context, image);
+    ASSERT_NE(name, 0u);
+    const float dark = 0.25f;
+    glClearTexImage(name, 0, GL_RED, GL_FLOAT, &dark);
+    Rhi::FrameStages::clear_occlusion(registry, target);
+    std::array<float, 12> read{};
+    glBindTexture(GL_TEXTURE_2D, name);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, read.data());
+    EXPECT_TRUE(std::ranges::all_of(read, [](float value) { return value == 1.0f; }));
     ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 

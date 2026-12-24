@@ -3,8 +3,8 @@
 // data-driven CREATURE SPECIES REGISTRY. Mirrors foliage::SpeciesRegistry:
 // the engine stays GENERIC and a creature species is DATA (data/common/creatures/
 // species/*.json) — a stable name (-> CreatureSpeciesId16), a player-facing display
-// name, a predator/prey role, a rarity weight, and a base body colour. The codex/HUD
-// resolve a captured species_id to its display name + rarity through this registry, and
+// name, a predator/prey role, a rarity weight, and a base body colour. Spawning and
+// audio resolve a species_id through this registry, and
 // procedural-creature appearance seeds its recolor from base_color and morphs
 // from the genome ranges this registry will grow.
 //
@@ -43,15 +43,15 @@ namespace luminumbra::ai {
 
 namespace Comp = ::Luminumbra::Components;
 
-// One creature species template. `id` is the stable name (the FNV key the spawners and
-// codex agree on); everything else is presentation/content metadata.
+// One creature species template. `id` is the stable name (the FNV key every spawner
+// agrees on); everything else is presentation/content metadata.
 struct CreatureSpecies {
     std::string id;           // stable species name, e.g. "deer"
     std::string display_name; // player-facing, e.g. "Deer"
     bool predator = false;    // role default (prey unless stated)
     bool nocturnal = false;   // active by night (sleeps by day); data-driven so a
                               // new species can be nocturnal without a client recompile
-    float rarity = 0.5f;      // [0,1] discovery prestige (codex/scoring hook)
+    float rarity = 0.5f;      // [0,1] discovery prestige (content hook)
     float base_color[3] = {0.45f, 0.42f, 0.38f}; //  recolor seed (linear RGB)
     // Biomes this species inhabits (by biome name, e.g. "wetland"). EMPTY = lives
     // anywhere (a generalist), so undated/legacy data still spawns everywhere.
@@ -65,7 +65,7 @@ struct CreatureSpecies {
     CreatureBrainParams brain;         // IAUS action weights + flee curve shape
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
 
-    // The codex/spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
+    // The spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
     // onto CreatureComponent::species_id.
     [[nodiscard]] std::uint16_t species_id() const {
         return Comp::CreatureSpeciesId16(id.c_str());

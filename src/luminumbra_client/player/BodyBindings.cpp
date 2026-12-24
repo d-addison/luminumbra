@@ -112,7 +112,7 @@ BodyActionMeaning BodyMeaning(InputAction action) {
         case InputAction::Mount:
             return VerbMeaning(v::kHandling, v::kMount);
         default:
-            // ToggleNoclip, photo, codex and farming stay with their local or game owners.
+            // ToggleNoclip, free camera and farming stay with their local or game owners.
             return {};
     }
 }

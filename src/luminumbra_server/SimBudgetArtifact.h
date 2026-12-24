@@ -3,6 +3,7 @@
 #include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/simulation/SimBudgetProfile.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <nlohmann/json.hpp>
@@ -90,26 +91,30 @@ inline void AppendRegionalCadencePassArtifact(nlohmann::json& artifact,
 // that actually holds a replay.
 inline nlohmann::json SimBudgetBlockJson(const luminumbra::simulation::SimBudgetTelemetry& first) {
     using namespace luminumbra::simulation;
-    nlohmann::json stages = nlohmann::json::array();
-    for (std::size_t i = 0; i < kSimBudgetStageNames.size(); ++i) {
-        const auto summary = first.Summarize(static_cast<SimBudgetStage>(i));
-        nlohmann::json work = nlohmann::json::array();
-        for (const auto& sample : first.SamplesByStage()[i])
-            work.push_back({{"tick", sample.tick}, {"work", sample.work}});
-        stages.push_back({{"name", kSimBudgetStageNames[i]},
-                          {"samples", summary.samples},
-                          {"work_total", summary.work_total},
-                          {"work_trace", std::move(work)},
-                          {"duration_ms",
-                           summary.samples == 0 ? nlohmann::json(nullptr)
-                                                : nlohmann::json{{"p50", summary.p50_ms},
-                                                                 {"p95", summary.p95_ms},
-                                                                 {"p99", summary.p99_ms},
-                                                                 {"maximum", summary.max_ms}}}});
-    }
+    const auto stages_json = [](const auto& names, const auto& traces) {
+        nlohmann::json stages = nlohmann::json::array();
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto summary = SimBudgetTelemetry::Summarize(traces[i]);
+            nlohmann::json work = nlohmann::json::array();
+            for (const auto& sample : traces[i])
+                work.push_back({{"tick", sample.tick}, {"work", sample.work}});
+            stages.push_back(
+                {{"name", names[i]},
+                 {"samples", summary.samples},
+                 {"work_total", summary.work_total},
+                 {"work_trace", std::move(work)},
+                 {"duration_ms",
+                  summary.samples == 0 ? nlohmann::json(nullptr)
+                                       : nlohmann::json{{"p50", summary.p50_ms},
+                                                        {"p95", summary.p95_ms},
+                                                        {"p99", summary.p99_ms},
+                                                        {"maximum", summary.max_ms}}}});
+        }
+        return stages;
+    };
     nlohmann::json block = {
         {"schema", "luminumbra.sim_budget.v2"},
-        {"stages", std::move(stages)},
+        {"stages", stages_json(kSimBudgetStageNames, first.SamplesByStage())},
     };
     nlohmann::json counters = nlohmann::json::array();
     for (std::size_t i = 0; i < kSimWorkNames.size(); ++i) {
@@ -119,6 +124,11 @@ inline nlohmann::json SimBudgetBlockJson(const luminumbra::simulation::SimBudget
         counters.push_back({{"name", kSimWorkNames[i]}, {"work_trace", std::move(trace)}});
     }
     block["work_items"] = {{"schema", "luminumbra.sim_work.v1"}, {"counters", std::move(counters)}};
+    // Present only when the region system ran, so a world without it keeps its artifact bytes.
+    const auto& regions = first.RegionSamples();
+    if (std::any_of(regions.begin(), regions.end(), [](const auto& s) { return !s.empty(); }))
+        block["region_stages"] = {{"schema", "luminumbra.sim_region_stages.v1"},
+                                  {"stages", stages_json(kSimRegionStageNames, regions)}};
     return block;
 }
 
@@ -155,6 +165,7 @@ EvaluateSimBudgetProfile(const luminumbra::simulation::SimBudgetProfile& profile
         }
     };
     append(kSimBudgetStageNames, telemetry.SamplesByStage());
+    append(kSimRegionStageNames, telemetry.RegionSamples());
     append(kSimWorkNames, telemetry.WorkItems());
     std::vector<ResidencySample> residency;
     for (std::size_t i = 0; i < kSimResidencyNames.size(); ++i) {

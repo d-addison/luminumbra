@@ -1,18 +1,23 @@
 #include "rhi_vulkan_terrain.h"
 
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_client/rendering/StaticCasters.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "pass_resource_probe.h"
 #include "synthetic_mesh_fixture.h"
 
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 
 #include <functional>
+#include <luminumbra/rendering/RenderView.h>
 
 namespace VulkanTest {
 namespace {
@@ -287,6 +292,94 @@ TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
     };
     frame();
     EXPECT_EQ(covered(0), 0u);
+}
+
+// Authored models cast from what their own draw left on each device.
+TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
+    const auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "card";
+    mesh->vertices = {{{-.3f, -.4f, 0}, {0, 0, 1}, {0, 0}},
+                      {{.3f, -.4f, 0}, {0, 0, 1}, {1, 0}},
+                      {{.3f, .5f, 0}, {0, 0, 1}, {1, 1}},
+                      {{-.3f, .5f, 0}, {0, 0, 1}, {0, 1}}};
+    mesh->indices = {0, 2, 1, 0, 3, 2};
+    const auto swaying = std::make_shared<StaticMesh>(*mesh);
+    swaying->identity = "swaying card";
+    swaying->wind = {{0, 0, 0, 0}, {0, 0, 0, 0}, {255, 255, 200, 90}, {255, 255, 200, 90}};
+    const auto solid = std::make_shared<StaticMaterial>();
+    solid->identity = "solid";
+    const auto cut = std::make_shared<StaticMaterial>(*solid);
+    cut->identity = "cut";
+    cut->alpha_mode = StaticAlphaMode::Mask;
+    const auto holes = std::make_shared<StaticTexture>();
+    holes->identity = "holes";
+    holes->mips = {{2, 1, {255, 255, 255, 255, 255, 255, 255, 0}}, {1, 1, {255, 255, 255, 255}}};
+    cut->textures[0].texture = holes;
+    cut->textures[0].sampler = {33071, 33071, 9728, 9728};
+
+    StaticCasterGroup group{mesh, solid, false, 0, {glm::mat4(1)}};
+    StaticDrawPass authored(LUMINUMBRA_SOURCE_ROOT);
+    bool resident = false;
+    cast = [&](Shader& shader, int) {
+        ASSERT_TRUE(Rhi::bind_casters(shader.handle(), streams.handle(), 1.3f, &registry, albedo));
+        EXPECT_EQ(authored.DrawCasters(shader.handle(), group), resident) << draws->last_refusal();
+        Rhi::finish_casters();
+    };
+    frame();
+    EXPECT_EQ(covered(0), 0u) << "nothing is there before the models were drawn once";
+
+    GBuffer scene;
+    CreateGBufferTargets(scene, registry, 16, 16, true);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>();
+    snapshot->revision = 1;
+    for (const auto& [shape, surface] :
+         {std::pair{mesh, solid}, std::pair{mesh, cut}, std::pair{swaying, solid}}) {
+        StaticDraw draw;
+        draw.key = {"instance", "node", std::uint32_t(snapshot->draws.size())};
+        draw.mesh = shape;
+        draw.material = surface;
+        for (const std::size_t i : {0, 5, 10, 15})
+            draw.model[i] = 1;
+        for (const std::size_t i : {0, 4, 8})
+            draw.normal[i] = 1;
+        snapshot->draws.push_back(std::move(draw));
+    }
+    RenderViewDescription eye;
+    eye.width = eye.height = 16;
+    eye.revision = 1;
+    eye.near_plane = 1;
+    eye.far_plane = 9;
+    const auto lens = glm::orthoRH_ZO(-1., 1., -1., 1., 9., 1.);
+    std::copy_n(glm::value_ptr(lens), 16, eye.projection.begin());
+    const std::shared_ptr<const StaticDrawSnapshot> shown = snapshot;
+    lockstep([&] { authored.Render(RenderView::Validate(eye), shown, scene, false, nullptr); });
+
+    resident = true;
+    const auto depth = [&] {
+        frame();
+        return gl_values(pass.shadow_map().targets.depth);
+    };
+    const auto still = depth();
+    const auto whole = covered(0);
+    EXPECT_GT(whole, 0u);
+    group.material = cut;
+    depth();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), whole) << "the holes let light through";
+    group.material = solid;
+    group.mesh = swaying;
+    EXPECT_NE(depth(), still) << "the leaves did not move";
+    group.mesh = mesh;
+    // A mirrored placement winds the other way, and two more share its draw.
+    group.models = {glm::scale(glm::mat4(1), glm::vec3(-1, 1, 1)),
+                    glm::translate(glm::mat4(1), glm::vec3(.5f, .2f, -.3f)),
+                    glm::translate(glm::mat4(1), glm::vec3(-.5f, .1f, .3f))};
+    depth();
+    const auto one_sided = covered(0);
+    group.reversed = true;
+    depth();
+    EXPECT_GT(covered(0), one_sided);
+    DestroyGBufferTargets(scene, registry);
 }
 
 TEST_F(RhiVulkanShadow, MatchesColoredGlassAndItsRemoval) {

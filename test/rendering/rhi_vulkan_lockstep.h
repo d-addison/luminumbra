@@ -855,6 +855,7 @@ private:
         const auto& expected = command.stats;
         EXPECT_EQ(stats.draws, expected.draws);
         EXPECT_EQ(stats.indices, expected.indices);
+        EXPECT_EQ(stats.culled, expected.culled);
         EXPECT_EQ(stats.uploaded_meshes, expected.uploaded_meshes);
         EXPECT_EQ(stats.uploaded_textures, expected.uploaded_textures);
         EXPECT_EQ(stats.residency.bytes, expected.residency.bytes);
@@ -911,9 +912,11 @@ private:
     Rhi::BakedAtlas bake_atlas(const Rhi::AtlasBake& command, std::string& error) override {
         begin_command();
         SCOPED_TRACE("atlas " + std::to_string(compared_));
-        for (const auto image :
-             {command.inputs.albedo, command.inputs.normal, command.inputs.surface})
-            mirror_image(image, "Lockstep tree material");
+        for (const auto& part : command.parts) {
+            const auto& maps = Rhi::part_maps(command, part);
+            for (const auto image : {maps.albedo, maps.normal, maps.surface})
+                mirror_image(image, "Lockstep tree material");
+        }
         auto expected =
             on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });
         const std::vector<unsigned char> color(command.rgba.begin(), command.rgba.end());
@@ -1047,6 +1050,9 @@ private:
         const auto written = mirror_gbuffer(command.pipeline);
         if (command.batch.geometry)
             mirror_runtime_mesh(command.batch.geometry);
+        if (command.texture)
+            for (const auto image : command.texture->maps)
+                mirror_image(image, "Lockstep kit page");
         ++instanced_;
         return compare_gbuffer(
             written, label, [&](auto& encoder) { return encoder.draw_instances(command); });
@@ -1075,6 +1081,12 @@ private:
                            command.albedo,
                            [&](auto& encoder) { return encoder.draw_casters(command); });
     }
+    bool draw_static_casters(const Rhi::StaticCasterBatch& command) override {
+        ++static_casters_;
+        return draw_caster(command.program, {}, {}, [&](auto& encoder) {
+            return encoder.draw_static_casters(command);
+        });
+    }
     // Only the shadow draw around it can compare the outcome.
     template<class Run>
     bool draw_caster(Rhi::ProgramHandle program,
@@ -1098,7 +1110,7 @@ private:
     std::vector<Rhi::ProgramHandle> programs_;
     std::size_t compared_ = 0;
     bool in_shadow_ = false;
-    std::size_t casters_ = 0, shadow_casters_ = 0;
+    std::size_t casters_ = 0, shadow_casters_ = 0, static_casters_ = 0;
     std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0,
                 static_scenes_ = 0, decal_draws_ = 0, ui_draws_ = 0, window_draws_ = 0;
     UiObjects ui_objects_{*this};

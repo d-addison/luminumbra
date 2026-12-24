@@ -176,6 +176,11 @@ bool ApplyGraphicsOverrides(const GraphicsOverrides& overrides,
                 values.shared_tree_impostors = *enabled;
                 continue;
             }
+        } else if (key == "live_menu_preview") {
+            if (const auto* enabled = std::get_if<bool>(&value)) {
+                values.live_menu_preview = *enabled;
+                continue;
+            }
         } else if (key == "texture_overlay" || key == "mip_debug") {
             if (const auto* enabled = std::get_if<bool>(&value)) {
                 if (key == "texture_overlay")

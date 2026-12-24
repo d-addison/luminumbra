@@ -2,11 +2,10 @@
 
 #include "../components/CreatureComponents.h"
 #include "../systems/RegionConsumerGate.h"
+#include "TickAdmission.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <entt/entity/registry.hpp>
-#include <entt/entity/storage.hpp>
 
 namespace luminumbra::ai {
 
@@ -15,13 +14,13 @@ namespace luminumbra::ai {
 // The elapsed value belongs to the pre-movement owner, just like boolean admission.
 // Coarse offspring are deferred. Uncaptured legacy births retain one current tick.
 // Other entity kinds retain their existing scheduling. This cache is neither saved nor hashed.
-class CreatureTickAdmission {
+class CreatureTickAdmission : public TickAdmission {
 public:
     void Capture(const entt::registry& registry,
                  const ::Luminumbra::world::RegionConsumerGate& gate,
                  const ::Luminumbra::world::ActiveRegionLedger* ledger = nullptr) {
         namespace C = ::Luminumbra::Components;
-        m_entries.clear();
+        Reset();
         for (const auto entity : registry.view<const C::CreatureComponent>()) {
             const auto* owner = registry.try_get<C::CreatureRegionComponent>(entity);
             const auto* tier = registry.try_get<C::CreatureCoarseComponent>(entity);
@@ -29,38 +28,8 @@ public:
             const auto window =
                 owner ? OwnerWindow(*owner, gate, ledger) : gate.AdmissionFor(entity);
             const auto mode = !window.allowed ? Mode::Suspended : full ? Mode::Full : Mode::Coarse;
-            m_entries.emplace(entity, mode, mode == Mode::Full ? window.elapsed_ticks : 0u);
+            Admit(entity, mode, mode == Mode::Full ? window.elapsed_ticks : 0u);
         }
-    }
-
-    // Perception, planning, flocking, steering and full lifecycle consumers
-    // share this decision for both actors and the sources they can observe.
-    [[nodiscard]] bool Allows(entt::entity entity) const {
-        return !m_entries.contains(entity) || m_entries.get(entity).mode == Mode::Full;
-    }
-
-    [[nodiscard]] bool AllowsCoarse(entt::entity entity) const {
-        return m_entries.contains(entity) && m_entries.get(entity).mode == Mode::Coarse;
-    }
-
-    void DeferNewborn(entt::entity entity) {
-        m_entries.emplace(entity, Mode::Suspended, 0u);
-    }
-
-    // Uncaptured newborns and non-creature opt-ins can consume only the current tick.
-    // EnTT membership includes the generation, so a reused handle cannot inherit history.
-    [[nodiscard]] std::uint32_t ElapsedTicks(entt::entity entity) const {
-        return m_entries.contains(entity) ? m_entries.get(entity).elapsed_ticks : 1;
-    }
-
-    // Called after this tick's consumers, before a captured owner is destroyed.
-    void Forget(entt::entity entity) {
-        m_entries.remove(entity);
-    }
-
-    // Const diagnostic: number of creature owners visited by the latest capture.
-    [[nodiscard]] std::size_t owner_visits() const {
-        return m_entries.size();
     }
 
 private:
@@ -83,17 +52,6 @@ private:
         const bool fresh = stamp < tick && (!stamp || (stamp >> shift) < (tick >> shift));
         return {due && fresh, 1u};
     }
-
-    enum class Mode : std::uint8_t {
-        Suspended,
-        Full,
-        Coarse
-    };
-    struct Entry {
-        Mode mode;
-        std::uint32_t elapsed_ticks;
-    };
-    entt::storage<Entry> m_entries;
 };
 
 // Optional elapsed opt-in for state assignments. With no elapsed gate, preserve the

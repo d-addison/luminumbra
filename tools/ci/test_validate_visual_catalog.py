@@ -58,12 +58,21 @@ class CatalogTests(unittest.TestCase):
 
     def test_restored_catalog_and_baselines_validate(self):
         self.assertEqual([], check.validate(self.data, self.root))
-        self.assertEqual(82, len(self.data["rows"]))
+        self.assertEqual(79, len(self.data["rows"]))
         self.assertEqual(96, len(self.row("R01")["required_variants"]))
 
     def test_omitted_group_cannot_shrink_denominator(self):
         self.data["rows"].remove(self.row("U10"))
         self.rejected("roster changed")
+
+    def test_only_removed_features_are_retired(self):
+        self.data["rows"].remove(self.row("U08"))
+        self.data["retired_original_groups"].append({"id": "U08", "reason": "Not captured yet."})
+        self.rejected("retired original groups changed")
+
+    def test_retired_group_needs_a_reason(self):
+        self.data["retired_original_groups"][0]["reason"] = " "
+        self.rejected("lack a reason")
 
     def test_historical_source_mapping_preserves_requirements(self):
         row = self.row("D21")

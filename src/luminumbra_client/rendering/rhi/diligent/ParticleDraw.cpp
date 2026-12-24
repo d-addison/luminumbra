@@ -18,10 +18,8 @@ const VertexLayout& billboard_layout() {
         {{0, 0, 3, VT_FLOAT32, false, at(offsetof(ParticleInstance, pos))},
          {1, 0, 1, VT_FLOAT32, false, at(offsetof(ParticleInstance, size))},
          {2, 0, 4, VT_UINT8, true, at(offsetof(ParticleInstance, color))},
-         {3, 0, 1, VT_UINT16, false, at(offsetof(ParticleInstance, atlas_layer))},
-         {4, 0, 1, VT_INT8, true, at(offsetof(ParticleInstance, rotation))},
-         {5, 0, 1, VT_UINT8, true, at(offsetof(ParticleInstance, streak))},
-         {6, 0, 1, VT_INT8, false, at(offsetof(ParticleInstance, rotation))},
+         // One word: the layer, then rotation and streak. The shader takes it apart.
+         {3, 0, 1, VT_UINT32, false, at(offsetof(ParticleInstance, atlas_layer))},
          {7, 1, 4, VT_FLOAT32, false, at(offsetof(ParticleMotionHistory, prev_pos))}},
         {{sizeof(ParticleInstance), true}, {sizeof(ParticleMotionHistory), true}},
         true};

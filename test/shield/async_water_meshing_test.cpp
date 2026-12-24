@@ -366,7 +366,10 @@ TEST(WaterMesh, DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations) {
                         const float world_y = vertex.position.y + static_cast<float>(CHUNK_SIZE_Y);
                         EXPECT_GE(world_y, lowest - 1e-5f);
                         EXPECT_LE(world_y, highest + 1e-5f);
-                        EXPECT_EQ(vertex.normal, Vec3(0.0f, 1.0f, 0.0f));
+                        // X carries the film weight (see ThinFilmFades...).
+                        EXPECT_EQ(vertex.normal, Vec3(vertex.normal.x, 1.0f, 0.0f));
+                        EXPECT_GE(vertex.normal.x, 0.0f);
+                        EXPECT_LE(vertex.normal.x, 1.0f);
                         EXPECT_EQ(vertex.material_id, static_cast<u32>(MaterialType::Water));
                         const auto gx = static_cast<std::size_t>(
                             std::lround(vertex.position.x * static_cast<float>(resolution) /
@@ -392,6 +395,48 @@ TEST(WaterMesh, DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations) {
             }
         }
     }
+}
+
+// Issue #65: rain films on dry rock drew as pale straight-edged slabs. The mesh tells
+// the shader how thin the water is so a film can fade while a pond stays opaque.
+TEST(WaterMesh, ThinFilmFadesTowardItsRimWhileOpenWaterStaysUnmarked) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    WaterSystem water(nullptr, &world);
+    constexpr int resolution = 8;
+    const auto film_range = [&](std::int32_t depth_mm, int wet_width) {
+        Chunk chunk(IVec3(0, 1, 0));
+        chunk.current_water_resolution.store(resolution);
+        chunk.has_water_sim.store(true);
+        chunk.water_depth_mm.assign(64, 0);
+        chunk.water_level_data.assign(64, 20.0f);
+        for (int z = 2; z < 2 + wet_width; ++z) {
+            for (int x = 2; x < 2 + wet_width; ++x) {
+                chunk.water_depth_mm[static_cast<std::size_t>(z * resolution + x)] = depth_mm;
+            }
+        }
+        World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+        EXPECT_EQ(chunk.water_mesh_vertices.size(),
+                  static_cast<std::size_t>(wet_width * wet_width) * 4u);
+        glm::vec2 range(2.0f, -1.0f);
+        for (const auto& vertex : chunk.water_mesh_vertices) {
+            range = {std::min(range.x, vertex.normal.x), std::max(range.y, vertex.normal.x)};
+        }
+        return range;
+    };
+    // One 60 mm cell: every corner has three dry neighbours.
+    const auto film = film_range(60, 1);
+    EXPECT_NEAR(film.x, 0.925f, 1e-4f);
+    EXPECT_NEAR(film.y, 0.925f, 1e-4f);
+    // A shallow pond is clear in the middle and thins toward its rim.
+    const auto shallow = film_range(200, 3);
+    EXPECT_NEAR(shallow.x, 0.0f, 1e-4f);
+    EXPECT_NEAR(shallow.y, 0.75f, 1e-4f);
+    // Water deep enough to stand is never marked, even at a lone cell's tips.
+    EXPECT_EQ(film_range(2000, 1), glm::vec2(0.0f));
+    EXPECT_EQ(film_range(2000, 3), glm::vec2(0.0f));
 }
 
 TEST(WaterMesh, WetNeighboursBeyondTheWeldStepAreNotBlendedIntoCorners) {

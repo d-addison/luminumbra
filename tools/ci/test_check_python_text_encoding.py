@@ -101,6 +101,10 @@ class TextEncodingTests(unittest.TestCase):
                 self.assertEqual(check.findings(source), [])
         self.assertEqual(check.findings("self.path.open('w')"), [(1, "open")])
 
+    def test_network_open_with_a_timeout_is_not_a_file(self):
+        self.assertEqual(check.findings("self.opener.open(request, timeout=5)"), [])
+        self.assertEqual(check.findings("self.opener.open(request)"), [(1, "open")])
+
     def test_import_aliases_preserve_call_signatures(self):
         source = """import builtins as b
 import pathlib as paths

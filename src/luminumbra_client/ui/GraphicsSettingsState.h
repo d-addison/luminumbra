@@ -1,9 +1,11 @@
 #pragma once
 
+#include "luminumbra_client/ui/GraphicsSettingRows.h"
 #include "luminumbra_common/core/GraphicsCapabilitySettings.h"
 #include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,7 +17,9 @@ enum class GraphicsEditKind {
     Preset,
     Reset,
     Override,
-    DetectApply
+    DetectApply,
+    Feature, // key and a string value, see GraphicsFeatureValues
+    ResetFeatures
 };
 
 struct GraphicsEdit {
@@ -77,6 +81,17 @@ ReduceGraphicsSettings(const luminumbra::core::GraphicsSettings& current,
                                    .recommended_preset = recommendation.preset};
             break;
         }
+        case GraphicsEditKind::Feature: {
+            const auto* value = std::get_if<std::string>(&edit.value);
+            if (value == nullptr || !SetGraphicsFeature(candidate.features, edit.key, *value)) {
+                error = "Invalid graphics setting";
+                return false;
+            }
+            break;
+        }
+        case GraphicsEditKind::ResetFeatures:
+            candidate.features = {};
+            break;
         default:
             error = "Invalid graphics action";
             return false;
@@ -91,6 +106,8 @@ ReduceGraphicsSettings(const luminumbra::core::GraphicsSettings& current,
 
 struct GraphicsSettingsDisplay {
     luminumbra::core::ResolvedGraphics effective;
+    luminumbra::core::GraphicsFeatures features;
+    GraphicsRows rows;
     std::string preset_label;
     std::string hardware;
     std::string status;
@@ -103,6 +120,7 @@ BuildGraphicsSettingsDisplay(const luminumbra::core::GraphicsSettings& settings,
                              const std::string& status) {
     using namespace luminumbra::core;
     GraphicsSettingsDisplay display;
+    display.features = settings.features;
     std::string error;
     if (!ResolveGraphics(settings, session, display.effective, error)) {
         display.status = error;
@@ -146,6 +164,17 @@ public:
             m_status = std::move(error);
             return false;
         }
+        // Refuse a choice that would be saved as active while something else runs.
+        if (edit.kind == GraphicsEditKind::Feature) {
+            const auto row = m_rows.find(edit.key);
+            if (row != m_rows.end() &&
+                (row->second.locked || std::ranges::find(row->second.unavailable_options,
+                                                         std::get<std::string>(edit.value)) !=
+                                           row->second.unavailable_options.end())) {
+                m_status = row->second.reason;
+                return false;
+            }
+        }
         m_pending = std::move(candidate);
         m_candidate = {};
         m_apply_error.clear();
@@ -183,6 +212,7 @@ public:
         if (!m_candidate.effective)
             return false;
         m_candidate_fingerprint = adapter.fingerprint;
+        m_candidate_rows = BuildGraphicsRows(adapter, m_candidate.unavailable);
         result = m_candidate.effective->graphics;
         return true;
     }
@@ -193,6 +223,7 @@ public:
         if (!m_candidate.effective)
             return false;
         m_active = std::exchange(m_candidate, {});
+        m_rows = std::exchange(m_candidate_rows, {});
         if (m_candidate_fingerprint.empty() ||
             m_candidate_fingerprint == m_settings.last_verified_fingerprint)
             return false;
@@ -240,6 +271,8 @@ public:
             m_pending && !m_active.effective ? *m_pending : m_settings, m_session, status);
         if (m_active.effective) {
             display.effective = m_active.effective->graphics;
+            display.features = m_active.effective->features;
+            display.rows = m_rows;
             if (display.effective.base_preset != m_settings.base_preset) {
                 display.preset_label = "Active " +
                                        std::string(luminumbra::core::GraphicsPresetDisplayName(
@@ -268,6 +301,8 @@ private:
     luminumbra::core::GraphicsCapabilityState m_active;
     luminumbra::core::GraphicsCapabilityState m_candidate;
     std::string m_candidate_fingerprint;
+    GraphicsRows m_rows;
+    GraphicsRows m_candidate_rows;
     std::string m_status;
     std::string m_apply_error;
     bool m_save_pending = false;

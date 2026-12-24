@@ -3,6 +3,7 @@
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
+#include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/ServerWorldRunner.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
 #include "luminumbra_server/modes/Modes.h"
@@ -212,6 +213,8 @@ void ExerciseHost(bool regions) {
     const support::HeadlessRoot root;
     const auto options = Options(root, regions);
     auto config = RunnerConfigFrom(options);
+    // Playback gives every host avatar the common body, so this host must too.
+    ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(config));
     Json actual;
     {
         Runner runner(config, {.owner_continuation = true});

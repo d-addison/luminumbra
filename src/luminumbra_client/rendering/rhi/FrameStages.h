@@ -21,6 +21,8 @@ void decal_blend(bool traces);
 void finish_decals();
 void begin_lighting();
 [[nodiscard]] bool begin_water(const RenderResourceRegistry&, TargetHandle lighting);
+// Fills the occlusion image with white, which darkens nothing.
+void clear_occlusion(const RenderResourceRegistry&, TargetHandle occlusion);
 void finish_geometry();
 void release_target();
 

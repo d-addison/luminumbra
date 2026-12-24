@@ -454,6 +454,13 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
             EXPECT_EQ(glGetAttribLocation(prog, name), 9);
             EXPECT_EQ(glGetAttribLocation(prog, "aPropStory"), 10);
             EXPECT_EQ(glGetAttribLocation(prog, "aPropMarks"), 11);
+            for (const auto* packed : {"aPropStory", "aPropMarks"}) {
+                const auto slot = glGetProgramResourceIndex(prog, GL_PROGRAM_INPUT, packed);
+                ASSERT_NE(slot, GL_INVALID_INDEX);
+                glGetProgramResourceiv(
+                    prog, GL_PROGRAM_INPUT, slot, 1, &property, 1, nullptr, &type);
+                EXPECT_EQ(type, static_cast<GLint>(GL_FLOAT_VEC4)) << packed;
+            }
         } else {
             EXPECT_GE(glGetUniformLocation(prog, "u_propStory"), 0);
             EXPECT_GE(glGetUniformLocation(prog, "u_propMarks"), 0);

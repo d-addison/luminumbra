@@ -423,6 +423,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
 constexpr std::array kBackendNames{"gl", "vulkan"};
 constexpr std::array kUpscalerNames{"off", "fsr", "dlss"};
 constexpr std::array kRayTracingNames{"off", "reduced", "full"};
+constexpr std::array kLightingNames{"low", "high", "ultra-rt"};
+constexpr std::array kLookNames{"natural", "film", "painterly"};
 constexpr std::size_t kMaxFingerprintBytes = 4096;
 
 template<typename Choice, std::size_t Size>
@@ -457,7 +459,9 @@ bool ParseGraphicsFeatures(const nlohmann::json& graphics, GraphicsSettings& set
     if (!features.is_object() ||
         !ParseFeatureChoice(features, "backend", kBackendNames, request.backend) ||
         !ParseFeatureChoice(features, "upscaler", kUpscalerNames, request.upscaler) ||
-        !ParseFeatureChoice(features, "ray_tracing", kRayTracingNames, request.ray_tracing))
+        !ParseFeatureChoice(features, "ray_tracing", kRayTracingNames, request.ray_tracing) ||
+        !ParseFeatureChoice(features, "lighting", kLightingNames, request.lighting) ||
+        !ParseFeatureChoice(features, "look", kLookNames, request.look))
         return false;
     const auto read_switch = [&](const char* key, bool& value) {
         if (!features.contains(key))
@@ -1105,7 +1109,9 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
           {"hdr", features.hdr},
           {"mesh_shaders", features.mesh_shaders},
           {"temporal_aa", features.temporal_aa},
-          {"shadow_distance_m", features.shadow_distance_m}}},
+          {"shadow_distance_m", features.shadow_distance_m},
+          {"lighting", kLightingNames.at(static_cast<std::size_t>(features.lighting))},
+          {"look", kLookNames.at(static_cast<std::size_t>(features.look))}}},
         {"base_preset", GraphicsPresetName(m_user.graphics.base_preset)},
         {"preset_revision", m_user.graphics.preset_revision},
         {"overrides", overrides},

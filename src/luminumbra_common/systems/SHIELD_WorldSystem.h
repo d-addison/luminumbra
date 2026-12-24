@@ -10,6 +10,7 @@
 #include "../world/Chunk.h"
 #include "../world/FarLodStore.h"
 #include "../world/FarVolume.h"
+#include "../world/RockField.h"
 #include "../world/SimulationTerrain.h"
 #include "../world/StructurePlacement.h"
 #include "../world/WorldgenDependencySnapshot.h"
@@ -633,6 +634,13 @@ public:
     };
     // Copy one fixed-point cell on the owner thread. A dry cell is a valid observation.
     std::optional<ResidentWater> ResidentWaterAt(float world_x, float world_z) const;
+    // Owner-thread presentation query: highest solid terrain at a whole-metre
+    // corner, including edits. Reads memory only; empty while the column has
+    // saved edits that are not loaded or an incomplete lattice, and over the
+    // mouth of a generated cave, sinkhole or cenote (collision still covers it).
+    // Also empty in every one-metre cell that a kit rock touches: the grid is too
+    // coarse for the rock's own surface.
+    std::optional<float> LoadedSurfaceHeightAt(i32 world_x, i32 world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
     // a column's water grid is ready. A dry cave below a lake bed is not water.
@@ -688,6 +696,18 @@ public:
     // used by stamping, occupancy and collision sampling.
     std::vector<World::StructureVoxel> AssembleSite(const World::StructureTemplatePool& pool,
                                                     const World::StructureSite& site) const;
+    // The stamped pieces of every structure whose site lies in [min, max) on X/Z, padded by
+    // one grid cell, for drawing authored models over them. A piece that somebody has dug
+    // into is not `intact`. Main thread only.
+    struct StructurePieceView {
+        const World::StructureTemplatePool* pool = nullptr;
+        const World::StructurePiece* piece = nullptr;
+        IVec3 origin{0};
+        u64 id = 0; // stable for the life of the world
+        bool intact = true;
+    };
+    std::vector<StructurePieceView>
+    StructurePieces(int min_x, int min_z, int max_x, int max_z) const;
     // Nearest structure site of the given type to (world_x, world_z) within the
     // search radius (cells), or nullopt. Deterministic; pure function of the
     // world seed, biome culture and the type's grid. Used by gates and locate(type, near).
@@ -1288,6 +1308,19 @@ public:
                                      std::span<float> heights,
                                      std::span<const float> baseline = {},
                                      ::luminumbra::body::TerrainLayerPtr* layers = nullptr) const;
+    // Kit rocks that stand in a collision column. Null without a field, which is the
+    // normal state of a world without a rock kit. Owner thread only; set the field
+    // before the first chunk gets collision.
+    void set_rock_field(std::shared_ptr<const World::RockField> field) {
+        m_rock_field = std::move(field);
+    }
+    [[nodiscard]] ::luminumbra::body::ColumnRocksPtr collision_rocks(i32 x, i32 z) const {
+        return m_rock_field ? m_rock_field->column(x, z) : nullptr;
+    }
+    // 0 without kit rocks.
+    std::uint64_t rock_field_digest() const {
+        return m_rock_field ? m_rock_field->shapes_digest() : 0;
+    }
     // Owner-thread query after collision preparation. A procedural density
     // sample cannot describe a column containing an authoritative lattice.
     bool has_collision_sdf_override(i32 x, i32 z) const {
@@ -1629,6 +1662,8 @@ private:
         std::unique_ptr<CollisionColumnSamples> samples;
         u64 revision = 0;
         std::size_t invalid = 0;
+        // Applies the projected slabs to a finite generated height at one lattice corner.
+        float project(float generated, std::size_t index) const;
     };
     mutable std::unordered_map<u64, CollisionColumn> m_collision_columns;
     void update_collision_slab(const IVec3& coords,
@@ -1698,6 +1733,7 @@ private:
     std::size_t m_parked_bytes = 0;
     bool m_durable_residency = false;
     std::shared_ptr<World::FarWorldAuthorityChanges> m_far_world_changes;
+    std::shared_ptr<const World::RockField> m_rock_field;
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;

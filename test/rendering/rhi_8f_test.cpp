@@ -277,6 +277,63 @@ struct Ladder {
     }
 };
 
+// D3D12 fetches an attribute only from a 32-bit boundary and has no three-component
+// 8-bit or 16-bit format. A layered driver converts the whole pool for each draw
+// when any enabled attribute breaks either rule (issue 2935).
+void expect_direct_fetch(GLuint vao) {
+    ASSERT_NE(vao, 0u);
+    glBindVertexArray(vao);
+    GLint limit = 0, checked = 0;
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limit);
+    for (GLuint i = 0; i < static_cast<GLuint>(limit); ++i) {
+        const auto get = [i](GLenum name) {
+            GLint value = 0;
+            glGetVertexAttribiv(i, name, &value);
+            return value;
+        };
+        if (!get(GL_VERTEX_ATTRIB_ARRAY_ENABLED))
+            continue;
+        SCOPED_TRACE(i);
+        ++checked;
+        const auto slot = static_cast<GLuint>(get(GL_VERTEX_ATTRIB_BINDING));
+        GLint64 start = 0;
+        GLint stride = 0;
+        glGetInteger64i_v(GL_VERTEX_BINDING_OFFSET, slot, &start);
+        glGetIntegeri_v(GL_VERTEX_BINDING_STRIDE, slot, &stride);
+        EXPECT_EQ((start + get(GL_VERTEX_ATTRIB_RELATIVE_OFFSET)) % 4, 0);
+        EXPECT_EQ(stride % 4, 0);
+        const auto type = static_cast<GLenum>(get(GL_VERTEX_ATTRIB_ARRAY_TYPE));
+        const bool words = type == GL_FLOAT || type == GL_INT || type == GL_UNSIGNED_INT;
+        EXPECT_TRUE(words || get(GL_VERTEX_ATTRIB_ARRAY_SIZE) != 3);
+    }
+    EXPECT_GE(checked, 3);
+}
+
+TEST(FarTileLayout, EveryAttributeIsFetchedWithoutDriverConversion) {
+    luminumbra_shieldrt::HiddenGlContext context("Far tile layout");
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    for (const bool pooled : {true, false}) {
+        SCOPED_TRACE(pooled ? "pooled" : "standalone");
+        FarVolumeGlDriver driver({pooled ? 65536u : 0u, pooled ? 32768u : 0u, 4, true});
+        const auto tile = UploadFarVolumeGpu(sheet(false), driver);
+        ASSERT_TRUE(tile);
+        const auto& allocation = dynamic_cast<const FarVolumeGlAllocation&>(*tile);
+        ASSERT_EQ(allocation.pooled(), pooled);
+        GLuint vao = allocation.native_vao();
+        if (pooled) {
+            // The pool VAO is private; an owned draw leaves it bound.
+            ASSERT_TRUE(driver.BindLiveOwnership({}));
+            ASSERT_TRUE(DrawFarVolumeGpu(*tile, driver));
+            GLint bound = 0;
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &bound);
+            vao = static_cast<GLuint>(bound);
+        }
+        expect_direct_fetch(vao);
+        driver.UnbindLiveOwnership();
+    }
+}
+
 TEST(RhiMigration, FarRecordLadderSeams) {
     luminumbra_shieldrt::HiddenGlContext context("Far records");
     if (!context.ready())

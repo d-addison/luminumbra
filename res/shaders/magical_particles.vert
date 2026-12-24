@@ -17,23 +17,17 @@
 //
 // Per-instance attributes come from the 24-byte InstanceRecord:
 //   0: pos (vec3), 1: size (float), 2: color (rgba8 -> vec4),
-//   3: atlasLayer (uint16 -> uint), 4: rotation (f16 -> float).
+//   3: the last four bytes as one word: atlas layer (uint16), rotation (snorm8),
+//      streak (unorm8). Locations 4 to 6 are unused.
 // ===========================================================================
 
 layout (location = 0) in vec3  aPos;
 layout (location = 1) in float aSize;
 layout (location = 2) in vec4  aColor;
-layout (location = 3) in uint  aAtlasLayer;
-// location 4 is now an snorm8 rotation (angle/pi in
-// [-1,1]) and location 5 a unorm8 streak aspect (aspect/16 in [0,1]). The streak
-// aspect ELONGATES the velocity-aligned billboard so rain renders as a vertical
-// (wind-sheared) streak instead of a round dot.
-layout (location = 4) in float aRotation;   // normalized: angle = aRotation * PI
-layout (location = 5) in float aStreak;      // normalized: aspect = aStreak * 16
+// D3D12 fetches attributes only from 32-bit boundaries. Reading the two trailing
+// bytes on their own made Mesa on WSL convert the whole buffer for every draw.
+layout (location = 3) in uint  aLayerRotationStreak;
 
-// Raw rotation code: -128 is reserved for radial ambient dust; all authored
-// atlas layers and non-dust rotation codes remain independent of this tag.
-layout (location = 6) in int aAmbientMote;
 // Per-instance previous world position (xyz) and history validity flag (w > 0.5).
 layout (location = 7) in vec4 aPrevPos;
 
@@ -74,10 +68,23 @@ out VS_OUT {
 const float PI_PARTICLE = 3.14159265358979323846;
 const float MAX_STREAK_ASPECT = 16.0;
 
+// rotationCode is the raw snorm8 rotation (angle/pi in [-1,1]); -128 is reserved
+// for radial ambient dust, so it stays independent of every authored atlas layer.
+// streak is the unorm8 aspect/16, which elongates the velocity-aligned billboard
+// so rain renders as a wind-sheared streak instead of a round dot.
+void unpackTail(uint word, out uint layer, out int rotationCode, out float streak) {
+    layer = word & 0xFFFFu;
+    rotationCode = bitfieldExtract(int(word), 16, 8);
+    streak = float(word >> 24) / 255.0;
+}
+
 void main() {
-    // Decode the packed rotation (snorm8 angle/pi) + streak aspect (unorm8).
-    float angle = aRotation * PI_PARTICLE;
-    float aspect = max(1.0, aStreak * MAX_STREAK_ASPECT);
+    uint atlasLayer;
+    int rotationCode;
+    float streak;
+    unpackTail(aLayerRotationStreak, atlasLayer, rotationCode, streak);
+    float angle = max(float(rotationCode) / 127.0, -1.0) * PI_PARTICLE;
+    float aspect = max(1.0, streak * MAX_STREAK_ASPECT);
 
     vec3 right = normalize(u_cameraRight);
     vec3 up    = normalize(u_cameraUp);
@@ -121,8 +128,8 @@ void main() {
 
     vs_out.texCoord = corner * 0.5 + 0.5;
     vs_out.color = aColor;
-    vs_out.atlasLayer = float(aAtlasLayer);
-    vs_out.ambientMote = aAmbientMote == -128 ? 1u : 0u;
+    vs_out.atlasLayer = float(atlasLayer);
+    vs_out.ambientMote = rotationCode == -128 ? 1u : 0u;
     vs_out.distanceToCamera = length(aPos - u_cameraPos);
     vs_out.viewDepth = -viewPos.z;
     vs_out.worldPos = worldCorner;

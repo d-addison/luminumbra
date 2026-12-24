@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "app/GameScreens.h"
@@ -283,10 +284,7 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"world_creation.rml", "world_creation", false},
         {"world_selection.rml", "world_selection", false},
         {"hud.rml", "hud", true},
-        {"photo_mode.rml", "photo_mode", true},
         {"pause.rml", "pause", true},
-        {"gallery.rml", "gallery", true},
-        {"codex.rml", "codex", false},
         {"window.rml", "window", false},
     };
 
@@ -482,7 +480,7 @@ TEST(UiPageLoadTest, ShutdownDrainsAndReleasesMountedScreenProviders) {
             std::condition_variable_any wake;
             std::unique_lock lock(mutex);
             signal->set_value();
-            wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+            wake.wait_for(lock, std::move(stop), std::chrono::seconds(5), [] { return false; });
             return Luminumbra::Persistence::SavedWorldCatalog{};
         }));
     ui.RequestLoadDocument("world_selection.rml");
@@ -534,20 +532,20 @@ TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
-    for (const auto& [button, page] :
-         {std::pair{"settings_btn", "settings"}, std::pair{"gallery_btn", "gallery"}}) {
+    const char* const button = "settings_btn";
+    for (const bool escape : {false, true}) {
         ui.RequestLoadDocument("pause.rml");
         ui.Update();
         auto* pause = ui.GetContext()->GetDocument("pause");
         ASSERT_NE(pause, nullptr);
         pause->GetElementById(button)->Click();
         ui.Update();
-        auto* child = ui.GetContext()->GetDocument(page);
+        auto* child = ui.GetContext()->GetDocument("settings");
         ASSERT_NE(child, nullptr);
-        if (std::string(page) == "settings")
-            child->GetElementById("back_btn")->Click();
-        else
+        if (escape)
             ui.KeyCallback(context.window(), GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+        else
+            child->GetElementById("back_btn")->Click();
         ui.Update();
         pause = ui.GetContext()->GetDocument("pause");
         EXPECT_NE(pause, nullptr);

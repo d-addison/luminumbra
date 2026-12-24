@@ -46,7 +46,7 @@
   },
   "render": {
     "taau": {"enabled": true},
-    "moonlight": { "enabled": true, "params": { "strength": 0.0, "color": [0.6, 0.7, 1.0] } },
+    "moonlight": { "enabled": true, "params": { "color": [0.6, 0.7, 1.0] } },
     "tree_wind": { "enabled": true },
     "plant_procgen": { "enabled": true },
     "sky_lut_gpu": { "enabled": true },

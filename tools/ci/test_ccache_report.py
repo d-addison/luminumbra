@@ -349,6 +349,19 @@ class ReportTests(unittest.TestCase):
                 status = report.main(arguments)
             return status, captured.getvalue(), (base / "summary.md").read_text(encoding="utf-8")
 
+    def test_log_names_the_sources_that_failed_to_preprocess(self) -> None:
+        log = report.parse_log([
+            "[2026-01-01T00:00:00.000000 7    ] === CCACHE 4.14.1 STARTED =========",
+            "[2026-01-01T00:00:00.000001 7    ] Detected input file: src/broken.c",
+            "[2026-01-01T00:00:00.000002 7    ] Result: preprocessor_error",
+            "[2026-01-01T00:00:00.000003 7    ] === CCACHE 4.14.1 STARTED =========",
+            "[2026-01-01T00:00:00.000004 7    ] Result: preprocessor_error",
+        ])
+        self.assertEqual(log["preprocessor_inputs"], ["src/broken.c", "?"])
+        rendered = report.render_markdown(
+            "MSVC", report.summarize({"cache_miss": 1, "preprocessor_error": 2}), log, 5.0)
+        self.assertIn("Preprocessing failed: 2 calls, e.g. `src/broken.c`, `?`", rendered)
+
     def test_report_names_watched_reasons_and_warns_above_the_limit(self) -> None:
         stats = "cache_miss\t90\nunsupported_compiler_option\t10\n"
         log = "[t 1] Detected input file: x.cpp\n[t 1] Compiler option /Zi is unsupported\n"

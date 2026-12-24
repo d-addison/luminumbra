@@ -12,9 +12,9 @@ InputContextPolicy LegacyPolicy(const UiInputOwnership& ownership) {
         owner = InputOwner::Developer;
     else if (ownership.modal_menu || ownership.rml_interaction || !ownership.in_world)
         owner = InputOwner::RmlUi;
-    else if (ownership.photo_tools)
-        owner = InputOwner::PhotoTools;
-    const bool captured = owner == InputOwner::Gameplay || owner == InputOwner::PhotoTools;
+    else if (ownership.free_camera)
+        owner = InputOwner::FreeCamera;
+    const bool captured = owner == InputOwner::Gameplay || owner == InputOwner::FreeCamera;
     return {owner,
             captured ? CursorMode::Captured : CursorMode::Visible,
             owner == InputOwner::RmlUi ? ownership.rml_text_input : ownership.imgui_text_input};
@@ -124,8 +124,8 @@ KeyRoute UiInputRouter::Key(
         return KeyRoute::Developer;
     if (owner == InputOwner::RmlUi)
         return KeyRoute::RmlUi;
-    if (owner == InputOwner::PhotoTools)
-        return KeyRoute::PhotoTools;
+    if (owner == InputOwner::FreeCamera)
+        return KeyRoute::FreeCamera;
     return KeyRoute::Gameplay;
 }
 InputOwner UiInputRouter::Character(unsigned int codepoint) const {
@@ -174,11 +174,16 @@ bool UiInputRouter::WorldShortcutsAllowed() const {
     const auto owner = NavigationOwner();
     return m_ownership.in_world && !m_ownership.rml_interaction && !m_ownership.modal_menu &&
            !m_contexts.TextEntry() &&
-           (owner == InputOwner::Gameplay || owner == InputOwner::PhotoTools ||
+           (owner == InputOwner::Gameplay || owner == InputOwner::FreeCamera ||
             owner == InputOwner::Developer);
 }
 bool UiInputRouter::GameplayKeyAllowed(int key) const {
     return !m_gameplayInputHeld && m_contexts.GameplayKeyAllowed(key) &&
+           !m_consumedShortcutKeys.test(static_cast<std::size_t>(key));
+}
+bool UiInputRouter::FreeCameraKeyAllowed(int key) const {
+    return key >= 0 && static_cast<std::size_t>(key) < UiInputService::kKeyCount &&
+           PointerOwner() == InputOwner::FreeCamera && !m_contexts.KeyQuarantined(key) &&
            !m_consumedShortcutKeys.test(static_cast<std::size_t>(key));
 }
 bool UiInputRouter::GameplayMouseAllowed() const {

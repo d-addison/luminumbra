@@ -23,9 +23,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_client/sources.cmake")
 add_library(luminumbra_rhi_startup STATIC ${CLIENT_RHI_STARTUP_SOURCES})
 luminumbra_configure_first_party_target(luminumbra_rhi_startup)
 
-# Create the library from the first-party client source manifest.
-add_library(luminumbra_client STATIC
-    ${CLIENT_INTERNAL_SOURCES}
+# The renderer, audio, input and UI. This target links the engine only; the boundary
+# check refuses a game include, source or link here.
+add_library(luminumbra_client_engine OBJECT
+    ${CLIENT_ENGINE_SOURCES}
     ${CLIENT_VENDOR_SOURCES}
 )
 
@@ -40,7 +41,7 @@ foreach(_finish IN ITEMS matte_dielectric painted_worn_metal glass)
 endforeach()
 
 # Set up include directories for the client
-target_include_directories(luminumbra_client PUBLIC
+target_include_directories(luminumbra_client_engine PUBLIC
     # The client's own root directory
     ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_client
 
@@ -48,16 +49,16 @@ target_include_directories(luminumbra_client PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 
 )
-target_include_directories(luminumbra_client SYSTEM PUBLIC
+target_include_directories(luminumbra_client_engine SYSTEM PUBLIC
     # vendor root, for single-header vendor libs included as "<lib>/<header>.h"
     # (e.g. renderdoc/renderdoc_app.h -- the  in-app capture API).
     ${CMAKE_SOURCE_DIR}/vendor
 )
 
-target_link_libraries(luminumbra_client PUBLIC
+target_link_libraries(luminumbra_client_engine PUBLIC
     luminumbra_matlib
     meshoptimizer
-    luminumbra_common
+    luminumbra_engine
     # Empty in default builds; profiling builds opt in through the interface.
     luminumbra_profiler
     rmlui
@@ -80,13 +81,34 @@ target_link_libraries(luminumbra_client PUBLIC
 
 if(WIN32)
     # SteadyFrameTiming pairs the coarse fallback's timer-resolution request.
-    target_link_libraries(luminumbra_client PUBLIC winmm)
+    target_link_libraries(luminumbra_client_engine PUBLIC winmm)
 endif()
 
 if(LUMINUMBRA_ENABLE_GAMEINPUT)
-    target_sources(luminumbra_client PRIVATE luminumbra_client/input/GameInputGamepadBackend.cpp)
-    target_link_libraries(luminumbra_client PRIVATE luminumbra_gameinput)
+    target_sources(luminumbra_client_engine PRIVATE luminumbra_client/input/GameInputGamepadBackend.cpp)
+    target_link_libraries(luminumbra_client_engine PRIVATE luminumbra_gameinput)
 endif()
+
+# The composed client: the engine objects above plus the game's presentation.
+add_library(luminumbra_client STATIC
+    ${CLIENT_GAME_SOURCES}
+    ${CLIENT_ENGINE_OBJECTS}
+)
+target_link_libraries(luminumbra_client PUBLIC
+    luminumbra_client_engine
+    luminumbra_common
+)
+
+# The renderer without a game. Linking the object libraries places every engine object in
+# this program, used or not, so a leaked game reference is an undefined symbol at link time.
+add_executable(luminumbra_engine_graphical
+    luminumbra_engine_host/GraphicalHost.cpp
+    luminumbra_common/persistence/EngineOnlyAuthority.cpp
+    luminumbra_common/world/EngineOnlySession.cpp
+    ${CLIENT_ENGINE_OBJECTS}
+    $<TARGET_OBJECTS:luminumbra_monocypher>
+)
+target_link_libraries(luminumbra_engine_graphical PRIVATE luminumbra_client_engine luminumbra_engine)
 
 # --- Client QA Library (RuntimeScenarioHarness) ---
 # The QA scenario harness (the gate/scenario driver behind
@@ -113,6 +135,15 @@ target_link_libraries(luminumbra_client_qa PUBLIC
 # and the HeadlessServerTick validator mode enforce the include boundary.
 include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_server/sources.cmake")
 
+# The server modes that start no game session. This target links the engine only;
+# the boundary check refuses a game include, source or link here.
+add_library(luminumbra_server_engine OBJECT
+    ${SERVER_ENGINE_SOURCES}
+)
+target_include_directories(luminumbra_server_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(luminumbra_server_engine PUBLIC luminumbra_engine PRIVATE luminumbra_profiler)
+luminumbra_configure_first_party_target(luminumbra_server_engine)
+
 add_executable(luminumbra_server_app
     ${SERVER_APP_SOURCES}
 )
@@ -123,6 +154,7 @@ target_include_directories(luminumbra_server_app PRIVATE
 )
 
 target_link_libraries(luminumbra_server_app PRIVATE
+    luminumbra_server_engine
     luminumbra_common
     # Tracy seam: empty INTERFACE when LUMINUMBRA_ENABLE_TRACY=OFF (default) -> zero
     # effect, byte-identical --smoke. Carries the define + TracyClient when ON.

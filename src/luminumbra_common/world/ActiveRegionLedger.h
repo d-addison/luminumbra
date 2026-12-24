@@ -113,6 +113,8 @@ struct RegionSchedule {
     std::string digest;
     // Measurement hook: ledger record count after retention ran this tick.
     std::uint64_t ledger_records = 0;
+    // Bounded active owners awaiting a population decision or a wake notification.
+    std::vector<RegionKey> activations;
     bool operator==(const RegionSchedule&) const = default;
 };
 
@@ -136,8 +138,9 @@ public:
     // Version 2 adds a u32 extension length and ascending TLVs: type 1 allocator (14 bytes),
     // type 2 digest projection (7 bytes), type 4 energy ages, type 5 water debt and
     // type 6 completed work, and v3 type 7 foliage completion stamps
-    // (each 10 + 16 bytes per owner). The original file cap is
-    // unchanged; encode refuses when the records and extensions together exceed it.
+    // (each 10 + 16 bytes per owner). Version 4 carries a type 3 creature binding
+    // and optional type 8 activation history (10 + 9 bytes per decision).
+    // Records and extensions must fit the original file cap together.
     static constexpr std::size_t kMaxFileBytes =
         kHeaderBytes + kMaxRegions * kRecordBytes + 4 + 7 + 8;
     static constexpr const char* kCorruptMessage = "Corrupt active-region ledger.";
@@ -364,6 +367,19 @@ public:
     // Const diagnostic: cumulative comparisons maintaining runtime priority order.
     // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
     [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
+    // The session derives this runtime switch from its bound game policy before scheduling.
+    static constexpr std::size_t kActivationBudget = 8;
+    void collect_activations(bool enabled) noexcept {
+        m_collectActivations = enabled;
+    }
+    [[nodiscard]] bool population_decided(RegionKey key) const {
+        return m_populationHistory.contains(key);
+    }
+    // Publish the event only once the decision and proposed cursor fit. The callback
+    // must only enqueue, never dispatch or mutate the ledger.
+    void
+    commit_activation(RegionKey key, std::uint64_t next_id, const std::function<void()>& enqueue);
+
     // V4 adds type 3 between projection and owner extensions. A bound
     // identity survives extinction and cannot be replaced by another policy.
     [[nodiscard]] bool bind_creature_content(std::string_view content);
@@ -419,8 +435,15 @@ private:
     std::uint64_t m_headerTick = 0;
     std::uint64_t m_nextPersistentId = 1;
     std::string m_creatureContent;
+    // V4 type 8. A completed decision outlives its scheduler record. True means a
+    // subsequent activation is still awaiting delivery into the ordered event queue.
+    std::map<RegionKey, bool> m_populationHistory;
+    bool m_collectActivations = false;
+    void append_population(std::string& bytes) const;
     [[nodiscard]] std::size_t creature_extension_bytes() const {
-        return m_creatureContent.empty() ? 0u : 6u + kCreatureContentBytes;
+        const auto history = m_populationHistory.size();
+        return (m_creatureContent.empty() ? 0u : 6u + kCreatureContentBytes) +
+               (history == 0 ? 0u : 10u + 9u * history);
     }
 };
 

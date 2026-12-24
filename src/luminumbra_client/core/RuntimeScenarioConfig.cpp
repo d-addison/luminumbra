@@ -447,6 +447,7 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     // sane max so a typo can't spawn thousands of rigs.
     config.avatars = std::clamp(GetCommandLineIntOption(argc, argv, "--avatars", 0), 0, 32);
     config.replicated = HasCommandLineFlag(argc, argv, "--replicated");
+    config.body_views = HasCommandLineFlag(argc, argv, "--body-views");
     config.wildlife = HasCommandLineFlag(argc, argv, "--wildlife");
     if (config.wildlife && config.avatars < 2)
         config.avatars = 2; // animal + human

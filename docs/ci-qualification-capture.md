@@ -83,11 +83,11 @@ and the CTest headroom check, and writes the binary-bound `windows-msvc` manifes
 `build / Windows / MSVC Python contracts qualification` runs the standalone
 Python contracts with the selected Python runtime, dependencies, jq and MSVC
 developer shell, without a C++ build. Routine PR and daily runs retain native
-shards `[1,2]` and run standalone contracts in the separate
-`Windows / MSVC Python contracts` job under the same 90-minute deadline. The
-required `Windows / MSVC` aggregate waits for both native shards and the Python
-companion and checks their expected results. UCRT64 and required check names
-are unchanged. Artifact names have this form:
+shards `[1,2]`, move the unpinned tests to hosted shards `[3,4,5]`, and run
+standalone contracts in the separate `Windows / MSVC Python contracts` job under
+the same 90-minute deadline. The required `Windows / MSVC` aggregate waits for the
+native and hosted shards and the Python companion and checks their expected
+results. UCRT64 and required check names are unchanged. Artifact names have this form:
 
 ```text
 qualification-LANE-FULL_SHA-RUN_ID-RUN_ATTEMPT

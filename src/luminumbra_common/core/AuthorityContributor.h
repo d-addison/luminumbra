@@ -121,8 +121,8 @@ bool AuthorityContributorRegistry<Metadata>::Insert(
         return false;
     }
     const auto position = std::lower_bound(
-        m_entries.begin(), m_entries.end(), id, [](const Entry& entry, std::string_view key) {
-            return entry.id < key;
+        m_entries.begin(), m_entries.end(), id, [](const Entry& entry, std::string_view wanted) {
+            return entry.id < wanted;
         });
     if (position != m_entries.end() && position->id == id) {
         return false;
@@ -211,11 +211,11 @@ std::string_view AuthorityContributorRegistry<Metadata>::LegacyCanonicalState(
     if (!ValidateRequiredModules(modules, required)) {
         throw std::invalid_argument("required authority module unavailable");
     }
-    const auto position =
-        std::lower_bound(m_entries.begin(),
-                         m_entries.end(),
-                         contributor_id,
-                         [](const Entry& entry, std::string_view key) { return entry.id < key; });
+    const auto position = std::lower_bound(
+        m_entries.begin(),
+        m_entries.end(),
+        contributor_id,
+        [](const Entry& entry, std::string_view wanted) { return entry.id < wanted; });
     if (position == m_entries.end() || position->id != contributor_id ||
         position->metadata == nullptr) {
         throw std::invalid_argument("legacy authority contributor unavailable");

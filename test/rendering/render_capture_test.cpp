@@ -817,71 +817,19 @@ TEST(RenderCaptureSdkTrigger, UnsupportedBackendsReportNotLinked) {
     EXPECT_EQ(marker.marker, "luminumbra.capture.ready:nsight:Nsight");
 }
 
-//  rendering ( /  ): the photo-mode MANUAL exposure model.
-// These gates exercise the SHIPPING functions (ExposureModel.h) that both
-// main_client.cpp (the push site) and RenderPipeline.cpp (the ctx assembly) call, so
-// they are non-vacuous by construction.
-
-TEST(ExposureModel, ManualMultiplierMapsLensEvAndPrecedenceSelects) {
+// The rule RenderPipeline.cpp applies to ctx.exposure: a positive override wins, and the
+// -1 default falls back to the automatic value. Both branches stay above zero.
+TEST(ExposureModel, OverridePrecedenceSelects) {
     namespace R = Luminumbra::Rendering;
-    using luminumbra::game::LensSettings;
-
-    // Default lens -> EXACTLY the day/noon anchor: entering photo mode at the default
-    // lens is continuous with the noon exposure (self-calibrated EV_ref).
-    const LensSettings def{};
-    const float base = R::ManualExposureMultiplier(def);
-    EXPECT_NEAR(base, R::kManualExposureM0, 1e-4f);
-
-    // Stopping DOWN (higher f-number -> higher EV) DARKENS; opening UP BRIGHTENS.
-    LensSettings stopped = def;
-    stopped.aperture_f = 5.6f; // +2 stops from f/2.8
-    LensSettings opened = def;
-    opened.aperture_f = 1.4f; // -2 stops
-    EXPECT_LT(R::ManualExposureMultiplier(stopped), base);
-    EXPECT_GT(R::ManualExposureMultiplier(opened), base);
-
-    // Faster shutter DARKENS; slower BRIGHTENS.
-    LensSettings fast = def;
-    fast.shutter_s = def.shutter_s * 0.25f; // 2 stops faster
-    LensSettings slow = def;
-    slow.shutter_s = def.shutter_s * 4.0f; // 2 stops slower
-    EXPECT_LT(R::ManualExposureMultiplier(fast), base);
-    EXPECT_GT(R::ManualExposureMultiplier(slow), base);
-
-    // Higher ISO (more sensitive -> lower required EV) BRIGHTENS; lower DARKENS.
-    LensSettings hi_iso = def;
-    hi_iso.iso = 400.0f; // +2 stops
-    LensSettings lo_iso = def;
-    lo_iso.iso = 50.0f; // -1 stop
-    EXPECT_GT(R::ManualExposureMultiplier(hi_iso), base);
-    EXPECT_LT(R::ManualExposureMultiplier(lo_iso), base);
-
-    // The extremes CLAMP to the usable band (never pure black / pure white).
-    LensSettings darkest = def;
-    darkest.aperture_f = 32.0f;
-    darkest.shutter_s = 1.0f / 4000.0f;
-    darkest.iso = 50.0f;
-    LensSettings brightest = def;
-    brightest.aperture_f = 1.0f;
-    brightest.shutter_s = 30.0f;
-    brightest.iso = 25600.0f;
-    EXPECT_FLOAT_EQ(R::ManualExposureMultiplier(darkest), R::kManualExposureMin);
-    EXPECT_FLOAT_EQ(R::ManualExposureMultiplier(brightest), R::kManualExposureMax);
-
-    // Precedence (the exact rule at RenderPipeline.cpp's ctx.exposure assignment): a
-    // positive manual override wins; the -1 sentinel (photo mode inactive) falls back.
     EXPECT_FLOAT_EQ(R::SelectRenderExposure(0.3f, 1.5f), 0.3f);
     EXPECT_FLOAT_EQ(R::SelectRenderExposure(-1.0f, 1.5f), 1.5f);
     EXPECT_FLOAT_EQ(R::SelectRenderExposure(-1.0f, 1.02f), 1.02f);
-    // Both branches are always > 0, so the lighting pass's `ctx.exposure > 0` sentinel
-    // wire always fires (no accidental fall-through to the static LUMIN_GRADE exposure).
-    EXPECT_GT(R::SelectRenderExposure(base, 1.02f), 0.0f);
 }
 
 // the AUTOMATIC time-of-day exposure curve extracted to
 // ExposureModel.h (Rendering::AutoExposureForElevation). Byte-exact vs the canonical-primitive
 // rebuild (glm::smoothstep/mix with the kManualExposureM0 day anchor), plus anchors: high sun ==
-// the day anchor (photo-mode continuity), deep night lifted, the golden band dips below day.
+// the day anchor, deep night lifted, the golden band dips below day.
 // GPU-free.
 TEST(ExposureModel, AutoExposureCurveMatchesPrimitivesAndAnchors) {
     namespace R = Luminumbra::Rendering;
@@ -1587,9 +1535,9 @@ TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {
         return CalculateImageMetrics(pixels).mean_luminance;
     };
     const float exposures[3] = {
-        R::kManualExposureMin * 3.0f, // ~0.3, a dark exposure
-        R::kManualExposureM0,         // 1.12, the noon anchor
-        3.0f,                         // bright but sub-saturation
+        0.3f,                 // dark
+        R::kManualExposureM0, // 1.12, the noon anchor
+        3.0f,                 // bright but sub-saturation
     };
     double luma[3];
     for (int i = 0; i < 3; ++i) {
@@ -1599,17 +1547,6 @@ TEST(ExposureModel, ExposureScalesLuminanceMonotonicOnGpu) {
     // frame on real GPU pixels.
     EXPECT_LT(luma[0], luma[1]) << luma[0] << " !< " << luma[1];
     EXPECT_LT(luma[1], luma[2]) << luma[1] << " !< " << luma[2];
-
-    // And the value a real photo would push: a stopped-down lens (f/8) reads strictly
-    // DARKER than the noon anchor -- the effect the feature promises, end to end from
-    // LensSettings through the shipping mapping to captured luminance.
-    using luminumbra::game::LensSettings;
-    LensSettings stopped{};
-    stopped.aperture_f = 8.0f;
-    const float stop_mult = R::ManualExposureMultiplier(stopped);
-    const double stop_luma = capture_luma(stop_mult);
-    const double noon_luma = capture_luma(R::kManualExposureM0);
-    EXPECT_LT(stop_luma, noon_luma) << "stopping down (" << stop_mult << ") should darken vs noon";
 }
 
 // ===========================================================================

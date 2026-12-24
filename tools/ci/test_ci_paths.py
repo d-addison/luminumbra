@@ -71,7 +71,7 @@ class PathGateTests(unittest.TestCase):
 
     def test_native_contract_suites_scheduled_once(self):
         roster = gate.NATIVE_CONTRACT_TESTS
-        self.assertEqual(len(roster), 16)
+        self.assertEqual(len(roster), 17)
         self.assertEqual(len(set(roster)), len(roster))
         self.assertTrue(all(re.fullmatch(r"tools/qualify/test_native_[a-z_]+\.py", name) for name in roster))
         # Every present suite is its own command, exactly once, on the one shared path.
@@ -1163,7 +1163,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         self.assertNotIn("continue-on-error", companion)
         self.assertNotRegex(companion, r"\bcmake\b|\bctest\b|matrix\.shard")
         aggregate = bodies["windows-msvc-result"]
-        self.assertIn("needs: [changes, windows-msvc, windows-msvc-python-contracts]", aggregate)
+        self.assertIn("needs: [changes, windows-msvc, windows-msvc-hosted-build, windows-msvc-hosted-tests, windows-msvc-python-contracts]", aggregate)
         self.assertIn("SHARD_RESULT: ${{ needs.windows-msvc-python-contracts.result }}", aggregate)
         self.assertIn("name: Require expected Python contracts", aggregate)
 
@@ -1411,7 +1411,8 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         expression = expression.replace("needs.anomaly-sweep.result", repr("success"))
                         expression = expression.replace("needs.changes.outputs.needs_cpp", repr("true"))
                         expression = expression.replace("needs.changes.outputs.needs_native", repr("true"))
-                        expression = expression.replace("needs.windows-msvc-python-contracts.result", repr("success"))
+                        for dependency in ("hosted-build", "hosted-tests", "python-contracts"):
+                            expression = expression.replace(f"needs.windows-msvc-{dependency}.result", repr("success"))
                         expression = expression.replace("github.event_name", repr("push"))
                         expression = expression.replace("github.event.pull_request.draft", "False")
                         expression = expression.replace("== false", "== False").replace("&&", "and").replace("||", "or")

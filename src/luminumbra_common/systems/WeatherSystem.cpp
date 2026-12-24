@@ -1,6 +1,5 @@
 #include "WeatherSystem.h"
 
-#include "../world/GameSession.h"
 #include "../world/WorldClock.h"
 
 #include <algorithm>
@@ -1543,7 +1542,7 @@ WeatherSystem& WeatherSystem::operator=(const WeatherSystem& other) {
     return *this = WeatherSystem(other);
 }
 
-void WeatherSystem::BindRegionalSession(const world::GameSession& session) {
+void WeatherSystem::BindRegionalSession(const RegionalFieldSource& session) {
     SelectRegionalBackend(true);
     m_regional_sample = {};
     m_regional_hash = {};

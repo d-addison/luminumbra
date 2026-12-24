@@ -582,13 +582,16 @@ TEST(ReplicationAdmission, BothDirectionsRejectWrongVersionIdAndOtherIdentityFie
              {std::uint16_t{1},
               std::uint16_t{2},
               std::uint16_t{3},
+              std::uint16_t{4},
               static_cast<std::uint16_t>(kLockstepProtocolVersion + 1)}) {
             auto peer = compatible;
             peer.protocol_version = version;
             auto state = Waiting(role, local);
             state.OnFrame(EncodeHello(peer), FrameDelivery::Reliable);
             EXPECT_TRUE(state.failed());
-            EXPECT_EQ(state.reason(), "protocol version mismatch");
+            EXPECT_EQ(state.reason(),
+                      "Unsupported lockstep protocol (local 5, peer " + std::to_string(version) +
+                          "). Both sides need the same game version.");
         }
         for (int field = 0; field < 4; ++field) {
             auto peer = compatible;

@@ -109,11 +109,13 @@ class FoliagePack(unittest.TestCase):
             subprocess.run(["cmake", f"-DBUILD_ROOT={root / 'out'}", "-P", str(script)], check=True)
             self.assertEqual(sorted(p.stem for p in profiles.iterdir()), ["edited", "retained"])
 
-    def test_optional_pack_pins_all_seven_files(self):
+    def test_required_pack_pins_all_seven_files(self):
         manifest = json.loads((ROOT / "config/game-asset-packs.json").read_bytes())
         self.assertIn("foliage-profiles", list(manifest["packs"]))
         pack = manifest["packs"]["foliage-profiles"]
         self.assertEqual(pack["install_dir"], "game-assets/foliage/1.0.0")
+        # Releases without it lose six plants that v0.3.2 shipped.
+        self.assertIn("foliage-profiles", acquire.required_packs(manifest))
         expected = {f"data/common/foliage/species/{name}.json" for name in AUTHORED}
         self.assertEqual(set(acquire.validate_pack(pack)),
                          expected | {"data/common/foliage/scatter_set.json"})

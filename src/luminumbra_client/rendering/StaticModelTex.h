@@ -1,5 +1,9 @@
 #pragma once
+#include "RenderResourceHandles.h"
 #include "SeasonRamp.h"
+#include <array>
+#include <cstdint>
+#include <glm/glm.hpp>
 #include <optional>
 #include <string>
 
@@ -17,6 +21,12 @@ struct StaticModelTex {
     std::string physicalMaterial;
     bool retentionMask = false;
     std::optional<SeasonRamp> seasonRamp{};
+    // A kit page: its own one-layer albedo, normal and surface textures, sampled at layer 0
+    // in place of the shared arrays. Null handles select the shared arrays.
+    std::array<Rhi::TextureHandle, 3> maps{};
+    std::array<std::uint32_t, 3> mapNames{}; // The same textures for the atlas bake.
+    float meanRoughness = 0;                 // Of a page, for the far picture.
+    glm::vec4 leafLight{1, 1, 1, 0};         // Tint and share of transmitted light.
 };
 
 } // namespace Luminumbra::Rendering

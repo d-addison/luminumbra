@@ -1421,6 +1421,14 @@ Unknown sun elevation skips both shadow checks. Solar time 0 is noon,
 and the scene critique accepts `--time-of-day dusk`. Use numeric
 `"time_of_day": 0.25` in client scene JSON.
 
+Capture the heat-shimmer effect with `--effect-heat-shimmer` or
+`"heat_shimmer": true` in client scene JSON. It is off by default and needs
+direct sun on dry, snow-free ground.
+
+Capture motes that belong to a place with `--effect-place-motes` or
+`"place_motes": true`: a soft glow around lit landmarks, and pollen, dust or
+frost by biome (`data/common/particles/biome_motes.json`). Also off by default.
+
 `frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
 overlap per frame between two time-lapse analyses, so a wedge that keeps the same
 shape in a depth or normal debug view can be told apart from a shading-only one.
@@ -1528,6 +1536,11 @@ to override any local phase setting. The camera follows the seasonal moon
 direction with the disc centred horizontally one third down the image.
 `--timelapse-tod` and a positive `--timelapse-daystep` can track it across
 midnight. Each tagged frame must show the disc.
+
+Use `--timelapse-snow` to pin settled snow on the ground and props without
+waiting for snowfall. It covers fully by default. `--timelapse-snow-percent 40`
+sets a partial cover. Combine it with `--timelapse-weather clear` for an open sky.
+Only the presentation changes. The live accumulation and simulation are untouched.
 
 `tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
 with `render_settings.timelapse_camera` set to `moon` using the recorded camera

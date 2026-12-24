@@ -69,7 +69,7 @@ Luminumbra makes a clean save-format break at `v1.0.0`:
 
 Pre-1.0 identity constants such as `kContainerVersion` (`2`),
 `kIndexedMetadataVersion` (`3`), `kTerrainGenerationRevision` (`1`), and
-`kAuthorityRulesRevision` (`25`) are documented in
+`kAuthorityRulesRevision` (`26`) are documented in
 [engine-guide.md](engine-guide.md) and establish the baseline frozen or
 cleanly advanced at `v1.0.0`.
 
@@ -109,7 +109,7 @@ route, validates the input, runs each step on a private copy and validates
 the resulting version and payload before continuing. Only the final bytes
 are released to the caller. Publication remains the save transaction's job.
 The fixed 1.0 examples and corruption corpus are in
-[`save_format_v1_freeze_test.cpp`](../test/persistence/save_format_v1_freeze_test.cpp).
+`test/persistence/save_format_v1_freeze_test.cpp`.
 
 ## Modding surfaces
 
@@ -182,11 +182,33 @@ Multiplayer and lockstep networking use strict **same-minor negotiation**:
   (`SystemConfigIdentity`) and resolved content/species identity
   (`PresetContentHash`), as specified in
   [development/system-config-identity.md](development/system-config-identity.md).
-  The current pre-1.0 baselines (`kLockstepProtocolVersion = 4` and
+  The current pre-1.0 baselines (`kLockstepProtocolVersion = 5` and
   `kReplProtocolVersion = 1`) anchor the `1.0` freeze.
 - **Replays:** `LREC1` replay artifacts remain bound to their recorded rules,
   configuration, and content identities. Playback refuses incompatible or
   elided-prefix diagnostic recordings explicitly.
+
+### Frozen network frames
+
+Session Hello version 5 ends with a mandatory 24-byte block after the
+retention limits. It carries the engine major, minor, patch and replication
+version as four little-endian unsigned 16-bit integers, then the ordered
+authoritative mod-set digest and the rock-kit identity as little-endian
+unsigned 64-bit integers. The fields before it already bind the lockstep
+version and content hash. An unmodded session uses the dependency solver's
+empty-set identity, and a build without kit rocks sends a zero kit identity.
+
+A Hello of any other lockstep version is refused as soon as its version is
+read, with text naming both versions. Lockstep version, replication version,
+content identity, mod-set identity and rock-kit identity must match in every build.
+
+The freeze follows the engine version, like the save freeze. In `0.x` builds
+it is off: the wire versions may still change, and the engine version is sent
+but not compared. From `1.0.0` it is on: the build fails if either wire version
+differs from its frozen value, and peers must share the same major and minor
+version. Patch versions interoperate.
+
+Replication keeps its existing message tags and payloads.
 
 ## Supported release platforms
 
@@ -302,8 +324,8 @@ asynchronous streaming arrival order and arbitrary intermediate floats.
 
 | Identity | Pin |
 | --- | --- |
-| Active regions enabled | `kAuthorityRulesRevision = 25` |
-| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 20` |
+| Active regions enabled | `kAuthorityRulesRevision = 26` |
+| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 21` |
 | World hash revision | `1`, corresponding to `luminumbra.persistence.world_hash.v1` and `fnv1a_64_stable_json` |
 | Complete ordinary replay with boot descriptor | `LREC1` version `5` |
 

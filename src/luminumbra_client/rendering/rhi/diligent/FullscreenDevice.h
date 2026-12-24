@@ -449,6 +449,7 @@ private:
     // Whether the device takes so many indexed draws from one buffer.
     bool takes_commands(std::size_t count);
     // A step that draws depth alone into the current layer of the shadow.
+    bool caster_step(Step& step);
     bool caster_step(const Geometry* mesh, std::uint32_t indices, Step& step);
     bool plan_casters(const CasterDraw& draw, Program& program, Steps& steps);
     bool plan_skinned_caster(const SkinnedCasterDraw& draw, Program& program, Steps& steps);
@@ -467,6 +468,7 @@ private:
     bool scene_target(const SceneDraw& draw, Step& step);
     bool plan_scene(const SceneDraw& draw, Program& program, Steps& steps);
     bool plan_static(const StaticBatch& batch, Program& program, Steps& steps);
+    bool plan_static_casters(const StaticCasterBatch& batch, Program& program, Steps& steps);
     bool plan_static_glass(
         const StaticGlass& glass, Program& program, const Views& views, Step& next, Steps& steps);
     std::uint32_t plan_decals(const DecalBoxes& command, Program& program, Steps& steps);
@@ -518,6 +520,7 @@ private:
     bool copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) override;
     bool draw_shadow(const ShadowDraw&) override;
     bool draw_static(const StaticBatch&) override;
+    bool draw_static_casters(const StaticCasterBatch&) override;
     FoliageResult draw_foliage(const FoliageDraw&) override;
     bool draw_scene(const SceneDraw&) override;
     bool draw_particles(const ParticleDraw&) override;

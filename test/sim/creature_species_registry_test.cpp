@@ -1,8 +1,7 @@
 // CreatureSpeciesRegistry: data-driven species names + metadata that the
-// codex/HUD resolve a captured species_id against. Pins the contract the discovery
-// notification + codex UI rely on: a loaded species resolves its id-16 (the same FNV key
-// the spawners stamp) to a display name, and an unregistered id gets a stable fallback
-// (never a blank). Pure: JSON text in, no filesystem, no world_hash.
+// spawning and audio code resolve a species_id against. Pins the contract: a loaded species
+// resolves its id-16 (the same FNV key the spawners stamp) to a display name, and an unregistered
+// id gets a stable fallback (never a blank). Pure: JSON text in, no filesystem, no world_hash.
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -50,7 +49,7 @@ TEST(CreatureSpeciesRegistry, LoadsAndResolvesIdToDisplayNameAndMetadata) {
 }
 
 // Content: the live creatures/species directory loads cleanly and includes the shipped roster
-// (6 originals + 4 added) so the living-world ambient spawn + the photography codex have variety.
+// (6 originals + 4 added) so the living-world ambient spawn has variety.
 // Guards that the data files parse and carry the right predator/prey role.
 TEST(CreatureSpeciesRegistry, LoadsShippedSpeciesFromDirectory) {
     CreatureSpeciesRegistry reg;

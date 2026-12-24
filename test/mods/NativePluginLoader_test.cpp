@@ -1,7 +1,10 @@
+#include "../support/UniqueTempPath.h"
 #include "authoring/PrefabDigest.h"
 #include "body/BodyProfile.h"
 #include "body/FeatureRegistry.h"
 #include "body/RigGeometry.h"
+#include "mods/ModArchive.h"
+#include "mods/ModSignature.h"
 #include "mods/NativePluginLoader.h"
 
 #include <gtest/gtest.h>
@@ -10,12 +13,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -136,6 +142,171 @@ TEST_F(NativePluginLoaderTest, InitializesAndShutsDownExactlyOnce) {
     EXPECT_FALSE(loader.active());
     EXPECT_EQ(Recorded().stopped, 1);
     EXPECT_EQ(loader.load(Plugin(), Pin(Plugin()), true, Host()), Result::AlreadyLoaded);
+}
+
+// A signed package holding the plugin. The key is random and never leaves memory.
+class SignedPluginPackageTest : public NativePluginLoaderTest {
+protected:
+    void SetUp() override {
+        NativePluginLoaderTest::SetUp();
+        std::filesystem::create_directories(package / "native");
+        std::filesystem::copy_file(Plugin(), package / library);
+        std::ofstream(package / "mod.json") << "{}";
+        std::random_device random;
+        Luminumbra::Mods::SigningKey key{};
+        for (auto& byte : key) {
+            byte = static_cast<std::uint8_t>(random());
+        }
+        trusted = {Luminumbra::Mods::PublicKeyFor(key)};
+        const auto document = Luminumbra::Mods::SignPackage(package, key);
+        std::ofstream(signature, std::ios::binary) << document;
+    }
+    void TearDown() override {
+        std::error_code error;
+        std::filesystem::remove_all(package, error);
+    }
+    Result Load(bool trust_granted = true) {
+        NativePluginLoader loader;
+        return loader.load_signed_package(package, library, trusted, trust_granted, Host());
+    }
+
+    const std::filesystem::path package =
+        Luminumbra::TestSupport::CreateUniqueTempDirectory("signed-plugin-");
+    const std::filesystem::path signature =
+        package / std::filesystem::path(Luminumbra::Mods::kSignatureFileName);
+    const std::string library = "native/" + Plugin().filename().string();
+    std::vector<Luminumbra::Mods::SignerPublicKey> trusted;
+};
+
+TEST_F(SignedPluginPackageTest, NeedsBothATrustedSignatureAndTheUsersTrust) {
+    EXPECT_EQ(Load(false), Result::Untrusted);
+    EXPECT_EQ(Recorded().initialized, 0);
+    EXPECT_EQ(Load(), Result::Loaded);
+    EXPECT_EQ(Recorded().initialized, 1);
+    trusted.clear();
+    EXPECT_EQ(Load(), Result::SignatureRefused);
+    EXPECT_EQ(Recorded().initialized, 1);
+}
+
+TEST_F(SignedPluginPackageTest, TamperedOrUnsignedPackageNeverRunsCode) {
+    {
+        // Appending a byte leaves a loadable library, so only the check can refuse it.
+        std::ofstream file(package / library, std::ios::binary | std::ios::app);
+        file << 'x';
+    }
+    EXPECT_EQ(Load(), Result::SignatureRefused);
+    std::filesystem::copy_file(
+        Plugin(), package / library, std::filesystem::copy_options::overwrite_existing);
+    std::ofstream(package / "mod.json") << "{ }";
+    EXPECT_EQ(Load(), Result::SignatureRefused);
+    std::ofstream(package / "mod.json") << "{}";
+    std::filesystem::remove(signature);
+    EXPECT_EQ(Load(), Result::SignatureRefused);
+    EXPECT_EQ(Recorded().initialized, 0);
+}
+
+TEST_F(SignedPluginPackageTest, LibraryMustBeAListedPackageFile) {
+    NativePluginLoader loader;
+    for (const auto* name : {"", "native", "../outside", "native/missing.so"}) {
+        EXPECT_EQ(loader.load_signed_package(package, name, trusted, true, Host()),
+                  Result::FileRefused);
+    }
+    EXPECT_EQ(Recorded().initialized, 0);
+}
+
+// The same signed package as one .lmpak file, with its own empty temporary folder.
+class ArchivedPluginPackageTest : public SignedPluginPackageTest {
+protected:
+    void SetUp() override {
+        SignedPluginPackageTest::SetUp();
+        std::filesystem::create_directory(scratch);
+#if defined(_WIN32)
+        ASSERT_EQ(_putenv_s("TMP", scratch.string().c_str()), 0);
+#else
+        ASSERT_EQ(setenv("TMPDIR", scratch.c_str(), 1), 0);
+#endif
+        Pack();
+    }
+    void TearDown() override {
+#if defined(_WIN32)
+        _putenv_s("TMP", old_temporary.c_str());
+#else
+        had_temporary ? setenv("TMPDIR", old_temporary.c_str(), 1) : unsetenv("TMPDIR");
+#endif
+        std::error_code error;
+        std::filesystem::remove_all(outside, error);
+        SignedPluginPackageTest::TearDown();
+    }
+    void Pack() const {
+        const auto packed =
+            Luminumbra::Mods::ModArchive::Pack(Luminumbra::Mods::OpenPackageFolder(package));
+        Luminumbra::Mods::WriteNewFile(archive, packed.bytes());
+    }
+    Result LoadArchive(bool trust_granted = true) {
+        NativePluginLoader loader;
+        const auto result =
+            loader.load_signed_package(archive, library, trusted, trust_granted, Host());
+        EXPECT_EQ(loader.active(), result == Result::Loaded);
+        return result;
+    }
+
+    const char* const temporary_variable =
+#if defined(_WIN32)
+        std::getenv("TMP");
+#else
+        std::getenv("TMPDIR");
+#endif
+    const bool had_temporary = temporary_variable != nullptr;
+    const std::string old_temporary = had_temporary ? temporary_variable : "";
+    const std::filesystem::path outside =
+        Luminumbra::TestSupport::CreateUniqueTempDirectory("archived-plugin-");
+    const std::filesystem::path archive = outside / "mod.lmpak";
+    const std::filesystem::path scratch = outside / "scratch";
+};
+
+TEST_F(ArchivedPluginPackageTest, NeedsBothATrustedSignatureAndTheUsersTrust) {
+    EXPECT_EQ(LoadArchive(false), Result::Untrusted);
+    EXPECT_EQ(Recorded().initialized, 0);
+    EXPECT_EQ(LoadArchive(), Result::Loaded);
+    EXPECT_EQ(Recorded().initialized, 1);
+    EXPECT_EQ(Recorded().stopped, 1);
+    trusted.clear();
+    EXPECT_EQ(LoadArchive(), Result::SignatureRefused);
+    EXPECT_EQ(Recorded().initialized, 1);
+    // The library's private copy goes with its loader.
+    EXPECT_TRUE(std::filesystem::is_empty(scratch));
+}
+
+TEST_F(ArchivedPluginPackageTest, TamperedUnsignedOrDamagedArchiveNeverRunsCode) {
+    {
+        std::ofstream file(package / library, std::ios::binary | std::ios::app);
+        file << 'x';
+    }
+    Pack(); // A well-formed archive of a changed package.
+    EXPECT_EQ(LoadArchive(), Result::SignatureRefused);
+    std::filesystem::copy_file(
+        Plugin(), package / library, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::remove(signature);
+    Pack();
+    EXPECT_EQ(LoadArchive(), Result::SignatureRefused);
+    std::ofstream(archive, std::ios::binary) << "not an archive";
+    EXPECT_EQ(LoadArchive(), Result::SignatureRefused);
+    EXPECT_EQ(Recorded().initialized, 0);
+    EXPECT_TRUE(std::filesystem::is_empty(scratch));
+}
+
+TEST_F(ArchivedPluginPackageTest, LibraryMustBeAListedPackageFile) {
+    NativePluginLoader loader;
+    for (const auto* name : {"", "native", "../outside", "native/missing.so"}) {
+        EXPECT_EQ(loader.load_signed_package(archive, name, trusted, true, Host()),
+                  Result::FileRefused);
+    }
+    // A refusal after the copy was written removes the copy too.
+    EXPECT_EQ(loader.load_signed_package(archive, "mod.json", trusted, true, Host()),
+              Result::LoadFailed);
+    EXPECT_EQ(loader.load_signed_package(archive, library, trusted, true, {}), Result::InvalidHost);
+    EXPECT_EQ(Recorded().initialized, 0);
+    EXPECT_TRUE(std::filesystem::is_empty(scratch));
 }
 
 TEST_F(NativePluginLoaderTest, DestructorShutsDownIncludingNullContext) {

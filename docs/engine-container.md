@@ -13,7 +13,7 @@ existing debug registry. The app supplies the services and the game catalog in
 `app/RegisterDeveloperWidgets.cpp`, `app/GameScreens.h` and the client composition
 root. Game content, page markup, actions, HUD element IDs, and the choice of
 which systems to expose belong to the game. The existing C++ event adapters
-still implement the game's world, photo and save operations. An installed
+still implement the game's world and save operations. An installed
 engine script binding for these operations remains future work. See
 [engine and game ownership](engine-game-boundary.md) and
 [the console guide](developer-console.md).

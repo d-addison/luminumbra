@@ -23,6 +23,8 @@ struct WorldMetadata {
     // Terrain mesher revision recorded on disk; zero when the field is absent (a save
     // that predates it). Sessions always write the current World::MarchingCubes revision.
     std::uint32_t terrainMesherRevision = 0;
+    // RockField::shapes_digest of the kit rocks that block in this world; 0 without any.
+    std::uint64_t rockKit = 0;
 };
 
 inline constexpr std::uint32_t kSeedConversionVersion = 1;
@@ -52,5 +54,12 @@ std::string ValidateTerrainMesherRevisionMetadata(const nlohmann::json& metadata
 // The recorded terrain mesher revision. Absent or invalid values read as 0, which
 // never matches a current revision, so a damaged field can only cost a rebuild.
 std::uint32_t ReadTerrainMesherRevision(const nlohmann::json& metadata);
+
+// The optional rockKit: absent, or 16 lowercase hex digits that are not all zero.
+// Returns an error message, or empty when the value is acceptable.
+std::string ValidateRockKitMetadata(const nlohmann::json& metadata);
+// 0 when absent or invalid.
+std::uint64_t ReadRockKit(const nlohmann::json& metadata);
+std::string RockKitText(std::uint64_t digest);
 
 } // namespace Luminumbra::world

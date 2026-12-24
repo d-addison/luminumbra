@@ -136,8 +136,9 @@ DeveloperWidgetService AuthoringTools::Systems() {
 DeveloperWidgetService AuthoringTools::Environment(Debug::AvailabilityFn available) {
     return {std::move(available),
             [](Debug::DeveloperFrameAdapter&) {
-                ImGui::TextWrapped("Local render preview while this panel is open. Photo mode and "
-                                   "capture pins take priority.");
+                ImGui::TextWrapped(
+                    "Local render preview while this panel is open. The free camera and "
+                    "capture pins take priority.");
             },
             {},
             environment.fields,

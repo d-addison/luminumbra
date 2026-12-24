@@ -2,6 +2,8 @@
 
 #include "../TexturePool.h"
 #include "../passes/StaticDrawPass.h"
+#include "../static_scene/StaticFinishLod.h"
+#include "../static_scene/StaticGrain.h"
 #include "Program.h"
 #include "StaticDraw.h"
 #include "authoring/GlassOptics.h"
@@ -16,8 +18,11 @@
 #include <luminumbra/rendering/StaticScene.h>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -64,7 +69,8 @@ struct Residency {
     Residency& operator=(const Residency&) = delete;
 };
 struct MeshEntry : Residency {
-    bool has_wear = false;
+    bool has_wear = false, has_wind = false;
+    float metres_per_uv = 0;
     std::shared_ptr<const StaticMesh> source;
 };
 struct PooledTexture : Residency {
@@ -121,6 +127,8 @@ inline void validate_mesh(const StaticMesh& mesh) {
             "Unsupported static mesh extent");
     Require(mesh.wear.empty() || mesh.wear.size() == mesh.vertices.size(),
             "Static wear channel must match the vertex count");
+    Require(mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size(),
+            "Static wind channel must match the vertex count");
     for (const auto& v : mesh.vertices) {
         for (const auto x : v.position)
             Value(x);
@@ -298,11 +306,65 @@ inline void glass_parameters(ProgramHandle program, const StaticMaterial& materi
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
 }
 
+inline glm::mat3 uv_transform(const StaticTextureBinding& binding) {
+    const float cosine = std::cos(Value(binding.rotation)),
+                sine = std::sin(Value(binding.rotation));
+    const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
+    return {cosine * x,
+            sine * x,
+            0,
+            -sine * y,
+            cosine * y,
+            0,
+            Value(binding.offset[0]),
+            Value(binding.offset[1]),
+            1};
+}
+
+inline bool visible(const RenderView& view, const StaticBounds& bounds) {
+    for (const auto& plane : view.frustum_planes()) {
+        double distance = plane[3];
+        for (unsigned axis = 0; axis < 3; ++axis)
+            distance +=
+                plane[axis] * (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
+        if (distance < 0)
+            return false;
+    }
+    return true;
+}
+
+// Whether the caller wants to skip this draw because the camera cannot see it.
+inline bool culled(const StaticBatch& batch, const StaticDraw& draw, const MeshEntry& mesh) {
+    if (!batch.caller || !batch.caller->frustum_cull)
+        return false;
+    auto bounds = draw.world_bounds;
+    if (mesh.has_wind) {
+        // The largest sway of windSway() in static_asset.vert, rounded up.
+        for (const std::size_t axis : {0, 2}) {
+            bounds.minimum[axis] -= 0.1;
+            bounds.maximum[axis] += 0.1;
+        }
+    }
+    return !visible(batch.view, bounds);
+}
+
+inline void grain_parameters(ProgramHandle program,
+                             const SurfaceStateModel::DetailParameters& grain) {
+    set_uniform(
+        program,
+        "u_grainDetail",
+        glm::vec4(grain.layer, grain.repeats_per_metre, grain.normal_scale, grain.roughness_scale));
+    set_uniform(program,
+                "u_grainRelief",
+                glm::vec4(grain.mip_bias, grain.height_uv, grain.steps, grain.fade));
+}
+
 // Every parameter of one draw. The encoder binds the images and the mesh itself.
 template<class Prepared>
 void draw_parameters(ProgramHandle program,
                      const StaticDraw& draw,
                      const Prepared& prepared,
+                     StaticFinishLod finish,
                      std::uint64_t world_tick) {
     const auto& material = *draw.material;
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
@@ -323,9 +385,11 @@ void draw_parameters(ProgramHandle program,
         set_uniform(program, "u_glowResponse", Value(material.glow_response));
         set_uniform(program, "u_metallicFactor", Value(material.metallic));
         set_uniform(program, "u_roughnessFactor", Value(material.roughness));
-        set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
+        auto layer = prepared.finish;
+        layer.x *= finish.layer_scale;
+        set_uniform(program, "u_finishKind", static_cast<int>(finish.kind));
         set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
-        set_uniform(program, "u_finishLayer", prepared.finish);
+        set_uniform(program, "u_finishLayer", layer);
         set_uniform(program, "u_normalScale", Value(material.normal_scale));
         set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
         set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
@@ -357,6 +421,17 @@ void draw_parameters(ProgramHandle program,
                     story.FractureWeight(),
                     story.flags / 255.f,
                     Value(draw.story_origin_y));
+        // Every part of one material gets its own share of the grime.
+        const auto& state = draw.surface;
+        const auto zone = SurfaceStateModel::Modulate(
+            SurfaceStateModel::ZoneId(draw.material_id), state.grime, 0, 0);
+        set_uniform(program,
+                    "u_propState",
+                    state.char_fraction,
+                    state.ember_glow,
+                    1.f - zone.albedo_scale,
+                    zone.roughness_gain);
+        set_uniform(program, "u_hasWind", prepared.mesh->has_wind);
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
         // Library tiles can use world-space tint without a baked wear channel.
@@ -392,20 +467,7 @@ void draw_parameters(ProgramHandle program,
     for (size_t i = 0; !prepared.library && i < count; ++i) {
         if (glass && (!glass_units[i] || (glass_units[i] > 2 && !material.glass.has_value())))
             continue;
-        const auto& binding = material.textures[i];
-        const float cosine = std::cos(Value(binding.rotation)),
-                    sine = std::sin(Value(binding.rotation));
-        const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
-        const glm::mat3 uv(cosine * x,
-                           sine * x,
-                           0,
-                           -sine * y,
-                           cosine * y,
-                           0,
-                           Value(binding.offset[0]),
-                           Value(binding.offset[1]),
-                           1);
-        set_uniform(program, uv_names[i], uv);
+        set_uniform(program, uv_names[i], uv_transform(material.textures[i]));
     }
 }
 
@@ -414,7 +476,25 @@ inline void view_parameters(const StaticBatch& batch) {
     const auto program = batch.program;
     const auto& view = batch.view;
     set_uniform(program, "u_view", glm::make_mat4(view.view().data()));
-    set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
+    const auto* temporal =
+        batch.caller && batch.caller->temporal ? &*batch.caller->temporal : nullptr;
+    set_uniform(program,
+                "u_projection",
+                temporal ? temporal->projection : glm::make_mat4(view.projection().data()));
+    set_uniform(program, "u_temporal", temporal != nullptr);
+    if (temporal) {
+        set_uniform(program, "u_prev_view_proj", temporal->previous_view_projection);
+        set_uniform(program,
+                    "u_inv_screen_size",
+                    1.0f / static_cast<float>(view.description().width),
+                    1.0f / static_cast<float>(view.description().height));
+        set_uniform(program, "u_jitter_ndc", temporal->jitter.x, temporal->jitter.y);
+    }
+    const auto wind =
+        batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
+    set_uniform(program, "u_time", wind.time);
+    set_uniform(program, "u_prevTime", wind.previous_time);
+    set_uniform(program, "u_windStrength", wind.strength);
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
     const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
     set_uniform(program, "u_mipDebug", batch.caller && batch.caller->texture_pool.debug);
@@ -442,6 +522,7 @@ struct Store {
     };
     struct Prepared {
         glm::vec4 finish{};
+        SurfaceStateModel::Grain grain = SurfaceStateModel::Grain::None;
         MeshObject* mesh;
         std::array<Binding, kStaticTextureCount> bindings{};
         LibraryObject* library = nullptr;
@@ -458,6 +539,7 @@ struct Store {
     // Compare snapshot ownership, since revisions can repeat across scenes.
     std::weak_ptr<const StaticDrawSnapshot> generation;
     std::vector<Prepared> prepared;
+    std::set<std::string> guessed_grains; // Logged once each.
     std::vector<std::size_t> blended;
     std::size_t blended_indices = 0;
 
@@ -494,6 +576,7 @@ struct Store {
         auto& result = meshes.try_emplace(mesh->identity).first->second;
         if (!result.source) {
             validate_mesh(*mesh);
+            result.metres_per_uv = MetresPerUv(*mesh);
             result.source = mesh;
         } else {
             const auto& old = *result.source;
@@ -603,20 +686,9 @@ struct Store {
         // all consumers before reducing any immutable resource.
         for (std::size_t i = 0; i < prepared.size(); ++i) {
             const auto& draw = batch.snapshot->draws[i];
-            const auto& bounds = draw.world_bounds;
-            bool visible = true;
-            for (const auto& plane : batch.view.frustum_planes()) {
-                double distance = plane[3];
-                for (unsigned axis = 0; axis < 3; ++axis)
-                    distance += plane[axis] *
-                                (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
-                if (distance < 0) {
-                    visible = false;
-                    break;
-                }
-            }
+            const bool in_view = visible(batch.view, draw.world_bounds);
             const auto touch = [&](PooledTexture& entry) {
-                entry.demand.visible |= visible;
+                entry.demand.visible |= in_view;
                 entry.demand.hero_held |= draw.hero_held;
             };
             const auto& item = prepared[i];
@@ -687,6 +759,12 @@ struct Store {
             auto& item = prepared.emplace_back();
             item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
+            const auto grain = GrainOf(draw);
+            item.grain = grain.grain;
+            if (grain.guessed && guessed_grains.insert(draw.material_id).second)
+                spdlog::warn("Material '{}' does not author its grain, so it is guessed from the "
+                             "id. Re-export it with luminumbra_grain, or set grain in the library.",
+                             draw.material_id);
             if (draw.material->library) {
                 item.library = library_for(*draw.material);
                 continue;

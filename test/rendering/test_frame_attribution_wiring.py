@@ -325,6 +325,7 @@ class MenuCaptureEvaluation:
             content_ready = cpp_expression(self.content.group(1), **{
                 "previewState.capture_document_ready": document,
                 "app.menu.menu_backdrop_active": False, "scenic": False,
+                "app.menu.live_background": True,
                 "expects_preview": preview, "previewActive": preview,
                 "worldgenPreview": preview, "worldgenPreview->world_ready()": ready,
                 "worldgenPreview->candidate_ready()": ready if candidate_ready is None else candidate_ready,
@@ -371,177 +372,29 @@ class FarWorldProfilerCaptureWiring(unittest.TestCase):
                         projection.index("display[i].diagnostic ="))
 
 
-class GameplayPhotoRelease(unittest.TestCase):
-    """Trace the shipping exit boundary without running native code or GL."""
+class PlayerControllerRelease(unittest.TestCase):
+    """Leaving a world hands the camera back before the player goes away."""
 
     def setUp(self):
         self.main = read(CLIENT / "main_client.cpp")
-        self.overlays = read(CLIENT / "app/DebugOverlays.cpp")
-        self.photo_header = read(CLIENT / "app/PhotoEnvironment.h")
-        self.player = True
-        self.exposure = 4.0
-        self.exposure_applied = True
-        self.hold = True
-        self.weather = "Storm"
-        self.driven = True
-        self.weather_payload = {"rain_intensity": 0.6, "storm_intensity": 0.8,
-                                "wetness": 0.9, "wind_strength": 0.4}
-        self.photo_env = True
-        self.weather_snapshot = None
-        self.photo = True
-        self.photo_ui = True
-        self.releases = 0
 
-    def restore_photo_weather(self):
-        restore = compact(block(self.photo_header, "void Restore("))
-        self.assertTrue(restore.startswith("if (!applied_) { return; }"), restore)
-        self.assertIn("if (state_.driven) { pipeline.set_weather_state(state_); } "
-                      "else { pipeline.set_weather(weather_, intensity_); } "
-                      "applied_ = false;", restore)
-        if self.weather_snapshot is None:
-            return
-        self.weather, self.driven, self.weather_payload = self.weather_snapshot
-        self.weather_snapshot = None
+    def test_release_leaves_the_free_camera_before_the_player_is_destroyed(self):
+        release = compact(block(self.main, "auto release_player_controller ="))
+        self.assertIn("if (g_camera) g_app.hud.freeCamera.Exit(*g_camera); "
+                      "inputCallbackBindings.localBody = nullptr; "
+                      "g_localPlayer.reset();", release)
 
-    def release_photo_exposure(self, photo_active):
-        release = compact(block(self.photo_header, "void ReleaseIfInactive("))
-        self.assertEqual(release, "if (photo_mode_active || !applied_) { return; } "
-                         "pipeline.set_exposure_override(-1.0f); applied_ = false;")
-        if photo_active or not self.exposure_applied:
-            return
-        self.exposure = -1.0
-        self.exposure_applied = False
+    def test_release_drops_the_look_before_the_player_is_destroyed(self):
+        release = compact(block(self.main, "auto release_player_controller ="))
+        reset = ("look_follower.restart(); "
+                 "renderPipeline.set_look(look_follower.update({}, 0.0)); "
+                 "look_follower.restart(); if (g_localPlayer) {")
+        self.assertIn(reset, release)
 
-    def leave_photo_environment(self):
-        """One gameplay frame after photo mode turned off, without a retirement."""
-        frame = self.main[self.main.index("while (!glfwWindowShouldClose(window))"):]
-        frame = block(frame, "while (!glfwWindowShouldClose(window))")
-        self.assertIn("g_app.hud.photoWeather.Restore(renderPipeline);", frame)
-        self.restore_photo_weather()
-        update = block(self.overlays, "void UpdatePhotoEnvironment(")
-        self.assertIn("app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);",
-                      update)
-        self.release_photo_exposure(self.photo)
-        self.assertIn("if (!photo_active || capture_pinned) { photo = {}; }", compact(update))
-        if not self.photo:
-            self.photo_env = False
-
-    def apply_photo_weather(self, index):
-        update = compact(block(self.overlays, "void UpdatePhotoEnvironment("))
-        self.assertIn("if (selected.weather_active) { app.hud.photoWeather.Apply("
-                      "renderPipeline, selected.weather, selected.intensity); }", update)
-        apply = compact(block(self.photo_header, "void Apply(Pipeline& pipeline, "
-                              "Luminumbra::Rendering::WeatherType"))
-        self.assertIn("if (!applied_) { weather_ = pipeline.get_weather_type(); "
-                      "intensity_ = pipeline.get_weather_intensity(); "
-                      "state_ = pipeline.get_weather_state(); applied_ = true; }", apply)
-        presets = re.search(r"constexpr std::array presets = \{([^}]+)\}",
-                            self.photo_header).group(1)
-        types = [entry.strip().split("::")[-1] for entry in presets.split(",")]
-        self.assertEqual(len(types), 6)
-        if self.weather_snapshot is None:
-            self.weather_snapshot = (self.weather, self.driven, dict(self.weather_payload))
-        self.photo_env = True
-        self.weather = types[index]
-        self.driven = False
-
-    def retire(self):
-        if "auto release_player_controller =" not in self.main:
-            self.player = False
-            return
-        owner = compact(block(self.main, "auto release_player_controller ="))
-        # Frame-audio and biome-atmosphere resets run first; neither owns photo or exposure state.
-        audio_reset = "g_app.audio.Reset(audioManager.get()); envAudio->ResetAtmosphere(); "
-        self.assertTrue(owner.startswith(audio_reset), owner)
-        owner = owner[len(audio_reset):]
-        biome_reset = "renderPipeline.set_biome_atmosphere({}); "
-        if owner.startswith(biome_reset):
-            owner = owner[len(biome_reset):]
-        self.assertEqual(owner, "if (g_playerController) { "
-                         "ReleasePhotoModeAndHud(g_app, renderPipeline); "
-                         "g_playerController.reset(); }")
-        if not self.player:
-            return
-        self.releases += 1
-        release = compact(re.sub(r"//[^\n]*", "",
-                                 block(self.overlays, "void ReleasePhotoModeAndHud(")))
-        if "app.hud.photoMode = {};" in release:
-            self.photo = False
-        if "app.hud.photoModeUiShown = false;" in release:
-            self.photo_ui = False
-        if "app.hud.photoEnvironment = {};" in release:
-            self.photo_env = False
-        if "app.hud.photoWeather.Restore(renderPipeline);" in release:
-            self.restore_photo_weather()
-        if "app.hud.photoExposure.ReleaseIfInactive(renderPipeline, false);" in release:
-            self.release_photo_exposure(False)
-        for method, value in re.findall(r"renderPipeline\.(set_\w+)\(([^;]*)\);", release):
-            if method == "set_time_of_day_hold":
-                self.hold = cpp_expression(value, false=False, true=True)
-            else:
-                self.fail(f"release writes an unowned renderer setting: {method}")
-        self.player = False
-
-    def assert_released(self):
-        self.assertEqual(self.exposure, -1.0, "manual exposure leaked into the menu preview")
-        self.assertFalse(self.exposure_applied)
-        self.assertFalse(self.hold)
-        self.assertEqual(self.weather, "Storm")
-        self.assertTrue(self.driven)
-        self.assertFalse(self.photo_env)
-        self.assertIsNone(self.weather_snapshot)
-        self.assertFalse(self.photo)
-        self.assertFalse(self.photo_ui)
-        self.assertFalse(self.player)
-        self.assertEqual(self.releases, 1)
-
-    def test_quit_to_menu_releases_manual_exposure_before_preview(self):
+    def test_quit_to_menu_releases_the_player_before_the_menu_preview(self):
         quit_body = block(self.main, 'else if (act == "quit")')
-        retirement = ("release_player_controller();" if "release_player_controller();" in quit_body
-                      else "g_playerController.reset();")
-        self.assertLess(quit_body.index(retirement), quit_body.index("GameState::MAIN_MENU"))
-        self.retire()
-        self.assert_released()
-
-    def test_release_preserves_weather_and_exposure_without_a_photo_override(self):
-        for engaged, driven in ((False, False), (False, True), (True, False), (True, True)):
-            with self.subTest(engaged=engaged, driven=driven):
-                self.setUp()
-                self.photo_env = engaged
-                self.driven = driven
-                self.exposure_applied = False
-                before = (self.weather, self.driven, dict(self.weather_payload), self.exposure)
-                self.retire()
-                self.assertEqual(
-                    (self.weather, self.driven, self.weather_payload, self.exposure), before)
-
-    def test_each_photo_weather_override_restores_driven_weather_on_both_exits(self):
-        for index in range(1, 6):
-            for retire_player in (False, True):
-                with self.subTest(index=index, retire_player=retire_player):
-                    self.setUp()
-                    payload = dict(self.weather_payload)
-                    self.apply_photo_weather(index)
-                    # Cycling again keeps the first live snapshot, not a photo preset.
-                    self.apply_photo_weather(5 if index != 5 else 2)
-                    if retire_player:
-                        self.retire()
-                        self.assert_released()
-                    else:
-                        self.photo = False
-                        self.leave_photo_environment()
-                    self.assertEqual((self.weather, self.driven), ("Storm", True))
-                    self.assertEqual(self.weather_payload, payload)
-                    self.assertIsNone(self.weather_snapshot)
-                    self.assertFalse(self.photo_env)
-                    self.assertEqual(self.exposure, -1.0)
-                    # Repeated exit and a fresh photo session without cycling must
-                    # not overwrite a later weather update from another owner.
-                    self.weather = "Rain"
-                    self.leave_photo_environment()
-                    self.photo_env = True
-                    self.leave_photo_environment()
-                    self.assertEqual((self.weather, self.driven), ("Rain", True))
+        self.assertLess(quit_body.index("release_player_controller();"),
+                        quit_body.index("GameState::MAIN_MENU"))
 
     def test_weather_pipeline_retains_payload_and_reenables_driven_classification(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -556,21 +409,18 @@ class GameplayPhotoRelease(unittest.TestCase):
                       "m_weather_type = classification.type; "
                       "m_weather_intensity = classification.intensity;", driven)
 
-    def test_save_refusals_preserve_photo_presentation(self):
+    def test_save_refusals_keep_the_player_and_free_camera(self):
         quit_body = block(self.main, 'else if (act == "quit")')
-        retirement = quit_body.index("release_player_controller();" if
-                                     "release_player_controller();" in quit_body else
-                                     "g_playerController.reset();")
+        retirement = quit_body.index("release_player_controller();")
         self.assertIn("return;", block(quit_body, "if (!gameSession->SaveWorld())"))
         self.assertLess(quit_body.index("if (!gameSession->SaveWorld())"), retirement)
         self.assertRegex(quit_body[:retirement],
                          r"if \(!session_persistence_allowed\(\)\)\s+return;")
-        self.assertEqual((self.exposure, self.hold, self.player), (4.0, True, True))
 
     def test_every_controller_retirement_uses_the_shared_release(self):
         # Includes quit, benchmark quit, immediate and staged load/create,
         # adopted-world refusal, rollback-to-menu and final shutdown.
-        self.assertEqual(self.main.count("g_playerController.reset();"), 1)
+        self.assertEqual(self.main.count("g_localPlayer.reset();"), 1)
         for marker in ("auto finish_world_replacement =", "auto refuse_world_entry =",
                        "auto finish_world_entry =", 'else if (act == "quit")',
                        "auto drain_entry =", "auto return_entry_to_menu =",
@@ -583,34 +433,14 @@ class GameplayPhotoRelease(unittest.TestCase):
         shutdown = self.main[self.main.index('trace_shutdown("world_save_finished")'):]
         self.assertIn("release_player_controller();", shutdown)
 
-    def test_rollback_and_shutdown_cannot_release_a_retired_player_twice(self):
-        self.retire()
-        self.retire()
-        self.retire()
-        self.assert_released()
-
-    def test_no_player_leaves_unowned_renderer_settings_unchanged(self):
-        self.player = False
-        self.retire()
-        self.assertEqual((self.exposure, self.hold, self.weather, self.releases),
-                         (4.0, True, "Storm", 0))
-
     def test_replacement_refusal_and_adoption(self):
         replacement = block(self.main, "auto finish_world_replacement =")
         condition = re.search(r"if \((.*)\)", replacement).group(1)
-        for revision, releases in ((10, 0), (11, 1)):
+        for revision, releases in ((10, False), (11, True)):
             with self.subTest(revision=revision):
-                self.setUp()
-                changed = cpp_expression(condition, **{
-                    "gameSession->WorldRevision()": revision, "entry_world_revision": 10})
-                if changed and "release_player_controller();" in replacement:
-                    self.retire()
-                if releases:
-                    self.assert_released()
-                else:
-                    self.assertEqual((self.exposure, self.hold, self.player, self.releases),
-                                     (4.0, True, True, 0))
-
+                self.assertEqual(bool(cpp_expression(condition, **{
+                    "gameSession->WorldRevision()": revision, "entry_world_revision": 10})),
+                    releases)
 
 
 class NamedPassWiring(unittest.TestCase):
@@ -1652,9 +1482,11 @@ class ProgramCreationCoverage(unittest.TestCase):
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
         ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
-            ("exempt", 'Authored static draws are fed only by the developer kit browser or its opt-in scene capture, pinned below.'),
+            ("exempt", 'World kits prewarm through GBufferPass::prewarm_world_draws. Only the developer kit browser or its opt-in scene capture reaches this creation, pinned below.'),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::prewarm_world_draws'):
+            ("prewarm", 'pipeline.m_gbuffer_pass->prewarm_world_draws(pipeline.m_root_path);'),
         ('rendering/passes/StaticDrawPass.cpp', 'StaticDrawPass::Impl::Impl'):
-            ("exempt", 'Developer kit browser builds this on its first preview, never in shipped play; static preview constructs it eagerly at startup.'),
+            ("exempt", 'Built by GBufferPass::prewarm_world_draws for world kits, or by the developer kit browser on its first preview; static preview constructs it eagerly at startup.'),
         ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
             ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
         ('rendering/rhi/gl/AtlasBake.cpp', 'CompileBakeProgram'):
@@ -1727,11 +1559,20 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertLess(startup.index("prewarm_lazy_programs();"), startup.index("init_sky_lut();"))
         self.assertLess(startup.index("init_sky_lut();"), startup.index("m_started = true;"))
 
-    def test_authored_static_draws_are_fed_only_by_the_developer_kit_browser(self):
-        # Authored draws build StaticDrawPass lazily, so they get no world-entry prewarm.
-        # Their only feed is the developer kit browser: a visible console panel under
+    def test_caves_keep_the_static_draw_program_without_a_kit(self):
+        # The engine's own cave parts draw with no kit installed, so the program must be built
+        # at startup, not at first sight of a cave, and must survive a scene with no draws.
+        main = compact(read(ROOT / "src/luminumbra_client/main_client.cpp"))
+        self.assertIn("g_app.audio.caveLive.Tick(", main)
+        self.assertIn("renderPipeline.set_world_static_draws(true);", main)
+        self.assertNotIn("set_world_static_draws(g_app.kits", main)
+
+    def test_authored_static_draws_are_fed_only_by_the_kit_browser_and_prewarmed_world_kits(self):
+        # Two feeds exist. World kits prewarm StaticDrawPass at startup and keep it. The
+        # developer kit browser builds it lazily: a visible console panel under
         # DeveloperUiAllowed, or an explicit LUMIN_KIT_PREVIEW scene capture. A new
         # caller must decide its world-entry prewarm instead of joining this exemption.
+        main_file = "src/luminumbra_client/main_client.cpp"
         panel_file = "src/luminumbra_client/app/KitBrowserPanel.cpp"
         references = []
         for path in sorted((ROOT / "src").rglob("*")):
@@ -1741,7 +1582,7 @@ class ProgramCreationCoverage(unittest.TestCase):
                 for match in re.finditer(r"\bset_authored_static_draws\s*\(", source):
                     references.append((path.relative_to(ROOT).as_posix(), source, match.start()))
         files = sorted({file for file, _, _ in references})
-        self.assertEqual(files, [panel_file, "src/luminumbra_client/rendering/RenderPipeline.h"],
+        self.assertEqual(files, [panel_file, main_file, "src/luminumbra_client/rendering/RenderPipeline.h"],
                          "set_authored_static_draws gained a caller under src/: decide its world-entry prewarm")
         declarations = [(source, position) for file, source, position in references
                         if file.endswith("RenderPipeline.h")]
@@ -1752,7 +1593,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         panel = mask_cpp(read(ROOT / panel_file))
         # Feeding happens in Submit only; Restore clears the draws again.
         self.assertIn("renderer.set_authored_static_draws(std::move(draws));",
-                      block(panel, "void KitBrowserPanel::Submit("))
+                      block(panel, "bool KitBrowserPanel::Submit("))
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
         begin = compact(block(panel, "void KitBrowserPanel::BeginFrame("))
@@ -1760,6 +1601,32 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn("if (sceneCapture && !capture) { if (const auto setting = Core::ReadEnvironment(", begin)
         self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
         main = compact(read(CLIENT / "main_client.cpp"))
+        # main only clears draws. World kits reach the renderer through Submit, and startup
+        # already built their program. An empty scene must not discard it again.
+        self.assertEqual(main.count("set_authored_static_draws("),
+                         main.count("renderPipeline.set_authored_static_draws({});"))
+        self.assertEqual(main.count("g_app.kits.Draws("), 1)
+        self.assertEqual(panel.count("set_authored_static_draws("), 3)
+        self.assertIn("renderer.set_authored_static_draws(std::move(world));",
+                      block(panel, "bool KitBrowserPanel::Submit("))
+        # Without these calls an installed kit loads but never appears.
+        structures = "g_app.kits.UpdateStructures(*world, g_camera->Position);"
+        self.assertEqual(main.count(structures), 1)
+        self.assertLess(main.index(structures), main.index("g_app.kits.Draws("))
+        self.assertEqual(main.count(
+            "g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);"), 1)
+        self.assertEqual(main.count("= g_app.kits.Cover();"), 1)
+        world = "renderPipeline.set_world_static_draws(true);"
+        self.assertEqual(main.count(world), 1)
+        self.assertLess(main.index("g_app.kits.Load(root_dir, &InstalledKitPacks)"), main.index(world))
+        self.assertLess(main.index(world), main.index("!renderPipeline.startup("))
+        prewarm = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                "void RenderPipeline::prewarm_lazy_programs()"))
+        self.assertIn("if (pipeline.m_world_static_draws) "
+                      "pipeline.m_gbuffer_pass->prewarm_world_draws(pipeline.m_root_path);", prewarm)
+        gbuffer = compact(read(CLIENT / "rendering/passes/GBufferPass.cpp"))
+        self.assertEqual(gbuffer.count("m_authored_pass.reset();"), 2)
+        self.assertIn("if (!m_keep_authored_pass) m_authored_pass.reset();", gbuffer)
         self.assertEqual(main.count("kitBrowser.BeginFrame("), 1)
         self.assertIn("kitBrowser.BeginFrame( renderPipeline, currentState == GameState::IN_GAME && "
                       "DeveloperUiAllowed(g_app) && developerConsole.Widgets().Visible(\"assets.kits\"), "
@@ -2141,7 +2008,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('workload_observation_json', writer)
         self.assertIn('{"settling_passes", reload_settling_passes}', self.main)
 
-    def test_all_foliage_update_callers_supply_photo_mode(self):
+    def test_all_foliage_update_callers_supply_free_camera(self):
         calls = re.findall(r"UpdateFoliageScatter\(g_app,(.*?)\);", self.main, re.S)
         self.assertEqual(len(calls), 3)
         preload = block(self.main, 'auto wait_for_world_presentation =')
@@ -2155,8 +2022,7 @@ class FrameAttributionWiring(unittest.TestCase):
         for call in gameplay_calls:
             self.assertEqual(compact(call),
                              "root_dir, scenario_config, g_camera.get(), gameSession.get(), "
-                             "renderPipeline, g_playerController && "
-                             "g_playerController->photo_mode_active(), " +
+                             "renderPipeline, g_app.hud.freeCamera.active(), " +
                              ("scatter_ms, foliage_ms" if "rb_scatter_ms" not in call
                               else "rb_scatter_ms, rb_foliage_ms"))
 
@@ -2176,8 +2042,8 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertEqual(ticking.count('gameSession->TickSimulation('), 4)
         physics = block(self.main, 'if (advance_frame_simulation)')
         self.assertIn('physics->update(deltaTime * g_app.capture.timeScale);', physics)
-        self.assertIn('g_playerController && !benchmark_v4 && advance_frame_simulation)', main)
-        self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_playerController && g_camera && '
+        self.assertIn('g_localPlayer && !benchmark_v4 && advance_frame_simulation)', main)
+        self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_localPlayer && g_camera && '
                       'advance_frame_simulation)', main)
         anchors = block(session, 'if (advance_frame_simulation)')
         self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 2)
@@ -2431,7 +2297,7 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_client_uses_only_the_opt_in_profiler_interface(self):
         targets = read(ROOT / "src/CMakeLists.txt")
-        links = re.search(r"target_link_libraries\(luminumbra_client\s+(.*?)\)", targets, re.S)
+        links = re.search(r"target_link_libraries\(luminumbra_client_engine\s+(.*?)\)", targets, re.S)
         self.assertIsNotNone(links)
         self.assertIn("luminumbra_profiler", links.group(1))
         self.assertNotIn("TracyClient", links.group(1))
@@ -3134,6 +3000,7 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(fragment, content)
         ready = {"previewState.capture_document_ready": True,
                  "app.menu.menu_backdrop_active": False, "scenic": False,
+                "app.menu.live_background": True,
                  "previewActive": True, "expects_preview": True, "worldgenPreview": True,
                  "worldgenPreview->world_ready()": True,
                  "worldgenPreview->candidate_ready()": True,
@@ -3370,14 +3237,14 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("FoliagePass::Preparation::Complete", drive)
         update = block(self.main, "static void UpdateFoliageScatter(")
         preparation = block(self.main, "static bool CompleteFoliagePreparation(")
-        self.assertIn("CompleteFoliagePreparation(g_app, scenario_config, photo_mode_active)",
+        self.assertIn("CompleteFoliagePreparation(g_app, scenario_config, free_camera_active)",
                       compact(update))
         for mode in ("scenario_config.active()", "capture.scene_active",
                      "capture.render_benchmark_path.empty()", "capture.frame_scan_active",
                      "capture.render_parity_active", "capture.timelapse_frames > 0",
-                     "capture.survey_active", "photo_mode_active"):
+                     "capture.survey_active", "free_camera_active"):
             self.assertIn(mode, preparation)
-        self.assertIn("g_playerController->photo_mode_active()", self.main)
+        self.assertIn("g_app.hud.freeCamera.active()", self.main)
         self.assertIn("FoliagePass::Preparation::Complete", update)
         self.assertIn("FoliagePass::Preparation::Deferred", update)
         rebuild = compact(block(self.foliage, "void FoliagePass::rebuild_instances("))
@@ -4858,7 +4725,7 @@ class StormLightningWiring(unittest.TestCase):
                         weather.index("consumedStrikes.AdvanceTo(sim_tick)"))
         self.assertLess(weather.index("BuildCloudRenderState("),
                         weather.index("consumedStrikes.AdvanceTo(sim_tick)"))
-        self.assertNotIn("photoWeather.Restore", weather)
+        self.assertNotIn("authoringPreview.Restore", weather)
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
@@ -4890,11 +4757,14 @@ class TerrainMaterialWiring(unittest.TestCase):
                 self.assertIn(f"vs_out.PropVariation = {variation};", source)
                 self.assertIn("flat vec3 PropStory;", fragment_interface)
                 self.assertIn("flat vec4 PropMarks;", fragment_interface)
+                self.assertIn("flat vec2 PropFire;", fragment_interface)
                 instanced = name == "instanced_mesh.vert"
-                story = "aPropStory" if instanced else "vec3(0.0)"
-                marks = "vec4(aPropMarks, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                story = "aPropStory.xyz" if instanced else "vec3(0.0)"
+                marks = "vec4(aPropStory.w, aPropMarks.xy, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                fire = "aPropMarks.zw" if instanced else "vec2(0.0)"
                 self.assertIn(f"vs_out.PropStory = {story};", source)
                 self.assertIn(f"vs_out.PropMarks = {marks};", source)
+                self.assertIn(f"vs_out.PropFire = {fire};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -5003,94 +4873,27 @@ class TerrainMaterialWiring(unittest.TestCase):
             guarded = block(settings, "if (terrain_anisotropy_supported)")
             self.assertIn("GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy", guarded)
 
-class PhotoEnvironmentWiring(unittest.TestCase):
-    def test_exposure_release_is_independent_of_time_capture_pins_and_pause(self):
-        overlays = read(CLIENT / "app/DebugOverlays.cpp")
-        capture = compact(block(overlays, "void UpdatePhotoCapture("))
-        self.assertIn("app.hud.photoExposure.Apply( renderPipeline, "
-                      "Luminumbra::Rendering::ManualExposureMultiplier(app.hud.photoMode.lens));",
-                      capture)
-        self.assertNotIn("set_exposure_override(", capture)
-        context = block(read(CLIENT / "app/ClientAppContext.h"), "struct HudState")
-        self.assertIn("PhotoExposureOverride photoExposure;", context)
-        update = block(overlays, "void UpdatePhotoEnvironment(")
-        release = "app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);"
-        self.assertIn(release, update)
-        self.assertNotIn("if (", update.split(release, 1)[0])
-        self.assertLess(update.index(release), update.index("if (!photo_active || capture_pinned)"))
-        self.assertNotIn("set_exposure_override(", update)
-        self.assertNotIn("photoExposure =", update)
-        self.assertIn("const bool photo_active = playerController && "
-                      "playerController->photo_mode_active();", compact(update))
-        hud = compact(block(overlays, "void UpdatePhotoModeAndHud("))
-        self.assertIn("app.hud.photoMode.active = playerController->photo_mode_active();", hud)
-        self.assertNotIn("capture_pinned", hud)
-        exposure = block(read(CLIENT / "app/PhotoEnvironment.h"), "class PhotoExposureOverride")
-        self.assertIn("bool applied_ = false;", exposure)
-        self.assertNotIn("time_active", exposure)
-        apply = block(exposure, "void Apply(")
-        self.assertIn("pipeline.set_exposure_override(multiplier);", apply)
-        self.assertIn("applied_ = true;", apply)
-        release_body = block(exposure, "void ReleaseIfInactive(")
-        guard = re.search(r"if\s*\(([^()]*)\)", release_body).group(1)
-        self.assertIn("return;", block(release_body, "if ("))
-        self.assertIn("pipeline.set_exposure_override(-1.0f);", release_body)
-        self.assertIn("applied_ = false;", release_body)
-        for active in (False, True):
-            for applied in (False, True):
-                with self.subTest(active=active, applied=applied):
-                    self.assertEqual(cpp_expression(guard, photo_mode_active=active, applied_=applied),
-                                     active or not applied)
+class FreeCameraWiring(unittest.TestCase):
+    def test_player_view_is_shown_for_the_update_and_detached_again_for_drawing(self):
+        loop = block(read(CLIENT / "main_client.cpp"), "while (!glfwWindowShouldClose(window))")
+        show = loop.index("g_app.hud.freeCamera.ShowPlayer(*g_camera);")
+        apply = loop.index("UpdateFreeCamera(")
+        self.assertLess(show, apply)
+        self.assertLess(apply, loop.index("UpdateFoliageScatter(", apply))
+        self.assertLess(apply, loop.index("renderPipeline.render_frame(", apply))
 
-    def test_photo_selection_follows_live_defaults_and_precedes_pins_and_render(self):
-        main = read(CLIENT / "main_client.cpp")
-        release = main.index("renderPipeline.set_time_of_day_hold(false);")
-        weather_release = main.index("g_app.hud.photoWeather.Restore(renderPipeline);")
-        loop = block(main, "while (!glfwWindowShouldClose(window))")
-        before_restore = loop.split("g_app.hud.photoWeather.Restore(renderPipeline);", 1)[0]
-        self.assertNotIn("if (", before_restore)
-        self.assertLess(weather_release, main.index("GameState currentState ="))
-        self.assertLess(weather_release, main.index("RenderMenuScreens("))
-        weather_writer_guard = "if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather))"
-        self.assertLess(weather_release, main.index(weather_writer_guard))
-        self.assertNotIn("photoWeather.Restore", block(main, weather_writer_guard))
-        photo = main.index("UpdatePhotoEnvironment(")
-        for live in ("renderPipeline.set_world_clock(gameSession->GetWorldClock());",
-                     "renderPipeline.set_time_of_day_tick(sim_tick);",
-                     "renderPipeline.set_weather_state(weather_state);"):
-            self.assertLess(release, main.index(live))
-            self.assertLess(weather_release, main.index(live))
-            self.assertLess(main.index(live), photo)
-        for pin in ("scenario_runner->onPreRenderCapturePins();",
-                    "renderPipeline.set_time_of_day(Luminumbra::BenchmarkPose::kTimeOfDay);",
-                    "renderPipeline.set_weather(wt, g_app.capture.scene_weather_intensity);",
-                    "scenario_runner->onPreRenderFoliage()"):
-            self.assertLess(photo, main.index(pin))
-        self.assertLess(photo, main.index("renderPipeline.render_frame(", photo))
+    def test_free_camera_look_never_reaches_the_player(self):
+        callbacks = read(CLIENT / "app/InputCallbacks.cpp")
+        mouse = block(callbacks, "void mouse_callback(")
+        free = block(mouse, "if (owner == InputOwner::FreeCamera)")
+        self.assertIn("app.hud.freeCamera.Look(*camera, xoffset, yoffset);", free)
+        self.assertIn("return;", free)
+        self.assertLess(mouse.index("if (owner == InputOwner::FreeCamera)"),
+                        mouse.index("if (bindings.localBody)"))
 
-    def test_photo_capture_has_no_late_environment_writers(self):
-        overlays = read(CLIENT / "app/DebugOverlays.cpp")
-        capture = block(overlays, "void UpdatePhotoCapture(")
-        for setter in ("set_weather(", "set_time_of_day(", "set_time_of_day_hold(",
-                       "consume_tod_nudge()", "consume_weather_cycle()"):
-            self.assertNotIn(setter, capture)
-        update = block(overlays, "void UpdatePhotoEnvironment(")
-        self.assertIn("SelectPhotoEnvironment(live, photo, photo_active, capture_pinned)", update)
-        self.assertIn("renderPipeline.set_time_of_day(selected.time_of_day);",
-                      block(update, "if (selected.time_active)"))
-        self.assertIn("app.hud.photoWeather.Apply(renderPipeline, selected.weather, selected.intensity);",
-                      block(update, "if (selected.weather_active)"))
-
-    def test_weather_snapshot_survives_photo_selection_reset(self):
-        context = block(read(CLIENT / "app/ClientAppContext.h"), "struct HudState")
-        self.assertIn("PhotoWeatherOverride photoWeather;", context)
-        update = block(read(CLIENT / "app/DebugOverlays.cpp"), "void UpdatePhotoEnvironment(")
-        self.assertIn("photo = {};", update)
-        self.assertNotIn("photoWeather =", update)
-
-    def test_all_capture_modes_disable_photo_overrides(self):
+    def test_all_capture_modes_pin_the_environment(self):
         main = compact(read(CLIENT / "main_client.cpp"))
-        guard = re.search(r"const bool photo_capture_pinned = ([^;]+);", main).group(1)
+        guard = re.search(r"const bool environment_pinned = ([^;]+);", main).group(1)
         flags = ("scenario_config.active()", "g_rb_active", "g_app.capture.timelapse_frames",
                  "g_app.capture.scene_active", "g_app.capture.frame_scan_active",
                  "g_app.capture.render_parity_active", "g_app.capture.survey_active",
@@ -5103,6 +4906,28 @@ class PhotoEnvironmentWiring(unittest.TestCase):
                 inputs = dict(defaults)
                 inputs[flag] = not inputs[flag]
                 self.assertTrue(cpp_expression(guard, **inputs))
+        self.assertIn("if (!environment_pinned && !g_app.hud.freeCamera.active() && ", main)
+
+    def test_preview_weather_is_restored_before_live_writers_and_menus(self):
+        main = read(CLIENT / "main_client.cpp")
+        preview = block(main, "struct AuthoringPreview")
+        self.assertIn("weather.Restore(", preview)
+        loop = block(main, "while (!glfwWindowShouldClose(window))")
+        restore = loop.index("authoringPreview.Restore(renderPipeline);")
+        for later in ("GameState currentState =", "RenderMenuScreens(",
+                      "renderPipeline.set_time_of_day_hold(false);",
+                      "renderPipeline.set_world_clock(gameSession->GetWorldClock());",
+                      "renderPipeline.set_time_of_day_tick(sim_tick);",
+                      "renderPipeline.set_weather_state(weather_state);",
+                      "authoringPreview.Apply(renderPipeline, authoring.Preview());"):
+            with self.subTest(later=later):
+                self.assertLess(restore, loop.index(later))
+        apply = loop.index("authoringPreview.Apply(renderPipeline, authoring.Preview());")
+        for pin in ("scenario_runner->onPreRenderCapturePins();",
+                    "renderPipeline.set_time_of_day(Luminumbra::BenchmarkPose::kTimeOfDay);",
+                    "renderPipeline.set_weather(wt, g_app.capture.scene_weather_intensity);"):
+            with self.subTest(pin=pin):
+                self.assertLess(apply, loop.index(pin))
 
 
 class TemporalSweepRuntimeWiring(unittest.TestCase):
@@ -5717,7 +5542,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "3accb87fa960df721ecd524af6ddf569e11b66595e96f04b68507c5a7a979eae")
+                         "b0d22aa4af604ff60d8828abaf02aae6da5033a034b12a61db7e952828a95605")
         host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
         draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
@@ -5920,7 +5745,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
             consumer = block(source, marker)
             # Both consumers render through the validating RenderAtlas with the
             # pipeline's own tree materials.
-            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid)", consumer)
+            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid, rp.canopy())", consumer)
             self.assertIn("if (!ra.ok)", consumer)
             self.assertNotIn("glGetTexImage", consumer)
         materials = block(source, "TreeBakeMaterials TreeMaterials(const RenderPipeline& rp)")
@@ -6040,7 +5865,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
 
 class ComparisonAtmosphereWiring(unittest.TestCase):
     def test_capture_weather_uses_final_overlay_inputs_for_direct_snow(self):
-        # Direct pins retain the previous driven payload so photo mode can restore it.
+        # Direct pins retain the previous driven payload so a preview can restore it.
         # Both receipts must follow the overlay and native verdict at observation time.
         for file, prefix in (("CaptureManifestLive.cpp", "pipeline."), ("TerrainCoverageCapture.cpp", "")):
             with self.subTest(file=file):
@@ -6833,6 +6658,32 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         "u_shadowTint", "u_highlightTint", "u_splitToneStrength"):
             self.assertIn(f'"{uniform}"', helper)
 
+    def test_lighting_requests_reach_the_passes_that_draw_them(self):
+        self.assertEqual(self.lighting.count("ambient *= u_ambientLook;"), 1)
+        rendering = CLIENT / "rendering"
+        lighting = compact(read(rendering / "passes/LightingPass.cpp"))
+        self.assertIn("ctx.static_studio ? RuntimeLighting::kUnit : ctx.lighting.ambient", lighting)
+        post = compact(read(rendering / "passes/PostPass.h"))
+        self.assertIn('{"u_bloomGain", bloom ? look.bloom_intensity : 0.f}', post)
+        self.assertIn('{"u_exposure", presented_exposure(ctx) * look.exposure_scale}', post)
+        # Sky and haze divide this out, so the bias would cancel if it were here.
+        self.assertNotIn("exposure_scale", block(
+            read(rendering / "passes/PostPass.h"), "static float presented_exposure("))
+        pipeline = read(rendering / "RenderPipeline.cpp")
+        flat = compact(pipeline)
+        self.assertIn("refresh_runtime_lighting();", block(pipeline, "void RenderPipeline::prepare_frame("))
+        self.assertIn("ctx.lighting = m_runtime_lighting;", flat)
+        self.assertIn("ctx.lighting = m_frame_lighting_ctx.lighting;", flat)
+        self.assertIn("atmo.inscatter_strength * m_runtime_lighting.scatter_scale", flat)
+        for reader in ("ctx.volumetric_quality = drawn_volumetric_quality(); ctx.sun",
+                       "facts.froxels_enabled = drawn_volumetric_quality() > 0",
+                       "set_froxel_input(drawn_volumetric_quality(),"):
+            self.assertIn(reader, flat)
+        gather = compact(block(pipeline, "std::size_t RenderPipeline::gather_lights("))
+        append = gather.index("AppendSubmittedLights(m_light_submissions->accepted()")
+        self.assertLess(append, gather.index("m_light_submissions->reset_frame();"))
+        self.assertLess(append, gather.index("GatherFramePointLights("))
+
     def test_gbuffer_finish_codec_preserves_legacy_channels(self):
         static = read(ROOT / "res/shaders/static_asset.frag")
         self.assertIn('#include "gbuffer_finish.glsl"', static)
@@ -6888,9 +6739,65 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x5275941418c4d8e0)
+                         0xd0dbf88d2f4d69ed)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x7a966ebb20b6b510)
+                         0x37883d9993af396c)
+
+    def test_ground_contact_runs_on_solid_props_only(self):
+        pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+        stage = block(pipeline, "void RenderPipeline::execute_stage_gbuffer(")
+        self.assertLess(stage.index("prepare_ground_contact(camera);"), stage.index("make_gbuffer_context("))
+        prepare = block(pipeline, "void RenderPipeline::prepare_ground_contact(")
+        self.assertIn("!m_far_world_paired &&", prepare)
+        self.assertLess(prepare.index("m_scene_textures.bind_ground_patch();"), prepare.rindex("contact = {"))
+        passes = ROOT / "src/luminumbra_client/rendering/passes"
+        instanced = block(read(passes / "GBufferPass.cpp"), "void UploadStaticFrameUniforms(")
+        self.assertIn("UploadGroundContact(*shader, ctx.surface_weather, kInstancedContactBand);", instanced)
+        self.assertEqual(read(passes / "GBufferPass.cpp").count("UploadGroundContact("), 1,
+                         "terrain and creatures must not take on a soil skirt")
+        self.assertIn("UploadGroundContact(", read(passes / "StaticDrawPass.cpp"))
+        shader = read(ROOT / "res/shaders/g_buffer.frag")
+        self.assertRegex(shader, r"if \(u_alphaTest == 0 &&\s+propContact\(")
+
+    def test_grain_is_set_on_every_solid_static_draw(self):
+        source = read(ROOT / "src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp")
+        solid = source[source.index("const LibraryObject* bound = nullptr;"):]
+        solid = solid[:solid.index("++batch.stats.draws;")]
+        # Unconditional, so one draw's grain never carries over to the next.
+        self.assertRegex(solid, r"\n        grain_parameters\(program, grain\);\n        submit\(batch,")
+        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("grain_parameters("))
+        restore = block(source, "~GlState()")
+        self.assertIn("GL_TEXTURE0 + grain_unit", restore)
+
+    def test_creature_coat_is_set_on_every_skinned_draw(self):
+        client = ROOT / "src/luminumbra_client"
+        skinned = block(read(client / "rendering/passes/GBufferPass.cpp"),
+                        "void GBufferPass::geometry_pass_skinned_meshes(")
+        # Unconditional, so one creature's coat never carries over to the next.
+        self.assertRegex(skinned, r"\n            shader->setVec4\(\s*\"u_coat\",")
+        self.assertLess(skinned.index('"u_coat"'), skinned.index("encoder.draw_skinned("))
+        for path in ("main_client.cpp", "core/scenarios/CreatureSliceSmoke.cpp",
+                     "core/scenarios/SkinnedMeshVisualSmoke.cpp"):
+            source = read(client / path)
+            self.assertEqual(source.count("tintB ="), source.count("coatStrength = coat.strength;"), path)
+        # A coat must not cost the creature its settled snow or change its occlusion.
+        lighting = read(ROOT / "res/shaders/lighting_pass.frag")
+        self.assertIn("if (tag > 0.5 && finish.kind != COATED && !leaf) return;", lighting)
+        self.assertIn("if (u_snowCover > 0.001 && MaterialID != 200u)\n"
+                      "        settleSnow(authoredSurface.a,", lighting)
+        self.assertIn("if (authored && finish.kind != COATED) ao *=", lighting)
+
+    def test_live_prop_fire_reaches_cached_instances(self):
+        source = read(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")
+        refresh = block(source, "void GBufferPass::refresh_prop_fire(")
+        self.assertIn("ApplyPropFire(cp.surface, registry, cp.entity, cp.authored_state);", refresh)
+        self.assertRegex(source, r"prepare_static_props\([^;]*;[^{}]*(?:\{[^{}]*)?refresh_prop_fire\(registry\);")
+        # The cache reuses slots, so a slot is recorded with its entry and leaves with it.
+        self.assertRegex(source, r"m_staticPropSlots\.emplace\(entity, index\);"
+                                 r"\s+if \(cp\.live_fire\)\s+m_fireProps\.push_back\(index\);")
+        removed = block(source, "void GBufferPass::remove_static_prop(")
+        self.assertRegex(removed, r"if \(cp\.live_fire\)\s+std::erase\(m_fireProps, slot\);\s+cp = \{\};")
+        self.assertIn("m_fireProps.clear();", block(source, "void GBufferPass::clear_static_prop_cache("))
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -8302,7 +8209,11 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("m_shadow_pass->set_tree_casters_enabled("
                       "TreeCastersForPreset(resolved.base_preset))", settings)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
-        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions\(\).empty\(\)\)")
+        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, "
+                         r"!m_gbuffer_pass->shadow_caster_positions\(\).empty\(\) \|\| "
+                         r"m_gbuffer_pass->has_authored_casters\(\)\)")
+        self.assertRegex(compact(stage), r"prepare_authored_casters\( ?shadow_ctx.frozen_replay \? "
+                         r"nullptr : m_authored_draws.get\(\), camera.Position\)")
         context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
         self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
@@ -8366,6 +8277,13 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("request_mesh(", body)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        # Animals use the same pass, preset gate and near cascades.
+        creatures = stage.index("prepare_creature_casters(")
+        self.assertLess(creatures, stage.index("m_shadow_pass->execute("))
+        self.assertIn("m_shadow_pass->tree_casters_enabled()", stage[creatures:creatures + 300])
+        self.assertIn("shadow_input.creature_casters = m_gbuffer_pass.get();", stage)
+        self.assertIn("m_gbuffer_pass->init_skinned_mesh(m_root_path, true);",
+                      block(pipeline, "bool RenderPipeline::startup("))
         native = read(ROOT / "test/rendering/pass_context_test.cpp")
         for name in ("ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps",
                      "ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations",
@@ -8592,12 +8510,13 @@ class SweepCameraInputWiring(unittest.TestCase):
         refresh = block(callbacks, "void RefreshInputOwnership(")
         changed = block(refresh, "if (b.router->SetOwnership(ownership))")
         self.assertIn("app.input.firstMouse = true;", changed)
-        self.assertIn("player->ClearQueuedLiveInput();", changed)
+        # The changed revision closes the body's gate, which drops queued input.
+        self.assertLess(refresh.index(changed), refresh.index("b.localBody->OnGate(gate);"))
         for signature in ("void mouse_callback(", "void scroll_callback("):
             callback = compact(block(callbacks, signature))
             owner = ("const auto owner = bindings.router ? bindings.router->PointerOwner() : "
                      "InputOwner::Gameplay;")
-            gate = "if (owner != InputOwner::Gameplay && owner != InputOwner::PhotoTools) return;"
+            gate = "if (owner != InputOwner::Gameplay && owner != InputOwner::FreeCamera) return;"
             self.assertIn(owner, callback)
             self.assertIn(gate, callback)
             self.assertLess(callback.index(owner), callback.index(gate))
@@ -8605,8 +8524,12 @@ class SweepCameraInputWiring(unittest.TestCase):
         router = read(CLIENT / "app/UiInputRouter.cpp")
         self.assertIn("return m_gameplayInputHeld ? InputOwner::Unfocused : Owner();",
                       compact(block(router, "InputOwner UiInputRouter::PointerOwner(")))
-        self.assertIn("g_playerController->SetLiveInputGate(", loop)
-        self.assertIn("uiInputRouter.GameplayKeyAllowed(key)", loop)
+        # The body takes key events only through its gate, which a held input closes.
+        self.assertIn("return !m_gameplayInputHeld && Owner() == InputOwner::Gameplay;",
+                      compact(block(router, "bool UiInputRouter::GameplayAllowed(")))
+        self.assertIn("const auto gate = Input::MakeGamepadGate(*b.router);", refresh)
+        gate_header = read(CLIENT / "input/GamepadGate.h")
+        self.assertIn("router.GameplayAllowed()", block(gate_header, "MakeGamepadGate("))
 
 
 class ScenarioGeometryMaskWiringTests(unittest.TestCase):

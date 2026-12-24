@@ -703,11 +703,11 @@ Next action: Retain bounded recipe revision/refusal and undo fixtures; qualify g
 
 **Evaluated foliage authoring and LOD refusal**
 
-Preserve evaluated assignments and supported instance identity, declare UV/material behavior, and refuse unsafe topology reduction while retaining accepted Tree Small 02 content.
+Preserve evaluated assignments and supported instance identity, declare UV/material behavior, and refuse unsafe topology reduction while keeping every leaf surface of accepted trees.
 
 Origin: added. Parents: B02, B07, G01, G03. Priority: P2. Execution: **not_captured**. Approval: **pending**.
 
-Fixture: Evaluated foliage assignment/instance validation and unsafe LOD reduction refusal subsets are implemented. Full matched native source/target fixtures remain missing; preserve UV/material behavior and accepted Tree Small 02 content.
+Fixture: Evaluated foliage assignment/instance validation and unsafe LOD reduction refusal subsets are implemented. Full matched native source/target fixtures remain missing; preserve UV/material behavior.
 
 Source links:
 
@@ -737,7 +737,7 @@ Capture: **missing**. Implementation and a reproducible installed/native capture
 
 Acceptance checks:
 
-- Preserve evaluated assignments and supported instance identity, declare UV/material behavior, and refuse unsafe topology reduction while retaining accepted Tree Small 02 content.
+- Preserve evaluated assignments and supported instance identity, declare UV/material behavior, and refuse unsafe topology reduction while keeping every leaf surface of accepted trees.
 - Meet the shared packet contract for every required variant and parent mapping.
 
 Source reconciliation at `6b5f955d928bc6c443fc79cc0ac4a06a38765b55`: Evaluated-foliage assignment/instance validation and unsafe LOD reduction refusal subsets are implemented. Full native source/target packets, graph fidelity and visual approval remain outstanding; accepted tree packs are retained.

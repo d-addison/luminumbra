@@ -538,9 +538,55 @@ that the leaf is empty. Cleanup has a five-second bound. Treat any error or
 supervisor crash as a stop condition. Quarantine the instance and verify the
 leaf and replay state before reuse. There is no alternate launch path.
 
+#### The service bridge
+
+`tools/ci/self_hosted_bridge.py` is the source of those assignments. It runs
+unprivileged as the policy's `source_uid` under a host service manager and reads
+everything from the GitHub REST API of `d-addison/luminumbra`, with no proxy and
+no redirect. It trusts no event file, checkout or job environment.
+
+1. It reads the `LUM_SELF_HOSTED` repository variable. Unless it is `true`, the
+   bridge reads nothing else and offers nothing.
+2. It considers only queued jobs of same-repository `push` and `pull_request`
+   runs whose labels are exactly `self-hosted`, `linux` and the configured
+   `lum-` label. Fork runs are dropped before their jobs are read. No workflow
+   requests that label.
+3. A push is admitted only while the named branch still points at the run's
+   commit, so tags are refused. A pull request must be open, mergeable, unmoved
+   and have its head and base in this repository.
+4. It derives the job UUID from the run, attempt and job numbers, so the replay
+   store also covers bridge restarts.
+5. It connects to the root-owned supervisor socket, sends one frame and keeps
+   the connection open. The switch going off, a cancelled or timed-out job, or
+   any API failure closes it, which cancels the worker.
+
+The pull request execution revision is the merge commit GitHub reports when the
+bridge reads it, which can differ from the one the run was created with if the
+base branch has moved since. The adapter must check out exactly the dispatched
+revision.
+
+The configuration is a root-owned strict JSON file:
+
+```json
+{
+  "socket": "/run/lum-ci/admission.sock",
+  "token": "/etc/lum-ci/github.token",
+  "label": "lum-linux",
+  "poll_seconds": 30
+}
+```
+
+Run it as `python3 -I -B -S self_hosted_bridge.py /etc/lum-ci/bridge.json` from
+the reviewed root-owned copies. The token file must be root-owned, readable by
+the source group only and hold a fine-grained token for this one repository with
+read access to Actions, Contents, Pull requests and Variables, and nothing more.
+The host's socket unit must own the socket as root, let only the source group
+connect, and start one supervisor per connection (`Accept=yes`) with the accepted
+socket as standard input and output and errors sent to the journal.
+
 #### Host policy and read-only qualification
 
-Use reviewed root-owned copies of all three Python files, a protected absolute
+Use reviewed root-owned copies of all four Python files, a protected absolute
 interpreter, isolated Python with `-I -B -S`, a clean service environment and
 a fixed absolute policy argument outside all job directories. Never start the
 privileged interpreter from a checkout, shell hook or workflow. The host must
@@ -596,7 +642,8 @@ credentials, actual migration or cleanup.
 
 #### Evidence required before routing
 
-1. Review and pin the service bridge and stdin-compatible worker, disable
+1. Review and pin the service bridge, provide and pin a stdin-compatible worker
+   adapter (the repository has none), disable
    unreviewed updates, and verify the only launch path on an isolated candidate.
    Confirm the bridge authenticates assignments and cancellation and that the
    adapter binds the admitted identity to the exact job before any preparation.
@@ -612,9 +659,10 @@ credentials, actual migration or cleanup.
    tampering and concurrent instances. Verify real privilege drop, sealed input,
    empty cgroups and complete reaping without affecting another instance.
 4. Submit the evidence for owner review in a separate routing change. Keep the
-   switch off pending explicit approval. The offline `SelfHostedAdmissionContract`
-   and `SelfHostedListenerContract` suites model privileged account transitions
-   and cgroup controls. They do not qualify an installation.
+   switch off pending explicit approval. The offline `SelfHostedAdmissionContract`,
+   `SelfHostedListenerContract` and `SelfHostedBridgeContract` suites model the
+   GitHub API, privileged account transitions and cgroup controls. They do not
+   qualify an installation.
 
 ### Hosted validation and required checks
 

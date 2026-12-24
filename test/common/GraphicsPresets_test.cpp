@@ -631,7 +631,7 @@ TEST(GraphicsPresets, SystemsOverridesPreserveRecoveryAndRefuseSavingOriginal) {
     })");
     WriteText(systems_file.Path(), R"({
         "sim":{"water_high_res":{"enabled":false}},
-        "render":{"moonlight":{"enabled":false,"params":{"strength":0.25,"color":[0.1,0.2,0.3]}}},
+        "render":{"moonlight":{"enabled":false,"params":{"color":[0.1,0.2,0.3]}}},
         "user":{"video":{"fov":100,"render_scale":0.5,"vsync":true,"frame_cap":60}}
     })");
     const std::string documents[]{
@@ -669,7 +669,7 @@ TEST(GraphicsPresets, SystemsOverridesPreserveRecoveryAndRefuseSavingOriginal) {
             }
             EXPECT_FALSE(config.enabled(SysKey::SimWaterHighRes));
             EXPECT_FALSE(config.enabled(SysKey::RenderMoonlight));
-            EXPECT_FLOAT_EQ(config.param(SysParam::MoonlightStrength, -1.0f), 0.25f);
+            EXPECT_FLOAT_EQ(config.param3(SysParam::MoonlightColor, glm::vec3(0.0f)).r, 0.1f);
             EXPECT_EQ(config.param3(SysParam::MoonlightColor, glm::vec3(-1.0f)),
                       glm::vec3(0.1f, 0.2f, 0.3f));
             EXPECT_FLOAT_EQ(config.param(SysParam::CircadianAmplitude, 1.0f), 1.0f);

@@ -1,0 +1,25 @@
+{
+  "schema": "luminumbra.distant_policy.v1",
+  "creature_species": {
+    "ashen_corvid": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 4,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    },
+    "grovestrider": {
+      "coarse_need_rate_ppm": 0,
+      "coarse_travel_m_per_cadence": 4,
+      "promote_distance_m": 256,
+      "lifespan_cadences": 0,
+      "reproduce_cadences": 0
+    }
+  },
+  "population": {
+    "max_creatures": 64,
+    "max_per_species": 32,
+    "max_per_region": 8,
+    "founders": ["grovestrider", "grovestrider", "ashen_corvid"]
+  }
+}

@@ -6,6 +6,7 @@
 #include "../containers/ContainerPersistence.h"
 #include "../core/IntegerPrimitives.h"
 #include "../persistence/DestructionPersistence.h"
+#include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SavedInputLimits.h"
 #include "../persistence/SimulationPendingState.h"
@@ -43,6 +44,7 @@ constexpr std::string_view kMagic = "LUMRCP";
 constexpr std::size_t kMaxAnchors = Systems::PhysicsSystem::kSimulationOwnerBudget;
 constexpr std::size_t kMaxObservers = 65536;
 constexpr std::size_t kMaxInputs = 5u * 1024u * 1024u;
+constexpr std::size_t kMaxModules = 64;
 
 void RequireCheckpoint(bool ok, std::string_view message) {
     if (!ok)
@@ -160,7 +162,7 @@ private:
 // Empty optional members are framed too, so a failed owner cannot shift slots.
 struct CheckpointMembers {
     std::string metadata, ledger, plants, creatures, ground, fields, energy, pending, containers,
-        traces;
+        traces, explored;
 };
 struct CheckpointMemberSlot {
     const char* path;
@@ -187,7 +189,8 @@ constexpr CheckpointMemberSlot kMembers[] = {
     {Containers::kContainerStatePath,
      &CheckpointMembers::containers,
      Containers::kMaxPersistedBytes},
-    {P::kTraceFieldStatePath, &CheckpointMembers::traces, P::kMaxTraceFieldBytes}};
+    {P::kTraceFieldStatePath, &CheckpointMembers::traces, P::kMaxTraceFieldBytes},
+    {P::kExploredAreaPath, &CheckpointMembers::explored, P::kMaxExploredAreaBytes}};
 
 void CaptureCheckpointEntities(GameSession& host,
                                CheckpointMembers& members,
@@ -377,6 +380,7 @@ struct RuntimeCheckpoint::FrozenRuntime {
     CheckpointChunks chunks;
     std::vector<ChunkID> residents;
     std::map<ChunkID, std::vector<float>> rest_levels;
+    std::vector<std::pair<ModuleSlot, std::string>> modules;
     std::vector<IVec3> cold;
     fs::path directory;
     bool indexed = false;
@@ -414,9 +418,21 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
                   4);
     config.number(static_cast<std::uint32_t>(session.m_waterSystem->sim_resolution()), 4);
     config.number(session.SimulationHostIntegrationEnabled(), 1);
+    // Only a world with kit rocks adds a value, so every other fingerprint stays the same.
+    if (const auto rocks = session.RockKitDigest(); rocks != 0)
+        config.number(rocks, 8);
     config.number(session.m_authorityProfile.elapsed_consumers, 1);
     config.number(std::bit_cast<std::uint64_t>(session.GetSimulationClock().tick_rate_hz()));
     return config.finish();
+}
+
+std::uint64_t RuntimeCheckpoint::Fingerprint(const GameSession& session) {
+    std::vector<std::string> ignored;
+    std::string text = Configuration(session);
+    for (const auto& slot : Modules(session, ignored))
+        text +=
+            slot.owner + '\n' + std::to_string(slot.codec.version) + '\n' + slot.schedule + '\n';
+    return CheckpointDigest(text);
 }
 
 std::unique_ptr<RuntimeCheckpoint>
@@ -551,6 +567,8 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         members.traces = state.runtime.trace_fields;
         charge(members.traces.size() + state.runtime.trace_fields.size() +
                state.runtime.containers.size());
+        members.explored = P::SerializeExploredAreas(host.m_exploredAreas);
+        charge(members.explored.size());
         for (const auto& slot : kMembers) {
             const auto& member = members.*slot.value;
             RequireCheckpoint(member.size() <= slot.limit && (!slot.mandatory || !member.empty()),
@@ -584,6 +602,15 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         inputs.field(frames.finish());
         state.inputs = inputs.finish();
         charge(state.inputs.size());
+        for (auto& slot : Modules(host, report.not_captured)) {
+            RequireCheckpoint(state.modules.size() < kMaxModules, "Checkpoint module limit");
+            std::string bytes;
+            RequireCheckpoint(slot.codec.capture(slot.codec.state, bytes) &&
+                                  bytes.size() <= slot.codec.max_bytes,
+                              "Checkpoint module capture refused: " + slot.owner);
+            charge(bytes.size());
+            state.modules.emplace_back(std::move(slot), std::move(bytes));
+        }
         state.captured_bytes = report.captured_bytes;
         return checkpoint;
     } catch (const std::exception& error) {
@@ -688,6 +715,13 @@ bool RuntimeCheckpoint::Encode(std::string& output,
             writer.number(rest.size(), 4);
             for (const auto level : rest)
                 writer.number(std::bit_cast<std::uint32_t>(level), 4);
+        }
+        writer.number(state.modules.size(), 4);
+        for (const auto& [slot, value] : state.modules) {
+            writer.field(slot.owner);
+            writer.number(slot.codec.version, 4);
+            writer.field(slot.schedule);
+            writer.field(value);
         }
         auto bytes = writer.finish(true);
         check();
@@ -803,7 +837,6 @@ void RestoreWaterLevels(CheckpointReader& input,
             RequireCheckpoint(std::isfinite(level), "Nonfinite checkpoint water level");
         }
     }
-    input.end();
 }
 } // namespace
 
@@ -915,6 +948,23 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                               Boundary(receiver) && Configuration(receiver) == config,
                           "Checkpoint tick or owner mismatch");
         RestoreWaterLevels(input, receiver, report);
+        auto modules = Modules(receiver, report.not_captured);
+        RequireCheckpoint(input.count(kMaxModules) == modules.size(),
+                          "Checkpoint module roster mismatch");
+        for (const auto& slot : modules) {
+            const auto& codec = slot.codec;
+            RequireCheckpoint(input.field(Commands::Registry::MaxModuleName) == slot.owner,
+                              "Checkpoint module roster mismatch");
+            RequireCheckpoint(input.number(4) == codec.version && input.field(64) == slot.schedule,
+                              "Incompatible checkpoint module: " + slot.owner);
+            const auto value = input.field(codec.max_bytes);
+            report.captured_bytes += value.size();
+            std::string checked;
+            RequireCheckpoint(codec.restore(codec.state, value) &&
+                                  codec.capture(codec.state, checked) && checked == value,
+                              "Checkpoint module restore refused: " + slot.owner);
+        }
+        input.end();
         receiver.m_replicatedSimulationAnchors = std::move(anchors);
         receiver.m_pendingLocalSimulationAnchor = local;
         receiver.m_traceMoverPrevious = std::move(observers);
@@ -959,6 +1009,44 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
         report.error = "Unknown checkpoint restore failure";
     }
     return nullptr;
+}
+
+RuntimeCheckpointSource::RuntimeCheckpointSource(GameSession& host, RuntimeCheckpointLimits limits)
+    : m_host(host)
+    , m_limits(limits) {}
+
+RuntimeCheckpointSource::~RuntimeCheckpointSource() = default;
+
+Net::JoinWork RuntimeCheckpointSource::Retry() {
+    if (++m_failures < kTries)
+        return Net::JoinWork::Pending;
+    m_failures = 0;
+    return Net::JoinWork::Failed;
+}
+
+Net::JoinWork RuntimeCheckpointSource::Poll(Net::JoinCheckpoint& output) {
+    if (m_frozen) {
+        if (!m_done.load(std::memory_order_acquire))
+            return Net::JoinWork::Pending;
+        m_worker.join();
+        m_frozen.reset();
+        if (!m_encoded)
+            return Retry();
+        m_failures = 0;
+        output = {m_report.tick, std::make_shared<const std::string>(std::move(m_bytes))};
+        m_bytes = {};
+        return Net::JoinWork::Ready;
+    }
+    m_report = {};
+    m_frozen = RuntimeCheckpoint::Capture(m_host, m_report, m_limits);
+    if (!m_frozen)
+        return Retry();
+    m_done.store(false, std::memory_order_relaxed);
+    m_worker = std::jthread([this](const std::stop_token& stop) {
+        m_encoded = m_frozen->Encode(m_bytes, m_report, stop);
+        m_done.store(true, std::memory_order_release);
+    });
+    return Net::JoinWork::Pending;
 }
 
 } // namespace Luminumbra::world

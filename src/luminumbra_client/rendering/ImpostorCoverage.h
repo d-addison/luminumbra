@@ -15,10 +15,11 @@ inline constexpr double kImpostorEmptyCoverage = 0.002;
 inline constexpr int kImpostorMaxAtlasSide = 8192;
 inline constexpr int kImpostorMaxGrid = 16;
 
-// "<name>/<version>" of the pinned tree pack. The application installs the verified pin's id
-// once at startup, before any tree content loads; mesh keys and the atlas name follow it.
+// "<name>/<version>" of the trees in use. The engine's generated trees are the default. A kit
+// that replaces them may install its own id before any tree content loads; mesh keys and the
+// atlas name follow it.
 inline std::string& TreeImpostorAtlasNameSlot() {
-    static std::string name = "tree-small-02/1.0.0";
+    static std::string name = "generated/1";
     return name;
 }
 inline void SetTreeImpostorAtlasName(std::string name) {
@@ -28,7 +29,12 @@ inline const std::string& TreeImpostorAtlasName() {
     return TreeImpostorAtlasNameSlot();
 }
 inline std::string TreeMeshPrefix() {
-    return "game-assets/" + TreeImpostorAtlasName() + "/data/models/trees/tree_small_02_";
+    return "trees/" + TreeImpostorAtlasName() + "/";
+}
+// The mesh keys of one named canopy. A prop under TreeMeshPrefix() shows any bound
+// canopy, chosen by its site; a prop under this prefix always shows this one.
+inline std::string CanopyVariantPrefix(const std::string& part) {
+    return "canopy/" + part + "/";
 }
 
 enum class ImpostorCoverageState {

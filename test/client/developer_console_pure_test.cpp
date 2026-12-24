@@ -100,6 +100,103 @@ TEST_F(ConsoleFixture, CompleteInventoryDefaultsBindingsAndUnavailableRows) {
     EXPECT_TRUE(console.Submit("widgets").message.find("ui.debugger") != std::string::npos);
 }
 
+TEST(DeveloperWidgets, ModuleQuotaRejectsBindingsAtomically) {
+    DeveloperBindings bindings;
+    DeveloperWidgetRegistry widgets(bindings);
+    WidgetDef def;
+    def.id = "game";
+    EXPECT_FALSE(widgets.RegisterForModule("", def));
+    for (std::size_t i = 0; i < DeveloperWidgetRegistry::kModuleQuota; ++i) {
+        def.id = "game." + std::to_string(i);
+        ASSERT_TRUE(widgets.RegisterForModule("game", def));
+    }
+    def.id = "overflow";
+    def.shortcuts = {{"custom.effect", KeyChord{300, 0}}};
+    EXPECT_FALSE(widgets.RegisterForModule("game", def));
+    EXPECT_FALSE(bindings.Contains("custom.effect"));
+    ASSERT_TRUE(widgets.RegisterForModule("other", def));
+    EXPECT_TRUE(bindings.Contains("custom.effect"));
+    EXPECT_TRUE(widgets.UnregisterModule("game"));
+    EXPECT_TRUE(widgets.Find("overflow"));
+    EXPECT_FALSE(bindings.Contains("game.0"));
+    WidgetDef replacement;
+    replacement.id = "replacement";
+    EXPECT_TRUE(widgets.RegisterForModule("game", replacement));
+    EXPECT_TRUE(widgets.UnregisterModule("other"));
+    EXPECT_FALSE(bindings.Contains("custom.effect"));
+}
+
+TEST(DeveloperWidgets, UnloadOpenPanelDropsBindingsFocusHistoryAndCallbacks) {
+    DeveloperConsole console;
+    int closes = 0;
+    auto life = std::make_shared<int>(0);
+    std::weak_ptr<int> borrowed = life;
+    WidgetDef def;
+    def.id = "sample.panel";
+    def.default_visible = true;
+    def.default_binding = KeyChord{301, 0};
+    def.visibility_changed = [&](bool open) {
+        EXPECT_FALSE(console.UnloadModule("sample"));
+        closes += open ? 0 : 1;
+    };
+    def.draw = [&, life](DeveloperFrameAdapter&) {
+        ++*life;
+        EXPECT_FALSE(console.UnloadModule("sample"));
+    };
+    ASSERT_TRUE(console.Widgets().RegisterForModule("sample", std::move(def)));
+    life.reset();
+    console.Initialize({});
+    auto& widgets = console.Widgets();
+    ASSERT_TRUE(widgets.SetLayout("sample.panel", {120, 80, 640, 480, true}));
+    widgets.ParameterFilter("sample.panel").front() = 'x';
+    Luminumbra::Client::UI::Value current = false;
+    ASSERT_TRUE(widgets.History("sample.panel").Set({"flag", "Flag", false}, current, true));
+    ASSERT_FALSE(widgets.History("sample.panel").Empty());
+    console.BeginRebind("sample.panel");
+    ASSERT_TRUE(console.IsCapturing());
+    ASSERT_NE(console.HelpText().find("sample.panel"), std::string::npos);
+    DeveloperFrameAdapter frame;
+    widgets.DrawVisible(frame, Presentation::ConsolePanel);
+    ASSERT_FALSE(borrowed.expired());
+    EXPECT_EQ(*borrowed.lock(), 1);
+    EXPECT_TRUE(widgets.HasInteractivePanel());
+    ASSERT_TRUE(console.UnloadModule("sample"));
+    EXPECT_TRUE(borrowed.expired());
+    EXPECT_EQ(closes, 1);
+    EXPECT_FALSE(widgets.HasInteractivePanel());
+    EXPECT_FALSE(widgets.Layout("sample.panel"));
+    EXPECT_TRUE(widgets.History("sample.panel").Empty());
+    EXPECT_EQ(widgets.ParameterFilter("sample.panel").front(), '\0');
+    EXPECT_FALSE(console.IsCapturing());
+    EXPECT_FALSE(console.Bindings().Contains("sample.panel"));
+    EXPECT_FALSE(console.InvokeAction("sample.panel").success);
+    EXPECT_FALSE(console.Submit("widget show sample.panel").success);
+    EXPECT_EQ(console.HelpText().find("sample.panel"), std::string::npos);
+    EXPECT_TRUE(widgets.Visible("perf.hud"));
+    widgets.DrawVisible(frame, Presentation::ConsolePanel);
+    console.Shutdown();
+    EXPECT_EQ(closes, 1);
+}
+
+TEST(DeveloperCommands, BundleModesRequireExplicitPrivateConsent) {
+    DeveloperConsole console;
+    DeveloperHost host;
+    std::vector<BundleMode> requests;
+    host.queue_bundle = [&](BundleMode mode) {
+        requests.push_back(mode);
+        return CommandResult{};
+    };
+    console.Initialize(std::move(host), {});
+    EXPECT_FALSE(console.Submit("capture bundle true").success);
+    EXPECT_FALSE(console.Submit("capture bundle private extra").success);
+    EXPECT_TRUE(requests.empty());
+    ASSERT_TRUE(console.Submit("capture bundle").success);
+    ASSERT_TRUE(console.Submit("capture.bundle private").success);
+    ASSERT_TRUE(console.Submit("capture bundle private-renderdoc").success);
+    EXPECT_EQ(requests,
+              (std::vector{BundleMode::Public, BundleMode::Private, BundleMode::PrivateRenderDoc}));
+}
+
 TEST(DeveloperWidgets, DuplicateSealIndependentVisibilityAndDeferredDrawMutations) {
     DeveloperBindings bindings;
     DeveloperWidgetRegistry widgets(bindings);
@@ -261,21 +358,21 @@ TEST_F(ConsoleFixture, RebindUnbindResetAndPersistenceFailureRetry) {
 TEST(DeveloperBindings, ScopeConflictsReservationsAndPressOnly) {
     DeveloperBindings bindings;
     ASSERT_TRUE(bindings.Register({"game", KeyChord{91, 0}, Gameplay}));
-    ASSERT_TRUE(bindings.Register({"photo", KeyChord{93, 0}, Photo}));
+    ASSERT_TRUE(bindings.Register({"camera", KeyChord{93, 0}, FreeCamera}));
     EXPECT_FALSE(bindings.Register({"game", std::nullopt, Gameplay}));
-    bindings.Reserve({256, 0}, Global | Gameplay | Photo, "Escape");
+    bindings.Reserve({256, 0}, Global | Gameplay | FreeCamera, "Escape");
     bindings.Reserve({300, 0}, Gameplay, "gameplay");
-    bindings.Reserve({300, 4}, Global | Gameplay | Photo, "window");
+    bindings.Reserve({300, 4}, Global | Gameplay | FreeCamera, "window");
     std::string error;
-    EXPECT_TRUE(bindings.Rebind("photo", KeyChord{91, 0}, error));
+    EXPECT_TRUE(bindings.Rebind("camera", KeyChord{91, 0}, error));
     EXPECT_FALSE(bindings.Rebind("game", KeyChord{256, 0}, error));
     EXPECT_FALSE(bindings.Rebind("game", KeyChord{300, 0}, error));
-    EXPECT_FALSE(bindings.Rebind("photo", KeyChord{300, 4}, error));
-    EXPECT_TRUE(bindings.Rebind("photo", KeyChord{300, 0}, error));
+    EXPECT_FALSE(bindings.Rebind("camera", KeyChord{300, 4}, error));
+    EXPECT_TRUE(bindings.Rebind("camera", KeyChord{300, 0}, error));
     EXPECT_FALSE(bindings.Match({91, 0}, 2, Gameplay));
     EXPECT_FALSE(bindings.Match({91, 0}, 0, Gameplay));
     EXPECT_EQ(bindings.Match({91, 0}, 1, Gameplay), "game");
-    EXPECT_EQ(bindings.Match({300, 0}, 1, Photo), "photo");
+    EXPECT_EQ(bindings.Match({300, 0}, 1, FreeCamera), "camera");
     bindings.external_conflict = [](KeyChord chord, unsigned) {
         return chord.key == 301 ? "current gameplay key" : "";
     };
@@ -410,23 +507,24 @@ TEST_F(ConsoleFixture, TextButtonsAndBindingsDispatchTheSameOperation) {
 }
 
 TEST_F(ConsoleFixture, HelpListsScopesForDefaultReboundAndUnboundTimeShortcuts) {
-    const auto expect_help =
-        [&](const std::string& slower, const std::string& faster, const std::string& reset) {
-            for (const auto& help : {console.HelpText(),
-                                     console.Submit("help").message,
-                                     console.Submit("bindings").message}) {
-                EXPECT_NE(help.find("time.slower = " + slower + " (scopes: gameplay)\n"),
-                          std::string::npos);
-                EXPECT_NE(help.find("time.faster = " + faster + " (scopes: gameplay)\n"),
-                          std::string::npos);
-                EXPECT_NE(help.find("time.reset = " + reset + " (scopes: gameplay, photo mode)\n"),
-                          std::string::npos);
-                EXPECT_NE(help.find("console.toggle = F1 (scopes: global, gameplay, photo mode)\n"),
-                          std::string::npos);
-                EXPECT_NE(help.find("perf.hud = Unbound (scopes: global, gameplay, photo mode)\n"),
-                          std::string::npos);
-            }
-        };
+    const auto expect_help = [&](const std::string& slower,
+                                 const std::string& faster,
+                                 const std::string& reset) {
+        for (const auto& help : {console.HelpText(),
+                                 console.Submit("help").message,
+                                 console.Submit("bindings").message}) {
+            EXPECT_NE(help.find("time.slower = " + slower + " (scopes: gameplay)\n"),
+                      std::string::npos);
+            EXPECT_NE(help.find("time.faster = " + faster + " (scopes: gameplay)\n"),
+                      std::string::npos);
+            EXPECT_NE(help.find("time.reset = " + reset + " (scopes: gameplay, free camera)\n"),
+                      std::string::npos);
+            EXPECT_NE(help.find("console.toggle = F1 (scopes: global, gameplay, free camera)\n"),
+                      std::string::npos);
+            EXPECT_NE(help.find("perf.hud = Unbound (scopes: global, gameplay, free camera)\n"),
+                      std::string::npos);
+        }
+    };
     expect_help("[", "]", "\\");
     ASSERT_TRUE(console.Submit("bind time.slower Ctrl+A").success);
     ASSERT_TRUE(console.Submit("bind time.faster Ctrl+B").success);
@@ -1640,14 +1738,14 @@ TEST(DeveloperRouting, CaptureToggleEscapePriorityRepeatAndUnicodeDelivery) {
     EXPECT_EQ(router.Key(65, 1, false, false), KeyRoute::RmlUi);
 }
 
-TEST(DeveloperRouting, ApertureCollisionAndPressVersusRepeat) {
+TEST(DeveloperRouting, TimeKeysStayWithGameplayAndPressVersusRepeat) {
     DeveloperConsole console;
     console.Initialize({});
-    EXPECT_FALSE(console.Bindings().Match({91, 0}, 1, Photo));
-    EXPECT_FALSE(console.Bindings().Match({93, 0}, 1, Photo));
+    EXPECT_FALSE(console.Bindings().Match({91, 0}, 1, FreeCamera));
+    EXPECT_FALSE(console.Bindings().Match({93, 0}, 1, FreeCamera));
     EXPECT_TRUE(console.Bindings().Match({91, 0}, 1, Gameplay));
     EXPECT_TRUE(console.Bindings().Match({93, 0}, 1, Gameplay));
-    EXPECT_TRUE(console.Bindings().Match({92, 0}, 1, Photo));
+    EXPECT_TRUE(console.Bindings().Match({92, 0}, 1, FreeCamera));
     EXPECT_FALSE(console.Bindings().Match({91, 0}, 2, Gameplay));
     UiInputRouter router;
     router.SetOwnership(World());
@@ -1655,29 +1753,24 @@ TEST(DeveloperRouting, ApertureCollisionAndPressVersusRepeat) {
     EXPECT_EQ(router.Key(91, 2, false, false), KeyRoute::Gameplay);
 }
 
-TEST_F(ConsoleFixture, PhotoModeInvokesResetReboundToFreedApertureKey) {
-    // LensApertureDown has moved from '[' to F2; aperture up remains on ']'.
-    console.Bindings().external_conflict = [](KeyChord chord, unsigned scopes) {
-        return (scopes & Photo) && (chord.key == 291 || chord.key == 93)
-                   ? std::string("Conflicts with gameplay aperture")
-                   : std::string{};
-    };
+TEST_F(ConsoleFixture, FreeCameraInvokesAReboundReset) {
     std::string error;
     ASSERT_TRUE(console.Bindings().Rebind("time.slower", std::nullopt, error));
     ASSERT_TRUE(console.Bindings().Rebind("time.reset", KeyChord{91, 0}, error));
     console.Bindings().Validate();
-    EXPECT_FALSE(console.Bindings().Match({93, 0}, 1, Photo));
-    const auto shortcut = console.Bindings().Match({91, 0}, 1, Photo);
+    EXPECT_FALSE(console.Bindings().Match({93, 0}, 1, FreeCamera))
+        << "time.faster is gameplay only";
+    const auto shortcut = console.Bindings().Match({91, 0}, 1, FreeCamera);
     ASSERT_EQ(shortcut, std::optional<std::string>("time.reset"));
     UiInputRouter router;
     router.SetOwnership(World());
-    ASSERT_EQ(DispatchDeveloperKey(&console, &router, 91, 1, 0, Photo),
+    ASSERT_EQ(DispatchDeveloperKey(&console, &router, 91, 1, 0, FreeCamera),
               KeyRoute::DeveloperShortcut);
     EXPECT_EQ(effects, 1);
     EXPECT_EQ(last_effect, "time reset");
     EXPECT_EQ(router.Character('['), InputOwner::Unfocused);
-    EXPECT_FALSE(console.Bindings().Match({91, 0}, 2, Photo));
-    EXPECT_EQ(DispatchDeveloperKey(&console, &router, 91, 2, 0, Photo), KeyRoute::Ignore);
+    EXPECT_FALSE(console.Bindings().Match({91, 0}, 2, FreeCamera));
+    EXPECT_EQ(DispatchDeveloperKey(&console, &router, 91, 2, 0, FreeCamera), KeyRoute::Ignore);
     EXPECT_EQ(effects, 1);
 }
 

@@ -1,6 +1,9 @@
 #pragma once
 
+#include "../EffectAnchors.h"
 #include "../FallFrame.h"
+#include "../ImpactSurface.h"
+#include "../ParticleQuota.h"
 #include "../RenderContext.h"
 #include "../RenderFrameTypes.h"
 #include "../RenderResourceRegistry.h"
@@ -10,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <glm/glm.hpp>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -132,7 +136,16 @@ public:
         float streak_aspect = 1.0f;
         bool impact_splash = false;
         float impact_plane_y = 0.0f;
+        // Dust that only scatters scene light, like the ambient motes, instead of
+        // glowing by itself. Needs the ambient motes emitter to be registered.
+        bool lit_dust = false;
         bool loaded = false;
+    };
+
+    // One instance prepared outside the pool, with its previous world position.
+    struct EffectInstance {
+        InstanceRecord record{};
+        HistoryRecord history{};
     };
 
     // Sim-deterministic emitter descriptor: the snapshot surface for the gate.
@@ -224,6 +237,18 @@ public:
     static constexpr uint32_t kInvalidEmitter = 0xFFFFFFFFu;
     uint32_t add_emitter(const std::filesystem::path& json_path, const glm::vec3& world_origin);
     void clear_emitters();
+    // Seeds the spawn pattern of every present and later emitter from the world,
+    // so equal worlds and time steps produce equal frames. Repeating the same
+    // seed is a no-op. Without it emitters keep the fixed fallback stream.
+    void set_world_seed(uint64_t world_seed);
+    // Replaces the host instances drawn by the next update() and by that update
+    // only, so an effect that stops submitting cannot leave stale instances.
+    // Lit dust (rotation -128) needs the ambient motes emitter to be registered.
+    void set_effect_instances(std::span<const EffectInstance> instances);
+    // Live population and refusals per category for the most recent update.
+    const ParticleQuotaTelemetry& quota_telemetry() const {
+        return m_quota;
+    }
     // Remove the previous world's waterfall spray and its live particles,
     // preserving other emitters and their particle/template indices.
     void clear_waterfall_spray();
@@ -259,6 +284,11 @@ public:
                            float rain_intensity,
                            float snow_intensity);
 
+    // While live weather rains, keeps the splash template registered and follows
+    // the ground and water around the camera, so drops land and splash there
+    // instead of at the authored impact plane. Call after set_precipitation.
+    void follow_rain_ground(const glm::vec3& camera_position, const ImpactSurface::Sampler& sample);
+
     // registers a SPLASH emitter (a zero-spawn-rate burst template)
     // that impact_splash particles trigger when they reach the impact plane. The
     // emitter's spawn_rate is forced to 0 so it produces nothing on its own --
@@ -282,6 +312,26 @@ public:
 
     // The camera selection can change independently of the baked descriptors.
     void bind_waterfall_frame(std::span<const Falls::Spray> selected);
+
+    // Emitters at the frame's selected anchors, most important first. An anchor
+    // that is missing or does not fit retires with its particles; a kept one
+    // follows its parent. Live waterfall spray takes its share of the budget
+    // first. Anchored particles use the ambient quota, biome anchors by biome.
+    static constexpr std::size_t kMaxPlaceEmitters = 64; // spray sites and anchors
+    // Idle emitters are reused, so the pool holds one extra per emitter file.
+    static constexpr std::size_t kMaxAnchorFiles = 16;
+    static constexpr std::size_t kAnchorPool = kMaxPlaceEmitters + kMaxAnchorFiles;
+    struct AnchorStats {
+        std::size_t bound = 0;
+        std::size_t retired = 0;
+        std::size_t refused_budget = 0; // more anchors than place emitters
+        std::size_t refused_file = 0;   // unreadable file, or too many files
+    };
+    void bind_effect_anchors(const std::filesystem::path& particle_data_root,
+                             std::span<const EffectAnchor> ranked);
+    const AnchorStats& anchor_stats() const { // of the latest bind
+        return m_anchor_stats;
+    }
 
     // Site identity travels with the emitter through spray compaction. Unbound
     // standalone emitters retain their authored intensity; missing bound sites
@@ -358,7 +408,12 @@ private:
         float authored_rise = 0.0f;
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
+        ParticleCategory category = ParticleCategory::Authored;
+        AmbientScope ambient_scope = kEveryBiome;
         std::size_t waterfall_site = kInvalidEmitter;
+        bool anchor_pool = false;  // owned by bind_effect_anchors
+        bool anchor_bound = false; // `anchor` is live
+        EffectAnchor anchor;
     };
 
     // Render-only particle (motion state lives here, NEVER snapshotted).
@@ -371,14 +426,31 @@ private:
         uint32_t emitter_index = 0;
         bool alive = false;
         bool has_prev_pos = false;
+        ParticleCategory category = ParticleCategory::Authored;
+        AmbientScope ambient_scope = kEveryBiome; // used by the ambient category
     };
 
+    // Index of an idle pool emitter that now runs the anchor's file, or
+    // kMaxEmitters.
+    std::size_t acquire_anchor_emitter(const std::filesystem::path& root,
+                                       const EffectAnchor& anchor);
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
     void retire_switched_precipitation();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.
-    void spawn_splash_burst(const glm::vec3& world_pos, int count, ActiveEmitter& splash_template);
+    void spawn_splash_burst(const glm::vec3& world_pos,
+                            int count,
+                            ActiveEmitter& splash_template,
+                            ParticleCategory category);
+    // Takes the slot of the next new particle, or kMaxInstances with a recorded
+    // refusal of `remaining` particles when the category or the biome has no room.
+    std::size_t claim_slot(ParticleCategory category,
+                           uint32_t remaining,
+                           AmbientScope ambient_scope = kEveryBiome);
+    void release_slot(std::size_t slot);
+    void append_effect_instances(InstanceRecord* records, HistoryRecord* history);
+    void report_new_refusals();
 
     std::unique_ptr<Shader> m_shader;
     std::unique_ptr<Shader> m_geometry_shader;
@@ -398,12 +470,24 @@ private:
     std::size_t m_ring_head = 0; // next write slot
     std::size_t m_live_count = 0;
 
+    ParticleQuotaTelemetry m_quota;
+    std::array<bool, static_cast<std::size_t>(ParticleCategory::Count)> m_refusal_reported{};
+    std::vector<EffectInstance> m_effect_instances;
+    bool m_world_seeded = false;
+    uint64_t m_world_seed = 0;
+
     // Per-frame instance count actually written to the mapping.
     std::size_t m_frame_instance_count = 0;
     uint32_t m_next_emitter_id = 0;
     std::size_t m_ambient_emitter_index = kMaxEmitters;
     std::array<uint32_t, 2> m_precip_emitters{kInvalidEmitter, kInvalidEmitter};
     std::array<bool, 2> m_precip_load_attempted{};
+    std::filesystem::path m_precip_root;
+    bool m_splash_load_attempted = false;
+    ImpactSurface m_rain_ground;
+    std::map<std::string, EmitterData> m_anchor_files; // not loaded = unreadable
+    AnchorStats m_anchor_stats;
+    bool m_anchor_refusal_reported = false;
 
     // per-frame wind velocity (render-only) + splash template index.
     glm::vec3 m_wind_velocity{0.0f};

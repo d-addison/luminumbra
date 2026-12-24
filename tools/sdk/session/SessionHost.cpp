@@ -4,6 +4,7 @@
 #include "core/JobSystem.h"
 #include "persistence/WorldSaveService.h"
 #include "world/GameSession.h"
+#include "world/RockSites.h"
 
 #include <stdexcept>
 
@@ -23,6 +24,9 @@ struct SessionHost::Impl {
         const auto root = Luminumbra::Filesystem::AbsolutePath(paths.content_root);
         game.SetRootPath((root / "").string());
         game.SetSaveRootPath(Luminumbra::Filesystem::AbsolutePath(paths.save_root));
+        game.SetRockFieldSource(
+            Luminumbra::World::WorldRockFields(Luminumbra::World::InstalledRockShapes(root)));
+        game.SetRockKitRequired(true);
     }
 };
 

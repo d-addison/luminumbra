@@ -40,8 +40,10 @@
 // selector, CTest name and job id. The synthetic exchange in NativeRecoveryController.* drives
 // the fixture in this process and can only ever be diagnostic.
 //
-// Scope: the Linux/POSIX model only. Windows guests are a named follow-up; their seams are
-// the lane check in RunLabPhase and the host identity below, neither exercised here.
+// The host is Linux; the guest is the Linux model or a disposable Windows guest (binding lanes
+// windows-msvc and windows-ucrt64). A Windows cell also needs its red control: the same cut on
+// the same guest with a deliberately broken commit point, refused, before a request is written.
+// The self-tests cover both with synthetic guests; only a lab run is evidence.
 
 #include "native_recovery_fixture.h"
 
@@ -88,6 +90,7 @@ constexpr const char* kBindingVariable = "LUMINUMBRA_RECOVERY_LAB_BINDING";
 constexpr std::string_view kBindingSchema = "luminumbra.recovery_lab_binding.v1";
 constexpr std::string_view kRequestSchema = "luminumbra.recovery_lab_request.v1";
 constexpr std::string_view kReceiptSchema = "luminumbra.recovery_lab_receipt.v1";
+constexpr std::string_view kRedControlSchema = "luminumbra.recovery_lab_red_control.v1";
 constexpr std::string_view kVerdictSchema = "luminumbra.recovery_lab_host_verdict.v1";
 
 // Parse bounds shared with the evidence reader.
@@ -264,6 +267,11 @@ std::string Canonical(const Json& document) {
 // Binding, host identity and request
 // ---------------------------------------------------------------------------------------
 
+// The host always runs on Linux; the lane names the toolchain of the guest it drives.
+bool IsWindowsLane(std::string_view lane) {
+    return lane == "windows-msvc" || lane == "windows-ucrt64";
+}
+
 struct Binding {
     std::string binding_class; // "lab" or "synthetic"
     std::string plan_digest;
@@ -275,22 +283,29 @@ struct Binding {
     std::string storage_fingerprint;
     std::string controller_id;
     fs::path exchange;
+    // Windows lanes only: where the red controls are, and the digest of this cell's record.
+    fs::path red_control;
+    std::string red_control_sha256;
 };
 
 std::optional<Binding> LoadBinding(const fs::path& file, std::string& reason) {
     const auto bytes = ReadBounded(file, kMaxJsonBytes);
     const auto document = bytes ? ParseStrict(*bytes) : std::nullopt;
-    const std::vector<std::string> keys{"schema",
-                                        "class",
-                                        "plan_digest",
-                                        "lane",
-                                        "candidate",
-                                        "exchange",
-                                        "guest_id",
-                                        "guest_executable_sha256",
-                                        "volume_id",
-                                        "storage_fingerprint",
-                                        "controller_id"};
+    const bool windows =
+        document && document->is_object() && IsWindowsLane(Text(*document, "lane"));
+    std::vector<std::string> keys{"schema",
+                                  "class",
+                                  "plan_digest",
+                                  "lane",
+                                  "candidate",
+                                  "exchange",
+                                  "guest_id",
+                                  "guest_executable_sha256",
+                                  "volume_id",
+                                  "storage_fingerprint",
+                                  "controller_id"};
+    if (windows)
+        keys.emplace_back("red_control");
     if (!document || !HasExactKeys(*document, keys) ||
         Text(*document, "schema") != kBindingSchema) {
         reason = "malformed-binding";
@@ -323,6 +338,18 @@ std::optional<Binding> LoadBinding(const fs::path& file, std::string& reason) {
         reason = "malformed-binding";
         return std::nullopt;
     }
+    if (windows) {
+        binding.red_control = fs::path(Text(*document, "red_control"));
+        if (!binding.red_control.is_absolute()) {
+            reason = "malformed-binding";
+            return std::nullopt;
+        }
+        // As the guest's --identify reports it: "ntfs:" and the volume GUID.
+        if (!binding.volume_id.starts_with("ntfs:") || !IsHex(binding.volume_id.substr(5), 32)) {
+            reason = "volume-not-ntfs";
+            return std::nullopt;
+        }
+    }
     return binding;
 }
 
@@ -333,7 +360,7 @@ struct HostIdentity {
 
 std::optional<HostIdentity> ReadHostIdentity(std::string& reason) {
 #if defined(_WIN32)
-    // Windows seam: the module path and boot identity of a Windows host are a follow-up.
+    // Windows guests are driven from a Linux host; a Windows host is not supported.
     reason = "windows-guest-seam";
     return std::nullopt;
 #else
@@ -374,22 +401,24 @@ std::string RequestBytes(const Binding& binding,
                          const HostIdentity& host,
                          const Cell& cell,
                          const std::string& nonce) {
-    const Json document{{"schema", kRequestSchema},
-                        {"binding_class", binding.binding_class},
-                        {"plan_digest", binding.plan_digest},
-                        {"lane", binding.lane},
-                        {"nonce", nonce},
-                        {"case", Fixture::CaseName(cell.id)},
-                        {"mechanism", MechanismName(cell.mechanism)},
-                        {"cut_step", Fixture::Definition(cell.id).cut_step},
-                        {"candidate", binding.candidate},
-                        {"controller_id", binding.controller_id},
-                        {"host_executable_sha256", host.executable_sha256},
-                        {"host_boot_id", host.boot_id},
-                        {"guest_executable_sha256", binding.guest_executable_sha256},
-                        {"guest_id", binding.guest_id},
-                        {"volume_id", binding.volume_id},
-                        {"storage_fingerprint", binding.storage_fingerprint}};
+    Json document{{"schema", kRequestSchema},
+                  {"binding_class", binding.binding_class},
+                  {"plan_digest", binding.plan_digest},
+                  {"lane", binding.lane},
+                  {"nonce", nonce},
+                  {"case", Fixture::CaseName(cell.id)},
+                  {"mechanism", MechanismName(cell.mechanism)},
+                  {"cut_step", Fixture::Definition(cell.id).cut_step},
+                  {"candidate", binding.candidate},
+                  {"controller_id", binding.controller_id},
+                  {"host_executable_sha256", host.executable_sha256},
+                  {"host_boot_id", host.boot_id},
+                  {"guest_executable_sha256", binding.guest_executable_sha256},
+                  {"guest_id", binding.guest_id},
+                  {"volume_id", binding.volume_id},
+                  {"storage_fingerprint", binding.storage_fingerprint}};
+    if (IsWindowsLane(binding.lane))
+        document["red_control_sha256"] = binding.red_control_sha256;
     return Canonical(document);
 }
 
@@ -447,7 +476,8 @@ std::optional<Request> LoadRequest(const Binding& binding,
 // Receipts
 // ---------------------------------------------------------------------------------------
 
-std::vector<std::string> ReceiptKeys(std::size_t index, Mechanism mechanism) {
+std::vector<std::string>
+ReceiptKeys(std::size_t index, Mechanism mechanism, std::string_view lane) {
     std::vector<std::string> keys{"schema",
                                   "stage",
                                   "seq",
@@ -464,6 +494,8 @@ std::vector<std::string> ReceiptKeys(std::size_t index, Mechanism mechanism) {
     switch (index) {
         case kReady:
             add({"guest_executable_sha256", "prepare_exit"});
+            if (IsWindowsLane(lane))
+                add({"guest_toolchain"});
             break;
         case kCut:
             add({"cut_step", "guest_pid", "hold"});
@@ -513,6 +545,10 @@ void CheckControllerLog(const Exchange& exchange, const Json& reference, Reasons
     }
     if (log->find(exchange.request.nonce) == std::string::npos)
         AddReason(reasons, "controller-log-unbound");
+    // Windows itself records at the next boot that it went down without a shutdown.
+    if (IsWindowsLane(exchange.binding.lane) &&
+        log->find("Kernel-Power 41 record ") == std::string::npos)
+        AddReason(reasons, "unexpected-shutdown-unproven");
 }
 
 void CheckStage(const Exchange& exchange,
@@ -530,6 +566,9 @@ void CheckStage(const Exchange& exchange,
                 AddReason(reasons, "guest-executable-mismatch");
             if (!IntegerEquals(receipt, "prepare_exit", 0))
                 AddReason(reasons, "nonzero-exit:" + stage);
+            if (IsWindowsLane(exchange.binding.lane) &&
+                Text(receipt, "guest_toolchain") != exchange.binding.lane)
+                AddReason(reasons, "wrong-guest-toolchain");
             break;
         case kCut: {
             const auto pid = receipt.find("guest_pid");
@@ -635,7 +674,9 @@ void CheckReceipts(const Exchange& exchange, Reasons& reasons) {
         }
         const auto bytes = ReadBounded(path, kMaxJsonBytes);
         auto document = bytes ? ParseStrict(*bytes) : std::nullopt;
-        if (!document || !HasExactKeys(*document, ReceiptKeys(index, exchange.cell.mechanism)) ||
+        if (!document ||
+            !HasExactKeys(*document,
+                          ReceiptKeys(index, exchange.cell.mechanism, exchange.binding.lane)) ||
             Text(*document, "schema") != kReceiptSchema || !IsField(Text(*document, "boot_id"))) {
             AddReason(reasons, "malformed-receipt:" + stage);
             continue;
@@ -733,6 +774,18 @@ bool Materialize(const Fixture::TreeImage& image, const fs::path& root) {
     return true;
 }
 
+// Re-derives the pending journal from the interrupted bytes; nothing when they cannot be laid out.
+std::optional<bool> PendingFromImage(const Fixture::TreeImage& interrupted) {
+    const auto scratch =
+        Luminumbra::TestSupport::CreateUniqueTempDirectory("native_recovery_inspect_");
+    const auto volume = scratch / "volume";
+    const bool materialized = Materialize(interrupted, volume);
+    const bool pending = materialized && Luminumbra::Persistence::journal_pending(volume);
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    return materialized ? std::optional<bool>(pending) : std::nullopt;
+}
+
 void CheckTrace(const Exchange& exchange, Reasons& reasons) {
     const auto& definition = Fixture::Definition(exchange.cell.id);
     const auto fault = exchange.cell.mechanism == Mechanism::InjectedFault;
@@ -787,23 +840,137 @@ void CheckTrace(const Exchange& exchange, Reasons& reasons) {
         return;
     }
     // Re-derive the pending journal from the interrupted bytes instead of trusting a flag.
-    const auto scratch =
-        Luminumbra::TestSupport::CreateUniqueTempDirectory("native_recovery_inspect_");
-    const auto volume = scratch / "volume";
-    const bool materialized = Materialize(interrupted, volume);
-    const bool pending = materialized && Luminumbra::Persistence::journal_pending(volume);
-    std::error_code ec;
-    fs::remove_all(scratch, ec);
-    if (!materialized) {
+    const auto pending = PendingFromImage(interrupted);
+    if (!pending.has_value()) {
         AddReason(reasons, "trace-image");
         return;
     }
     if (const auto reason = Fixture::CheckInterruptedPreconditions(
-            exchange.cell.id, before, interrupted, oracle, pending);
+            exchange.cell.id, before, interrupted, oracle, *pending);
         !reason.empty())
         AddReason(reasons, reason);
     if (!Fixture::CompareWithOracle(oracle, after).empty())
         AddReason(reasons, "after-differs-from-oracle");
+}
+
+// ---------------------------------------------------------------------------------------
+// Red control (Windows lanes): the same cell, interrupted the same way on the same guest and
+// volume, but with its commit point deliberately broken, must have been refused first.
+// ---------------------------------------------------------------------------------------
+
+bool RedControlRecordMatches(const Binding& binding,
+                             const HostIdentity& host,
+                             const Cell& cell,
+                             const Json& record) {
+    const std::vector<std::pair<const char*, std::string>> fields{
+        {"schema", std::string(kRedControlSchema)},
+        {"case", std::string(Fixture::CaseName(cell.id))},
+        {"mechanism", std::string(MechanismName(cell.mechanism))},
+        {"plan_digest", binding.plan_digest},
+        {"lane", binding.lane},
+        {"candidate", binding.candidate},
+        {"guest_id", binding.guest_id},
+        {"guest_executable_sha256", binding.guest_executable_sha256},
+        {"volume_id", binding.volume_id},
+        {"storage_fingerprint", binding.storage_fingerprint},
+        {"controller_id", binding.controller_id},
+        {"inspect_reason", std::string(Fixture::kBrokenCommitPointReason)}};
+    std::vector<std::string> keys{"boot_before", "boot_after", "inspect_exit", "trace_sha256"};
+    for (const auto& [key, value] : fields)
+        keys.emplace_back(key);
+    if (!HasExactKeys(record, keys) || !IntegerEquals(record, "inspect_exit", 1))
+        return false;
+    for (const auto& [key, value] : fields)
+        if (Text(record, key) != value)
+            return false;
+    const auto before = Text(record, "boot_before");
+    const auto after = Text(record, "boot_after");
+    return IsField(before) && IsField(after) && before != host.boot_id && after != host.boot_id &&
+           (before != after) == (cell.mechanism == Mechanism::AbruptVmReset);
+}
+
+bool RedControlTraceIsRed(const Cell& cell, const fs::path& root) {
+    const auto& definition = Fixture::Definition(cell.id);
+    const auto lines = ReadTrace(root / "external-trace.jsonl");
+    std::vector<std::string> expected{"prepare_started", "oracle_ready", "seeded", "arming"};
+    expected.insert(expected.end(), definition.cut_during_recovery ? 2 : 1, "cut_reached");
+    expected.emplace_back(Fixture::kCommitPointBrokenEvent);
+    if (cell.mechanism == Mechanism::InjectedFault)
+        expected.emplace_back("armed");
+    std::vector<std::string> events;
+    if (lines)
+        for (const auto& line : *lines)
+            events.push_back(line.event);
+    if (events != expected || lines->front().detail != Fixture::CaseName(cell.id))
+        return false;
+    Fixture::TreeImage before;
+    Fixture::TreeImage oracle;
+    Fixture::TreeImage interrupted;
+    std::string error;
+    if (!Fixture::ReadImage(root / "before", before, error) ||
+        !Fixture::ReadImage(root / "oracle" / "image", oracle, error) ||
+        !Fixture::ReadImage(root / "interrupted", interrupted, error))
+        return false;
+    // The refusal is derived again from the bytes, not taken from the record.
+    const auto pending = PendingFromImage(interrupted);
+    return pending.has_value() &&
+           Fixture::CheckInterruptedPreconditions(cell.id, before, interrupted, oracle, *pending) ==
+               Fixture::kBrokenCommitPointReason;
+}
+
+struct RedControl {
+    std::string record;
+    std::string trace;
+};
+
+std::optional<RedControl> ReadRedControl(const Binding& binding,
+                                         const HostIdentity& host,
+                                         const Cell& cell,
+                                         std::string& reason) {
+    const auto root = binding.red_control / CellName(cell);
+    const auto record = ReadBounded(root / "red-control.json", kMaxJsonBytes);
+    if (!record || !TraceWithinBounds(root / "trace")) {
+        reason = "red-control-missing";
+        return std::nullopt;
+    }
+    const auto document = ParseStrict(*record);
+    const auto trace = ReadBounded(root / "trace" / "external-trace.jsonl", kMaxFileBytes);
+    if (!document || !trace || !RedControlRecordMatches(binding, host, cell, *document) ||
+        Text(*document, "trace_sha256") != Sha256Hex(*trace) ||
+        !RedControlTraceIsRed(cell, root / "trace")) {
+        reason = "red-control-not-red";
+        return std::nullopt;
+    }
+    return RedControl{*record, *trace};
+}
+
+// The request of one phase. On a Windows lane the cut phase first demands the red control,
+// binds its digest into the request and keeps a copy beside it; later phases use that copy.
+std::optional<Request> OpenRequest(Binding& binding,
+                                   const HostIdentity& host,
+                                   const Cell& cell,
+                                   const fs::path& directory,
+                                   std::size_t phase,
+                                   std::string& reason) {
+    if (!IsWindowsLane(binding.lane))
+        return phase == 0 ? WriteRequest(binding, host, cell, directory, reason)
+                          : LoadRequest(binding, host, cell, directory, reason);
+    if (phase != 0) {
+        const auto record = ReadBounded(directory / "red-control.json", kMaxJsonBytes);
+        binding.red_control_sha256 = Sha256Hex(record.value_or(std::string()));
+        return LoadRequest(binding, host, cell, directory, reason);
+    }
+    const auto red = ReadRedControl(binding, host, cell, reason);
+    if (!red)
+        return std::nullopt;
+    binding.red_control_sha256 = Sha256Hex(red->record);
+    auto request = WriteRequest(binding, host, cell, directory, reason);
+    if (request && (!AtomicWrite(directory / "red-control.json", red->record) ||
+                    !AtomicWrite(directory / "red-control-trace.jsonl", red->trace))) {
+        reason = "exchange-unwritable";
+        return std::nullopt;
+    }
+    return request;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -922,15 +1089,15 @@ void RunLabPhase(Fixture::Case id, Mechanism mechanism, std::string_view phase_n
                << " is unset; lab cells never fall back to simulation)";
     }
     std::string reason;
-    const auto binding = LoadBinding(fs::path(variable), reason);
+    auto binding = LoadBinding(fs::path(variable), reason);
     if (!binding.has_value()) {
         FAIL() << "blocked: " << reason;
     }
     if (binding->binding_class != "lab") {
         FAIL() << "blocked: binding-not-lab";
     }
-    if (binding->lane != "posix") {
-        FAIL() << "blocked: windows-guest-seam (only the Linux model is qualified)";
+    if (binding->lane != "posix" && !IsWindowsLane(binding->lane)) {
+        FAIL() << "blocked: unknown-lane:" << binding->lane;
     }
     const auto host = ReadHostIdentity(reason);
     if (!host.has_value()) {
@@ -942,8 +1109,7 @@ void RunLabPhase(Fixture::Case id, Mechanism mechanism, std::string_view phase_n
     }
     const Cell cell{id, mechanism};
     const auto directory = binding->exchange / CellName(cell);
-    const auto request = *phase == 0 ? WriteRequest(*binding, *host, cell, directory, reason)
-                                     : LoadRequest(*binding, *host, cell, directory, reason);
+    const auto request = OpenRequest(*binding, *host, cell, directory, *phase, reason);
     if (!request.has_value()) {
         FAIL() << "blocked: " << reason << " (phase " << phase_name << ")";
     }
@@ -968,7 +1134,9 @@ enum class Forgery : std::uint8_t {
     CrossVolumeRetry,       // the retry ran against another volume
     MissingAcknowledgement, // the cut was never acknowledged
     KillAcrossBoots,        // a "kill" that was really a reboot
-    SubstitutedFault        // a kill or reset that is really an in-process fault
+    SubstitutedFault,       // a kill or reset that is really an in-process fault
+    OtherToolchain,         // Windows: the guest was built with the other toolchain
+    NoUnexpectedShutdown    // Windows: the guest never logged that it lost power
 };
 
 struct SyntheticLab {
@@ -977,12 +1145,12 @@ struct SyntheticLab {
     HostIdentity host;
 };
 
-SyntheticLab MakeSyntheticLab() {
+SyntheticLab MakeSyntheticLab(const std::string& lane = "posix") {
     SyntheticLab lab;
     lab.root = Luminumbra::TestSupport::CreateUniqueTempDirectory("native_recovery_lab_");
     lab.binding.binding_class = "synthetic";
     lab.binding.plan_digest = Sha256Hex("synthetic plan");
-    lab.binding.lane = "posix";
+    lab.binding.lane = lane;
     lab.binding.candidate = std::string(40, '0');
     lab.binding.guest_id = "synthetic-guest";
     lab.binding.guest_executable_sha256 = Sha256Hex("synthetic guest executable");
@@ -990,6 +1158,10 @@ SyntheticLab MakeSyntheticLab() {
     lab.binding.storage_fingerprint = "synthetic-storage";
     lab.binding.controller_id = "synthetic-controller";
     lab.binding.exchange = lab.root / "exchange";
+    if (IsWindowsLane(lane)) {
+        lab.binding.volume_id = "ntfs:" + std::string(32, 'a');
+        lab.binding.red_control = lab.root / "red-control";
+    }
     lab.host.executable_sha256 = Sha256Hex("synthetic host executable");
     lab.host.boot_id = "synthetic-host-boot";
     return lab;
@@ -1064,10 +1236,14 @@ void PublishReceipts(const SyntheticLab& lab,
         ASSERT_TRUE(AtomicWrite(receipt_dir / ReceiptName(index), bytes));
         previous = Sha256Hex(bytes);
     };
-    publish(kReady,
-            {{"boot_id", first_boot},
-             {"guest_executable_sha256", lab.binding.guest_executable_sha256},
-             {"prepare_exit", 0}});
+    const bool windows = IsWindowsLane(lab.binding.lane);
+    Json ready{{"boot_id", first_boot},
+               {"guest_executable_sha256", lab.binding.guest_executable_sha256},
+               {"prepare_exit", 0}};
+    if (windows)
+        ready["guest_toolchain"] =
+            forgery == Forgery::OtherToolchain ? std::string("posix") : lab.binding.lane;
+    publish(kReady, ready);
     if (forgery != Forgery::MissingAcknowledgement)
         publish(kCut,
                 {{"boot_id", first_boot},
@@ -1087,8 +1263,10 @@ void PublishReceipts(const SyntheticLab& lab,
     } else {
         if (forgery != Forgery::ResetSameBoot)
             later_boot = second_boot;
-        const auto log = "synthetic controller log\nnonce " + request.nonce + "\nreset " +
-                         first_boot + " -> " + later_boot + "\n";
+        auto log = "synthetic controller log\nnonce " + request.nonce + "\nreset " + first_boot +
+                   " -> " + later_boot + "\n";
+        if (windows && forgery != Forgery::NoUnexpectedShutdown)
+            log += "Kernel-Power 41 record 7\n";
         ASSERT_TRUE(AtomicWrite(directory / "controller.log", log));
         interruption["reset_from_boot"] = first_boot;
         interruption["graceful_shutdown"] = false;
@@ -1112,8 +1290,9 @@ std::optional<Verdict> FollowPhases(const SyntheticLab& lab,
     const auto directory = lab.binding.exchange / CellName(cell);
     for (std::size_t phase = 0; phase < kPhases.size(); ++phase) {
         std::string reason;
+        auto binding = lab.binding;
         auto request = phase == 0 ? std::optional<Request>(written)
-                                  : LoadRequest(lab.binding, lab.host, cell, directory, reason);
+                                  : OpenRequest(binding, lab.host, cell, directory, phase, reason);
         if (!request.has_value()) {
             ADD_FAILURE() << CellName(cell) << " phase " << kPhases[phase].name << ": " << reason;
             return std::nullopt;
@@ -1134,7 +1313,8 @@ std::optional<Request> PrepareSyntheticCell(const SyntheticLab& lab,
                                             const fs::path& receipt_dir) {
     std::string reason;
     const auto directory = lab.binding.exchange / CellName(cell);
-    const auto request = WriteRequest(lab.binding, lab.host, cell, directory, reason);
+    auto binding = lab.binding;
+    const auto request = OpenRequest(binding, lab.host, cell, directory, 0, reason);
     if (!request.has_value()) {
         ADD_FAILURE() << CellName(cell) << ": " << reason;
         return std::nullopt;
@@ -1223,8 +1403,9 @@ ScriptedReset ScheduleReset(const SyntheticLab& lab,
 }
 
 struct LabScope {
-    SyntheticLab lab = MakeSyntheticLab();
-    LabScope() = default;
+    SyntheticLab lab;
+    explicit LabScope(const std::string& lane = "posix")
+        : lab(MakeSyntheticLab(lane)) {}
     LabScope(const LabScope&) = delete;
     LabScope& operator=(const LabScope&) = delete;
     ~LabScope() {
@@ -1414,6 +1595,162 @@ TEST(NativeRecoveryController, LaterPhasesNeverMintANonce) {
     const Cell other{Fixture::Case::AbsentCreate, Mechanism::ProcessTermination};
     EXPECT_FALSE(LoadRequest(lab.binding, lab.host, other, directory, reason).has_value());
     EXPECT_EQ(reason, "request-mismatch");
+}
+
+// Runs the red control in this process and records it as the lab controller would. With a
+// sound commit point it is a control that does not show red.
+void PublishRedControl(const SyntheticLab& lab,
+                       const Cell& cell,
+                       Fixture::CommitPoint commit_point = Fixture::CommitPoint::Broken) {
+    const auto root = lab.binding.red_control / CellName(cell);
+    const Fixture::FixturePaths paths{lab.root / "red-volumes" / CellName(cell), root / "trace"};
+    const auto trace_file = paths.trace / "external-trace.jsonl";
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    Fixture::Errors errors;
+    const auto run = [&](Fixture::Phase phase) {
+        return Fixture::RunPhase(
+            cell.id, phase, Fixture::Interrupt::Fault, commit_point, paths, errors);
+    };
+    ASSERT_TRUE(run(Fixture::Phase::Prepare) && run(Fixture::Phase::Arm)) << Joined(errors);
+    if (cell.mechanism != Mechanism::InjectedFault) {
+        ASSERT_TRUE(DropFinalTraceLine(trace_file));
+    }
+    ASSERT_EQ(run(Fixture::Phase::Inspect), commit_point == Fixture::CommitPoint::Sound);
+    const auto trace = ReadBounded(trace_file, kMaxFileBytes);
+    ASSERT_TRUE(trace.has_value());
+    const bool reset = cell.mechanism == Mechanism::AbruptVmReset;
+    const Json record{{"schema", kRedControlSchema},
+                      {"case", Fixture::CaseName(cell.id)},
+                      {"mechanism", MechanismName(cell.mechanism)},
+                      {"plan_digest", lab.binding.plan_digest},
+                      {"lane", lab.binding.lane},
+                      {"candidate", lab.binding.candidate},
+                      {"guest_id", lab.binding.guest_id},
+                      {"guest_executable_sha256", lab.binding.guest_executable_sha256},
+                      {"volume_id", lab.binding.volume_id},
+                      {"storage_fingerprint", lab.binding.storage_fingerprint},
+                      {"controller_id", lab.binding.controller_id},
+                      {"boot_before", "synthetic-red-boot-1"},
+                      {"boot_after", reset ? "synthetic-red-boot-2" : "synthetic-red-boot-1"},
+                      {"inspect_exit", 1},
+                      {"inspect_reason", Fixture::kBrokenCommitPointReason},
+                      {"trace_sha256", Sha256Hex(*trace)}};
+    ASSERT_TRUE(AtomicWrite(root / "red-control.json", Canonical(record)));
+}
+
+// A Windows cell starts only after its own red control was refused for the right reason.
+TEST(NativeRecoveryController, AWindowsCellNeedsItsRedControlFirst) {
+    const LabScope scope("windows-msvc");
+    const auto& lab = scope.lab;
+    const Cell cell{Fixture::Case::CleanupCommittedJournal, Mechanism::AbruptVmReset};
+    const auto directory = lab.binding.exchange / CellName(cell);
+    const auto refused = [&](const Cell& asked) {
+        std::string reason;
+        auto binding = lab.binding;
+        const auto target = lab.binding.exchange / CellName(asked);
+        EXPECT_FALSE(OpenRequest(binding, lab.host, asked, target, 0, reason).has_value());
+        EXPECT_FALSE(fs::exists(target)) << "no request may be minted";
+        return reason;
+    };
+    EXPECT_EQ(refused(cell), "red-control-missing");
+    ASSERT_NO_FATAL_FAILURE(PublishRedControl(lab, cell, Fixture::CommitPoint::Sound));
+    EXPECT_EQ(refused(cell), "red-control-not-red");
+
+    // Another cell's control does not stand in for this one.
+    const Cell other{Fixture::Case::CleanupCommittedJournal, Mechanism::ProcessTermination};
+    ASSERT_NO_FATAL_FAILURE(PublishRedControl(lab, other));
+    std::error_code ec;
+    fs::remove_all(lab.binding.red_control / CellName(cell), ec);
+    fs::copy(lab.binding.red_control / CellName(other),
+             lab.binding.red_control / CellName(cell),
+             fs::copy_options::recursive,
+             ec);
+    ASSERT_FALSE(ec);
+    EXPECT_EQ(refused(cell), "red-control-not-red");
+
+    fs::remove_all(lab.binding.red_control / CellName(cell), ec);
+    fs::remove_all(lab.root / "red-volumes" / CellName(cell), ec);
+    ASSERT_NO_FATAL_FAILURE(PublishRedControl(lab, cell));
+    std::string reason;
+    auto binding = lab.binding;
+    ASSERT_TRUE(OpenRequest(binding, lab.host, cell, directory, 0, reason).has_value()) << reason;
+    // A later phase refuses a record that was changed after the request bound it.
+    EXPECT_TRUE(OpenRequest(binding, lab.host, cell, directory, 1, reason).has_value()) << reason;
+    ASSERT_TRUE(AtomicWrite(directory / "red-control.json", "{}\n"));
+    EXPECT_FALSE(OpenRequest(binding, lab.host, cell, directory, 1, reason).has_value());
+    EXPECT_EQ(reason, "request-mismatch");
+}
+
+// Every cell holds on a Windows lane with honest synthetic receipts, and stays diagnostic. The
+// lanes differ only in the names they bind, so the cells alternate between them.
+TEST(NativeRecoveryController, WindowsLanesRunTheSameCells) {
+    const LabScope msvc("windows-msvc");
+    const LabScope ucrt64("windows-ucrt64");
+    bool useMsvc = true;
+    for (const auto id : Fixture::kAllCases) {
+        for (const auto mechanism : kAllMechanisms) {
+            const SyntheticLab& lab = useMsvc ? msvc.lab : ucrt64.lab;
+            const Cell cell{id, mechanism};
+            SCOPED_TRACE(std::string(useMsvc ? "windows-msvc " : "windows-ucrt64 ") +
+                         CellName(cell));
+            useMsvc = !useMsvc;
+            ASSERT_NO_FATAL_FAILURE(PublishRedControl(lab, cell));
+            const auto verdict = RunSyntheticCell(lab, cell, Forgery::None);
+            ASSERT_TRUE(verdict.has_value());
+            EXPECT_EQ(verdict->status, "diagnostic") << Joined(verdict->reasons);
+        }
+    }
+}
+
+TEST(NativeRecoveryController, WindowsEvidenceNamesItsToolchainAndItsPowerLoss) {
+    const std::array<std::pair<Forgery, const char*>, 2> forged{{
+        {Forgery::OtherToolchain, "wrong-guest-toolchain"},
+        {Forgery::NoUnexpectedShutdown, "unexpected-shutdown-unproven"},
+    }};
+    for (const auto& [forgery, reason] : forged) {
+        SCOPED_TRACE(reason);
+        const LabScope scope("windows-ucrt64");
+        const Cell cell{Fixture::Case::AbortPreviousCommit, Mechanism::AbruptVmReset};
+        ASSERT_NO_FATAL_FAILURE(PublishRedControl(scope.lab, cell));
+        const auto verdict = RunSyntheticCell(scope.lab, cell, forgery);
+        ASSERT_TRUE(verdict.has_value());
+        EXPECT_EQ(verdict->status, "blocked");
+        EXPECT_EQ(verdict->reasons, Reasons{reason});
+    }
+}
+
+TEST(NativeRecoveryController, AWindowsBindingNamesItsRedControlAndAnNtfsVolume) {
+    const LabScope scope("windows-msvc");
+    const auto file = scope.lab.root / "binding.json";
+    const auto load = [&](const Json& document) {
+        std::string reason;
+        EXPECT_TRUE(AtomicWrite(file, Canonical(document)));
+        const auto binding = LoadBinding(file, reason);
+        return binding ? "loaded:" + binding->lane : reason;
+    };
+    const auto& binding = scope.lab.binding;
+    Json document{{"schema", kBindingSchema},
+                  {"class", "lab"},
+                  {"plan_digest", binding.plan_digest},
+                  {"lane", binding.lane},
+                  {"candidate", binding.candidate},
+                  {"exchange", binding.exchange.string()},
+                  {"guest_id", binding.guest_id},
+                  {"guest_executable_sha256", binding.guest_executable_sha256},
+                  {"volume_id", binding.volume_id},
+                  {"storage_fingerprint", binding.storage_fingerprint},
+                  {"controller_id", binding.controller_id}};
+    EXPECT_EQ(load(document), "malformed-binding");
+    document["red_control"] = binding.red_control.string();
+    EXPECT_EQ(load(document), "loaded:windows-msvc");
+    document["volume_id"] = "fat32-volume";
+    EXPECT_EQ(load(document), "volume-not-ntfs");
+    // The Linux binding keeps exactly its former keys.
+    document["lane"] = "posix";
+    EXPECT_EQ(load(document), "malformed-binding");
+    document.erase("red_control");
+    EXPECT_EQ(load(document), "loaded:posix");
 }
 
 } // namespace

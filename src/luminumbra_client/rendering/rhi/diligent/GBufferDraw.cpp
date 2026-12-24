@@ -31,6 +31,15 @@ bool holds_layer(const ImageStore::Image* image, int layer) {
            (is_array(image) && static_cast<Uint32>(layer) < image->texture->GetDesc().ArraySize);
 }
 
+bool is_model_array(const ImageStore::Image* image, bool color) {
+    if (!is_array(image))
+        return false;
+    const auto format = image->texture->GetDesc().Format;
+    return format == TEX_FORMAT_RGBA8_UNORM || format == TEX_FORMAT_BC7_UNORM ||
+           (color &&
+            (format == TEX_FORMAT_RGBA8_UNORM_SRGB || format == TEX_FORMAT_BC7_UNORM_SRGB));
+}
+
 bool has_wind(const VertexLayout& layout) {
     return std::ranges::find(layout.attributes,
                              wind_location,
@@ -61,10 +70,8 @@ void add_surface(VertexLayout& layout, std::uint32_t slot, std::size_t base) {
     };
     add(layout, {7, slot, 3, VT_FLOAT32, false, at(offsetof(StaticInstanceSurface, tint))});
     add(layout, {9, slot, 3, VT_FLOAT32, false, at(offsetof(StaticInstanceSurface, variation))});
-    // Few drivers read three bytes as an attribute. The shader ignores the fourth, which
-    // still lies inside the record.
     constexpr auto story = offsetof(StaticInstanceSurface, story);
-    constexpr auto marks = story + offsetof(Props::StoryState, flood_line);
+    constexpr auto marks = story + offsetof(Props::StoryState, damage);
     static_assert(marks + 4 <= sizeof(StaticInstanceSurface));
     add(layout, {10, slot, 4, VT_UINT8, true, at(story)});
     add(layout, {11, slot, 4, VT_UINT8, true, at(marks)});
@@ -191,19 +198,34 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
     Views views;
     if (!gbuffer_step(draw.pipeline.stage, step) || !gbuffer_views(draw.pipeline, program, views))
         return false;
+    // A kit page replaces the shared arrays for its own draw.
+    const auto page = model ? model->maps : std::array<TextureHandle, 3>{};
+    const bool own_page = page[0] || page[1] || page[2];
     if (model) {
-        const auto* albedo = images_.find(models.albedo);
-        const auto* normal = images_.find(models.normal ? models.normal : samples.normals);
-        const auto* surface = images_.find(models.surface ? models.surface : samples.terrain);
+        const auto* albedo = images_.find(own_page ? page[0] : models.albedo);
+        const auto* normal = images_.find(own_page        ? page[1]
+                                          : models.normal ? models.normal
+                                                          : samples.normals);
+        const auto* surface = images_.find(own_page         ? page[2]
+                                           : models.surface ? models.surface
+                                                            : samples.terrain);
         if (!is_array(albedo) || !holds_layer(albedo, model->albedoLayer) ||
             !holds_layer(normal, model->normalLayer) || !holds_layer(surface, model->surfaceLayer))
             return refuse("a layer of the model textures does not exist");
         give(program, views, "u_skinnedTextures", albedo->view);
+        if (own_page) {
+            if (!is_model_array(albedo, true) || !is_model_array(normal, false) ||
+                !is_model_array(surface, false))
+                return refuse("a page of a kit has an unsupported format");
+            give(program, views, "u_staticNormals", normal->view);
+            give(program, views, "u_staticSurface", surface->view);
+        }
     }
     const auto set = [&](std::string_view name, const UniformWrite& value) {
         set_uniform(program.handle, name, value);
     };
     set("u_materialId", draw.material);
+    set("u_leafLight", own_page ? model->leafLight : glm::vec4(1, 1, 1, 0));
     set("u_skinnedAlbedoLayer", model ? model->albedoLayer : -1);
     set("u_skinnedNormalLayer", model ? model->normalLayer : -1);
     set("u_alphaTest", draw.alpha_test);
@@ -285,7 +307,8 @@ bool FullscreenDevice::plan_indirect(
     const auto find =
         [&](BufferHandle handle, BufferUsage usage, NextUse next, std::uint64_t bytes) {
             const auto* found = compute_.find(handle);
-            const bool ready = found && found->usage == usage && (found->after | next) == found->after &&
+            const bool ready = found && found->usage == usage &&
+                               (found->after | next) == found->after &&
                                found->buffer->GetDesc().Size >= bytes;
             return ready ? found->buffer.RawPtr() : nullptr;
         };
@@ -440,18 +463,24 @@ bool FullscreenDevice::draw_impostors(const ImpostorDraw& draw) {
     return run(*program, [&](Steps& steps) { return plan_impostors(draw, *program, steps); });
 }
 
-bool FullscreenDevice::caster_step(const Geometry* mesh, std::uint32_t indices, Step& step) {
+bool FullscreenDevice::caster_step(Step& step) {
     if (!shadow_)
         return refuse("a caster can only be drawn inside a shadow draw");
-    if (!mesh || !mesh->indices || !indices || mesh->count != indices)
-        return refuse("the mesh of the caster is not registered");
-    use(*mesh, step);
     step.depth = shadow_->depth;
     step.layer = shadow_->layer;
     step.extent = shadow_->extent;
     step.state.depth_test = DepthTest::Less;
     step.state.depth_write = true;
     step.fill_attributes = true; // Many meshes have no wind and no morph targets.
+    return true;
+}
+
+bool FullscreenDevice::caster_step(const Geometry* mesh, std::uint32_t indices, Step& step) {
+    if (!caster_step(step))
+        return false;
+    if (!mesh || !mesh->indices || !indices || mesh->count != indices)
+        return refuse("the mesh of the caster is not registered");
+    use(*mesh, step);
     return true;
 }
 

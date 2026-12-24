@@ -64,7 +64,7 @@ another branch's API.
   `+` creates, `-` removes, plain paths change. `.{h,cpp}` means both files.
   Other files named in prose are read dependencies. S is a narrow adapter or
   check, M a component, L a solver, codec or host integration.
-* **Build** expands the write set. C = `common/sources.cmake` (`COMMON_SOURCES`),
+* **Build** expands the write set. C = `common/sources.cmake` (`COMMON_ENGINE_SOURCES`, `COMMON_GAME_SOURCES`),
   L = `client/sources.cmake` (`CLIENT_INTERNAL_SOURCES` or `CLIENT_QA_SOURCES`),
   T = `test/CMakeLists.txt`, U = `tools/CMakeLists.txt`, K = `tools/sdk/CMakeLists.txt`.
   A dash means no CMake edit. Add each new translation unit in that task.
@@ -450,7 +450,7 @@ branch or turn on durable creature participation.
 | Task and issue | After | Write set | Build | Revision | Risk | Detector, red → green |
 | --- | --- | --- | --- | --- | --- | --- |
 | **A4.3a** One writer · L · Part of #2387 | A3.3b, A4.1b | `common/ai/CreatureBrainSystem.h` `common/ai/InstinctLocomotionSystem.cpp` `common/ai/SteeringConsumer.h` `+common/ai/CreatureBodyIntent.{h,cpp}` `common/world/GameSession.cpp` `+test/ai/BodySourceEquivalence_test.cpp` | C T | I | Session, Physics | `BodySourceEquivalence.Writers` retain XZ, rest recovery or movement drain in `RunCreatureBrainSystemOnTick` → one base from `RunInstinctLocomotionOnTick` (`LocomotionIntentComponent::wish_xz`) or brain, `RunSteeringConsumerOnTick` and survival modifiers once. Mirror settled stamina once. Equal commands yield equal pose/contact/cost bytes excluding source, zero planner visits in prediction. |
-| **A4.3b** Filter routes · M · Fixes #2387 | a | `common/ai/AStarGrid.h` `+b/BodyNavigation.{h,cpp}` `common/ai/CreatureBodyIntent.cpp` `test/ai/BodySourceEquivalence_test.cpp` | C | I | Session | `BodySourceEquivalence.Replan` allow an obsolete jump after losing capability → `NavGrid` / `FindPath` filter links by clearance, reach, cost, slope, support, medium and resource. Invalidate on load, injury, policy or geometry revision, recheck on arrival, replan with a reason and no granted action or hit. |
+| **A4.3b** Filter routes · M · Fixes #2387 | a | `common/ai/AStarGrid.h` `+b/BodyNavigation.{h,cpp}` `common/ai/BodyWish.cpp` `test/ai/BodySourceEquivalence_test.cpp` | C | I | Session | `BodySourceEquivalence.Replan` allow an obsolete jump after losing capability → `NavGrid` / `FindPath` filter links by clearance, reach, cost, slope, support, medium and resource. Invalidate on load, injury, policy or geometry revision, recheck on arrival, replan with a reason and no granted action or hit. |
 
 Read `common/ai/InstinctPlanner.cpp` (`PlanInstincts`), `common/ai/CreatureBrain.h`
 (`DecideCreatureAction`), `common/ai/UtilityAI.h` (`SelectAction`),
@@ -516,7 +516,7 @@ prop kit S1 without importing its future storage or M1 solver.
 | Task and issue | After | Write set | Build | Revision | Risk | Detector, red → green |
 | --- | --- | --- | --- | --- | --- | --- |
 | **A6.1a** Claim and grip · M · Part of #2389 | A4.2c, A4.3b | `+b/BodyHands.{h,cpp}` `+common/game/BodyCustody.{h,cpp}` `+test/physics/HeldObjectCustody_test.cpp` | C T | I | Prop | `HeldObjectCustody.Claims` race two pickups or close a parent cycle → one stable winner, explicit loser, role reach and primary/support IK, one mass charge, reject overload. Join `common/game/ItemCatalogue.h` (`FindByType`) to `common/world/GroundObjectStore.h` (`find/erase/insert`) in scratch, preserve ID and rollback. |
-| **A6.1b** Constrain and release · L · Part of #2389 | a | `+b/HeldMotion.{h,cpp}` `common/game/BodyCustody.cpp` `test/physics/HeldObjectCustody_test.cpp` | C | I | Physics, Prop | `HeldObjectCustody.Transfer` skip rotational clearance, double speed or drop into occupied space → up to four solids, actual intersecting coverage only, load affects pace and turn once. Charge ≤18 ticks, cancel or blocked release keeps grip, authority transfers at resolved socket once. Safe prop/body placement, stable replay graph and no duplicate impulse. |
+| **A6.1b** Constrain and release · L · Part of #2389 | a | `+b/HeldMotion.{h,cpp}` `common/body/BodyCustody.cpp` `test/physics/HeldObjectCustody_test.cpp` | C | I | Physics, Prop | `HeldObjectCustody.Transfer` skip rotational clearance, double speed or drop into occupied space → up to four solids, actual intersecting coverage only, load affects pace and turn once. Charge ≤18 ticks, cancel or blocked release keeps grip, authority transfers at resolved socket once. Safe prop/body placement, stable replay graph and no duplicate impulse. |
 
 ### A7.3 · consumed ticks and replay {#body-a-73}
 
@@ -734,6 +734,19 @@ sign-off. No timing verdicts or comparative profiling.
   review against approved references. Verify unobstructed eye, hands, body,
   shadow, continuity and no extra limbs. B owns flight, seats and physical
   get-ups. Generated-only must pass without a producer download.
+
+  `--body-views` draws all twelve views from generated meshes and writes
+  `body-views/captures.json`, or exits 2 if any view is missing:
+
+  ```text
+  luminumbra_client_qa_app --scenario skinned_mesh_visual_smoke --body-views --auto-create-world --auto-enter-world --timed-run 60 --no-audio --no-ui --no-menu-backdrop --hidden-window --resolution 1280x720 --runtime-artifact-dir <fresh-output>
+  python3 tools/qualify/body_views.py <fresh-output> --commit <sha> --producer <name>
+  ```
+
+  The second command writes PNG files and evidence views with an empty review.
+  ADS and carry are poses held by the stage, because the shipped profile has no
+  aim or carry module yet. Traversal shows a 300 mm step for the same reason,
+  and the swim view draws no water surface.
 
 ## Revision decisions {#body-a-revisions}
 

@@ -118,10 +118,6 @@
     "farm_water":     { "files": ["assets/audio/sfx/farm/water.mp3"],     "volume": 0.7, "pitch_variation": 0.06, "is_3d": true, "attenuation_model": "linear", "min_distance": 1.0, "max_distance": 16.0 },
     "farm_fertilize": { "files": ["assets/audio/sfx/farm/fertilize.mp3"], "volume": 0.7, "pitch_variation": 0.06, "is_3d": true, "attenuation_model": "linear", "min_distance": 1.0, "max_distance": 16.0 },
     "farm_harvest":   { "files": ["assets/audio/sfx/farm/harvest.mp3"],   "volume": 0.7, "pitch_variation": 0.08, "is_3d": true, "attenuation_model": "linear", "min_distance": 1.0, "max_distance": 16.0 },
-    "discovery":          { "files": ["assets/audio/sfx/ui/discovery.mp3"],          "volume": 0.8, "is_2d": true },
-    "objective_complete": { "files": ["assets/audio/sfx/ui/objective_complete.mp3"], "volume": 0.75, "is_2d": true },
-    "ui_codex_open":      { "files": ["assets/audio/sfx/ui/codex_open.mp3"],         "volume": 0.7, "is_2d": true },
-    "ui_codex_close":     { "files": ["assets/audio/sfx/ui/codex_close.mp3"],        "volume": 0.7, "is_2d": true },
     "time_dawn":          { "files": ["assets/audio/sfx/ui/time_dawn.mp3"],          "volume": 0.45, "is_2d": true },
     "time_dusk":          { "files": ["assets/audio/sfx/ui/time_dusk.mp3"],          "volume": 0.45, "is_2d": true },
     "creature_wingbeat": {

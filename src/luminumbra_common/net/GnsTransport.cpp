@@ -59,6 +59,10 @@ bool GnsTransport::Listen(std::uint16_t port) {
     return NetSocketsTransport::Listen(port);
 }
 
+bool GnsTransport::Listen(std::uint16_t port, const std::string& address) {
+    return NetSocketsTransport::Listen(port, address);
+}
+
 bool GnsTransport::Connect(const std::string& host, std::uint16_t port) {
     return NetSocketsTransport::Connect(host, port);
 }

@@ -35,6 +35,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// GLFW and glad define APIENTRY when they are included first, and Windows.h defines it
+// again without a guard. Both spell the same calling convention.
+#ifdef APIENTRY
+#undef APIENTRY
+#endif
 #include <Windows.h>
 #else
 #include <cerrno>

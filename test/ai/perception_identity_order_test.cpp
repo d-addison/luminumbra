@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "luminumbra_common/ai/CreatureTickAdmission.h"
 #include "luminumbra_common/ai/InstinctLocomotionSystem.h"
 #include "luminumbra_common/ai/InstinctSystem.h"
 #include "luminumbra_common/ai/PerceptionSystem.h"
@@ -7,6 +8,7 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/InstinctComponents.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
+#include "luminumbra_common/systems/RegionConsumerGate.h"
 
 #include <algorithm>
 #include <array>

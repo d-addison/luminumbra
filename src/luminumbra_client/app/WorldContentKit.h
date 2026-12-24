@@ -178,8 +178,8 @@ enum class AcousticClass {
 struct PartSound {
     std::string soundId;
     std::string event;
-    AcousticClass acousticClass;
-    std::size_t lodCount;
+    AcousticClass acousticClass = AcousticClass::Contact;
+    std::size_t lodCount = 0;
 };
 
 // Keyed by part ID. A kit without a sound sidecar remains silent.

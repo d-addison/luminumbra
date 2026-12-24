@@ -114,6 +114,15 @@ bool begin_water(const RenderResourceRegistry& registry, TargetHandle lighting) 
     return true;
 }
 
+void clear_occlusion(const RenderResourceRegistry& registry, TargetHandle occlusion) {
+    const auto target = Gl::Resources::name(registry, occlusion);
+    if (!target)
+        return;
+    constexpr GLfloat white[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    glBindFramebuffer(GL_FRAMEBUFFER, target);
+    glClearBufferfv(GL_COLOR, 0, white);
+}
+
 void finish_geometry() {
     glBindVertexArray(0);
 }

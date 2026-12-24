@@ -2,11 +2,13 @@
 
 #include <luminumbra/abi/luminumbra_abi.h>
 
+#include "ModSignature.h"
 #include "body/BodyProfile.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -15,6 +17,8 @@ class Feature;
 }
 
 namespace Luminumbra::Mods {
+
+class TemporaryFolder; // ModArchive.h
 
 enum class NativePluginResult {
     Loaded,
@@ -32,7 +36,8 @@ enum class NativePluginResult {
     IncompatibleResidency,
     InitFailed,
     FeatureRefused,
-    InvalidPolicy
+    InvalidPolicy,
+    SignatureRefused
 };
 
 // What the session admits. The rules revision and residency must exactly match
@@ -74,6 +79,17 @@ public:
                             bool trust_granted,
                             const LumHostApi& host,
                             const NativePluginPolicy& policy = {});
+    // Loads `library` (a '/' separated path inside the package) only if the whole package
+    // is intact and signed by a trusted key. The binary pin comes from the signed file
+    // list. An archive's library is loaded from a private temporary copy, which goes when
+    // this loader does. A trusted signature does not replace the user's trust in this mod: both are
+    // needed. Anything else is SignatureRefused, or FileRefused for an unlisted library.
+    NativePluginResult load_signed_package(const std::filesystem::path& package_root,
+                                           std::string_view library,
+                                           std::span<const SignerPublicKey> trusted_keys,
+                                           bool trust_granted,
+                                           const LumHostApi& host,
+                                           const NativePluginPolicy& policy = {});
     void shutdown() noexcept;
     [[nodiscard]] bool active() const noexcept;
     // Admitted body features in registration order; empty unless loaded.
@@ -85,6 +101,11 @@ public:
 
 private:
     struct State;
+    NativePluginResult load_image(const std::filesystem::path& path,
+                                  std::string_view expected_sha256,
+                                  std::unique_ptr<TemporaryFolder> copy,
+                                  const LumHostApi& host,
+                                  const NativePluginPolicy& policy);
     std::unique_ptr<State> m_state;
 };
 
