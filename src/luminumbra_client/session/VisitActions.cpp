@@ -124,6 +124,8 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::Strike:
             request.aim = eye + ahead * kStrikeAhead;
             break;
+        case Kind::TendFire: // VisitClient::TendFire knows the hearth
+            return std::nullopt;
         case Kind::Equip: {
             const std::size_t count = hands ? hands->items.size() : 0;
             for (std::size_t i = 1; i <= count; ++i) {

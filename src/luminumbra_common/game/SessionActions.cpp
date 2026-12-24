@@ -1,4 +1,5 @@
 #include "SessionActions.h"
+#include "../world/Hearths.h"
 
 #include "../components/PlantComponents.h"
 #include "../core/IntegerPrimitives.h"
@@ -240,6 +241,22 @@ struct Actor {
                    : Result::Unavailable;
     }
 
+    // The hearths are a module of their own, so the fire answers in the tick that comes next.
+    // Done says that the player reached it.
+    Result TendFire() const {
+        const std::uint32_t id = action.subject & 255u;
+        const std::uint32_t act = action.subject >> 8;
+        if (id == 0 || id > Hearths::kMaxHearths ||
+            act > static_cast<std::uint32_t>(HearthAction::PutOut))
+            return Result::Unsupported;
+        const auto sent = session.SubmitCommand(
+            HearthTendCommand(id, static_cast<HearthAction>(act), action.aim_mm),
+            {Commands::EntryPoint::Headless, Commands::Authority::Authoritative});
+        return sent.status == Commands::Status::Queued || sent.status == Commands::Status::Ok
+                   ? Result::Done
+                   : Result::Unavailable;
+    }
+
     Result Run() const {
         const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
         if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
@@ -262,6 +279,8 @@ struct Actor {
                 return Equip();
             case Kind::Strike:
                 return Strike();
+            case Kind::TendFire:
+                return TendFire();
         }
         return Result::Unsupported;
     }

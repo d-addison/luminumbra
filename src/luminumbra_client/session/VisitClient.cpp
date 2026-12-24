@@ -6,6 +6,7 @@
 
 #include "core/FoliageDirectory.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_server/SessionScratch.h"
 
 #include <utility>
@@ -110,6 +111,13 @@ bool VisitClient::Act(world::SessionActionKind kind,
     const auto request = AimVisitAction(
         kind, *terrain, session->GetGroundObjects(), eye, front, species, guest->hands());
     return request && guest->Do(kind, request->aim, request->subject);
+}
+
+bool VisitClient::TendFire(const world::Hearth& hearth, world::HearthAction action) {
+    auto* const guest = m_state->play.visit().guest();
+    return guest && guest->Do(world::SessionActionKind::TendFire,
+                              hearth.Position(),
+                              hearth.id | static_cast<std::uint32_t>(action) << 8);
 }
 
 std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {

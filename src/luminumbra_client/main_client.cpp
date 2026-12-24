@@ -1397,7 +1397,9 @@ PlaceHearthAhead(Luminumbra::world::GameSession& session,
 }
 
 // Use the hearth in reach, and write the prompt for it. Returns whether one is in reach.
-static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
+// In a visited world the host decides.
+static bool
+HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::VisitClient* visit) {
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     auto& game = *verbs.app.hud.game;
@@ -1413,7 +1415,9 @@ static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
         return false;
     }
     const auto offer = App::OfferAt(*hearth);
-    if (const auto action = game.hearthUse.Update(offer, use, other, now)) {
+    if (const auto action = game.hearthUse.Update(offer, use, other, now); action && visit) {
+        (void)visit->TendFire(*hearth, *action);
+    } else if (action) {
         const auto result =
             verbs.session.SubmitCommand(App::HearthCommand(offer.id, *action),
                                         {Luminumbra::Commands::EntryPoint::Shortcut,
@@ -1598,15 +1602,19 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
 // arrives with a later tick.
 static void HandleVisitVerbs(const PlayerVerbs& verbs,
                              Luminumbra::Client::VisitClient& visit,
-                             Luminumbra::Client::RmlUiManager* ui) {
+                             Luminumbra::Client::RmlUiManager* ui,
+                             double now) {
     using IA = Luminumbra::Client::InputAction;
     using Kind = Luminumbra::world::SessionActionKind;
     auto& hud = verbs.app.hud;
     auto& held = verbs.app.interactions;
     CycleFarmSpecies(verbs);
+    // Settings saved before the use key existed may still plant with it. The hearth wins.
+    const bool fire_has_key = HandleHearthVerbs(verbs, now, &visit) &&
+                              verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
     const auto& species = hud.game->farmSpecies.all();
     const auto ask = [&](IA key, bool& previous, Kind kind) {
-        if (!verbs.Pressed(key, previous))
+        if (!verbs.Pressed(key, previous) || (key == IA::FarmPlant && fire_has_key))
             return;
         std::string planted;
         if (kind == Kind::Plant) {
@@ -1665,10 +1673,10 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
     if (visit) {
-        HandleVisitVerbs(verbs, *visit, ui);
+        HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
     }
-    HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds));
+    HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds, nullptr));
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }

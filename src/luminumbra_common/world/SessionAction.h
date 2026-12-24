@@ -27,6 +27,7 @@ enum class SessionActionKind : std::uint8_t {
     Throw = 8, // the carried item in the hand flies towards the aim
     Equip = 9, // subject: the place of the carried item, from 0
     Strike = 10,
+    TendFire = 11, // aim: the hearth; subject: its id, plus the HearthAction times 256
 };
 
 struct SessionAction {
@@ -61,6 +62,7 @@ inline constexpr float kSessionFarmReach = 6.0f;
 inline constexpr float kSessionPickUpReach = 4.0f;
 inline constexpr float kSessionThrowReach = 9.0f;
 inline constexpr float kSessionStrikeReach = 3.5f;
+inline constexpr float kSessionFireReach = 4.0f;
 
 [[nodiscard]] bool KnownSessionAction(std::uint8_t kind);
 [[nodiscard]] float SessionActionReach(SessionActionKind kind);

@@ -11,6 +11,7 @@
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -32,7 +33,9 @@ struct DiscoveryIdentity;
 } // namespace Net
 namespace world {
 class GameSession;
-}
+struct Hearth;
+enum class HearthAction : std::uint8_t;
+} // namespace world
 } // namespace Luminumbra
 
 namespace Luminumbra::Client {
@@ -84,6 +87,8 @@ public:
 
     // Asks the host to change the world in front of the eye. `species` is for planting. False
     // when there is nothing to ask for or enough requests wait.
+    // Asks the host to tend a fire of the visited world.
+    bool TendFire(const world::Hearth& hearth, world::HearthAction action);
     bool Act(world::SessionActionKind kind,
              const Vec3& eye,
              const Vec3& front,

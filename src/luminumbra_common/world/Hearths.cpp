@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <utility>
 
 namespace Luminumbra::world {
@@ -162,6 +163,46 @@ Commands::Definition ActionCommand(Hearths* hearths, std::string name, std::stri
     return command;
 }
 
+// In the order of HearthAction.
+constexpr std::array<const char*, 4> kActionNames{"add", "take", "light", "put_out"};
+
+Commands::Definition TendCommand(Hearths* hearths) {
+    using Commands::ArgumentType;
+    Commands::Definition command;
+    command.name = "hearth.tend";
+    command.description = "Tend the hearth that stands at a place, in millimetres";
+    command.arguments = {{.name = "id",
+                          .type = ArgumentType::Float,
+                          .minimum = 1.0f,
+                          .maximum = static_cast<float>(Hearths::kMaxHearths)},
+                         {.name = "action",
+                          .type = ArgumentType::Enum,
+                          .choices = {kActionNames.begin(), kActionNames.end()}}};
+    for (const char* axis : {"x_mm", "y_mm", "z_mm"})
+        command.arguments.push_back({.name = axis,
+                                     .type = ArgumentType::Float,
+                                     .minimum = -static_cast<float>(kMaxCoordinateMm),
+                                     .maximum = static_cast<float>(kMaxCoordinateMm)});
+    command.authority = Commands::Authority::Authoritative;
+    command.state = hearths;
+    command.execute = [](void* state, const Commands::Invocation& invocation) -> Commands::Result {
+        auto& own = *static_cast<Hearths*>(state);
+        const auto number = [&](std::size_t i) {
+            return std::get<float>(invocation.arguments[i]);
+        };
+        const float id = number(0);
+        if (id != std::floor(id))
+            return {Commands::Status::InvalidInput, "The hearth id is a whole number"};
+        const auto name =
+            std::ranges::find(kActionNames, std::get<std::string>(invocation.arguments[1]));
+        return Report(own,
+                      own.Tend(static_cast<std::uint32_t>(id),
+                               static_cast<HearthAction>(std::distance(kActionNames.begin(), name)),
+                               glm::vec3(number(2), number(3), number(4)) * 0.001f));
+    };
+    return command;
+}
+
 Commands::Definition PlaceCommand(Hearths* hearths) {
     using Commands::ArgumentType;
     Commands::Definition command;
@@ -226,6 +267,15 @@ glm::vec3 Hearth::Position() const {
 std::size_t Hearth::PileLogs() const {
     return static_cast<std::size_t>(
         std::ranges::count_if(pile, [](const FuelLog& log) { return log.fuel != 0; }));
+}
+
+std::string
+HearthTendCommand(std::uint32_t id, HearthAction action, const std::array<std::int32_t, 3>& at_mm) {
+    std::string line = "hearth.tend " + std::to_string(id) + ' ' +
+                       kActionNames.at(static_cast<std::size_t>(action));
+    for (const auto mm : at_mm)
+        line += ' ' + std::to_string(mm);
+    return line;
 }
 
 std::string_view HearthRefusalText(const HearthResult& result) {
@@ -309,6 +359,14 @@ const Hearth* Hearths::Find(std::uint32_t id) const {
 
 Hearth* Hearths::Mutable(std::uint32_t id) {
     return const_cast<Hearth*>(std::as_const(*this).Find(id));
+}
+
+HearthResult Hearths::Tend(std::uint32_t id, HearthAction action, const glm::vec3& at) {
+    constexpr float kSamePlace = 0.5f; // metres
+    const auto* const hearth = Find(id);
+    if (!hearth || !(glm::distance(hearth->Position(), at) <= kSamePlace))
+        return {HearthRefusal::NoHearth};
+    return Apply(id, action);
 }
 
 HearthResult
@@ -518,6 +576,7 @@ SessionModule Hearths::Module() {
                                                }};
     module.commands = {
         PlaceCommand(this),
+        TendCommand(this),
         ActionCommand<&Hearths::Remove>(this, "hearth.remove", "Remove a hearth and its wood"),
         ActionCommand<&Hearths::Add>(this, "hearth.add", "Lay a log from the woodpile"),
         ActionCommand<&Hearths::Take>(this, "hearth.take", "Take a log back that is not alight"),

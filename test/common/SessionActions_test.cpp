@@ -8,6 +8,7 @@
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/world/Hearths.h"
 
 #include <gtest/gtest.h>
 
@@ -38,11 +39,16 @@ protected:
     SessionPlayers players;
     std::vector<PlayerAvatar> avatars;
     std::unique_ptr<GameSession> session;
+
+    virtual void BeforeOpen(GameSession& /*world*/) {}
     std::map<std::uint64_t, std::uint32_t> sequences;
 
     void SetUp() override {
         jobs.startup(1);
-        session = Support::SessionBodyWorld(root.root_string(), jobs, players, Species());
+        session = Support::SessionBodyWorld(
+            root.root_string(), jobs, players, Species(), [this](GameSession& world) {
+                BeforeOpen(world);
+            });
         session->ConfigureOwnerContinuation(avatars, 0, false, false);
         ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f)),
                           Support::Arrival(2, Support::StandingEye(*session, 102.0f, 100.0f))}));
@@ -125,7 +131,7 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     EXPECT_FALSE(DecodeSessionAction(longer, read));
     for (const auto& bad : {SessionAction{0, Kind::Dig, {}, 0},
                             SessionAction{1, Kind{}, {}, 0},
-                            SessionAction{1, Kind{11}, {}, 0},
+                            SessionAction{1, Kind{12}, {}, 0},
                             SessionAction{1, Kind::Dig, {32'000'001, 0, 0}, 0},
                             SessionAction{1, Kind::Dig, {0, INT32_MIN, 0}, 0}}) {
         EXPECT_FALSE(DecodeSessionAction(EncodeSessionAction(bad), read));
@@ -133,6 +139,57 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     }
     EXPECT_FALSE(SessionActionAim({std::numeric_limits<float>::quiet_NaN(), 0, 0}));
     EXPECT_FALSE(SessionActionAim({0, 40000.0f, 0}));
+}
+
+class SessionFiresTest : public SessionActionsTest {
+protected:
+    ~SessionFiresTest() override {
+        session.reset(); // it calls into the hearths until then
+    }
+    void BeforeOpen(GameSession& world) override {
+        std::string error;
+        if (!hearths.Register(world, error))
+            throw std::runtime_error(error);
+    }
+    static std::uint32_t Subject(std::uint32_t id, HearthAction action) {
+        return id | static_cast<std::uint32_t>(action) << 8;
+    }
+    Hearths hearths;
+};
+
+TEST_F(SessionFiresTest, APlayerTendsTheFireInReach) {
+    const auto near = Ground(100.0f, 101.5f);
+    ASSERT_TRUE(hearths.Place(near, 0, 4).ok());
+    const auto at = hearths.Find(1)->Position();
+    ASSERT_EQ(Do(1, Kind::TendFire, at, Subject(1, HearthAction::Add)), Result::Done);
+    ASSERT_EQ(Do(2, Kind::TendFire, at, Subject(1, HearthAction::Add)), Result::Done);
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(hearths.Find(1)->PileLogs(), 2u);
+    ASSERT_EQ(Do(1, Kind::TendFire, at, Subject(1, HearthAction::Light)), Result::Done);
+    ASSERT_TRUE(Tick());
+    EXPECT_NE(Hearths::Rules().StateOf(hearths.Find(1)->bed),
+              Luminumbra::Components::FuelBedState::Cold);
+    ASSERT_EQ(Do(2, Kind::TendFire, at, Subject(1, HearthAction::PutOut)), Result::Done);
+    ASSERT_TRUE(Tick());
+    auto after = *hearths.Find(1);
+    EXPECT_FALSE(Hearths::Apply(after, HearthAction::PutOut).ok()) << "it is out";
+}
+
+TEST_F(SessionFiresTest, AFireOutOfReachOrElsewhereStaysAsItIs) {
+    ASSERT_TRUE(hearths.Place(Ground(100.0f, 101.5f), 0, 4).ok());
+    ASSERT_TRUE(hearths.Place(Ground(100.0f, 112.0f), 0, 4).ok());
+    const auto add = [](std::uint32_t id) {
+        return Subject(id, HearthAction::Add);
+    };
+    const auto near = hearths.Find(1)->Position();
+    EXPECT_EQ(Do(1, Kind::TendFire, hearths.Find(2)->Position(), add(2)), Result::TooFar);
+    // The aim is in reach, but the hearth with that id stands somewhere else.
+    (void)Do(1, Kind::TendFire, near, add(2));
+    for (const std::uint32_t bad : {0u, 65u, 1u | 4u << 8, 1u | 1u << 16})
+        EXPECT_EQ(Do(1, Kind::TendFire, near, bad), Result::Unsupported) << bad;
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(hearths.Find(1)->PileLogs(), 4u);
+    EXPECT_EQ(hearths.Find(2)->PileLogs(), 4u);
 }
 
 TEST_F(SessionActionsTest, GroundWithinReachIsEditedOnceForEachRequest) {
@@ -475,7 +532,7 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(0, static_cast<char>(good[0] + 1)))) << "species";
     EXPECT_FALSE(hands.Restore(damaged(8, 127))) << "count";
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 11))) << "kind";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 12))) << "kind";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 11))) << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
