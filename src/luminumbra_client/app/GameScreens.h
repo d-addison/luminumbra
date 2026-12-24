@@ -75,6 +75,8 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"}),
           Choice("graphics_backend", "Renderer", "gl", {"gl", "vulkan"}, true),
           {"graphics_temporal_aa", "Temporal anti-aliasing", true},
+          Choice("graphics_lighting", "Lighting quality", "high", {"low", "high", "ultra-rt"}),
+          Choice("graphics_look", "Picture style", "natural", {"natural", "film", "painterly"}),
           Choice("graphics_upscaler", "Upscaler", "off", {"off", "fsr", "dlss"}),
           Choice("graphics_ray_tracing", "Ray tracing", "off", {"off", "reduced", "full"}),
           Choice("graphics_hdr", "HDR output", "off", {"off", "on"}, true),

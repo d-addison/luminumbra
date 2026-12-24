@@ -101,8 +101,18 @@ fill multiply it. The static studio stays neutral whatever is set.
 
 Try a look in the client with `--look-model FILE`, a document in the
 [look model schema](schemas/look-model.v1.schema.json). `--look-biome NAME` and
-`--look-scene NAME` choose its layers for the whole run. The client does not
-switch layers as the player crosses biomes. `--lighting-preset` accepts `low`,
+`--look-scene NAME` hold one layer for the whole run. Without them the look
+follows the player. It mixes both biomes near a border, then eases to the new
+look with a 1.5 second time constant. The scene layer is `underwater` or
+`underground` when the camera is there. A move of more than 64 metres in one
+frame, or entering a world, changes the look at once. A scenario capture that
+places its own camera does not follow, so name its layers.
+
+The graphics settings screen saves the lighting preset (`graphics.features.lighting`)
+and one of the three built-in looks (`graphics.features.look`: `natural`, `film`
+or `painterly`). Both apply without a restart. When a preset falls back, its row
+says which preset is drawn and why. `--lighting-preset` and `--look-model` win
+over the saved choice and lock the row. `--lighting-preset` accepts `low`,
 `high` or `ultra-rt`. Startup logs each refused setting. Capture manifests
 record `lighting_values`, `look_values` and `lighting_refused`.
 

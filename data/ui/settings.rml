@@ -340,6 +340,22 @@
                                         </select>
                                     </div>
                                     <div class="form-group settings-row">
+                                        <label for="graphics_lighting">Lighting quality<span id="graphics_lighting_session"></span></label>
+                                        <select id="graphics_lighting" data-key="lighting" class="form-control graphics-control">
+                                            <option value="low">Low</option>
+                                            <option value="high">High</option>
+                                            <option value="ultra-rt">Ultra (ray traced)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_look">Picture style<span id="graphics_look_session"></span></label>
+                                        <select id="graphics_look" data-key="look" class="form-control graphics-control">
+                                            <option value="natural">Natural</option>
+                                            <option value="film">Film</option>
+                                            <option value="painterly">Painterly</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
                                         <label for="graphics_live_menu_preview">Live menu background<span id="graphics_live_menu_preview_session"></span></label>
                                         <select id="graphics_live_menu_preview" data-key="live_menu_preview" class="form-control graphics-control">
                                             <option value="on">On</option>

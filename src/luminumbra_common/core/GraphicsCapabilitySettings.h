@@ -39,6 +39,8 @@ enum class GraphicsSetting {
     TemporalAA,
     ShadowResolution,
     ShadowDistance,
+    Lighting,
+    Look,
     ViewDistance,
     RenderScale,
     TexturePool,

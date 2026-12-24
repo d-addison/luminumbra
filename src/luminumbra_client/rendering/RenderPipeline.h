@@ -710,6 +710,8 @@ public:
         m_resolved_lighting_state.reset();
     }
     void set_look(const LookParameters& look) {
+        if (m_lighting_request.look == look)
+            return;
         m_lighting_request.look = look;
         m_resolved_lighting_state.reset();
     }

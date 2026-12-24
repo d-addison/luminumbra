@@ -157,6 +157,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
+#include "rendering/LookFollower.h"
 #include "rendering/PerfLeverEnvironment.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
 #include "rendering/ProgramBinaryCache.h"
@@ -184,6 +185,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/rhi/WindowHost.h"
 #include "ui/FarWorldSettingMessage.h"
 #include "ui/GraphicsSettingsState.h"
+#include "ui/LightingSettingMessage.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
 #include "ui/core/UIHotReload.h"
@@ -2353,17 +2355,20 @@ int main(int argc, char* argv[]) {
             return refuse_verdict_run("--lighting-preset accepts low, high or ultra-rt");
         lighting_settings.preset = *preset;
     }
-    Luminumbra::Rendering::LookParameters look_parameters;
-    if (HasCommandLineOption(argc, argv, "--look-model")) {
+    const bool lighting_from_command_line = HasCommandLineOption(argc, argv, "--lighting-preset");
+    const bool look_from_command_line = HasCommandLineOption(argc, argv, "--look-model");
+    Luminumbra::Rendering::LookFollower look_follower;
+    look_follower.pin(GetCommandLineOption(argc, argv, "--look-biome", ""),
+                      GetCommandLineOption(argc, argv, "--look-scene", ""));
+    if (look_from_command_line) {
         std::ifstream look_file(GetCommandLineOption(argc, argv, "--look-model", ""),
                                 std::ios::binary);
         const std::string look_bytes{std::istreambuf_iterator<char>(look_file), {}};
         std::string look_error;
-        const auto look = Luminumbra::Rendering::LookModel::Parse(look_bytes, look_error);
+        auto look = Luminumbra::Rendering::LookModel::Parse(look_bytes, look_error);
         if (!look)
             return refuse_verdict_run("--look-model: " + look_error);
-        look_parameters = look->Resolve(GetCommandLineOption(argc, argv, "--look-biome", ""),
-                                        GetCommandLineOption(argc, argv, "--look-scene", ""));
+        look_follower.set_model(*std::move(look));
     }
     // The verdict records at most kMaxFrames; plain time-lapses keep their old limit.
     if (capture_verdict &&
@@ -2519,6 +2524,15 @@ int main(int argc, char* argv[]) {
     Luminumbra::Client::GraphicsSettingsState graphics_state({}, {});
     luminumbra::core::ResolvedGraphics resolved_graphics;
     std::string graphics_error;
+    // The command line wins over the saved choices.
+    const auto apply_lighting_choices = [&](luminumbra::core::GraphicsFeatures saved) {
+        if (!lighting_from_command_line)
+            lighting_settings.preset = Luminumbra::Client::LightingTierFor(saved.lighting);
+        if (!look_from_command_line)
+            look_follower.set_model(
+                Luminumbra::Rendering::LookModel(Luminumbra::Client::LookFor(saved.look)));
+        render_pipeline_owner->set_lighting_settings(lighting_settings);
+    };
     const auto graphics_capabilities = [&] {
         const bool temporal_aa = !g_app.capture.render_parity_active &&
                                  terrain_coverage_dir.empty() &&
@@ -2998,8 +3012,9 @@ int main(int argc, char* argv[]) {
                  inputs.vendor,
                  luminumbra::core::IsSoftwareGlRenderer(inputs.vendor, inputs.renderer),
                  inputs.dedicatedVideoMemoryBytes)});
-        renderPipeline.set_lighting_settings(lighting_settings);
-        renderPipeline.set_look(look_parameters);
+        apply_lighting_choices(graphics_state.Settings().features);
+        renderPipeline.set_look(look_follower.update({}, 0.0));
+        look_follower.restart();
         for (const auto& entry :
              Luminumbra::Rendering::DescribeLighting(renderPipeline.resolve_lighting().report)) {
             if (!entry.applied)
@@ -3302,6 +3317,7 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().graphics = graphics_state.Settings();
             resolved_graphics = std::move(candidate);
             renderPipeline.set_taau_enabled(resolved_graphics.values.taau);
+            apply_lighting_choices(graphics_state.Settings().features);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
             g_app.menu.live_background = resolved_graphics.values.live_menu_preview;
             if (g_uiManager)
@@ -3357,6 +3373,9 @@ int main(int argc, char* argv[]) {
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
+        look_follower.restart();
+        renderPipeline.set_look(look_follower.update({}, 0.0));
+        look_follower.restart(); // The next world shows its own look at once.
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
             g_playerController.reset();
@@ -4015,6 +4034,14 @@ int main(int argc, char* argv[]) {
                     renderPipeline.far_world_reporting_state().selection);
                 !message.empty())
                 display.rows["far_terrain_radius_m"].reason = message;
+            if (lighting_from_command_line)
+                display.rows["lighting"] = {.locked = true, .reason = "Set by the command line."};
+            else if (const auto message = Luminumbra::Client::LightingSettingMessage(
+                         renderPipeline.resolve_lighting().report.tier);
+                     !message.empty())
+                display.rows["lighting"].reason = message;
+            if (look_from_command_line)
+                display.rows["look"] = {.locked = true, .reason = "Set by the command line."};
             const auto& recovery = g_systemConfig.settings_load_report().recovery_reason;
             if (!recovery.empty())
                 display.status += " | Settings recovery: " + recovery + "; original file preserved";
@@ -7112,6 +7139,23 @@ int main(int argc, char* argv[]) {
                         const auto biome = gameSession->GetWorldSystem()->BiomeAtmosphereAt(
                             g_camera->Position.x, g_camera->Position.z);
                         renderPipeline.set_biome_atmosphere(biome);
+                        {
+                            const auto& world = *gameSession->GetWorldSystem();
+                            const auto& at = g_camera->Position;
+                            const auto border = world.BiomeBlendAt(at.x, at.z);
+                            const auto& names = world.biome_table();
+                            renderPipeline.set_look(look_follower.update(
+                                {.biome = names.name_for(border.primary),
+                                 .neighbor = names.name_for(border.neighbor),
+                                 .neighbor_weight = border.neighbor_weight,
+                                 .scene = world.IsUnderwater(at) ? "underwater"
+                                          : at.y < world.GetTerrainHeightAt(at.x, at.z)
+                                              ? "underground"
+                                              : "",
+                                 .x = at.x,
+                                 .z = at.z},
+                                deltaTime));
+                        }
                         // Sample live simulation weather at the camera and drive
                         // the atmosphere, world-space precipitation and cloud layer
                         // through the pure WeatherRenderBridge mapping. The
